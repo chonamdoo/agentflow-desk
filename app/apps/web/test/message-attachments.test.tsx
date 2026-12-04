@@ -49,5 +49,79 @@ describe("user message attachments", () => {
     const label = screen.getByText(name);
     expect(label.className).toContain("truncate");
     expect(label.closest("[title]")?.getAttribute("title")).toBe(name);
+    expect(label.closest("a")).toBeNull();
+  });
+
+  it("renders artifact-backed file chips as links and wraps long unbroken user text", () => {
+    const { client } = renderWithClient(
+      <UserMessage
+        item={{
+          id: "u2",
+          kind: "user_message",
+          status: "completed",
+          input: {
+            text: `https://example.com/${"a".repeat(120)}`,
+            attachments: [
+              {
+                type: "file",
+                path: "report.pdf",
+                name: "report.pdf",
+                source: { type: "artifact", artifactId: "art-pdf-1" },
+              },
+            ],
+          },
+        }}
+      />,
+    );
+    const link = screen.getByRole("link", { name: "report.pdf" });
+    expect(link.getAttribute("href")).toBe(client.artifactUrl("art-pdf-1"));
+    expect(link.getAttribute("target")).toBe("_blank");
+    const bubble = screen.getByText(/^https:\/\/example\.com\//);
+    expect(bubble.className).toContain("break-words");
+    expect(bubble.className).toContain("[overflow-wrap:anywhere]");
+  });
+
+  it("renders artifact-backed .mp4 video attachments as clickable FileChip links", () => {
+    const { client } = renderWithClient(
+      message([
+        {
+          type: "file",
+          path: "recording.mp4",
+          name: "recording.mp4",
+          mediaType: "video/mp4",
+          source: { type: "artifact", artifactId: "art-mp4-1" },
+        },
+      ]),
+    );
+    const link = screen.getByRole("link", { name: "recording.mp4" });
+    expect(link.getAttribute("href")).toBe(client.artifactUrl("art-mp4-1"));
+    expect(link.getAttribute("target")).toBe("_blank");
+  });
+
+  it("renders artifact-backed audio and office attachments as clickable FileChip links", () => {
+    const { client } = renderWithClient(
+      message([
+        {
+          type: "file",
+          path: "memo.mp3",
+          name: "memo.mp3",
+          mediaType: "audio/mpeg",
+          source: { type: "artifact", artifactId: "art-mp3-1" },
+        },
+        {
+          type: "file",
+          path: "spec.docx",
+          name: "spec.docx",
+          mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          source: { type: "artifact", artifactId: "art-docx-1" },
+        },
+      ]),
+    );
+    expect(screen.getByRole("link", { name: "memo.mp3" }).getAttribute("href")).toBe(
+      client.artifactUrl("art-mp3-1"),
+    );
+    expect(screen.getByRole("link", { name: "spec.docx" }).getAttribute("href")).toBe(
+      client.artifactUrl("art-docx-1"),
+    );
   });
 });

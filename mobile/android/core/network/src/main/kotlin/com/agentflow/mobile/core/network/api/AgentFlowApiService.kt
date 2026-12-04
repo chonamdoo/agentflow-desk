@@ -58,6 +58,7 @@ import com.agentflow.mobile.core.network.dto.ResolveBrowserWallRequestDto
 import com.agentflow.mobile.core.network.dto.ResolveBrowserWallResponseDto
 import com.agentflow.mobile.core.network.dto.ResumableSessionsResponseDto
 import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
+import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
@@ -216,6 +217,13 @@ interface AgentFlowApiService {
     suspend fun getRoom(
         @Path("roomId") roomId: String,
     ): Response<JsonObject>
+
+    @GET("/api/bots/rooms/{roomId}/messages")
+    suspend fun getRoomMessagesPage(
+        @Path("roomId") roomId: String,
+        @Query("limit") limit: Int = 40,
+        @Query("beforeSeq") beforeSeq: String? = null,
+    ): Response<RoomMessagesPageResponseDto>
 
     @PATCH("/api/bots/rooms/{roomId}")
     suspend fun updateRoom(

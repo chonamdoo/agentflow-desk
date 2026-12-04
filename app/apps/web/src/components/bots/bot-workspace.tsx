@@ -1,4 +1,5 @@
 import {
+  type Attachment,
   BOT_BROWSER_INTERACT_CAPABILITY,
   BOT_BROWSER_READ_CAPABILITY,
   type BotRealtimeEvent,
@@ -8,8 +9,11 @@ import {
   type WorkBoardSnapshot,
   type WorkBoardStreamMessage,
 } from "@codeden/contracts";
-import { Square } from "lucide-react";
+import { useRouter } from "@tanstack/react-router";
+import { ArrowUp, ChevronDown, Plus, Square } from "lucide-react";
 import {
+  type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
   type KeyboardEvent,
   useCallback,
@@ -19,6 +23,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { toast } from "sonner";
 import { Markdown } from "@/components/thread/markdown";
 import { WorkingCard, WorkingRoom, type WorkingRoomItem } from "@/components/thread/working-card";
 import { DsContextMenu } from "@/components/ui/context-menu";
@@ -45,9 +50,17 @@ import { type CodeDenClient, serverOrigin } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { type ComposerAttachment, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
+import { useNewSessionStore } from "@/stores/new-session";
 import { BotConnectorBindings } from "../channels/bot-connector-bindings";
 import { type ExternalConnectorStatus, fetchUnifiedConnectors } from "../channels/channels-api";
+import {
+  AttachmentStrip,
+  filesToAttachments,
+  MAX_ATTACHMENT_MB,
+  toInputAttachments,
+} from "../composer/attachments";
 import {
   orderSuggestions,
   type Suggestion,
@@ -100,9 +113,19 @@ import { fetchWorkBoardSnapshot } from "./bot-templates-api";
 import {
   type BotChatMessageRow,
   type BotGenUiBlockRow,
+  type BotRoomMessageRow,
   type BotRunSummaryRow,
+  type BotWriteMode,
+  type CommitRoomCardPayload,
+  type CommitRoomCardResult,
+  commitRoomCard,
+  type PostBotRoomMessageResult,
   patchBot,
+  postBotRoomMessage,
   postResolveBotBrowserWall,
+  type RoomActionKind,
+  type RoomActionProposalOption,
+  type RoomReplyTarget,
 } from "./bots-api";
 import { DiagnosticsDrawer } from "./diagnostics-drawer";
 import { ReviewAlphaCard } from "./review-alpha-card";
@@ -152,6 +175,7 @@ export interface BotRosterItem {
   isPrimary: boolean;
   status: "idle" | "thinking" | "browsing" | "waiting" | "delegating" | "paused";
   autonomyLevel: 0 | 1 | 2 | 3;
+  writeMode?: BotWriteMode;
   soulSha256: string;
   modelLabel: string;
   harnessLabel: string;
@@ -251,12 +275,16 @@ export interface BotRoomSummary {
   roomId: string;
   name: string;
   memberCount: number;
+  members?: readonly string[];
   activeChainStatus: BotRoomChainStatus;
   state?: string;
   activeChainTokensUsed?: number;
   activeChainTokenBudget?: number;
   chainTokenBudget?: number;
   ownerCards?: readonly RoomOwnerCard[];
+  messages?: readonly BotRoomMessageRow[];
+  workspacePath?: string | null;
+  workspaceLabel?: string | null;
 }
 
 export interface WorkspaceLinkItem {
@@ -277,6 +305,7 @@ export interface BotWorkspaceProps {
   onTakeControl?: (botId: string) => void;
   onHandBackControl?: (botId: string) => void;
   onAutonomyChange?: (botId: string, level: 0 | 1 | 2 | 3) => void;
+  onWriteModeChange?: (botId: string, writeMode: BotWriteMode) => void;
   onSubscribeComputerFrames?: (botId: string) => () => void;
   selectedBotId?: string;
   onSelectBot?: (botId: string) => void;
@@ -332,6 +361,24 @@ export interface BotWorkspaceProps {
     action: "finish" | "abort",
     runId?: string | null,
   ) => Promise<void> | void;
+  readonly onCommitRoomCard?: (
+    roomId: string,
+    cardId: string,
+    payload?: CommitRoomCardPayload,
+  ) => Promise<CommitRoomCardResult>;
+  readonly onSendRoomMessage?: (
+    roomId: string,
+    content: string,
+    replyTarget?: RoomReplyTarget,
+    attachments?: readonly Attachment[],
+  ) => Promise<PostBotRoomMessageResult>;
+  readonly onRefreshRoom?: (roomId: string) => void;
+  readonly onOpenCodingSessionPrefill?: (prefill: {
+    readonly projectId: string | null;
+    readonly task: string;
+    readonly branchName: string;
+    readonly defaultBranch?: string | null;
+  }) => void;
 }
 
 const INSPECTOR_TABS: ReadonlyArray<{ id: BotInspectorTab; label: string }> = [
@@ -517,6 +564,23 @@ const PRIMARY_APPROVAL_MODES: ReadonlyArray<AutonomyModeMeta> = [
   AUTONOMY_MODE_MAP[2],
 ];
 
+const BOT_WRITE_MODES: ReadonlyArray<{
+  readonly mode: BotWriteMode;
+  readonly title: string;
+  readonly description: string;
+}> = [
+  {
+    mode: "read_only",
+    title: "읽기 전용",
+    description: "파일을 읽고 분석·초안만 작성하며 폴더 내용을 변경하지 않습니다.",
+  },
+  {
+    mode: "workspace_write",
+    title: "작업 폴더 수정",
+    description: "연결된 프로젝트나 전용 작업 폴더 안에서 파일을 만들고 수정합니다.",
+  },
+];
+
 const COMPUTER_STATE_META: Record<
   BotRosterItem["computerState"],
   { tone: ToneKey; label: string; owner: "bot" | "human" | "system" | "none" }
@@ -643,6 +707,199 @@ export function formatOwnerCardStatusKo(
   return { label: "대기 중", tone: "needs", settled: false };
 }
 
+const VALID_ROOM_ACTION_KINDS = new Set<RoomActionKind>([
+  "save_research_artifact",
+  "generate_wireframe_preview",
+  "start_coding_new_branch",
+  "create_new_project",
+  "continue_with_bot",
+  "dismiss",
+]);
+
+export function formatRoomActionKindLabelKo(actionKind: RoomActionKind | string): string {
+  switch (actionKind.trim().toLowerCase()) {
+    case "save_research_artifact":
+      return "시장조사 문서 저장";
+    case "generate_wireframe_preview":
+      return "와이어프레임 프리뷰 생성";
+    case "start_coding_new_branch":
+      return "기존 프로젝트 새 브랜치로 코딩 시작";
+    case "create_new_project":
+      return "새 프로젝트 만들기";
+    case "continue_with_bot":
+      return "담당 봇 1:1로 이어가기";
+    case "dismiss":
+      return "닫기";
+    default:
+      return actionKind;
+  }
+}
+
+export function parseRoomOwnerCardOptions(
+  card: Pick<RoomOwnerCard, "optionsJson">,
+): RoomActionProposalOption[] {
+  const raw = card.optionsJson;
+  if (!raw) return [];
+  let decoded: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      decoded = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  const items = Array.isArray(decoded)
+    ? decoded
+    : decoded &&
+        typeof decoded === "object" &&
+        Array.isArray((decoded as { options?: unknown }).options)
+      ? (decoded as { options: unknown[] }).options
+      : [];
+  const parsed: RoomActionProposalOption[] = [];
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const item = items[idx];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const rawKind =
+      typeof obj.actionKind === "string"
+        ? obj.actionKind
+        : typeof obj.action_kind === "string"
+          ? obj.action_kind
+          : typeof obj.action === "string"
+            ? obj.action
+            : typeof obj.kind === "string"
+              ? obj.kind
+              : "";
+    const normalizedKind = rawKind.trim().toLowerCase() as RoomActionKind;
+    if (!VALID_ROOM_ACTION_KINDS.has(normalizedKind)) continue;
+    const rawOptionId =
+      typeof obj.optionId === "string"
+        ? obj.optionId
+        : typeof obj.option_id === "string"
+          ? obj.option_id
+          : typeof obj.id === "string"
+            ? obj.id
+            : "";
+    const optionId = rawOptionId.trim() || `opt-${normalizedKind}-${idx}`;
+    const rawLabel =
+      typeof obj.label === "string" ? obj.label : typeof obj.title === "string" ? obj.title : "";
+    const label = rawLabel.trim() || formatRoomActionKindLabelKo(normalizedKind);
+    const rawDescription =
+      typeof obj.description === "string"
+        ? obj.description
+        : typeof obj.subtitle === "string"
+          ? obj.subtitle
+          : typeof obj.detail === "string"
+            ? obj.detail
+            : "";
+    const description = rawDescription.trim() || undefined;
+    const params =
+      obj.params && typeof obj.params === "object" && !Array.isArray(obj.params)
+        ? (obj.params as Record<string, unknown>)
+        : undefined;
+    parsed.push({
+      optionId,
+      actionKind: normalizedKind,
+      label,
+      ...(description ? { description } : {}),
+      ...(params ? { params } : {}),
+    });
+  }
+  return parsed;
+}
+
+export function formatRoomReplyTargetLabel(
+  target: RoomReplyTarget | null,
+  members: ReadonlyArray<{ readonly botId: string; readonly name: string }>,
+  bots: readonly BotRosterItem[],
+): string {
+  if (!target) return "답장: 자동";
+  if (target.mode === "all") return "답장: 모든 봇";
+  const matched =
+    members.find((m) => m.botId === target.botId)?.name ??
+    bots.find((b) => b.botId === target.botId)?.name ??
+    target.botId;
+  return `답장: ${matched}`;
+}
+
+export function formatRoomDurationKo(durationMs?: number | null): string | null {
+  if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs <= 0) {
+    return null;
+  }
+  const seconds = Math.max(1, Math.round(durationMs / 1000));
+  return `${seconds}s 작업 완료`;
+}
+
+export function resolveRoomWorkspaceLabel(
+  room: Pick<BotRoomSummary, "workspaceLabel" | "workspacePath">,
+): string | null {
+  const direct = room.workspaceLabel?.trim();
+  if (direct) return direct;
+  const rawPath = room.workspacePath?.trim();
+  if (!rawPath) return null;
+  const parts = rawPath.split(/[/\\]+/).filter((seg) => seg.length > 0);
+  return parts[parts.length - 1] ?? null;
+}
+
+function isUserRoomMessage(msg: Pick<BotRoomMessageRow, "senderRole">): boolean {
+  const normalized = msg.senderRole.trim().toLowerCase();
+  return normalized === "user" || normalized === "owner";
+}
+
+export function reconcileRoomReplyTarget(
+  target: RoomReplyTarget | null,
+  activeMembers: ReadonlyArray<{ readonly botId: string }>,
+): RoomReplyTarget | null {
+  if (!target || target.mode === "all") return target;
+  return activeMembers.some((member) => member.botId === target.botId) ? target : null;
+}
+
+export function compareRoomMessages(a: BotRoomMessageRow, b: BotRoomMessageRow): number {
+  const seqA = a.seqOrder ?? a.turnSeq ?? null;
+  const seqB = b.seqOrder ?? b.turnSeq ?? null;
+  const bucketA = seqA !== null ? 0 : 1;
+  const bucketB = seqB !== null ? 0 : 1;
+  if (bucketA !== bucketB) return bucketA - bucketB;
+  if (seqA !== null && seqB !== null && seqA !== seqB) {
+    return seqA - seqB;
+  }
+  const createdA = typeof a.createdAt === "number" ? a.createdAt : 0;
+  const createdB = typeof b.createdAt === "number" ? b.createdAt : 0;
+  if (createdA !== createdB) return createdA - createdB;
+  return a.messageId.localeCompare(b.messageId);
+}
+
+export function mergeRoomMessages(
+  baseMessages: readonly BotRoomMessageRow[],
+  extraMessages: readonly BotRoomMessageRow[],
+): BotRoomMessageRow[] {
+  const seenIds = new Set<string>();
+  const seenFallbackKeys = new Set<string>();
+  const fallbackKeyOf = (m: BotRoomMessageRow): string =>
+    `${m.senderRole.trim().toLowerCase()}\0${m.senderBotId ?? ""}\0${m.content.trim()}`;
+  for (const msg of baseMessages) {
+    const trimmedId = msg.messageId.trim();
+    if (trimmedId.length > 0) {
+      seenIds.add(trimmedId);
+    }
+    seenFallbackKeys.add(fallbackKeyOf(msg));
+  }
+  const merged: BotRoomMessageRow[] = [...baseMessages];
+  for (const msg of extraMessages) {
+    const trimmedId = msg.messageId.trim();
+    if (trimmedId.length > 0) {
+      if (seenIds.has(trimmedId)) continue;
+      seenIds.add(trimmedId);
+    } else {
+      const fbKey = fallbackKeyOf(msg);
+      if (seenFallbackKeys.has(fbKey)) continue;
+      seenFallbackKeys.add(fbKey);
+    }
+    merged.push(msg);
+  }
+  return merged.sort(compareRoomMessages);
+}
+
 function mapRunStateMeta(state: string): {
   tone: ToneKey;
   glyph: StatusGlyphKind;
@@ -682,6 +939,7 @@ export function BotWorkspace({
   onTakeControl,
   onHandBackControl,
   onAutonomyChange,
+  onWriteModeChange,
   onSubscribeComputerFrames,
   selectedBotId: controlledBotId,
   onSelectBot,
@@ -719,18 +977,50 @@ export function BotWorkspace({
   browserStatesByBotId,
   onUpdateBotCapabilities,
   onResolveBrowserWall,
+  onCommitRoomCard,
+  onSendRoomMessage,
+  onRefreshRoom,
+  onOpenCodingSessionPrefill,
 }: BotWorkspaceProps) {
   const orderedBots = useMemo(() => {
     return [...bots].sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary));
   }, [bots]);
 
   const { lang, t } = useI18n();
+  const router = useRouter({ warn: false });
   const slashListId = useId();
   const mentionListId = useId();
   const runPromptRef = useRef<HTMLTextAreaElement>(null);
+  const roomPromptRef = useRef<HTMLTextAreaElement>(null);
+  const roomFileInputRef = useRef<HTMLInputElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
   const botScrollStickRef = useRef(true);
   const selectionRafRef = useRef<number | null>(null);
+  const [roomPromptByRoomId, setRoomPromptByRoomId] = useState<Record<string, string>>({});
+  const [roomAttachmentsByRoomId, setRoomAttachmentsByRoomId] = useState<
+    Record<string, ComposerAttachment[]>
+  >({});
+  const roomAttachmentsRef = useRef(roomAttachmentsByRoomId);
+  roomAttachmentsRef.current = roomAttachmentsByRoomId;
+  const [roomDragging, setRoomDragging] = useState(false);
+  const [roomReplyTargetByRoomId, setRoomReplyTargetByRoomId] = useState<
+    Record<string, RoomReplyTarget | null>
+  >({});
+  const [roomReplyMenuOpen, setRoomReplyMenuOpen] = useState(false);
+  const [roomSendBusyByRoomId, setRoomSendBusyByRoomId] = useState<Record<string, boolean>>({});
+  const [roomSendErrorByRoomId, setRoomSendErrorByRoomId] = useState<Record<string, string | null>>(
+    {},
+  );
+  const [committingCardById, setCommittingCardById] = useState<Record<string, string>>({});
+  const [cardFeedbackById, setCardFeedbackById] = useState<
+    Record<string, { readonly tone: "done" | "failed" | "idle"; readonly text: string }>
+  >({});
+  const [optimisticCardsByRoomId, setOptimisticCardsByRoomId] = useState<
+    Record<string, Record<string, RoomOwnerCard>>
+  >({});
+  const [optimisticMessagesByRoomId, setOptimisticMessagesByRoomId] = useState<
+    Record<string, BotRoomMessageRow[]>
+  >({});
   const [internalSelectedBotId, setInternalSelectedBotId] = useState<string>(
     orderedBots[0]?.botId ?? "",
   );
@@ -793,6 +1083,9 @@ export function BotWorkspace({
   const [browserWallBusyByBotId, setBrowserWallBusyByBotId] = useState<Record<string, boolean>>({});
   const [optimisticCapabilitiesByBotId, setOptimisticCapabilitiesByBotId] = useState<
     Record<string, ReadonlyArray<{ readonly capability: string; readonly granted: boolean }>>
+  >({});
+  const [optimisticWriteModeByBotId, setOptimisticWriteModeByBotId] = useState<
+    Record<string, BotWriteMode>
   >({});
   const [browserCapBusyByBotId, setBrowserCapBusyByBotId] = useState<Record<string, boolean>>({});
   const [browserCapError, setBrowserCapError] = useState<string | null>(null);
@@ -1053,6 +1346,35 @@ export function BotWorkspace({
     };
   }, [activeBot, activeBotCards, browserStateByBotId, browserStatesByBotId]);
 
+  const activeBotWriteMode: BotWriteMode = activeBot
+    ? ((onWriteModeChange
+        ? activeBot.writeMode
+        : (optimisticWriteModeByBotId[activeBot.botId] ?? activeBot.writeMode)) ?? "read_only")
+    : "read_only";
+
+  const handleSelectWriteMode = useCallback(
+    (botId: string, writeMode: BotWriteMode) => {
+      if (estopActive || bootHold) return;
+      if (onWriteModeChange) {
+        onWriteModeChange(botId, writeMode);
+        return;
+      }
+      setOptimisticWriteModeByBotId((prev) => ({ ...prev, [botId]: writeMode }));
+      void patchBot(botId, { writeMode }).then((res) => {
+        if (res.ok) {
+          onRefreshWorkspace?.();
+        }
+        setOptimisticWriteModeByBotId((prev) => {
+          if (prev[botId] !== writeMode) return prev;
+          const next = { ...prev };
+          delete next[botId];
+          return next;
+        });
+      });
+    },
+    [bootHold, estopActive, onRefreshWorkspace, onWriteModeChange],
+  );
+
   const handleSetBrowserCapabilities = useCallback(
     async (botId: string, readEnabled: boolean, interactEnabled: boolean) => {
       if (estopActive || bootHold || browserCapBusyByBotId[botId]) return;
@@ -1193,10 +1515,417 @@ export function BotWorkspace({
   const selectBot = (botId: string) => {
     setInternalSelectedBotId(botId);
     setInternalSelectedRoomId(null);
+    setRoomReplyMenuOpen(false);
     onSelectRoom?.(null);
     onSelectBot?.(botId);
     setLiveComputerOpen(false);
     setRoutinesDisclosureOpen(false);
+  };
+
+  const activeRoomMembers = useMemo(() => {
+    if (!activeRoom) return [];
+    const botMap = new Map(orderedBots.map((b) => [b.botId, b]));
+    if (Array.isArray(activeRoom.members) && activeRoom.members.length > 0) {
+      return activeRoom.members
+        .filter((memberId) => {
+          const bot = botMap.get(memberId);
+          return bot !== undefined && bot.status !== "paused";
+        })
+        .map((memberId) => ({
+          botId: memberId,
+          name: botMap.get(memberId)?.name ?? memberId,
+        }));
+    }
+    return orderedBots
+      .filter((b) => b.status !== "paused")
+      .slice(0, Math.max(0, activeRoom.memberCount))
+      .map((b) => ({ botId: b.botId, name: b.name }));
+  }, [activeRoom, orderedBots]);
+
+  const handleRoomReplyToBot = (roomId: string, botId: string) => {
+    setRoomReplyTargetByRoomId((prev) => ({
+      ...prev,
+      [roomId]: { mode: "bot", botId },
+    }));
+    setRoomReplyMenuOpen(false);
+    roomPromptRef.current?.focus();
+  };
+
+  const handleRoomReplyTargetChange = (roomId: string, nextTarget: RoomReplyTarget | null) => {
+    setRoomReplyTargetByRoomId((prev) => ({
+      ...prev,
+      [roomId]: nextTarget,
+    }));
+    setRoomReplyMenuOpen(false);
+    roomPromptRef.current?.focus();
+  };
+
+  const handleAttachRoomFiles = async (roomId: string, files: File[]) => {
+    if (files.length === 0) return;
+    const existing = roomAttachmentsRef.current[roomId] ?? [];
+    const { attachments, tooLarge, issues } = await filesToAttachments(files, existing);
+    if (attachments.length > 0) {
+      setRoomAttachmentsByRoomId((prev) => {
+        const nextList = [...(prev[roomId] ?? []), ...attachments];
+        const nextMap = { ...prev, [roomId]: nextList };
+        roomAttachmentsRef.current = nextMap;
+        return nextMap;
+      });
+    }
+    if (tooLarge.length > 0) {
+      toast.error(`파일당 최대 ${MAX_ATTACHMENT_MB} MB까지 첨부할 수 있습니다.`, {
+        description: tooLarge.join(", "),
+      });
+    }
+    for (const issue of issues) {
+      if (issue.code !== "too_large") {
+        toast.error(issue.message);
+      }
+    }
+    if (issues.length > 0) {
+      setRoomSendErrorByRoomId((prev) => ({
+        ...prev,
+        [roomId]: issues[0]?.message ?? null,
+      }));
+    } else if (attachments.length > 0) {
+      setRoomSendErrorByRoomId((prev) => ({ ...prev, [roomId]: null }));
+    }
+  };
+
+  const handleRemoveRoomAttachment = (roomId: string, attachmentId: string) => {
+    setRoomAttachmentsByRoomId((prev) => {
+      const nextList = (prev[roomId] ?? []).filter((item) => item.id !== attachmentId);
+      const nextMap = { ...prev, [roomId]: nextList };
+      roomAttachmentsRef.current = nextMap;
+      return nextMap;
+    });
+  };
+
+  const handleRoomPaste = (roomId: string, event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = Array.from(event.clipboardData.files);
+    if (files.length === 0) return;
+    event.preventDefault();
+    void handleAttachRoomFiles(roomId, files);
+  };
+
+  const handleRoomDrop = (roomId: string, event: DragEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setRoomDragging(false);
+    if (estopActive || roomSendBusyByRoomId[roomId]) return;
+    const files = Array.from(event.dataTransfer.files);
+    if (files.length === 0) return;
+    void handleAttachRoomFiles(roomId, files);
+  };
+
+  const handleSendRoomMessage = async (room: BotRoomSummary) => {
+    const roomId = room.roomId;
+    const rawText = roomPromptByRoomId[roomId] ?? "";
+    const trimmed = rawText.trim();
+    const currentAttachments = roomAttachmentsRef.current[roomId] ?? [];
+    if (
+      (trimmed.length === 0 && currentAttachments.length === 0) ||
+      estopActive ||
+      roomSendBusyByRoomId[roomId]
+    ) {
+      return;
+    }
+    const rawReplyTarget = roomReplyTargetByRoomId[roomId] ?? null;
+    const reconciledReplyTarget = reconcileRoomReplyTarget(rawReplyTarget, activeRoomMembers);
+    if (rawReplyTarget !== null && reconciledReplyTarget === null) {
+      setRoomReplyTargetByRoomId((prev) => ({ ...prev, [roomId]: null }));
+    }
+    const replyTarget = reconciledReplyTarget ?? undefined;
+    const inputAttachments =
+      currentAttachments.length > 0 ? toInputAttachments(currentAttachments) : undefined;
+    setRoomSendBusyByRoomId((prev) => ({ ...prev, [roomId]: true }));
+    setRoomSendErrorByRoomId((prev) => ({ ...prev, [roomId]: null }));
+    setRoomReplyMenuOpen(false);
+    try {
+      const result = onSendRoomMessage
+        ? inputAttachments
+          ? await onSendRoomMessage(roomId, trimmed, replyTarget, inputAttachments)
+          : await onSendRoomMessage(roomId, trimmed, replyTarget)
+        : await postBotRoomMessage(roomId, {
+            content: trimmed,
+            ...(replyTarget ? { replyTarget } : {}),
+            ...(inputAttachments ? { attachments: inputAttachments } : {}),
+          });
+      if (!result.ok) {
+        if (
+          replyTarget?.mode === "bot" &&
+          (result.code === "invalid_reply_target" ||
+            result.error.toLowerCase().includes("invalid_reply_target"))
+        ) {
+          setRoomReplyTargetByRoomId((prev) => ({ ...prev, [roomId]: null }));
+        }
+        setRoomSendErrorByRoomId((prev) => ({ ...prev, [roomId]: result.error }));
+        toast.error(result.error);
+        return;
+      }
+      setRoomPromptByRoomId((prev) => ({ ...prev, [roomId]: "" }));
+      if (currentAttachments.length > 0) {
+        setRoomAttachmentsByRoomId((prev) => {
+          const nextMap = { ...prev, [roomId]: [] };
+          roomAttachmentsRef.current = nextMap;
+          return nextMap;
+        });
+      }
+      if (result.message) {
+        const sentMessage = result.message;
+        setOptimisticMessagesByRoomId((prev) => {
+          const existing = prev[roomId] ?? [];
+          const nextMerged = mergeRoomMessages(existing, [sentMessage]);
+          return { ...prev, [roomId]: nextMerged };
+        });
+      }
+      onRefreshRoom?.(roomId);
+      onRefreshWorkspace?.();
+    } finally {
+      setRoomSendBusyByRoomId((prev) => ({ ...prev, [roomId]: false }));
+    }
+  };
+
+  const handleRoomComposerSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!activeRoom) return;
+    void handleSendRoomMessage(activeRoom);
+  };
+
+  const handleRoomPromptKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      if (activeRoom) {
+        void handleSendRoomMessage(activeRoom);
+      }
+    }
+  };
+
+  const handleCommitRoomCard = async (
+    room: BotRoomSummary,
+    card: RoomOwnerCard,
+    payload: CommitRoomCardPayload,
+  ) => {
+    if (committingCardById[card.cardId]) return;
+    const activeKey = payload.optionId ?? payload.actionKind ?? "commit";
+    setCommittingCardById((prev) => ({ ...prev, [card.cardId]: activeKey }));
+    setCardFeedbackById((prev) => {
+      if (!(card.cardId in prev)) return prev;
+      const next = { ...prev };
+      delete next[card.cardId];
+      return next;
+    });
+    try {
+      const result = onCommitRoomCard
+        ? await onCommitRoomCard(room.roomId, card.cardId, payload)
+        : await commitRoomCard(room.roomId, card.cardId, payload);
+      if (!result.ok) {
+        setCardFeedbackById((prev) => ({
+          ...prev,
+          [card.cardId]: { tone: "failed", text: result.error },
+        }));
+        toast.error(result.error);
+        if (result.statusCode === 410 || result.code === "card_expired") {
+          onRefreshRoom?.(room.roomId);
+          onRefreshWorkspace?.();
+        }
+        return;
+      }
+
+      if (result.alreadySettled) {
+        const settledNotice = "이미 처리된 제안 카드입니다.";
+        setCardFeedbackById((prev) => ({
+          ...prev,
+          [card.cardId]: { tone: "idle", text: settledNotice },
+        }));
+        toast(settledNotice);
+        onRefreshRoom?.(room.roomId);
+        onRefreshWorkspace?.();
+        return;
+      }
+
+      const resolvedAction = result.committedAction || payload.actionKind || "";
+      const settledCard: RoomOwnerCard = result.card ?? {
+        ...card,
+        status: resolvedAction === "dismiss" ? "dismissed" : "committed",
+        committedAction: resolvedAction || card.committedAction,
+        committedRef: result.committedRef ?? card.committedRef,
+      };
+      setOptimisticCardsByRoomId((prev) => ({
+        ...prev,
+        [room.roomId]: {
+          ...(prev[room.roomId] ?? {}),
+          [card.cardId]: settledCard,
+        },
+      }));
+
+      if (resolvedAction === "continue_with_bot") {
+        const paramBotId =
+          typeof payload.params?.botId === "string" ? payload.params.botId.trim() : "";
+        const targetBotId = result.prefill?.botId?.trim() || paramBotId || card.botId?.trim() || "";
+        const targetBotExists =
+          targetBotId.length > 0 && orderedBots.some((bot) => bot.botId === targetBotId);
+        const paramPrompt =
+          typeof payload.params?.prompt === "string" ? payload.params.prompt.trim() : "";
+        const prefillPrompt =
+          result.prefill?.prompt?.trim() ||
+          paramPrompt ||
+          card.prompt?.trim() ||
+          card.reason?.trim() ||
+          "";
+        if (!targetBotExists) {
+          const missingBotText = "대상 봇을 찾을 수 없어 1:1 대화를 열 수 없습니다.";
+          setCardFeedbackById((prev) => ({
+            ...prev,
+            [card.cardId]: { tone: "failed", text: missingBotText },
+          }));
+          toast.error(missingBotText);
+        } else {
+          const existingDraft = (runPromptByBotId[targetBotId] ?? "").trim();
+          const shouldPrefill = prefillPrompt.length > 0 && existingDraft.length === 0;
+          if (shouldPrefill) {
+            setRunPromptByBotId((prev) => ({ ...prev, [targetBotId]: prefillPrompt }));
+          }
+          selectBot(targetBotId);
+          if (shouldPrefill) {
+            schedulePromptSelection(prefillPrompt, prefillPrompt.length);
+          }
+          toast.success(
+            existingDraft.length > 0
+              ? "1:1 대화로 이동했습니다. 기존 작성 중인 초안은 유지했습니다."
+              : (result.message ?? "1:1 대화로 이어갑니다."),
+          );
+        }
+      } else if (resolvedAction === "start_coding_new_branch") {
+        if (result.delegated && result.afRunId) {
+          const delegatedText = result.message ?? `af 코딩 실행을 시작했습니다 (${result.afRunId})`;
+          setCardFeedbackById((prev) => ({
+            ...prev,
+            [card.cardId]: { tone: "done", text: delegatedText },
+          }));
+          toast.success(delegatedText);
+        } else {
+          const paramProjectId =
+            typeof payload.params?.projectId === "string" ? payload.params.projectId.trim() : "";
+          const paramBranch =
+            typeof payload.params?.branchName === "string" ? payload.params.branchName.trim() : "";
+          const paramTask =
+            typeof payload.params?.task === "string" ? payload.params.task.trim() : "";
+          const projectId = result.prefill?.projectId?.trim() || paramProjectId || null;
+          const branchName = result.prefill?.branchName?.trim() || paramBranch || "";
+          const task =
+            result.prefill?.task?.trim() ||
+            paramTask ||
+            card.prompt?.trim() ||
+            card.reason?.trim() ||
+            "";
+          const defaultBranch = result.prefill?.defaultBranch ?? null;
+          if (onOpenCodingSessionPrefill) {
+            onOpenCodingSessionPrefill({ projectId, task, branchName, defaultBranch });
+            const prefillText =
+              result.message ??
+              (branchName
+                ? `새 브랜치 코딩 초안을 채웠습니다 (${branchName})`
+                : "새 코딩 세션 초안을 채웠습니다.");
+            setCardFeedbackById((prev) => ({
+              ...prev,
+              [card.cardId]: { tone: "done", text: prefillText },
+            }));
+            toast.success(prefillText);
+          } else if (!projectId) {
+            const missingProjectText =
+              "연결된 프로젝트가 지정되지 않아 코딩 세션 초안을 열 수 없습니다. 프로젝트를 선택해 진행해 주세요.";
+            setCardFeedbackById((prev) => ({
+              ...prev,
+              [card.cardId]: { tone: "idle", text: missingProjectText },
+            }));
+            toast(missingProjectText);
+          } else {
+            const draftKey = newSessionDraftKey(projectId);
+            const existingDraftText = (
+              useComposerStore.getState().drafts[draftKey]?.text ?? ""
+            ).trim();
+            const existingWorkKey = (
+              useNewSessionStore.getState().drafts[projectId]?.workKey ?? ""
+            ).trim();
+            const draftText =
+              branchName && task && !task.includes(branchName)
+                ? `브랜치: ${branchName}\n\n${task}`
+                : task || (branchName ? `브랜치: ${branchName}` : "");
+            const keptExistingDraft = existingDraftText.length > 0;
+            if (draftText && !keptExistingDraft) {
+              useComposerStore.getState().setText(draftKey, draftText);
+            }
+            if (branchName && existingWorkKey.length === 0) {
+              useNewSessionStore.getState().setWorkKey(projectId, branchName);
+            }
+            void router?.navigate({ to: "/projects/$projectId/new", params: { projectId } });
+            const prefillText = keptExistingDraft
+              ? "기존 새 세션 초안을 유지한 채 프로젝트 화면으로 이동합니다."
+              : (result.message ??
+                (branchName
+                  ? `새 브랜치 코딩 초안을 채웠습니다 (${branchName})`
+                  : "새 코딩 세션 초안을 채웠습니다."));
+            setCardFeedbackById((prev) => ({
+              ...prev,
+              [card.cardId]: { tone: "done", text: prefillText },
+            }));
+            toast.success(prefillText);
+          }
+        }
+      } else if (resolvedAction === "save_research_artifact") {
+        const savedText =
+          result.message ??
+          (result.artifactPath
+            ? `조사 문서를 저장했습니다 (${result.artifactPath})`
+            : "조사 문서를 저장했습니다.");
+        setCardFeedbackById((prev) => ({
+          ...prev,
+          [card.cardId]: { tone: "done", text: savedText },
+        }));
+        toast.success(savedText);
+      } else if (resolvedAction === "generate_wireframe_preview") {
+        const previewText =
+          result.message ??
+          (result.previewPath
+            ? `와이어프레임 프리뷰를 생성했습니다 (${result.previewPath})`
+            : "와이어프레임 프리뷰를 생성했습니다.");
+        setCardFeedbackById((prev) => ({
+          ...prev,
+          [card.cardId]: { tone: "done", text: previewText },
+        }));
+        toast.success(previewText);
+      } else if (resolvedAction === "create_new_project") {
+        const projectText =
+          result.message ??
+          (result.prefill?.name
+            ? `새 프로젝트 초안을 준비했습니다 (${result.prefill.name})`
+            : "새 프로젝트 초안을 준비했습니다.");
+        setCardFeedbackById((prev) => ({
+          ...prev,
+          [card.cardId]: { tone: "done", text: projectText },
+        }));
+        toast.success(projectText);
+      } else if (resolvedAction === "dismiss") {
+        const dismissText = result.message ?? "제안 카드를 닫았습니다.";
+        setCardFeedbackById((prev) => ({
+          ...prev,
+          [card.cardId]: { tone: "idle", text: dismissText },
+        }));
+        toast(dismissText);
+      } else {
+        toast.success(result.message ?? "제안 카드를 실행했습니다.");
+      }
+
+      onRefreshRoom?.(room.roomId);
+      onRefreshWorkspace?.();
+    } finally {
+      setCommittingCardById((prev) => {
+        const next = { ...prev };
+        delete next[card.cardId];
+        return next;
+      });
+    }
   };
 
   const activeComputerMeta = activeBot ? COMPUTER_STATE_META[activeBot.computerState] : null;
@@ -2774,7 +3503,31 @@ export function BotWorkspace({
               const effectiveTokenBudget =
                 activeRoom.activeChainTokenBudget ?? activeRoom.chainTokenBudget ?? 0;
               const effectiveTokensUsed = activeRoom.activeChainTokensUsed ?? 0;
-              const roomOwnerCards = activeRoom.ownerCards ?? [];
+              const optimisticCardMap = optimisticCardsByRoomId[activeRoom.roomId] ?? {};
+              const roomOwnerCards = (activeRoom.ownerCards ?? []).map((card) => {
+                const statusMeta = formatOwnerCardStatusKo(card);
+                if (statusMeta.settled) return card;
+                return optimisticCardMap[card.cardId] ?? card;
+              });
+              const baseRoomMessages = activeRoom.messages ?? [];
+              const extraRoomMessages = optimisticMessagesByRoomId[activeRoom.roomId] ?? [];
+              const roomMessages = mergeRoomMessages(baseRoomMessages, extraRoomMessages);
+              const activeRoomPrompt = roomPromptByRoomId[activeRoom.roomId] ?? "";
+              const activeRoomAttachments = roomAttachmentsByRoomId[activeRoom.roomId] ?? [];
+              const activeRoomReplyTarget = reconcileRoomReplyTarget(
+                roomReplyTargetByRoomId[activeRoom.roomId] ?? null,
+                activeRoomMembers,
+              );
+              const activeRoomMemberIds = new Set(activeRoomMembers.map((m) => m.botId));
+              const activeRoomSendBusy = Boolean(roomSendBusyByRoomId[activeRoom.roomId]);
+              const activeRoomSendError = roomSendErrorByRoomId[activeRoom.roomId] ?? null;
+              const resolvedWorkspaceLabel = resolveRoomWorkspaceLabel(activeRoom);
+              const replyTargetLabel = formatRoomReplyTargetLabel(
+                activeRoomReplyTarget,
+                activeRoomMembers,
+                orderedBots,
+              );
+              const botsById = new Map(orderedBots.map((b) => [b.botId, b]));
               return (
                 <section data-testid="room-thread-view" className="flex flex-col gap-3">
                   <header className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
@@ -2943,6 +3696,18 @@ export function BotWorkspace({
                         {roomOwnerCards.map((card) => {
                           const statusMeta = formatOwnerCardStatusKo(card);
                           const settledSummary = formatOwnerCardSettledSummaryKo(card);
+                          const isActionProposalPending =
+                            card.kind === "action_proposal" && !statusMeta.settled;
+                          const parsedOptions = isActionProposalPending
+                            ? parseRoomOwnerCardOptions(card)
+                            : [];
+                          const actionOptions = parsedOptions.filter(
+                            (opt) => opt.actionKind !== "dismiss",
+                          );
+                          const dismissOption =
+                            parsedOptions.find((opt) => opt.actionKind === "dismiss") ?? null;
+                          const activeCommitKey = committingCardById[card.cardId] ?? null;
+                          const cardFeedback = cardFeedbackById[card.cardId] ?? null;
                           return (
                             <li
                               key={card.cardId}
@@ -2975,12 +3740,370 @@ export function BotWorkspace({
                                   {settledSummary}
                                 </p>
                               ) : null}
+                              {isActionProposalPending ? (
+                                <div
+                                  data-testid={`room-owner-card-actions-${card.cardId}`}
+                                  className="mt-2 flex flex-wrap items-center gap-1.5"
+                                >
+                                  {actionOptions.map((option) => {
+                                    const isOptionBusy = activeCommitKey === option.optionId;
+                                    return (
+                                      <button
+                                        key={option.optionId}
+                                        type="button"
+                                        data-testid={`room-owner-card-commit-${card.cardId}-${option.optionId}`}
+                                        data-action-kind={option.actionKind}
+                                        disabled={Boolean(activeCommitKey) || estopActive}
+                                        onClick={() => {
+                                          void handleCommitRoomCard(activeRoom, card, {
+                                            actionKind: option.actionKind,
+                                            optionId: option.optionId,
+                                            ...(option.params ? { params: option.params } : {}),
+                                          });
+                                        }}
+                                        className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
+                                      >
+                                        {isOptionBusy ? "처리 중..." : option.label}
+                                      </button>
+                                    );
+                                  })}
+                                  <button
+                                    type="button"
+                                    data-testid={`room-owner-card-dismiss-${card.cardId}`}
+                                    data-action-kind="dismiss"
+                                    disabled={Boolean(activeCommitKey)}
+                                    onClick={() => {
+                                      void handleCommitRoomCard(activeRoom, card, {
+                                        actionKind: "dismiss",
+                                        ...(dismissOption
+                                          ? { optionId: dismissOption.optionId }
+                                          : {}),
+                                      });
+                                    }}
+                                    className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
+                                  >
+                                    {activeCommitKey === (dismissOption?.optionId ?? "dismiss")
+                                      ? "처리 중..."
+                                      : (dismissOption?.label ?? "닫기")}
+                                  </button>
+                                </div>
+                              ) : null}
+                              {cardFeedback ? (
+                                <p
+                                  data-testid={`room-owner-card-feedback-${card.cardId}`}
+                                  className="mt-1.5 text-[11px] font-medium"
+                                  style={{
+                                    color:
+                                      cardFeedback.tone === "failed"
+                                        ? TONE_VARS.failed
+                                        : cardFeedback.tone === "done"
+                                          ? TONE_VARS.done
+                                          : TONE_VARS.idle,
+                                  }}
+                                >
+                                  {cardFeedback.text}
+                                </p>
+                              ) : null}
                             </li>
                           );
                         })}
                       </ul>
                     </div>
                   ) : null}
+
+                  <div
+                    data-testid="room-messages-list"
+                    className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3"
+                  >
+                    {roomMessages.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        아직 그룹 대화가 없습니다. 아래 입력창에서 메시지를 보내 대화를 시작하세요.
+                      </p>
+                    ) : (
+                      roomMessages.map((msg, idx) => {
+                        const fromUser = isUserRoomMessage(msg);
+                        const isAssistantMessage =
+                          msg.senderRole.trim().toLowerCase() === "assistant";
+                        const replyableBotId =
+                          isAssistantMessage &&
+                          msg.senderBotId &&
+                          activeRoomMemberIds.has(msg.senderBotId)
+                            ? msg.senderBotId
+                            : null;
+                        const senderLabel = fromUser
+                          ? "나"
+                          : ((msg.senderBotId ? botsById.get(msg.senderBotId)?.name : null) ??
+                            msg.senderBotId ??
+                            msg.authorRef ??
+                            "시스템");
+                        const durationBadge = fromUser
+                          ? null
+                          : formatRoomDurationKo(msg.durationMs);
+                        const msgKey = msg.messageId || `room-msg-${idx}`;
+                        return (
+                          <article
+                            key={msgKey}
+                            data-testid={`room-message-${msgKey}`}
+                            className={`rounded-[10px] border px-3 py-2 text-xs ${
+                              fromUser
+                                ? "border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))]"
+                                : "border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))]"
+                            }`}
+                          >
+                            <div className="mb-1 flex min-w-0 items-center justify-between gap-1.5">
+                              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                                {!fromUser ? (
+                                  <span
+                                    aria-hidden="true"
+                                    className="inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] text-[10px] font-bold text-foreground"
+                                  >
+                                    {senderLabel.slice(0, 1)}
+                                  </span>
+                                ) : null}
+                                <span className="min-w-0 truncate font-semibold text-foreground">
+                                  {senderLabel}
+                                </span>
+                                {durationBadge ? (
+                                  <span
+                                    data-testid={`room-msg-duration-${msgKey}`}
+                                    className="shrink-0 whitespace-nowrap rounded-full border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
+                                  >
+                                    {durationBadge}
+                                  </span>
+                                ) : null}
+                              </div>
+                              {replyableBotId ? (
+                                <button
+                                  type="button"
+                                  data-testid={`room-msg-reply-btn-${msgKey}`}
+                                  aria-label={`${senderLabel}에게 답장`}
+                                  title="이 봇에게 답장"
+                                  onClick={() =>
+                                    handleRoomReplyToBot(activeRoom.roomId, replyableBotId)
+                                  }
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-[7px] border border-transparent px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-[var(--line,var(--border))] hover:bg-[var(--s2,var(--secondary))] hover:text-foreground"
+                                >
+                                  <span aria-hidden="true">↩</span>
+                                </button>
+                              ) : null}
+                            </div>
+                            <div className="text-foreground/95">
+                              <Markdown>{msg.content}</Markdown>
+                            </div>
+                          </article>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <form
+                      data-testid="room-composer-form"
+                      onSubmit={handleRoomComposerSubmit}
+                      onDragOver={(event) => {
+                        event.preventDefault();
+                        if (estopActive || activeRoomSendBusy) {
+                          if (event.dataTransfer) {
+                            event.dataTransfer.dropEffect = "none";
+                          }
+                          setRoomDragging(false);
+                          return;
+                        }
+                        setRoomDragging(true);
+                      }}
+                      onDragLeave={() => setRoomDragging(false)}
+                      onDrop={(event) => handleRoomDrop(activeRoom.roomId, event)}
+                      className={`rounded-[15px] border bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] transition-colors ${
+                        roomDragging
+                          ? "border-[var(--ring)] ring-2 ring-[var(--ring)]/25"
+                          : "border-[var(--line,var(--border))]"
+                      }`}
+                    >
+                      <input
+                        ref={roomFileInputRef}
+                        type="file"
+                        multiple
+                        data-testid="room-file-input"
+                        className="sr-only"
+                        disabled={estopActive || activeRoomSendBusy}
+                        onChange={(event) => {
+                          const picked = Array.from(event.target.files ?? []);
+                          event.target.value = "";
+                          void handleAttachRoomFiles(activeRoom.roomId, picked);
+                        }}
+                      />
+                      <AttachmentStrip
+                        items={activeRoomAttachments}
+                        onRemove={(id) => handleRemoveRoomAttachment(activeRoom.roomId, id)}
+                      />
+                      <div className="px-3.5 pt-3">
+                        <textarea
+                          ref={roomPromptRef}
+                          aria-label="그룹 대화 메시지"
+                          data-testid="room-composer-input"
+                          rows={3}
+                          value={activeRoomPrompt}
+                          onChange={(event) => {
+                            const nextVal = event.target.value;
+                            setRoomPromptByRoomId((prev) => ({
+                              ...prev,
+                              [activeRoom.roomId]: nextVal,
+                            }));
+                          }}
+                          onPaste={(event) => handleRoomPaste(activeRoom.roomId, event)}
+                          onKeyDown={handleRoomPromptKeyDown}
+                          disabled={estopActive || activeRoomSendBusy}
+                          placeholder="그룹에 메시지 보내기, @로 봇 멘션"
+                          className="block min-h-[76px] max-h-48 w-full resize-y border-0 bg-transparent px-1 py-1 text-[13px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-none disabled:opacity-45"
+                        />
+                        {activeRoomSendError ? (
+                          <p
+                            data-testid="room-composer-error"
+                            className="mt-1.5 text-[11px] font-medium"
+                            style={{ color: TONE_VARS.failed }}
+                          >
+                            {activeRoomSendError}
+                          </p>
+                        ) : null}
+                      </div>
+                      <div className="mt-2.5 flex min-w-0 items-center justify-between gap-2 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/35 px-3.5 py-2">
+                        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                          <button
+                            type="button"
+                            data-testid="room-attach-btn"
+                            aria-label="파일 첨부"
+                            title="파일 첨부"
+                            disabled={estopActive || activeRoomSendBusy}
+                            onClick={() => roomFileInputRef.current?.click()}
+                            className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground disabled:opacity-45"
+                          >
+                            <Plus className="size-3.5" />
+                          </button>
+                          <div className="relative min-w-0 max-w-full flex-1">
+                            <button
+                              type="button"
+                              data-testid="room-reply-target-pill"
+                              aria-haspopup="menu"
+                              aria-expanded={roomReplyMenuOpen}
+                              disabled={estopActive || activeRoomSendBusy}
+                              onClick={() => setRoomReplyMenuOpen((open) => !open)}
+                              className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-[var(--s3,var(--accent))] disabled:opacity-45"
+                            >
+                              <span className="min-w-0 truncate">{replyTargetLabel}</span>
+                              <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                            </button>
+                            {roomReplyMenuOpen ? (
+                              <div
+                                role="menu"
+                                data-testid="room-reply-target-menu"
+                                className="absolute bottom-full left-0 z-30 mb-1.5 min-w-[180px] max-w-[calc(100vw-3rem)] rounded-[11px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-1 shadow-[var(--lift-2)]"
+                              >
+                                <button
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={activeRoomReplyTarget === null}
+                                  data-testid="room-reply-option-auto"
+                                  onClick={() =>
+                                    handleRoomReplyTargetChange(activeRoom.roomId, null)
+                                  }
+                                  className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                    activeRoomReplyTarget === null
+                                      ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                      : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
+                                  }`}
+                                >
+                                  <span>자동 (기본)</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={activeRoomReplyTarget?.mode === "all"}
+                                  data-testid="room-reply-option-all"
+                                  onClick={() =>
+                                    handleRoomReplyTargetChange(activeRoom.roomId, { mode: "all" })
+                                  }
+                                  className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                    activeRoomReplyTarget?.mode === "all"
+                                      ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                      : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
+                                  }`}
+                                >
+                                  <span>모든 봇</span>
+                                </button>
+                                {activeRoomMembers.map((member) => {
+                                  const isSelected =
+                                    activeRoomReplyTarget?.mode === "bot" &&
+                                    activeRoomReplyTarget.botId === member.botId;
+                                  return (
+                                    <button
+                                      key={member.botId}
+                                      type="button"
+                                      role="menuitemradio"
+                                      aria-checked={isSelected}
+                                      data-testid={`room-reply-option-bot-${member.botId}`}
+                                      onClick={() =>
+                                        handleRoomReplyTargetChange(activeRoom.roomId, {
+                                          mode: "bot",
+                                          botId: member.botId,
+                                        })
+                                      }
+                                      className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                        isSelected
+                                          ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                          : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
+                                      }`}
+                                    >
+                                      <span className="truncate">{member.name}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                        {activeRoom.activeChainStatus === "running" &&
+                        !activeRoomPrompt.trim() &&
+                        activeRoomAttachments.length === 0 &&
+                        onStopRoom ? (
+                          <button
+                            type="button"
+                            data-testid="room-composer-stop-btn"
+                            aria-label="대화 멈추기"
+                            onClick={() => onStopRoom(activeRoom.roomId)}
+                            className="ds-press inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s3,var(--secondary))] text-foreground shadow-[var(--lift-1)] hover:shadow-[var(--lift-2)]"
+                          >
+                            <Square className="size-3 fill-current" />
+                          </button>
+                        ) : (
+                          <button
+                            type="submit"
+                            data-testid="room-composer-submit-btn"
+                            aria-label={activeRoomSendBusy ? "전송 중..." : "보내기"}
+                            disabled={
+                              estopActive ||
+                              activeRoomSendBusy ||
+                              (!activeRoomPrompt.trim() && activeRoomAttachments.length === 0)
+                            }
+                            className="ds-press inline-flex size-8 shrink-0 items-center justify-center rounded-full border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] shadow-[var(--lift-1)] transition-opacity hover:opacity-90 disabled:opacity-40"
+                          >
+                            <ArrowUp className="size-4" />
+                          </button>
+                        )}
+                      </div>
+                    </form>
+                    {resolvedWorkspaceLabel ? (
+                      <div
+                        data-testid="room-workspace-footer"
+                        title={activeRoom.workspacePath ?? resolvedWorkspaceLabel}
+                        className="flex min-w-0 items-center gap-1.5 px-1.5 text-[11px] text-muted-foreground"
+                      >
+                        <span aria-hidden="true" className="shrink-0">
+                          📁
+                        </span>
+                        <span className="min-w-0 truncate font-mono">{resolvedWorkspaceLabel}</span>
+                      </div>
+                    ) : null}
+                  </div>
 
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div
@@ -3499,6 +4622,43 @@ export function BotWorkspace({
 
             {inspectorTab === "permissions" ? (
               <div className="flex flex-col gap-3">
+                <div
+                  data-testid="bot-write-mode-selector"
+                  className={`${AF_SURFACE_WELL} flex flex-col gap-2.5 p-3`}
+                >
+                  <div>
+                    <p className="text-[13px] font-semibold text-foreground">파일 권한</p>
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      이 봇이 작업 폴더의 파일을 직접 수정할 수 있는지 선택합니다.
+                    </p>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 rounded-[10px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-1">
+                    {BOT_WRITE_MODES.map((option) => {
+                      const active = activeBotWriteMode === option.mode;
+                      return (
+                        <button
+                          key={option.mode}
+                          type="button"
+                          data-testid={`bot-write-mode-${option.mode}`}
+                          disabled={estopActive || bootHold}
+                          aria-pressed={active}
+                          onClick={() => handleSelectWriteMode(activeBot.botId, option.mode)}
+                          className={`rounded-[7px] px-2 py-1.5 text-center text-[11px] font-semibold transition-colors ${
+                            active
+                              ? "bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))]"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          {option.title}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[10.5px] leading-[1.4] text-muted-foreground">
+                    {BOT_WRITE_MODES.find((item) => item.mode === activeBotWriteMode)?.description}
+                  </p>
+                </div>
+
                 <div className={`${AF_SURFACE_WELL} flex flex-col gap-2.5 p-3`}>
                   <div>
                     <p className="text-[13px] font-semibold text-foreground">

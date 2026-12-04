@@ -1,12 +1,13 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{FileAttachmentSource, ImageAttachmentSource, MessageAttachment};
 use gpui::{
-    App, Bounds, Context, Div, ElementId, FontWeight, Hsla, MouseButton, Pixels, Point, Rgba,
-    Stateful, Task, TextRun, UnderlineStyle, Window, WrappedLine, div, prelude::*, px, rgb, rgba,
-    size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, Div, ElementId, FontWeight, Hsla, Image,
+    ImageFormat, MouseButton, Pixels, Point, Rgba, Stateful, Task, TextRun, UnderlineStyle,
+    Window, WrappedLine, div, prelude::*, px, rgb, rgba, size,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -16,8 +17,13 @@ use crate::theme::{ThemePalette, radius};
 
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 pub const COMPOSER_MAX_HEIGHT_PX: f32 = 160.0;
-pub const MAX_COMPOSER_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
-pub const MAX_COMPOSER_ATTACHMENTS: usize = 16;
+pub const MAX_COMPOSER_ATTACHMENT_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_COMPOSER_TOTAL_ATTACHMENT_BYTES: u64 = 12 * 1024 * 1024;
+pub const MAX_COMPOSER_ATTACHMENTS: usize = 4;
+const CLIPBOARD_TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+static CLIPBOARD_ATTACHMENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 pub struct CursorBlink {
@@ -111,6 +117,7 @@ impl CursorBlink {
 pub struct ComposerBuffer {
     text: String,
     selected_range: Range<usize>,
+    selection_reversed: bool,
     marked_range: Option<Range<usize>>,
 }
 
@@ -125,6 +132,30 @@ impl ComposerBuffer {
 
     pub fn selected_range(&self) -> Range<usize> {
         self.selected_range.clone()
+    }
+
+    pub fn is_selection_reversed(&self) -> bool {
+        self.selection_reversed && self.selected_range.start < self.selected_range.end
+    }
+
+    pub fn cursor_utf8(&self) -> usize {
+        if self.is_selection_reversed() {
+            floor_char_boundary(&self.text, self.selected_range.start)
+        } else {
+            floor_char_boundary(&self.text, self.selected_range.end)
+        }
+    }
+
+    pub fn anchor_utf8(&self) -> usize {
+        if self.is_selection_reversed() {
+            floor_char_boundary(&self.text, self.selected_range.end)
+        } else {
+            floor_char_boundary(&self.text, self.selected_range.start)
+        }
+    }
+
+    pub fn utf8_to_utf16_offset(&self, utf8_offset: usize) -> usize {
+        offset_to_utf16(&self.text, utf8_offset)
     }
 
     pub fn marked_range(&self) -> Option<Range<usize>> {
@@ -158,6 +189,7 @@ impl ComposerBuffer {
     pub fn unmark_text(&mut self) {
         if let Some(marked) = self.marked_range.take() {
             self.selected_range = marked.end..marked.end;
+            self.selection_reversed = false;
         }
     }
 
@@ -166,6 +198,7 @@ impl ComposerBuffer {
         self.splice_text(range.clone(), new_text);
         let end = range.start + new_text.len();
         self.selected_range = end..end;
+        self.selection_reversed = false;
         self.marked_range = None;
     }
 
@@ -177,6 +210,7 @@ impl ComposerBuffer {
     ) {
         let range = self.resolve_utf8_range(range_utf16);
         self.splice_text(range.clone(), new_text);
+        self.selection_reversed = false;
 
         if new_text.is_empty() {
             self.marked_range = None;
@@ -204,6 +238,7 @@ impl ComposerBuffer {
         self.splice_text(range.clone(), "\n");
         let end = range.start + 1;
         self.selected_range = end..end;
+        self.selection_reversed = false;
     }
 
     pub fn backspace(&mut self) -> bool {
@@ -214,6 +249,7 @@ impl ComposerBuffer {
             let range = self.selected_range.clone();
             self.splice_text(range.clone(), "");
             self.selected_range = range.start..range.start;
+            self.selection_reversed = false;
             return true;
         }
         let cursor = self.selected_range.start;
@@ -223,6 +259,7 @@ impl ComposerBuffer {
         let prev = prev_char_boundary(&self.text, cursor);
         self.splice_text(prev..cursor, "");
         self.selected_range = prev..prev;
+        self.selection_reversed = false;
         true
     }
 
@@ -234,6 +271,7 @@ impl ComposerBuffer {
             let range = self.selected_range.clone();
             self.splice_text(range.clone(), "");
             self.selected_range = range.start..range.start;
+            self.selection_reversed = false;
             return true;
         }
         let cursor = self.selected_range.start;
@@ -243,6 +281,7 @@ impl ComposerBuffer {
         let next = next_char_boundary(&self.text, cursor);
         self.splice_text(cursor..next, "");
         self.selected_range = cursor..cursor;
+        self.selection_reversed = false;
         true
     }
 
@@ -254,6 +293,7 @@ impl ComposerBuffer {
             prev_char_boundary(&self.text, self.selected_range.start)
         };
         self.selected_range = pos..pos;
+        self.selection_reversed = false;
     }
 
     pub fn move_right(&mut self) {
@@ -264,28 +304,174 @@ impl ComposerBuffer {
             next_char_boundary(&self.text, self.selected_range.end)
         };
         self.selected_range = pos..pos;
+        self.selection_reversed = false;
     }
 
     pub fn move_home(&mut self) {
         self.unmark_text();
         self.selected_range = 0..0;
+        self.selection_reversed = false;
     }
 
     pub fn move_end(&mut self) {
         self.unmark_text();
         let end = self.text.len();
         self.selected_range = end..end;
+        self.selection_reversed = false;
     }
 
     pub fn set_cursor_utf8(&mut self, byte_offset: usize) {
+        self.unmark_text();
         let clamped = floor_char_boundary(&self.text, byte_offset);
         self.marked_range = None;
         self.selected_range = clamped..clamped;
+        self.selection_reversed = false;
+    }
+
+    pub fn set_selection_utf8(&mut self, anchor: usize, head: usize) {
+        self.unmark_text();
+        let a = floor_char_boundary(&self.text, anchor);
+        let h = floor_char_boundary(&self.text, head);
+        if h < a {
+            self.selected_range = h..a;
+            self.selection_reversed = true;
+        } else {
+            self.selected_range = a..h;
+            self.selection_reversed = false;
+        }
+    }
+
+    pub fn extend_selection_utf8(&mut self, head: usize) {
+        let anchor = self.anchor_utf8();
+        self.set_selection_utf8(anchor, head);
+    }
+
+    pub fn select_word_at_utf8(&mut self, byte_offset: usize) {
+        self.unmark_text();
+        let range = word_range_at_utf8(&self.text, byte_offset);
+        self.selected_range = range;
+        self.selection_reversed = false;
+    }
+
+    pub fn select_line_at_utf8(&mut self, byte_offset: usize) {
+        self.unmark_text();
+        let range = line_range_at_utf8(&self.text, byte_offset);
+        self.selected_range = range;
+        self.selection_reversed = false;
+    }
+
+    pub fn move_left_with_select(&mut self, select: bool) {
+        if select {
+            self.unmark_text();
+            let next = prev_char_boundary(&self.text, self.cursor_utf8());
+            self.extend_selection_utf8(next);
+        } else {
+            self.move_left();
+        }
+    }
+
+    pub fn move_right_with_select(&mut self, select: bool) {
+        if select {
+            self.unmark_text();
+            let next = next_char_boundary(&self.text, self.cursor_utf8());
+            self.extend_selection_utf8(next);
+        } else {
+            self.move_right();
+        }
+    }
+
+    pub fn move_home_with_select(&mut self, select: bool) {
+        if select {
+            self.unmark_text();
+            self.extend_selection_utf8(0);
+        } else {
+            self.move_home();
+        }
+    }
+
+    pub fn move_end_with_select(&mut self, select: bool) {
+        if select {
+            self.unmark_text();
+            let end = self.text.len();
+            self.extend_selection_utf8(end);
+        } else {
+            self.move_end();
+        }
+    }
+
+    pub fn move_line_start_with_select(&mut self, select: bool) {
+        self.unmark_text();
+        let cur = self.cursor_utf8();
+        let line_start = line_range_at_utf8(&self.text, cur).start;
+        if select {
+            self.extend_selection_utf8(line_start);
+        } else {
+            self.set_cursor_utf8(line_start);
+        }
+    }
+
+    pub fn move_line_end_with_select(&mut self, select: bool) {
+        self.unmark_text();
+        let cur = self.cursor_utf8();
+        let line_end = line_range_at_utf8(&self.text, cur).end;
+        if select {
+            self.extend_selection_utf8(line_end);
+        } else {
+            self.set_cursor_utf8(line_end);
+        }
+    }
+
+    pub fn move_up_with_select(&mut self, select: bool) {
+        self.unmark_text();
+        let cur = self.cursor_utf8();
+        let cur_line = line_range_at_utf8(&self.text, cur);
+        let target = if cur_line.start == 0 {
+            0
+        } else {
+            let col_chars = self.text[cur_line.start..cur].chars().count();
+            let prev_end = cur_line.start - 1;
+            let prev_line = line_range_at_utf8(&self.text, prev_end);
+            nth_char_byte_offset(&self.text, prev_line.start, prev_line.end, col_chars)
+        };
+        if select {
+            self.extend_selection_utf8(target);
+        } else {
+            self.set_cursor_utf8(target);
+        }
+    }
+
+    pub fn move_down_with_select(&mut self, select: bool) {
+        self.unmark_text();
+        let cur = self.cursor_utf8();
+        let cur_line = line_range_at_utf8(&self.text, cur);
+        let target = if cur_line.end >= self.text.len() {
+            self.text.len()
+        } else {
+            let col_chars = self.text[cur_line.start..cur].chars().count();
+            let next_start = (cur_line.end + 1).min(self.text.len());
+            let next_line = line_range_at_utf8(&self.text, next_start);
+            nth_char_byte_offset(&self.text, next_line.start, next_line.end, col_chars)
+        };
+        if select {
+            self.extend_selection_utf8(target);
+        } else {
+            self.set_cursor_utf8(target);
+        }
     }
 
     pub fn select_all(&mut self) {
         self.unmark_text();
         self.selected_range = 0..self.text.len();
+        self.selection_reversed = false;
+    }
+
+    pub fn cut_selected(&mut self) -> Option<String> {
+        if self.is_composing() {
+            return None;
+        }
+        let selected = self.selected_text()?;
+        self.backspace();
+        Some(selected)
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -305,6 +491,7 @@ impl ComposerBuffer {
         }
         let out = std::mem::take(&mut self.text);
         self.selected_range = 0..0;
+        self.selection_reversed = false;
         self.marked_range = None;
         Some(out)
     }
@@ -320,6 +507,7 @@ impl ComposerBuffer {
     pub fn clear(&mut self) {
         self.text.clear();
         self.selected_range = 0..0;
+        self.selection_reversed = false;
         self.marked_range = None;
     }
 
@@ -328,6 +516,7 @@ impl ComposerBuffer {
             self.text = draft.to_string();
             let end = self.text.len();
             self.selected_range = end..end;
+            self.selection_reversed = false;
             self.marked_range = None;
         }
     }
@@ -394,6 +583,251 @@ fn next_char_boundary(s: &str, offset: usize) -> usize {
         return s.len();
     }
     clamped + s[clamped..].chars().next().map(|c| c.len_utf8()).unwrap_or(0)
+}
+
+fn nth_char_byte_offset(text: &str, line_start: usize, line_end: usize, col_chars: usize) -> usize {
+    let slice = &text[line_start..line_end];
+    for (idx, (byte_ix, _)) in slice.char_indices().enumerate() {
+        if idx == col_chars {
+            return line_start + byte_ix;
+        }
+    }
+    line_end
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerCharClass {
+    Word,
+    Space,
+    Punct,
+}
+
+fn classify_composer_char(ch: char) -> ComposerCharClass {
+    if ch.is_alphanumeric() || ch == '_' {
+        ComposerCharClass::Word
+    } else if ch.is_whitespace() {
+        ComposerCharClass::Space
+    } else {
+        ComposerCharClass::Punct
+    }
+}
+
+pub fn word_range_at_utf8(text: &str, byte_offset: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let mut pos = floor_char_boundary(text, byte_offset);
+    if pos >= text.len() {
+        pos = prev_char_boundary(text, text.len());
+    }
+    if text[pos..].starts_with('\n') {
+        if pos == 0 {
+            return 0..0;
+        }
+        let prev = prev_char_boundary(text, pos);
+        if text[prev..].starts_with('\n') {
+            return pos..pos;
+        }
+        pos = prev;
+    }
+    let Some(pivot) = text[pos..].chars().next() else {
+        return pos..pos;
+    };
+    if pivot == '\n' {
+        return pos..pos;
+    }
+    let class = classify_composer_char(pivot);
+    let mut start = pos;
+    for (ix, ch) in text[..pos].char_indices().rev() {
+        if classify_composer_char(ch) != class || ch == '\n' {
+            break;
+        }
+        start = ix;
+    }
+    let mut end = pos + pivot.len_utf8();
+    for (rel, ch) in text[end..].char_indices() {
+        if classify_composer_char(ch) != class || ch == '\n' {
+            break;
+        }
+        end = pos + pivot.len_utf8() + rel + ch.len_utf8();
+    }
+    start..end
+}
+
+pub fn line_range_at_utf8(text: &str, byte_offset: usize) -> Range<usize> {
+    if text.is_empty() {
+        return 0..0;
+    }
+    let pos = floor_char_boundary(text, byte_offset);
+    let start = text[..pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let end = text[pos..]
+        .find('\n')
+        .map(|rel| pos + rel)
+        .unwrap_or(text.len());
+    start..end
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerDragMode {
+    Char,
+    Word(Range<usize>),
+    Line(Range<usize>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ComposerDragState {
+    pub active: bool,
+    pub anchor: usize,
+    pub mode: Option<ComposerDragMode>,
+}
+
+impl ComposerDragState {
+    pub fn begin_click(
+        &mut self,
+        buffer: &mut ComposerBuffer,
+        byte_offset: usize,
+        click_count: usize,
+        shift_held: bool,
+    ) {
+        let clamped = floor_char_boundary(buffer.text(), byte_offset);
+        self.active = true;
+        match click_count {
+            c if c >= 3 => {
+                buffer.select_line_at_utf8(clamped);
+                let range = buffer.selected_range();
+                self.anchor = range.start;
+                self.mode = Some(ComposerDragMode::Line(range));
+            }
+            2 => {
+                buffer.select_word_at_utf8(clamped);
+                let range = buffer.selected_range();
+                self.anchor = range.start;
+                self.mode = Some(ComposerDragMode::Word(range));
+            }
+            _ if shift_held => {
+                self.anchor = buffer.anchor_utf8();
+                buffer.extend_selection_utf8(clamped);
+                self.mode = Some(ComposerDragMode::Char);
+            }
+            _ => {
+                buffer.set_cursor_utf8(clamped);
+                self.anchor = clamped;
+                self.mode = Some(ComposerDragMode::Char);
+            }
+        }
+    }
+
+    pub fn update_drag(&mut self, buffer: &mut ComposerBuffer, byte_offset: usize) -> bool {
+        if !self.active {
+            return false;
+        }
+        let text = buffer.text();
+        let clamped = floor_char_boundary(text, byte_offset);
+        match self.mode.clone().unwrap_or(ComposerDragMode::Char) {
+            ComposerDragMode::Char => {
+                buffer.set_selection_utf8(self.anchor, clamped);
+            }
+            ComposerDragMode::Word(base) => {
+                let target = word_range_at_utf8(text, clamped);
+                if clamped < base.start {
+                    buffer.set_selection_utf8(base.end, target.start);
+                } else {
+                    buffer.set_selection_utf8(base.start, target.end);
+                }
+            }
+            ComposerDragMode::Line(base) => {
+                let target = line_range_at_utf8(text, clamped);
+                if clamped < base.start {
+                    buffer.set_selection_utf8(base.end, target.start);
+                } else {
+                    buffer.set_selection_utf8(base.start, target.end);
+                }
+            }
+        }
+        true
+    }
+
+    pub fn end_drag(&mut self) -> bool {
+        let was_active = self.active;
+        self.active = false;
+        self.mode = None;
+        was_active
+    }
+}
+
+pub fn hit_test_wrapped_lines(
+    text: &str,
+    lines: &[WrappedLine],
+    origin_x: Pixels,
+    start_y: Pixels,
+    line_height: Pixels,
+    position: Point<Pixels>,
+) -> usize {
+    if text.is_empty() || lines.is_empty() {
+        return 0;
+    }
+    if position.y < start_y {
+        if position.x <= origin_x {
+            return 0;
+        }
+        if let Some((first_seg, first_line)) = text.split('\n').zip(lines.iter()).next() {
+            let rel_x = (position.x - origin_x).max(px(0.0));
+            let local = first_line
+                .closest_index_for_position(gpui::point(rel_x, px(0.0)), line_height)
+                .unwrap_or_else(|ix| ix);
+            return floor_char_boundary(text, local.min(first_seg.len()));
+        }
+        return 0;
+    }
+    let mut byte_offset = 0usize;
+    let mut y = start_y;
+    for (segment, line) in text.split('\n').zip(lines.iter()) {
+        let height = line.size(line_height).height.max(line_height);
+        if position.y < y + height {
+            let rel_x = (position.x - origin_x).max(px(0.0));
+            let rel_y = (position.y - y).clamp(px(0.0), (height - px(1.0)).max(px(0.0)));
+            let local = line
+                .closest_index_for_position(gpui::point(rel_x, rel_y), line_height)
+                .unwrap_or_else(|ix| ix);
+            return floor_char_boundary(text, (byte_offset + local.min(segment.len())).min(text.len()));
+        }
+        y += height;
+        byte_offset += segment.len() + 1;
+    }
+    text.len()
+}
+
+pub fn visual_vertical_move_utf8(
+    text: &str,
+    cursor_utf8: usize,
+    lines: &[WrappedLine],
+    origin_x: Pixels,
+    start_y: Pixels,
+    line_height: Pixels,
+    delta_rows: i32,
+) -> Option<usize> {
+    if text.is_empty() || lines.is_empty() {
+        return None;
+    }
+    let caret = compute_wrapped_caret(
+        text,
+        cursor_utf8,
+        lines,
+        gpui::point(origin_x, start_y),
+        line_height,
+    );
+    if delta_rows < 0 && caret.y <= start_y + px(1.0) {
+        return Some(0);
+    }
+    let target_y = caret.y + line_height * (delta_rows as f32) + line_height * 0.5;
+    Some(hit_test_wrapped_lines(
+        text,
+        lines,
+        origin_x,
+        start_y,
+        line_height,
+        gpui::point(caret.x, target_y),
+    ))
 }
 
 pub fn build_composer_text_runs(
@@ -720,8 +1154,11 @@ impl ComposerAttachment {
             return Err(format!("폴더는 첨부할 수 없습니다: {name}"));
         }
         let size_bytes = meta.len();
+        if size_bytes == 0 {
+            return Err(format!("빈 파일은 첨부할 수 없습니다: {name}"));
+        }
         if size_bytes > MAX_COMPOSER_ATTACHMENT_BYTES {
-            return Err(format!("20MB 이하 파일만 첨부할 수 있습니다: {name}"));
+            return Err(format!("8MB 이하 파일만 첨부할 수 있습니다: {name}"));
         }
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let (kind, media_type) = detect_attachment_kind_and_mime(&canonical);
@@ -741,28 +1178,344 @@ pub fn detect_attachment_kind_and_mime(path: &Path) -> (ComposerAttachmentKind, 
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+    if ext.is_empty()
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("dockerfile"))
+    {
+        return (ComposerAttachmentKind::File, "text/plain");
+    }
     match ext.as_str() {
         "png" => (ComposerAttachmentKind::Image, "image/png"),
         "jpg" | "jpeg" => (ComposerAttachmentKind::Image, "image/jpeg"),
         "gif" => (ComposerAttachmentKind::Image, "image/gif"),
         "webp" => (ComposerAttachmentKind::Image, "image/webp"),
+        "heic" | "heif" => (ComposerAttachmentKind::Image, "image/heic"),
+        "tif" | "tiff" => (ComposerAttachmentKind::Image, "image/tiff"),
+        "bmp" => (ComposerAttachmentKind::Image, "image/bmp"),
+        "mp4" => (ComposerAttachmentKind::File, "video/mp4"),
+        "mov" => (ComposerAttachmentKind::File, "video/quicktime"),
+        "webm" => (ComposerAttachmentKind::File, "video/webm"),
+        "mp3" => (ComposerAttachmentKind::File, "audio/mpeg"),
+        "wav" => (ComposerAttachmentKind::File, "audio/wav"),
+        "m4a" => (ComposerAttachmentKind::File, "audio/mp4"),
+        "ogg" => (ComposerAttachmentKind::File, "audio/ogg"),
+        "flac" => (ComposerAttachmentKind::File, "audio/flac"),
+        "aac" => (ComposerAttachmentKind::File, "audio/aac"),
         "svg" => (ComposerAttachmentKind::File, "image/svg+xml"),
         "pdf" => (ComposerAttachmentKind::File, "application/pdf"),
-        "txt" | "log" => (ComposerAttachmentKind::File, "text/plain"),
+        "docx" => (
+            ComposerAttachmentKind::File,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        "xlsx" => (
+            ComposerAttachmentKind::File,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+        "pptx" => (
+            ComposerAttachmentKind::File,
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ),
+        "rtf" => (ComposerAttachmentKind::File, "application/rtf"),
+        "zip" => (ComposerAttachmentKind::File, "application/zip"),
+        "txt" | "log" | "ini" | "jsonl" | "dockerfile" => {
+            (ComposerAttachmentKind::File, "text/plain")
+        }
         "md" | "markdown" => (ComposerAttachmentKind::File, "text/markdown"),
         "json" => (ComposerAttachmentKind::File, "application/json"),
         "csv" => (ComposerAttachmentKind::File, "text/csv"),
+        "tsv" => (ComposerAttachmentKind::File, "text/tab-separated-values"),
         "html" | "htm" => (ComposerAttachmentKind::File, "text/html"),
         "css" => (ComposerAttachmentKind::File, "text/css"),
-        "js" | "mjs" | "cjs" => (ComposerAttachmentKind::File, "text/javascript"),
+        "js" | "jsx" | "mjs" | "cjs" => (ComposerAttachmentKind::File, "text/javascript"),
         "ts" | "tsx" => (ComposerAttachmentKind::File, "text/typescript"),
         "rs" => (ComposerAttachmentKind::File, "text/x-rust"),
         "py" => (ComposerAttachmentKind::File, "text/x-python"),
+        "go" => (ComposerAttachmentKind::File, "text/x-go"),
+        "java" => (ComposerAttachmentKind::File, "text/x-java"),
+        "kt" | "kts" => (ComposerAttachmentKind::File, "text/x-kotlin"),
+        "swift" => (ComposerAttachmentKind::File, "text/x-swift"),
+        "c" | "h" => (ComposerAttachmentKind::File, "text/x-c"),
+        "cc" | "cpp" | "hpp" => (ComposerAttachmentKind::File, "text/x-c++"),
+        "cs" => (ComposerAttachmentKind::File, "text/x-csharp"),
+        "rb" => (ComposerAttachmentKind::File, "text/x-ruby"),
+        "php" => (ComposerAttachmentKind::File, "text/x-php"),
+        "sh" | "zsh" | "bash" => (ComposerAttachmentKind::File, "text/x-shellscript"),
+        "sql" => (ComposerAttachmentKind::File, "text/x-sql"),
+        "diff" | "patch" => (ComposerAttachmentKind::File, "text/x-diff"),
+        "proto" => (ComposerAttachmentKind::File, "text/x-protobuf"),
+        "graphql" => (ComposerAttachmentKind::File, "text/x-graphql"),
+        "gradle" => (ComposerAttachmentKind::File, "text/x-gradle"),
         "xml" => (ComposerAttachmentKind::File, "application/xml"),
         "yaml" | "yml" => (ComposerAttachmentKind::File, "application/yaml"),
-        "zip" => (ComposerAttachmentKind::File, "application/zip"),
+        "toml" => (ComposerAttachmentKind::File, "application/toml"),
         _ => (ComposerAttachmentKind::File, "application/octet-stream"),
     }
+}
+
+pub fn clipboard_item_images(item: &ClipboardItem) -> Vec<Image> {
+    item.entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::Image(img) => Some(img.clone()),
+            ClipboardEntry::String(_) => None,
+        })
+        .collect()
+}
+
+fn clipboard_image_format_meta(format: ImageFormat) -> (&'static str, &'static str, ComposerAttachmentKind) {
+    match format {
+        ImageFormat::Png => ("png", "image/png", ComposerAttachmentKind::Image),
+        ImageFormat::Jpeg => ("jpg", "image/jpeg", ComposerAttachmentKind::Image),
+        ImageFormat::Webp => ("webp", "image/webp", ComposerAttachmentKind::Image),
+        ImageFormat::Gif => ("gif", "image/gif", ComposerAttachmentKind::Image),
+        ImageFormat::Bmp => ("bmp", "image/bmp", ComposerAttachmentKind::Image),
+        ImageFormat::Tiff => ("tiff", "image/tiff", ComposerAttachmentKind::Image),
+        ImageFormat::Svg => ("svg", "image/svg+xml", ComposerAttachmentKind::File),
+    }
+}
+
+pub fn clipboard_attachments_dir() -> PathBuf {
+    std::env::temp_dir().join("agentflow-desk-clipboard")
+}
+
+fn is_clipboard_temp_file_in_dir(path: &Path, dir: &Path) -> bool {
+    let is_clipboard_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("clipboard-"));
+    if !is_clipboard_name {
+        return false;
+    }
+    if path.starts_with(dir) {
+        return true;
+    }
+    match (std::fs::canonicalize(dir), path.parent().and_then(|p| std::fs::canonicalize(p).ok())) {
+        (Ok(canon_dir), Some(canon_parent)) => canon_parent == canon_dir,
+        _ => false,
+    }
+}
+
+pub fn cleanup_clipboard_temp_attachment(path: &Path) {
+    let dir = clipboard_attachments_dir();
+    if is_clipboard_temp_file_in_dir(path, &dir) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+pub fn cleanup_clipboard_temp_attachments(attachments: &[ComposerAttachment]) {
+    for att in attachments {
+        cleanup_clipboard_temp_attachment(&att.path);
+    }
+}
+
+pub fn prune_stale_clipboard_temp_files(dir: &Path, max_age: Duration) {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_clipboard_file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("clipboard-"));
+        if !is_clipboard_file {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        if let Ok(modified) = meta.modified()
+            && now.duration_since(modified).unwrap_or_default() >= max_age
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn ensure_secure_clipboard_dir(dir: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err("클립보드 이미지 저장 경로가 안전하지 않습니다.".to_string());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("클립보드 이미지 저장 폴더를 만들지 못했습니다: {e}"))?;
+        }
+        Err(err) => {
+            return Err(format!("클립보드 이미지 저장 폴더를 확인하지 못했습니다: {err}"));
+        }
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("클립보드 이미지 저장 폴더를 확인하지 못했습니다: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err("클립보드 이미지 저장 경로가 안전하지 않습니다.".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("클립보드 이미지 저장 폴더 권한을 설정하지 못했습니다: {e}"))?;
+    }
+    Ok(())
+}
+
+fn write_secure_clipboard_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("클립보드 이미지를 저장하지 못했습니다: {e}"))?;
+    std::io::Write::write_all(&mut file, bytes)
+        .map_err(|e| format!("클립보드 이미지를 저장하지 못했습니다: {e}"))?;
+    Ok(())
+}
+
+fn convert_clipboard_image_to_png_if_needed(
+    dir: &Path,
+    stamp_ms: u128,
+    seq: u64,
+    format: ImageFormat,
+    bytes: &[u8],
+) -> Option<Vec<u8>> {
+    if !matches!(format, ImageFormat::Tiff | ImageFormat::Bmp) {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let src_ext = match format {
+            ImageFormat::Tiff => "tiff",
+            ImageFormat::Bmp => "bmp",
+            _ => return None,
+        };
+        let src_path = dir.join(format!(".convert-{stamp_ms}-{seq}.{src_ext}"));
+        let dst_path = dir.join(format!(".convert-{stamp_ms}-{seq}.png"));
+        if write_secure_clipboard_file(&src_path, bytes).is_err() {
+            let _ = std::fs::remove_file(&src_path);
+            return None;
+        }
+        let output = std::process::Command::new("sips")
+            .args(["-s", "format", "png"])
+            .arg(&src_path)
+            .arg("--out")
+            .arg(&dst_path)
+            .output();
+        let converted = match output {
+            Ok(out)
+                if out.status.success()
+                    && std::fs::symlink_metadata(&dst_path)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file()) =>
+            {
+                std::fs::read(&dst_path)
+                    .ok()
+                    .filter(|png| png.starts_with(&PNG_MAGIC))
+            }
+            _ => None,
+        };
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
+        converted
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dir, stamp_ms, seq, bytes);
+        None
+    }
+}
+
+pub fn add_composer_clipboard_images(
+    existing: &mut Vec<ComposerAttachment>,
+    images: &[Image],
+) -> (usize, Vec<String>) {
+    let dir = clipboard_attachments_dir();
+    add_composer_clipboard_images_in_dir(existing, images, &dir)
+}
+
+pub fn add_composer_clipboard_images_in_dir(
+    existing: &mut Vec<ComposerAttachment>,
+    images: &[Image],
+    dir: &Path,
+) -> (usize, Vec<String>) {
+    prune_stale_clipboard_temp_files(dir, CLIPBOARD_TEMP_MAX_AGE);
+    let mut added = 0usize;
+    let mut errors = Vec::new();
+    let mut current_total: u64 = existing.iter().map(|item| item.size_bytes).sum();
+    for image in images {
+        if existing.len() >= MAX_COMPOSER_ATTACHMENTS {
+            errors.push(format!(
+                "최대 {MAX_COMPOSER_ATTACHMENTS}개까지 첨부할 수 있습니다."
+            ));
+            break;
+        }
+        if image.bytes.is_empty() {
+            errors.push("빈 파일은 첨부할 수 없습니다.".to_string());
+            continue;
+        }
+        if let Err(err) = ensure_secure_clipboard_dir(dir) {
+            errors.push(err);
+            continue;
+        }
+        let seq = CLIPBOARD_ATTACHMENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let (effective_format, payload_bytes) = match convert_clipboard_image_to_png_if_needed(
+            dir,
+            stamp_ms,
+            seq,
+            image.format,
+            &image.bytes,
+        ) {
+            Some(png_bytes) => (ImageFormat::Png, png_bytes),
+            None => (image.format, image.bytes.clone()),
+        };
+        let size_bytes = payload_bytes.len() as u64;
+        if size_bytes > MAX_COMPOSER_ATTACHMENT_BYTES {
+            errors.push("8MB 이하 이미지만 첨부할 수 있습니다.".to_string());
+            continue;
+        }
+        if current_total.saturating_add(size_bytes) > MAX_COMPOSER_TOTAL_ATTACHMENT_BYTES {
+            errors.push("첨부 파일 합계는 12MB 이하만 가능합니다.".to_string());
+            continue;
+        }
+        let (ext, media_type, kind) = clipboard_image_format_meta(effective_format);
+        let name = format!("clipboard-{seq}.{ext}");
+        let file_path = dir.join(format!("clipboard-{stamp_ms}-{seq}.{ext}"));
+        if let Err(err) = write_secure_clipboard_file(&file_path, &payload_bytes) {
+            errors.push(err);
+            continue;
+        }
+        let canonical = std::fs::canonicalize(&file_path).unwrap_or(file_path);
+        existing.push(ComposerAttachment {
+            path: canonical,
+            name,
+            size_bytes,
+            kind,
+            media_type: media_type.to_string(),
+        });
+        current_total = current_total.saturating_add(size_bytes);
+        added += 1;
+    }
+    (added, errors)
 }
 
 pub fn add_composer_attachments(
@@ -771,6 +1524,7 @@ pub fn add_composer_attachments(
 ) -> (usize, Vec<String>) {
     let mut added = 0usize;
     let mut errors = Vec::new();
+    let mut current_total: u64 = existing.iter().map(|item| item.size_bytes).sum();
     for path in paths {
         if existing.len() >= MAX_COMPOSER_ATTACHMENTS {
             errors.push(format!(
@@ -780,10 +1534,19 @@ pub fn add_composer_attachments(
         }
         match ComposerAttachment::from_path(path) {
             Ok(att) => {
-                if !existing.iter().any(|item| item.path == att.path) {
-                    existing.push(att);
-                    added += 1;
+                if existing.iter().any(|item| item.path == att.path) {
+                    continue;
                 }
+                if current_total.saturating_add(att.size_bytes) > MAX_COMPOSER_TOTAL_ATTACHMENT_BYTES {
+                    errors.push(format!(
+                        "첨부 파일 합계는 12MB 이하만 가능합니다: {}",
+                        att.name
+                    ));
+                    continue;
+                }
+                current_total = current_total.saturating_add(att.size_bytes);
+                existing.push(att);
+                added += 1;
             }
             Err(err) => errors.push(err),
         }
@@ -794,7 +1557,11 @@ pub fn add_composer_attachments(
 pub fn remove_composer_attachment(existing: &mut Vec<ComposerAttachment>, path: &Path) -> bool {
     let before = existing.len();
     existing.retain(|item| item.path != path);
-    existing.len() != before
+    let removed = existing.len() != before;
+    if removed {
+        cleanup_clipboard_temp_attachment(path);
+    }
+    removed
 }
 
 pub fn format_attachment_size(bytes: u64) -> String {
@@ -807,21 +1574,38 @@ pub fn format_attachment_size(bytes: u64) -> String {
     }
 }
 
-pub fn truncate_attachment_name(name: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= max_chars || max_chars < 6 {
+fn display_width(text: &str) -> usize {
+    text.chars().map(|ch| ch.width().unwrap_or(1)).sum()
+}
+
+fn take_by_display_width(text: &str, max_width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(1);
+        if used + w > max_width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+pub fn truncate_attachment_name(name: &str, max_width: usize) -> String {
+    if display_width(name) <= max_width || max_width < 6 {
         return name.to_string();
     }
     if let Some(dot) = name.rfind('.') {
         let ext = &name[dot..];
-        let ext_len = ext.chars().count();
-        if ext_len > 1 && ext_len <= 8 && max_chars > ext_len + 3 {
-            let keep = max_chars - ext_len - 1;
-            let prefix: String = chars.iter().take(keep).collect();
+        let ext_w = display_width(ext);
+        if ext_w > 1 && ext_w <= 8 && max_width > ext_w + 3 {
+            let keep_w = max_width - ext_w - 1;
+            let prefix = take_by_display_width(&name[..dot], keep_w);
             return format!("{prefix}…{ext}");
         }
     }
-    let prefix: String = chars.iter().take(max_chars - 1).collect();
+    let prefix = take_by_display_width(name, max_width - 1);
     format!("{prefix}…")
 }
 
@@ -853,12 +1637,26 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 pub fn build_protocol_attachments(
     attachments: &[ComposerAttachment],
 ) -> Result<Vec<MessageAttachment>, String> {
+    if attachments.len() > MAX_COMPOSER_ATTACHMENTS {
+        return Err(format!(
+            "최대 {MAX_COMPOSER_ATTACHMENTS}개까지 첨부할 수 있습니다."
+        ));
+    }
     let mut out = Vec::with_capacity(attachments.len());
+    let mut total_bytes = 0u64;
     for att in attachments {
         let bytes = std::fs::read(&att.path)
             .map_err(|err| format!("첨부 파일을 읽지 못했습니다 ({}): {err}", att.name))?;
-        if bytes.len() as u64 > MAX_COMPOSER_ATTACHMENT_BYTES {
-            return Err(format!("20MB 이하 파일만 첨부할 수 있습니다: {}", att.name));
+        let len = bytes.len() as u64;
+        if len == 0 {
+            return Err(format!("빈 파일은 첨부할 수 없습니다: {}", att.name));
+        }
+        if len > MAX_COMPOSER_ATTACHMENT_BYTES {
+            return Err(format!("8MB 이하 파일만 첨부할 수 있습니다: {}", att.name));
+        }
+        total_bytes = total_bytes.saturating_add(len);
+        if total_bytes > MAX_COMPOSER_TOTAL_ATTACHMENT_BYTES {
+            return Err("첨부 파일 합계는 12MB 이하만 가능합니다.".to_string());
         }
         let encoded = encode_base64(&bytes);
         match att.kind {
@@ -907,6 +1705,82 @@ pub fn compose_prompt_with_attachments(
     }
 }
 
+fn attachment_chip_badge_label(att: &ComposerAttachment) -> Option<&'static str> {
+    if att.kind == ComposerAttachmentKind::Image {
+        return Some("IMG");
+    }
+    let mime = att.media_type.as_str();
+    if mime.starts_with("video/") {
+        return Some("VID");
+    }
+    if mime.starts_with("audio/") {
+        return Some("AUD");
+    }
+    if mime == "application/zip" {
+        return Some("ZIP");
+    }
+    if mime == "application/pdf"
+        || mime == "application/rtf"
+        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
+    {
+        return Some("DOC");
+    }
+    let ext = Path::new(&att.name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "kts"
+            | "swift"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "php"
+            | "sh"
+            | "zsh"
+            | "bash"
+            | "sql"
+            | "diff"
+            | "patch"
+            | "proto"
+            | "graphql"
+            | "gradle"
+            | "html"
+            | "htm"
+            | "css"
+            | "xml"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "json"
+            | "jsonl"
+            | "dockerfile"
+    ) || att.name.eq_ignore_ascii_case("dockerfile")
+    {
+        return Some("CODE");
+    }
+    if mime.starts_with("text/") {
+        return Some("TXT");
+    }
+    None
+}
+
 pub fn render_attachment_chips(
     id_prefix: &'static str,
     attachments: &[ComposerAttachment],
@@ -930,19 +1804,28 @@ pub fn render_attachment_chips(
     for (idx, att) in attachments.iter().enumerate() {
         let remove_path = att.path.clone();
         let remove_cb = on_remove.clone();
-        let is_image = att.kind == ComposerAttachmentKind::Image;
-        let kind_badge = if is_image {
+        let kind_badge = if let Some(badge_label) = attachment_chip_badge_label(att) {
+            let accent = match badge_label {
+                "IMG" => palette.ember,
+                "VID" | "AUD" => palette.running,
+                "DOC" => palette.merged,
+                "ZIP" => palette.needs,
+                "CODE" => palette.done,
+                _ => palette.fg3,
+            };
             div()
+                .flex_shrink_0()
                 .px(px(5.0))
                 .py(px(1.5))
                 .rounded(px(radius::XS))
-                .bg(palette.tint_bg(palette.ember))
+                .bg(palette.tint_bg(accent))
                 .text_size(px(9.5))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(palette.ember))
-                .child("IMG")
+                .text_color(rgb(accent))
+                .child(badge_label)
         } else {
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -956,6 +1839,7 @@ pub fn render_attachment_chips(
         let mut pill = div()
             .id((id_prefix, idx))
             .max_w(px(260.0))
+            .overflow_hidden()
             .px(px(8.0))
             .py(px(4.5))
             .rounded(px(radius::MD))
@@ -968,6 +1852,7 @@ pub fn render_attachment_chips(
             .child(kind_badge)
             .child(
                 div()
+                    .overflow_hidden()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
@@ -976,6 +1861,7 @@ pub fn render_attachment_chips(
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(px(10.0))
                     .text_color(rgb(palette.fg4))
@@ -987,6 +1873,7 @@ pub fn render_attachment_chips(
             pill = pill.child(
                 div()
                     .id(ElementId::Name(format!("{id_prefix}-rm-{idx}").into()))
+                    .flex_shrink_0()
                     .size(px(18.0))
                     .rounded(px(radius::XS))
                     .hover(|s| s.bg(rgb(palette.s3)))
@@ -1250,7 +2137,11 @@ mod tests {
         assert_eq!(truncate_attachment_name("short.png", 20), "short.png");
         let truncated = truncate_attachment_name("very-long-screenshot-filename-2026.png", 18);
         assert!(truncated.ends_with(".png"));
-        assert!(truncated.chars().count() <= 18);
+        assert!(display_width(&truncated) <= 18);
+
+        let ko_truncated = truncate_attachment_name("스크린샷 2026-12-04 오후 10.16.03.png", 26);
+        assert!(ko_truncated.ends_with(".png"));
+        assert!(display_width(&ko_truncated) <= 26);
     }
 
     #[test]
@@ -1271,5 +2162,379 @@ mod tests {
         assert_eq!(buf.selected_range(), 3..3);
         buf.set_cursor_utf8(999);
         assert_eq!(buf.selected_range(), 6..6);
+    }
+
+    #[test]
+    fn clipboard_images_and_attachment_limits_match_server_contract() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentflow-composer-clipboard-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        assert_eq!(
+            detect_attachment_kind_and_mime(Path::new("photo.HEIC")),
+            (ComposerAttachmentKind::Image, "image/heic")
+        );
+        assert_eq!(
+            detect_attachment_kind_and_mime(Path::new("scan.tiff")),
+            (ComposerAttachmentKind::Image, "image/tiff")
+        );
+        assert_eq!(
+            detect_attachment_kind_and_mime(Path::new("bitmap.bmp")),
+            (ComposerAttachmentKind::Image, "image/bmp")
+        );
+        assert_eq!(
+            detect_attachment_kind_and_mime(Path::new("demo.MP4")),
+            (ComposerAttachmentKind::File, "video/mp4")
+        );
+        assert_eq!(
+            detect_attachment_kind_and_mime(Path::new("screen.mov")),
+            (ComposerAttachmentKind::File, "video/quicktime")
+        );
+        assert_eq!(
+            detect_attachment_kind_and_mime(Path::new("clip.webm")),
+            (ComposerAttachmentKind::File, "video/webm")
+        );
+        for (name, expected_mime, expected_badge) in [
+            ("voice.mp3", "audio/mpeg", Some("AUD")),
+            ("sound.wav", "audio/wav", Some("AUD")),
+            ("memo.m4a", "audio/mp4", Some("AUD")),
+            ("track.ogg", "audio/ogg", Some("AUD")),
+            ("lossless.flac", "audio/flac", Some("AUD")),
+            ("clip.aac", "audio/aac", Some("AUD")),
+            (
+                "spec.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                Some("DOC"),
+            ),
+            (
+                "budget.xlsx",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                Some("DOC"),
+            ),
+            (
+                "deck.pptx",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                Some("DOC"),
+            ),
+            ("note.rtf", "application/rtf", Some("DOC")),
+            ("archive.zip", "application/zip", Some("ZIP")),
+            ("data.tsv", "text/tab-separated-values", Some("TXT")),
+            ("events.jsonl", "text/plain", Some("CODE")),
+            ("Cargo.toml", "application/toml", Some("CODE")),
+            ("config.ini", "text/plain", Some("TXT")),
+            ("schema.sql", "text/x-sql", Some("CODE")),
+            ("fix.diff", "text/x-diff", Some("CODE")),
+            ("fix.patch", "text/x-diff", Some("CODE")),
+            ("main.go", "text/x-go", Some("CODE")),
+            ("App.java", "text/x-java", Some("CODE")),
+            ("Main.kt", "text/x-kotlin", Some("CODE")),
+            ("build.gradle.kts", "text/x-kotlin", Some("CODE")),
+            ("View.swift", "text/x-swift", Some("CODE")),
+            ("lib.c", "text/x-c", Some("CODE")),
+            ("lib.cc", "text/x-c++", Some("CODE")),
+            ("lib.cpp", "text/x-c++", Some("CODE")),
+            ("lib.h", "text/x-c", Some("CODE")),
+            ("lib.hpp", "text/x-c++", Some("CODE")),
+            ("Program.cs", "text/x-csharp", Some("CODE")),
+            ("script.rb", "text/x-ruby", Some("CODE")),
+            ("index.php", "text/x-php", Some("CODE")),
+            ("run.sh", "text/x-shellscript", Some("CODE")),
+            ("run.zsh", "text/x-shellscript", Some("CODE")),
+            ("run.bash", "text/x-shellscript", Some("CODE")),
+            ("service.proto", "text/x-protobuf", Some("CODE")),
+            ("api.graphql", "text/x-graphql", Some("CODE")),
+            ("settings.gradle", "text/x-gradle", Some("CODE")),
+            ("mod.mjs", "text/javascript", Some("CODE")),
+            ("mod.cjs", "text/javascript", Some("CODE")),
+            ("App.jsx", "text/javascript", Some("CODE")),
+            ("Dockerfile", "text/plain", Some("CODE")),
+        ] {
+            let (kind, mime) = detect_attachment_kind_and_mime(Path::new(name));
+            assert_eq!(kind, ComposerAttachmentKind::File, "kind for {name}");
+            assert_eq!(mime, expected_mime, "mime for {name}");
+            let sample_att = ComposerAttachment {
+                path: PathBuf::from(name),
+                name: name.to_string(),
+                size_bytes: 16,
+                kind,
+                media_type: mime.to_string(),
+            };
+            assert_eq!(
+                attachment_chip_badge_label(&sample_att),
+                expected_badge,
+                "badge for {name}"
+            );
+        }
+
+        let mp4_path = dir.join("demo.mp4");
+        let mp4_bytes = [0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p', b'm', b'p', b'4', b'2'];
+        std::fs::write(&mp4_path, mp4_bytes).unwrap();
+        let mut mp4_pending = Vec::new();
+        let (added_mp4, errs_mp4) = add_composer_attachments(&mut mp4_pending, &[mp4_path]);
+        assert_eq!(added_mp4, 1);
+        assert!(errs_mp4.is_empty());
+        assert_eq!(mp4_pending[0].kind, ComposerAttachmentKind::File);
+        assert_eq!(mp4_pending[0].media_type, "video/mp4");
+        let mp4_wire = build_protocol_attachments(&mp4_pending).unwrap();
+        let mp4_json = serde_json::to_value(&mp4_wire[0]).unwrap();
+        assert_eq!(mp4_json["type"], "file");
+        assert_eq!(mp4_json["mediaType"], "video/mp4");
+        assert_eq!(mp4_json["source"]["data"], encode_base64(&mp4_bytes));
+
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+        let clip_img = Image::from_bytes(ImageFormat::Png, png_bytes.clone());
+        let clip_item = ClipboardItem::new_image(&clip_img);
+        let extracted = clipboard_item_images(&clip_item);
+        assert_eq!(extracted.len(), 1);
+
+        let mut pending = Vec::new();
+        let (added, errs) = add_composer_clipboard_images_in_dir(&mut pending, &extracted, &dir);
+        assert_eq!(added, 1);
+        assert!(errs.is_empty());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, ComposerAttachmentKind::Image);
+        assert_eq!(pending[0].media_type, "image/png");
+        assert!(pending[0].path.starts_with(std::fs::canonicalize(&dir).unwrap()));
+
+        let wire = build_protocol_attachments(&pending).unwrap();
+        assert_eq!(wire.len(), 1);
+        let wire_json = serde_json::to_value(&wire[0]).unwrap();
+        assert_eq!(wire_json["type"], "image");
+        assert_eq!(wire_json["mediaType"], "image/png");
+        assert_eq!(wire_json["source"]["data"], encode_base64(&png_bytes));
+
+        let too_big_img = Image::from_bytes(
+            ImageFormat::Png,
+            vec![0x89; (MAX_COMPOSER_ATTACHMENT_BYTES + 1) as usize],
+        );
+        let (added_big, errs_big) =
+            add_composer_clipboard_images_in_dir(&mut pending, &[too_big_img], &dir);
+        assert_eq!(added_big, 0);
+        assert_eq!(errs_big.len(), 1);
+        assert!(errs_big[0].contains("8MB"));
+
+        let five_mb_a = dir.join("five-a.png");
+        let five_mb_b = dir.join("five-b.png");
+        let five_mb_c = dir.join("five-c.png");
+        let five_mb_payload = vec![0x89; 5 * 1024 * 1024];
+        std::fs::write(&five_mb_a, &five_mb_payload).unwrap();
+        std::fs::write(&five_mb_b, &five_mb_payload).unwrap();
+        std::fs::write(&five_mb_c, &five_mb_payload).unwrap();
+
+        let mut total_check = Vec::new();
+        let (added_total, errs_total) = add_composer_attachments(
+            &mut total_check,
+            &[five_mb_a, five_mb_b, five_mb_c],
+        );
+        assert_eq!(added_total, 2);
+        assert_eq!(errs_total.len(), 1);
+        assert!(errs_total[0].contains("12MB"));
+
+        let mut count_check = Vec::new();
+        let small_paths: Vec<PathBuf> = (0..5)
+            .map(|ix| {
+                let p = dir.join(format!("small-{ix}.txt"));
+                std::fs::write(&p, b"ok").unwrap();
+                p
+            })
+            .collect();
+        let (added_count, errs_count) = add_composer_attachments(&mut count_check, &small_paths);
+        assert_eq!(added_count, MAX_COMPOSER_ATTACHMENTS);
+        assert_eq!(count_check.len(), 4);
+        assert_eq!(errs_count.len(), 1);
+        assert!(errs_count[0].contains("4개"));
+
+        let empty_file = dir.join("empty.txt");
+        std::fs::write(&empty_file, b"").unwrap();
+        let err_empty = ComposerAttachment::from_path(&empty_file).unwrap_err();
+        assert!(err_empty.contains("빈 파일은 첨부할 수 없습니다"));
+
+        let empty_clip = Image::from_bytes(ImageFormat::Png, Vec::new());
+        let mut empty_clip_list = Vec::new();
+        let (added_empty_clip, errs_empty_clip) =
+            add_composer_clipboard_images_in_dir(&mut empty_clip_list, &[empty_clip], &dir);
+        assert_eq!(added_empty_clip, 0);
+        assert_eq!(errs_empty_clip.len(), 1);
+        assert!(errs_empty_clip[0].contains("빈 파일은 첨부할 수 없습니다"));
+
+        let bmp_1x1: Vec<u8> = vec![
+            0x42, 0x4D, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+            0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x00,
+            0x00, 0x00,
+        ];
+        let bmp_clip = Image::from_bytes(ImageFormat::Bmp, bmp_1x1);
+        let mut converted_list = Vec::new();
+        let (added_bmp, errs_bmp) =
+            add_composer_clipboard_images_in_dir(&mut converted_list, &[bmp_clip], &dir);
+        assert_eq!(added_bmp, 1);
+        assert!(errs_bmp.is_empty());
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(converted_list[0].media_type, "image/png");
+            assert!(converted_list[0].name.ends_with(".png"));
+            let written = std::fs::read(&converted_list[0].path).unwrap();
+            assert!(written.starts_with(&PNG_MAGIC));
+        }
+
+        let stale_path = dir.join("clipboard-stale.png");
+        std::fs::write(&stale_path, &png_bytes).unwrap();
+        let user_path = dir.join("user-keep.png");
+        std::fs::write(&user_path, &png_bytes).unwrap();
+        prune_stale_clipboard_temp_files(&dir, Duration::ZERO);
+        assert!(!stale_path.exists());
+        assert!(user_path.exists());
+
+        let mut real_clip_pending = Vec::new();
+        let (added_real_clip, errs_real_clip) =
+            add_composer_clipboard_images(&mut real_clip_pending, &[clip_img]);
+        assert_eq!(added_real_clip, 1);
+        assert!(errs_real_clip.is_empty());
+        let clip_temp_path = real_clip_pending[0].path.clone();
+        assert!(clip_temp_path.exists());
+        assert!(remove_composer_attachment(&mut real_clip_pending, &clip_temp_path));
+        assert!(!clip_temp_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_temp_dir_and_files_enforce_owner_only_permissions_and_reject_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "af-clip-sec-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let secure_dir = base.join("secure");
+        let real_target = base.join("real-target");
+        let symlink_dir = base.join("symlink-dir");
+        std::fs::create_dir_all(&real_target).unwrap();
+        std::os::unix::fs::symlink(&real_target, &symlink_dir).unwrap();
+
+        let png = Image::from_bytes(ImageFormat::Png, PNG_MAGIC.to_vec());
+
+        let mut list = Vec::new();
+        let (added, errs) =
+            add_composer_clipboard_images_in_dir(&mut list, &[png.clone()], &secure_dir);
+        assert_eq!(added, 1);
+        assert!(errs.is_empty());
+        let dir_mode = std::fs::symlink_metadata(&secure_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        let file_mode = std::fs::symlink_metadata(&list[0].path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+
+        let mut sym_list = Vec::new();
+        let (sym_added, sym_errs) =
+            add_composer_clipboard_images_in_dir(&mut sym_list, &[png], &symlink_dir);
+        assert_eq!(sym_added, 0);
+        assert_eq!(sym_errs.len(), 1);
+        assert!(sym_list.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn composer_drag_selection_copy_cut_replace_and_korean_utf8_safety() {
+        let sample = "한글 텍스트 드래그 복사 테스트\nSecond line AgentFlow";
+        let mut buf = ComposerBuffer::new();
+        buf.replace_text_in_range(None, sample);
+
+        let mut drag = ComposerDragState::default();
+        let drag_start = sample.find("텍스트").unwrap();
+        let drag_end = sample.find(" 테스트").unwrap();
+        drag.begin_click(&mut buf, drag_start + 1, 1, false);
+        assert!(drag.active);
+        assert_eq!(buf.selected_text(), None);
+
+        assert!(drag.update_drag(&mut buf, drag_end + 2));
+        assert_eq!(buf.selected_text().as_deref(), Some("텍스트 드래그 복사 "));
+        assert!(drag.update_drag(&mut buf, drag_end));
+        assert_eq!(buf.selected_text().as_deref(), Some("텍스트 드래그 복사"));
+        assert!(!buf.is_selection_reversed());
+        assert!(drag.end_drag());
+        assert!(!drag.active);
+
+        let rev_anchor = sample.find("복사").unwrap() + "복사".len();
+        let rev_head = sample.find("드래그").unwrap();
+        drag.begin_click(&mut buf, rev_anchor, 1, false);
+        assert!(drag.update_drag(&mut buf, rev_head + 1));
+        assert_eq!(buf.selected_text().as_deref(), Some("드래그 복사"));
+        assert!(buf.is_selection_reversed());
+        assert_eq!(buf.cursor_utf8(), rev_head);
+        drag.end_drag();
+
+        let word_pos = sample.find("드래그").unwrap() + 4;
+        drag.begin_click(&mut buf, word_pos, 2, false);
+        assert_eq!(buf.selected_text().as_deref(), Some("드래그"));
+        let word_ext = sample.find("복사").unwrap() + 1;
+        assert!(drag.update_drag(&mut buf, word_ext));
+        assert_eq!(buf.selected_text().as_deref(), Some("드래그 복사"));
+        drag.end_drag();
+
+        let line2_pos = sample.find("AgentFlow").unwrap();
+        drag.begin_click(&mut buf, line2_pos, 3, false);
+        assert_eq!(buf.selected_text().as_deref(), Some("Second line AgentFlow"));
+        drag.end_drag();
+
+        buf.set_cursor_utf8(sample.find("복사").unwrap());
+        buf.move_right_with_select(true);
+        buf.move_right_with_select(true);
+        assert_eq!(buf.selected_text().as_deref(), Some("복사"));
+
+        let cut = buf.cut_selected();
+        assert_eq!(cut.as_deref(), Some("복사"));
+        assert_eq!(
+            buf.text(),
+            "한글 텍스트 드래그  테스트\nSecond line AgentFlow"
+        );
+
+        buf.select_all();
+        assert_eq!(
+            buf.selected_text().as_deref(),
+            Some("한글 텍스트 드래그  테스트\nSecond line AgentFlow")
+        );
+        buf.replace_text_in_range(None, "첫째줄 한글\n둘째줄 English");
+        assert_eq!(buf.text(), "첫째줄 한글\n둘째줄 English");
+
+        buf.set_cursor_utf8(buf.text().find("한글").unwrap());
+        buf.move_down_with_select(true);
+        assert_eq!(buf.selected_text().as_deref(), Some("한글\n둘째줄 "));
+
+        buf.replace_and_mark_text_in_range(None, "ㅎ", None);
+        assert!(buf.is_composing());
+        assert_eq!(buf.text(), "첫째줄 ㅎEnglish");
+        assert_eq!(buf.cut_selected(), None);
+        drag.begin_click(&mut buf, 0, 1, false);
+        assert!(!buf.is_composing());
+        assert_eq!(buf.cursor_utf8(), 0);
+        drag.end_drag();
+
+        let multiline_ws = "한글 테스트\n   다음줄";
+        let nl_pos = multiline_ws.find('\n').unwrap();
+        let r_end = word_range_at_utf8(multiline_ws, nl_pos);
+        assert_eq!(&multiline_ws[r_end], "테스트");
+
+        let empty_first = "\n   다음줄";
+        assert_eq!(word_range_at_utf8(empty_first, 0), 0..0);
+        let double_nl = "첫줄\n\n   셋째";
+        let empty_mid_nl = double_nl.find("\n\n").unwrap() + 1;
+        assert_eq!(word_range_at_utf8(double_nl, empty_mid_nl), empty_mid_nl..empty_mid_nl);
     }
 }

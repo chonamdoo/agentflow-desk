@@ -471,6 +471,7 @@ impl RealtimeLoop {
         heartbeat_ticker.tick().await;
         let mut ping_seq: u64 = 0;
         let mut pending_ping_id: Option<String> = None;
+        let mut missed_heartbeats: u32 = 0;
 
         loop {
             if self.client.gate().is_revoked() {
@@ -482,7 +483,17 @@ impl RealtimeLoop {
                 _ = heartbeat_ticker.tick() => {
                     if subscribed {
                         if pending_ping_id.is_some() {
+                            missed_heartbeats = missed_heartbeats.saturating_add(1);
                             let _ = self.notice_tx.send(RealtimeNotice::HeartbeatMissed);
+                            if missed_heartbeats >= 2 {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    write.send(Message::Close(None)),
+                                )
+                                .await;
+                                self.set_error("realtime heartbeat timeout".to_string());
+                                return subscribed;
+                            }
                         }
                         ping_seq += 1;
                         let id = format!("hb-{ping_seq}");
@@ -526,9 +537,11 @@ impl RealtimeLoop {
                         if pending_ping_id.as_deref() == Some(id.as_str()) {
                             pending_ping_id = None;
                         }
+                        missed_heartbeats = 0;
                         let _ = self.notice_tx.send(RealtimeNotice::HeartbeatAck);
                         continue;
                     }
+                    missed_heartbeats = 0;
                     if let Err(err) = self
                         .handle_server_message(parsed, &mut write, &mut subscribed)
                         .await
@@ -734,7 +747,9 @@ impl RealtimeLoop {
             if state.connection == next {
                 return false;
             }
-            self.client.gate().advance_connection_cycle();
+            if next == ConnectionState::Disconnected {
+                self.client.gate().advance_connection_cycle();
+            }
             state.connection = next;
             if next == ConnectionState::Open {
                 state.last_error = None;

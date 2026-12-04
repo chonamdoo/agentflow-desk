@@ -181,6 +181,14 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>사용자가 데스크톱의 프로젝트 폴더나 첨부 파일을 직접 선택할 때만 접근합니다. Only accesses Desktop when you explicitly choose a project folder or attachment.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>사용자가 다운로드 폴더의 파일을 첨부하거나 내보내기 파일을 저장할 때만 접근합니다. Only accesses Downloads when you attach files or save exported files.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>사용자가 문서 폴더의 프로젝트나 파일을 직접 선택할 때만 접근합니다. Only accesses Documents when you explicitly choose a project or file.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>사용자가 터미널 실행 또는 앱 연동을 직접 요청할 때만 사용합니다. Only used when you explicitly request Terminal or app integration.</string>
 </dict>
 </plist>
 PLIST
@@ -289,6 +297,8 @@ if [ -f "$COMPUTER_USE_PKG_DIR/Package.swift" ] && command -v swift >/dev/null 2
   <true/>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>사용자가 컴퓨터 사용 기능을 켰을 때 화면 상태를 확인하기 위해 사용합니다. Used to inspect screen content only when you enable Computer Use.</string>
 </dict>
 </plist>
 HELPER_PLIST

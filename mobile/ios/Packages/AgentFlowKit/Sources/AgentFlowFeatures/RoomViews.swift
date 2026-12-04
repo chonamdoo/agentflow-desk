@@ -396,6 +396,37 @@ public struct RoomDetailView: View {
         Dictionary(uniqueKeysWithValues: allBots.map { ($0.id, $0) })
     }
 
+    nonisolated static func canReplyToMessage(
+        _ message: RoomMessage,
+        in room: RoomSummary,
+        botById: [String: BotSummary],
+        canMutate: Bool
+    ) -> Bool {
+        guard canMutate, room.canSendMessage, message.senderRole == .assistant else {
+            return false
+        }
+        guard let replyBotId = message.senderBotId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !replyBotId.isEmpty,
+              room.isActiveMemberBot(replyBotId) else {
+            return false
+        }
+        if let summary = botById[replyBotId], summary.state == .paused || summary.state == .estopped {
+            return false
+        }
+        return true
+    }
+
+    private func activeReplyCandidates(for room: RoomSummary?, from candidates: [RoomMentionParser.MentionCandidate]) -> [RoomMentionParser.MentionCandidate] {
+        guard let room else { return candidates }
+        return candidates.filter { candidate in
+            guard room.isActiveMemberBot(candidate.botId) else { return false }
+            if let summary = botById[candidate.botId], summary.state == .paused || summary.state == .estopped {
+                return false
+            }
+            return true
+        }
+    }
+
     private func memberCandidates(for room: RoomSummary?) -> [RoomMentionParser.MentionCandidate] {
         guard let room else { return [] }
         let memberIds = room.members.isEmpty ? room.memberDetails.map(\.botId) : room.members
@@ -513,6 +544,29 @@ public struct RoomDetailView: View {
                         )
                     } else {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                            if state.hasMoreMessages {
+                                Button {
+                                    guard !state.isLoadingOlderMessages else { return }
+                                    store.send(.loadOlderMessages)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if state.isLoadingOlderMessages {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                        } else {
+                                            Image(systemName: "clock.arrow.circlepath")
+                                                .font(.system(size: 12, weight: .semibold))
+                                        }
+                                        Text(state.isLoadingOlderMessages ? "이전 메시지 불러오는 중…" : "이전 메시지 더 보기")
+                                            .font(AgentFlowFont.xxs.weight(.semibold))
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .allowsHitTesting(!state.isLoadingOlderMessages)
+                                .opacity(state.isLoadingOlderMessages ? 0.55 : 1)
+                                .accessibilityIdentifier("room-load-older-messages-button")
+                            }
                             ForEach(room.messages) { message in
                                 messageCard(message, room: room, palette: palette)
                             }
@@ -778,25 +832,72 @@ public struct RoomDetailView: View {
                         size: 24,
                         groundColor: palette.s1
                     )
+                    .fixedSize()
                     Text(senderName)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
                         .lineLimit(1)
-                    if let providerBadge {
-                        KindTag(providerBadge)
-                            .accessibilityIdentifier("room-message-provider-badge-\(message.messageId)")
+                        .truncationMode(.tail)
+                    if let durationBadge = message.durationBadgeKo {
+                        Text(durationBadge)
+                            .font(AgentFlowFont.xxxs)
+                            .foregroundStyle(palette.fg3)
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule(style: .continuous).fill(palette.s2))
+                            .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                            .layoutPriority(1)
+                            .accessibilityIdentifier("room-message-duration-badge-\(message.messageId)")
                     }
-                    Spacer(minLength: 0)
-                    if message.hop > 0 {
-                        Text("단계 \(message.hop)")
-                            .font(AgentFlowFont.monoXxs)
-                            .foregroundStyle(palette.fg4)
+                    Spacer(minLength: AgentFlowSpace.u1)
+                    HStack(spacing: AgentFlowSpace.u1) {
+                        if message.isFailed {
+                            KindTag("실패")
+                        }
+                        if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            CopyTextButton(text: message.content)
+                        }
+                        if Self.canReplyToMessage(message, in: room, botById: botById, canMutate: canMutate),
+                           let replyBotId = message.senderBotId {
+                            Button {
+                                store.send(.selectReplyTarget(.bot(botId: replyBotId, displayName: senderName)))
+                                composerFocused = true
+                            } label: {
+                                Image(systemName: "arrow.uturn.backward")
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg3)
+                                    .frame(width: 28, height: 28)
+                                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
+                                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(TactilePillButtonStyle())
+                            .accessibilityLabel("\(senderName)에게 답장")
+                            .accessibilityHint("이 봇에게 답장")
+                            .accessibilityIdentifier("room-message-reply-button-\(message.messageId)")
+                        }
                     }
-                    if message.isFailed {
-                        KindTag("실패")
-                    }
-                    if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        CopyTextButton(text: message.content)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(2)
+                }
+
+                if providerBadge != nil || message.hop > 0 {
+                    HStack(spacing: 6) {
+                        if let providerBadge {
+                            KindTag(providerBadge)
+                                .lineLimit(1)
+                                .accessibilityIdentifier("room-message-provider-badge-\(message.messageId)")
+                        }
+                        if message.hop > 0 {
+                            Text("단계 \(message.hop)")
+                                .font(AgentFlowFont.monoXxs)
+                                .foregroundStyle(palette.fg4)
+                                .fixedSize()
+                        }
+                        Spacer(minLength: 0)
                     }
                 }
 
@@ -1180,6 +1281,13 @@ public struct RoomDetailView: View {
                     set: { store.send(.updateAttachments($0)) }
                 ),
                 onAttachmentError: { store.send(.reportAttachmentError($0)) },
+                replyTargetConfig: UnifiedComposerReplyTargetConfig(
+                    selection: store.state.replyTarget,
+                    candidates: activeReplyCandidates(for: room, from: candidates),
+                    isDisabled: !canCompose || store.state.isSending,
+                    onSelect: { store.send(.selectReplyTarget($0)) }
+                ),
+                footerLabel: room?.displayWorkspaceLabel,
                 textFieldIdentifier: "room-composer-field",
                 sendButtonIdentifier: "room-composer-send",
                 voiceButtonIdentifier: "room-composer-voice-mic",
@@ -1267,7 +1375,7 @@ public struct RoomDetailView: View {
                 ? "진행 중인 대화에 방향 추가 또는 @봇 호출"
                 : "멈추고 새 지시 보내기 또는 @봇 호출"
         }
-        return isCompleted ? "후속 메시지 입력 또는 @봇 호출" : "@봇 호출 또는 메시지 입력"
+        return isCompleted ? "후속 메시지 입력 또는 @봇 호출" : "그룹에 메시지 보내기, @로 봇 멘션"
     }
 
     static func botMessageBody(_ content: String, palette: AgentFlowPalette) -> MarkdownText {

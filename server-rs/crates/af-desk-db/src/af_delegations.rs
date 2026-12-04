@@ -1,0 +1,586 @@
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::migrate::{DbError, DeskDb};
+use crate::types::BotMessagePhase;
+use crate::write::{
+    append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx,
+};
+
+pub const AF_DELEGATION_STATUS_PENDING: &str = "PENDING";
+pub const AF_DELEGATION_STATUS_SUBMITTED: &str = "SUBMITTED";
+pub const AF_DELEGATION_STATUS_RUNNING: &str = "RUNNING";
+pub const AF_DELEGATION_STATUS_NEEDS_YOU: &str = "NEEDS_YOU";
+pub const AF_DELEGATION_STATUS_DONE_VERIFIED: &str = "DONE_VERIFIED";
+pub const AF_DELEGATION_STATUS_FAILED: &str = "FAILED";
+pub const AF_DELEGATION_STATUS_CANCELLED: &str = "CANCELLED";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfDelegationRecord {
+    pub delegation_id: String,
+    pub request_id: String,
+    pub bot_id: String,
+    pub run_id: String,
+    pub step_id: String,
+    pub repo_id: String,
+    pub task_sha256: String,
+    pub repeat_failed_task_key: String,
+    pub taint: i64,
+    pub af_run_id: Option<String>,
+    pub status: String,
+    pub observed_at: Option<i64>,
+    pub run_done_event_sha256: Option<String>,
+    pub tamper_verdict_sha256: Option<String>,
+    pub receipt_json: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateAfDelegationInput {
+    pub delegation_id: Option<String>,
+    pub request_id: String,
+    pub bot_id: String,
+    pub run_id: String,
+    pub step_id: String,
+    pub repo_id: String,
+    pub task: String,
+    pub taint: bool,
+    pub af_run_id: Option<String>,
+    pub status: String,
+    pub receipt_json: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateAfDelegationStatusInput {
+    pub delegation_id: String,
+    pub status: String,
+    pub af_run_id: Option<String>,
+    pub run_done_event_sha256: Option<String>,
+    pub tamper_verdict_sha256: Option<String>,
+    pub receipt_json: Option<Value>,
+}
+
+pub fn is_valid_af_delegation_status(status: &str) -> bool {
+    matches!(
+        status,
+        AF_DELEGATION_STATUS_PENDING
+            | AF_DELEGATION_STATUS_SUBMITTED
+            | AF_DELEGATION_STATUS_RUNNING
+            | AF_DELEGATION_STATUS_NEEDS_YOU
+            | AF_DELEGATION_STATUS_DONE_VERIFIED
+            | AF_DELEGATION_STATUS_FAILED
+            | AF_DELEGATION_STATUS_CANCELLED
+    )
+}
+
+pub fn is_terminal_af_delegation_status(status: &str) -> bool {
+    matches!(
+        status,
+        AF_DELEGATION_STATUS_DONE_VERIFIED
+            | AF_DELEGATION_STATUS_FAILED
+            | AF_DELEGATION_STATUS_CANCELLED
+    )
+}
+
+fn map_af_delegation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AfDelegationRecord> {
+    let receipt_raw: Option<String> = r.get(14)?;
+    let receipt_json = receipt_raw
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    Ok(AfDelegationRecord {
+        delegation_id: r.get(0)?,
+        request_id: r.get(1)?,
+        bot_id: r.get(2)?,
+        run_id: r.get(3)?,
+        step_id: r.get(4)?,
+        repo_id: r.get(5)?,
+        task_sha256: r.get(6)?,
+        repeat_failed_task_key: r.get(7)?,
+        taint: r.get(8)?,
+        af_run_id: r.get(9)?,
+        status: r.get(10)?,
+        observed_at: r.get(11)?,
+        run_done_event_sha256: r.get(12)?,
+        tamper_verdict_sha256: r.get(13)?,
+        receipt_json,
+    })
+}
+
+fn load_af_delegation_by_id(
+    conn: &rusqlite::Connection,
+    delegation_id: &str,
+) -> Result<AfDelegationRecord, DbError> {
+    conn.query_row(
+        "SELECT delegation_id, request_id, bot_id, run_id, step_id, repo_id,
+                task_sha256, repeat_failed_task_key, taint, af_run_id, status,
+                observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
+         FROM af_delegations
+         WHERE delegation_id = ?1
+         LIMIT 1",
+        [delegation_id],
+        map_af_delegation_row,
+    )
+    .optional()?
+    .ok_or_else(|| DbError::NotFound {
+        code: "af_delegation_not_found",
+        message: format!("No af delegation {delegation_id}"),
+    })
+}
+
+impl DeskDb {
+    pub fn create_af_delegation(
+        &self,
+        input: &CreateAfDelegationInput,
+    ) -> Result<AfDelegationRecord, DbError> {
+        let request_id = input.request_id.trim();
+        let bot_id = input.bot_id.trim();
+        let run_id = input.run_id.trim();
+        let step_id = input.step_id.trim();
+        let repo_id = input.repo_id.trim();
+        let status = input.status.trim();
+        if request_id.is_empty()
+            || bot_id.is_empty()
+            || run_id.is_empty()
+            || step_id.is_empty()
+            || repo_id.is_empty()
+        {
+            return Err(DbError::InvalidInput {
+                code: "invalid_af_delegation",
+                message: "requestId, botId, runId, stepId, and repoId are required".to_string(),
+            });
+        }
+        if !is_valid_af_delegation_status(status) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_af_delegation_status",
+                message: format!("Unsupported af_delegations status: {status}"),
+            });
+        }
+        let delegation_id = input
+            .delegation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("del_{}", new_uuid()));
+        let task_sha256 = sha256_lower_hex(input.task.trim().as_bytes());
+        let repeat_failed_task_key =
+            sha256_lower_hex(format!("{repo_id}:{task_sha256}").as_bytes());
+        let taint = if input.taint { 1_i64 } else { 0_i64 };
+        let af_run_id = input
+            .af_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let receipt_raw = input
+            .receipt_json
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let now = now_millis();
+
+        let (estop_active, _, _) = self.get_estop_state()?;
+        if estop_active {
+            return Err(DbError::Forbidden {
+                code: "estop_active",
+                message: "Emergency stop is active".to_string(),
+            });
+        }
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO af_delegations (
+                        delegation_id, request_id, bot_id, run_id, step_id, repo_id,
+                        task_sha256, repeat_failed_task_key, taint, af_run_id, status,
+                        observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13)",
+                    params![
+                        delegation_id,
+                        request_id,
+                        bot_id,
+                        run_id,
+                        step_id,
+                        repo_id,
+                        task_sha256,
+                        repeat_failed_task_key,
+                        taint,
+                        af_run_id,
+                        status,
+                        now,
+                        receipt_raw,
+                    ],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    Some(repo_id),
+                    "af.delegation.created",
+                    &json!({
+                        "delegationId": delegation_id,
+                        "requestId": request_id,
+                        "botId": bot_id,
+                        "repoId": repo_id,
+                        "afRunId": af_run_id,
+                        "status": status,
+                    }),
+                )?;
+                load_af_delegation_by_id(tx, &delegation_id)
+            })
+        })
+    }
+
+    pub fn update_af_delegation_status(
+        &self,
+        input: &UpdateAfDelegationStatusInput,
+    ) -> Result<(AfDelegationRecord, bool), DbError> {
+        let status = input.status.trim();
+        if !is_valid_af_delegation_status(status) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_af_delegation_status",
+                message: format!("Unsupported af_delegations status: {status}"),
+            });
+        }
+        let af_run_id = input
+            .af_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let run_done_sha = input
+            .run_done_event_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let tamper_sha = input
+            .tamper_verdict_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let receipt_raw = input
+            .receipt_json
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing = load_af_delegation_by_id(tx, &input.delegation_id)?;
+                if is_terminal_af_delegation_status(&existing.status) {
+                    return Ok((existing, false));
+                }
+                let next_af_run_id = af_run_id.or(existing.af_run_id);
+                let next_run_done_sha = run_done_sha.or(existing.run_done_event_sha256);
+                let next_tamper_sha = tamper_sha.or(existing.tamper_verdict_sha256);
+                let next_receipt_raw = match receipt_raw {
+                    Some(raw) => Some(raw),
+                    None => existing
+                        .receipt_json
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                };
+                let changed = tx.execute(
+                    "UPDATE af_delegations
+                     SET af_run_id = ?1,
+                         status = ?2,
+                         observed_at = ?3,
+                         run_done_event_sha256 = ?4,
+                         tamper_verdict_sha256 = ?5,
+                         receipt_json = ?6
+                     WHERE delegation_id = ?7
+                       AND status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')",
+                    params![
+                        next_af_run_id,
+                        status,
+                        now,
+                        next_run_done_sha,
+                        next_tamper_sha,
+                        next_receipt_raw,
+                        input.delegation_id,
+                    ],
+                )?;
+                let updated = load_af_delegation_by_id(tx, &input.delegation_id)?;
+                let transitioned = changed == 1;
+                if transitioned {
+                    append_event_on_conn(
+                        tx,
+                        Some(&updated.repo_id),
+                        "af.delegation.updated",
+                        &json!({
+                            "delegationId": updated.delegation_id,
+                            "requestId": updated.request_id,
+                            "botId": updated.bot_id,
+                            "repoId": updated.repo_id,
+                            "afRunId": updated.af_run_id,
+                            "status": updated.status,
+                        }),
+                    )?;
+                }
+                Ok((updated, transitioned))
+            })
+        })
+    }
+
+    pub fn get_af_delegation(&self, delegation_id: &str) -> Result<AfDelegationRecord, DbError> {
+        self.with_conn(|conn| load_af_delegation_by_id(conn, delegation_id))
+    }
+
+    pub fn list_active_af_delegations_for_resume(
+        &self,
+    ) -> Result<Vec<AfDelegationRecord>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT delegation_id, request_id, bot_id, run_id, step_id, repo_id,
+                        task_sha256, repeat_failed_task_key, taint, af_run_id, status,
+                        observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
+                 FROM af_delegations
+                 WHERE status IN ('PENDING', 'SUBMITTED', 'RUNNING', 'NEEDS_YOU')
+                 ORDER BY COALESCE(observed_at, 0) ASC, delegation_id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], map_af_delegation_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn list_af_delegations(
+        &self,
+        repo_id: Option<&str>,
+        bot_id: Option<&str>,
+    ) -> Result<Vec<AfDelegationRecord>, DbError> {
+        let repo_filter = repo_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let bot_filter = bot_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT delegation_id, request_id, bot_id, run_id, step_id, repo_id,
+                        task_sha256, repeat_failed_task_key, taint, af_run_id, status,
+                        observed_at, run_done_event_sha256, tamper_verdict_sha256, receipt_json
+                 FROM af_delegations
+                 WHERE (?1 IS NULL OR repo_id = ?1)
+                   AND (?2 IS NULL OR bot_id = ?2)
+                 ORDER BY COALESCE(observed_at, 0) DESC, delegation_id DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![repo_filter, bot_filter], map_af_delegation_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn append_bot_chat_notice_message(
+        &self,
+        bot_id: &str,
+        conversation_id: Option<&str>,
+        content: &str,
+        linked_run_id: Option<&str>,
+        linked_project_id: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "empty_message",
+                message: "Notice message content is required".to_string(),
+            });
+        }
+        let bot = self.get_bot(bot_id)?;
+        let canonical_bot_id = bot["botId"].as_str().unwrap_or(bot_id).to_string();
+        let conv_id = conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("conv-{canonical_bot_id}"));
+        let now = now_millis();
+
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let conv_purging: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1)",
+                    [&conv_id],
+                    |r| r.get(0),
+                )?;
+                if conv_purging {
+                    return Err(DbError::NotFound {
+                        code: "conversation_not_found",
+                        message: format!("Conversation {conv_id} is queued for purge"),
+                    });
+                }
+                let changed = tx.execute(
+                    "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at)
+                     VALUES (?1, ?2, NULL, ?3, ?3)
+                     ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at
+                     WHERE bot_conversations.bot_id = excluded.bot_id",
+                    params![conv_id, canonical_bot_id, now],
+                )?;
+                if changed == 0 {
+                    return Err(DbError::Conflict {
+                        code: "bot_conversation_mismatch",
+                        message: "Conversation belongs to a different bot".to_string(),
+                    });
+                }
+                let next_seq: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM bot_chat_messages WHERE conversation_id = ?1",
+                    [&conv_id],
+                    |r| r.get(0),
+                )?;
+                let message_id = new_uuid();
+                tx.execute(
+                    "INSERT INTO bot_chat_messages (
+                        message_id, conversation_id, bot_id, seq, role, content,
+                        linked_run_id, linked_project_id, phase, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, 'assistant', ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        message_id,
+                        conv_id,
+                        canonical_bot_id,
+                        next_seq,
+                        trimmed,
+                        linked_run_id,
+                        linked_project_id,
+                        BotMessagePhase::Done.as_str(),
+                        now,
+                    ],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    linked_project_id,
+                    "bot.chat.message",
+                    &json!({
+                        "botId": canonical_bot_id,
+                        "conversationId": conv_id,
+                        "messageId": message_id,
+                    }),
+                )?;
+                Ok(json!({
+                    "messageId": message_id,
+                    "conversationId": conv_id,
+                    "botId": canonical_bot_id,
+                    "seq": next_seq,
+                    "role": "assistant",
+                    "content": trimmed,
+                    "linkedRunId": linked_run_id,
+                    "linkedProjectId": linked_project_id,
+                    "phase": BotMessagePhase::Done.as_str(),
+                    "createdAt": now,
+                }))
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_mem_db() -> DeskDb {
+        DeskDb::open_in_memory(None).expect("open in-memory db")
+    }
+
+    #[test]
+    fn af_delegation_create_update_and_list_roundtrip() {
+        let db = open_mem_db();
+        let created = db
+            .create_af_delegation(&CreateAfDelegationInput {
+                delegation_id: None,
+                request_id: "11111111-1111-4111-8111-111111111111".to_string(),
+                bot_id: "bot-coder".to_string(),
+                run_id: "room:r1:c1".to_string(),
+                step_id: "af_delegate:1".to_string(),
+                repo_id: "proj-1".to_string(),
+                task: "Implement feature X".to_string(),
+                taint: false,
+                af_run_id: Some("run-af-1".to_string()),
+                status: AF_DELEGATION_STATUS_RUNNING.to_string(),
+                receipt_json: Some(json!({ "source": "room" })),
+            })
+            .expect("create delegation");
+
+        assert_eq!(created.af_run_id.as_deref(), Some("run-af-1"));
+        assert_eq!(created.status, AF_DELEGATION_STATUS_RUNNING);
+        assert_eq!(created.task_sha256.len(), 64);
+
+        let (updated, transitioned) = db
+            .update_af_delegation_status(&UpdateAfDelegationStatusInput {
+                delegation_id: created.delegation_id.clone(),
+                status: AF_DELEGATION_STATUS_DONE_VERIFIED.to_string(),
+                af_run_id: None,
+                run_done_event_sha256: Some(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                ),
+                tamper_verdict_sha256: None,
+                receipt_json: Some(json!({ "desired": "done", "branch": "af/run-af-1" })),
+            })
+            .expect("update delegation");
+        assert!(transitioned);
+        assert_eq!(updated.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
+        assert_eq!(updated.af_run_id.as_deref(), Some("run-af-1"));
+        assert_eq!(
+            updated
+                .receipt_json
+                .as_ref()
+                .and_then(|v| v["branch"].as_str()),
+            Some("af/run-af-1")
+        );
+
+        let (after_terminal, transitioned_again) = db
+            .update_af_delegation_status(&UpdateAfDelegationStatusInput {
+                delegation_id: created.delegation_id.clone(),
+                status: AF_DELEGATION_STATUS_FAILED.to_string(),
+                af_run_id: None,
+                run_done_event_sha256: None,
+                tamper_verdict_sha256: None,
+                receipt_json: None,
+            })
+            .expect("terminal status stays immutable");
+        assert!(!transitioned_again);
+        assert_eq!(after_terminal.status, AF_DELEGATION_STATUS_DONE_VERIFIED);
+
+        let listed = db
+            .list_af_delegations(Some("proj-1"), Some("bot-coder"))
+            .expect("list delegations");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].delegation_id, created.delegation_id);
+    }
+
+    #[test]
+    fn append_bot_chat_notice_message_persists_completed_assistant_note() {
+        let db = open_mem_db();
+        let bot = db
+            .create_bot(&json!({
+                "botId": "bot-notice-1",
+                "slug": "coder",
+                "displayName": "코더",
+                "role": "coding"
+            }))
+            .expect("create bot");
+        let bot_id = bot["botId"].as_str().expect("bot id");
+        let msg = db
+            .append_bot_chat_notice_message(
+                bot_id,
+                Some("conv-custom-1"),
+                "코딩 위임 완료 (run-42)",
+                Some("run-42"),
+                Some("proj-1"),
+            )
+            .expect("append notice");
+        assert_eq!(msg["conversationId"], "conv-custom-1");
+        assert_eq!(msg["phase"], "done");
+        assert_eq!(msg["linkedRunId"], "run-42");
+
+        let items = db
+            .list_bot_chat_messages(bot_id, Some("conv-custom-1"))
+            .expect("list messages");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["content"], "코딩 위임 완료 (run-42)");
+    }
+}

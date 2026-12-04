@@ -982,6 +982,29 @@ fn parse_numstat_files(raw: &str, diff_text: &str) -> Vec<Value> {
     files
 }
 
+const MAX_UNTRACKED_DIFF_FILES: usize = 50;
+const MAX_UNTRACKED_DIFF_FILE_BYTES: usize = 256 * 1024;
+
+fn synthesize_added_file_patch(path: &str, content: &str) -> (String, usize) {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() {
+        return (
+            format!("diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"),
+            0,
+        );
+    }
+    let mut patch = format!(
+        "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+        lines.len()
+    );
+    for line in &lines {
+        patch.push('+');
+        patch.push_str(line);
+        patch.push('\n');
+    }
+    (patch, lines.len())
+}
+
 fn applied_diff_file(record: &Value) -> Option<Value> {
     if record["state"] != "applied" || record["patchTruncated"] == true {
         return None;
@@ -992,26 +1015,148 @@ fn applied_diff_file(record: &Value) -> Option<Value> {
         _ => return None,
     };
     let path = record["path"].as_str()?;
-    let patch = record["patch"].as_str()?;
-    let (mut additions, mut deletions) = (0usize, 0usize);
-    let mut in_hunk = false;
-    let mut binary = false;
-    for line in patch.lines() {
-        if line.starts_with("@@") {
-            in_hunk = true;
-        } else if line == "GIT binary patch" || line.starts_with("Binary files ") {
-            binary = true;
-            break;
-        } else if line.starts_with('+') && (in_hunk || !line.starts_with("+++ ")) {
-            additions += 1;
-        } else if line.starts_with('-') && (in_hunk || !line.starts_with("--- ")) {
-            deletions += 1;
+    let (patch, additions, deletions, binary) = match record["patch"].as_str() {
+        Some(patch) => {
+            let (mut additions, mut deletions) = (0usize, 0usize);
+            let mut in_hunk = false;
+            let mut binary = false;
+            for line in patch.lines() {
+                if line.starts_with("@@") {
+                    in_hunk = true;
+                } else if line == "GIT binary patch" || line.starts_with("Binary files ") {
+                    binary = true;
+                    break;
+                } else if line.starts_with('+') && (in_hunk || !line.starts_with("+++ ")) {
+                    additions += 1;
+                } else if line.starts_with('-') && (in_hunk || !line.starts_with("--- ")) {
+                    deletions += 1;
+                }
+            }
+            (patch.to_string(), additions, deletions, binary)
         }
-    }
+        None if change == "add" => {
+            if let Some(new_text) = record
+                .get("newText")
+                .or_else(|| record.get("content"))
+                .and_then(Value::as_str)
+            {
+                let (synthesized, adds) = synthesize_added_file_patch(path, new_text);
+                (synthesized, adds, 0, false)
+            } else {
+                (String::new(), 0, 0, false)
+            }
+        }
+        None => return None,
+    };
     Some(json!({
         "path": path, "change": change, "patch": patch,
         "additions": additions, "deletions": deletions, "binary": binary,
     }))
+}
+
+async fn append_untracked_files_to_diff(
+    workdir: &Path,
+    diff_text: &mut String,
+    files: &mut Vec<Value>,
+) {
+    let Ok(out) = run_git(workdir, &["ls-files", "--others", "--exclude-standard", "-z"]).await
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let existing_paths: std::collections::HashSet<String> = files
+        .iter()
+        .filter_map(|f| f.get("path").and_then(Value::as_str).map(ToString::to_string))
+        .collect();
+    let workdir_owned = workdir.to_path_buf();
+    let stdout = out.stdout;
+    let Ok((extra_diff, extra_files)) = tokio::task::spawn_blocking(move || {
+        let mut seen = existing_paths;
+        let mut patch_buf = String::new();
+        let mut added_files = Vec::new();
+        let mut added_count = 0usize;
+        for raw_rel in stdout.split(|b| *b == 0) {
+            if raw_rel.is_empty() || added_count >= MAX_UNTRACKED_DIFF_FILES {
+                break;
+            }
+            let Ok(rel_path) = std::str::from_utf8(raw_rel) else {
+                continue;
+            };
+            if seen.contains(rel_path) {
+                continue;
+            }
+            let full_path = workdir_owned.join(rel_path);
+            let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            added_count += 1;
+            seen.insert(rel_path.to_string());
+            let (patch, additions, binary) = if meta.len() as usize > MAX_UNTRACKED_DIFF_FILE_BYTES {
+                (
+                    format!(
+                        "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\nBinary files /dev/null and b/{rel_path} differ\n"
+                    ),
+                    0usize,
+                    true,
+                )
+            } else {
+                match std::fs::read(&full_path) {
+                    Ok(bytes) => {
+                        if bytes.contains(&0) {
+                            (
+                                format!(
+                                    "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\nBinary files /dev/null and b/{rel_path} differ\n"
+                                ),
+                                0usize,
+                                true,
+                            )
+                        } else if let Ok(text) = String::from_utf8(bytes) {
+                            let (synthesized, adds) = synthesize_added_file_patch(rel_path, &text);
+                            (synthesized, adds, false)
+                        } else {
+                            (
+                                format!(
+                                    "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\nBinary files /dev/null and b/{rel_path} differ\n"
+                                ),
+                                0usize,
+                                true,
+                            )
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            };
+            if !patch_buf.is_empty() && !patch_buf.ends_with('\n') {
+                patch_buf.push('\n');
+            }
+            patch_buf.push_str(&patch);
+            added_files.push(json!({
+                "path": rel_path,
+                "change": "add",
+                "additions": additions,
+                "deletions": 0,
+                "binary": binary,
+                "patch": patch,
+            }));
+        }
+        (patch_buf, added_files)
+    })
+    .await
+    else {
+        return;
+    };
+    if !extra_diff.is_empty() {
+        if !diff_text.is_empty() && !diff_text.ends_with('\n') {
+            diff_text.push('\n');
+        }
+        diff_text.push_str(&extra_diff);
+    }
+    files.extend(extra_files);
 }
 
 async fn historical_diff(
@@ -1076,7 +1221,13 @@ async fn handle_workbench(
         Ok(s) => s,
         Err(err) => return Some(db_error_response(err, &b1)),
     };
-    let workdir = match crate::session_runner::resolve_effective_session_cwd(ctx.db, &session).await {
+    let workdir = match crate::session_runner::resolve_effective_session_cwd(
+        ctx.db,
+        ctx.data_dir,
+        &session,
+    )
+    .await
+    {
         Ok(dir) => PathBuf::from(dir),
         Err((code, msg)) => return Some(ctx.err(StatusCode::NOT_FOUND, code, &msg)),
     };
@@ -1173,12 +1324,13 @@ async fn handle_workbench(
                 run_git(&workdir, &["rev-parse", "--verify", "HEAD"]).await,
                 Ok(o) if o.status.success()
             );
+            let include_untracked = from_ref.is_none();
             let target_ref = from_ref.or_else(|| has_head.then(|| "HEAD".to_string()));
             let diff_out = match target_ref.as_deref() {
                 Some(r) => run_git(&workdir, &["diff", "--patch", "--no-color", r]).await,
                 None => run_git(&workdir, &["diff", "--patch", "--no-color"]).await,
             };
-            let diff_text = match diff_out {
+            let mut diff_text = match diff_out {
                 Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
                 Ok(o) => {
                     return Some(ctx.err(
@@ -1199,11 +1351,14 @@ async fn handle_workbench(
                 Some(r) => run_git(&workdir, &["diff", "--numstat", r]).await,
                 None => run_git(&workdir, &["diff", "--numstat"]).await,
             };
-            let files = stat_out
+            let mut files = stat_out
                 .ok()
                 .filter(|o| o.status.success())
                 .map(|o| parse_numstat_files(&String::from_utf8_lossy(&o.stdout), &diff_text))
                 .unwrap_or_default();
+            if include_untracked {
+                append_untracked_files_to_diff(&workdir, &mut diff_text, &mut files).await;
+            }
             let scope_resp = if body.get("kind").and_then(Value::as_str).is_some() {
                 body
             } else {

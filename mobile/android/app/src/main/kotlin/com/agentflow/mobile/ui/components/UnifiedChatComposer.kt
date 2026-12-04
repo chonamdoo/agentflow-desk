@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -39,6 +40,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
@@ -75,6 +78,9 @@ internal fun UnifiedChatComposer(
     attachments: List<ChatAttachmentDraft> = emptyList(),
     onRemoveAttachment: ((String) -> Unit)? = null,
     errorBanner: (@Composable () -> Unit)? = null,
+    focusRequester: FocusRequester? = null,
+    leadingActionSlot: (@Composable RowScope.() -> Unit)? = null,
+    footerSlot: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val activeVoice = voiceController ?: rememberVoiceInputController(
@@ -170,7 +176,9 @@ internal fun UnifiedChatComposer(
                         activeVoice.cancelForManualEdit()
                         onEdit(updated)
                     },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
                     cursorBrush = SolidColor(tokens.fg),
                     maxLines = 5,
@@ -192,6 +200,7 @@ internal fun UnifiedChatComposer(
                     if (onOpenPlus != null) {
                         PlusActionButton(onClick = onOpenPlus)
                     }
+                    leadingActionSlot?.invoke(this)
                     if (showModelPicker && onLoadModels != null && onSelectModel != null) {
                         ChatModelPicker(
                             threadId = modelTargetId,
@@ -268,6 +277,7 @@ internal fun UnifiedChatComposer(
                 }
             }
         }
+        footerSlot?.invoke()
     }
 }
 

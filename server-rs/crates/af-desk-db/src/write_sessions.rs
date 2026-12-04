@@ -7,6 +7,29 @@ use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
+pub struct RegisterArtifactParams<'a> {
+    pub id: &'a str,
+    pub kind: &'a str,
+    pub name: &'a str,
+    pub media_type: &'a str,
+    pub rel_path: &'a str,
+    pub size_bytes: i64,
+    pub sha256: Option<&'a str>,
+    pub project_id: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+}
+
+pub struct CompleteSessionTurnParams<'a> {
+    pub session_id: &'a str,
+    pub thread_id: &'a str,
+    pub turn_id: &'a str,
+    pub assistant_text: &'a str,
+    pub resume_token: Option<&'a str>,
+    pub file_evidence: Option<Value>,
+    pub expected_provider: Option<&'a str>,
+    pub expected_account_id: Option<Option<&'a str>>,
+}
+
 /// Returns `true` when a turn failure code indicates the provider thread may be mid-loop, poisoned, or unresumable and its `resume_token` must be rotated.
 pub fn is_resume_poisoning_failure_code(error_code: Option<&str>) -> bool {
     matches!(
@@ -791,6 +814,7 @@ impl DeskDb {
                         });
                     }
                 };
+                let prev_account_id = current.account_id.clone();
                 let account_id = patch_optional_nullable_text(
                     &patch_clone,
                     &["accountId", "account_id"],
@@ -839,6 +863,8 @@ impl DeskDb {
                     .get("planMode")
                     .and_then(Value::as_bool)
                     .unwrap_or(current.plan_mode);
+                let account_changed = account_id != prev_account_id;
+                let clear_resume = provider_changed || account_changed;
                 tx.execute(
                     "UPDATE sessions SET title = ?2, status = ?3, provider = ?4, account_id = ?5, \
                      model = ?6, effort = ?7, autonomy = ?8, progress = ?9, plan_mode = ?10, \
@@ -855,7 +881,7 @@ impl DeskDb {
                         autonomy,
                         progress,
                         i64::from(plan_mode),
-                        i64::from(provider_changed),
+                        i64::from(clear_resume),
                         start_meta,
                         now
                     ],
@@ -1086,6 +1112,7 @@ impl DeskDb {
                         Some(&sid),
                         "agent.turn.completed",
                         &json!({
+                            "type": "turn.completed",
                             "sessionId": sid,
                             "threadId": eff_thread_id,
                             "turnId": turn_id_val,
@@ -1129,13 +1156,6 @@ impl DeskDb {
                         "UPDATE sessions SET status = 'idle', updated_at = ?2 WHERE id = ?1",
                         params![sid, now],
                     )?;
-                    let updated = get_session_on_conn(tx, &sid)?;
-                    let seq = append_event_on_conn(
-                        tx,
-                        Some(&sid),
-                        "session.updated",
-                        &json!({ "session": updated }),
-                    )?;
                     let eff_thread_id = last_open_turn
                         .as_ref()
                         .map(|(_, tid)| tid.clone())
@@ -1144,6 +1164,35 @@ impl DeskDb {
                         .as_ref()
                         .map(|(tid, _)| Value::String(tid.clone()))
                         .unwrap_or(Value::Null);
+                    if let Some((ref tid, ref th_id)) = last_open_turn {
+                        let turn_payload = json!({
+                            "id": tid,
+                            "sessionId": sid,
+                            "threadId": th_id,
+                            "status": "interrupted",
+                            "completedAt": now
+                        });
+                        append_event_on_conn(
+                            tx,
+                            Some(&sid),
+                            "agent.turn.completed",
+                            &json!({
+                                "type": "turn.completed",
+                                "sessionId": sid,
+                                "threadId": eff_thread_id,
+                                "turnId": turn_id_val,
+                                "turn": turn_payload,
+                                "interrupted": true
+                            }),
+                        )?;
+                    }
+                    let updated = get_session_on_conn(tx, &sid)?;
+                    let seq = append_event_on_conn(
+                        tx,
+                        Some(&sid),
+                        "session.updated",
+                        &json!({ "session": updated }),
+                    )?;
                     return Ok(json!({
                         "ok": true,
                         "seq": seq,
@@ -1329,8 +1378,10 @@ impl DeskDb {
                         Some(&sid),
                         "agent.turn.started",
                         &json!({
+                            "type": "turn.started",
                             "sessionId": sid,
                             "threadId": thread_id,
+                            "turnId": turn_id,
                             "turn": turn_json
                         }),
                     )?;
@@ -1340,6 +1391,7 @@ impl DeskDb {
                     Some(&sid),
                     "agent.item.completed",
                     &json!({
+                        "type": "item.completed",
                         "sessionId": sid,
                         "threadId": thread_id,
                         "turnId": turn_id,
@@ -1382,13 +1434,48 @@ impl DeskDb {
         })
     }
 
-    /// Returns the oldest `'queued'` turn `(thread_id, turn_id, prompt_text)` for `session_id`, if any.
-    pub fn next_queued_session_turn(
+    pub fn register_artifact(
+        &self,
+        input: &crate::write_sessions::RegisterArtifactParams<'_>,
+    ) -> Result<(), DbError> {
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO artifacts \
+                     (id, kind, name, media_type, path, size_bytes, sha256, project_id, session_id, thread_id, item_id, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, NULL, ?10)",
+                    params![
+                        input.id,
+                        input.kind,
+                        input.name,
+                        input.media_type,
+                        input.rel_path,
+                        input.size_bytes,
+                        input.sha256,
+                        input.project_id,
+                        input.session_id,
+                        now,
+                    ],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    pub fn next_queued_session_turn_with_attachments(
         &self,
         session_id: &str,
-    ) -> Result<Option<(String, String, String)>, DbError> {
-        fn prompt_from_item_json(raw: &str) -> Option<String> {
+    ) -> Result<Option<(String, String, String, Vec<Value>)>, DbError> {
+        fn prompt_and_attachments_from_item_json(raw: &str) -> Option<(String, Vec<Value>)> {
             let item: Value = serde_json::from_str(raw).ok()?;
+            let attachments = item
+                .get("input")
+                .and_then(|v| v.get("attachments"))
+                .or_else(|| item.get("attachments"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             if let Some(text) = item
                 .get("input")
                 .and_then(|v| v.get("text"))
@@ -1396,14 +1483,11 @@ impl DeskDb {
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
             {
-                return Some(text.to_string());
+                return Some((text.to_string(), attachments));
             }
-            let attachments = item
-                .get("input")
-                .and_then(|v| v.get("attachments"))
-                .or_else(|| item.get("attachments"))
-                .and_then(Value::as_array)
-                .filter(|arr| !arr.is_empty())?;
+            if attachments.is_empty() {
+                return None;
+            }
             let labels: Vec<String> = attachments
                 .iter()
                 .filter_map(|att| {
@@ -1418,15 +1502,16 @@ impl DeskDb {
                         .map(ToString::to_string)
                 })
                 .collect();
-            if labels.is_empty() {
-                Some(format!("User sent {} attachment(s).", attachments.len()))
+            let prompt = if labels.is_empty() {
+                format!("User sent {} attachment(s).", attachments.len())
             } else {
-                Some(format!(
+                format!(
                     "User sent {} attachment(s): {}",
                     attachments.len(),
                     labels.join(", ")
-                ))
-            }
+                )
+            };
+            Some((prompt, attachments))
         }
 
         self.with_conn(|conn| {
@@ -1447,9 +1532,9 @@ impl DeskDb {
             let Some((thread_id, turn_id, turn_item_raw)) = queued else {
                 return Ok(None);
             };
-            let prompt = turn_item_raw
+            let (prompt, attachments) = turn_item_raw
                 .as_deref()
-                .and_then(prompt_from_item_json)
+                .and_then(prompt_and_attachments_from_item_json)
                 .or_else(|| {
                     let mut stmt = conn
                         .prepare(
@@ -1461,16 +1546,26 @@ impl DeskDb {
                     let mut rows = stmt.query([session_id]).ok()?;
                     while let Ok(Some(row)) = rows.next() {
                         if let Ok(raw) = row.get::<_, String>(0)
-                            && let Some(found) = prompt_from_item_json(&raw)
+                            && let Some(found) = prompt_and_attachments_from_item_json(&raw)
                         {
                             return Some(found);
                         }
                     }
                     None
                 })
-                .unwrap_or_else(|| "Continue the previous task.".to_string());
-            Ok(Some((thread_id, turn_id, prompt)))
+                .unwrap_or_else(|| ("Continue the previous task.".to_string(), Vec::new()));
+            Ok(Some((thread_id, turn_id, prompt, attachments)))
         })
+    }
+
+    /// Returns the oldest `'queued'` turn `(thread_id, turn_id, prompt_text)` for `session_id`, if any.
+    pub fn next_queued_session_turn(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(String, String, String)>, DbError> {
+        Ok(self
+            .next_queued_session_turn_with_attachments(session_id)?
+            .map(|(thread_id, turn_id, prompt, _)| (thread_id, turn_id, prompt)))
     }
 
     /// Transitions a `'queued'` turn to `'running'` when background execution begins.
@@ -1549,8 +1644,10 @@ impl DeskDb {
                     Some(&sid),
                     "agent.turn.started",
                     &json!({
+                        "type": "turn.started",
                         "sessionId": sid,
                         "threadId": tid,
+                        "turnId": trid,
                         "turn": {
                             "id": trid,
                             "sessionId": sid,
@@ -1581,14 +1678,42 @@ impl DeskDb {
         resume_token: Option<&str>,
         file_evidence: Option<Value>,
     ) -> Result<Value, DbError> {
-        let sid = session_id.to_string();
-        let tid = thread_id.to_string();
-        let trid = turn_id.to_string();
-        let text = assistant_text.to_string();
-        let resume = resume_token
+        self.complete_session_turn_with_params(CompleteSessionTurnParams {
+            session_id,
+            thread_id,
+            turn_id,
+            assistant_text,
+            resume_token,
+            file_evidence,
+            expected_provider: None,
+            expected_account_id: None,
+        })
+    }
+
+    pub fn complete_session_turn_with_params(
+        &self,
+        input: CompleteSessionTurnParams<'_>,
+    ) -> Result<Value, DbError> {
+        let sid = input.session_id.to_string();
+        let tid = input.thread_id.to_string();
+        let trid = input.turn_id.to_string();
+        let text = input.assistant_text.to_string();
+        let resume = input
+            .resume_token
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let exp_provider = input
+            .expected_provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_session_provider_id(s).unwrap_or_else(|| s.to_ascii_lowercase()));
+        let exp_account = input.expected_account_id.map(|opt| {
+            opt.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+        let file_evidence = input.file_evidence;
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -1614,6 +1739,24 @@ impl DeskDb {
                         "status": st
                     }));
                 }
+
+                let current_sess = get_session_on_conn(tx, &sid)?;
+                let current_norm_provider =
+                    normalize_session_provider_id(&current_sess.provider)
+                        .unwrap_or_else(|| current_sess.provider.to_ascii_lowercase());
+                let current_norm_account = current_sess
+                    .account_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let identity_matches = exp_provider
+                    .as_deref()
+                    .is_none_or(|p| p == current_norm_provider)
+                    && exp_account
+                        .as_ref()
+                        .is_none_or(|a| *a == current_norm_account);
+                let effective_resume = if identity_matches { resume.clone() } else { None };
 
                 tx.execute(
                     "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, ?2, ?3)",
@@ -1656,7 +1799,7 @@ impl DeskDb {
                      resume_token = COALESCE(?2, resume_token), \
                      updated_at = ?3 \
                      WHERE id = ?1",
-                    params![sid, resume, now],
+                    params![sid, effective_resume, now],
                 )?;
                 let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
@@ -1664,6 +1807,7 @@ impl DeskDb {
                     Some(&sid),
                     "agent.item.completed",
                     &json!({
+                        "type": "item.completed",
                         "sessionId": sid,
                         "threadId": tid,
                         "turnId": trid,
@@ -1675,6 +1819,7 @@ impl DeskDb {
                     Some(&sid),
                     "agent.turn.completed",
                     &json!({
+                        "type": "turn.completed",
                         "sessionId": sid,
                         "threadId": tid,
                         "turnId": trid,
@@ -1733,7 +1878,7 @@ impl DeskDb {
             )?;
             if inserted != 0 {
                 append_event_on_conn(tx, Some(session_id), "agent.item.completed", &json!({
-                    "sessionId":session_id, "threadId":thread_id, "turnId":turn_id, "item":item,
+                    "type": "item.completed", "sessionId":session_id, "threadId":thread_id, "turnId":turn_id, "item":item,
                 }))?;
             }
             Ok(())
@@ -1837,6 +1982,7 @@ impl DeskDb {
                     Some(&sid),
                     "agent.item.completed",
                     &json!({
+                        "type": "item.completed",
                         "sessionId": sid,
                         "threadId": tid,
                         "turnId": trid,
@@ -1848,6 +1994,7 @@ impl DeskDb {
                     Some(&sid),
                     "agent.turn.failed",
                     &json!({
+                        "type": "turn.failed",
                         "sessionId": sid,
                         "threadId": tid,
                         "turnId": trid,
@@ -2236,19 +2383,36 @@ impl DeskDb {
         let _ = extract_client_message_id(input)?;
         let sid = session_id.to_string();
         let mid = message_id.to_string();
-        let input_json = serde_json::to_string(input)?;
+        let patch_input = input.clone();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let changed = tx.execute(
-                    "UPDATE queued_messages SET input = ?3 WHERE id = ?1 AND session_id = ?2",
-                    params![mid, sid, input_json],
-                )?;
-                if changed == 0 {
+                let existing_raw: Option<String> = tx
+                    .query_row(
+                        "SELECT input FROM queued_messages WHERE id = ?1 AND session_id = ?2 LIMIT 1",
+                        params![mid, sid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(existing_raw) = existing_raw else {
                     return Err(DbError::NotFound {
                         code: "queue_item_not_found",
                         message: format!("Queued message {mid} not found"),
                     });
+                };
+                let mut merged = patch_input.clone();
+                if let (Ok(existing_val), Some(merged_obj)) = (
+                    serde_json::from_str::<Value>(&existing_raw),
+                    merged.as_object_mut(),
+                ) && !merged_obj.contains_key("attachments")
+                    && let Some(existing_att) = existing_val.get("attachments")
+                {
+                    merged_obj.insert("attachments".to_string(), existing_att.clone());
                 }
+                let input_json = serde_json::to_string(&merged)?;
+                tx.execute(
+                    "UPDATE queued_messages SET input = ?3 WHERE id = ?1 AND session_id = ?2",
+                    params![mid, sid, input_json],
+                )?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
@@ -2256,6 +2420,55 @@ impl DeskDb {
                     &json!({ "sessionId": sid, "messageId": mid }),
                 )?;
                 load_queued_messages_on_conn(tx, &sid)
+            })
+        })
+    }
+
+    pub fn peek_queued_message(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<QueuedMessageRecord, DbError> {
+        let sid = session_id.to_string();
+        let mid = message_id.to_string();
+        self.with_conn(|conn| {
+            let existing = load_queued_messages_on_conn(conn, &sid)?
+                .into_iter()
+                .find(|m| m.id == mid);
+            existing.ok_or_else(|| DbError::NotFound {
+                code: "queue_item_not_found",
+                message: format!("Queued message {mid} not found"),
+            })
+        })
+    }
+
+    pub fn set_session_resume_token_if_identity_matches(
+        &self,
+        session_id: &str,
+        resume_token: &str,
+        expected_provider: &str,
+        expected_account_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        let trimmed = resume_token.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let sid = session_id.to_string();
+        let tok = trimmed.to_string();
+        let exp_provider = expected_provider.to_string();
+        let exp_account = expected_account_id.map(ToString::to_string);
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let current = get_session_on_conn(tx, &sid)?;
+                if current.provider == exp_provider
+                    && current.account_id.as_deref() == exp_account.as_deref()
+                {
+                    tx.execute(
+                        "UPDATE sessions SET resume_token = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![sid, tok, now_iso()],
+                    )?;
+                }
+                Ok(())
             })
         })
     }
@@ -2268,7 +2481,6 @@ impl DeskDb {
     ) -> Result<(Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
         let sid = session_id.to_string();
         let mid = message_id.to_string();
-        let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let existing = load_queued_messages_on_conn(tx, &sid)?
@@ -2284,12 +2496,6 @@ impl DeskDb {
                     "DELETE FROM queued_messages WHERE id = ?1 AND session_id = ?2",
                     params![mid, sid],
                 )?;
-                if send_now {
-                    tx.execute(
-                        "UPDATE sessions SET status = 'running', updated_at = ?2 WHERE id = ?1",
-                        params![sid, now],
-                    )?;
-                }
                 append_event_on_conn(
                     tx,
                     Some(&sid),
@@ -3539,5 +3745,74 @@ mod tests {
                 .map(|t| t.status.as_str()),
             Some("queued")
         );
+    }
+
+    #[test]
+    fn next_queued_session_turn_with_attachments_and_register_artifact_roundtrip() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (session, _) = db
+            .create_session(&json!({ "provider": "codex", "cwd": "/tmp/ws" }))
+            .expect("create session");
+
+        let _running = db
+            .append_session_turn_message(&session.id, "messages", &json!({ "text": "first turn" }))
+            .expect("first turn");
+
+        let queued_att = json!({
+            "id": "art-queued-1",
+            "type": "image",
+            "kind": "image",
+            "name": "shot.png",
+            "mimeType": "image/png",
+            "mediaType": "image/png",
+            "sizeBytes": 12,
+            "path": "/tmp/data/chat-attachments/sessions/s1/art-queued-1-shot.png",
+            "source": { "type": "artifact", "artifactId": "art-queued-1" }
+        });
+        db.register_artifact(&super::RegisterArtifactParams {
+            id: "art-queued-1",
+            kind: "image",
+            name: "shot.png",
+            media_type: "image/png",
+            rel_path: "chat-attachments/sessions/s1/art-queued-1-shot.png",
+            size_bytes: 12,
+            sha256: Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+            project_id: None,
+            session_id: Some(&session.id),
+        })
+        .expect("register artifact");
+        let art = db.get_artifact("art-queued-1").expect("get artifact");
+        assert_eq!(art.kind, "image");
+        assert_eq!(art.media_type, "image/png");
+        assert_eq!(art.path, "chat-attachments/sessions/s1/art-queued-1-shot.png");
+
+        let queued = db
+            .append_session_turn_message(
+                &session.id,
+                "messages",
+                &json!({
+                    "input": {
+                        "text": "check queued image",
+                        "attachments": [queued_att]
+                    }
+                }),
+            )
+            .expect("queued turn");
+        let queued_id = queued["turnId"].as_str().expect("queued turnId");
+
+        let (_tid, next_turn_id, prompt, attachments) = db
+            .next_queued_session_turn_with_attachments(&session.id)
+            .expect("next queued")
+            .expect("some queued");
+        assert_eq!(next_turn_id, queued_id);
+        assert_eq!(prompt, "check queued image");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0]["id"], "art-queued-1");
+        assert_eq!(
+            attachments[0]["path"],
+            "/tmp/data/chat-attachments/sessions/s1/art-queued-1-shot.png"
+        );
+        assert_eq!(attachments[0]["source"]["type"], "artifact");
+        assert_eq!(attachments[0]["source"]["artifactId"], "art-queued-1");
     }
 }

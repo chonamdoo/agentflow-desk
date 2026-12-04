@@ -400,3 +400,37 @@ fn sends_composer_model_selection_with_attachments_and_falls_back_on_model_unava
         x.no_more();
     });
 }
+
+#[test]
+fn classify_send_error_maps_415_and_400_attachment_errors_to_files_and_retry_preserves_files() {
+    let err_415 = classify_send_error(desk_protocol::DeskError::HttpStatus {
+        status: 415,
+        message: "Unsupported attachment MIME type: image/heic".to_string(),
+    });
+    assert!(matches!(err_415, SendFailure::Files(msg) if msg.contains("image/heic")));
+
+    let err_400_att = classify_send_error(desk_protocol::DeskError::HttpStatus {
+        status: 400,
+        message: "too_many_attachments: At most 4 attachments".to_string(),
+    });
+    assert!(matches!(err_400_att, SendFailure::Files(msg) if msg.contains("too_many_attachments")));
+
+    let err_400_other = classify_send_error(desk_protocol::DeskError::HttpStatus {
+        status: 400,
+        message: "invalid prompt".to_string(),
+    });
+    assert!(matches!(err_400_other, SendFailure::Rejected(_)));
+
+    let mut outbox = SendOutbox::default();
+    let files = vec![ComposerAttachment {
+        path: std::path::PathBuf::from("/tmp/retry.png"),
+        name: "retry.png".to_string(),
+        size_bytes: 64,
+        kind: ComposerAttachmentKind::Image,
+        media_type: "image/png".to_string(),
+    }];
+    let intent = outbox
+        .capture_retry(Arc::from("local"), "sess-1", String::new(), files.clone(), None)
+        .expect("image-only retry captures attachments");
+    assert_eq!(intent.content.files, files);
+}

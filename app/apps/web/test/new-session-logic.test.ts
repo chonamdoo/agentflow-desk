@@ -242,6 +242,7 @@ describe("buildStartRequest", () => {
       autonomy: "auto",
       provider: "planner",
       model: "big",
+      workspace: { mode: "repo_root" },
     });
   });
 
@@ -256,24 +257,27 @@ describe("buildStartRequest", () => {
       model: "big",
       effort: "low",
       workKey: "issue:151",
+      workspace: { mode: "repo_root" },
     });
     expect(buildStartRequest("p1", input, resolved, "   ")).not.toHaveProperty("workKey");
   });
 
-  it("runs in the project folder when it isn't a git repository (#408)", () => {
+  it("runs in the project folder by default for both non-git and git repositories", () => {
     const notGit = projectWith({ isGitRepo: false });
     const resolved = resolveDraftChoice(choice(), defaults({ project: notGit }));
     expect(resolved.workspace).toBe("repo_root");
     expect(buildStartRequest("p1", input, resolved, "")).toMatchObject({
       workspace: { mode: "repo_root" },
     });
-    // A git project (or one detected before the flag existed) leaves it to the server.
-    expect(resolveDraftChoice(choice(), defaults()).workspace).toBe("worktree");
+    expect(resolveDraftChoice(choice(), defaults()).workspace).toBe("repo_root");
     const git = resolveDraftChoice(
       choice(),
       defaults({ project: projectWith({ isGitRepo: true }) }),
     );
-    expect(buildStartRequest("p1", input, git, "")).not.toHaveProperty("workspace");
+    expect(git.workspace).toBe("repo_root");
+    expect(buildStartRequest("p1", input, git, "")).toMatchObject({
+      workspace: { mode: "repo_root" },
+    });
   });
 
   it("carries the attachments of the first message", () => {

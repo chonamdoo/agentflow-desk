@@ -18,7 +18,12 @@ import { useComposerBounds } from "@/lib/toast-placement";
 import { cn } from "@/lib/utils";
 import type { SpeechToText } from "@/lib/voice/engines";
 import { type Draft, getDraft, useComposerStore } from "@/stores/composer";
-import { AttachmentStrip, filesToAttachments, toInputAttachments } from "./attachments";
+import {
+  AttachmentStrip,
+  filesToAttachments,
+  MAX_ATTACHMENT_MB,
+  toInputAttachments,
+} from "./attachments";
 import { DictationStrip } from "./dictation-strip";
 import { useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
@@ -112,13 +117,16 @@ export function ComposerBox({
 
   const attach = async (files: File[]) => {
     if (files.length === 0) return;
-    const { attachments, tooLarge, errors } = await filesToAttachments(files);
+    const current = getDraft(useComposerStore.getState(), draftKey).attachments;
+    const { attachments, tooLarge, issues } = await filesToAttachments(files, current);
     if (attachments.length > 0) addAttachments(draftKey, attachments);
     if (tooLarge.length > 0) {
-      toast.error("Attachments are limited to 20 MB", { description: tooLarge.join(", ") });
+      toast.error(`파일당 최대 ${MAX_ATTACHMENT_MB} MB까지 첨부할 수 있습니다.`, {
+        description: tooLarge.join(", "),
+      });
     }
-    for (const error of errors) {
-      if (!error.endsWith(" is larger than 20 MB")) toast.error(error);
+    for (const issue of issues) {
+      if (issue.code !== "too_large") toast.error(issue.message);
     }
   };
   const onPaste = (e: ClipboardEvent) => {
@@ -189,7 +197,11 @@ export function ComposerBox({
               type="file"
               multiple
               hidden
-              onChange={(e) => void attach(Array.from(e.target.files ?? []))}
+              onChange={(e) => {
+                const picked = Array.from(e.target.files ?? []);
+                e.currentTarget.value = "";
+                void attach(picked);
+              }}
             />
             <Tooltip>
               <TooltipTrigger asChild>

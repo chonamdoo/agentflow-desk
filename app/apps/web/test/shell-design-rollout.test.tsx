@@ -172,7 +172,7 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
       withRouter: true,
     });
     const preflight = await screen.findByTestId("new-session-preflight");
-    expect(preflight.textContent).toContain("New worktree");
+    expect(preflight.textContent).toContain("Project folder");
   });
 
   it("renders AmbientStatusFooter quota remaining % with warn/out states and dimmed stop when idle", async () => {

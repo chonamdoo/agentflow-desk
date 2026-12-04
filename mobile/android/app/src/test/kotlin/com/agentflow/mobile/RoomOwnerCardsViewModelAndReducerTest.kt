@@ -21,13 +21,18 @@ import com.agentflow.mobile.core.model.RoomCardCommitExecution
 import com.agentflow.mobile.core.model.RoomCardCommitPrefill
 import com.agentflow.mobile.core.model.RoomCardCommitResult
 import com.agentflow.mobile.core.model.RoomCardRemoteSettledException
+import com.agentflow.mobile.core.model.RoomMessage
+import com.agentflow.mobile.core.model.RoomMemberDetail
+import com.agentflow.mobile.core.model.RoomMessagesPage
 import com.agentflow.mobile.core.model.RoomOwnerCard
 import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardStatus
+import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.WorkflowRunSummary
+import com.agentflow.mobile.core.model.formatRoomDurationBadgeKo
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
@@ -392,5 +397,786 @@ class RoomOwnerCardsViewModelAndReducerTest {
         runCurrent()
         assertEquals("직접 입력 중인 메모", botLiveVm.composerState.value.input)
         assertNull(botLiveVm.consumeStagedHandoffDraft(botB.botId))
+    }
+
+    @Test
+    fun roomThreadViewModelManagesReplyTargetTransitionsAndAfDelegatedCardCommit() = runTest(mainDispatcher) {
+        val sentReplyTargets = mutableListOf<RoomReplyTarget?>()
+        val room1 = RoomSummary(
+            roomId = "room-1",
+            name = "기획 회의실",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 1,
+            maxHops = 6,
+            chainStatus = "idle",
+            state = "IDLE",
+            members = listOf("bot-a", "bot-b"),
+            workspacePath = "/tmp/rooms/room-1",
+            workspaceLabel = "agentflow-room-1",
+        )
+        val room2 = room1.copy(
+            roomId = "room-2",
+            name = "리뷰 회의실",
+            members = listOf("bot-c", "bot-d"),
+        )
+        val pendingCodingCard = RoomOwnerCard(
+            cardId = "card-af-1",
+            kind = RoomOwnerCardKind.ACTION_PROPOSAL,
+            roomId = "room-1",
+            chainId = "chain-1",
+            reason = "코딩 착수",
+            status = RoomOwnerCardStatus.PENDING,
+            expiresAtEpochMs = 2_000_000_000_000L,
+        )
+        val pendingPrefillCard = pendingCodingCard.copy(cardId = "card-prefill-1")
+
+        val repo = object : RoomRepository {
+            override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room1, room2))
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> =
+                Result.success(if (roomId == "room-2") room2 else room1)
+            override suspend fun createRoom(
+                name: String,
+                botIds: List<String>,
+                mode: String,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+                starterPrompt: String?,
+            ): Result<RoomSummary> = Result.success(room1)
+            override suspend fun updateRoom(
+                roomId: String,
+                name: String?,
+                botIds: List<String>?,
+                mode: String?,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+            ): Result<RoomSummary> = Result.success(room1)
+            override suspend fun sendMessage(
+                roomId: String,
+                content: String,
+                turnSeq: Int?,
+            ): Result<RoomSendResult> = Result.success(RoomSendResult(room = room1))
+            override suspend fun sendMessage(
+                roomId: String,
+                content: String,
+                turnSeq: Int?,
+                attachments: List<ChatAttachmentDraft>,
+                sendMode: RoomSendMode?,
+                resume: Boolean,
+                deepDrill: Boolean?,
+                replyTarget: RoomReplyTarget?,
+            ): Result<RoomSendResult> {
+                sentReplyTargets += replyTarget
+                return Result.success(RoomSendResult(room = room1))
+            }
+            override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
+                Result.success(room1)
+            override suspend fun commitRoomCard(
+                roomId: String,
+                cardId: String,
+                actionKind: RoomCardActionKind,
+                optionId: String?,
+                params: Map<String, String>?,
+            ): Result<RoomCardCommitResult> {
+                return if (cardId == "card-af-1") {
+                    Result.success(
+                        RoomCardCommitResult(
+                            room = room1,
+                            delegated = true,
+                            afRunId = "af-run-901",
+                            execution = RoomCardCommitExecution(
+                                actionKind = RoomCardActionKind.START_CODING_NEW_BRANCH,
+                                requiresHumanConfirmation = true,
+                                delegated = true,
+                                afRunId = "af-run-901",
+                            ),
+                        ),
+                    )
+                } else {
+                    Result.success(
+                        RoomCardCommitResult(
+                            room = room1,
+                            execution = RoomCardCommitExecution(
+                                actionKind = RoomCardActionKind.START_CODING_NEW_BRANCH,
+                                requiresHumanConfirmation = true,
+                                prefill = RoomCardCommitPrefill(
+                                    projectName = "agentflow-desk",
+                                    branchName = "feat/p2",
+                                    task = "구현 시작",
+                                ),
+                            ),
+                        ),
+                    )
+                }
+            }
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+
+        val vm = RoomThreadViewModel(repo)
+        vm.openRoom("room-1", room1)
+        runCurrent()
+
+        assertEquals(RoomReplyTarget.Auto, vm.state.value.replyTarget)
+        assertEquals("답장: 자동", vm.state.value.replyTarget.chipLabelKo)
+
+        vm.replyToBot("bot-a", "긴 한글 이름을 가진 아키텍처 설계 봇")
+        assertEquals(
+            RoomReplyTarget.Bot(botId = "bot-a", botName = "긴 한글 이름을 가진 아키텍처 설계 봇"),
+            vm.state.value.replyTarget,
+        )
+        assertEquals("답장: 긴 한글 이름을 가진 아키텍처 설계 봇", vm.state.value.replyTarget.chipLabelKo)
+        vm.editInput("설계 검토해 주세요")
+        vm.sendMessage()
+        runCurrent()
+
+        vm.selectReplyTarget(RoomReplyTarget.All)
+        assertEquals("답장: 모든 봇", vm.state.value.replyTarget.chipLabelKo)
+        vm.editInput("전체 의견 부탁")
+        vm.sendMessage()
+        runCurrent()
+
+        vm.selectReplyTarget(RoomReplyTarget.Auto)
+        vm.editInput("자동 분배")
+        vm.sendMessage()
+        runCurrent()
+
+        assertEquals(
+            listOf(
+                RoomReplyTarget.Bot(botId = "bot-a", botName = "긴 한글 이름을 가진 아키텍처 설계 봇"),
+                RoomReplyTarget.All,
+                RoomReplyTarget.Auto,
+            ),
+            sentReplyTargets,
+        )
+
+        vm.replyToBot("bot-a", "설계 봇")
+        val prunedRoom = room1.copy(members = listOf("bot-b", "bot-c"))
+        val reconciled = RoomThreadReducer.loaded(vm.state.value, prunedRoom)
+        assertEquals(RoomReplyTarget.Auto, reconciled.replyTarget)
+
+        vm.openRoom("room-2", room2)
+        runCurrent()
+        assertEquals(RoomReplyTarget.Auto, vm.state.value.replyTarget)
+
+        vm.openRoom("room-1", room1)
+        runCurrent()
+        val receivedMessages = mutableListOf<String>()
+        val msgJob = launch {
+            vm.messages.collect { receivedMessages += it }
+        }
+        val nowMs = 1_796_214_000_000L
+        vm.commitOwnerCard(pendingCodingCard, RoomCardActionKind.START_CODING_NEW_BRANCH, "opt-af", null, nowMs)
+        runCurrent()
+        assertTrue(receivedMessages.last().contains("af-run-901"))
+        assertNull(vm.state.value.pendingCommitHandoff)
+
+        vm.commitOwnerCard(pendingPrefillCard, RoomCardActionKind.START_CODING_NEW_BRANCH, "opt-pre", null, nowMs)
+        runCurrent()
+        assertEquals("feat/p2", vm.state.value.pendingCommitHandoff?.prefill?.branchName)
+        assertTrue(receivedMessages.last().contains("초안"))
+        msgJob.cancel()
+
+        assertEquals("3s 작업 완료", formatRoomDurationBadgeKo(3200L))
+        assertEquals("1s 작업 완료", formatRoomDurationBadgeKo(450L))
+        assertEquals("0s 작업 완료", formatRoomDurationBadgeKo(0L))
+        assertNull(formatRoomDurationBadgeKo(null))
+        assertNull(formatRoomDurationBadgeKo(-1L))
+    }
+
+    @Test
+    fun roomThreadViewModelPagesLatestMessagesAndPrependsOlderPageWithoutDuplicates() = runTest(mainDispatcher) {
+        val pageRequests = mutableListOf<Pair<String?, Int>>()
+        val msg38 = RoomMessage(messageId = "m-38", roomId = "room-big", senderRole = "user", content = "38", turnSeq = 18, seqOrder = 38, createdAtEpochMs = 1_038L)
+        val msg39 = RoomMessage(messageId = "m-39", roomId = "room-big", senderRole = "user", content = "39", turnSeq = 19, seqOrder = 39, createdAtEpochMs = 1_039L)
+        val msg40 = RoomMessage(messageId = "m-40", roomId = "room-big", senderRole = "assistant", senderBotId = "bot-a", content = "40", turnSeq = 19, seqOrder = 40, createdAtEpochMs = 1_040L)
+        val msg41 = RoomMessage(messageId = "m-41", roomId = "room-big", senderRole = "user", content = "41", turnSeq = 20, seqOrder = 41, createdAtEpochMs = 1_041L)
+        val msg42 = RoomMessage(messageId = "m-42", roomId = "room-big", senderRole = "assistant", senderBotId = "bot-b", content = "42", turnSeq = 20, seqOrder = 42, createdAtEpochMs = 1_042L)
+        val roomBig = RoomSummary(
+            roomId = "room-big",
+            name = "대형 회의실",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 20,
+            maxHops = 6,
+            chainStatus = "idle",
+            state = "IDLE",
+            members = listOf("bot-a", "bot-b"),
+            messages = listOf(msg38, msg39, msg40, msg41, msg42),
+        )
+
+        val repo = object : RoomRepository {
+            override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(roomBig))
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> = Result.success(roomBig)
+            override suspend fun listRoomMessagesPage(
+                roomId: String,
+                beforeSeq: String?,
+                limit: Int,
+            ): Result<RoomMessagesPage> {
+                pageRequests += beforeSeq to limit
+                return if (beforeSeq == null) {
+                    Result.success(
+                        RoomMessagesPage(
+                            roomId = roomId,
+                            messages = listOf(msg41, msg42),
+                            hasMore = true,
+                            nextBeforeSeq = "41",
+                            totalCount = 5,
+                        ),
+                    )
+                } else {
+                    Result.success(
+                        RoomMessagesPage(
+                            roomId = roomId,
+                            messages = listOf(msg39, msg40, msg41),
+                            hasMore = false,
+                            nextBeforeSeq = null,
+                            totalCount = 5,
+                        ),
+                    )
+                }
+            }
+            override suspend fun createRoom(
+                name: String,
+                botIds: List<String>,
+                mode: String,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+                starterPrompt: String?,
+            ): Result<RoomSummary> = Result.success(roomBig)
+            override suspend fun updateRoom(
+                roomId: String,
+                name: String?,
+                botIds: List<String>?,
+                mode: String?,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+            ): Result<RoomSummary> = Result.success(roomBig)
+            override suspend fun sendMessage(
+                roomId: String,
+                content: String,
+                turnSeq: Int?,
+            ): Result<RoomSendResult> = Result.success(RoomSendResult(room = roomBig))
+            override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
+                Result.success(roomBig)
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+
+        val vm = RoomThreadViewModel(repo)
+        vm.openRoom("room-big", roomBig)
+        runCurrent()
+
+        assertEquals(listOf("m-41", "m-42"), vm.state.value.room?.messages?.map { it.messageId })
+        assertTrue(vm.state.value.hasMoreMessages)
+        assertEquals("41", vm.state.value.nextBeforeSeq)
+        assertFalse(vm.state.value.isLoadingOlderMessages)
+
+        vm.loadOlderMessages()
+        runCurrent()
+
+        assertEquals(listOf("m-39", "m-40", "m-41", "m-42"), vm.state.value.room?.messages?.map { it.messageId })
+        assertFalse(vm.state.value.hasMoreMessages)
+        assertNull(vm.state.value.nextBeforeSeq)
+        assertFalse(vm.state.value.isLoadingOlderMessages)
+
+        vm.loadOlderMessages()
+        runCurrent()
+        assertEquals(
+            listOf(
+                null to RoomRepository.DEFAULT_ROOM_MESSAGES_PAGE_SIZE,
+                "41" to RoomRepository.DEFAULT_ROOM_MESSAGES_PAGE_SIZE,
+            ),
+            pageRequests,
+        )
+    }
+
+    @Test
+    fun roomThreadViewModelPreservesDraftAndReplyTargetPerRoomAcrossSwitchesAndClearsOnSend() = runTest(mainDispatcher) {
+        var failNextSend = false
+        val room1 = RoomSummary(
+            roomId = "room-1",
+            name = "기획실",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 1,
+            maxHops = 6,
+            chainStatus = "idle",
+            state = "IDLE",
+            members = listOf("bot-a", "bot-b"),
+        )
+        val room2 = room1.copy(
+            roomId = "room-2",
+            name = "디자인실",
+            members = listOf("bot-c", "bot-d"),
+        )
+
+        val repo = object : RoomRepository {
+            override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room1, room2))
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> =
+                Result.success(if (roomId == "room-2") room2 else room1)
+            override suspend fun createRoom(
+                name: String,
+                botIds: List<String>,
+                mode: String,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+                starterPrompt: String?,
+            ): Result<RoomSummary> = Result.success(room1)
+            override suspend fun updateRoom(
+                roomId: String,
+                name: String?,
+                botIds: List<String>?,
+                mode: String?,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+            ): Result<RoomSummary> = Result.success(room1)
+            override suspend fun sendMessage(
+                roomId: String,
+                content: String,
+                turnSeq: Int?,
+            ): Result<RoomSendResult> = Result.success(RoomSendResult(room = if (roomId == "room-2") room2 else room1))
+            override suspend fun sendMessage(
+                roomId: String,
+                content: String,
+                turnSeq: Int?,
+                attachments: List<ChatAttachmentDraft>,
+                sendMode: RoomSendMode?,
+                resume: Boolean,
+                deepDrill: Boolean?,
+                replyTarget: RoomReplyTarget?,
+            ): Result<RoomSendResult> {
+                if (failNextSend) {
+                    failNextSend = false
+                    return Result.failure(IllegalStateException("전송 실패"))
+                }
+                return Result.success(RoomSendResult(room = if (roomId == "room-2") room2 else room1))
+            }
+            override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
+                Result.success(room1)
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+
+        val vm = RoomThreadViewModel(repo)
+        vm.openRoom("room-1", room1)
+        runCurrent()
+
+        vm.editInput("기획실 작성 중인 초안")
+        vm.replyToBot("bot-a", "설계 봇")
+
+        vm.openRoom("room-2", room2)
+        runCurrent()
+        assertEquals("", vm.state.value.composerInput)
+        assertEquals(RoomReplyTarget.Auto, vm.state.value.replyTarget)
+
+        vm.editInput("디자인실 작성 중인 초안")
+        vm.selectReplyTarget(RoomReplyTarget.All)
+
+        vm.openRoom("room-1", room1)
+        runCurrent()
+        assertEquals("기획실 작성 중인 초안", vm.state.value.composerInput)
+        assertEquals(RoomReplyTarget.Bot("bot-a", "설계 봇"), vm.state.value.replyTarget)
+
+        vm.openRoom("room-2", room2)
+        runCurrent()
+        assertEquals("디자인실 작성 중인 초안", vm.state.value.composerInput)
+        assertEquals(RoomReplyTarget.All, vm.state.value.replyTarget)
+
+        failNextSend = true
+        vm.sendMessage()
+        runCurrent()
+        assertEquals("디자인실 작성 중인 초안", vm.state.value.composerInput)
+        assertEquals(RoomReplyTarget.All, vm.state.value.replyTarget)
+
+        vm.sendMessage()
+        runCurrent()
+        assertEquals("", vm.state.value.composerInput)
+        assertEquals(RoomReplyTarget.Auto, vm.state.value.replyTarget)
+        assertFalse("room-2" in vm.state.value.draftsByRoomId)
+
+        vm.openRoom("room-1", room1)
+        runCurrent()
+        assertEquals("기획실 작성 중인 초안", vm.state.value.composerInput)
+        assertEquals(RoomReplyTarget.Bot("bot-a", "설계 봇"), vm.state.value.replyTarget)
+
+        vm.openRoom("room-2", room2)
+        runCurrent()
+        assertEquals("", vm.state.value.composerInput)
+        assertEquals(RoomReplyTarget.Auto, vm.state.value.replyTarget)
+    }
+
+    @Test
+    fun roomThreadViewModelGuardsStaleRoomMutationsPreservesAttachmentsAndInFlightFlags() = runTest(mainDispatcher) {
+        val sendAGate = CompletableDeferred<RoomSendResult>()
+        val commitAGate = CompletableDeferred<RoomCardCommitResult>()
+        var sendACalls = 0
+        var commitACalls = 0
+        val attA = ChatAttachmentDraft(
+            id = "att-a1",
+            name = "spec-a.png",
+            mimeType = "image/png",
+            sizeBytes = 1024L,
+            dataBase64 = "AA==",
+        )
+        val attB = ChatAttachmentDraft(
+            id = "att-b1",
+            name = "spec-b.png",
+            mimeType = "image/png",
+            sizeBytes = 2048L,
+            dataBase64 = "BB==",
+        )
+        val cardA = RoomOwnerCard(
+            cardId = "  card-a1  ",
+            kind = RoomOwnerCardKind.ACTION_PROPOSAL,
+            roomId = "room-a",
+            chainId = "chain-a",
+            reason = "코딩 시작",
+            status = RoomOwnerCardStatus.PENDING,
+            expiresAtEpochMs = 2_000_000_000_000L,
+        )
+        val roomA = RoomSummary(
+            roomId = "room-a",
+            name = "방 A",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 1,
+            maxHops = 6,
+            chainStatus = "halted",
+            state = "HALTED",
+            members = listOf("bot-a", "bot-b"),
+            ownerCards = listOf(cardA),
+        )
+        val roomB = RoomSummary(
+            roomId = "room-b",
+            name = "방 B",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 1,
+            maxHops = 6,
+            chainStatus = "idle",
+            state = "IDLE",
+            members = listOf("bot-c", "bot-d"),
+        )
+
+        val repo = object : RoomRepository {
+            override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(roomA, roomB))
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> =
+                Result.success(if (roomId == "room-b") roomB else roomA)
+            override suspend fun createRoom(
+                name: String,
+                botIds: List<String>,
+                mode: String,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+                starterPrompt: String?,
+            ): Result<RoomSummary> = Result.success(roomA)
+            override suspend fun updateRoom(
+                roomId: String,
+                name: String?,
+                botIds: List<String>?,
+                mode: String?,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+            ): Result<RoomSummary> = Result.success(roomA)
+            override suspend fun sendMessage(
+                roomId: String,
+                content: String,
+                turnSeq: Int?,
+            ): Result<RoomSendResult> = Result.success(RoomSendResult(room = roomA))
+            override suspend fun sendMessage(
+                roomId: String,
+                content: String,
+                turnSeq: Int?,
+                attachments: List<ChatAttachmentDraft>,
+                sendMode: RoomSendMode?,
+                resume: Boolean,
+                deepDrill: Boolean?,
+                replyTarget: RoomReplyTarget?,
+            ): Result<RoomSendResult> {
+                if (roomId == "room-a" && !resume) {
+                    sendACalls += 1
+                    return Result.success(sendAGate.await())
+                }
+                return Result.success(RoomSendResult(room = if (roomId == "room-b") roomB else roomA))
+            }
+            override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
+                Result.success(roomA)
+            override suspend fun commitRoomCard(
+                roomId: String,
+                cardId: String,
+                actionKind: RoomCardActionKind,
+                optionId: String?,
+                params: Map<String, String>?,
+            ): Result<RoomCardCommitResult> {
+                commitACalls += 1
+                return Result.success(commitAGate.await())
+            }
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+
+        val vm = RoomThreadViewModel(repo)
+        val handoffs = mutableListOf<String>()
+        val handoffJob = launch {
+            vm.botHandoffs.collect { handoffs += it.botId }
+        }
+
+        vm.openRoom("room-a", roomA)
+        runCurrent()
+        vm.editInput("A 메시지")
+        vm.addAttachment(attA)
+        vm.replyToBot("bot-a", "봇 A")
+        vm.sendMessage()
+        val nowMs = 1_796_214_000_000L
+        vm.commitOwnerCard(cardA, RoomCardActionKind.CONTINUE_WITH_BOT, "opt-1", null, nowMs)
+        runCurrent()
+        assertEquals(1, sendACalls)
+        assertEquals(1, commitACalls)
+
+        vm.openRoom("room-b", roomB)
+        runCurrent()
+        assertFalse(vm.state.value.isSending)
+        assertTrue(vm.state.value.committingCardIds.isEmpty())
+        vm.editInput("B 초안")
+        vm.addAttachment(attB)
+        vm.selectReplyTarget(RoomReplyTarget.All)
+
+        vm.openRoom("room-a", roomA)
+        runCurrent()
+        assertTrue(vm.state.value.isSending)
+        assertTrue("card-a1" in vm.state.value.committingCardIds)
+        vm.sendMessage()
+        vm.commitOwnerCard(cardA, RoomCardActionKind.CONTINUE_WITH_BOT, "opt-1", null, nowMs)
+        runCurrent()
+        assertEquals(1, sendACalls)
+        assertEquals(1, commitACalls)
+
+        vm.openRoom("room-b", roomB)
+        runCurrent()
+        assertEquals("B 초안", vm.state.value.composerInput)
+        assertEquals(listOf("att-b1"), vm.state.value.attachments.map { it.id })
+        assertEquals(RoomReplyTarget.All, vm.state.value.replyTarget)
+
+        sendAGate.complete(RoomSendResult(room = roomA))
+        commitAGate.complete(
+            RoomCardCommitResult(
+                room = roomA,
+                execution = RoomCardCommitExecution(
+                    actionKind = RoomCardActionKind.CONTINUE_WITH_BOT,
+                    requiresHumanConfirmation = true,
+                    prefill = RoomCardCommitPrefill(botId = "bot-a", prompt = "A 이어가기"),
+                ),
+            ),
+        )
+        runCurrent()
+
+        assertEquals("room-b", vm.state.value.roomId)
+        assertEquals("room-b", vm.state.value.room?.roomId)
+        assertEquals("B 초안", vm.state.value.composerInput)
+        assertEquals(listOf("att-b1"), vm.state.value.attachments.map { it.id })
+        assertEquals(RoomReplyTarget.All, vm.state.value.replyTarget)
+        assertNull(vm.state.value.pendingCommitHandoff)
+        assertTrue(handoffs.isEmpty())
+        assertFalse("room-a" in vm.state.value.sendingRoomIds)
+        assertFalse("room-a" in vm.state.value.committingCardIdsByRoom)
+        assertFalse("room-a" in vm.state.value.draftsByRoomId)
+
+        vm.openRoom("room-a", roomA)
+        runCurrent()
+        assertEquals("", vm.state.value.composerInput)
+        assertTrue(vm.state.value.attachments.isEmpty())
+        vm.replyToBot("bot-b", "봇 B")
+        vm.resumeRoom("재개 지시")
+        runCurrent()
+        assertEquals(RoomReplyTarget.Bot("bot-b", "봇 B"), vm.state.value.replyTarget)
+        handoffJob.cancel()
+    }
+
+    @Test
+    fun roomReducerPreservesPagingWindowPreventsGapAndReconcilesPausedMember() {
+        val m10 = RoomMessage(messageId = "m-10", roomId = "r1", senderRole = "user", content = "10", turnSeq = 5, seqOrder = 10)
+        val m41 = RoomMessage(messageId = "m-41", roomId = "r1", senderRole = "user", content = "41", turnSeq = 20, seqOrder = 41)
+        val m42 = RoomMessage(messageId = "m-42", roomId = "r1", senderRole = "assistant", senderBotId = "bot-a", content = "42", turnSeq = 20, seqOrder = 42)
+        val m43 = RoomMessage(messageId = "m-43", roomId = "r1", senderRole = "user", content = "43", turnSeq = 21, seqOrder = 43)
+        val m95 = RoomMessage(messageId = "m-95", roomId = "r1", senderRole = "assistant", senderBotId = "bot-a", content = "95", turnSeq = 47, seqOrder = 95)
+
+        val baseRoom = RoomSummary(
+            roomId = "r1",
+            name = "페이징 룸",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 20,
+            maxHops = 6,
+            chainStatus = "idle",
+            state = "IDLE",
+            members = listOf("bot-a", "bot-b"),
+            memberDetails = listOf(
+                RoomMemberDetail(botId = "bot-a", displayName = "봇 A", state = "active"),
+                RoomMemberDetail(botId = "bot-b", displayName = "봇 B", state = "paused"),
+            ),
+            messages = listOf(m10, m41, m42),
+        )
+
+        val initial = RoomThreadReducer.switchRoom(RoomThreadReducer.opening("r1"), "r1")
+            .let { RoomThreadReducer.selectReplyTarget(it, RoomReplyTarget.Bot("bot-b", "봇 B")) }
+        val loaded = RoomThreadReducer.loaded(
+            state = initial,
+            room = baseRoom,
+            initialPage = RoomMessagesPage(
+                roomId = "r1",
+                messages = listOf(m41, m42),
+                hasMore = true,
+                nextBeforeSeq = "41",
+            ),
+        )
+        assertEquals(RoomReplyTarget.Auto, loaded.replyTarget)
+        assertEquals(listOf("m-41", "m-42"), loaded.room?.messages?.map { it.messageId })
+
+        val afterSend = RoomThreadReducer.sendSucceeded(
+            state = loaded,
+            updatedRoom = baseRoom.copy(messages = listOf(m10, m41, m42, m43)),
+            sentMessage = m43,
+            roomId = "r1",
+        )
+        assertEquals(listOf("m-41", "m-42", "m-43"), afterSend.room?.messages?.map { it.messageId })
+        assertTrue(afterSend.hasMoreMessages)
+        assertEquals("41", afterSend.nextBeforeSeq)
+
+        val afterGapRefresh = RoomThreadReducer.loaded(
+            state = afterSend,
+            room = baseRoom.copy(messages = listOf(m95)),
+            initialPage = RoomMessagesPage(
+                roomId = "r1",
+                messages = listOf(m95),
+                hasMore = true,
+                nextBeforeSeq = "95",
+            ),
+        )
+        assertEquals(listOf("m-95"), afterGapRefresh.room?.messages?.map { it.messageId })
+        assertEquals("95", afterGapRefresh.nextBeforeSeq)
+
+        val afterTransientPageFail = RoomThreadReducer.loaded(
+            state = RoomThreadReducer.opening("r1"),
+            room = baseRoom,
+            initialPage = null,
+            pageLoadFailed = true,
+        )
+        assertTrue(afterTransientPageFail.hasMoreMessages)
+        assertEquals("10", afterTransientPageFail.nextBeforeSeq)
+
+        val afterPostSendGap = RoomThreadReducer.sendSucceeded(
+            state = loaded,
+            updatedRoom = baseRoom.copy(messages = listOf(m95)),
+            sentMessage = null,
+            roomId = "r1",
+        )
+        assertEquals(listOf("m-95"), afterPostSendGap.room?.messages?.map { it.messageId })
+        assertTrue(afterPostSendGap.hasMoreMessages)
+        assertEquals("95", afterPostSendGap.nextBeforeSeq)
+
+        val targetedState = RoomThreadReducer.selectReplyTarget(loaded, RoomReplyTarget.Bot("bot-a", "봇 A"))
+        val afterRealtimeMemberRemoved = RoomThreadReducer.applyRealtime(
+            state = targetedState,
+            event = DeskRealtimeEvent.RoomUpdated(
+                roomId = "r1",
+                members = listOf("bot-c", "bot-d"),
+                timestampEpochMs = 1_796_214_500_000L,
+            ),
+        )
+        assertEquals(RoomReplyTarget.Auto, afterRealtimeMemberRemoved.replyTarget)
+    }
+
+    @Test
+    fun round3FixesPreserveNewlyTypedDraftAttachmentsAndInFlightFlagsAcrossLoaded() = runTest(mainDispatcher) {
+        val sendGate = CompletableDeferred<RoomSendResult>()
+        val attNew = ChatAttachmentDraft(
+            id = "att-new",
+            name = "new-attachment.png",
+            mimeType = "image/png",
+            sizeBytes = 512L,
+            dataBase64 = "CC==",
+        )
+        val room1 = RoomSummary(
+            roomId = "room-1",
+            name = "방 1",
+            mode = "coordinator",
+            memberCount = 2,
+            turnSeq = 1,
+            maxHops = 6,
+            chainStatus = "idle",
+            state = "IDLE",
+            members = listOf("bot-a", "bot-b"),
+        )
+        val repo = object : RoomRepository {
+            override suspend fun listRooms(): Result<List<RoomSummary>> = Result.success(listOf(room1))
+            override suspend fun getRoom(roomId: String): Result<RoomSummary> = Result.success(room1)
+            override suspend fun createRoom(
+                name: String,
+                botIds: List<String>,
+                mode: String,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+                starterPrompt: String?,
+            ): Result<RoomSummary> = Result.success(room1)
+            override suspend fun updateRoom(
+                roomId: String,
+                name: String?,
+                botIds: List<String>?,
+                mode: String?,
+                maxHops: Int?,
+                coordinatorBotId: String?,
+            ): Result<RoomSummary> = Result.success(room1)
+            override suspend fun sendMessage(
+                roomId: String,
+                content: String,
+                turnSeq: Int?,
+            ): Result<RoomSendResult> = Result.success(RoomSendResult(room = room1))
+            override suspend fun sendMessage(
+                roomId: String,
+                content: String,
+                turnSeq: Int?,
+                attachments: List<ChatAttachmentDraft>,
+                sendMode: RoomSendMode?,
+                resume: Boolean,
+                deepDrill: Boolean?,
+                replyTarget: RoomReplyTarget?,
+            ): Result<RoomSendResult> = Result.success(sendGate.await())
+            override suspend fun stopRoom(roomId: String, reason: String?): Result<RoomSummary> =
+                Result.success(room1)
+            override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> = emptyFlow()
+        }
+
+        val vm = RoomThreadViewModel(repo)
+        vm.openRoom("room-1", room1)
+        runCurrent()
+
+        vm.editInput("첫 번째 메시지")
+        vm.sendMessage()
+        runCurrent()
+
+        vm.editInput("전송 중 새로 입력한 초안")
+        vm.addAttachment(attNew)
+        vm.replyToBot("bot-a", "봇 A")
+
+        sendGate.complete(RoomSendResult(room = room1))
+        runCurrent()
+
+        assertEquals("전송 중 새로 입력한 초안", vm.state.value.composerInput)
+        assertEquals(listOf("att-new"), vm.state.value.attachments.map { it.id })
+        assertEquals(RoomReplyTarget.Bot("bot-a", "봇 A"), vm.state.value.replyTarget)
+
+        val updatingAndStopping = RoomThreadReducer.stopStarted(
+            RoomThreadReducer.updateStarted(vm.state.value, roomId = "room-1"),
+            roomId = "room-1",
+        )
+        val afterConcurrentLoaded = RoomThreadReducer.loaded(updatingAndStopping, room1)
+        assertTrue(afterConcurrentLoaded.isUpdating)
+        assertTrue(afterConcurrentLoaded.isStopping)
+        assertTrue("room-1" in afterConcurrentLoaded.updatingRoomIds)
+        assertTrue("room-1" in afterConcurrentLoaded.stoppingRoomIds)
+
+        val afterUpdateDone = RoomThreadReducer.updateSucceeded(afterConcurrentLoaded, room1, roomId = "room-1")
+        assertFalse(afterUpdateDone.isUpdating)
+        assertTrue(afterUpdateDone.isStopping)
+
+        val afterStopDone = RoomThreadReducer.stopSucceeded(afterUpdateDone, room1, roomId = "room-1")
+        assertFalse(afterStopDone.isStopping)
     }
 }

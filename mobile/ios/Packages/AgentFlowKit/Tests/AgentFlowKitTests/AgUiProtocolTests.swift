@@ -1,4 +1,4 @@
-import AgentFlowAGUI
+@testable import AgentFlowAGUI
 import Foundation
 import XCTest
 
@@ -270,6 +270,327 @@ final class AgUiProtocolTests: XCTestCase {
         XCTAssertEqual(rateLimitCounter.value, 2)
         MockAgUiURLProtocol.handler = nil
     }
+
+    func testRetryAfterHeaderParsingSecondsHttpDateAndClamping() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds("60", now: now), 60)
+        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds(" 2.5 ", now: now), 2.5)
+        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds("999", now: now), 120)
+        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds("0", now: now), 0)
+        XCTAssertNil(URLSessionAgUiStreamClient.parseRetryAfterSeconds("-5", now: now))
+        XCTAssertNil(URLSessionAgUiStreamClient.parseRetryAfterSeconds("not-a-date", now: now))
+        XCTAssertNil(URLSessionAgUiStreamClient.parseRetryAfterSeconds("   ", now: now))
+
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        let futureHeader = formatter.string(from: now.addingTimeInterval(45))
+        let parsedFuture = URLSessionAgUiStreamClient.parseRetryAfterSeconds(futureHeader, now: now)
+        XCTAssertEqual(parsedFuture ?? -1, 45, accuracy: 1.0)
+
+        let farFutureHeader = formatter.string(from: now.addingTimeInterval(600))
+        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds(farFutureHeader, now: now), 120)
+
+        let pastHeader = formatter.string(from: now.addingTimeInterval(-30))
+        XCTAssertEqual(URLSessionAgUiStreamClient.parseRetryAfterSeconds(pastHeader, now: now), 0)
+
+        let asctimeReference = Date(timeIntervalSince1970: 784_111_747)
+        let asctimeParsed = URLSessionAgUiStreamClient.parseRetryAfterSeconds(
+            "Sun Nov  6 08:49:37 1994",
+            now: asctimeReference
+        )
+        XCTAssertEqual(asctimeParsed ?? -1, 30, accuracy: 1.0)
+    }
+
+    func testStreamClientHonorsRetryAfterOn429And503WithoutBurningMaxAttempts() async throws {
+        let counter = LockedCounter()
+        let recordedSleeps = LockedDoubles()
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        let httpDateHeader = formatter.string(from: fixedNow.addingTimeInterval(30))
+
+        MockAgUiURLProtocol.handler = { request in
+            let call = counter.increment()
+            if call == 1 {
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 429,
+                    httpVersion: nil,
+                    headerFields: ["Retry-After": "60"]
+                )!
+                return (response, Data())
+            }
+            if call == 2 {
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 503,
+                    httpVersion: nil,
+                    headerFields: ["Retry-After": httpDateHeader]
+                )!
+                return (response, Data())
+            }
+            if call == 3 {
+                let response = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 429,
+                    httpVersion: nil,
+                    headerFields: ["Retry-After": "500"]
+                )!
+                return (response, Data())
+            }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            let body = Data("data: {\"type\":\"RUN_STARTED\",\"threadId\":\"b1\",\"runId\":\"r1\",\"timestamp\":1}\n\n".utf8)
+            return (response, body)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockAgUiURLProtocol.self]
+        let client = URLSessionAgUiStreamClient(
+            session: URLSession(configuration: config),
+            reconnectPolicy: AgUiReconnectPolicy(
+                initialDelaySeconds: 0.75,
+                maxDelaySeconds: 20.0,
+                multiplier: 2.0,
+                maxAttempts: 1,
+                maxRetryAfterSeconds: 120.0
+            ),
+            sleep: { delay in
+                recordedSleeps.append(delay)
+            },
+            now: { fixedNow }
+        )
+
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:4317/api/ag-ui/bots/b1/stream"))
+        var receivedEvent = false
+        for await output in client.stream(url: url, bearerToken: "tok") {
+            if case .event(.runStarted) = output {
+                receivedEvent = true
+                break
+            }
+        }
+        MockAgUiURLProtocol.handler = nil
+
+        XCTAssertTrue(receivedEvent)
+        XCTAssertEqual(counter.value, 4)
+        let sleeps = recordedSleeps.values
+        XCTAssertEqual(sleeps.count, 3)
+        XCTAssertEqual(sleeps[0], 60.0, accuracy: 0.01)
+        XCTAssertEqual(sleeps[1], 30.0, accuracy: 1.0)
+        XCTAssertEqual(sleeps[2], 120.0, accuracy: 0.01)
+
+        let persistentCounter = LockedCounter()
+        let persistentSleeps = LockedDoubles()
+        MockAgUiURLProtocol.handler = { request in
+            persistentCounter.increment()
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 429,
+                httpVersion: nil,
+                headerFields: ["Retry-After": "0"]
+            )!
+            return (response, Data())
+        }
+        let cappedClient = URLSessionAgUiStreamClient(
+            session: URLSession(configuration: config),
+            reconnectPolicy: AgUiReconnectPolicy(
+                initialDelaySeconds: 0.5,
+                maxDelaySeconds: 4.0,
+                multiplier: 2.0,
+                maxAttempts: 1,
+                maxRetryAfterSeconds: 120.0
+            ),
+            sleep: { delay in
+                persistentSleeps.append(delay)
+            },
+            now: { fixedNow }
+        )
+        var cappedStatuses: [AgUiStreamConnectionStatus] = []
+        for await output in cappedClient.stream(url: url, bearerToken: "tok") {
+            if case .status(let status) = output {
+                cappedStatuses.append(status)
+            }
+        }
+        MockAgUiURLProtocol.handler = nil
+        XCTAssertEqual(persistentCounter.value, 5)
+        XCTAssertEqual(persistentSleeps.values, [0.5, 1.0, 2.0, 4.0])
+        XCTAssertEqual(cappedStatuses.last, .failed("AG-UI stream returned HTTP 429 after retries"))
+    }
+
+    func testStreamClientQuickEofWithEventExhaustsMaxAttemptsAndSustainedHealthyStreamResetsOnEofAndCatch() async throws {
+        let quickEventCounter = LockedCounter()
+        let quickEventSleeps = LockedDoubles()
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+
+        MockAgUiURLProtocol.handler = { request in
+            let call = quickEventCounter.increment()
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            let body = Data("data: {\"type\":\"RUN_STARTED\",\"threadId\":\"b1\",\"runId\":\"quick-\(call)\",\"timestamp\":\(call)}\n\n".utf8)
+            return (response, body)
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockAgUiURLProtocol.self]
+        let quickClient = URLSessionAgUiStreamClient(
+            session: URLSession(configuration: config),
+            reconnectPolicy: AgUiReconnectPolicy(
+                initialDelaySeconds: 0.75,
+                maxDelaySeconds: 20.0,
+                multiplier: 2.0,
+                maxAttempts: 3,
+                minHealthyConnectionSeconds: 5.0
+            ),
+            sleep: { delay in
+                quickEventSleeps.append(delay)
+            },
+            now: { fixedNow }
+        )
+
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:4317/api/ag-ui/bots/b1/stream"))
+        var quickStatuses: [AgUiStreamConnectionStatus] = []
+        for await output in quickClient.stream(url: url, bearerToken: "tok") {
+            if case .status(let status) = output {
+                quickStatuses.append(status)
+            }
+        }
+        XCTAssertEqual(quickEventCounter.value, 4)
+        XCTAssertEqual(quickEventSleeps.values, [0.75, 1.5, 3.0])
+        XCTAssertEqual(quickStatuses.last, .failed("Stream closed after retries"))
+
+        let sustainedCounter = LockedCounter()
+        let sustainedSleeps = LockedDoubles()
+        let clock = MutableTestClock(start: fixedNow)
+        MockAgUiURLProtocol.handler = { request in
+            let call = sustainedCounter.increment()
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            let body = Data("data: {\"type\":\"RUN_STARTED\",\"threadId\":\"b1\",\"runId\":\"ok-\(call)\",\"timestamp\":\(call)}\n\n".utf8)
+            return (response, body)
+        }
+
+        let sustainedClient = URLSessionAgUiStreamClient(
+            session: URLSession(configuration: config),
+            reconnectPolicy: AgUiReconnectPolicy(
+                initialDelaySeconds: 0.75,
+                maxDelaySeconds: 20.0,
+                multiplier: 2.0,
+                maxAttempts: 1,
+                minHealthyConnectionSeconds: 5.0
+            ),
+            sleep: { delay in
+                sustainedSleeps.append(delay)
+            },
+            now: { clock.advanceAndRead(by: 6.0) }
+        )
+
+        var seenRunIds: [String] = []
+        for await output in sustainedClient.stream(url: url, bearerToken: "tok") {
+            if case .event(.runStarted(_, let runId, _)) = output {
+                seenRunIds.append(runId)
+                if seenRunIds.count == 3 {
+                    break
+                }
+            }
+        }
+        XCTAssertEqual(seenRunIds, ["ok-1", "ok-2", "ok-3"])
+        XCTAssertEqual(sustainedSleeps.values, [0.75, 0.75])
+
+        let dropCounter = LockedCounter()
+        let dropSleeps = LockedDoubles()
+        let dropClock = MutableTestClock(start: fixedNow)
+        MockAgUiURLProtocol.streamHandler = { request, send in
+            let call = dropCounter.increment()
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "text/event-stream"]
+            )!
+            let body = Data("data: {\"type\":\"RUN_STARTED\",\"threadId\":\"b1\",\"runId\":\"drop-\(call)\",\"timestamp\":\(call)}\n\n".utf8)
+            send(response, body, URLError(.networkConnectionLost))
+        }
+        MockAgUiURLProtocol.handler = nil
+
+        let dropClient = URLSessionAgUiStreamClient(
+            session: URLSession(configuration: config),
+            reconnectPolicy: AgUiReconnectPolicy(
+                initialDelaySeconds: 0.75,
+                maxDelaySeconds: 20.0,
+                multiplier: 2.0,
+                maxAttempts: 1,
+                minHealthyConnectionSeconds: 5.0
+            ),
+            sleep: { delay in
+                dropSleeps.append(delay)
+            },
+            now: { dropClock.advanceAndRead(by: 6.0) }
+        )
+
+        var droppedRunIds: [String] = []
+        for await output in dropClient.stream(url: url, bearerToken: "tok") {
+            if case .event(.runStarted(_, let runId, _)) = output {
+                droppedRunIds.append(runId)
+                if droppedRunIds.count == 3 {
+                    break
+                }
+            }
+        }
+        MockAgUiURLProtocol.streamHandler = nil
+
+        XCTAssertEqual(droppedRunIds, ["drop-1", "drop-2", "drop-3"])
+        XCTAssertEqual(dropSleeps.values, [0.75, 0.75])
+    }
+}
+
+private final class MutableTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(start: Date) {
+        self.current = start
+    }
+
+    func advanceAndRead(by seconds: TimeInterval) -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        let value = current
+        current = current.addingTimeInterval(seconds)
+        return value
+    }
+}
+
+private final class LockedDoubles: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [Double] = []
+
+    var values: [Double] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
+
+    func append(_ value: Double) {
+        lock.lock()
+        items.append(value)
+        lock.unlock()
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {
@@ -293,11 +614,30 @@ private final class LockedCounter: @unchecked Sendable {
 
 private final class MockAgUiURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+    nonisolated(unsafe) static var streamHandler: ((URLRequest, (HTTPURLResponse, Data, Error?) -> Void) -> Void)?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        if let streamHandler = Self.streamHandler {
+            streamHandler(request) { response, data, error in
+                self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                if !data.isEmpty {
+                    self.client?.urlProtocol(self, didLoad: data)
+                }
+                if let error {
+                    let clientRef = self.client
+                    let protoRef = self
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(20)) {
+                        clientRef?.urlProtocol(protoRef, didFailWithError: error)
+                    }
+                } else {
+                    self.client?.urlProtocolDidFinishLoading(self)
+                }
+            }
+            return
+        }
         guard let handler = Self.handler else {
             client?.urlProtocol(self, didFailWithError: URLError(.unknown))
             return

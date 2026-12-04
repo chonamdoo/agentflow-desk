@@ -114,6 +114,7 @@ public protocol BotRepository: Sendable {
     func fetchBotMessages(botId: String, conversationId: String?) async throws -> BotChatThread
     func deleteBot(botId: String) async throws
     func fetchRoomDetail(roomId: String) async throws -> RoomSummary
+    func fetchRoomMessagesPage(roomId: String, beforeSeq: String?, limit: Int) async throws -> RoomMessagesPage?
     func createRoom(
         name: String,
         mode: String,
@@ -155,6 +156,17 @@ public protocol BotRepository: Sendable {
         sendMode: RoomSendMode?,
         resume: Bool,
         deepDrill: Bool?
+    ) async throws -> RoomSummary
+    func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool,
+        deepDrill: Bool?,
+        replyTarget: RoomReplyTarget?
     ) async throws -> RoomSummary
     func stopRoom(roomId: String) async throws -> RoomSummary
     func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary
@@ -203,6 +215,29 @@ public extension BotRepository {
             attachments: attachments,
             sendMode: sendMode,
             resume: resume
+        )
+    }
+
+    func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool,
+        deepDrill: Bool?,
+        replyTarget: RoomReplyTarget?
+    ) async throws -> RoomSummary {
+        try await sendRoomMessage(
+            roomId: roomId,
+            content: content,
+            turnSeq: turnSeq,
+            targetBotId: targetBotId,
+            attachments: attachments,
+            sendMode: sendMode,
+            resume: resume,
+            deepDrill: deepDrill
         )
     }
 
@@ -331,6 +366,10 @@ public extension BotRepository {
 
     func fetchRoomDetail(roomId: String) async throws -> RoomSummary {
         throw DomainError.networkFailure("그룹 대화 정보를 불러올 수 없습니다.")
+    }
+
+    func fetchRoomMessagesPage(roomId: String, beforeSeq: String?, limit: Int) async throws -> RoomMessagesPage? {
+        nil
     }
 
     func createRoom(

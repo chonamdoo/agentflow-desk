@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::chat_attachments::{
-    AttachmentError, format_attachments_prompt_block, ingest_chat_attachments,
+    AttachmentError, SavedChatAttachment, ingest_chat_attachments,
+    register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
+    rehydrate_saved_attachments_from_body, validate_chat_attachments,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -136,7 +138,7 @@ async fn dispatch_session_turn_action(
     } else {
         af_desk_db::write_sessions::TurnEffortPatch::Unchanged
     };
-    let (body, saved_attachments) = if action == "messages" {
+    let (body, saved_attachments) = if matches!(action.as_str(), "messages" | "steer") {
         let data_dir = ctx.data_dir.to_path_buf();
         let sid_att = sid.clone();
         match tokio::task::spawn_blocking(move || {
@@ -155,15 +157,37 @@ async fn dispatch_session_turn_action(
     } else {
         (raw_body, Vec::new())
     };
-    let attachment_prompt_block = format_attachments_prompt_block(&saved_attachments);
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
+    dispatch_session_turn_action_locked(
+        ctx,
+        sid,
+        action,
+        body,
+        selection,
+        effort_patch,
+        saved_attachments,
+    )
+    .await
+}
+
+async fn dispatch_session_turn_action_locked(
+    ctx: &Batch3Context<'_>,
+    sid: String,
+    action: String,
+    body: Value,
+    selection: Option<af_desk_db::write_sessions::ChatTurnModel>,
+    effort_patch: af_desk_db::write_sessions::TurnEffortPatch,
+    saved_attachments: Vec<SavedChatAttachment>,
+) -> Result<Value, SessionTurnDispatchError> {
+    let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
 
     if is_control {
         cancel_active_turn(ctx.state, &sid);
     }
     let act = action.clone();
     let sid_c = sid.clone();
+    let data_dir_for_db = ctx.data_dir.to_path_buf();
     let (val, spawn_info) = run_db(ctx.db, move |db| {
         let val = db.append_session_turn_with_model(
             &sid_c,
@@ -173,14 +197,29 @@ async fn dispatch_session_turn_action(
             &effort_patch,
         )?;
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
+        if !is_duplicate && !saved_attachments.is_empty() {
+            let project_id = db
+                .get_session(&sid_c)
+                .ok()
+                .and_then(|s| s.project_id);
+            register_saved_attachments_as_artifacts_on_db(
+                db,
+                &data_dir_for_db,
+                project_id.as_deref(),
+                Some(&sid_c),
+                &saved_attachments,
+            );
+        }
         if !is_duplicate
             && !matches!(act.as_str(), "interrupt" | "stop" | "compact")
-            && let Some(mut prompt) = extract_prompt_text(&body)
+            && let Some(prompt) = extract_prompt_text(&body)
         {
-            if let Some(block) = attachment_prompt_block.as_deref() {
-                prompt = format!("{prompt}\n\n{block}");
-            }
             let session = db.get_session(&sid_c)?;
+            let attachments = if saved_attachments.is_empty() {
+                rehydrate_saved_attachments_from_body(&body, &data_dir_for_db, Some(db))
+            } else {
+                saved_attachments
+            };
             let thread_id = val
                 .get("threadId")
                 .and_then(Value::as_str)
@@ -191,7 +230,7 @@ async fn dispatch_session_turn_action(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            Ok((val, Some((session, thread_id, turn_id, prompt))))
+            Ok((val, Some((session, thread_id, turn_id, prompt, attachments))))
         } else {
             Ok((val, None))
         }
@@ -233,7 +272,7 @@ async fn dispatch_session_turn_action(
         }
         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     }
-    if let Some((session, thread_id, turn_id, prompt)) = spawn_info {
+    if let Some((session, thread_id, turn_id, prompt, attachments)) = spawn_info {
         spawn_session_turn(SpawnTurnParams {
             db: Arc::clone(ctx.db),
             state: Arc::clone(ctx.state),
@@ -243,29 +282,30 @@ async fn dispatch_session_turn_action(
             thread_id,
             turn_id,
             prompt,
+            attachments,
             is_queued_recovery: false,
         });
     }
     Ok(val)
 }
 
-fn find_last_user_prompt(db: &DeskDb, session_id: &str) -> String {
+fn find_last_user_prompt(
+    db: &DeskDb,
+    session_id: &str,
+    data_dir: &Path,
+) -> (String, Vec<SavedChatAttachment>) {
     if let Ok(items) = db.list_items(session_id) {
         for rec in items.iter().rev() {
-            if rec.item.get("kind").and_then(Value::as_str) == Some("user_message")
-                && let Some(text) = rec
-                    .item
-                    .get("input")
-                    .and_then(|v| v.get("text"))
-                    .or_else(|| rec.item.get("text"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-            {
-                return text.to_string();
+            if rec.item.get("kind").and_then(Value::as_str) != Some("user_message") {
+                continue;
+            }
+            let attachments = rehydrate_saved_attachments_from_body(&rec.item, data_dir, Some(db));
+            if let Some(prompt) = extract_prompt_text(&rec.item) {
+                return (prompt, attachments);
             }
         }
     }
-    "Continue the previous task.".to_string()
+    ("Continue the previous task.".to_string(), Vec::new())
 }
 
 fn ensure_role_session_with_enabled_provider(
@@ -298,6 +338,9 @@ pub async fn handle(
         if let Err(err) = ctx.validate_session_create_effort(&body) {
             return Some(db_error_response(err, &b1));
         }
+        if let Err(att_err) = validate_chat_attachments(&body) {
+            return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
+        }
         let data_dir = ctx.data_dir.to_path_buf();
         let body_create = body.clone();
         let created_res = run_db(ctx.db, move |db| {
@@ -328,18 +371,67 @@ pub async fn handle(
             Ok(pair) => pair,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
-        if let Some(prompt) = extract_prompt_text(&body) {
+        let has_initial_attachments = body
+            .get("input")
+            .and_then(|v| v.get("attachments"))
+            .or_else(|| body.get("attachments"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if extract_prompt_text(&body).is_some() || has_initial_attachments {
+            let data_dir_for_att = ctx.data_dir.to_path_buf();
+            let sid_att = session.id.clone();
+            let raw_body = body;
+            let (sanitized_body, saved_attachments) = match tokio::task::spawn_blocking(move || {
+                ingest_chat_attachments(&data_dir_for_att, "sessions", &sid_att, &raw_body)
+            })
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(att_err)) => {
+                    return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
+                }
+                Err(err) => {
+                    return Some(ctx.err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        &err.to_string(),
+                    ));
+                }
+            };
+            let prompt = match extract_prompt_text(&sanitized_body) {
+                Some(p) => p,
+                None => String::new(),
+            };
             let lock = ctx.state.session_lock(&session.id);
             let _guard = lock.lock().await;
             let sid_c = session.id.clone();
+            let project_id_for_art = session.project_id.clone();
+            let data_dir_for_db = ctx.data_dir.to_path_buf();
             let turn_res = run_db(ctx.db, move |db| {
-                let turn_val = db.append_session_turn_message(&sid_c, "messages", &body)?;
+                let turn_val =
+                    db.append_session_turn_message(&sid_c, "messages", &sanitized_body)?;
+                if turn_val.get("duplicate").and_then(Value::as_bool) != Some(true)
+                    && !saved_attachments.is_empty()
+                {
+                    register_saved_attachments_as_artifacts_on_db(
+                        db,
+                        &data_dir_for_db,
+                        project_id_for_art.as_deref(),
+                        Some(&sid_c),
+                        &saved_attachments,
+                    );
+                }
+                let attachments = if saved_attachments.is_empty() {
+                    rehydrate_saved_attachments_from_body(&sanitized_body, &data_dir_for_db, Some(db))
+                } else {
+                    saved_attachments
+                };
                 let refreshed = db.get_session(&sid_c)?;
-                Ok((refreshed, turn_val))
+                Ok((refreshed, turn_val, attachments))
             })
             .await;
             match turn_res {
-                Ok((refreshed, turn_val)) => {
+                Ok((refreshed, turn_val, attachments)) => {
                     session = refreshed;
                     seq = turn_val.get("seq").and_then(Value::as_i64).unwrap_or(seq);
                     let thread_id = turn_val
@@ -363,6 +455,7 @@ pub async fn handle(
                             thread_id,
                             turn_id,
                             prompt,
+                            attachments,
                             is_queued_recovery: false,
                         });
                     }
@@ -458,6 +551,7 @@ pub async fn handle(
                     .ok()
                     .is_some_and(|guard| guard.contains_key(&sid));
                 let sid_c = sid.clone();
+                let data_dir_for_rec = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
                     let val = db.resume_session_recovery(&sid_c)?;
                     if has_live_runner {
@@ -465,7 +559,8 @@ pub async fn handle(
                     }
                     if val.get("alreadyQueued").and_then(Value::as_bool) == Some(false) {
                         let session = db.get_session(&sid_c)?;
-                        let prompt = find_last_user_prompt(db, &sid_c);
+                        let (prompt, attachments) =
+                            find_last_user_prompt(db, &sid_c, &data_dir_for_rec);
                         let thread_id = val
                             .get("threadId")
                             .and_then(Value::as_str)
@@ -477,12 +572,17 @@ pub async fn handle(
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
-                        Ok((val, Some((session, thread_id, turn_id, prompt))))
-                    } else if let Some((thread_id, turn_id, prompt)) =
-                        db.next_queued_session_turn(&sid_c)?
+                        Ok((val, Some((session, thread_id, turn_id, prompt, attachments))))
+                    } else if let Some((thread_id, turn_id, prompt, raw_attachments)) =
+                        db.next_queued_session_turn_with_attachments(&sid_c)?
                     {
                         let session = db.get_session(&sid_c)?;
-                        Ok((val, Some((session, thread_id, turn_id, prompt))))
+                        let attachments = rehydrate_saved_attachments(
+                            &raw_attachments,
+                            &data_dir_for_rec,
+                            Some(db),
+                        );
+                        Ok((val, Some((session, thread_id, turn_id, prompt, attachments))))
                     } else {
                         Ok((val, None))
                     }
@@ -491,7 +591,8 @@ pub async fn handle(
                 return Some(match res {
                     Ok((val, spawn_info)) => {
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                        if let Some((session, thread_id, turn_id, prompt)) = spawn_info {
+                        if let Some((session, thread_id, turn_id, prompt, attachments)) = spawn_info
+                        {
                             spawn_session_turn(SpawnTurnParams {
                                 db: Arc::clone(ctx.db),
                                 state: Arc::clone(ctx.state),
@@ -501,6 +602,7 @@ pub async fn handle(
                                 thread_id,
                                 turn_id,
                                 prompt,
+                                attachments,
                                 is_queued_recovery: true,
                             });
                         }
@@ -749,12 +851,41 @@ async fn handle_queue(
             .get("clientMessageId")
             .or_else(|| body.get("client_message_id"))
             .cloned();
-        let mut input = body.get("input").cloned().unwrap_or(body);
-        if let (Some(cmid), Some(obj)) = (top_client_message_id, input.as_object_mut()) {
+        let mut raw_input = body.get("input").cloned().unwrap_or(body);
+        if let (Some(cmid), Some(obj)) = (top_client_message_id, raw_input.as_object_mut()) {
             obj.entry("clientMessageId".to_string()).or_insert(cmid);
         }
+        let data_dir = ctx.data_dir.to_path_buf();
+        let sid_att = sid.clone();
+        let ingest_res = tokio::task::spawn_blocking(move || {
+            ingest_chat_attachments(&data_dir, "sessions", &sid_att, &raw_input)
+        })
+        .await;
+        let (input, saved_attachments) = match ingest_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => return Some(ctx.err(err.status, err.code, &err.message)),
+            Err(err) => {
+                return Some(ctx.err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    &err.to_string(),
+                ));
+            }
+        };
+        let data_dir_for_db = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.enqueue_session_message(&sid, &input, sender.as_deref())
+            let result = db.enqueue_session_message(&sid, &input, sender.as_deref())?;
+            if !saved_attachments.is_empty() {
+                let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
+                register_saved_attachments_as_artifacts_on_db(
+                    db,
+                    &data_dir_for_db,
+                    project_id.as_deref(),
+                    Some(&sid),
+                    &saved_attachments,
+                );
+            }
+            Ok(result)
         })
         .await;
         if res.is_ok() {
@@ -774,23 +905,91 @@ async fn handle_queue(
     if let Some(mid) = msg_part.strip_suffix("/send-now")
         && *method == Method::POST
     {
-        let mid_owned = mid.to_string();
-        let res = run_db(ctx.db, move |db| {
-            db.delete_or_send_queued_message(&sid, &mid_owned, true)
+        let lock = ctx.state.session_lock(&sid);
+        let _guard = lock.lock().await;
+        let mid_peek = mid.to_string();
+        let sid_peek = sid.clone();
+        let peeked = match run_db(ctx.db, move |db| {
+            db.peek_queued_message(&sid_peek, &mid_peek)
         })
-        .await;
-        if res.is_ok() {
-            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-        }
-        return Some(match res {
-            Ok((popped, messages)) => json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true, "sent": popped, "messages": messages }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
-            Err(err) => db_error_response(err, &b1),
-        });
+        .await
+        {
+            Ok(msg) => msg,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        let steer_body = json!({ "input": peeked.input });
+        let effort_patch = if steer_body.get("effort").is_some()
+            || steer_body.get("input").and_then(|v| v.get("effort")).is_some()
+        {
+            let sid_lookup = sid.clone();
+            let current = match run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await {
+                Ok(sess) => sess,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            match ctx.validate_default_turn_effort(
+                &steer_body,
+                &current.provider,
+                current.model.as_deref(),
+            ) {
+                Ok(patch) => patch,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            }
+        } else {
+            af_desk_db::write_sessions::TurnEffortPatch::Unchanged
+        };
+        let data_dir = ctx.data_dir.to_path_buf();
+        let sid_att = sid.clone();
+        let (ingested_body, saved_attachments) = match tokio::task::spawn_blocking(move || {
+            ingest_chat_attachments(&data_dir, "sessions", &sid_att, &steer_body)
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => return Some(ctx.err(err.status, err.code, &err.message)),
+            Err(err) => {
+                return Some(ctx.err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    &err.to_string(),
+                ));
+            }
+        };
+        let dispatched = match dispatch_session_turn_action_locked(
+            ctx,
+            sid.clone(),
+            "steer".to_string(),
+            ingested_body,
+            None,
+            effort_patch,
+            saved_attachments,
+        )
+        .await
+        {
+            Ok(val) => val,
+            Err(err) => return Some(session_turn_error_response(ctx, err, &b1)),
+        };
+        let mid_del = mid.to_string();
+        let sid_del = sid.clone();
+        let (popped, messages) = match run_db(ctx.db, move |db| {
+            db.delete_or_send_queued_message(&sid_del, &mid_del, true)
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "sent": popped,
+                "messages": messages,
+                "turn": dispatched,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
     }
     if !msg_part.contains('/') {
         let mid_owned = msg_part.to_string();
@@ -799,9 +998,38 @@ async fn handle_queue(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let input = body.get("input").cloned().unwrap_or(body);
+            let raw_input = body.get("input").cloned().unwrap_or(body);
+            let data_dir = ctx.data_dir.to_path_buf();
+            let sid_att = sid.clone();
+            let ingest_res = tokio::task::spawn_blocking(move || {
+                ingest_chat_attachments(&data_dir, "sessions", &sid_att, &raw_input)
+            })
+            .await;
+            let (input, saved_attachments) = match ingest_res {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => return Some(ctx.err(err.status, err.code, &err.message)),
+                Err(err) => {
+                    return Some(ctx.err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        &err.to_string(),
+                    ));
+                }
+            };
+            let data_dir_for_db = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
-                db.update_queued_message(&sid, &mid_owned, &input)
+                let result = db.update_queued_message(&sid, &mid_owned, &input)?;
+                if !saved_attachments.is_empty() {
+                    let project_id = db.get_session(&sid).ok().and_then(|s| s.project_id);
+                    register_saved_attachments_as_artifacts_on_db(
+                        db,
+                        &data_dir_for_db,
+                        project_id.as_deref(),
+                        Some(&sid),
+                        &saved_attachments,
+                    );
+                }
+                Ok(result)
             })
             .await;
             if res.is_ok() {

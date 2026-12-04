@@ -877,6 +877,21 @@ pub async fn maybe_start_readonly_brief_mcp_for_bot(
     maybe_start_readonly_brief_mcp_for_bot_with_budget(db, data_dir, bot_id, provider, None).await
 }
 
+pub fn is_bot_readonly_brief_mcp_eligible(db: &DeskDb, bot_id: &str) -> bool {
+    let bid = bot_id.trim();
+    if bid.is_empty() {
+        return false;
+    }
+    let Ok((estop, _, _)) = db.get_estop_state() else {
+        return false;
+    };
+    if estop {
+        return false;
+    }
+    db.with_conn(|conn| Ok(!resolve_bot_project_readable_ids(conn, bid)?.is_empty()))
+        .unwrap_or(false)
+}
+
 /// Starts a per-turn `afdesk_ro` MCP server sharing an optional turn-scoped call budget across passes.
 pub async fn maybe_start_readonly_brief_mcp_for_bot_with_budget(
     db: Arc<DeskDb>,
@@ -885,17 +900,27 @@ pub async fn maybe_start_readonly_brief_mcp_for_bot_with_budget(
     provider: SupportedProvider,
     budget: Option<TurnReadOnlyCallBudget>,
 ) -> Option<ActiveReadOnlyMcpSession> {
+    maybe_start_readonly_brief_mcp_for_bot_with_budget_and_tmp_dir(
+        db, data_dir, bot_id, provider, budget, None,
+    )
+    .await
+}
+
+pub async fn maybe_start_readonly_brief_mcp_for_bot_with_budget_and_tmp_dir(
+    db: Arc<DeskDb>,
+    data_dir: PathBuf,
+    bot_id: &str,
+    provider: SupportedProvider,
+    budget: Option<TurnReadOnlyCallBudget>,
+    mcp_tmp_override: Option<&Path>,
+) -> Option<ActiveReadOnlyMcpSession> {
     let bid = bot_id.trim().to_string();
     if bid.is_empty() {
         return None;
     }
     let bid_for_db = bid.clone();
     let eligible = run_db(&db, move |db| {
-        let (estop, _, _) = db.get_estop_state()?;
-        if estop {
-            return Ok(false);
-        }
-        db.with_conn(|conn| Ok(!resolve_bot_project_readable_ids(conn, &bid_for_db)?.is_empty()))
+        Ok(is_bot_readonly_brief_mcp_eligible(db, &bid_for_db))
     })
     .await
     .ok()
@@ -917,7 +942,11 @@ pub async fn maybe_start_readonly_brief_mcp_for_bot_with_budget(
     .ok()?;
     let claude_config_guard = match provider {
         SupportedProvider::Claude => {
-            Some(server.write_claude_mcp_config(&data_dir.join("tmp")).ok()?)
+            let mcp_tmp = match mcp_tmp_override {
+                Some(dir) => dir.to_path_buf(),
+                None => crate::workspace_isolation::ensure_isolated_mcp_tmp_dir().ok()?,
+            };
+            Some(server.write_claude_mcp_config(&mcp_tmp).ok()?)
         }
         SupportedProvider::Codex | SupportedProvider::Agy => None,
     };

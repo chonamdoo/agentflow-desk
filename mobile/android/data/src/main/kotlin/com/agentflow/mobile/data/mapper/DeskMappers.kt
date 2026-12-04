@@ -68,6 +68,7 @@ import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.ResumeRecoveryResult
 import com.agentflow.mobile.core.model.RoomMemberDetail
 import com.agentflow.mobile.core.model.RoomMessage
+import com.agentflow.mobile.core.model.RoomMessagesPage
 import com.agentflow.mobile.core.model.RoomOwnerCard
 import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardOption
@@ -125,6 +126,7 @@ import com.agentflow.mobile.core.network.dto.ResumeRecoveryResponseDto
 import com.agentflow.mobile.core.network.dto.RoomDto
 import com.agentflow.mobile.core.network.dto.RoomMemberDto
 import com.agentflow.mobile.core.network.dto.RoomMessageDto
+import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
 import com.agentflow.mobile.core.network.dto.SessionItemDto
@@ -166,6 +168,7 @@ object DeskMappers {
             executionMode = BotExecutionMode.fromWire(dto.executionMode ?: fallbackExecutionMode),
             provider = dto.provider?.takeIf { it.isNotBlank() },
             model = dto.model?.takeIf { it.isNotBlank() },
+            writeMode = dto.writeMode?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -584,6 +587,34 @@ object DeskMappers {
             createdAtEpochMs = normalizeEpochMs(dto.createdAt ?: 0L),
             toolEvents = mapToolActivities(dto.toolEvents, dto.toolCalls),
             contentRevision = dto.contentRevision,
+            durationMs = dto.durationMs ?: dto.elapsedMs,
+            seqOrder = dto.seqOrder,
+        )
+    }
+
+    fun mapRoomMessagesPage(
+        dto: RoomMessagesPageResponseDto,
+        fallbackRoomId: String = "",
+    ): RoomMessagesPage {
+        val resolvedRoomId = dto.roomId.trim().ifBlank { fallbackRoomId }
+        val rawItems = dto.messages.ifEmpty { dto.items }
+        val mapped = rawItems.map { mapRoomMessage(it, resolvedRoomId) }
+        val rawCursor = (dto.nextBeforeSeq as? JsonPrimitive)
+            ?.takeUnless { it is JsonNull }
+            ?.contentOrNull
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        val resolvedCursor = rawCursor ?: if (dto.hasMore) {
+            mapped.firstOrNull()?.seqOrder?.toString()
+        } else {
+            null
+        }
+        return RoomMessagesPage(
+            roomId = resolvedRoomId,
+            messages = mapped,
+            hasMore = dto.hasMore && !resolvedCursor.isNullOrBlank(),
+            nextBeforeSeq = resolvedCursor,
+            totalCount = dto.totalCount,
         )
     }
 
@@ -628,6 +659,8 @@ object DeskMappers {
             activeChainTokensUsed = (dto.activeChainTokensUsed ?: 0L).coerceAtLeast(0L),
             activeChainTokenBudget = resolvedTokenBudget.coerceAtLeast(0L),
             ownerCards = resolvedOwnerCards,
+            workspacePath = dto.workspacePath?.trim()?.takeIf { it.isNotEmpty() },
+            workspaceLabel = dto.workspaceLabel?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -731,7 +764,14 @@ object DeskMappers {
     fun decodeRoomCardCommitExecution(root: JsonObject): RoomCardCommitExecution? {
         val execObj = root["execution"] as? JsonObject
         val cardObj = root["card"] as? JsonObject
-        if (execObj == null && cardObj == null) return null
+        val delegated = execObj?.jsonBool("delegated") ?: root.jsonBool("delegated")
+        val afRunId = (
+            execObj?.jsonString("afRunId")
+                ?: execObj?.jsonString("af_run_id")
+                ?: root.jsonString("afRunId")
+                ?: root.jsonString("af_run_id")
+            )?.trim()?.takeIf { it.isNotEmpty() }
+        if (execObj == null && cardObj == null && delegated == null && afRunId == null) return null
         val prefillObj = execObj?.get("prefill") as? JsonObject
         val prefill = prefillObj?.let { obj ->
             RoomCardCommitPrefill(
@@ -761,15 +801,20 @@ object DeskMappers {
             title = execObj?.jsonString("title")?.takeIf { it.isNotBlank() },
             prefill = prefill,
             committedRef = committedRef,
+            delegated = delegated,
+            afRunId = afRunId,
         )
     }
 
     fun decodeRoomCardCommitResult(root: JsonObject): RoomCardCommitResult? {
         val hasRoom = root["room"] is JsonObject || root["roomId"] != null
         if (!hasRoom) return null
+        val execution = decodeRoomCardCommitExecution(root)
         return RoomCardCommitResult(
             room = decodeRoomPayload(root),
-            execution = decodeRoomCardCommitExecution(root),
+            execution = execution,
+            delegated = execution?.delegated ?: root.jsonBool("delegated"),
+            afRunId = execution?.afRunId ?: (root.jsonString("afRunId") ?: root.jsonString("af_run_id"))?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 

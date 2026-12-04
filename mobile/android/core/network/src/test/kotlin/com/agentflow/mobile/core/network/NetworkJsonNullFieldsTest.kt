@@ -3,7 +3,15 @@ package com.agentflow.mobile.core.network
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.BotChatMessageDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
+import com.agentflow.mobile.core.network.dto.BotDto
+import com.agentflow.mobile.core.network.dto.RoomDto
 import com.agentflow.mobile.core.network.dto.RoomMessageDto
+import com.agentflow.mobile.core.network.dto.RoomReplyTargetDto
+import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
+import com.agentflow.mobile.core.network.realtime.DeskRealtimeEventParser
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -89,5 +97,80 @@ class NetworkJsonNullFieldsTest {
         )
         assertEquals("pending", single.phase)
         assertEquals(false, single.isFinal)
+    }
+
+    @Test
+    fun sendRoomMessageSerializesReplyTargetForBotAllAndOmitsAuto() {
+        val botEncoded = json.encodeToString(
+            SendRoomMessageRequestDto.serializer(),
+            SendRoomMessageRequestDto(
+                content = "설계 검토 부탁",
+                replyTarget = RoomReplyTargetDto(mode = "bot", botId = "bot-design"),
+            ),
+        )
+        val botObj = json.parseToJsonElement(botEncoded).jsonObject
+        val botTarget = botObj["replyTarget"]!!.jsonObject
+        assertEquals("bot", botTarget["mode"]?.jsonPrimitive?.content)
+        assertEquals("bot-design", botTarget["botId"]?.jsonPrimitive?.content)
+
+        val allEncoded = json.encodeToString(
+            SendRoomMessageRequestDto.serializer(),
+            SendRoomMessageRequestDto(
+                content = "모두 의견 주세요",
+                replyTarget = RoomReplyTargetDto(mode = "all"),
+            ),
+        )
+        val allObj = json.parseToJsonElement(allEncoded).jsonObject
+        val allTarget = allObj["replyTarget"]!!.jsonObject
+        assertEquals("all", allTarget["mode"]?.jsonPrimitive?.content)
+        assertFalse(allTarget.containsKey("botId"))
+
+        val autoEncoded = json.encodeToString(
+            SendRoomMessageRequestDto.serializer(),
+            SendRoomMessageRequestDto(
+                content = "자동 라우팅",
+                replyTarget = null,
+            ),
+        )
+        val autoObj = json.parseToJsonElement(autoEncoded).jsonObject
+        assertFalse(autoObj.containsKey("replyTarget"))
+    }
+
+    @Test
+    fun roomWorkspaceDurationMsAndBotWriteModeDecodeBackwardCompatibly() {
+        val roomDto = json.decodeFromString(
+            RoomDto.serializer(),
+            """
+            {
+              "roomId": "room-w1",
+              "name": "협업 룸",
+              "workspacePath": "/tmp/workspaces/room-w1",
+              "workspaceLabel": "room-w1",
+              "messages": [
+                {"messageId": "m1", "roomId": "room-w1", "senderRole": "assistant", "senderBotId": "bot-a", "content": "완료", "durationMs": 3400}
+              ]
+            }
+            """.trimIndent(),
+        )
+        assertEquals("/tmp/workspaces/room-w1", roomDto.workspacePath)
+        assertEquals("room-w1", roomDto.workspaceLabel)
+        assertEquals(3400L, roomDto.messages.single().durationMs)
+
+        val legacyRoom = json.decodeFromString(RoomDto.serializer(), """{"roomId":"room-old"}""")
+        assertNull(legacyRoom.workspacePath)
+        assertNull(legacyRoom.workspaceLabel)
+
+        val writeBot = json.decodeFromString(BotDto.serializer(), """{"botId":"b1","writeMode":"workspace_write"}""")
+        val readBot = json.decodeFromString(BotDto.serializer(), """{"botId":"b2","writeMode":"read_only"}""")
+        val legacyBot = json.decodeFromString(BotDto.serializer(), """{"botId":"b3"}""")
+        assertEquals("workspace_write", writeBot.writeMode)
+        assertEquals("read_only", readBot.writeMode)
+        assertNull(legacyBot.writeMode)
+
+        val realtimeRaw = """
+            {"type":"room.message","payload":{"roomId":"room-w1","message":{"messageId":"m2","senderRole":"assistant","senderBotId":"bot-a","content":"완료","durationMs":4800}}}
+        """.trimIndent()
+        val parsed = DeskRealtimeEventParser.parseFrame(realtimeRaw).single() as DeskRealtimeEvent.RoomMessageReceived
+        assertEquals(4800L, parsed.message.durationMs)
     }
 }

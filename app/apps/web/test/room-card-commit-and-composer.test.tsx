@@ -1,0 +1,1360 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  type BotRoomSummary,
+  type BotRosterItem,
+  BotWorkspace,
+  compareRoomMessages,
+  formatRoomDurationKo,
+  mergeRoomMessages,
+  parseRoomOwnerCardOptions,
+  reconcileRoomReplyTarget,
+  resolveRoomWorkspaceLabel,
+} from "@/components/bots/bot-workspace";
+import { commitRoomCard, fetchBotRoomDetail, postBotRoomMessage } from "@/components/bots/bots-api";
+import { ClientProvider } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
+
+const SAMPLE_BOTS: BotRosterItem[] = [
+  {
+    botId: "bot-research",
+    name: "리서치 봇",
+    role: "research",
+    isPrimary: true,
+    status: "idle",
+    autonomyLevel: 1,
+    soulSha256: "sha-research",
+    modelLabel: "gpt-5",
+    harnessLabel: "default",
+    ephemeralSessions: [],
+    computerState: "idle",
+    memoryNotes: [],
+    guards: [],
+    capabilities: [],
+    routines: [],
+    deliverables: [],
+    vaultCredentialRefs: [],
+    usageSummary: { tokens24h: 0, costUsd24h: 0 },
+  },
+  {
+    botId: "bot-architect",
+    name: "아주긴한글이름을가진설계아키텍트봇",
+    role: "architect",
+    isPrimary: false,
+    status: "idle",
+    autonomyLevel: 1,
+    soulSha256: "sha-architect",
+    modelLabel: "gpt-5",
+    harnessLabel: "default",
+    ephemeralSessions: [],
+    computerState: "idle",
+    memoryNotes: [],
+    guards: [],
+    capabilities: [],
+    routines: [],
+    deliverables: [],
+    vaultCredentialRefs: [],
+    usageSummary: { tokens24h: 0, costUsd24h: 0 },
+  },
+];
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+beforeEach(() => {
+  useComposerStore.setState({ drafts: {}, options: {}, focusToken: 0 });
+  useNewSessionStore.setState({ drafts: {}, firstMessages: {} });
+});
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("Group Room API clients (commitRoomCard, postBotRoomMessage, fetchBotRoomDetail)", () => {
+  it("calls commit endpoint with URL-encoded IDs and parses delegated afRunId + prefill", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({
+        ok: true,
+        card: {
+          cardId: "card/1",
+          kind: "action_proposal",
+          roomId: "room 1",
+          chainId: "chain-1",
+          reason: "새 브랜치 코딩 시작",
+          status: "committed",
+          committedAction: "start_coding_new_branch",
+          committedRef: "af:run-8842",
+          createdAt: 1_700_000_000_000,
+          seqOrder: 1,
+        },
+        execution: {
+          actionKind: "start_coding_new_branch",
+          delegated: true,
+          afRunId: "run-8842",
+          message: "af 코딩 작업을 시작했습니다.",
+          prefill: {
+            projectId: "proj-1",
+            branchName: "feat/room-ux",
+            task: "그룹 룸 카드 실행 연결",
+            defaultBranch: "main",
+          },
+        },
+      }),
+    );
+
+    const res = await commitRoomCard("room 1", "card/1", {
+      actionKind: "start_coding_new_branch",
+      optionId: "opt-code",
+      params: { projectId: "proj-1" },
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchSpy.mock.calls[0] ?? [];
+    expect(String(url)).toContain("/api/bots/rooms/room%201/cards/card%2F1/commit");
+    expect(init?.method).toBe("POST");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      actionKind: "start_coding_new_branch",
+      optionId: "opt-code",
+      params: { projectId: "proj-1" },
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.delegated).toBe(true);
+      expect(res.afRunId).toBe("run-8842");
+      expect(res.committedAction).toBe("start_coding_new_branch");
+      expect(res.prefill?.branchName).toBe("feat/room-ux");
+      expect(res.prefill?.task).toBe("그룹 룸 카드 실행 연결");
+      expect(res.message).toBe("af 코딩 작업을 시작했습니다.");
+    }
+  });
+
+  it("handles idempotent HTTP 409 card_already_settled and rejects other 409/410 errors cleanly", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error: {
+              code: "card_already_settled",
+              message: "Action proposal card has already been settled",
+            },
+          },
+          409,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error: {
+              code: "room_not_active",
+              message: "Room is halted",
+            },
+          },
+          409,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error: {
+              code: "card_expired",
+              message: "Action proposal card has expired",
+            },
+          },
+          410,
+        ),
+      );
+
+    const settledRes = await commitRoomCard("room-1", "card-settled", {
+      actionKind: "save_research_artifact",
+    });
+    expect(settledRes.ok).toBe(true);
+    if (settledRes.ok) {
+      expect(settledRes.alreadySettled).toBe(true);
+      expect(settledRes.status).toBe("already_settled");
+    }
+
+    const otherConflict = await commitRoomCard("room-1", "card-halted", {
+      actionKind: "save_research_artifact",
+    });
+    expect(otherConflict.ok).toBe(false);
+    if (!otherConflict.ok) {
+      expect(otherConflict.statusCode).toBe(409);
+      expect(otherConflict.code).toBe("room_not_active");
+    }
+
+    const expiredRes = await commitRoomCard("room-1", "card-expired", {
+      actionKind: "save_research_artifact",
+    });
+    expect(expiredRes.ok).toBe(false);
+    if (!expiredRes.ok) {
+      expect(expiredRes.statusCode).toBe(410);
+      expect(expiredRes.code).toBe("card_expired");
+    }
+  });
+
+  it("sends replyTarget bot, all, and omitted auto modes in postBotRoomMessage", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse({ ok: true, message: { messageId: "m1", content: "hi" } }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ ok: true, message: { messageId: "m2", content: "all" } }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ ok: true, message: { messageId: "m3", content: "auto" } }),
+      );
+
+    await postBotRoomMessage("room-alpha", {
+      content: "설계 확인",
+      replyTarget: { mode: "bot", botId: "bot-architect" },
+    });
+    await postBotRoomMessage("room-alpha", {
+      content: "모두 의견 주세요",
+      replyTarget: { mode: "all" },
+    });
+    await postBotRoomMessage("room-alpha", {
+      content: "자동 라우팅",
+    });
+
+    expect(JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body))).toEqual({
+      content: "설계 확인",
+      replyTarget: { mode: "bot", botId: "bot-architect" },
+    });
+    expect(JSON.parse(String(fetchSpy.mock.calls[1]?.[1]?.body))).toEqual({
+      content: "모두 의견 주세요",
+      replyTarget: { mode: "all" },
+    });
+    expect(JSON.parse(String(fetchSpy.mock.calls[2]?.[1]?.body))).toEqual({
+      content: "자동 라우팅",
+    });
+  });
+
+  it("forwards optional attachments in postBotRoomMessage JSON body", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse({ ok: true, message: { messageId: "m-att", content: "첨부 확인" } }),
+      );
+
+    await postBotRoomMessage("room-att", {
+      content: "첨부 확인",
+      replyTarget: { mode: "bot", botId: "bot-research" },
+      attachments: [
+        {
+          type: "file",
+          name: "spec.md",
+          path: "spec.md",
+          mediaType: "text/markdown",
+          source: { type: "base64", data: "IyBTcGVj" },
+        },
+      ],
+    });
+
+    expect(JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body))).toEqual({
+      content: "첨부 확인",
+      replyTarget: { mode: "bot", botId: "bot-research" },
+      attachments: [
+        {
+          type: "file",
+          name: "spec.md",
+          path: "spec.md",
+          mediaType: "text/markdown",
+          source: { type: "base64", data: "IyBTcGVj" },
+        },
+      ],
+    });
+  });
+
+  it("hydrates workspacePath, workspaceLabel, and message durationMs via fetchBotRoomDetail", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({
+        roomId: "room-detail-1",
+        name: "제품 기획 방",
+        memberCount: 2,
+        members: ["bot-research", "bot-architect"],
+        activeChainStatus: "idle",
+        workspacePath: "/tmp/af-workspaces/rooms/room-detail-1",
+        workspaceLabel: "테스트",
+        messages: [
+          {
+            messageId: "rm-1",
+            roomId: "room-detail-1",
+            senderRole: "assistant",
+            senderBotId: "bot-research",
+            content: "조사 완료했습니다.",
+            durationMs: 3200,
+            seqOrder: 1,
+          },
+          {
+            messageId: "rm-2",
+            roomId: "room-detail-1",
+            senderRole: "assistant",
+            senderBotId: "bot-architect",
+            content: "설계안입니다.",
+            elapsedMs: 5400,
+            seqOrder: 2,
+          },
+        ],
+      }),
+    );
+
+    const detail = await fetchBotRoomDetail("room-detail-1");
+    expect(detail).not.toBeNull();
+    expect(detail?.workspacePath).toBe("/tmp/af-workspaces/rooms/room-detail-1");
+    expect(detail?.workspaceLabel).toBe("테스트");
+    expect(detail?.messages?.[0]?.durationMs).toBe(3200);
+    expect(detail?.messages?.[1]?.durationMs).toBe(5400);
+  });
+});
+
+describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () => {
+  it("parses optionsJson, formats durations, and resolves workspace labels accurately", () => {
+    const parsed = parseRoomOwnerCardOptions({
+      optionsJson: JSON.stringify([
+        {
+          optionId: "o1",
+          actionKind: "continue_with_bot",
+          label: "설계 봇과 이어가기",
+          params: { botId: "bot-architect" },
+        },
+        { optionId: "o2", actionKind: "dismiss", label: "나중에" },
+      ]),
+    });
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]?.actionKind).toBe("continue_with_bot");
+    expect(formatRoomDurationKo(2600)).toBe("3s 작업 완료");
+    expect(formatRoomDurationKo(null)).toBeNull();
+    expect(resolveRoomWorkspaceLabel({ workspaceLabel: "테스트", workspacePath: "/a/b/c" })).toBe(
+      "테스트",
+    );
+    expect(
+      resolveRoomWorkspaceLabel({ workspaceLabel: null, workspacePath: "/work/rooms/room-xyz" }),
+    ).toBe("room-xyz");
+    expect(resolveRoomWorkspaceLabel({ workspaceLabel: null, workspacePath: null })).toBeNull();
+  });
+
+  it("commits continue_with_bot card, switches to target 1:1 bot, and prefills prompt", async () => {
+    const onSelectBot = vi.fn();
+    const onSelectRoom = vi.fn();
+    const onRefreshRoom = vi.fn();
+    const onCommitRoomCard = vi.fn().mockResolvedValue({
+      ok: true,
+      status: "committed",
+      committedAction: "continue_with_bot",
+      committedRef: "bot:bot-architect",
+      delegated: false,
+      afRunId: null,
+      artifactPath: null,
+      previewPath: null,
+      message: null,
+      prefill: {
+        botId: "bot-architect",
+        prompt: "아키텍처 스펙 초안을 작성해 주세요.",
+      },
+      card: null,
+      room: null,
+    });
+
+    const room: BotRoomSummary = {
+      roomId: "room-handoff",
+      name: "아키텍처 논의",
+      memberCount: 2,
+      members: ["bot-research", "bot-architect"],
+      activeChainStatus: "idle",
+      ownerCards: [
+        {
+          cardId: "card-bot-1",
+          kind: "action_proposal",
+          roomId: "room-handoff",
+          chainId: "chain-1",
+          reason: "설계 봇과 1:1로 이어가기",
+          prompt: "세부 설계를 진행할까요?",
+          status: "pending",
+          optionsJson: JSON.stringify([
+            {
+              optionId: "opt-continue",
+              actionKind: "continue_with_bot",
+              label: "설계 봇 1:1로 이어가기",
+              params: { botId: "bot-architect" },
+            },
+          ]),
+          createdAt: 1_700_000_000_000,
+          seqOrder: 1,
+        },
+      ],
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-handoff"
+          onSelectBot={onSelectBot}
+          onSelectRoom={onSelectRoom}
+          onRefreshRoom={onRefreshRoom}
+          onCommitRoomCard={onCommitRoomCard}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const commitBtn = screen.getByTestId("room-owner-card-commit-card-bot-1-opt-continue");
+    fireEvent.click(commitBtn);
+
+    await waitFor(() => {
+      expect(onCommitRoomCard).toHaveBeenCalledWith("room-handoff", "card-bot-1", {
+        actionKind: "continue_with_bot",
+        optionId: "opt-continue",
+        params: { botId: "bot-architect" },
+      });
+    });
+    expect(onSelectBot).toHaveBeenCalledWith("bot-architect");
+    expect(onSelectRoom).toHaveBeenCalledWith(null);
+    expect(onRefreshRoom).toHaveBeenCalledWith("room-handoff");
+  });
+
+  it("handles start_coding_new_branch delegated afRunId and prefill fallback cleanly", async () => {
+    const onCommitRoomCard = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: "committed",
+        committedAction: "start_coding_new_branch",
+        committedRef: "af:run-771",
+        delegated: true,
+        afRunId: "run-771",
+        artifactPath: null,
+        previewPath: null,
+        message: null,
+        prefill: null,
+        card: null,
+        room: null,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: "committed",
+        committedAction: "start_coding_new_branch",
+        committedRef: "session_start:proj-1:feat/cards",
+        delegated: false,
+        afRunId: null,
+        artifactPath: null,
+        previewPath: null,
+        message: null,
+        prefill: {
+          projectId: "proj-1",
+          branchName: "feat/cards",
+          task: "카드 커밋 UI 연결",
+          defaultBranch: "main",
+        },
+        card: null,
+        room: null,
+      });
+
+    const room: BotRoomSummary = {
+      roomId: "room-code",
+      name: "개발 회의",
+      memberCount: 2,
+      members: ["bot-research", "bot-architect"],
+      activeChainStatus: "idle",
+      ownerCards: [
+        {
+          cardId: "card-af-1",
+          kind: "action_proposal",
+          roomId: "room-code",
+          chainId: "chain-1",
+          reason: "af 위임 실행",
+          status: "pending",
+          optionsJson: JSON.stringify([
+            {
+              optionId: "opt-af",
+              actionKind: "start_coding_new_branch",
+              label: "새 브랜치로 코딩 시작",
+            },
+          ]),
+          createdAt: 1_700_000_000_000,
+          seqOrder: 1,
+        },
+        {
+          cardId: "card-prefill-2",
+          kind: "action_proposal",
+          roomId: "room-code",
+          chainId: "chain-1",
+          reason: "세션 프리필 실행",
+          status: "pending",
+          optionsJson: JSON.stringify([
+            {
+              optionId: "opt-prefill",
+              actionKind: "start_coding_new_branch",
+              label: "새 브랜치 초안 열기",
+            },
+          ]),
+          createdAt: 1_700_000_000_100,
+          seqOrder: 2,
+        },
+      ],
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[
+            {
+              id: "proj-1",
+              name: "agentflow-desk",
+              kind: "af_project",
+              categoryLabel: "/repo",
+              updatedAt: "",
+            },
+          ]}
+          selectedRoomId="room-code"
+          onCommitRoomCard={onCommitRoomCard}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("room-owner-card-commit-card-af-1-opt-af"));
+    const afFeedback = await screen.findByTestId("room-owner-card-feedback-card-af-1");
+    expect(afFeedback.textContent).toContain("run-771");
+
+    fireEvent.click(screen.getByTestId("room-owner-card-commit-card-prefill-2-opt-prefill"));
+    await waitFor(() => {
+      const draft = useComposerStore.getState().drafts[newSessionDraftKey("proj-1")];
+      expect(draft?.text).toContain("feat/cards");
+      expect(draft?.text).toContain("카드 커밋 UI 연결");
+      expect(getNewSessionDraft(useNewSessionStore.getState(), "proj-1").workKey).toBe(
+        "feat/cards",
+      );
+    });
+  });
+
+  it("handles save_research_artifact, dismiss, and commit error feedback", async () => {
+    const onRefreshRoom = vi.fn();
+    const onCommitRoomCard = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: "committed",
+        committedAction: "save_research_artifact",
+        committedRef: "rooms/r1/artifacts/report.md",
+        delegated: false,
+        afRunId: null,
+        artifactPath: "rooms/r1/artifacts/report.md",
+        previewPath: null,
+        message: null,
+        prefill: null,
+        card: null,
+        room: null,
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        error: "저장소 쓰기 실패",
+        statusCode: 500,
+      });
+
+    const room: BotRoomSummary = {
+      roomId: "room-artifacts",
+      name: "리서치 룸",
+      memberCount: 2,
+      members: ["bot-research", "bot-architect"],
+      activeChainStatus: "idle",
+      ownerCards: [
+        {
+          cardId: "card-save",
+          kind: "action_proposal",
+          roomId: "room-artifacts",
+          chainId: "c1",
+          reason: "리서치 문서 저장",
+          status: "pending",
+          optionsJson: JSON.stringify([
+            { optionId: "opt-save", actionKind: "save_research_artifact", label: "문서 저장" },
+          ]),
+          createdAt: 1_700_000_000_000,
+          seqOrder: 1,
+        },
+        {
+          cardId: "card-err",
+          kind: "action_proposal",
+          roomId: "room-artifacts",
+          chainId: "c1",
+          reason: "프리뷰 생성",
+          status: "pending",
+          optionsJson: JSON.stringify([
+            {
+              optionId: "opt-wire",
+              actionKind: "generate_wireframe_preview",
+              label: "프리뷰 생성",
+            },
+          ]),
+          createdAt: 1_700_000_000_100,
+          seqOrder: 2,
+        },
+      ],
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-artifacts"
+          onRefreshRoom={onRefreshRoom}
+          onCommitRoomCard={onCommitRoomCard}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("room-owner-card-commit-card-save-opt-save"));
+    const saveFeedback = await screen.findByTestId("room-owner-card-feedback-card-save");
+    expect(saveFeedback.textContent).toContain("rooms/r1/artifacts/report.md");
+    expect(onRefreshRoom).toHaveBeenCalledWith("room-artifacts");
+
+    fireEvent.click(screen.getByTestId("room-owner-card-commit-card-err-opt-wire"));
+    const errFeedback = await screen.findByTestId("room-owner-card-feedback-card-err");
+    expect(errFeedback.textContent).toContain("저장소 쓰기 실패");
+  });
+
+  it("supports replyTarget selector pill, quick reply button + focus, duration badge, workspace footer, and zero dead approval button", async () => {
+    const onSendRoomMessage = vi.fn().mockResolvedValue({ ok: true, room: null, message: null });
+
+    const room: BotRoomSummary = {
+      roomId: "room-ux-1",
+      name: "디자인 리뷰 룸",
+      memberCount: 2,
+      members: ["bot-research", "bot-architect"],
+      activeChainStatus: "idle",
+      workspacePath: "/Users/test/agentflow-workspaces/rooms/room-ux-1",
+      workspaceLabel: "테스트",
+      messages: [
+        {
+          messageId: "msg-user-1",
+          roomId: "room-ux-1",
+          senderRole: "user",
+          content: "이번 화면 레이아웃 봐주세요",
+          seqOrder: 1,
+        },
+        {
+          messageId: "msg-bot-1",
+          roomId: "room-ux-1",
+          senderRole: "assistant",
+          senderBotId: "bot-architect",
+          content: "상단 간격을 줄이면 더 깔끔합니다.",
+          durationMs: 3100,
+          seqOrder: 2,
+        },
+      ],
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-ux-1"
+          onSendRoomMessage={onSendRoomMessage}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const workspaceFooter = screen.getByTestId("room-workspace-footer");
+    expect(workspaceFooter.textContent).toContain("📁");
+    expect(workspaceFooter.textContent).toContain("테스트");
+    expect(workspaceFooter.className).toContain("min-w-0");
+
+    const durationBadge = screen.getByTestId("room-msg-duration-msg-bot-1");
+    expect(durationBadge.textContent).toBe("3s 작업 완료");
+
+    const composerForm = screen.getByTestId("room-composer-form");
+    expect(composerForm.textContent).not.toContain("✋");
+
+    const replyPill = screen.getByTestId("room-reply-target-pill");
+    expect(replyPill.textContent).toBe("답장: 자동");
+    expect(replyPill.className).toContain("min-w-0");
+    expect(replyPill.className).toContain("max-w-full");
+
+    const submitBtn = screen.getByTestId("room-composer-submit-btn");
+    expect(submitBtn.className).toContain("shrink-0");
+
+    fireEvent.click(screen.getByTestId("room-msg-reply-btn-msg-bot-1"));
+    expect(replyPill.textContent).toBe("답장: 아주긴한글이름을가진설계아키텍트봇");
+    const roomInput = screen.getByTestId("room-composer-input");
+    expect(document.activeElement).toBe(roomInput);
+
+    fireEvent.change(roomInput, { target: { value: "이 부분 조금 더 다듬어 주세요" } });
+    fireEvent.submit(composerForm);
+    await waitFor(() => {
+      expect(onSendRoomMessage).toHaveBeenCalledWith("room-ux-1", "이 부분 조금 더 다듬어 주세요", {
+        mode: "bot",
+        botId: "bot-architect",
+      });
+    });
+
+    fireEvent.click(replyPill);
+    const menu = screen.getByTestId("room-reply-target-menu");
+    fireEvent.click(within(menu).getByTestId("room-reply-option-all"));
+    expect(replyPill.textContent).toBe("답장: 모든 봇");
+
+    fireEvent.change(roomInput, { target: { value: "전체 의견 부탁드립니다" } });
+    fireEvent.submit(composerForm);
+    await waitFor(() => {
+      expect(onSendRoomMessage).toHaveBeenCalledWith("room-ux-1", "전체 의견 부탁드립니다", {
+        mode: "all",
+      });
+    });
+  });
+
+  it("hides workspace footer when neither workspaceLabel nor workspacePath is present", () => {
+    const room: BotRoomSummary = {
+      roomId: "room-no-ws",
+      name: "일반 방",
+      memberCount: 1,
+      members: ["bot-research"],
+      activeChainStatus: "idle",
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-no-ws"
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    expect(screen.queryByTestId("room-workspace-footer")).toBeNull();
+  });
+
+  it("attaches files via picker, drag-drop, and clipboard paste, forwards attachments, and preserves draft on send error", async () => {
+    const onSendRoomMessage = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, error: "네트워크 오류" })
+      .mockResolvedValueOnce({ ok: true, room: null, message: null });
+
+    const room: BotRoomSummary = {
+      roomId: "room-attach-1",
+      name: "첨부 테스트 룸",
+      memberCount: 2,
+      members: ["bot-research", "bot-architect"],
+      activeChainStatus: "idle",
+      workspaceLabel: "room-attach-1",
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-attach-1"
+          onSendRoomMessage={onSendRoomMessage}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const attachBtn = screen.getByTestId("room-attach-btn");
+    expect(attachBtn.className).toContain("shrink-0");
+
+    const fileInput = screen.getByTestId("room-file-input") as HTMLInputElement;
+    const notesFile = new File(["hello room"], "notes.txt", { type: "text/plain" });
+    fireEvent.change(fileInput, { target: { files: [notesFile] } });
+
+    await screen.findByText("notes.txt");
+
+    const composerForm = screen.getByTestId("room-composer-form");
+    const droppedFile = new File(["# Plan"], "plan.md", { type: "text/markdown" });
+    fireEvent.drop(composerForm, { dataTransfer: { files: [droppedFile] } });
+    await screen.findByText("plan.md");
+
+    const roomInput = screen.getByTestId("room-composer-input");
+    const pastedImg = new File([new Uint8Array([137, 80, 78, 71])], "shot.png", {
+      type: "image/png",
+    });
+    fireEvent.paste(roomInput, { clipboardData: { files: [pastedImg] } });
+    await screen.findByAltText("shot.png");
+
+    fireEvent.change(roomInput, { target: { value: "파일 검토 부탁해요" } });
+    fireEvent.submit(composerForm);
+
+    await waitFor(() => {
+      expect(onSendRoomMessage).toHaveBeenCalledTimes(1);
+    });
+    const firstCall = onSendRoomMessage.mock.calls[0];
+    expect(firstCall?.[0]).toBe("room-attach-1");
+    expect(firstCall?.[1]).toBe("파일 검토 부탁해요");
+    expect(firstCall?.[3]).toHaveLength(3);
+
+    await screen.findByTestId("room-composer-error");
+    expect((roomInput as HTMLTextAreaElement).value).toBe("파일 검토 부탁해요");
+    expect(screen.getByText("notes.txt")).toBeTruthy();
+    expect(screen.getByText("plan.md")).toBeTruthy();
+    expect(screen.getByAltText("shot.png")).toBeTruthy();
+
+    fireEvent.submit(composerForm);
+    await waitFor(() => {
+      expect(onSendRoomMessage).toHaveBeenCalledTimes(2);
+    });
+    await waitFor(() => {
+      expect((roomInput as HTMLTextAreaElement).value).toBe("");
+      expect(screen.queryByText("notes.txt")).toBeNull();
+      expect(screen.queryByText("plan.md")).toBeNull();
+      expect(screen.queryByAltText("shot.png")).toBeNull();
+    });
+  });
+
+  it("enforces 0-byte, 8 MB single, 12 MB total, and max-4 attachment limits in room composer", async () => {
+    const room: BotRoomSummary = {
+      roomId: "room-limits-1",
+      name: "제한 테스트 룸",
+      memberCount: 1,
+      members: ["bot-research"],
+      activeChainStatus: "idle",
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-limits-1"
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const fileInput = screen.getByTestId("room-file-input") as HTMLInputElement;
+
+    const emptyFile = new File([], "empty.txt", { type: "text/plain" });
+    fireEvent.change(fileInput, { target: { files: [emptyFile] } });
+    const emptyErr = await screen.findByTestId("room-composer-error");
+    expect(emptyErr.textContent).toContain("빈 파일(0바이트)");
+    expect(screen.queryByText("empty.txt")).toBeNull();
+
+    const oversized = new File([new Uint8Array(9 * 1024 * 1024)], "huge.bin", {
+      type: "application/octet-stream",
+    });
+    fireEvent.change(fileInput, { target: { files: [oversized] } });
+    await waitFor(() => {
+      expect(screen.getByTestId("room-composer-error").textContent).toContain("8 MB");
+    });
+    expect(screen.queryByText("huge.bin")).toBeNull();
+
+    const batchFive = [1, 2, 3, 4, 5].map(
+      (idx) => new File([`content-${idx}`], `doc-${idx}.txt`, { type: "text/plain" }),
+    );
+    fireEvent.change(fileInput, { target: { files: batchFive } });
+    await screen.findByText("doc-4.txt");
+    expect(screen.queryByText("doc-5.txt")).toBeNull();
+    expect(screen.getByTestId("room-composer-error").textContent).toContain("최대 4개");
+  });
+
+  it("enforces 12 MB total attachment limit across files in room composer", async () => {
+    const room: BotRoomSummary = {
+      roomId: "room-limits-total",
+      name: "총합 제한 테스트 룸",
+      memberCount: 1,
+      members: ["bot-research"],
+      activeChainStatus: "idle",
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-limits-total"
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const fileInput = screen.getByTestId("room-file-input") as HTMLInputElement;
+    const sevenMbA = new File([new Uint8Array(7 * 1024 * 1024)], "part-a.bin", {
+      type: "application/octet-stream",
+    });
+    const sevenMbB = new File([new Uint8Array(7 * 1024 * 1024)], "part-b.bin", {
+      type: "application/octet-stream",
+    });
+    fireEvent.change(fileInput, { target: { files: [sevenMbA, sevenMbB] } });
+
+    await screen.findByText("part-a.bin");
+    expect(screen.queryByText("part-b.bin")).toBeNull();
+    expect(screen.getByTestId("room-composer-error").textContent).toContain("12 MB");
+  });
+
+  it("hides quick-reply button on system/af-core and non-member messages and reconciles stale replyTarget", async () => {
+    const onSendRoomMessage = vi.fn().mockResolvedValue({ ok: true, room: null, message: null });
+
+    const baseRoom: BotRoomSummary = {
+      roomId: "room-reconcile",
+      name: "멤버 변경 방",
+      memberCount: 2,
+      members: ["bot-research", "bot-architect"],
+      activeChainStatus: "idle",
+      messages: [
+        {
+          messageId: "msg-sys-1",
+          roomId: "room-reconcile",
+          senderRole: "system",
+          authorRef: "af-core",
+          content: "af 실행 완료",
+          seqOrder: 1,
+        },
+        {
+          messageId: "msg-ghost-1",
+          roomId: "room-reconcile",
+          senderRole: "assistant",
+          senderBotId: "bot-removed",
+          content: "이전 멤버 답변",
+          seqOrder: 2,
+        },
+        {
+          messageId: "msg-active-1",
+          roomId: "room-reconcile",
+          senderRole: "assistant",
+          senderBotId: "bot-architect",
+          content: "설계 검토 완료",
+          seqOrder: 3,
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[baseRoom]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-reconcile"
+          onSendRoomMessage={onSendRoomMessage}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    expect(screen.queryByTestId("room-msg-reply-btn-msg-sys-1")).toBeNull();
+    expect(screen.queryByTestId("room-msg-reply-btn-msg-ghost-1")).toBeNull();
+    const activeReplyBtn = screen.getByTestId("room-msg-reply-btn-msg-active-1");
+    fireEvent.click(activeReplyBtn);
+    expect(screen.getByTestId("room-reply-target-pill").textContent).toBe(
+      "답장: 아주긴한글이름을가진설계아키텍트봇",
+    );
+
+    const pausedBots = SAMPLE_BOTS.map((b) =>
+      b.botId === "bot-architect" ? { ...b, status: "paused" as const } : b,
+    );
+    rerender(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={pausedBots}
+          rooms={[baseRoom]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-reconcile"
+          onSendRoomMessage={onSendRoomMessage}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    expect(screen.queryByTestId("room-msg-reply-btn-msg-active-1")).toBeNull();
+    expect(screen.getByTestId("room-reply-target-pill").textContent).toBe("답장: 자동");
+
+    fireEvent.change(screen.getByTestId("room-composer-input"), {
+      target: { value: "다시 보내기" },
+    });
+    fireEvent.submit(screen.getByTestId("room-composer-form"));
+    await waitFor(() => {
+      expect(onSendRoomMessage).toHaveBeenCalledWith("room-reconcile", "다시 보내기", undefined);
+    });
+  });
+
+  it("refreshes room on HTTP 410 card_expired, avoids arbitrary project/bot fallback, and preserves existing drafts", async () => {
+    const onRefreshRoom = vi.fn();
+    const onRefreshWorkspace = vi.fn();
+    const onSelectBot = vi.fn();
+    const onCommitRoomCard = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        error: "Action proposal card has expired",
+        statusCode: 410,
+        code: "card_expired",
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: "committed",
+        committedAction: "start_coding_new_branch",
+        committedRef: "session_start:unscoped:feat/x",
+        delegated: false,
+        afRunId: null,
+        artifactPath: null,
+        previewPath: null,
+        message: null,
+        prefill: {
+          projectId: null,
+          branchName: "feat/x",
+          task: "unscoped task",
+        },
+        card: null,
+        room: null,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: "committed",
+        committedAction: "start_coding_new_branch",
+        committedRef: "session_start:proj-1:feat/y",
+        delegated: false,
+        afRunId: null,
+        artifactPath: null,
+        previewPath: null,
+        message: null,
+        prefill: {
+          projectId: "proj-1",
+          branchName: "feat/y",
+          task: "overwrite attempt",
+        },
+        card: null,
+        room: null,
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: "committed",
+        committedAction: "continue_with_bot",
+        committedRef: "bot:missing-bot",
+        delegated: false,
+        afRunId: null,
+        artifactPath: null,
+        previewPath: null,
+        message: null,
+        prefill: {
+          botId: "missing-bot",
+          prompt: "should not route",
+        },
+        card: null,
+        room: null,
+      });
+
+    useComposerStore.getState().setText(newSessionDraftKey("proj-1"), "기존 사용자 작성 초안");
+
+    const room: BotRoomSummary = {
+      roomId: "room-guard-cards",
+      name: "가드 검증 방",
+      memberCount: 2,
+      members: ["bot-research", "bot-architect"],
+      activeChainStatus: "idle",
+      ownerCards: [
+        {
+          cardId: "card-exp",
+          kind: "action_proposal",
+          roomId: "room-guard-cards",
+          chainId: "c1",
+          reason: "만료 테스트",
+          status: "pending",
+          optionsJson: JSON.stringify([
+            { optionId: "o-exp", actionKind: "save_research_artifact", label: "문서 저장" },
+          ]),
+          createdAt: 1_700_000_000_000,
+          seqOrder: 1,
+        },
+        {
+          cardId: "card-noproj",
+          kind: "action_proposal",
+          roomId: "room-guard-cards",
+          chainId: "c1",
+          reason: "프로젝트 미지정",
+          status: "pending",
+          optionsJson: JSON.stringify([
+            { optionId: "o-noproj", actionKind: "start_coding_new_branch", label: "미지정 브랜치" },
+          ]),
+          createdAt: 1_700_000_000_100,
+          seqOrder: 2,
+        },
+        {
+          cardId: "card-keepdraft",
+          kind: "action_proposal",
+          roomId: "room-guard-cards",
+          chainId: "c1",
+          reason: "초안 보존",
+          status: "pending",
+          optionsJson: JSON.stringify([
+            {
+              optionId: "o-keep",
+              actionKind: "start_coding_new_branch",
+              label: "초안 유지 브랜치",
+            },
+          ]),
+          createdAt: 1_700_000_000_200,
+          seqOrder: 3,
+        },
+        {
+          cardId: "card-nobot",
+          kind: "action_proposal",
+          roomId: "room-guard-cards",
+          chainId: "c1",
+          reason: "봇 미존재",
+          status: "pending",
+          optionsJson: JSON.stringify([
+            { optionId: "o-nobot", actionKind: "continue_with_bot", label: "없는 봇 이어가기" },
+          ]),
+          createdAt: 1_700_000_000_300,
+          seqOrder: 4,
+        },
+      ],
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[
+            {
+              id: "proj-1",
+              name: "agentflow-desk",
+              kind: "af_project",
+              categoryLabel: "/repo",
+              updatedAt: "",
+            },
+          ]}
+          selectedRoomId="room-guard-cards"
+          onSelectBot={onSelectBot}
+          onRefreshRoom={onRefreshRoom}
+          onRefreshWorkspace={onRefreshWorkspace}
+          onCommitRoomCard={onCommitRoomCard}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("room-owner-card-commit-card-exp-o-exp"));
+    await waitFor(() => {
+      expect(onRefreshRoom).toHaveBeenCalledWith("room-guard-cards");
+      expect(onRefreshWorkspace).toHaveBeenCalled();
+    });
+
+    fireEvent.click(screen.getByTestId("room-owner-card-commit-card-noproj-o-noproj"));
+    const noProjFeedback = await screen.findByTestId("room-owner-card-feedback-card-noproj");
+    expect(noProjFeedback.textContent).toContain("프로젝트가 지정되지 않아");
+    expect(useComposerStore.getState().drafts[newSessionDraftKey("proj-1")]?.text).toBe(
+      "기존 사용자 작성 초안",
+    );
+
+    fireEvent.click(screen.getByTestId("room-owner-card-commit-card-keepdraft-o-keep"));
+    const keepFeedback = await screen.findByTestId("room-owner-card-feedback-card-keepdraft");
+    expect(keepFeedback.textContent).toContain("기존 새 세션 초안을 유지");
+    expect(useComposerStore.getState().drafts[newSessionDraftKey("proj-1")]?.text).toBe(
+      "기존 사용자 작성 초안",
+    );
+
+    fireEvent.click(screen.getByTestId("room-owner-card-commit-card-nobot-o-nobot"));
+    const noBotFeedback = await screen.findByTestId("room-owner-card-feedback-card-nobot");
+    expect(noBotFeedback.textContent).toContain("대상 봇을 찾을 수 없어");
+    expect(onSelectBot).not.toHaveBeenCalled();
+  });
+
+  it("ignores file drops under E-STOP and orders/dedups room messages without mixing seq and timestamps", async () => {
+    const room: BotRoomSummary = {
+      roomId: "room-estop-drop",
+      name: "정지 방",
+      memberCount: 1,
+      members: ["bot-research"],
+      activeChainStatus: "idle",
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-estop-drop"
+          estopActive
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const dropped = new File(["blocked"], "blocked.txt", { type: "text/plain" });
+    const composerForm = screen.getByTestId("room-composer-form");
+    const dragOverDataTransfer = { dropEffect: "copy" };
+    const dragOverEvent = new Event("dragover", { bubbles: true, cancelable: true });
+    Object.defineProperty(dragOverEvent, "dataTransfer", {
+      value: dragOverDataTransfer,
+      writable: true,
+    });
+    composerForm.dispatchEvent(dragOverEvent);
+    expect(dragOverEvent.defaultPrevented).toBe(true);
+    expect(dragOverDataTransfer.dropEffect).toBe("none");
+
+    fireEvent.drop(composerForm, {
+      dataTransfer: { files: [dropped] },
+    });
+    expect(screen.queryByText("blocked.txt")).toBeNull();
+
+    const seqMsgOld = {
+      messageId: "m-seq-1",
+      roomId: "r1",
+      senderRole: "user",
+      content: "첫 메시지",
+      seqOrder: 1,
+      createdAt: 1_700_000_010_000,
+    };
+    const seqMsgNew = {
+      messageId: "m-seq-2",
+      roomId: "r1",
+      senderRole: "user",
+      content: "둘째 메시지",
+      seqOrder: 2,
+      createdAt: 1_700_000_001_000,
+    };
+    const optimisticNoSeq = {
+      messageId: "m-opt",
+      roomId: "r1",
+      senderRole: "user",
+      content: "낙관적 후속 메시지",
+      seqOrder: null,
+      turnSeq: null,
+      createdAt: 1_700_000_005_000,
+    };
+    const dupEmptyId = {
+      messageId: "",
+      roomId: "r1",
+      senderRole: "user",
+      content: "첫 메시지",
+      seqOrder: null,
+      createdAt: 1_700_000_001_000,
+    };
+    expect(compareRoomMessages(seqMsgOld, seqMsgNew)).toBeLessThan(0);
+    expect(compareRoomMessages(seqMsgNew, optimisticNoSeq)).toBeLessThan(0);
+    expect(compareRoomMessages(seqMsgOld, optimisticNoSeq)).toBeLessThan(0);
+    const merged = mergeRoomMessages([seqMsgOld, seqMsgNew], [optimisticNoSeq, dupEmptyId]);
+    expect(merged.map((m) => m.messageId)).toEqual(["m-seq-1", "m-seq-2", "m-opt"]);
+    expect(
+      reconcileRoomReplyTarget({ mode: "bot", botId: "bot-gone" }, [{ botId: "bot-research" }]),
+    ).toBeNull();
+  });
+
+  it("prevents dragover navigation with dropEffect none during active send and only resets replyTarget on invalid_reply_target", async () => {
+    let resolveSend!: (val: { ok: false; error: string; statusCode: number; code: string }) => void;
+    const pendingSend = new Promise<{
+      ok: false;
+      error: string;
+      statusCode: number;
+      code: string;
+    }>((resolve) => {
+      resolveSend = resolve;
+    });
+    const onSendRoomMessage = vi.fn().mockReturnValueOnce(pendingSend).mockResolvedValueOnce({
+      ok: false,
+      error: "invalid_reply_target",
+      statusCode: 400,
+      code: "invalid_reply_target",
+    });
+
+    const room: BotRoomSummary = {
+      roomId: "room-busy-drag",
+      name: "전송 중 방",
+      memberCount: 2,
+      members: ["bot-research", "bot-architect"],
+      activeChainStatus: "idle",
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[room]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-busy-drag"
+          onSendRoomMessage={onSendRoomMessage}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const replyPill = screen.getByTestId("room-reply-target-pill");
+    fireEvent.click(replyPill);
+    fireEvent.click(
+      within(screen.getByTestId("room-reply-target-menu")).getByTestId(
+        "room-reply-option-bot-bot-research",
+      ),
+    );
+    expect(replyPill.textContent).toBe("답장: 리서치 봇");
+
+    const roomInput = screen.getByTestId("room-composer-input");
+    const composerForm = screen.getByTestId("room-composer-form");
+    fireEvent.change(roomInput, { target: { value: "테스트 메시지" } });
+    fireEvent.submit(composerForm);
+
+    const busyDragDataTransfer = { dropEffect: "copy" };
+    const busyDragEvent = new Event("dragover", { bubbles: true, cancelable: true });
+    Object.defineProperty(busyDragEvent, "dataTransfer", {
+      value: busyDragDataTransfer,
+      writable: true,
+    });
+    composerForm.dispatchEvent(busyDragEvent);
+    expect(busyDragEvent.defaultPrevented).toBe(true);
+    expect(busyDragDataTransfer.dropEffect).toBe("none");
+
+    resolveSend({
+      ok: false,
+      error: "첨부 파일 오류",
+      statusCode: 400,
+      code: "attachment_invalid",
+    });
+    await screen.findByTestId("room-composer-error");
+    expect(replyPill.textContent).toBe("답장: 리서치 봇");
+
+    fireEvent.submit(composerForm);
+    await waitFor(() => {
+      expect(replyPill.textContent).toBe("답장: 자동");
+    });
+  });
+});

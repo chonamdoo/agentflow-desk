@@ -392,7 +392,7 @@ idx=$(wc -l < "{log}" | tr -d ' ')
   printf '%s\n' "$*"
   cat
 }} > "{prompts}/prompt-${{idx}}.txt"
-if [ "$1" = "exec" ]; then
+if [ "$1" = "exec" ] || [ "$2" = "exec" ]; then
   printf '%s\n' "The 'force-fail' model is not supported when using Codex with a ChatGPT account." >&2
   exit 1
 fi
@@ -916,6 +916,554 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
     );
 
     let _ = ws.close(None).await;
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn http_req_raw(
+    port: u16,
+    method: Method,
+    path: &str,
+) -> (StatusCode, Option<String>, Vec<u8>) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("request");
+    let res = sender.send_request(req).await.expect("send");
+    let status = res.status();
+    let content_type = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let bytes = res.into_body().collect().await.expect("body").to_bytes();
+    (status, content_type, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn image_attachments_ingested_across_create_message_steer_and_bot_handoff() {
+    let root = unique_temp_dir("img-att-e2e");
+    let lock_home = root.join("lock");
+    let data_dir = root.join("data");
+    let isolated_home = root.join("isolated-home");
+    let isolated_bin = root.join("isolated-bin");
+    let work_dir = root.join("ws");
+    fs::create_dir_all(&lock_home).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&isolated_home).expect("isolated home");
+    fs::create_dir_all(&isolated_bin).expect("isolated bin");
+    fs::create_dir_all(&work_dir).expect("ws");
+
+    let claude_log = root.join("claude.log");
+    let codex_log = root.join("codex.log");
+    let fake_cli = root.join("fake-cli.sh");
+    write_executable(
+        &fake_cli,
+        &format!(
+            r#"#!/bin/sh
+flat=$(printf '%s ' "$@" | tr '\n' ' ')
+if [ "$1" = "exec" ] || [ "$2" = "exec" ]; then
+  printf '%s\n' "$flat" >> "{codex}"
+  printf '%s\n' '{{"type":"thread.started","thread_id":"codex-att-1"}}'
+  printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"codex saw image"}}}}'
+else
+  printf '%s\n' "$flat" >> "{claude}"
+  printf '%s\n' '{{"type":"system","subtype":"init","session_id":"claude-att-1"}}'
+  printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-att-1","result":"claude saw image","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+fi
+"#,
+            claude = claude_log.display(),
+            codex = codex_log.display(),
+        ),
+    );
+
+    let srv = spawn_server_with_isolated_discovery(
+        make_config(lock_home, data_dir.clone()),
+        isolated_home,
+        isolated_bin,
+        true,
+    )
+    .await
+    .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3, 4, 5, 6, 7];
+    let png_b64 = af_desk_server::chat_attachments::encode_base64(&png_bytes);
+
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "cwd": work_dir.display().to_string(),
+            "input": {
+                "text": "첫 턴 이미지 확인",
+                "attachments": [{
+                    "type": "image",
+                    "mediaType": "image/png",
+                    "name": "스크린샷 2026-12-04.png",
+                    "source": { "type": "base64", "data": png_b64 }
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    let snap1 = wait_for_turn_count_idle(port, &sid, 1).await;
+    assert_eq!(snap1["turns"][0]["status"], "completed");
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let items_t1 = db.list_items(&sid).expect("items");
+    let user_t1 = &items_t1[0].item;
+    assert!(!user_t1.to_string().contains(&png_b64));
+    let att1 = &user_t1["input"]["attachments"][0];
+    assert_eq!(att1["type"], "image");
+    assert_eq!(att1["mediaType"], "image/png");
+    assert_eq!(att1["source"]["type"], "artifact");
+    let artifact_id1 = att1["source"]["artifactId"].as_str().expect("artifactId");
+    let saved_path1 = PathBuf::from(att1["path"].as_str().expect("saved path"));
+    assert!(saved_path1.exists());
+    assert_eq!(fs::read(&saved_path1).expect("read saved png"), png_bytes);
+
+    let (art_status, art_ct, art_body) =
+        http_req_raw(port, Method::GET, &format!("/api/artifacts/{artifact_id1}")).await;
+    assert_eq!(art_status, StatusCode::OK);
+    assert_eq!(art_ct.as_deref(), Some("image/png"));
+    assert_eq!(art_body, png_bytes);
+
+    let events_t1 = db.list_events_after(0, 1000).expect("events");
+    for ev in &events_t1 {
+        assert!(
+            !ev.payload.to_string().contains(&png_b64),
+            "events must never persist raw base64"
+        );
+    }
+
+    let claude_t1_args = fs::read_to_string(&claude_log).expect("claude log");
+    let att_parent = saved_path1.parent().expect("att parent").display().to_string();
+    assert!(
+        claude_t1_args.contains(&format!("--add-dir {att_parent}")),
+        "claude first turn must pass --add-dir: {claude_t1_args}"
+    );
+    assert!(
+        claude_t1_args.contains(&saved_path1.display().to_string()),
+        "claude first turn prompt must include saved path: {claude_t1_args}"
+    );
+
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/steer"),
+        Some(json!({
+            "input": {
+                "text": "스티어 이미지 확인",
+                "attachments": [{
+                    "type": "image",
+                    "mediaType": "image/png",
+                    "name": "steer.png",
+                    "source": { "type": "base64", "data": png_b64 }
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap2 = wait_for_turn_count_idle(port, &sid, 2).await;
+    assert_eq!(snap2["turns"][1]["status"], "completed");
+
+    let items_t2 = db.list_items(&sid).expect("items t2");
+    let steer_user = items_t2
+        .iter()
+        .find(|rec| rec.item["input"]["text"].as_str() == Some("스티어 이미지 확인"))
+        .expect("steer user item");
+    assert!(!steer_user.item.to_string().contains(&png_b64));
+    let steer_path = PathBuf::from(
+        steer_user.item["input"]["attachments"][0]["path"]
+            .as_str()
+            .expect("steer path"),
+    );
+    assert!(steer_path.exists());
+
+    let (status, created_bot) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "displayName": "UI 디자인",
+            "slug": "ui-design",
+            "role": "designer",
+            "agentHarness": "codex",
+            "model": "default",
+            "executionMode": "single_pass",
+            "toolProfile": "read_only_explorer"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bot_id = created_bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| created_bot["botId"].as_str())
+        .expect("botId")
+        .to_string();
+
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": {
+                "text": "@UI 디자인 이 화면 더 직관적으로 개선해줘",
+                "attachments": [{
+                    "type": "image",
+                    "mediaType": "image/png",
+                    "name": "handoff.png",
+                    "source": { "type": "base64", "data": png_b64 }
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap3 = wait_for_turn_count_idle(port, &sid, 3).await;
+    assert_eq!(snap3["turns"][2]["status"], "completed");
+
+    let items_t3 = db.list_items(&sid).expect("items t3");
+    let handoff_user = items_t3
+        .iter()
+        .find(|rec| {
+            rec.item["input"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("@UI 디자인"))
+        })
+        .expect("handoff user item");
+    let handoff_path = handoff_user.item["input"]["attachments"][0]["path"]
+        .as_str()
+        .expect("handoff path");
+    assert!(!handoff_user.item.to_string().contains(&png_b64));
+
+    let codex_args = fs::read_to_string(&codex_log).expect("codex log");
+    assert!(
+        codex_args.contains(&format!("-i {handoff_path}")),
+        "codex @bot handoff must receive -i <saved_png_path>: {codex_args}"
+    );
+
+    let (bot_hist_status, bot_hist) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/bots/{bot_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(bot_hist_status, StatusCode::OK);
+    let bot_msgs = bot_hist["messages"].as_array().expect("bot messages");
+    let bot_user_msg = bot_msgs
+        .iter()
+        .find(|m| m["role"].as_str() == Some("user"))
+        .expect("bot user msg");
+    let bot_user_content = bot_user_msg["content"].as_str().expect("bot user content");
+    assert!(
+        !bot_user_content.contains("[Attached files"),
+        "bot_chat_messages.content must not leak raw [Attached files] block: {bot_user_content}"
+    );
+    assert!(
+        !bot_user_content.contains(handoff_path),
+        "bot_chat_messages.content must not leak raw disk path: {bot_user_content}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn queue_attachments_send_now_untracked_diff_and_bot_stop_work_end_to_end() {
+    let root = std::env::temp_dir().join(format!("af-bplus-e2e-{}", uuid::Uuid::new_v4()));
+    let lock_home = root.join("home");
+    let data_dir = root.join("data");
+    let isolated_home = root.join("isolated-home");
+    let isolated_bin = root.join("isolated-bin");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&isolated_home).expect("isolated home");
+    fs::create_dir_all(&isolated_bin).expect("isolated bin");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+
+    let git_init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git init");
+    assert!(git_init.success());
+    fs::write(repo_dir.join("README.md"), "# initial\n").expect("write readme");
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "add",
+                "README.md",
+            ])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git commit")
+            .success()
+    );
+    fs::write(repo_dir.join("brand_new.txt"), "hello line 1\nhello line 2\n")
+        .expect("write untracked file");
+
+    let fake_cli = root.join("fake-claude.sh");
+    write_executable(
+        &fake_cli,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"claude-q-1"}'
+printf '%s\n' '{"type":"result","subtype":"success","session_id":"claude-q-1","result":"steer reply ok","usage":{"input_tokens":5,"output_tokens":5}}'
+"#,
+    );
+
+    let srv = spawn_server_with_isolated_discovery(
+        make_config(lock_home, data_dir.clone()),
+        isolated_home,
+        isolated_bin,
+        true,
+    )
+    .await
+    .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "cwd": repo_dir.display().to_string(),
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let (diff_status, diff_resp) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/diff"),
+        Some(json!({ "kind": "uncommitted" })),
+    )
+    .await;
+    assert_eq!(diff_status, StatusCode::OK);
+    let diff_files = diff_resp["files"].as_array().expect("diff files");
+    let added = diff_files
+        .iter()
+        .find(|f| f["path"].as_str() == Some("brand_new.txt"))
+        .expect("untracked new file must appear in uncommitted diff");
+    assert_eq!(added["change"], "add");
+    assert_eq!(added["additions"], 2);
+    assert!(
+        added["patch"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("+hello line 1")
+    );
+
+    let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 9, 8, 7];
+    let png_b64 = af_desk_server::chat_attachments::encode_base64(&png_bytes);
+    let (q_status, q_resp) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/queue"),
+        Some(json!({
+            "input": {
+                "text": "queued prompt",
+                "attachments": [{
+                    "type": "image",
+                    "mediaType": "image/png",
+                    "name": "queued.png",
+                    "source": { "type": "base64", "data": png_b64 }
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(q_status, StatusCode::CREATED);
+    let q_msg_id = q_resp["message"]["id"].as_str().expect("queued msg id").to_string();
+    assert!(!q_resp.to_string().contains(&png_b64));
+    assert_eq!(q_resp["message"]["input"]["attachments"][0]["type"], "image");
+
+    let (patch_status, patch_resp) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/queue/{q_msg_id}"),
+        Some(json!({ "input": { "text": "edited queued prompt" } })),
+    )
+    .await;
+    assert_eq!(patch_status, StatusCode::OK);
+    assert_eq!(
+        patch_resp["messages"][0]["input"]["attachments"][0]["type"],
+        "image"
+    );
+
+    let (send_now_status, send_now_resp) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/queue/{q_msg_id}/send-now"),
+        None,
+    )
+    .await;
+    assert_eq!(send_now_status, StatusCode::OK);
+    assert_eq!(send_now_resp["ok"], true);
+    let snap = wait_for_turn_count_idle(port, &sid, 1).await;
+    assert_eq!(snap["turns"][0]["status"], "completed");
+
+    let (bot_status, created_bot) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "displayName": "Stop Owner Bot",
+            "role": "assistant"
+        })),
+    )
+    .await;
+    assert_eq!(bot_status, StatusCode::CREATED);
+    let stop_bot_id = created_bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| created_bot["botId"].as_str())
+        .expect("botId");
+    let default_conv_id = format!("conv-{stop_bot_id}");
+
+    let (stop_status, stop_resp) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/{stop_bot_id}/conversations/{default_conv_id}/stop"),
+        None,
+    )
+    .await;
+    assert_eq!(stop_status, StatusCode::OK);
+    assert_eq!(stop_resp["ok"], true);
+    assert_eq!(stop_resp["botId"], stop_bot_id);
+    assert_eq!(stop_resp["conversationId"], default_conv_id);
+
+    let (bad_stop_status, bad_stop_resp) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/bots/{stop_bot_id}/conversations/conv-foreign-owner/stop"),
+        None,
+    )
+    .await;
+    assert_eq!(bad_stop_status, StatusCode::NOT_FOUND);
+    assert_eq!(bad_stop_resp["error"]["code"], "conversation_not_found");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn codex_default_model_unsupported_error_retries_with_fallback_model() {
+    let root = std::env::temp_dir().join(format!("af-codex-fb-{}", uuid::Uuid::new_v4()));
+    let lock_home = root.join("home");
+    let data_dir = root.join("data");
+    let isolated_home = root.join("isolated-home");
+    let isolated_bin = root.join("isolated-bin");
+    let work_dir = root.join("work");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&isolated_home).expect("isolated home");
+    fs::create_dir_all(&isolated_bin).expect("isolated bin");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let args_log = root.join("codex-args.log");
+    let fake_cli = root.join("fake-codex-fallback.sh");
+    write_executable(
+        &fake_cli,
+        &format!(
+            r#"#!/bin/sh
+flat=$(printf '%s ' "$@" | tr '\n' ' ')
+printf '%s\n' "$flat" >> "{log}"
+case "$flat" in
+  *"-m gpt-5.4"*)
+    printf '%s\n' '{{"type":"thread.started","thread_id":"codex-fb-1"}}'
+    printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"fallback model ok"}}}}'
+    exit 0
+    ;;
+  *)
+    printf '%s\n' '{{"type":"error","message":"The '\''gpt-6.2-sol'\'' model is not supported when using Codex with a ChatGPT account."}}'
+    exit 1
+    ;;
+esac
+"#,
+            log = args_log.display(),
+        ),
+    );
+
+    let srv = spawn_server_with_isolated_discovery(
+        make_config(lock_home, data_dir.clone()),
+        isolated_home,
+        isolated_bin,
+        true,
+    )
+    .await
+    .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (status, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "cwd": work_dir.display().to_string(),
+            "input": { "text": "hello codex default" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    let snap = wait_for_turn_count_idle(port, &sid, 1).await;
+    assert_eq!(snap["turns"][0]["status"], "completed");
+
+    let recorded = fs::read_to_string(&args_log).expect("read args log");
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(lines.len(), 2, "expected initial attempt + fallback retry: {recorded}");
+    assert!(!lines[0].contains("-m "));
+    assert!(lines[1].contains("-m gpt-5.4"));
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

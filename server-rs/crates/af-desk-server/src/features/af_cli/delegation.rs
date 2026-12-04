@@ -1,0 +1,1655 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use af_desk_db::models::ProjectRecord;
+use af_desk_db::write::new_uuid;
+use af_desk_db::{
+    AF_DELEGATION_STATUS_CANCELLED, AF_DELEGATION_STATUS_DONE_VERIFIED,
+    AF_DELEGATION_STATUS_FAILED, AF_DELEGATION_STATUS_NEEDS_YOU, AF_DELEGATION_STATUS_PENDING,
+    AF_DELEGATION_STATUS_RUNNING, CreateAfDelegationInput, DeskDb, UpdateAfDelegationStatusInput,
+    is_terminal_af_delegation_status,
+};
+use af_redact::redact_sensitive_text_untruncated;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use crate::features::af_cli::cli::{
+    AfCallKind, AfInvokeOptions, build_af_op_argv, invoke_af_with_options,
+    resolve_af_executable_with_default_xdg,
+};
+use crate::providers::SupportedProvider;
+use crate::routes_batch1::run_db;
+use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
+
+const DEFAULT_DELEGATION_POLL_MS: u64 = 2_000;
+const MIN_DELEGATION_POLL_MS: u64 = 20;
+const MAX_DELEGATION_POLL_MS: u64 = 30_000;
+const DEFAULT_DELEGATION_MAX_WAIT_MS: u64 = 4 * 60 * 60 * 1_000;
+
+#[derive(Debug, Clone)]
+pub enum DelegationOrigin {
+    Room {
+        room_id: String,
+        card_id: Option<String>,
+        bot_id: String,
+    },
+    Bot {
+        bot_id: String,
+        conversation_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct AfDelegationParams {
+    pub origin: DelegationOrigin,
+    pub project: Option<ProjectRecord>,
+    pub title: String,
+    pub task: String,
+    pub branch_name: String,
+    pub provider: Option<String>,
+    pub composition: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub managed: bool,
+    pub taint: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AfDelegationStartMetadata {
+    pub af_run_id: String,
+    pub branch: Option<String>,
+    pub worktree: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum AfDelegationOutcome {
+    Delegated {
+        delegation_id: String,
+        request_id: String,
+        af_run_id: String,
+        status: String,
+        project_id: String,
+        project_name: String,
+        project_path: PathBuf,
+        branch: Option<String>,
+        worktree: Option<String>,
+        prefill: Value,
+    },
+    FallbackPrefill {
+        fallback_reason_code: &'static str,
+        reason: String,
+        prefill: Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolledAfRunStatus {
+    Running,
+    NeedsYou,
+    Done {
+        branch: Option<String>,
+        worktree: Option<String>,
+        summary_sha: Option<String>,
+        run_done_event_sha256: Option<String>,
+    },
+    Aborted {
+        reason: Option<String>,
+        branch: Option<String>,
+        worktree: Option<String>,
+    },
+    Failed {
+        reason: Option<String>,
+        branch: Option<String>,
+        worktree: Option<String>,
+    },
+}
+
+fn delegation_poll_interval() -> Duration {
+    let raw_ms = std::env::var("AFDESK_DELEGATION_POLL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_DELEGATION_POLL_MS);
+    Duration::from_millis(raw_ms.clamp(MIN_DELEGATION_POLL_MS, MAX_DELEGATION_POLL_MS))
+}
+
+fn delegation_max_wait() -> Duration {
+    let raw_ms = std::env::var("AFDESK_DELEGATION_MAX_WAIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_DELEGATION_MAX_WAIT_MS);
+    Duration::from_millis(raw_ms.max(1_000))
+}
+
+fn build_prefill_payload(params: &AfDelegationParams) -> Value {
+    let mut prefill = json!({
+        "projectId": params.project.as_ref().map(|p| p.id.as_str()),
+        "projectName": params.project.as_ref().map(|p| p.name.as_str()),
+        "projectPath": params.project.as_ref().map(|p| p.path.as_str()),
+        "defaultBranch": params.project.as_ref().and_then(|p| p.default_branch.as_deref()),
+        "branchName": params.branch_name,
+        "task": params.task,
+    });
+    if let Some(map) = prefill.as_object_mut() {
+        match &params.origin {
+            DelegationOrigin::Room {
+                room_id, card_id, ..
+            } => {
+                map.insert("sourceRoomId".to_string(), Value::String(room_id.clone()));
+                if let Some(cid) = card_id {
+                    map.insert("sourceCardId".to_string(), Value::String(cid.clone()));
+                }
+            }
+            DelegationOrigin::Bot {
+                bot_id,
+                conversation_id,
+            } => {
+                map.insert("sourceBotId".to_string(), Value::String(bot_id.clone()));
+                if let Some(cid) = conversation_id {
+                    map.insert(
+                        "sourceConversationId".to_string(),
+                        Value::String(cid.clone()),
+                    );
+                }
+            }
+        }
+    }
+    prefill
+}
+
+fn origin_receipt_fields(origin: &DelegationOrigin) -> Value {
+    match origin {
+        DelegationOrigin::Room {
+            room_id,
+            card_id,
+            bot_id,
+        } => json!({
+            "originKind": "room",
+            "originRoomId": room_id,
+            "originCardId": card_id,
+            "originBotId": bot_id,
+            "originConversationId": Value::Null,
+        }),
+        DelegationOrigin::Bot {
+            bot_id,
+            conversation_id,
+        } => json!({
+            "originKind": "bot",
+            "originRoomId": Value::Null,
+            "originCardId": Value::Null,
+            "originBotId": bot_id,
+            "originConversationId": conversation_id,
+        }),
+    }
+}
+
+fn merge_origin_into_receipt(mut receipt: Value, origin: &DelegationOrigin) -> Value {
+    if let (Some(dst), Some(src)) = (
+        receipt.as_object_mut(),
+        origin_receipt_fields(origin).as_object(),
+    ) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    receipt
+}
+
+pub fn is_real_git_repo(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    if path.join(".git").exists() {
+        return true;
+    }
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+        })
+}
+
+fn non_empty_json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(s) = val
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+pub fn parse_af_start_output(stdout: &str) -> Option<AfDelegationStartMetadata> {
+    let mut af_run_id: Option<String> = None;
+    let mut branch: Option<String> = None;
+    let mut worktree: Option<String> = None;
+
+    let mut inspect_obj = |val: &Value| {
+        if let Some(run) = non_empty_json_str(val, &["run", "run_id", "runId", "af_run_id", "afRunId"])
+        {
+            af_run_id = Some(run.to_string());
+        }
+        if let Some(b) = non_empty_json_str(val, &["branch", "branchName", "branch_name"]) {
+            branch = Some(b.to_string());
+        }
+        if let Some(wt) = non_empty_json_str(val, &["worktree", "worktreePath", "worktree_path"]) {
+            worktree = Some(wt.to_string());
+        }
+    };
+
+    let mut found_obj = false;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && val.is_object()
+        {
+            inspect_obj(&val);
+            found_obj = true;
+        }
+    }
+    if !found_obj
+        && let Ok(val) = serde_json::from_str::<Value>(stdout.trim())
+        && val.is_object()
+    {
+        inspect_obj(&val);
+    }
+
+    af_run_id.map(|id| AfDelegationStartMetadata {
+        af_run_id: id,
+        branch,
+        worktree,
+    })
+}
+
+fn extract_optional_sha(val: &Value, keys: &[&str]) -> Option<String> {
+    non_empty_json_str(val, keys).map(ToString::to_string)
+}
+
+pub fn parse_af_status_board_for_run(
+    stdout: &str,
+    af_run_id: &str,
+    request_id: &str,
+) -> Option<PolledAfRunStatus> {
+    let root = serde_json::from_str::<Value>(stdout.trim()).ok()?;
+    if !root.is_object() {
+        return None;
+    }
+
+    if let Some(runs) = root.get("runs").and_then(Value::as_array) {
+        let entry = runs
+            .iter()
+            .find(|r| {
+                non_empty_json_str(r, &["run", "run_id", "runId", "af_run_id", "afRunId"])
+                    == Some(af_run_id)
+            })
+            .or_else(|| {
+                if runs.len() == 1
+                    && non_empty_json_str(
+                        &runs[0],
+                        &["run", "run_id", "runId", "af_run_id", "afRunId"],
+                    )
+                    .is_none()
+                {
+                    runs.first()
+                } else {
+                    None
+                }
+            });
+
+        if let Some(run_obj) = entry {
+            let desired = non_empty_json_str(run_obj, &["desired"])
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let card_state = non_empty_json_str(run_obj, &["card_state", "cardState"])
+                .map(str::to_ascii_uppercase)
+                .unwrap_or_default();
+            let waiting_on = non_empty_json_str(run_obj, &["waiting_on", "waitingOn"])
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let branch = non_empty_json_str(run_obj, &["branch", "branchName", "branch_name"])
+                .map(ToString::to_string);
+            let worktree =
+                non_empty_json_str(run_obj, &["worktree", "worktreePath", "worktree_path"])
+                    .map(ToString::to_string);
+            let reason = non_empty_json_str(run_obj, &["reason", "cause", "error"])
+                .map(ToString::to_string);
+            let summary_sha = run_obj
+                .pointer("/summary/sha")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    extract_optional_sha(run_obj, &["summarySha", "summary_sha", "head_sha", "sha"])
+                });
+            let run_done_sha = extract_optional_sha(
+                run_obj,
+                &["run_done_event_sha256", "runDoneEventSha256"],
+            );
+
+            if desired == "done" {
+                return Some(PolledAfRunStatus::Done {
+                    branch,
+                    worktree,
+                    summary_sha,
+                    run_done_event_sha256: run_done_sha,
+                });
+            }
+            if matches!(desired.as_str(), "aborted" | "cancelled" | "canceled") {
+                return Some(PolledAfRunStatus::Aborted {
+                    reason,
+                    branch,
+                    worktree,
+                });
+            }
+            if desired == "failed" || card_state == "FAILED" {
+                return Some(PolledAfRunStatus::Failed {
+                    reason,
+                    branch,
+                    worktree,
+                });
+            }
+            if !waiting_on.is_empty() && waiting_on != "none" {
+                return Some(PolledAfRunStatus::NeedsYou);
+            }
+            return Some(PolledAfRunStatus::Running);
+        }
+    }
+
+    if let Some(requests) = root.get("requests").and_then(Value::as_array)
+        && let Some(req_obj) = requests.iter().find(|r| {
+            non_empty_json_str(r, &["request_id", "requestId"]) == Some(request_id)
+                || non_empty_json_str(r, &["run", "run_id", "runId"]) == Some(af_run_id)
+        })
+    {
+        let state = non_empty_json_str(req_obj, &["state"])
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let cause =
+            non_empty_json_str(req_obj, &["cause", "reason", "error"]).map(ToString::to_string);
+        if matches!(state.as_str(), "failed" | "refused" | "error")
+            || cause
+                .as_deref()
+                .is_some_and(|c| c.to_ascii_lowercase().starts_with("refused:"))
+        {
+            return Some(PolledAfRunStatus::Failed {
+                reason: cause.or(Some(state)),
+                branch: None,
+                worktree: None,
+            });
+        }
+        if matches!(state.as_str(), "cancelled" | "canceled" | "aborted") {
+            return Some(PolledAfRunStatus::Aborted {
+                reason: cause,
+                branch: None,
+                worktree: None,
+            });
+        }
+        return Some(PolledAfRunStatus::Running);
+    }
+
+    None
+}
+
+fn parse_af_summary_enrichment(
+    stdout: &str,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) else {
+        return (None, None, None, None);
+    };
+    let summary_sha = val
+        .pointer("/summary/sha")
+        .or_else(|| val.get("sha"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let branch = val
+        .pointer("/summary/branch")
+        .or_else(|| val.get("branch"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let worktree = val
+        .pointer("/summary/worktree")
+        .or_else(|| val.get("worktree"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let run_done_sha = val
+        .pointer("/summary/run_done_event_sha256")
+        .or_else(|| val.get("run_done_event_sha256"))
+        .or_else(|| val.get("runDoneEventSha256"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    (branch, worktree, summary_sha, run_done_sha)
+}
+
+pub fn format_korean_delegation_completion_summary(
+    af_run_id: &str,
+    project_name: &str,
+    terminal_status: &PolledAfRunStatus,
+) -> String {
+    let (headline, branch, worktree, summary_sha, reason) = match terminal_status {
+        PolledAfRunStatus::Done {
+            branch,
+            worktree,
+            summary_sha,
+            ..
+        } => (
+            "코딩 위임이 완료되었습니다 (`run.done` 확인).",
+            branch.as_deref(),
+            worktree.as_deref(),
+            summary_sha.as_deref(),
+            None,
+        ),
+        PolledAfRunStatus::Aborted {
+            reason,
+            branch,
+            worktree,
+        } => (
+            "코딩 위임이 중단되었습니다.",
+            branch.as_deref(),
+            worktree.as_deref(),
+            None,
+            reason.as_deref(),
+        ),
+        PolledAfRunStatus::Failed {
+            reason,
+            branch,
+            worktree,
+        } => (
+            "코딩 위임이 실패했습니다.",
+            branch.as_deref(),
+            worktree.as_deref(),
+            None,
+            reason.as_deref(),
+        ),
+        PolledAfRunStatus::Running | PolledAfRunStatus::NeedsYou => (
+            "코딩 위임 상태가 갱신되었습니다.",
+            None,
+            None,
+            None,
+            None,
+        ),
+    };
+
+    let mut lines = vec![
+        headline.to_string(),
+        format!("- 실행 ID: `{af_run_id}`"),
+        format!("- 프로젝트: {project_name}"),
+    ];
+    if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("- 브랜치: `{b}`"));
+    }
+    if let Some(wt) = worktree.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("- 워크트리: `{wt}`"));
+    }
+    if let Some(sha) = summary_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        let short_sha: String = sha.chars().take(12).collect();
+        lines.push(format!("- 커밋: `{short_sha}`"));
+    }
+    if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("- 사유: {}", redact_sensitive_text_untruncated(r)));
+    }
+    redact_sensitive_text_untruncated(&lines.join("\n"))
+}
+
+fn extract_af_refusal_detail(stdout: &str, stderr: &str) -> String {
+    let parsed = serde_json::from_str::<Value>(stderr.trim())
+        .or_else(|_| serde_json::from_str::<Value>(stdout.trim()))
+        .ok();
+    if let Some(val) = parsed
+        && let Some(msg) = non_empty_json_str(&val, &["message", "refused", "error", "code"])
+    {
+        return redact_sensitive_text_untruncated(msg);
+    }
+    let err_trim = stderr.trim();
+    if !err_trim.is_empty() {
+        return redact_sensitive_text_untruncated(err_trim);
+    }
+    let out_trim = stdout.trim();
+    if !out_trim.is_empty() {
+        return redact_sensitive_text_untruncated(out_trim);
+    }
+    "af start 실행이 거절되었습니다.".to_string()
+}
+
+pub async fn start_af_delegation(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    params: AfDelegationParams,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+) -> AfDelegationOutcome {
+    let prefill = build_prefill_payload(&params);
+
+    let estop_active = run_db(db, |d| Ok(d.get_estop_state()?.0))
+        .await
+        .unwrap_or(false);
+    if estop_active {
+        return AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code: "estop_active",
+            reason: "긴급 중지(E-STOP)가 활성화되어 코딩 위임을 시작할 수 없습니다.".to_string(),
+            prefill,
+        };
+    }
+
+    let Some(project) = params.project.clone() else {
+        return AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code: "project_not_specified",
+            reason: "대상 프로젝트가 지정되지 않아 코딩 세션 프리필로 전환합니다.".to_string(),
+            prefill,
+        };
+    };
+
+    let project_path = PathBuf::from(&project.path);
+    let path_for_git = project_path.clone();
+    let is_git = tokio::task::spawn_blocking(move || is_real_git_repo(&path_for_git))
+        .await
+        .unwrap_or(false);
+    if !is_git {
+        return AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code: "not_a_git_repo",
+            reason: "선택한 프로젝트 경로가 Git 저장소가 아니어서 코딩 세션 프리필로 전환합니다."
+                .to_string(),
+            prefill,
+        };
+    }
+
+    if let Err(err) = resolve_af_executable_with_default_xdg(data_dir, None) {
+        return AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code: "af_unavailable",
+            reason: format!(
+                "af 코딩 코어 실행 파일을 찾을 수 없어 코딩 세션 프리필로 전환합니다 ({}).",
+                err.code
+            ),
+            prefill,
+        };
+    }
+
+    let request_id = new_uuid();
+    let (origin_str, bot_id, run_id, step_id) = match &params.origin {
+        DelegationOrigin::Room {
+            room_id,
+            card_id,
+            bot_id,
+        } => {
+            let origin_tag = match card_id.as_deref() {
+                Some(cid) => format!("room:{room_id}:card:{cid}"),
+                None => format!("room:{room_id}"),
+            };
+            let run_key = match card_id.as_deref() {
+                Some(cid) => format!("room:{room_id}:{cid}"),
+                None => format!("room:{room_id}:{request_id}"),
+            };
+            (
+                origin_tag,
+                bot_id.clone(),
+                run_key,
+                format!("af_delegate:{request_id}"),
+            )
+        }
+        DelegationOrigin::Bot {
+            bot_id,
+            conversation_id,
+        } => {
+            let origin_tag = match conversation_id.as_deref() {
+                Some(cid) => format!("bot:{bot_id}:conv:{cid}"),
+                None => format!("bot:{bot_id}"),
+            };
+            (
+                origin_tag,
+                bot_id.clone(),
+                format!("bot:{bot_id}:{request_id}"),
+                format!("af_delegate:{request_id}"),
+            )
+        }
+    };
+
+    let mut start_body = json!({
+        "project": project.id,
+        "requestId": request_id,
+        "origin": origin_str,
+        "title": params.title,
+        "task": params.task,
+        "managed": params.managed,
+    });
+    if let Some(map) = start_body.as_object_mut() {
+        if let Some(provider_raw) = params.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            match SupportedProvider::from_id(provider_raw) {
+                Ok(p) if p.descriptor().capabilities.af_coding_delegation => {
+                    map.insert("provider".to_string(), Value::String(p.id().to_string()));
+                }
+                Ok(p) => {
+                    return AfDelegationOutcome::FallbackPrefill {
+                        fallback_reason_code: "unsupported_af_coding_provider",
+                        reason: format!(
+                            "프로바이더 '{}'는 `af` 코딩 위임을 지원하지 않아 코딩 세션 프리필로 전환합니다.",
+                            p.id()
+                        ),
+                        prefill,
+                    };
+                }
+                Err(_) => {
+                    return AfDelegationOutcome::FallbackPrefill {
+                        fallback_reason_code: "invalid_provider",
+                        reason: format!(
+                            "알 수 없는 프로바이더 '{provider_raw}'가 지정되어 코딩 세션 프리필로 전환합니다."
+                        ),
+                        prefill,
+                    };
+                }
+            }
+        }
+        if let Some(comp) = params
+            .composition
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            map.insert("composition".to_string(), Value::String(comp.to_string()));
+        }
+        if let Some(model) = params
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            map.insert("model".to_string(), Value::String(model.to_string()));
+        }
+        if let Some(effort) = params
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            map.insert("effort".to_string(), Value::String(effort.to_string()));
+        }
+    }
+
+    let argv = match build_af_op_argv("start", &start_body) {
+        Ok(Some((argv, _))) => argv,
+        Ok(None) => {
+            return AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code: "af_start_unsupported",
+                reason: "af start 명령을 구성하지 못해 코딩 세션 프리필로 전환합니다.".to_string(),
+                prefill,
+            };
+        }
+        Err((code, msg)) => {
+            return AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code: code,
+                reason: msg,
+                prefill,
+            };
+        }
+    };
+
+    let pending_receipt = merge_origin_into_receipt(
+        json!({
+            "origin": origin_str,
+            "projectId": project.id,
+            "projectName": project.name,
+        }),
+        &params.origin,
+    );
+    let create_input = CreateAfDelegationInput {
+        delegation_id: None,
+        request_id: request_id.clone(),
+        bot_id,
+        run_id,
+        step_id,
+        repo_id: project.id.clone(),
+        task: params.task.clone(),
+        taint: params.taint,
+        af_run_id: None,
+        status: AF_DELEGATION_STATUS_PENDING.to_string(),
+        receipt_json: Some(pending_receipt),
+    };
+    let pending_record = match run_db(db, move |d| d.create_af_delegation(&create_input)).await {
+        Ok(rec) => rec,
+        Err(err) => {
+            return AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code: "delegation_persist_failed",
+                reason: format!("코딩 위임 기록 저장에 실패했습니다: {err}"),
+                prefill,
+            };
+        }
+    };
+    sync_db_events_and_notify(db, realtime).await;
+
+    let invoke_res = invoke_af_with_options(AfInvokeOptions {
+        home_dir: data_dir,
+        cwd: &project_path,
+        argv: &argv,
+        kind: AfCallKind::Write,
+        human: false,
+        timeout_override: None,
+        kill_grace_override: None,
+        state_root_override: None,
+        publish_credential: None,
+    })
+    .await;
+
+    let fail_pending = |reason_code: &'static str, detail: String| {
+        let upd = UpdateAfDelegationStatusInput {
+            delegation_id: pending_record.delegation_id.clone(),
+            status: AF_DELEGATION_STATUS_FAILED.to_string(),
+            af_run_id: None,
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(merge_origin_into_receipt(
+                json!({
+                    "origin": origin_str,
+                    "projectId": project.id,
+                    "projectName": project.name,
+                    "fallbackReasonCode": reason_code,
+                    "reason": detail,
+                }),
+                &params.origin,
+            )),
+        };
+        upd
+    };
+
+    let start_out = match invoke_res {
+        Ok(out) if out.timed_out => {
+            let reason = "af start 호출 시간이 초과되어 코딩 세션 프리필로 전환합니다.".to_string();
+            let upd = fail_pending("af_start_timeout", reason.clone());
+            let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
+            sync_db_events_and_notify(db, realtime).await;
+            return AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code: "af_start_timeout",
+                reason,
+                prefill,
+            };
+        }
+        Ok(out) if out.code != Some(0) => {
+            let detail = extract_af_refusal_detail(&out.stdout, &out.stderr);
+            let reason =
+                format!("af 코딩 위임이 거절되어 코딩 세션 프리필로 전환합니다: {detail}");
+            let upd = fail_pending("af_start_declined", detail);
+            let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
+            sync_db_events_and_notify(db, realtime).await;
+            return AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code: "af_start_declined",
+                reason,
+                prefill,
+            };
+        }
+        Ok(out) => out,
+        Err(err) => {
+            let detail = redact_sensitive_text_untruncated(&err.message);
+            let reason = format!("af 실행에 실패해 코딩 세션 프리필로 전환합니다: {detail}");
+            let upd = fail_pending(err.code, detail);
+            let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
+            sync_db_events_and_notify(db, realtime).await;
+            return AfDelegationOutcome::FallbackPrefill {
+                fallback_reason_code: err.code,
+                reason,
+                prefill,
+            };
+        }
+    };
+
+    let Some(start_meta) = parse_af_start_output(&start_out.stdout) else {
+        let reason =
+            "af start 응답에서 실행 ID를 확인할 수 없어 코딩 세션 프리필로 전환합니다.".to_string();
+        let upd = fail_pending("af_run_id_missing", reason.clone());
+        let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
+        sync_db_events_and_notify(db, realtime).await;
+        return AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code: "af_run_id_missing",
+            reason,
+            prefill,
+        };
+    };
+
+    let running_receipt = merge_origin_into_receipt(
+        json!({
+            "afRunId": start_meta.af_run_id,
+            "branch": start_meta.branch,
+            "worktree": start_meta.worktree,
+            "origin": origin_str,
+            "projectId": project.id,
+            "projectName": project.name,
+        }),
+        &params.origin,
+    );
+    let running_upd = UpdateAfDelegationStatusInput {
+        delegation_id: pending_record.delegation_id.clone(),
+        status: AF_DELEGATION_STATUS_RUNNING.to_string(),
+        af_run_id: Some(start_meta.af_run_id.clone()),
+        run_done_event_sha256: None,
+        tamper_verdict_sha256: None,
+        receipt_json: Some(running_receipt),
+    };
+    let record = match run_db(db, move |d| d.update_af_delegation_status(&running_upd)).await {
+        Ok((rec, _)) => rec,
+        Err(_) => pending_record,
+    };
+    sync_db_events_and_notify(db, realtime).await;
+
+    spawn_af_delegation_poller_with_delay(
+        AfDelegationPollContext {
+            db: Arc::clone(db),
+            realtime: Arc::clone(realtime),
+            data_dir: data_dir.to_path_buf(),
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            project_path: project_path.clone(),
+            delegation_id: record.delegation_id.clone(),
+            request_id: request_id.clone(),
+            af_run_id: start_meta.af_run_id.clone(),
+            initial_status: record.status.clone(),
+            initial_branch: start_meta.branch.clone(),
+            initial_worktree: start_meta.worktree.clone(),
+            origin: params.origin,
+            shutdown_rx,
+        },
+        Duration::ZERO,
+    );
+
+    AfDelegationOutcome::Delegated {
+        delegation_id: record.delegation_id,
+        request_id,
+        af_run_id: start_meta.af_run_id,
+        status: record.status,
+        project_id: project.id,
+        project_name: project.name,
+        project_path,
+        branch: start_meta.branch,
+        worktree: start_meta.worktree,
+        prefill,
+    }
+}
+
+pub async fn abort_af_delegation_best_effort(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    data_dir: &Path,
+    project_path: &Path,
+    delegation_id: &str,
+    af_run_id: &str,
+    reason: &str,
+) {
+    let did_lookup = delegation_id.to_string();
+    let mut receipt_obj = run_db(db, move |d| d.get_af_delegation(&did_lookup))
+        .await
+        .ok()
+        .and_then(|rec| rec.receipt_json)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    receipt_obj.insert("afRunId".to_string(), Value::String(af_run_id.to_string()));
+    receipt_obj.insert(
+        "terminalStatus".to_string(),
+        Value::String("cancelled".to_string()),
+    );
+    receipt_obj.insert("reason".to_string(), Value::String(reason.to_string()));
+
+    let upd = UpdateAfDelegationStatusInput {
+        delegation_id: delegation_id.to_string(),
+        status: AF_DELEGATION_STATUS_CANCELLED.to_string(),
+        af_run_id: Some(af_run_id.to_string()),
+        run_done_event_sha256: None,
+        tamper_verdict_sha256: None,
+        receipt_json: Some(Value::Object(receipt_obj)),
+    };
+    let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
+    sync_db_events_and_notify(db, realtime).await;
+
+    let abort_argv = vec![
+        "abort".to_string(),
+        "--run".to_string(),
+        af_run_id.to_string(),
+        "--cause".to_string(),
+        "user".to_string(),
+    ];
+    let _ = invoke_af_with_options(AfInvokeOptions {
+        home_dir: data_dir,
+        cwd: project_path,
+        argv: &abort_argv,
+        kind: AfCallKind::Write,
+        human: false,
+        timeout_override: Some(Duration::from_secs(10)),
+        kill_grace_override: None,
+        state_root_override: None,
+        publish_credential: None,
+    })
+    .await;
+}
+
+struct AfDelegationPollContext {
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    data_dir: PathBuf,
+    project_id: String,
+    project_name: String,
+    project_path: PathBuf,
+    delegation_id: String,
+    request_id: String,
+    af_run_id: String,
+    initial_status: String,
+    initial_branch: Option<String>,
+    initial_worktree: Option<String>,
+    origin: DelegationOrigin,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+}
+
+fn reconstruct_delegation_origin(rec: &af_desk_db::AfDelegationRecord) -> DelegationOrigin {
+    if let Some(receipt) = rec.receipt_json.as_ref() {
+        let kind = receipt
+            .get("originKind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if kind == "room"
+            && let Some(room_id) = receipt
+                .get("originRoomId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return DelegationOrigin::Room {
+                room_id: room_id.to_string(),
+                card_id: receipt
+                    .get("originCardId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+                bot_id: rec.bot_id.clone(),
+            };
+        }
+        if kind == "bot" {
+            return DelegationOrigin::Bot {
+                bot_id: receipt
+                    .get("originBotId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&rec.bot_id)
+                    .to_string(),
+                conversation_id: receipt
+                    .get("originConversationId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+            };
+        }
+        if let Some(origin_str) = receipt.get("origin").and_then(Value::as_str) {
+            if let Some(rest) = origin_str.strip_prefix("room:") {
+                let mut parts = rest.split(":card:");
+                let room_id = parts.next().unwrap_or_default().trim();
+                let card_id = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if !room_id.is_empty() {
+                    return DelegationOrigin::Room {
+                        room_id: room_id.to_string(),
+                        card_id,
+                        bot_id: rec.bot_id.clone(),
+                    };
+                }
+            } else if let Some(rest) = origin_str.strip_prefix("bot:") {
+                let mut parts = rest.split(":conv:");
+                let bot_id = parts.next().unwrap_or(&rec.bot_id).trim();
+                let conv_id = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                return DelegationOrigin::Bot {
+                    bot_id: if bot_id.is_empty() {
+                        rec.bot_id.clone()
+                    } else {
+                        bot_id.to_string()
+                    },
+                    conversation_id: conv_id,
+                };
+            }
+        }
+    }
+    if let Some(rest) = rec.run_id.strip_prefix("room:")
+        && let Some((room_id, _)) = rest.split_once(':')
+        && !room_id.trim().is_empty()
+    {
+        return DelegationOrigin::Room {
+            room_id: room_id.trim().to_string(),
+            card_id: None,
+            bot_id: rec.bot_id.clone(),
+        };
+    }
+    DelegationOrigin::Bot {
+        bot_id: rec.bot_id.clone(),
+        conversation_id: None,
+    }
+}
+
+pub fn resume_active_af_delegations_on_boot(
+    db: Arc<DeskDb>,
+    realtime: Arc<Batch4State>,
+    data_dir: PathBuf,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+) -> usize {
+    let active = match db.list_active_af_delegations_for_resume() {
+        Ok(list) => list,
+        Err(_) => return 0,
+    };
+    let mut resumed = 0usize;
+    for (idx, rec) in active.into_iter().enumerate() {
+        let origin = reconstruct_delegation_origin(&rec);
+        let af_run_id = rec
+            .af_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let Some(af_run_id) = af_run_id else {
+            let _ = db.update_af_delegation_status(&UpdateAfDelegationStatusInput {
+                delegation_id: rec.delegation_id.clone(),
+                status: AF_DELEGATION_STATUS_FAILED.to_string(),
+                af_run_id: None,
+                run_done_event_sha256: None,
+                tamper_verdict_sha256: None,
+                receipt_json: Some(merge_origin_into_receipt(
+                    json!({
+                        "terminalStatus": "failed",
+                        "reason": "interrupted_before_af_start_confirmed",
+                        "projectId": rec.repo_id,
+                    }),
+                    &origin,
+                )),
+            });
+            continue;
+        };
+        let project = match db.get_project(&rec.repo_id) {
+            Ok(p) if Path::new(&p.path).is_dir() => p,
+            _ => {
+                let _ = db.update_af_delegation_status(&UpdateAfDelegationStatusInput {
+                    delegation_id: rec.delegation_id.clone(),
+                    status: AF_DELEGATION_STATUS_FAILED.to_string(),
+                    af_run_id: Some(af_run_id),
+                    run_done_event_sha256: None,
+                    tamper_verdict_sha256: None,
+                    receipt_json: Some(merge_origin_into_receipt(
+                        json!({
+                            "terminalStatus": "failed",
+                            "reason": "project_path_unavailable",
+                            "projectId": rec.repo_id,
+                        }),
+                        &origin,
+                    )),
+                });
+                continue;
+            }
+        };
+        let initial_branch = rec
+            .receipt_json
+            .as_ref()
+            .and_then(|v| v.get("branch").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let initial_worktree = rec
+            .receipt_json
+            .as_ref()
+            .and_then(|v| v.get("worktree").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let stagger = Duration::from_millis((idx as u64).saturating_mul(250));
+        spawn_af_delegation_poller_with_delay(
+            AfDelegationPollContext {
+                db: Arc::clone(&db),
+                realtime: Arc::clone(&realtime),
+                data_dir: data_dir.clone(),
+                project_id: project.id,
+                project_name: project.name,
+                project_path: PathBuf::from(&project.path),
+                delegation_id: rec.delegation_id,
+                request_id: rec.request_id,
+                af_run_id,
+                initial_status: rec.status,
+                initial_branch,
+                initial_worktree,
+                origin,
+                shutdown_rx: shutdown_rx.clone(),
+            },
+            stagger,
+        );
+        resumed += 1;
+    }
+    resumed
+}
+
+async fn sleep_or_shutdown(
+    dur: Duration,
+    shutdown_rx: &mut Option<watch::Receiver<bool>>,
+) -> bool {
+    let Some(rx) = shutdown_rx.as_mut() else {
+        tokio::time::sleep(dur).await;
+        return false;
+    };
+    if *rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        changed = rx.changed() => {
+            changed.is_err() || *rx.borrow()
+        }
+        _ = tokio::time::sleep(dur) => false,
+    }
+}
+
+fn spawn_af_delegation_poller_with_delay(
+    mut ctx: AfDelegationPollContext,
+    initial_delay: Duration,
+) {
+    tokio::spawn(async move {
+        if !initial_delay.is_zero() && sleep_or_shutdown(initial_delay, &mut ctx.shutdown_rx).await
+        {
+            return;
+        }
+        let poll_interval = delegation_poll_interval();
+        let max_wait = delegation_max_wait();
+        let started = Instant::now();
+        let mut last_non_terminal = ctx.initial_status.clone();
+
+        loop {
+            if ctx
+                .shutdown_rx
+                .as_ref()
+                .is_some_and(|rx| *rx.borrow())
+            {
+                return;
+            }
+            let del_id = ctx.delegation_id.clone();
+            if let Ok(current) = run_db(&ctx.db, move |d| d.get_af_delegation(&del_id)).await
+                && is_terminal_af_delegation_status(&current.status)
+            {
+                return;
+            }
+
+            let status_argv = vec![
+                "status".to_string(),
+                "--board".to_string(),
+                "--run".to_string(),
+                ctx.af_run_id.clone(),
+            ];
+            let status_res = invoke_af_with_options(AfInvokeOptions {
+                home_dir: &ctx.data_dir,
+                cwd: &ctx.project_path,
+                argv: &status_argv,
+                kind: AfCallKind::Read,
+                human: false,
+                timeout_override: None,
+                kill_grace_override: None,
+                state_root_override: None,
+                publish_credential: None,
+            })
+            .await;
+
+            if let Ok(out) = status_res
+                && !out.timed_out
+                && out.code == Some(0)
+                && let Some(polled) =
+                    parse_af_status_board_for_run(&out.stdout, &ctx.af_run_id, &ctx.request_id)
+            {
+                match polled {
+                    PolledAfRunStatus::Running => {
+                        if last_non_terminal != AF_DELEGATION_STATUS_RUNNING {
+                            last_non_terminal = AF_DELEGATION_STATUS_RUNNING.to_string();
+                            let upd = UpdateAfDelegationStatusInput {
+                                delegation_id: ctx.delegation_id.clone(),
+                                status: AF_DELEGATION_STATUS_RUNNING.to_string(),
+                                af_run_id: Some(ctx.af_run_id.clone()),
+                                run_done_event_sha256: None,
+                                tamper_verdict_sha256: None,
+                                receipt_json: None,
+                            };
+                            let _ = run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd))
+                                .await;
+                            sync_db_events_and_notify(&ctx.db, &ctx.realtime).await;
+                        }
+                    }
+                    PolledAfRunStatus::NeedsYou => {
+                        if last_non_terminal != AF_DELEGATION_STATUS_NEEDS_YOU {
+                            last_non_terminal = AF_DELEGATION_STATUS_NEEDS_YOU.to_string();
+                            let upd = UpdateAfDelegationStatusInput {
+                                delegation_id: ctx.delegation_id.clone(),
+                                status: AF_DELEGATION_STATUS_NEEDS_YOU.to_string(),
+                                af_run_id: Some(ctx.af_run_id.clone()),
+                                run_done_event_sha256: None,
+                                tamper_verdict_sha256: None,
+                                receipt_json: None,
+                            };
+                            let _ = run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd))
+                                .await;
+                            sync_db_events_and_notify(&ctx.db, &ctx.realtime).await;
+                        }
+                    }
+                    PolledAfRunStatus::Done {
+                        mut branch,
+                        mut worktree,
+                        mut summary_sha,
+                        mut run_done_event_sha256,
+                    } => {
+                        if branch.is_none() {
+                            branch = ctx.initial_branch.clone();
+                        }
+                        if worktree.is_none() {
+                            worktree = ctx.initial_worktree.clone();
+                        }
+                        if summary_sha.is_none()
+                            || branch.is_none()
+                            || worktree.is_none()
+                            || run_done_event_sha256.is_none()
+                        {
+                            let summary_argv = vec![
+                                "status".to_string(),
+                                "--run".to_string(),
+                                ctx.af_run_id.clone(),
+                                "--summary".to_string(),
+                            ];
+                            if let Ok(sum_out) = invoke_af_with_options(AfInvokeOptions {
+                                home_dir: &ctx.data_dir,
+                                cwd: &ctx.project_path,
+                                argv: &summary_argv,
+                                kind: AfCallKind::Read,
+                                human: false,
+                                timeout_override: Some(Duration::from_secs(5)),
+                                kill_grace_override: None,
+                                state_root_override: None,
+                                publish_credential: None,
+                            })
+                            .await
+                                && !sum_out.timed_out
+                                && sum_out.code == Some(0)
+                            {
+                                let (sb, sw, ss, sd) =
+                                    parse_af_summary_enrichment(&sum_out.stdout);
+                                if branch.is_none() {
+                                    branch = sb;
+                                }
+                                if worktree.is_none() {
+                                    worktree = sw;
+                                }
+                                if summary_sha.is_none() {
+                                    summary_sha = ss;
+                                }
+                                if run_done_event_sha256.is_none() {
+                                    run_done_event_sha256 = sd;
+                                }
+                            }
+                        }
+                        if let Some(done_sha) = run_done_event_sha256 {
+                            let final_status = PolledAfRunStatus::Done {
+                                branch: branch.clone(),
+                                worktree: worktree.clone(),
+                                summary_sha: summary_sha.clone(),
+                                run_done_event_sha256: Some(done_sha.clone()),
+                            };
+                            let receipt = merge_origin_into_receipt(
+                                json!({
+                                    "afRunId": ctx.af_run_id,
+                                    "terminalStatus": "done",
+                                    "runDoneVerified": true,
+                                    "projectId": ctx.project_id,
+                                    "projectName": ctx.project_name,
+                                    "branch": branch,
+                                    "worktree": worktree,
+                                    "summarySha": summary_sha,
+                                }),
+                                &ctx.origin,
+                            );
+                            finalize_delegation(
+                                &ctx,
+                                AF_DELEGATION_STATUS_DONE_VERIFIED,
+                                Some(done_sha),
+                                receipt,
+                                &final_status,
+                            )
+                            .await;
+                        } else {
+                            let final_status = PolledAfRunStatus::Failed {
+                                reason: Some("missing_run_done_event_sha256".to_string()),
+                                branch: branch.clone(),
+                                worktree: worktree.clone(),
+                            };
+                            let receipt = merge_origin_into_receipt(
+                                json!({
+                                    "afRunId": ctx.af_run_id,
+                                    "terminalStatus": "failed",
+                                    "runDoneVerified": false,
+                                    "reason": "missing_run_done_event_sha256",
+                                    "projectId": ctx.project_id,
+                                    "projectName": ctx.project_name,
+                                    "branch": branch,
+                                    "worktree": worktree,
+                                    "summarySha": summary_sha,
+                                }),
+                                &ctx.origin,
+                            );
+                            finalize_delegation(
+                                &ctx,
+                                AF_DELEGATION_STATUS_FAILED,
+                                None,
+                                receipt,
+                                &final_status,
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                    PolledAfRunStatus::Aborted {
+                        reason,
+                        branch,
+                        worktree,
+                    } => {
+                        let resolved_branch = branch.or_else(|| ctx.initial_branch.clone());
+                        let resolved_worktree = worktree.or_else(|| ctx.initial_worktree.clone());
+                        let final_status = PolledAfRunStatus::Aborted {
+                            reason: reason.clone(),
+                            branch: resolved_branch.clone(),
+                            worktree: resolved_worktree.clone(),
+                        };
+                        let receipt = merge_origin_into_receipt(
+                            json!({
+                                "afRunId": ctx.af_run_id,
+                                "terminalStatus": "aborted",
+                                "projectId": ctx.project_id,
+                                "projectName": ctx.project_name,
+                                "branch": resolved_branch,
+                                "worktree": resolved_worktree,
+                                "reason": reason,
+                            }),
+                            &ctx.origin,
+                        );
+                        finalize_delegation(
+                            &ctx,
+                            AF_DELEGATION_STATUS_CANCELLED,
+                            None,
+                            receipt,
+                            &final_status,
+                        )
+                        .await;
+                        return;
+                    }
+                    PolledAfRunStatus::Failed {
+                        reason,
+                        branch,
+                        worktree,
+                    } => {
+                        let resolved_branch = branch.or_else(|| ctx.initial_branch.clone());
+                        let resolved_worktree = worktree.or_else(|| ctx.initial_worktree.clone());
+                        let final_status = PolledAfRunStatus::Failed {
+                            reason: reason.clone(),
+                            branch: resolved_branch.clone(),
+                            worktree: resolved_worktree.clone(),
+                        };
+                        let receipt = merge_origin_into_receipt(
+                            json!({
+                                "afRunId": ctx.af_run_id,
+                                "terminalStatus": "failed",
+                                "projectId": ctx.project_id,
+                                "projectName": ctx.project_name,
+                                "branch": resolved_branch,
+                                "worktree": resolved_worktree,
+                                "reason": reason,
+                            }),
+                            &ctx.origin,
+                        );
+                        finalize_delegation(
+                            &ctx,
+                            AF_DELEGATION_STATUS_FAILED,
+                            None,
+                            receipt,
+                            &final_status,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+
+            if started.elapsed() >= max_wait {
+                let final_status = PolledAfRunStatus::Failed {
+                    reason: Some("delegation_poll_timeout".to_string()),
+                    branch: ctx.initial_branch.clone(),
+                    worktree: ctx.initial_worktree.clone(),
+                };
+                let receipt = merge_origin_into_receipt(
+                    json!({
+                        "afRunId": ctx.af_run_id,
+                        "terminalStatus": "failed",
+                        "reason": "delegation_poll_timeout",
+                        "projectId": ctx.project_id,
+                        "projectName": ctx.project_name,
+                        "branch": ctx.initial_branch,
+                        "worktree": ctx.initial_worktree,
+                    }),
+                    &ctx.origin,
+                );
+                finalize_delegation(
+                    &ctx,
+                    AF_DELEGATION_STATUS_FAILED,
+                    None,
+                    receipt,
+                    &final_status,
+                )
+                .await;
+                return;
+            }
+            if sleep_or_shutdown(poll_interval, &mut ctx.shutdown_rx).await {
+                return;
+            }
+        }
+    });
+}
+
+async fn finalize_delegation(
+    ctx: &AfDelegationPollContext,
+    db_status: &str,
+    run_done_event_sha256: Option<String>,
+    receipt: Value,
+    terminal_status: &PolledAfRunStatus,
+) {
+    let upd = UpdateAfDelegationStatusInput {
+        delegation_id: ctx.delegation_id.clone(),
+        status: db_status.to_string(),
+        af_run_id: Some(ctx.af_run_id.clone()),
+        run_done_event_sha256,
+        tamper_verdict_sha256: None,
+        receipt_json: Some(receipt),
+    };
+    let transitioned = matches!(
+        run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await,
+        Ok((_, true))
+    );
+    if !transitioned {
+        return;
+    }
+
+    let summary_text = redact_sensitive_text_untruncated(
+        &format_korean_delegation_completion_summary(
+            &ctx.af_run_id,
+            &ctx.project_name,
+            terminal_status,
+        ),
+    );
+    match &ctx.origin {
+        DelegationOrigin::Room { room_id, .. } => {
+            let rid = room_id.clone();
+            let text = summary_text.clone();
+            let _ = run_db(&ctx.db, move |d| {
+                d.append_p4_room_notice_message(&rid, &text, Some("af-core"))
+            })
+            .await;
+        }
+        DelegationOrigin::Bot {
+            bot_id,
+            conversation_id,
+        } => {
+            let bid = bot_id.clone();
+            let cid = conversation_id.clone();
+            let text = summary_text.clone();
+            let af_run = ctx.af_run_id.clone();
+            let pid = ctx.project_id.clone();
+            let _ = run_db(&ctx.db, move |d| {
+                d.append_bot_chat_notice_message(
+                    &bid,
+                    cid.as_deref(),
+                    &text,
+                    Some(&af_run),
+                    Some(&pid),
+                )
+            })
+            .await;
+        }
+    }
+    sync_db_events_and_notify(&ctx.db, &ctx.realtime).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_af_start_output_handles_ndjson_and_branch_worktree() {
+        let out = concat!(
+            "{\"requested\":\"req-1\",\"origin\":\"room:r1\",\"run\":\"af-run-77\"}\n",
+            "{\"run\":\"af-run-77\",\"branch\":\"af/af-run-77\",\"worktree\":\"/tmp/wt-77\"}\n"
+        );
+        let parsed = parse_af_start_output(out).expect("parsed start output");
+        assert_eq!(parsed.af_run_id, "af-run-77");
+        assert_eq!(parsed.branch.as_deref(), Some("af/af-run-77"));
+        assert_eq!(parsed.worktree.as_deref(), Some("/tmp/wt-77"));
+    }
+
+    #[test]
+    fn parse_af_status_board_only_marks_done_when_desired_is_done() {
+        let live_json = json!({
+            "schema": "af-board/1",
+            "runs": [{
+                "run": "af-run-1",
+                "desired": "live",
+                "card_state": "DONE",
+                "waiting_on": "none"
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            parse_af_status_board_for_run(&live_json, "af-run-1", "req-1"),
+            Some(PolledAfRunStatus::Running)
+        );
+
+        let done_json = json!({
+            "schema": "af-board/1",
+            "runs": [{
+                "run": "af-run-1",
+                "desired": "done",
+                "branch": "af/af-run-1",
+                "worktree": "/tmp/wt-1",
+                "run_done_event_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "summary": { "sha": "0123456789abcdef0123456789abcdef01234567" }
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            parse_af_status_board_for_run(&done_json, "af-run-1", "req-1"),
+            Some(PolledAfRunStatus::Done {
+                branch: Some("af/af-run-1".to_string()),
+                worktree: Some("/tmp/wt-1".to_string()),
+                summary_sha: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+                run_done_event_sha256: Some(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()
+                ),
+            })
+        );
+
+        let refused_req_json = json!({
+            "schema": "af-board/1",
+            "runs": [],
+            "requests": [{
+                "request_id": "req-1",
+                "run": "af-run-1",
+                "state": "cancelled",
+                "cause": "refused:dirty_leader"
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            parse_af_status_board_for_run(&refused_req_json, "af-run-1", "req-1"),
+            Some(PolledAfRunStatus::Failed {
+                reason: Some("refused:dirty_leader".to_string()),
+                branch: None,
+                worktree: None,
+            })
+        );
+
+        let aborted_json = json!({
+            "schema": "af-board/1",
+            "runs": [{
+                "run": "af-run-1",
+                "desired": "aborted",
+                "reason": "user_abort"
+            }]
+        })
+        .to_string();
+        assert_eq!(
+            parse_af_status_board_for_run(&aborted_json, "af-run-1", "req-1"),
+            Some(PolledAfRunStatus::Aborted {
+                reason: Some("user_abort".to_string()),
+                branch: None,
+                worktree: None,
+            })
+        );
+    }
+
+    #[test]
+    fn korean_completion_summary_includes_run_id_project_branch_and_worktree() {
+        let msg = format_korean_delegation_completion_summary(
+            "af-run-99",
+            "demo-repo",
+            &PolledAfRunStatus::Done {
+                branch: Some("af/af-run-99".to_string()),
+                worktree: Some("/tmp/wt-99".to_string()),
+                summary_sha: Some("abcdef1234567890".to_string()),
+                run_done_event_sha256: Some(
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string(),
+                ),
+            },
+        );
+        assert!(msg.contains("run.done"));
+        assert!(msg.contains("af-run-99"));
+        assert!(msg.contains("demo-repo"));
+        assert!(msg.contains("af/af-run-99"));
+        assert!(msg.contains("/tmp/wt-99"));
+        assert!(msg.contains("abcdef123456"));
+    }
+}

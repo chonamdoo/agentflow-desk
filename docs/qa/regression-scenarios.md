@@ -148,3 +148,49 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 
 - [ ] **RL-1 ~ RL-4** 릴리스 배포 파일 서명·이중 공증·라이브 검증 완료
 - [ ] **RL-5** 프로세스·`/tmp/af-*`·빌드 캐시 정리 완료
+
+---
+
+## 7. 이미지 첨부 전달, macOS 폴더 권한 차단, 멘션 버블·작업 카드 안정성
+
+| ID | 점검 항목 | 확인 경로 / 조건 | 합격 기준 |
+|---|---|---|---|
+| **IMG-1** | 신규 대화 첫 턴·후속·스티어 이미지 첨부 수집 및 저장소 정제 | Web/GPUI 포맷(`source: { type: "base64", data }`) PNG 첨부로 `POST /api/sessions`, `POST /api/sessions/:id/messages`, `POST /api/sessions/:id/steer` 전송 후 SQLite `items`/`events`와 `chat-attachments/`, `GET /api/artifacts/:id` 확인 | 원본 PNG 바이트가 `chat-attachments/sessions/<sid>/`에 저장되고 `artifacts` 테이블에 등록되어 `GET /api/artifacts/:id`로 썸네일이 정상 반환된다. SQLite `items`/`events`와 WS 이벤트에는 대용량 raw base64가 남지 않으며, `type`/`mediaType`/`path`/`source.artifactId` 메타데이터가 Web `Snapshot.safeParse`와 GPUI 프로토콜을 모두 통과한다. |
+| **IMG-2** | 3종 프로바이더(Claude·Codex·AGY) 및 `@봇` 멘션 실 이미지 전달 | PNG 첨부 턴을 Claude, Codex(신규 실행·이어가기), AGY ACP, 세션 내 `@봇` 멘션 및 대기열/복구 턴으로 각각 실행 | Codex는 신규·이어가기 모두 `-i <image_path>`를 전달하고, Claude는 `--add-dir <attachments_dir>`·`Read` 허용·저장 경로 블록을 포함하며, AGY ACP는 `session/prompt`에 `image` 콘텐츠 블록과 `--add-dir`을 함께 전달한다. `@봇` 핸드오프는 `bot_chat_messages.content`에 디스크 경로 문자열을 노출하지 않고 구조화된 첨부 목록을 `bot_chat_runner`로 전달한다. |
+| **IMG-3** | `$HOME` 폴더 목록 조회 시 macOS TCC 권한 팝업 0건 | macOS에서 `GET /api/fs/list`(기본 `$HOME`) 호출 — `Desktop`, `Downloads`, `Documents`, `Pictures`, `Movies`, `Music`, `Library` 하위에 `.git`가 존재하는 환경 포함 | `$HOME` 직하 TCC 보호 폴더 7종에 대해 `.git` 내부 `stat` 탐색을 건너뛰어 macOS 폴더 접근 권한 팝업이 뜨지 않는다(`isGitRepo: false`). 일반 작업 폴더(`Projects` 등)와 하위 디렉터리 진입 시 `.git` 감지는 정상 유지된다. |
+| **IMG-4** | 다중 줄 중간 `@멘션` + 첨부 사용자 버블 겹침 및 작업 카드 완료 전환 | 여러 줄 입력 중간에 `@봇` 멘션과 이미지를 함께 첨부해 전송하고, 스트리밍 진행 중 카운터·작업 카드가 완료(`agent.turn.completed`, `session.updated`) 시점에 전환되는지 실측·회귀 확인 | 다중 줄 텍스트·멘션 칩·첨부 썸네일 간 겹침·잘림이 `0건`이다. 응답 완료 이벤트 수신 시 작업 카드가 중간 초수(예: `16초 응답 생성 중...`)에 고착되지 않고 완료 상태와 최종 응답으로 즉시 전환된다. |
+
+- [ ] **IMG-1 ~ IMG-3** 서버 첨부 수집·3종 프로바이더 전달·`@봇` 핸드오프·macOS TCC 차단 자동 테스트 통과
+- [ ] **IMG-4** 다중 줄 중간 멘션·첨부 버블 레이아웃 및 작업 카드 완료 전환 회귀 확인 완료
+
+---
+
+## 8. B+ 범위 지정 봇 쓰기, 첫 설치 TCC 차단, 전체 첨부 포맷·웹 링크, 실시간/대기열/Diff 회귀 (`ADR-0024`)
+
+| ID | 점검 항목 | 확인 경로 / 조건 | 합격 기준 |
+|---|---|---|---|
+| **T1** | 첫 설치 macOS TCC 팝업 0건(심볼릭 링크·하위 경로 포함) | `GET /api/fs/list`를 `$HOME`, `$HOME/Library`, `$HOME/Desktop`으로 향하는 심볼릭 링크가 포함된 프로젝트 폴더에서 호출 | `$HOME/{Desktop,Downloads,Documents,Pictures,Movies,Music,Library}` 및 그 하위·심볼릭 링크 해석 대상에 대해 `.git` 탐색을 건너뛰어 macOS 폴더 접근 권한 팝업이 `0건`이다(`isGitRepo: false`). |
+| **T2** | 표준 첨부 포맷 전체 검증(이미지·비디오·오디오·오피스·압축·코드) | `.png/.jpg/.gif/.webp/.heic/.tiff/.bmp/.svg`, `.mp4/.mov/.webm`, `.mp3/.wav/.m4a/.ogg/.flac/.aac`, `.pdf/.docx/.xlsx/.pptx/.rtf/.zip`, `.ts`(`video/mp2t` 정규화 포함)·`.rs/.py/.toml/.yaml/.diff` 업로드 및 위조 `.mp4`/`.docx` 업로드 | 유효 매직 바이트·UTF-8 파일은 `8 MB` 단일 / `12 MB` 합계 / 최대 `4`개 한도 내에서 `0700`/`0600` 권한으로 저장되고, 비이미지(비디오·오디오·문서 등)는 `is_image = false`로 유지되어 Codex `-i`에 전달되지 않으면서 `[Attached files]` + `--add-dir`로 전달된다. 위조된 `.mp4`/`.docx`는 HTTP `415 unsupported_attachment_type`으로 거부된다. |
+| **T3** | 3종 프로바이더 웹 링크(`https://...`) 읽기 전용 탐색 | URL이 포함된 프롬프트를 Claude(`NoTools`/`BotWorkspaceWrite`), Codex(`exec`/`exec resume`), AGY ACP로 실행 | Claude는 `WebFetch`(및 `BotWorkspaceWrite`에서 `WebSearch,WebFetch`, `Bash` 제외)를 허용하고, Codex는 최상위 `--search` 플래그를 `exec` 앞에 전달하며, AGY ACP `NoTools` URL 잠금 해제는 읽기 전용 `fetch`/`web` 도구만 허용(`search` 제외)한다. |
+| **T4** | B+ 2단계 봇 쓰기 권한(`read_only` / `workspace_write`) 및 fail-closed 강제 | `PATCH /api/bots/:id`로 `writeMode` 전환, 잘못된 값(`full_bypass`) 전송, Routine/DeepDrill/Subagent/PlanMode/비타깃 그룹 룸에서 `workspace_write` 봇 실행 | 기본값은 `read_only`, 유효하지 않은 값은 `400 invalid_bot_write_mode`로 거부된다. Routine·DeepDrill·Subagent·PlanMode·비타깃 그룹 룸·읽기 전용 세션은 `workspace_write` 봇이라도 항상 `ReadOnly`로 하향된다. |
+| **T5** | 형제 작업 공간 격리 및 동일 `cwd` 단일 쓰기 잠금 | 미바인딩 1:1 봇, 그룹 룸 봇, 프로젝트 없는 스크래치 세션 실행 및 동일 `cwd` 동시 쓰기 턴 실행 | 모든 격리 작업 공간이 `$DATA_DIR` 외부 형제 경로(`<data_dir_name>-workspaces/{bots,rooms,scratch}/...`, `0700`)에 생성되고 사용자 Git 저장소·`$DATA_DIR`·`$HOME`·`/`를 쓰기 `cwd`로 사용하지 않는다. `BotWorkspaceWrite` 첨부는 `$TMPDIR/afdesk-turn-att-*` (`0500`/`0400`)로 격리 복사된다. 동일 `cwd` 쓰기 턴은 취소·타임아웃 가능한 `WorkspaceWriteLease`로 직렬화된다. |
+| **T6** | 신규 생성(untracked) 파일 Diff 및 역사적 파일 증거 노출 | Git 저장소에서 추적되지 않은 신규 파일 생성 후 `POST /api/sessions/:id/diff`(uncommitted) 및 `applied_diff_file`(`action: "add"`) 조회 | `git ls-files --others --exclude-standard` 기반 신규 파일이 `change: "add"`와 통합 패치로 반환되고, 일반 응답(`file_evidence: None`)에서는 오류 문구가 출력되지 않는다. |
+| **T7** | 대기열 첨부 수집·수정 보존·`send-now` 실 스티어 디스패치 | `POST /api/sessions/:id/queue`, `PATCH /api/sessions/:id/queue/:mid`(첨부 생략 시 보존), `POST /api/sessions/:id/queue/:mid/send-now` 호출 | 대기열 추가·수정 시 base64가 디스크·아티팩트로 정제되고, PATCH가 기존 첨부를 유실하지 않으며, `send-now`가 가짜 `running` 플립 대신 실제 `steer` 턴을 디스패치한다. |
+| **T8** | 실시간 WS 재기동 리싱크·종료 룸 진행 차단·1:1 봇 정지 | 서버 재기동 후 클라이언트가 높은 `fromSeq`로 `subscribe`, 종료된 `chainId`의 지연 `room.progress` 발행, `POST /api/bots/:botId/conversations/:convId/stop` 호출 | `cursor_seq > head_seq` 시 `resync` (`reason: "server_restarted"`)를 전송하고, 종료된 룸 체인의 잔여 `room.progress`를 드롭하며, 1:1 봇 정지 엔드포인트가 활성 턴을 취소한다. |
+| **T9** | 턴 취소·비활성 타임아웃·프로바이더 전환 시 `resume_token` 격리 | Claude 자동 폴백 중 취소, AGY 무응답 타임아웃, 턴 실행 중 세션 프로바이더/계정 변경 후 이전 턴 완료 | 취소 시 프로세스 그룹과 자식 `wait()`가 정리되고, AGY는 실제 JSON-RPC 프레임 기준 비활성 타임아웃을 적용하며, 이전 프로바이더/계정 턴이 새 세션의 `resume_token`을 덮어쓰지 못한다. |
+
+- [ ] **T1 ~ T9** B+ 봇 쓰기 격리·전체 첨부 포맷·웹 링크·Diff·대기열·실시간·취소 회귀 테스트 통과
+
+---
+
+## 9. Phase 2A: `af` 코딩 코어 위임, 그룹 룸 `replyTarget`·작업 공간·소요 시간 회귀 (`ADR-0025`)
+
+| ID | 점검 항목 | 확인 경로 / 조건 | 합격 기준 |
+|---|---|---|---|
+| **P2A-1** | `start_coding_new_branch` 카드 확정 → `af` 코어 위임 및 `run.done` 회신 | 실제 Git 저장소 프로젝트 + 잠금된 `af` 실행 파일 환경에서 `POST /api/bots/rooms/:id/cards/:cardId/commit` (`actionKind: "start_coding_new_branch"`) 실행 후 `af status --board --run <id>`가 `desired: "live"`(자기 신고 `card_state: "DONE"` 포함) → `desired: "done"`으로 전이 | 단일 `af_cli` 경로로 `af start`가 호출되고 `af_delegations`에 실제 `af_run_id`가 기록된다. `desired: "live"` 단계에서는 완료 처리하지 않으며, `desired: "done"`(`run.done`) 확인 시 `status = 'DONE_VERIFIED'`로 갱신되고 발신 그룹 룸에 `afRunId`·브랜치·워크트리가 포함된 한국어 완료 요약이 게시된다. |
+| **P2A-2** | 1:1 봇·그룹 룸 직접 `af` 위임 및 우아한 프리필 폴백 | `POST /api/bots/:botId/delegate-af`, `POST /api/bots/rooms/:roomId/delegate-af`를 (a) 실제 Git 저장소 + `af` 가용 환경, (b) 비-Git 디렉터리, (c) `af` 바이너리 부재 환경에서 호출 | 가용 환경에서는 `delegated: true`와 `afRunId`를 반환하고 종료 시 원 발신 1:1 봇 대화/그룹 룸에 완료 요약을 게시한다. 비-Git·`af` 부재·거절 시에는 크래시 없이 HTTP 200 `{ delegated: false, reason, fallbackReasonCode, prefill }`을 반환한다. |
+| **P2A-3** | 그룹 룸 `replyTarget` (`bot` 단일 타깃 B+ 쓰기 / `all` 순차 읽기 전용 / 잘못된 `botId` 400) | `POST /api/bots/rooms/:rid/messages`에 `{ mode: "bot", botId }`, `{ mode: "all" }`, 비멤버 `botId`를 각각 전송 | 비멤버/비활성 봇은 메시지 저장 전에 `400 invalid_reply_target`으로 거부된다. `mode: "bot"`은 `@멘션` 없이도 해당 1개 봇만 실행하며 `workspace_write` 봇에 B+ 룸 작업 폴더 쓰기를 부여한다. `mode: "all"`은 `coordinator` 룸에서도 로스터 순서대로 모든 활성 봇을 각 1회씩 순차 실행하며 항상 `ReadOnly`를 강제한다. |
+| **P2A-4** | 그룹 룸 `durationMs`/`elapsedMs` 및 `workspacePath`/`workspaceLabel` | `GET /api/bots/rooms`, `GET /api/bots/rooms/:rid` 및 봇 응답 완료 후 메시지 목록 조회 | 룸 응답에 형제 격리 경로(`<data_dir_name>-workspaces/rooms/<room_id>`)의 `workspacePath`와 폴더 기준명 `workspaceLabel`이 포함되고, 봇 답장 메시지에 `durationMs`와 `elapsedMs`가 기록된다. |
+| **P2A-5** | Round 3 마이너 수정: `BotWorkspaceWrite` 핸드오프 경로 제거 및 `conversationId` 트리밍 | `BotWorkspaceWrite` `@봇` 핸드오프 컨텍스트 생성 및 `GET /api/bots/:botId/messages?conversationId=%20id%20` 호출 | `BotWorkspaceWrite` 핸드오프 첨부 요약에는 파일명만 포함되고 원시 디스크 경로(`$DATA_DIR/...`)가 노출되지 않는다. `GET`의 `conversationId` 쿼리 파라미터 앞뒤 공백이 `POST`와 일관되게 제거된다. |
+
+- [ ] **P2A-1 ~ P2A-5** `af` 위임·`run.done` 폴러·프리필 폴백·`replyTarget`·작업 공간·소요 시간·Round 3 경계 회귀 통과

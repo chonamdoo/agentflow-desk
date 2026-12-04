@@ -218,8 +218,12 @@ public enum BotMessageMergePolicy {
         winner: RoomMessage,
         fallback: RoomMessage
     ) -> RoomMessage {
-        if winner.toolEvents.isEmpty && !fallback.toolEvents.isEmpty {
-            return winner.withToolEvents(fallback.toolEvents)
+        let preservedTools = (winner.toolEvents.isEmpty && !fallback.toolEvents.isEmpty)
+            ? fallback.toolEvents
+            : winner.toolEvents
+        let preservedDuration = winner.durationMs ?? fallback.durationMs
+        if preservedTools != winner.toolEvents || preservedDuration != winner.durationMs {
+            return winner.withAuxiliaryFields(toolEvents: preservedTools, durationMs: preservedDuration)
         }
         return winner
     }

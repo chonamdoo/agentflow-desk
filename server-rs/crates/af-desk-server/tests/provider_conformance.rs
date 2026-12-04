@@ -282,7 +282,7 @@ if [ "${{1:-}}" = "acp" ]; then
   done
   exit 0
 fi
-if [ "${{1:-}}" = "exec" ]; then
+if [ "${{1:-}}" = "exec" ] || [ "${{2:-}}" = "exec" ]; then
   {codex_body}
   exit 0
 fi
@@ -421,6 +421,9 @@ async fn every_provider_injects_default_and_project_instructions() {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
         });
         assert_instructions_delivered(
             provider,
@@ -444,6 +447,9 @@ async fn every_provider_injects_default_and_project_instructions() {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
         });
         assert_instructions_delivered(provider, &resume, true, proj_rule);
     }
@@ -572,6 +578,19 @@ fn assert_provider_permission_flags(
                             .any(|w| w == ["--permission-mode", "auto"])
                     );
                 }
+                TurnPermissionPolicy::BotWorkspaceWrite => {
+                    assert!(
+                        spec.args
+                            .windows(2)
+                            .any(|w| w == ["--permission-mode", "dontAsk"])
+                    );
+                    assert!(
+                        !spec
+                            .args
+                            .windows(2)
+                            .any(|w| w == ["--permission-mode", "acceptEdits"])
+                    );
+                }
                 TurnPermissionPolicy::FullBypass => {
                     assert!(
                         spec.args
@@ -629,6 +648,19 @@ fn assert_provider_permission_flags(
                     );
                     assert!(spec.args.iter().any(|a| a == "approval_policy=\"never\""));
                 }
+                TurnPermissionPolicy::BotWorkspaceWrite => {
+                    assert!(
+                        spec.args
+                            .iter()
+                            .any(|a| a == "sandbox_mode=\"workspace-write\"")
+                    );
+                    assert!(spec.args.iter().any(|a| a == "approval_policy=\"never\""));
+                    assert!(
+                        spec.args
+                            .iter()
+                            .any(|a| a == "sandbox_workspace_write.network_access=false")
+                    );
+                }
                 TurnPermissionPolicy::FullBypass => {
                     assert!(
                         spec.args
@@ -646,13 +678,16 @@ fn assert_provider_permission_flags(
             assert_eq!(plan.permission_policy, policy);
             let has_sandbox = spec.args.iter().any(|a| a == "--sandbox");
             let expect_sandbox = match policy {
-                TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject => true,
-                TurnPermissionPolicy::Supervised
-                | TurnPermissionPolicy::WorkspaceAutoEdit
-                | TurnPermissionPolicy::FullBypass => match profile {
-                    ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => true,
-                    ToolProfile::WriteWorker => false,
-                },
+                TurnPermissionPolicy::ReadOnly
+                | TurnPermissionPolicy::Supervised
+                | TurnPermissionPolicy::UnattendedReject
+                | TurnPermissionPolicy::BotWorkspaceWrite => true,
+                TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::FullBypass => {
+                    match profile {
+                        ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => true,
+                        ToolProfile::WriteWorker => false,
+                    }
+                }
             };
             assert_eq!(has_sandbox, expect_sandbox);
         }
@@ -788,6 +823,9 @@ fn permission_matrix_matches_adr_0012_option1() {
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             });
             assert_provider_permission_flags(
                 provider,
@@ -814,6 +852,9 @@ fn permission_matrix_matches_adr_0012_option1() {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
         });
         assert_provider_permission_flags(
             provider,
@@ -855,6 +896,9 @@ fn permission_matrix_matches_adr_0012_option1() {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
         });
         assert_provider_permission_flags(
             provider,
@@ -916,6 +960,9 @@ fn unattended_non_full_never_prompts() {
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             });
             let spec = transport.spawn_spec();
             match provider {
@@ -1506,6 +1553,9 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: Some(attachment.clone()),
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             });
             match provider {
                 SupportedProvider::Claude => {
@@ -1566,6 +1616,9 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: Some(attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
         });
         match provider {
             SupportedProvider::Claude => {
@@ -1593,5 +1646,402 @@ fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_provide
                 TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
             },
         }
+    }
+}
+
+#[test]
+fn all_providers_attach_real_image_args_and_attachment_dirs() {
+    let att_dir = std::path::PathBuf::from("/tmp/af-att-test/chat-attachments/sessions/s1");
+    let png_path = att_dir.join("id1-screen.png");
+    let txt_path = att_dir.join("id2-notes.txt");
+    let attachments = vec![
+        af_desk_server::chat_attachments::SavedChatAttachment {
+            id: "id1".to_string(),
+            name: "screen.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 128,
+            path: png_path.clone(),
+            is_image: true,
+        },
+        af_desk_server::chat_attachments::SavedChatAttachment {
+            id: "id2".to_string(),
+            name: "notes.txt".to_string(),
+            mime_type: "text/plain".to_string(),
+            size_bytes: 32,
+            path: txt_path.clone(),
+            is_image: false,
+        },
+    ];
+    let instructions = TurnInstructions::empty();
+    let env = AccountRuntimeEnv::default();
+
+    let codex_fresh = SupportedProvider::Codex.launch(&TurnRequest {
+        prompt: "inspect screenshot",
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        ),
+        isolation: IsolationScope::Session,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        attachments: &attachments,
+        extra_readable_dirs: &[],
+        cwd: None,
+    });
+    let codex_fresh_args = &codex_fresh.spawn_spec().args;
+    assert_eq!(
+        &codex_fresh_args[..4],
+        &["--search", "exec", "--json", "--skip-git-repo-check"]
+    );
+    assert!(
+        codex_fresh_args
+            .windows(2)
+            .any(|w| w[0] == "-i" && w[1] == png_path.display().to_string()),
+        "codex exec must pass -i <png_path>: {codex_fresh_args:?}"
+    );
+    assert!(
+        !codex_fresh_args
+            .windows(2)
+            .any(|w| w[0] == "-i" && w[1] == txt_path.display().to_string()),
+        "codex exec must not pass non-image file to -i: {codex_fresh_args:?}"
+    );
+    let i_pos = codex_fresh_args
+        .iter()
+        .position(|a| a == "-i")
+        .expect("-i present");
+    let disable_pos = codex_fresh_args
+        .iter()
+        .position(|a| a == "--disable")
+        .expect("--disable present");
+    assert!(i_pos < disable_pos);
+    assert!(
+        codex_fresh_args
+            .last()
+            .expect("prompt")
+            .contains(&png_path.display().to_string())
+    );
+
+    let codex_resume = SupportedProvider::Codex.launch(&TurnRequest {
+        prompt: "follow up on image",
+        resume_token: Some("thread-resume-1"),
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        ),
+        isolation: IsolationScope::Session,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        attachments: &attachments,
+        extra_readable_dirs: &[],
+        cwd: None,
+    });
+    let codex_resume_args = &codex_resume.spawn_spec().args;
+    assert_eq!(
+        &codex_resume_args[..6],
+        &[
+            "--search",
+            "exec",
+            "resume",
+            "thread-resume-1",
+            "--json",
+            "--skip-git-repo-check"
+        ]
+    );
+    assert!(
+        codex_resume_args
+            .windows(2)
+            .any(|w| w[0] == "-i" && w[1] == png_path.display().to_string()),
+        "codex exec resume must pass -i <png_path>: {codex_resume_args:?}"
+    );
+
+    let claude_no_tools = SupportedProvider::Claude.launch(&TurnRequest {
+        prompt: "describe image",
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: ResolvedPermission::for_bot(ToolProfile::NoTools),
+        isolation: IsolationScope::Bot,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        attachments: &attachments,
+        extra_readable_dirs: &[],
+        cwd: None,
+    });
+    let claude_args = &claude_no_tools.spawn_spec().args;
+    let add_dir_count = claude_args
+        .windows(2)
+        .filter(|w| w[0] == "--add-dir" && w[1] == att_dir.display().to_string())
+        .count();
+    assert_eq!(add_dir_count, 1, "claude must dedupe --add-dir: {claude_args:?}");
+    assert!(
+        claude_args
+            .windows(2)
+            .any(|w| w[0] == "--tools" && w[1] == "Read"),
+        "claude NoTools with attachments must enable Read: {claude_args:?}"
+    );
+    let canon_att_dir = fs::canonicalize(&att_dir).unwrap_or_else(|_| att_dir.clone());
+    let expected_read_rule = format!("Read(/{}/**)", canon_att_dir.display());
+    assert!(
+        claude_args.windows(2).any(|w| {
+            w[0] == "--allowedTools" && w[1].contains(&expected_read_rule)
+        }),
+        "claude NoTools with attachments must scope Read to attachment dir ({expected_read_rule}): {claude_args:?}"
+    );
+    assert!(
+        !claude_args.windows(2).any(|w| {
+            w[0] == "--allowedTools"
+                && w[1].split(',').any(|entry| entry.trim() == "Read")
+        }),
+        "claude NoTools with attachments must not grant bare unscoped Read: {claude_args:?}"
+    );
+    let claude_prompt = claude_args
+        .windows(2)
+        .find(|w| w[0] == "-p")
+        .map(|w| w[1].as_str())
+        .expect("-p prompt");
+    assert!(claude_prompt.contains("[Attached files]"));
+    assert!(claude_prompt.contains(&png_path.display().to_string()));
+
+    let agy_transport = SupportedProvider::Agy.launch(&TurnRequest {
+        prompt: "inspect ui",
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        ),
+        isolation: IsolationScope::Session,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        attachments: &attachments,
+        extra_readable_dirs: &[],
+        cwd: None,
+    });
+    match agy_transport {
+        TurnTransport::AcpSession { spawn, plan } => {
+            assert!(
+                spawn
+                    .args
+                    .windows(2)
+                    .any(|w| w[0] == "--add-dir" && w[1] == att_dir.display().to_string()),
+                "agy must pass --add-dir: {:?}",
+                spawn.args
+            );
+            assert_eq!(plan.attachments.len(), 2);
+            assert!(plan.prompt.contains(&png_path.display().to_string()));
+        }
+        TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
+    }
+
+    let bww = ResolvedPermission::for_bot_turn(
+        ToolProfile::ReadOnlyExplorer,
+        af_desk_server::providers::BotWriteMode::WorkspaceWrite,
+        af_desk_server::providers::BotTurnContext::Direct,
+    );
+    let bww_root = std::env::temp_dir().join(format!(
+        "af-bww-conf-{}",
+        af_desk_db::write::new_uuid()
+    ));
+    let bww_ws_dir = bww_root.join("bot-ws");
+    let bww_staged_dir = bww_root.join("bot-staged");
+    fs::create_dir_all(&bww_ws_dir).expect("bww ws dir");
+    fs::create_dir_all(&bww_staged_dir).expect("bww staged dir");
+    let canon_bww_ws = fs::canonicalize(&bww_ws_dir).unwrap_or_else(|_| bww_ws_dir.clone());
+    let canon_bww_staged =
+        fs::canonicalize(&bww_staged_dir).unwrap_or_else(|_| bww_staged_dir.clone());
+    let claude_bww = SupportedProvider::Claude.launch(&TurnRequest {
+        prompt: "build landing page",
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: bww,
+        isolation: IsolationScope::Bot,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: std::slice::from_ref(&bww_staged_dir),
+        cwd: Some(bww_ws_dir.as_path()),
+    });
+    let claude_bww_args = &claude_bww.spawn_spec().args;
+    assert!(claude_bww_args.windows(2).any(|w| {
+        w[0] == "--tools" && w[1] == "Read,Edit,Write,Glob,Grep,WebSearch,WebFetch"
+    }));
+    assert!(
+        claude_bww_args
+            .windows(2)
+            .any(|w| w[0] == "--permission-mode" && w[1] == "dontAsk"),
+        "claude BotWorkspaceWrite must use dontAsk: {claude_bww_args:?}"
+    );
+    assert!(
+        !claude_bww_args
+            .windows(2)
+            .any(|w| w[0] == "--permission-mode" && w[1] == "acceptEdits"),
+        "claude BotWorkspaceWrite must never emit acceptEdits: {claude_bww_args:?}"
+    );
+    let bww_allowed = claude_bww_args
+        .windows(2)
+        .find(|w| w[0] == "--allowedTools")
+        .map(|w| w[1].as_str())
+        .expect("bww allowedTools");
+    for tool in ["Read", "Edit", "Write", "Glob", "Grep"] {
+        let expected = format!("{tool}(/{}/**)", canon_bww_ws.display());
+        assert!(
+            bww_allowed.split(',').any(|r| r == expected),
+            "claude BotWorkspaceWrite must scope {tool} to ws ({expected}): {bww_allowed}"
+        );
+    }
+    let expected_staged_read = format!("Read(/{}/**)", canon_bww_staged.display());
+    assert!(
+        bww_allowed.split(',').any(|r| r == expected_staged_read),
+        "claude BotWorkspaceWrite must allow Read on staged dir ({expected_staged_read}): {bww_allowed}"
+    );
+    assert!(
+        !bww_allowed
+            .split(',')
+            .any(|r| matches!(r.trim(), "Read" | "Edit" | "Write" | "Glob" | "Grep")),
+        "claude BotWorkspaceWrite must never grant bare unscoped file tools: {bww_allowed}"
+    );
+    assert!(!claude_bww_args.iter().any(|a| a.contains("Bash")));
+
+    let claude_bww_no_cwd = SupportedProvider::Claude.launch(&TurnRequest {
+        prompt: "build landing page",
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: bww,
+        isolation: IsolationScope::Bot,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
+    });
+    let no_cwd_allowed = claude_bww_no_cwd
+        .spawn_spec()
+        .args
+        .windows(2)
+        .find(|w| w[0] == "--allowedTools")
+        .map(|w| w[1].as_str())
+        .expect("no_cwd allowedTools");
+    assert!(
+        !no_cwd_allowed.contains("Write(") && !no_cwd_allowed.contains("Edit("),
+        "claude BotWorkspaceWrite without cwd must fail closed: {no_cwd_allowed}"
+    );
+    let _ = fs::remove_dir_all(&bww_root);
+
+    let claude_url = SupportedProvider::Claude.launch(&TurnRequest {
+        prompt: "summarize https://example.com/spec",
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: ResolvedPermission::for_bot(ToolProfile::NoTools),
+        isolation: IsolationScope::Bot,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
+    });
+    let claude_url_args = &claude_url.spawn_spec().args;
+    assert!(
+        claude_url_args
+            .windows(2)
+            .any(|w| w[0] == "--tools" && w[1].contains("WebFetch"))
+    );
+
+    let codex_bww = SupportedProvider::Codex.launch(&TurnRequest {
+        prompt: "build landing page",
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: bww,
+        isolation: IsolationScope::Bot,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
+    });
+    let codex_bww_args = &codex_bww.spawn_spec().args;
+    assert_eq!(codex_bww_args[0], "--search");
+    assert!(
+        codex_bww_args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "sandbox_mode=\"workspace-write\"")
+    );
+    assert!(
+        codex_bww_args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "approval_policy=\"never\"")
+    );
+    assert!(
+        codex_bww_args
+            .windows(2)
+            .any(|w| w[0] == "-c" && w[1] == "sandbox_workspace_write.network_access=false")
+    );
+
+    let agy_bww = SupportedProvider::Agy.launch(&TurnRequest {
+        prompt: "build landing page",
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: bww,
+        isolation: IsolationScope::Bot,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
+    });
+    match agy_bww {
+        TurnTransport::AcpSession { spawn, .. } => {
+            assert!(spawn.args.iter().any(|a| a == "--sandbox"));
+        }
+        other => panic!("expected AcpSession for AGY BotWorkspaceWrite, got {other:?}"),
     }
 }

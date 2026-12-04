@@ -143,7 +143,11 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const del = files.reduce((n, f) => n + f.deletions, 0);
   // A comparison says why it couldn't run (e.g. the other session has no checkpoints yet).
   const noCheckpoints =
-    !comparing && error instanceof ApiRequestError && error.code === "no_checkpoints";
+    !comparing &&
+    error instanceof ApiRequestError &&
+    (error.code === "no_checkpoints" ||
+      error.code === "session_file_evidence_unavailable" ||
+      error.code === "turn_file_evidence_unavailable");
   const failed = error !== null && !noCheckpoints;
   const canRestore = restoreTarget(scope) !== null && files.length > 0;
   const scopeKey = diffScopeKey(scope);

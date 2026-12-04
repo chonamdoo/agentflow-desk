@@ -39,6 +39,8 @@ public enum DeskRealtimeFrameParser {
         let haltReason: String?
         let haltedReason: String?
         let members: [String]?
+        let workspacePath: String?
+        let workspaceLabel: String?
     }
 
     private struct RoomCompletedEventPayload: Decodable {
@@ -279,7 +281,9 @@ public enum DeskRealtimeFrameParser {
                     maxHops: body.maxHops,
                     activeChainId: body.activeChainId,
                     haltReason: body.haltReason ?? body.haltedReason,
-                    members: body.members
+                    members: body.members,
+                    workspacePath: body.workspacePath,
+                    workspaceLabel: body.workspaceLabel
                 )
             )
         case "room.completed":

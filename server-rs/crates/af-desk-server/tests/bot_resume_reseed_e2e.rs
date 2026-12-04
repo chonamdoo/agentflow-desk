@@ -664,6 +664,7 @@ fn b05_all_ten_binding_fields_individually_change_hash() {
     let base_args: [&str; 2] = ["--flag-a", "--flag-b"];
     let alt_args: [&str; 2] = ["--flag-a", "--flag-c"];
 
+    let base_att_dir = Path::new("/tmp/af-binding-att");
     let base = BotResumeBindingInput {
         provider: "claude",
         account: Some("acct-1"),
@@ -673,6 +674,9 @@ fn b05_all_ten_binding_fields_individually_change_hash() {
         isolation: IsolationScope::Bot,
         isolation_args: &base_args,
         permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
+        write_mode: af_desk_server::providers::BotWriteMode::ReadOnly,
+        attachments_dir: None,
+        afdesk_ro_enabled: false,
         instructions: Some("You are a concise researcher."),
         execution_mode: "single_pass",
         through_seq: 2,
@@ -696,7 +700,7 @@ fn b05_all_ten_binding_fields_individually_change_hash() {
     });
     assert_eq!(baseline, effort_upper);
 
-    let mutations: [(&str, BotResumeBindingInput<'_>); 10] = [
+    let mutations: [(&str, BotResumeBindingInput<'_>); 13] = [
         (
             "provider",
             BotResumeBindingInput {
@@ -764,6 +768,27 @@ fn b05_all_ten_binding_fields_individually_change_hash() {
             "through_seq",
             BotResumeBindingInput {
                 through_seq: 4,
+                ..base.clone()
+            },
+        ),
+        (
+            "write_mode",
+            BotResumeBindingInput {
+                write_mode: af_desk_server::providers::BotWriteMode::WorkspaceWrite,
+                ..base.clone()
+            },
+        ),
+        (
+            "attachments_dir",
+            BotResumeBindingInput {
+                attachments_dir: Some(base_att_dir),
+                ..base.clone()
+            },
+        ),
+        (
+            "afdesk_ro_enabled",
+            BotResumeBindingInput {
+                afdesk_ro_enabled: true,
                 ..base.clone()
             },
         ),

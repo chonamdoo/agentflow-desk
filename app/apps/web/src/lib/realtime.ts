@@ -162,7 +162,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       ) {
         void queryClient.invalidateQueries({ queryKey: ["commands", env.payload.session.id] });
       }
-      syncSessionQueries(queryClient, env);
+      syncSessionQueries(queryClient, env, prevSession);
       invalidateWorkbench(queryClient, env);
       invalidateAutomations(queryClient, env);
       invalidateFactory(queryClient, env);

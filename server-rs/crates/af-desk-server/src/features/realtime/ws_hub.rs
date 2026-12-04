@@ -48,6 +48,7 @@ impl BoundedIdSet {
 pub(super) struct TerminalProgressGate {
     terminal_turns: BoundedIdSet,
     terminal_bot_messages: BoundedIdSet,
+    terminal_room_chains: BoundedIdSet,
 }
 
 impl TerminalProgressGate {
@@ -76,6 +77,19 @@ impl TerminalProgressGate {
                     self.terminal_bot_messages.insert(msg_id.to_string());
                 }
             }
+            "room.chain_completed"
+            | "room.halted_budget"
+            | "room.halted"
+            | "room.chain_cancelled" => {
+                if let Some(chain_id) = payload
+                    .get("chainId")
+                    .or_else(|| payload.get("activeChainId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.terminal_room_chains.insert(chain_id.to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -96,6 +110,11 @@ impl TerminalProgressGate {
                 .get("messageId")
                 .and_then(Value::as_str)
                 .is_some_and(|msg_id| self.terminal_bot_messages.contains(msg_id)),
+            "room.progress" => payload
+                .get("chainId")
+                .or_else(|| payload.get("activeChainId"))
+                .and_then(Value::as_str)
+                .is_some_and(|chain_id| self.terminal_room_chains.contains(chain_id)),
             _ => false,
         }
     }
@@ -132,6 +151,25 @@ async fn drain_ws_events_to_head(
     else {
         return Ok(());
     };
+
+    if *cursor_seq > target {
+        let resync = json!({
+            "type": "resync",
+            "reason": "server_restarted",
+            "seq": target,
+            "requestedFromSeq": *cursor_seq,
+            "headSeq": target
+        });
+        if ws
+            .send(Message::Text(resync.to_string().into()))
+            .await
+            .is_err()
+        {
+            return Err(());
+        }
+        *cursor_seq = target;
+        return Ok(());
+    }
 
     if *cursor_seq > 0
         && let Some(min_available) = min_seq
@@ -634,6 +672,22 @@ mod tests {
         assert!(gate.should_drop_ephemeral(
             "bot.chat.progress",
             &json!({ "botId": "b1", "messageId": "msg-failed" })
+        ));
+
+        gate.record_persisted(&[EventRecord {
+            seq: 14,
+            session_id: None,
+            event_type: "room.chain_completed".to_string(),
+            payload: json!({ "roomId": "r1", "chainId": "chain-done" }),
+            ts: String::new(),
+        }]);
+        assert!(gate.should_drop_ephemeral(
+            "room.progress",
+            &json!({ "roomId": "r1", "chainId": "chain-done" })
+        ));
+        assert!(!gate.should_drop_ephemeral(
+            "room.progress",
+            &json!({ "roomId": "r1", "chainId": "chain-live" })
         ));
     }
 }

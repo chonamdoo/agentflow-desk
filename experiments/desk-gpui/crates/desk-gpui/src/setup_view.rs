@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     ProviderRegistry, SetupCheck, SetupCheckState, SetupCommand, SetupStatusResponse,
@@ -294,6 +297,98 @@ pub fn build_terminal_shell_line(
     Ok(segments.join(" "))
 }
 
+static TERMINAL_SCRIPT_SEQ: AtomicU64 = AtomicU64::new(1);
+const TERMINAL_SCRIPT_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn prune_stale_terminal_scripts(dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_script = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("cmd-") && name.ends_with(".command"));
+        if !is_script {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Ok(modified) = meta.modified()
+            && now.duration_since(modified).unwrap_or_default() >= max_age
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn write_macos_terminal_command_script(dir: &Path, shell_line: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("터미널 실행 폴더를 만들지 못했습니다: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    prune_stale_terminal_scripts(dir, TERMINAL_SCRIPT_MAX_AGE);
+
+    let seq = TERMINAL_SCRIPT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stamp_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let script_path = dir.join(format!("cmd-{stamp_ms}-{seq}.command"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o700);
+    }
+    let mut file = opts
+        .open(&script_path)
+        .map_err(|err| format!("터미널 실행 스크립트를 만들지 못했습니다: {err}"))?;
+    let script_body = format!("#!/bin/sh\nrm -f -- \"$0\"\n{shell_line}\n");
+    if let Err(err) = file.write_all(script_body.as_bytes()) {
+        let _ = std::fs::remove_file(&script_path);
+        return Err(format!("터미널 실행 스크립트를 쓰지 못했습니다: {err}"));
+    }
+    Ok(script_path)
+}
+
+fn launch_macos_terminal_script_with<F>(
+    dir: &Path,
+    shell_line: &str,
+    launcher: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> std::io::Result<ExitStatus>,
+{
+    let script_path = write_macos_terminal_command_script(dir, shell_line)?;
+    match launcher(&script_path) {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => {
+            let _ = std::fs::remove_file(&script_path);
+            let code = status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "알 수 없음".to_string());
+            Err(format!("Terminal.app을 열지 못했습니다 (종료 코드: {code})."))
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&script_path);
+            Err(format!("Terminal.app을 열지 못했습니다: {err}"))
+        }
+    }
+}
+
 pub fn open_command_in_external_terminal(
     command: &str,
     env: &BTreeMap<String, String>,
@@ -302,23 +397,10 @@ pub fn open_command_in_external_terminal(
     let shell_line = build_terminal_shell_line(command, env, cwd)?;
     #[cfg(target_os = "macos")]
     {
-        Command::new("osascript")
-            .arg("-e")
-            .arg("on run argv")
-            .arg("-e")
-            .arg("tell application \"Terminal\"")
-            .arg("-e")
-            .arg("activate")
-            .arg("-e")
-            .arg("do script (item 1 of argv)")
-            .arg("-e")
-            .arg("end tell")
-            .arg("-e")
-            .arg("end run")
-            .arg(&shell_line)
-            .spawn()
-            .map_err(|err| format!("Terminal.app을 열지 못했습니다: {err}"))?;
-        Ok(())
+        let dir = std::env::temp_dir().join("agentflow-desk-terminal");
+        launch_macos_terminal_script_with(&dir, &shell_line, |script| {
+            Command::new("open").args(["-a", "Terminal"]).arg(script).status()
+        })
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -1322,5 +1404,59 @@ mod tests {
         assert!(!prod_source.contains(concat!("rgb", "(0x")));
         assert!(!prod_source.contains(concat!("rgba", "(0x")));
         assert!(!prod_source.contains("//"));
+    }
+
+    #[test]
+    fn macos_terminal_command_script_uses_0700_permissions_and_cleans_up_on_launch_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentflow-terminal-script-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let script = write_macos_terminal_command_script(&dir, "claude login").unwrap();
+        assert!(script.exists());
+        assert_eq!(script.extension().and_then(|e| e.to_str()), Some("command"));
+        let body = std::fs::read_to_string(&script).unwrap();
+        assert!(body.starts_with("#!/bin/sh\nrm -f -- \"$0\"\nclaude login\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let _ = std::fs::remove_file(&script);
+
+        let mut captured_path: Option<PathBuf> = None;
+        let spawn_err = launch_macos_terminal_script_with(&dir, "claude login", |p| {
+            captured_path = Some(p.to_path_buf());
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "open missing",
+            ))
+        });
+        assert!(spawn_err.is_err());
+        assert!(
+            !captured_path.as_ref().unwrap().exists(),
+            "temp script must be removed when launch fails"
+        );
+
+        let mut status_fail_path: Option<PathBuf> = None;
+        let exit_err = launch_macos_terminal_script_with(&dir, "claude login", |p| {
+            status_fail_path = Some(p.to_path_buf());
+            Command::new("sh").args(["-c", "exit 1"]).status()
+        });
+        assert!(exit_err.is_err());
+        assert!(
+            !status_fail_path.as_ref().unwrap().exists(),
+            "temp script must be removed on non-zero exit"
+        );
+
+        let ok_res = launch_macos_terminal_script_with(&dir, "claude login", |_| {
+            Command::new("sh").args(["-c", "exit 0"]).status()
+        });
+        assert!(ok_res.is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

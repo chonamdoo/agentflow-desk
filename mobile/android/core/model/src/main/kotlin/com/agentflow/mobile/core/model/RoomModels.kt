@@ -41,6 +41,26 @@ data class RoomMemberDetail(
 }
 
 @Immutable
+sealed interface RoomReplyTarget {
+    data object Auto : RoomReplyTarget
+
+    data object All : RoomReplyTarget
+
+    @Immutable
+    data class Bot(
+        val botId: String,
+        val botName: String,
+    ) : RoomReplyTarget
+
+    val chipLabelKo: String
+        get() = when (this) {
+            Auto -> "답장: 자동"
+            All -> "답장: 모든 봇"
+            is Bot -> "답장: ${botName.trim().ifBlank { botId }}"
+        }
+}
+
+@Immutable
 @Serializable
 data class RoomMessage(
     val messageId: String,
@@ -60,6 +80,8 @@ data class RoomMessage(
     val createdAtEpochMs: Long = 0L,
     val toolEvents: ImmutableList<BotToolActivity> = persistentListOf(),
     val contentRevision: Long? = null,
+    val durationMs: Long? = null,
+    val seqOrder: Int? = null,
 ) {
     val isUser: Boolean
         get() = senderRole.equals("user", ignoreCase = true) || senderRole.equals("owner", ignoreCase = true)
@@ -78,6 +100,9 @@ data class RoomMessage(
 
     val providerModelBadge: String?
         get() = formatProviderModelBadge(provider, model)
+
+    val durationBadgeKo: String?
+        get() = formatRoomDurationBadgeKo(durationMs)
 }
 
 @Serializable
@@ -225,6 +250,8 @@ data class RoomCardCommitExecution(
     val title: String? = null,
     val prefill: RoomCardCommitPrefill? = null,
     val committedRef: String? = null,
+    val delegated: Boolean? = null,
+    val afRunId: String? = null,
 ) {
     fun resolvedBotId(fallbackBotId: String? = null): String? {
         val fromPrefill = prefill?.botId?.trim()?.takeIf { it.isNotEmpty() }
@@ -238,11 +265,18 @@ data class RoomCardCommitExecution(
         return fallbackBotId?.trim()?.takeIf { it.isNotEmpty() }
     }
 
+    val isAfDelegated: Boolean
+        get() = delegated == true && !afRunId.isNullOrBlank()
+
     val settledFeedbackKo: String
         get() = when (actionKind) {
             RoomCardActionKind.SAVE_RESEARCH_ARTIFACT -> "리서치 문서를 저장했습니다."
             RoomCardActionKind.GENERATE_WIREFRAME_PREVIEW -> "와이어프레임 프리뷰를 생성했습니다."
-            RoomCardActionKind.START_CODING_NEW_BRANCH -> "새 브랜치 작업 초안을 준비했습니다. 데스크톱에서 최종 확인 후 시작하세요."
+            RoomCardActionKind.START_CODING_NEW_BRANCH -> if (isAfDelegated) {
+                "af 코딩 실행을 시작했습니다 (${afRunId!!.trim()})."
+            } else {
+                "새 브랜치 작업 초안을 준비했습니다. 데스크톱에서 최종 확인 후 시작하세요."
+            }
             RoomCardActionKind.CREATE_NEW_PROJECT -> "새 프로젝트 초안을 준비했습니다. 데스크톱에서 최종 확인 후 생성하세요."
             RoomCardActionKind.CONTINUE_WITH_BOT -> "담당 봇과의 1:1 대화로 이동합니다."
             RoomCardActionKind.DISMISS -> "제안 카드를 닫았습니다."
@@ -254,6 +288,8 @@ data class RoomCardCommitExecution(
 data class RoomCardCommitResult(
     val room: RoomSummary,
     val execution: RoomCardCommitExecution? = null,
+    val delegated: Boolean? = null,
+    val afRunId: String? = null,
 )
 
 @Immutable
@@ -293,6 +329,15 @@ data class RoomProgressState(
 data class RoomSendResult(
     val room: RoomSummary? = null,
     val message: RoomMessage? = null,
+)
+
+@Immutable
+data class RoomMessagesPage(
+    val roomId: String,
+    val messages: List<RoomMessage> = emptyList(),
+    val hasMore: Boolean = false,
+    val nextBeforeSeq: String? = null,
+    val totalCount: Int? = null,
 )
 
 sealed interface DeskRealtimeEvent {
@@ -423,4 +468,15 @@ fun formatProviderModelBadge(provider: String?, model: String?): String? {
         cleanProvider != null -> cleanProvider
         else -> null
     }
+}
+
+fun formatRoomDurationBadgeKo(durationMs: Long?): String? {
+    val ms = durationMs ?: return null
+    if (ms < 0L) return null
+    val seconds = when {
+        ms == 0L -> 0L
+        ms < 1_000L -> 1L
+        else -> (ms + 500L) / 1_000L
+    }
+    return "${seconds}s 작업 완료"
 }

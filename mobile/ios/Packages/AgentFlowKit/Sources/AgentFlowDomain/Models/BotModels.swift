@@ -320,6 +320,7 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let activeRunId: String?
     public let avatarURL: URL?
     public let executionMode: BotExecutionMode
+    public let writeMode: String?
 
     public init(
         id: String,
@@ -333,7 +334,8 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
         pendingApprovals: Int,
         activeRunId: String? = nil,
         avatarURL: URL? = nil,
-        executionMode: BotExecutionMode = .singlePass
+        executionMode: BotExecutionMode = .singlePass,
+        writeMode: String? = nil
     ) {
         self.id = id
         self.slug = slug
@@ -347,6 +349,7 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.activeRunId = activeRunId
         self.avatarURL = avatarURL
         self.executionMode = executionMode
+        self.writeMode = writeMode
     }
 
     public var visualIdentity: BotVisualIdentity {

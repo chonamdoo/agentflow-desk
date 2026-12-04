@@ -484,12 +484,73 @@ export const ProviderFailoverPayload = z.object({
 });
 export type ProviderFailoverPayload = z.infer<typeof ProviderFailoverPayload>;
 
+const AGENT_TURN_SCOPED_TYPES = new Set([
+  "turn.started",
+  "turn.completed",
+  "turn.failed",
+  "turn.interrupted",
+  "item.started",
+  "item.delta",
+  "item.updated",
+  "item.completed",
+]);
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
 function normalizeLegacyEventEnvelope(raw: unknown): unknown {
   if (typeof raw !== "object" || raw === null) return raw;
   const env = raw as Record<string, unknown>;
   const payload = env.payload;
   if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return raw;
   const body = payload as Record<string, unknown>;
+
+  if (typeof env.type === "string" && env.type.startsWith(AGENT_EVENT_PREFIX)) {
+    const subType = env.type.slice(AGENT_EVENT_PREFIX.length);
+    const nextBody: Record<string, unknown> = { ...body };
+    if (!nonEmptyString(nextBody.type)) {
+      nextBody.type = subType;
+    }
+    const turnObj =
+      typeof body.turn === "object" && body.turn !== null && !Array.isArray(body.turn)
+        ? (body.turn as Record<string, unknown>)
+        : null;
+    const sessionId =
+      nonEmptyString(env.sessionId) ?? nonEmptyString(body.sessionId) ?? env.sessionId;
+    if (AGENT_TURN_SCOPED_TYPES.has(subType)) {
+      if (!nonEmptyString(nextBody.turnId)) {
+        const legacyTurnId = nonEmptyString(turnObj?.id) ?? nonEmptyString(body.turn_id);
+        if (legacyTurnId) {
+          nextBody.turnId = legacyTurnId;
+        }
+      }
+      if (!nonEmptyString(nextBody.threadId)) {
+        const legacyThreadId = nonEmptyString(turnObj?.threadId) ?? nonEmptyString(body.thread_id);
+        if (legacyThreadId) {
+          nextBody.threadId = legacyThreadId;
+        }
+      }
+    } else if (subType === "usage.updated" && !nonEmptyString(nextBody.threadId)) {
+      const legacyThreadId = nonEmptyString(body.thread_id);
+      if (legacyThreadId) {
+        nextBody.threadId = legacyThreadId;
+      }
+    }
+    if (
+      subType === "turn.started" &&
+      nextBody.kind !== undefined &&
+      nextBody.kind !== "work" &&
+      nextBody.kind !== "compact"
+    ) {
+      delete nextBody.kind;
+    }
+    return {
+      ...env,
+      sessionId,
+      payload: nextBody,
+    };
+  }
 
   if (env.type === "bot.created") {
     return {
@@ -522,8 +583,14 @@ function normalizeLegacyEventEnvelope(raw: unknown): unknown {
         : env.type === "bot.approval.denied"
           ? "denied"
           : "consumed";
-    const { actionId: _actionId, callId: _callId, approvedBy, deniedBy, resolvedBy, ...rest } =
-      body;
+    const {
+      actionId: _actionId,
+      callId: _callId,
+      approvedBy,
+      deniedBy,
+      resolvedBy,
+      ...rest
+    } = body;
     const actor = resolvedBy ?? approvedBy ?? deniedBy;
     return {
       ...env,

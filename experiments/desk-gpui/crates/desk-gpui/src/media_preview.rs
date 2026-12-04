@@ -267,11 +267,21 @@ fn has_forbidden_path_component(path: &Path) -> bool {
             return true;
         }
     }
-    for component in path.components() {
+    let components: Vec<Component<'_>> = path.components().collect();
+    for (ix, component) in components.iter().enumerate() {
         match component {
             Component::ParentDir => return true,
             Component::Normal(name) => {
                 let text = name.to_string_lossy();
+                let is_allowed_chat_attachments_root = text.eq_ignore_ascii_case(".agentflow-desk")
+                    && matches!(
+                        components.get(ix + 1),
+                        Some(Component::Normal(next))
+                            if next.to_string_lossy().eq_ignore_ascii_case("chat-attachments")
+                    );
+                if is_allowed_chat_attachments_root {
+                    continue;
+                }
                 if text.starts_with('.') {
                     return true;
                 }
@@ -1837,5 +1847,21 @@ http://127.0.0.1:9999/ignored
 
         slot.close_image_preview();
         assert_eq!(slot.resolve_active_panel(true, false), ActiveRightPanel::None);
+    }
+
+    #[test]
+    fn allows_chat_attachments_under_agentflow_desk_while_blocking_other_dot_dirs() {
+        assert!(!has_forbidden_path_component(Path::new(
+            "/Users/alice/.agentflow-desk/chat-attachments/sessions/s1/shot.png"
+        )));
+        assert!(has_forbidden_path_component(Path::new(
+            "/Users/alice/.agentflow-desk/secrets.png"
+        )));
+        assert!(has_forbidden_path_component(Path::new(
+            "/Users/alice/.ssh/key.png"
+        )));
+        assert!(has_forbidden_path_component(Path::new(
+            "/Users/alice/.agentflow-desk/chat-attachments/.hidden/shot.png"
+        )));
     }
 }

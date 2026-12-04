@@ -198,6 +198,7 @@ public struct RoomMessageDTO: Decodable, Sendable {
     public let toolCalls: [BotToolEventDTO]
     public let createdAt: FlexibleTimestamp?
     public let contentRevision: Int?
+    public let durationMs: Int?
 
     private enum CodingKeys: String, CodingKey {
         case messageId
@@ -223,6 +224,8 @@ public struct RoomMessageDTO: Decodable, Sendable {
         case toolCalls
         case createdAt
         case contentRevision
+        case durationMs
+        case elapsedMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -277,6 +280,8 @@ public struct RoomMessageDTO: Decodable, Sendable {
         self.toolCalls = DtoMapper.decodeLossyToolEvents(from: container, forKey: .toolCalls)
         self.createdAt = try container.decodeIfPresent(FlexibleTimestamp.self, forKey: .createdAt)
         self.contentRevision = try? container.decodeIfPresent(Int.self, forKey: .contentRevision)
+        self.durationMs = (try? container.decodeIfPresent(Int.self, forKey: .durationMs))
+            ?? (try? container.decodeIfPresent(Int.self, forKey: .elapsedMs))
     }
 }
 
@@ -385,6 +390,8 @@ public struct RoomsResponseDTO: Decodable, Sendable {
         public let memberDetails: [RoomMemberDetailDTO]?
         public let messages: [RoomMessageDTO]?
         public let ownerCards: [RoomOwnerCardDTO]?
+        public let workspacePath: String?
+        public let workspaceLabel: String?
 
         private enum CodingKeys: String, CodingKey {
             case roomId
@@ -415,6 +422,8 @@ public struct RoomsResponseDTO: Decodable, Sendable {
             case memberDetails
             case messages
             case ownerCards
+            case workspacePath
+            case workspaceLabel
         }
 
         public init(from decoder: Decoder) throws {
@@ -448,10 +457,47 @@ public struct RoomsResponseDTO: Decodable, Sendable {
             self.memberDetails = try container.decodeIfPresent([RoomMemberDetailDTO].self, forKey: .memberDetails)
             self.messages = try container.decodeIfPresent([RoomMessageDTO].self, forKey: .messages)
             self.ownerCards = try? container.decodeIfPresent([RoomOwnerCardDTO].self, forKey: .ownerCards)
+            self.workspacePath = try? container.decodeIfPresent(String.self, forKey: .workspacePath)
+            self.workspaceLabel = try? container.decodeIfPresent(String.self, forKey: .workspaceLabel)
         }
     }
 
     public let rooms: [Room]
+}
+
+public struct RoomMessagesPageDTO: Decodable, Sendable {
+    public let roomId: String?
+    public let messages: [RoomMessageDTO]
+    public let hasMore: Bool
+    public let nextBeforeSeq: String?
+    public let totalCount: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case roomId
+        case messages
+        case items
+        case hasMore
+        case nextBeforeSeq
+        case totalCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.roomId = try container.decodeIfPresent(String.self, forKey: .roomId)
+        self.messages = (try? container.decodeIfPresent([RoomMessageDTO].self, forKey: .messages))
+            ?? (try? container.decodeIfPresent([RoomMessageDTO].self, forKey: .items))
+            ?? []
+        self.hasMore = (try? container.decodeIfPresent(Bool.self, forKey: .hasMore)) ?? false
+        if let cursorString = try? container.decodeIfPresent(String.self, forKey: .nextBeforeSeq) {
+            let trimmed = cursorString.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.nextBeforeSeq = trimmed.isEmpty ? nil : trimmed
+        } else if let cursorInt = try? container.decodeIfPresent(Int64.self, forKey: .nextBeforeSeq) {
+            self.nextBeforeSeq = String(cursorInt)
+        } else {
+            self.nextBeforeSeq = nil
+        }
+        self.totalCount = try? container.decodeIfPresent(Int.self, forKey: .totalCount)
+    }
 }
 
 public struct RoomEnvelopeDTO: Decodable, Sendable {
@@ -526,6 +572,27 @@ public struct PatchRoomRequestDTO: Encodable, Sendable {
     }
 }
 
+public struct RoomReplyTargetDTO: Encodable, Sendable, Equatable {
+    public let mode: String
+    public let botId: String?
+
+    public init?(target: RoomReplyTarget?) {
+        guard let target else { return nil }
+        switch target {
+        case .auto:
+            return nil
+        case .all:
+            self.mode = "all"
+            self.botId = nil
+        case .bot(let botId, _):
+            let trimmed = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            self.mode = "bot"
+            self.botId = trimmed
+        }
+    }
+}
+
 public struct SendRoomMessageRequestDTO: Encodable, Sendable {
     public let content: String
     public let turnSeq: Int?
@@ -534,6 +601,7 @@ public struct SendRoomMessageRequestDTO: Encodable, Sendable {
     public let sendMode: String?
     public let resume: Bool?
     public let deepDrill: Bool?
+    public let replyTarget: RoomReplyTargetDTO?
 
     public init(
         content: String,
@@ -542,7 +610,8 @@ public struct SendRoomMessageRequestDTO: Encodable, Sendable {
         attachments: [ChatAttachmentDraft] = [],
         sendMode: String? = nil,
         resume: Bool? = nil,
-        deepDrill: Bool? = nil
+        deepDrill: Bool? = nil,
+        replyTarget: RoomReplyTarget? = nil
     ) {
         self.content = content
         self.turnSeq = turnSeq
@@ -551,6 +620,7 @@ public struct SendRoomMessageRequestDTO: Encodable, Sendable {
         self.sendMode = sendMode
         self.resume = resume
         self.deepDrill = deepDrill
+        self.replyTarget = RoomReplyTargetDTO(target: replyTarget)
     }
 }
 
@@ -602,12 +672,16 @@ public struct CommitRoomCardExecutionDTO: Decodable, Sendable {
     public let previewPath: String?
     public let title: String?
     public let prefill: CommitRoomCardPrefillDTO?
+    public let delegated: Bool?
+    public let afRunId: String?
 }
 
 public struct CommitRoomCardResponseDTO: Decodable, Sendable {
     public let room: RoomsResponseDTO.Room?
     public let card: RoomOwnerCardDTO?
     public let execution: CommitRoomCardExecutionDTO?
+    public let delegated: Bool?
+    public let afRunId: String?
 }
 
 public struct QaEvidenceListDTO: Decodable, Sendable {
@@ -906,7 +980,8 @@ enum SurfaceMapper {
             status: dto.status ?? "done",
             toolEvents: DtoMapper.mapToolActivities(toolEvents: dto.toolEvents, toolCalls: dto.toolCalls),
             createdAt: dto.createdAt?.date,
-            contentRevision: dto.contentRevision
+            contentRevision: dto.contentRevision,
+            durationMs: dto.durationMs
         )
     }
 
@@ -1019,7 +1094,9 @@ enum SurfaceMapper {
     static func roomCardCommitExecution(_ dto: CommitRoomCardResponseDTO) -> RoomCardCommitExecution? {
         let exec = dto.execution
         let card = dto.card
-        guard exec != nil || card != nil else { return nil }
+        let resolvedDelegated = exec?.delegated ?? dto.delegated
+        let resolvedAfRunId = nonEmpty(exec?.afRunId) ?? nonEmpty(dto.afRunId)
+        guard exec != nil || card != nil || resolvedDelegated != nil || resolvedAfRunId != nil else { return nil }
         let prefill = exec?.prefill.map { item in
             RoomCardCommitPrefill(
                 botId: nonEmpty(item.botId),
@@ -1043,13 +1120,28 @@ enum SurfaceMapper {
             previewPath: nonEmpty(exec?.previewPath),
             title: nonEmpty(exec?.title),
             prefill: prefill,
-            committedRef: nonEmpty(card?.committedRef)
+            committedRef: nonEmpty(card?.committedRef),
+            delegated: resolvedDelegated,
+            afRunId: resolvedAfRunId
         )
     }
 
     private static func nonEmpty(_ raw: String?) -> String? {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func roomMessagesPage(_ dto: RoomMessagesPageDTO, fallbackRoomId: String) -> RoomMessagesPage {
+        let resolvedRoomId = nonEmpty(dto.roomId) ?? fallbackRoomId
+        let messages = dto.messages.map { roomMessage($0, fallbackRoomId: resolvedRoomId) }
+        let resolvedCursor = dto.hasMore ? nonEmpty(dto.nextBeforeSeq) : nil
+        return RoomMessagesPage(
+            roomId: resolvedRoomId,
+            messages: messages,
+            hasMore: dto.hasMore && resolvedCursor != nil,
+            nextBeforeSeq: resolvedCursor,
+            totalCount: dto.totalCount
+        )
     }
 
     static func room(_ dto: RoomsResponseDTO.Room) -> RoomSummary {
@@ -1099,7 +1191,9 @@ enum SurfaceMapper {
             messages: messages,
             activeChainTokensUsed: dto.activeChainTokensUsed ?? 0,
             activeChainTokenBudget: resolvedTokenBudget,
-            ownerCards: cards
+            ownerCards: cards,
+            workspacePath: nonEmpty(dto.workspacePath),
+            workspaceLabel: nonEmpty(dto.workspaceLabel)
         )
     }
 }

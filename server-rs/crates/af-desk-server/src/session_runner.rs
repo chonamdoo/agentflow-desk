@@ -98,6 +98,7 @@ pub enum ToolProfile {
 pub enum TurnPermissionPolicy {
     ReadOnly,
     UnattendedReject,
+    BotWorkspaceWrite,
     Supervised,
     #[default]
     WorkspaceAutoEdit,
@@ -193,7 +194,8 @@ pub(crate) fn effective_tool_profile_for_policy(
                 ToolProfile::ReadOnlyExplorer
             }
         },
-        TurnPermissionPolicy::Supervised
+        TurnPermissionPolicy::BotWorkspaceWrite
+        | TurnPermissionPolicy::Supervised
         | TurnPermissionPolicy::WorkspaceAutoEdit
         | TurnPermissionPolicy::FullBypass => tool_profile,
     }
@@ -408,6 +410,7 @@ pub struct SpawnTurnParams {
     pub thread_id: String,
     pub turn_id: String,
     pub prompt: String,
+    pub attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     pub is_queued_recovery: bool,
 }
 
@@ -653,7 +656,14 @@ fn sanitize_attachment_field(raw: &str) -> Option<String> {
     (!collapsed.is_empty()).then_some(collapsed)
 }
 
-fn format_item_attachments_note(item: &Value) -> Option<String> {
+fn attachment_filename_only(raw_path: &str) -> Option<String> {
+    Path::new(raw_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(sanitize_attachment_field)
+}
+
+fn format_item_attachments_note(item: &Value, include_paths: bool) -> Option<String> {
     let attachments = item
         .pointer("/input/attachments")
         .or_else(|| item.get("attachments"))
@@ -668,10 +678,11 @@ fn format_item_attachments_note(item: &Value) -> Option<String> {
                 .get("name")
                 .and_then(Value::as_str)
                 .and_then(sanitize_attachment_field);
-            let path = att
-                .get("path")
-                .and_then(Value::as_str)
-                .and_then(sanitize_attachment_field);
+            let raw_path = att.get("path").and_then(Value::as_str);
+            if !include_paths {
+                return name.or_else(|| raw_path.and_then(attachment_filename_only));
+            }
+            let path = raw_path.and_then(sanitize_attachment_field);
             match (name, path) {
                 (Some(n), Some(p)) => Some(format!("{n} ({p})")),
                 (Some(n), None) => Some(n),
@@ -686,7 +697,7 @@ fn format_item_attachments_note(item: &Value) -> Option<String> {
     Some(format!("[Attachments: {}]", entries.join(", ")))
 }
 
-fn conversation_message(item: &Value) -> Option<(&'static str, String)> {
+fn conversation_message(item: &Value, include_attachment_paths: bool) -> Option<(&'static str, String)> {
     match item.get("kind")?.as_str()? {
         "user_message" => {
             let text = item
@@ -695,7 +706,7 @@ fn conversation_message(item: &Value) -> Option<(&'static str, String)> {
                 .and_then(Value::as_str)
                 .map(|s| s.trim_matches(|ch: char| ch.is_whitespace() || ch == '\0'))
                 .filter(|s| !s.is_empty());
-            let attachments = format_item_attachments_note(item);
+            let attachments = format_item_attachments_note(item, include_attachment_paths);
             match (text, attachments) {
                 (Some(t), Some(att)) => Some(("User", format!("{t}\n{att}"))),
                 (Some(t), None) => Some(("User", t.to_string())),
@@ -734,6 +745,7 @@ fn prior_conversation_messages<'a>(
     items: &'a [Value],
     turns: &'a [Value],
     exclude_turn_id: &'a str,
+    include_attachment_paths: bool,
 ) -> Vec<(i64, &'a str, &'static str, String)> {
     let excluded_turn_ids: HashSet<&'a str> = turns
         .iter()
@@ -770,7 +782,8 @@ fn prior_conversation_messages<'a>(
             {
                 return None;
             }
-            let (speaker, mut text) = conversation_message(&record["item"])?;
+            let (speaker, mut text) =
+                conversation_message(&record["item"], include_attachment_paths)?;
             if speaker == "User"
                 && let Some(err_code) = failed_turn_errors.get(turn_id)
             {
@@ -781,12 +794,23 @@ fn prior_conversation_messages<'a>(
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn build_conversation_handoff_context(
     items: &[Value],
     turns: &[Value],
     exclude_turn_id: &str,
 ) -> Option<String> {
-    let mut prior_messages = prior_conversation_messages(items, turns, exclude_turn_id);
+    build_conversation_handoff_context_with_paths(items, turns, exclude_turn_id, true)
+}
+
+pub(crate) fn build_conversation_handoff_context_with_paths(
+    items: &[Value],
+    turns: &[Value],
+    exclude_turn_id: &str,
+    include_attachment_paths: bool,
+) -> Option<String> {
+    let mut prior_messages =
+        prior_conversation_messages(items, turns, exclude_turn_id, include_attachment_paths);
     prior_messages.sort_unstable_by_key(|message| message.0);
 
     format_conversation_handoff(
@@ -837,7 +861,7 @@ pub(crate) fn build_resumed_unseen_activity_delta(
     exclude_turn_id: &str,
     anchor: Option<&af_desk_db::write_sessions::SessionResumeAnchor>,
 ) -> ResumedUnseenActivity {
-    let mut prior_messages = prior_conversation_messages(items, turns, exclude_turn_id);
+    let mut prior_messages = prior_conversation_messages(items, turns, exclude_turn_id, true);
     prior_messages.sort_unstable_by_key(|message| message.0);
     if prior_messages.is_empty() {
         return ResumedUnseenActivity {
@@ -966,7 +990,7 @@ pub(crate) fn build_structured_reseed_handoff_context(
     turns: &[Value],
     exclude_turn_id: &str,
 ) -> Option<String> {
-    let mut prior_messages = prior_conversation_messages(items, turns, exclude_turn_id);
+    let mut prior_messages = prior_conversation_messages(items, turns, exclude_turn_id, true);
     prior_messages.sort_unstable_by_key(|message| message.0);
     if prior_messages.is_empty() {
         return None;
@@ -1215,6 +1239,9 @@ pub fn try_build_cli_turn_invocation(
         routing: None,
         readonly_mcp: None,
         session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
     });
     Ok(match transport {
         TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
@@ -2380,8 +2407,21 @@ async fn drain_next_queued_turn(
     session_id: &str,
 ) {
     let sid_q = session_id.to_string();
-    let Ok(Some((thread_id, turn_id, prompt))) =
-        run_db(db, move |d| d.next_queued_session_turn(&sid_q)).await
+    let data_dir_q = data_dir.to_path_buf();
+    let Ok(Some((thread_id, turn_id, prompt, attachments))) = run_db(db, move |d| {
+        let Some((thread_id, turn_id, prompt, raw_attachments)) =
+            d.next_queued_session_turn_with_attachments(&sid_q)?
+        else {
+            return Ok(None);
+        };
+        let attachments = crate::chat_attachments::rehydrate_saved_attachments(
+            &raw_attachments,
+            &data_dir_q,
+            Some(d),
+        );
+        Ok(Some((thread_id, turn_id, prompt, attachments)))
+    })
+    .await
     else {
         return;
     };
@@ -2398,6 +2438,7 @@ async fn drain_next_queued_turn(
         thread_id,
         turn_id,
         prompt,
+        attachments,
         is_queued_recovery: true,
     });
 }
@@ -2707,8 +2748,19 @@ pub(crate) async fn resolve_agy_env_for_session(
     .env
 }
 
+fn is_unsafe_unscoped_session_cwd(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if is_placeholder_session_cwd(trimmed) || trimmed == "/" {
+        return true;
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .is_some_and(|home| Path::new(trimmed) == home.as_path())
+}
+
 pub(crate) async fn resolve_effective_session_cwd(
     db: &Arc<DeskDb>,
+    data_dir: &Path,
     session: &SessionRecord,
 ) -> Result<String, (&'static str, String)> {
     let has_worktree = session
@@ -2716,7 +2768,15 @@ pub(crate) async fn resolve_effective_session_cwd(
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
-    if has_worktree || !is_placeholder_session_cwd(&session.cwd) {
+    let has_project = session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if has_worktree
+        || (has_project && !is_placeholder_session_cwd(&session.cwd))
+        || (!has_project && !is_unsafe_unscoped_session_cwd(&session.cwd))
+    {
         return Ok(resolve_session_cwd_from_project(
             session.worktree_path.as_deref(),
             &session.cwd,
@@ -2730,7 +2790,17 @@ pub(crate) async fn resolve_effective_session_cwd(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
     else {
-        return Ok(".".to_string());
+        let scratch = crate::workspace_isolation::ensure_scratch_session_workspace_dir(
+            data_dir,
+            &session.id,
+        )
+        .map_err(|err| {
+            (
+                "invalid_session_cwd",
+                format!("Cannot prepare scratch workspace for session {}: {err}", session.id),
+            )
+        })?;
+        return Ok(scratch.to_string_lossy().to_string());
     };
     let pid_lookup = pid.clone();
     let project = run_db(db, move |d| d.get_project(&pid_lookup))
@@ -3734,9 +3804,16 @@ async fn load_session_handoff_context(
     session_id: &str,
     turn_id: &str,
     structured_reseed: bool,
+    include_attachment_paths: bool,
 ) -> Result<Option<String>, DbError> {
-    let (context, _) =
-        load_session_handoff_context_with_floor(db, session_id, turn_id, structured_reseed).await?;
+    let (context, _) = load_session_handoff_context_with_floor_and_paths(
+        db,
+        session_id,
+        turn_id,
+        structured_reseed,
+        include_attachment_paths,
+    )
+    .await?;
     Ok(context)
 }
 
@@ -3745,6 +3822,23 @@ async fn load_session_handoff_context_with_floor(
     session_id: &str,
     turn_id: &str,
     structured_reseed: bool,
+) -> Result<(Option<String>, i64), DbError> {
+    load_session_handoff_context_with_floor_and_paths(
+        db,
+        session_id,
+        turn_id,
+        structured_reseed,
+        true,
+    )
+    .await
+}
+
+async fn load_session_handoff_context_with_floor_and_paths(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    turn_id: &str,
+    structured_reseed: bool,
+    include_attachment_paths: bool,
 ) -> Result<(Option<String>, i64), DbError> {
     let session_id = session_id.to_string();
     let exclude_turn_id = turn_id.to_string();
@@ -3765,7 +3859,12 @@ async fn load_session_handoff_context_with_floor(
         let context = if structured_reseed {
             build_structured_reseed_handoff_context(&all_items, &turns, &exclude_turn_id)
         } else {
-            build_conversation_handoff_context(&all_items, &turns, &exclude_turn_id)
+            build_conversation_handoff_context_with_paths(
+                &all_items,
+                &turns,
+                &exclude_turn_id,
+                include_attachment_paths,
+            )
         };
         Ok((context, covered_floor))
     })
@@ -3823,6 +3922,7 @@ struct SessionTurn<'a> {
     thread_id: &'a str,
     turn_id: &'a str,
     prompt: &'a str,
+    attachments: &'a [crate::chat_attachments::SavedChatAttachment],
     invocation_id: &'a str,
     emit_native_provider_limit: bool,
 }
@@ -4187,15 +4287,19 @@ async fn complete_turn_and_notify(
     let sid = turn.session.id.clone();
     let tid = turn.thread_id.to_string();
     let trid = turn.turn_id.to_string();
+    let expected_provider = turn.session.provider.clone();
+    let expected_account_id = turn.session.account_id.clone();
     if let Err(err) = run_db(db, move |d| {
-        d.complete_session_turn(
-            &sid,
-            &tid,
-            &trid,
-            &text,
-            resume_token.as_deref(),
+        d.complete_session_turn_with_params(af_desk_db::write_sessions::CompleteSessionTurnParams {
+            session_id: &sid,
+            thread_id: &tid,
+            turn_id: &trid,
+            assistant_text: &text,
+            resume_token: resume_token.as_deref(),
             file_evidence,
-        )
+            expected_provider: Some(expected_provider.as_str()),
+            expected_account_id: Some(expected_account_id.as_deref()),
+        })
     })
     .await
     {
@@ -4221,12 +4325,33 @@ async fn run_session_bot_handoff(
     bot: &Value,
     task: String,
     cancel: &mut oneshot::Receiver<()>,
-) -> Result<String, CliTurnError> {
-    let context = load_session_handoff_context(&runtime.db, &turn.session.id, turn.turn_id, false)
-        .await
-        .map_err(|_| {
-            CliTurnError::new("turn_context_failed", "이전 세션 대화를 읽을 수 없습니다.")
-        })?;
+) -> Result<(String, Option<Value>), CliTurnError> {
+    let effective_autonomy =
+        load_effective_session_autonomy(&runtime.db, &runtime.data_dir, turn.session).await;
+    let session_permission =
+        ResolvedPermission::for_session_with_effective(turn.session, &effective_autonomy);
+    let plan_mode = turn.session.plan_mode;
+    let bot_effective_permission = ResolvedPermission::for_bot_turn(
+        crate::bot_chat_runner::tool_profile_for_bot(bot),
+        crate::providers::BotWriteMode::from_bot(bot),
+        crate::providers::BotTurnContext::Session {
+            session_permission,
+            plan_mode,
+        },
+    );
+    let include_attachment_paths =
+        bot_effective_permission.policy() != TurnPermissionPolicy::BotWorkspaceWrite;
+    let context = load_session_handoff_context(
+        &runtime.db,
+        &turn.session.id,
+        turn.turn_id,
+        false,
+        include_attachment_paths,
+    )
+    .await
+    .map_err(|_| {
+        CliTurnError::new("turn_context_failed", "이전 세션 대화를 읽을 수 없습니다.")
+    })?;
     if cancel.try_recv().is_ok() {
         return Err(CliTurnError::new(
             "turn_cancelled",
@@ -4237,11 +4362,15 @@ async fn run_session_bot_handoff(
     let display_name = bot["displayName"].as_str().unwrap_or("Bot");
     let session_id = turn.session.id.clone();
     let project_id = turn.session.project_id.clone();
+    let is_bound_project = project_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
     let thread_id = turn.thread_id.to_string();
     let turn_id = turn.turn_id.to_string();
     let parent_invocation_id = turn.invocation_id.to_string();
     let cwd = PathBuf::from(
-        resolve_effective_session_cwd(&runtime.db, turn.session)
+        resolve_effective_session_cwd(&runtime.db, &runtime.data_dir, turn.session)
             .await
             .map_err(|(code, message)| CliTurnError::new(code, message))?,
     );
@@ -4262,6 +4391,9 @@ async fn run_session_bot_handoff(
         == Some(true);
     let model_cache = runtime.state.model_discovery();
     let runtime_data_dir = runtime.data_dir.clone();
+    let handoff_attachments = turn.attachments.to_vec();
+    let handoff_attachment_context =
+        crate::chat_attachments::format_attachments_prompt_block(&handoff_attachments);
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
@@ -4275,11 +4407,16 @@ async fn run_session_bot_handoff(
                 thread_id,
                 turn_id,
                 cwd,
+                is_bound_project,
+                session_permission,
+                plan_mode,
                 context,
                 parent_invocation_id,
             },
         )?;
         if let Some(turn) = &mut bot_turn {
+            turn.attachments = handoff_attachments;
+            turn.attachment_context = handoff_attachment_context;
             if let Some(mut sel) = selected {
                 if sel.preserve_account_if_same_provider
                     && sel.account_id.is_none()
@@ -4345,17 +4482,31 @@ async fn run_session_bot_handoff(
     })
     .await
     .map_err(crate::bot_chat_runner::bot_db_error)?;
-    let text = match bot_turn {
-        Some(bot_turn) => execute_bot_turn(runtime, &bot_turn, Some(cancel)).await?,
-        None => payload["assistantMessage"]["content"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
+    let (text, files) = match bot_turn {
+        Some(bot_turn) => {
+            let file_sink = Arc::clone(&bot_turn.file_sink);
+            let text = execute_bot_turn(runtime, &bot_turn, Some(cancel)).await?;
+            let files = std::mem::take(
+            &mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()),
+        )
+        .finish(false);
+            (text, files)
+        }
+        None => (
+            payload["assistantMessage"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            None,
+        ),
     };
-    Ok(format!(
-        "**[{display_name}]**
+    Ok((
+        format!(
+            "**[{display_name}]**
 
 {text}"
+        ),
+        files,
     ))
 }
 
@@ -4364,11 +4515,7 @@ async fn route_session_bot_mention(
     turn: &SessionTurn<'_>,
     cancel: &mut oneshot::Receiver<()>,
 ) -> bool {
-    if !turn
-        .prompt
-        .split_whitespace()
-        .any(|word| word.starts_with('@'))
-    {
+    if !turn.prompt.contains('@') {
         return false;
     }
     let result = match run_db(&runtime.db, DeskDb::list_bots).await {
@@ -4395,9 +4542,9 @@ async fn route_session_bot_mention(
         return true;
     }
     match result {
-        Ok(text) => {
+        Ok((text, files)) => {
             let _ =
-                complete_turn_and_notify(&runtime.db, &runtime.realtime, turn, text, None, None)
+                complete_turn_and_notify(&runtime.db, &runtime.realtime, turn, text, None, files)
                     .await;
         }
         Err(error) if error.code == "turn_cancelled" => {}
@@ -4789,12 +4936,18 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         {
             return;
         }
-        if let Ok(Some((thread_id, turn_id, prompt))) =
-            params.db.next_queued_session_turn(&params.session.id)
+        if let Ok(Some((thread_id, turn_id, prompt, raw_attachments))) = params
+            .db
+            .next_queued_session_turn_with_attachments(&params.session.id)
         {
             params.thread_id = thread_id;
             params.turn_id = turn_id;
             params.prompt = prompt;
+            params.attachments = crate::chat_attachments::rehydrate_saved_attachments(
+                &raw_attachments,
+                &params.data_dir,
+                Some(&params.db),
+            );
         }
         params.is_queued_recovery = true;
     }
@@ -4823,6 +4976,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             thread_id,
             turn_id,
             prompt,
+            attachments,
             is_queued_recovery,
         } = params;
         let slot_guard = ActiveTurnSlotGuard {
@@ -4862,6 +5016,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             thread_id: &thread_id,
             turn_id: &turn_id,
             prompt: &prompt,
+            attachments: &attachments,
             invocation_id: &trace.invocation_id,
             emit_native_provider_limit: true,
         };
@@ -4902,7 +5057,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             }
         };
 
-        let preferred_cwd = match resolve_effective_session_cwd(&db, &session).await {
+        let preferred_cwd = match resolve_effective_session_cwd(&db, &data_dir, &session).await {
             Ok(cwd) => cwd,
             Err((code, message)) => {
                 let session_lock = state.session_lock(&session.id);
@@ -5027,6 +5182,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             thread_id: &thread_id,
             turn_id: &turn_id,
             prompt: &prompt,
+            attachments: &attachments,
             invocation_id: &trace.invocation_id,
             emit_native_provider_limit: true,
         };
@@ -5121,6 +5277,10 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             session.account_id.as_deref(),
             session.model.clone(),
         );
+        let extra_readable_dirs: Vec<PathBuf> =
+            crate::chat_attachments::session_attachments_dir_if_exists(&data_dir, &session.id)
+                .into_iter()
+                .collect();
         let launched_transport = provider
             .launch(&TurnRequest {
                 prompt: &effective_prompt,
@@ -5137,6 +5297,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 session_work_items_mcp: session_work_items_mcp
                     .as_ref()
                     .map(|active| active.attachment.clone()),
+                attachments: &attachments,
+                extra_readable_dirs: &extra_readable_dirs,
+                cwd: Some(cli.cwd.as_path()),
             })
             .with_trace(&trace);
         let (mut active_transport, mut active_claude_auto_fallback) =
@@ -5178,6 +5341,59 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let cancel_timeout = cancel_timeout_duration();
         let turn_started_at_ms = chrono::Utc::now().timestamp_millis();
+        let _write_lease = if permission.is_workspace_writable() {
+            let lease_outcome =
+                crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+                    &cli.cwd,
+                    Some(&mut cancel_rx),
+                    crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
+                    || {
+                        emit_turn_progress(
+                            &realtime,
+                            &session.id,
+                            &turn_id,
+                            "작업 폴더 대기 중…",
+                            Some("waiting_workspace"),
+                            CliProgressSignal::PHASE_START,
+                            Some(&trace),
+                        );
+                    },
+                )
+                .await;
+            match lease_outcome {
+                crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
+                crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
+                    if let Some(active_mcp) = session_work_items_mcp {
+                        active_mcp.close().await;
+                    }
+                    return;
+                }
+                crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
+                    if let Some(active_mcp) = session_work_items_mcp {
+                        active_mcp.close().await;
+                    }
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        fail_turn_and_notify(
+                            &db,
+                            &realtime,
+                            &turn,
+                            "workspace_lease_timeout",
+                            "작업 폴더 사용 대기 시간이 초과되었습니다.",
+                            None,
+                            None,
+                        )
+                        .await;
+                        drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
+                            .await;
+                    }
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let mut maybe_outcome = {
             let handles = TurnHandles {
                 provider_label: provider.id(),
@@ -5224,13 +5440,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             .lock()
             .ok()
             .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
+        let has_explicit_session_model = effective_session_model
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
         if let Some(Err(ref err)) = maybe_outcome
             && err.code == "unsupported_model"
             && zero_side_effects
-            && effective_session_model
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+            && has_explicit_session_model
         {
             let retry_launched = provider
                 .launch(&TurnRequest {
@@ -5248,6 +5465,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     session_work_items_mcp: session_work_items_mcp
                         .as_ref()
                         .map(|active| active.attachment.clone()),
+                    attachments: &attachments,
+                    extra_readable_dirs: &extra_readable_dirs,
+                    cwd: Some(cli.cwd.as_path()),
                 })
                 .with_trace(&trace);
             let (retry_transport, retry_claude_fallback) =
@@ -5307,6 +5527,88 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 result = &mut retry_fut => Some(result),
             };
         }
+        let codex_fallback_zero_side_effects = evidence_sink
+            .lock()
+            .ok()
+            .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
+        if let Some(Err(ref err)) = maybe_outcome
+            && err.code == "unsupported_model"
+            && codex_fallback_zero_side_effects
+            && provider == SupportedProvider::Codex
+            && let Some(fallback_model) =
+                crate::model_discovery::resolve_codex_unsupported_model_fallback(
+                    model_cache.as_deref(),
+                    &data_dir,
+                    session.account_id.as_deref(),
+                    effective_session_model.as_deref(),
+                    &err.message,
+                )
+        {
+            let fallback_launched = provider
+                .launch(&TurnRequest {
+                    prompt: &effective_prompt,
+                    resume_token: session.resume_token.as_deref(),
+                    model: Some(fallback_model.as_str()),
+                    effort: session.effort.as_deref(),
+                    instructions: &instructions,
+                    handoff_context: handoff_context.as_deref(),
+                    permission,
+                    isolation: IsolationScope::Session,
+                    account_env: &runtime_account_env,
+                    routing: None,
+                    readonly_mcp: None,
+                    session_work_items_mcp: session_work_items_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    attachments: &attachments,
+                    extra_readable_dirs: &extra_readable_dirs,
+                    cwd: Some(cli.cwd.as_path()),
+                })
+                .with_trace(&trace);
+            active_transport = fallback_launched;
+            let (fb_acp_cancel_tx, fb_acp_cancel_rx) = oneshot::channel::<()>();
+            let mut fb_acp_cancel_tx = Some(fb_acp_cancel_tx);
+            let fb_handles = TurnHandles {
+                provider_label: provider.id(),
+                heartbeat_interval,
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: Some(Arc::clone(&file_sink)),
+                activity_sink: Some(Arc::clone(&activity_sink)),
+                cancel_rx: Some(fb_acp_cancel_rx),
+            };
+            let activity_for_fb = Arc::clone(&activity_sink);
+            let mut fb_fut = std::pin::pin!(run_turn_with_evidence(
+                &cli,
+                &active_transport,
+                fb_handles,
+                Some(Arc::clone(&evidence_sink)),
+                |signal| {
+                    let active_label = activity_for_fb.lock().ok().and_then(|g| g.clone());
+                    emit_turn_progress(
+                        &realtime,
+                        &session.id,
+                        &turn_id,
+                        active_label
+                            .as_deref()
+                            .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                        Some("running"),
+                        signal,
+                        Some(&trace),
+                    );
+                }
+            ));
+            maybe_outcome = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    if let Some(tx) = fb_acp_cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = tokio::time::timeout(cancel_timeout, &mut fb_fut).await;
+                    None
+                }
+                result = &mut fb_fut => Some(result),
+            };
+        }
         if let Some(ref fallback_session) = active_claude_auto_fallback {
             match maybe_outcome {
                 Some(Ok(_)) => {
@@ -5316,13 +5618,15 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     if let Some(fallback_transport) =
                         fallback_session.fallback_on_error(&active_transport, err.code, &err.message)
                     {
+                        let (fallback_cancel_tx, fallback_cancel_rx) = oneshot::channel::<()>();
+                        let mut fallback_cancel_tx = Some(fallback_cancel_tx);
                         let fallback_handles = TurnHandles {
                             provider_label: provider.id(),
                             heartbeat_interval,
                             usage_sink: Some(Arc::clone(&usage_sink)),
                             file_sink: Some(Arc::clone(&file_sink)),
                             activity_sink: Some(Arc::clone(&activity_sink)),
-                            cancel_rx: None,
+                            cancel_rx: Some(fallback_cancel_rx),
                         };
                         let activity_for_fallback = Arc::clone(&activity_sink);
                         let mut fallback_fut = std::pin::pin!(run_turn_with_evidence(
@@ -5349,6 +5653,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         maybe_outcome = tokio::select! {
                             biased;
                             _ = &mut cancel_rx => {
+                                if let Some(tx) = fallback_cancel_tx.take() {
+                                    let _ = tx.send(());
+                                }
                                 let _ = tokio::time::timeout(cancel_timeout, &mut fallback_fut).await;
                                 None
                             }
@@ -5359,10 +5666,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 None => {}
             }
         }
+        drop(_write_lease);
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
         }
-        let files = std::mem::take(&mut *file_sink.lock().expect("file evidence")).finish(false);
+        let files = std::mem::take(
+            &mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()),
+        )
+        .finish(false);
         let Some(outcome) = maybe_outcome else {
             drop(slot_guard);
             let lock = state.session_lock(&session.id);
@@ -5505,31 +5816,65 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     turn_context_dedup::invalidate_session_turn_context(&session.id);
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
-                let anchor_token = output
-                    .parsed
-                    .resume_token
-                    .clone()
-                    .or_else(|| session.resume_token.clone());
-                let committed = complete_turn_and_notify(
-                    &db,
-                    &realtime,
-                    &turn,
-                    output.parsed.text,
-                    output.parsed.resume_token,
-                    files,
-                )
-                .await;
-                if committed && let Some(tok) = anchor_token {
-                    let sid_anchor = session.id.clone();
-                    let _ = run_db(&db, move |d| {
-                        d.set_session_resume_anchor(
-                            &sid_anchor,
-                            &tok,
-                            &anchor_seen_turn_ids,
-                            anchor_floor_position,
-                        )
-                    })
+                if output.machine_fallback || output.parsed.text.trim().is_empty() {
+                    if let Some(tok) = output
+                        .parsed
+                        .resume_token
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let sid_tok = session.id.clone();
+                        let tok_owned = tok.to_string();
+                        let exp_provider = session.provider.clone();
+                        let exp_account = session.account_id.clone();
+                        let _ = run_db(&db, move |d| {
+                            d.set_session_resume_token_if_identity_matches(
+                                &sid_tok,
+                                &tok_owned,
+                                &exp_provider,
+                                exp_account.as_deref(),
+                            )
+                        })
+                        .await;
+                    }
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        "empty_cli_response",
+                        "모델이 답변을 반환하지 않았습니다.",
+                        None,
+                        files,
+                    )
                     .await;
+                } else {
+                    let anchor_token = output
+                        .parsed
+                        .resume_token
+                        .clone()
+                        .or_else(|| session.resume_token.clone());
+                    let committed = complete_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        output.parsed.text,
+                        output.parsed.resume_token,
+                        files,
+                    )
+                    .await;
+                    if committed && let Some(tok) = anchor_token {
+                        let sid_anchor = session.id.clone();
+                        let _ = run_db(&db, move |d| {
+                            d.set_session_resume_anchor(
+                                &sid_anchor,
+                                &tok,
+                                &anchor_seen_turn_ids,
+                                anchor_floor_position,
+                            )
+                        })
+                        .await;
+                    }
                 }
             }
             Err(error) => {
@@ -5645,6 +5990,12 @@ mod tests {
         if matches!(
             plan.tool_profile,
             ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer
+        ) || matches!(
+            plan.permission_policy,
+            TurnPermissionPolicy::ReadOnly
+                | TurnPermissionPolicy::Supervised
+                | TurnPermissionPolicy::UnattendedReject
+                | TurnPermissionPolicy::BotWorkspaceWrite
         ) {
             expected_args.push("--sandbox");
         }
@@ -6493,6 +6844,9 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             });
         let signals = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&signals);
@@ -6576,6 +6930,9 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             });
         let ticks = std::sync::Arc::new(AtomicUsize::new(0));
         let sink = std::sync::Arc::clone(&ticks);
@@ -6710,6 +7067,9 @@ done
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             },
         );
         let signals = Arc::new(Mutex::new(Vec::new()));
@@ -6827,6 +7187,9 @@ done
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             },
         );
         let err = match crate::providers::drivers::run_turn(
@@ -6877,6 +7240,9 @@ done
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             });
         assert!(
             transport.is_acp(),
@@ -7737,6 +8103,9 @@ exit 0\n",
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             });
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -7870,7 +8239,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
-        let child = cmd.spawn().expect("spawn flood");
+        let mut child = cmd.spawn().expect("spawn flood");
         let pgid = child.id();
         let file_sink = super::FileEvidenceSink::default();
         let mut tracker = crate::providers::drivers::StreamingUsageTracker::new(
@@ -7888,7 +8257,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         } = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             crate::providers::drivers::collect_child_output_with_limits(
-                child,
+                &mut child,
                 crate::providers::drivers::ChildCollectConfig {
                     child_pgid: pgid,
                     reap_grace: std::time::Duration::from_millis(150),
@@ -8357,14 +8726,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         cmd.process_group(0);
-        let child = cmd.spawn().expect("spawn");
+        let mut child = cmd.spawn().expect("spawn");
         let child_pgid = child.id();
         let tracker = crate::providers::drivers::StreamingUsageTracker::new(
             crate::providers::StreamDialect::CodexJsonl,
             None,
         );
         let err = crate::providers::drivers::collect_child_output_with_limits(
-            child,
+            &mut child,
             crate::providers::drivers::ChildCollectConfig {
                 child_pgid,
                 reap_grace: std::time::Duration::from_millis(80),
@@ -8388,6 +8757,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             std::time::Duration::from_millis(80),
         )
         .await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), child.wait()).await;
         if let Some(pgid) = child_pgid {
             assert!(!crate::providers::drivers::is_process_group_alive(pgid));
         }
@@ -8408,14 +8778,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
-        let active_child = active_cmd.spawn().expect("spawn active child");
+        let mut active_child = active_cmd.spawn().expect("spawn active child");
         let active_pgid = active_child.id();
         let active_tracker = crate::providers::drivers::StreamingUsageTracker::new(
             crate::providers::StreamDialect::ClaudeStreamJson,
             None,
         );
         let active_out = crate::providers::drivers::collect_child_output_with_limits(
-            active_child,
+            &mut active_child,
             crate::providers::drivers::ChildCollectConfig {
                 child_pgid: active_pgid,
                 reap_grace: std::time::Duration::from_millis(80),
@@ -8440,14 +8810,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .process_group(0);
-        let silent_child = silent_cmd.spawn().expect("spawn silent child");
+        let mut silent_child = silent_cmd.spawn().expect("spawn silent child");
         let silent_pgid = silent_child.id();
         let silent_tracker = crate::providers::drivers::StreamingUsageTracker::new(
             crate::providers::StreamDialect::ClaudeStreamJson,
             None,
         );
         let err = crate::providers::drivers::collect_child_output_with_limits(
-            silent_child,
+            &mut silent_child,
             crate::providers::drivers::ChildCollectConfig {
                 child_pgid: silent_pgid,
                 reap_grace: std::time::Duration::from_millis(80),
@@ -8556,6 +8926,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             thread_id,
             turn_id,
             prompt: "hello".to_string(),
+            attachments: Vec::new(),
             is_queued_recovery: false,
         });
 
@@ -8634,6 +9005,9 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             },
         );
         assert!(
@@ -8659,6 +9033,9 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             },
         );
         assert!(
@@ -8724,6 +9101,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             thread_id,
             turn_id,
             prompt: "run nightly".to_string(),
+            attachments: Vec::new(),
             is_queued_recovery: false,
         });
 
@@ -8818,6 +9196,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             thread_id,
             turn_id,
             prompt: "hang forever".to_string(),
+            attachments: Vec::new(),
             is_queued_recovery: false,
         });
 
@@ -10193,6 +10572,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
                 turn_id: turn_val["turnId"].as_str().expect("trid").to_string(),
                 prompt: text.to_string(),
+                attachments: Vec::new(),
                 is_queued_recovery: false,
             });
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -10246,6 +10626,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             thread_id: turn_val["threadId"].as_str().expect("tid").to_string(),
             turn_id: turn_val["turnId"].as_str().expect("trid").to_string(),
             prompt: "turn 3".to_string(),
+            attachments: Vec::new(),
             is_queued_recovery: false,
         });
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -10612,5 +10993,37 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bot_workspace_write_handoff_omits_raw_disk_attachment_paths() {
+        let items = vec![json!({
+            "turnId": "t1",
+            "position": 1,
+            "item": {
+                "kind": "user_message",
+                "input": {
+                    "text": "첨부 파일 검토해줘",
+                    "attachments": [
+                        { "name": "spec.pdf", "path": "/Users/tester/.agentflow-desk/chat-attachments/secret/spec.pdf" },
+                        { "path": "/Users/tester/.agentflow-desk/chat-attachments/secret/notes.md" }
+                    ]
+                }
+            }
+        })];
+        let turns = vec![json!({ "id": "t1", "status": "completed" })];
+
+        let with_paths =
+            super::build_conversation_handoff_context_with_paths(&items, &turns, "t2", true)
+                .expect("handoff with paths");
+        assert!(with_paths.contains("/Users/tester/.agentflow-desk/chat-attachments/secret/spec.pdf"));
+        assert!(with_paths.contains("/Users/tester/.agentflow-desk/chat-attachments/secret/notes.md"));
+
+        let filename_only =
+            super::build_conversation_handoff_context_with_paths(&items, &turns, "t2", false)
+                .expect("handoff filename only");
+        assert!(filename_only.contains("[Attachments: spec.pdf, notes.md]"), "{filename_only}");
+        assert!(!filename_only.contains(".agentflow-desk"), "{filename_only}");
+        assert!(!filename_only.contains("/Users/tester"), "{filename_only}");
     }
 }

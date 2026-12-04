@@ -4,6 +4,8 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import java.io.IOException
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -88,7 +90,10 @@ class AgUiSseClient(
 
         var attempt = 0
         var consecutiveQuickEofs = 0
+        var retryAfterAttempts = 0
+        val maxRetryAfterAttempts = reconnectPolicy.maxRetries * 4
         var everConnected = false
+        var lastEventId: String? = null
         while (currentCoroutineContext().isActive) {
             send(
                 AgUiStreamSignal.ConnectionChanged(
@@ -103,6 +108,10 @@ class AgUiSseClient(
             if (!bearerToken.isNullOrBlank()) {
                 requestBuilder.header("Authorization", "Bearer $bearerToken")
             }
+            val currentLastEventId = lastEventId
+            if (!currentLastEventId.isNullOrEmpty()) {
+                requestBuilder.header("Last-Event-ID", currentLastEventId)
+            }
 
             val call = sseClient.newCall(requestBuilder.build())
             var streamStartedAtMs = 0L
@@ -113,7 +122,16 @@ class AgUiSseClient(
                         if (!response.isSuccessful) {
                             val status = response.code
                             val fatal = status in 400..499 && status != 429
-                            return@withContext StreamTermination.Failed("HTTP $status", fatal)
+                            val retryAfterMs = if (status == 429 || status == 503) {
+                                parseRetryAfterMs(response.header("Retry-After"), clockMs())
+                            } else {
+                                null
+                            }
+                            return@withContext StreamTermination.Failed(
+                                message = "HTTP $status",
+                                fatal = fatal,
+                                retryAfterMs = retryAfterMs,
+                            )
                         }
                         val body = response.body
                             ?: return@withContext StreamTermination.Failed("Empty SSE response body", fatal = false)
@@ -123,6 +141,7 @@ class AgUiSseClient(
                         send(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
                         readSseStream(
                             source = body.source(),
+                            onEventId = { eventId -> lastEventId = eventId },
                             onEventPayload = { payload ->
                                 runCatching { AgUiEventParser.parse(payload) }
                                     .onSuccess { event ->
@@ -157,6 +176,7 @@ class AgUiSseClient(
             if (wasHealthyStream) {
                 attempt = 0
                 consecutiveQuickEofs = 0
+                retryAfterAttempts = 0
             }
 
             val backoffMs: Long = when (outcome) {
@@ -187,15 +207,26 @@ class AgUiSseClient(
                 }
 
                 is StreamTermination.Failed -> {
-                    val canRetry = !once && !outcome.fatal && attempt < reconnectPolicy.maxRetries
+                    val hasRetryAfter = outcome.retryAfterMs != null
+                    val canRetry = !once && !outcome.fatal && if (hasRetryAfter) {
+                        retryAfterAttempts < maxRetryAfterAttempts
+                    } else {
+                        attempt < reconnectPolicy.maxRetries
+                    }
                     send(AgUiStreamSignal.StreamError(outcome.message, willRetry = canRetry))
                     if (!canRetry) {
                         send(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
                         break
                     }
-                    val delayMs = reconnectPolicy.delayForAttempt(attempt)
-                    attempt += 1
-                    delayMs
+                    if (hasRetryAfter) {
+                        val retryAfterBackoff = reconnectPolicy.delayForAttempt(retryAfterAttempts)
+                        retryAfterAttempts += 1
+                        maxOf(outcome.retryAfterMs!!, retryAfterBackoff).coerceAtMost(MAX_RETRY_AFTER_MS)
+                    } else {
+                        val computedBackoff = reconnectPolicy.delayForAttempt(attempt)
+                        attempt += 1
+                        computedBackoff
+                    }
                 }
             }
 
@@ -238,13 +269,20 @@ class AgUiSseClient(
 
     private suspend fun readSseStream(
         source: BufferedSource,
+        onEventId: (String) -> Unit,
         onEventPayload: suspend (String) -> Unit,
     ): StreamTermination {
         val dataLines = ArrayList<String>()
         var frameDataBytes = 0L
+        var pendingEventId: String? = null
         val limitBytes = maxFrameBytes.toLong()
 
         suspend fun flushPendingEvent() {
+            val committedId = pendingEventId
+            pendingEventId = null
+            if (committedId != null) {
+                onEventId(committedId)
+            }
             if (dataLines.isEmpty()) return
             val payload = dataLines.joinToString("\n")
             dataLines.clear()
@@ -260,7 +298,6 @@ class AgUiSseClient(
                 fatal = true,
             )
             if (lineRead.eof && lineRead.line.isEmpty()) {
-                flushPendingEvent()
                 return StreamTermination.Completed
             }
 
@@ -272,22 +309,28 @@ class AgUiSseClient(
                 val field = if (colonIndex >= 0) line.substring(0, colonIndex) else line
                 val rawValue = if (colonIndex >= 0) line.substring(colonIndex + 1) else ""
                 val value = if (rawValue.startsWith(" ")) rawValue.substring(1) else rawValue
-                if (field == "data") {
-                    val addedBytes = value.toByteArray(Charsets.UTF_8).size.toLong() +
-                        if (dataLines.isEmpty()) 0L else 1L
-                    frameDataBytes += addedBytes
-                    if (frameDataBytes > limitBytes) {
-                        return StreamTermination.Failed(
-                            message = "SSE frame exceeded $maxFrameBytes byte limit",
-                            fatal = true,
-                        )
+                when (field) {
+                    "data" -> {
+                        val addedBytes = value.toByteArray(Charsets.UTF_8).size.toLong() +
+                            if (dataLines.isEmpty()) 0L else 1L
+                        frameDataBytes += addedBytes
+                        if (frameDataBytes > limitBytes) {
+                            return StreamTermination.Failed(
+                                message = "SSE frame exceeded $maxFrameBytes byte limit",
+                                fatal = true,
+                            )
+                        }
+                        dataLines.add(value)
                     }
-                    dataLines.add(value)
+                    "id" -> {
+                        if (!value.contains('\u0000')) {
+                            pendingEventId = value
+                        }
+                    }
                 }
             }
 
             if (lineRead.eof) {
-                flushPendingEvent()
                 return StreamTermination.Completed
             }
         }
@@ -333,12 +376,30 @@ class AgUiSseClient(
         val eof: Boolean,
     )
 
+    internal fun parseRetryAfterMs(headerValue: String?, nowMs: Long): Long? {
+        val trimmed = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        trimmed.toLongOrNull()?.let { seconds ->
+            if (seconds <= 0L) return 0L
+            val cappedSeconds = seconds.coerceAtMost(MAX_RETRY_AFTER_MS / 1_000L)
+            return (cappedSeconds * 1_000L).coerceAtMost(MAX_RETRY_AFTER_MS)
+        }
+        val parsedInstant = runCatching {
+            ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+        }.getOrNull() ?: return null
+        return (parsedInstant - nowMs).coerceIn(0L, MAX_RETRY_AFTER_MS)
+    }
+
     private sealed interface StreamTermination {
         data object Completed : StreamTermination
-        data class Failed(val message: String, val fatal: Boolean) : StreamTermination
+        data class Failed(
+            val message: String,
+            val fatal: Boolean,
+            val retryAfterMs: Long? = null,
+        ) : StreamTermination
     }
 
     companion object {
         const val MAX_SSE_FRAME_BYTES: Int = 4 * 1024 * 1024
+        const val MAX_RETRY_AFTER_MS: Long = 120_000L
     }
 }

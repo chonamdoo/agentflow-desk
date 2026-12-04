@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,18 +29,21 @@ use crate::bot_chat_runner::{
     resolve_bot_provider, strip_mention_boundary, strip_rewritten_prompt_tags,
     tool_profile_for_bot,
 };
+use crate::chat_attachments::SavedChatAttachment;
 use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
-    AccountRuntimeEnv, BotRouting, EffectiveInstructions, IsolationScope, ProfileDirEnv,
-    ResolvedPermission, SupportedProvider, TurnInstructions, TurnRequest,
+    AccountRuntimeEnv, BotRouting, BotTurnContext, BotWriteMode, EffectiveInstructions,
+    IsolationScope, ProfileDirEnv, ResolvedPermission, SupportedProvider, TurnInstructions,
+    TurnRequest,
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
-    CliProgressSignal, CliTurnError, CliUsageSnapshot, ToolProfile, UsagePersistenceTarget,
-    UsageSnapshotSink, compute_static_prefix_sha256, current_utc_date_instruction,
-    merge_activity_events, persist_usage_snapshot, resolve_agy_env_for_session,
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ToolProfile,
+    UsagePersistenceTarget, UsageSnapshotSink, compute_static_prefix_sha256,
+    current_utc_date_instruction, merge_activity_events, persist_usage_snapshot,
+    resolve_agy_env_for_session,
 };
 
 const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks otherwise. Refer to AgentFlow only as AgentFlow. Recommend only AgentFlow's own capabilities (bots, group rooms, workflows, and sessions). Whenever the question involves market trends, competitors, pricing, user reviews, recent news, GitHub issues/PRs, or verifiable external facts and WebSearch/WebFetch tools are available, run WebSearch and WebFetch first and ground every claim in live figures, dates, and source URLs rather than answering from memory; explicitly mark any unverified item. Do not modify files, spawn sub-agents, or request Desktop GUI permissions. Avoid empty filler acknowledgements; contribute concrete evidence, findings, or the single most useful next action from your role.";
@@ -59,6 +62,14 @@ pub struct RoomRunnerRuntime {
 }
 
 /// Parameters describing what triggered a multi-bot room execution run.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RoomReplyTarget {
+    #[default]
+    Auto,
+    Bot(String),
+    All,
+}
+
 #[derive(Debug, Clone)]
 pub struct RoomRunRequest {
     pub room_id: String,
@@ -66,7 +77,9 @@ pub struct RoomRunRequest {
     pub trigger_message_id: Option<String>,
     pub trigger_content: String,
     pub explicit_target_bot_id: Option<String>,
+    pub reply_target: RoomReplyTarget,
     pub deep_drill: bool,
+    pub attachments: Vec<SavedChatAttachment>,
 }
 
 struct ActiveRoomRunGuard {
@@ -162,6 +175,7 @@ enum RoomModeKind {
 struct RoomModePolicy {
     mode: RoomModeKind,
     targeted_single: bool,
+    reply_all: bool,
     offers_room_route_tool: bool,
     allow_handoff: bool,
     allow_complete: bool,
@@ -172,16 +186,36 @@ struct RoomModePolicy {
 }
 
 impl RoomModePolicy {
+    #[cfg(test)]
     fn resolve(mode: &str, targeted_single: bool) -> Self {
+        Self::resolve_with_reply_all(mode, targeted_single, false)
+    }
+
+    fn resolve_with_reply_all(mode: &str, targeted_single: bool, reply_all: bool) -> Self {
         let mode_kind = match mode {
             "standup" => RoomModeKind::Standup,
             "coordinator" => RoomModeKind::Coordinator,
             _ => RoomModeKind::Pipeline,
         };
+        if reply_all {
+            return Self {
+                mode: mode_kind,
+                targeted_single: false,
+                reply_all: true,
+                offers_room_route_tool: false,
+                allow_handoff: false,
+                allow_complete: false,
+                allow_summary: false,
+                allow_ask_owner: false,
+                auto_advance_without_handoff: true,
+                record_handoff_edge: false,
+            };
+        }
         if targeted_single {
             return Self {
                 mode: mode_kind,
                 targeted_single: true,
+                reply_all: false,
                 offers_room_route_tool: false,
                 allow_handoff: false,
                 allow_complete: false,
@@ -195,6 +229,7 @@ impl RoomModePolicy {
             RoomModeKind::Standup => Self {
                 mode: RoomModeKind::Standup,
                 targeted_single: false,
+                reply_all: false,
                 offers_room_route_tool: false,
                 allow_handoff: false,
                 allow_complete: false,
@@ -206,6 +241,7 @@ impl RoomModePolicy {
             RoomModeKind::Coordinator => Self {
                 mode: RoomModeKind::Coordinator,
                 targeted_single: false,
+                reply_all: false,
                 offers_room_route_tool: true,
                 allow_handoff: true,
                 allow_complete: false,
@@ -217,6 +253,7 @@ impl RoomModePolicy {
             RoomModeKind::Pipeline => Self {
                 mode: RoomModeKind::Pipeline,
                 targeted_single: false,
+                reply_all: false,
                 offers_room_route_tool: true,
                 allow_handoff: true,
                 allow_complete: true,
@@ -253,8 +290,11 @@ impl RoomModePolicy {
     }
 
     fn mode_contract(&self, via_routing_tool: bool) -> &'static str {
+        if self.reply_all {
+            return "All active bots in this group room are responding in sequence. Give one concise, role-specific update building on earlier replies without modifying files.";
+        }
         if self.targeted_single {
-            return "You were directly mentioned by the user in this group room. Answer directly and completely in this single turn.";
+            return "You were directly selected by the user in this group room. Answer directly and completely in this single turn.";
         }
         match (self.mode, via_routing_tool) {
             (RoomModeKind::Standup, _) => {
@@ -276,6 +316,20 @@ impl RoomModePolicy {
     }
 }
 
+fn build_room_turn_mcp_toolset_with_reply_all(
+    mode: &str,
+    targeted_single: bool,
+    reply_all: bool,
+    active_members: &[String],
+    bot_id: &str,
+    tool_profile: ToolProfile,
+) -> Option<RoutingToolset> {
+    let policy = RoomModePolicy::resolve_with_reply_all(mode, targeted_single, reply_all);
+    let allow_readonly_lookup = tool_profile == ToolProfile::ReadOnlyExplorer;
+    policy.routing_toolset(active_members, bot_id, allow_readonly_lookup, true)
+}
+
+#[cfg(test)]
 fn build_room_turn_mcp_toolset(
     mode: &str,
     targeted_single: bool,
@@ -283,9 +337,14 @@ fn build_room_turn_mcp_toolset(
     bot_id: &str,
     tool_profile: ToolProfile,
 ) -> Option<RoutingToolset> {
-    let policy = RoomModePolicy::resolve(mode, targeted_single);
-    let allow_readonly_lookup = tool_profile == ToolProfile::ReadOnlyExplorer;
-    policy.routing_toolset(active_members, bot_id, allow_readonly_lookup, true)
+    build_room_turn_mcp_toolset_with_reply_all(
+        mode,
+        targeted_single,
+        false,
+        active_members,
+        bot_id,
+        tool_profile,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -567,10 +626,10 @@ fn mask_non_mention_regions(prompt: &str) -> String {
     String::from_utf8(masked).unwrap_or_else(|_| prompt.to_string())
 }
 
-fn resolve_room_mentioned_bot<'a>(
+fn resolve_room_mentioned_bots<'a>(
     prompt: &str,
     member_bots: &'a [Value],
-) -> Option<(&'a Value, String)> {
+) -> (Vec<&'a Value>, String) {
     let masked = mask_non_mention_regions(prompt);
     let mut candidates: Vec<(&Value, String)> = Vec::new();
     for bot in member_bots
@@ -591,9 +650,17 @@ fn resolve_room_mentioned_bot<'a>(
     }
     candidates.sort_by_key(|(_, name)| std::cmp::Reverse(name.len()));
 
-    for (index, _) in masked.match_indices('@') {
+    let mut matched_bots: Vec<&Value> = Vec::new();
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    let mut cleaned = String::with_capacity(prompt.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel_at) = masked[cursor..].find('@') {
+        let index = cursor + rel_at;
         let before_masked = &masked[..index];
         if before_masked.ends_with(|ch: char| !ch.is_whitespace()) {
+            cleaned.push_str(&prompt[cursor..index + 1]);
+            cursor = index + 1;
             continue;
         }
         let suffix_masked = &masked[index + 1..];
@@ -603,18 +670,50 @@ fn resolve_room_mentioned_bot<'a>(
             let consumed = suffix_masked.len() - after_boundary.len();
             Some((*bot, consumed))
         }) {
-            let before = &prompt[..index];
-            let after = &prompt[index + 1 + consumed_len..];
-            let task = if after.starts_with(char::is_whitespace) {
-                format!("{} {}", before.trim_end(), after.trim_start())
+            let bot_id = bot["botId"].as_str().unwrap_or_default();
+            if !bot_id.is_empty() && seen_ids.insert(bot_id) {
+                matched_bots.push(bot);
+            }
+            let before_chunk = &prompt[cursor..index];
+            let after_end = index + 1 + consumed_len;
+            let after_starts_ws = prompt[after_end..].starts_with(char::is_whitespace);
+            if after_starts_ws {
+                cleaned.push_str(before_chunk.trim_end());
+                if !cleaned.is_empty() && !cleaned.ends_with(char::is_whitespace) {
+                    cleaned.push(' ');
+                }
+                let ws_skip = prompt[after_end..]
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+                cursor = after_end + ws_skip;
             } else {
-                format!("{before}{after}")
-            };
-            let task = task.trim();
-            return Some((bot, if task.is_empty() { prompt } else { task }.to_owned()));
+                cleaned.push_str(before_chunk);
+                cursor = after_end;
+            }
+        } else {
+            cleaned.push_str(&prompt[cursor..index + 1]);
+            cursor = index + 1;
         }
     }
-    None
+    cleaned.push_str(&prompt[cursor..]);
+    let trimmed = cleaned.trim();
+    let task = if trimmed.is_empty() {
+        prompt.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    (matched_bots, task)
+}
+
+#[cfg(test)]
+fn resolve_room_mentioned_bot<'a>(
+    prompt: &str,
+    member_bots: &'a [Value],
+) -> Option<(&'a Value, String)> {
+    let (bots, task) = resolve_room_mentioned_bots(prompt, member_bots);
+    bots.into_iter().next().map(|bot| (bot, task))
 }
 
 fn resolve_handoff_target(
@@ -1099,13 +1198,15 @@ struct RoomCliRunParams<'a> {
     provider: SupportedProvider,
     account_id: Option<&'a str>,
     model: Option<&'a str>,
-    agy_env: Option<&'a BTreeMap<String, String>>,
+    account_env: &'a AccountRuntimeEnv,
     bot_id: &'a str,
     display_name: &'a str,
     prompt: &'a str,
     instructions: &'a TurnInstructions,
     transcript_context: Option<&'a str>,
     tool_profile: ToolProfile,
+    write_mode: BotWriteMode,
+    turn_context: BotTurnContext,
     routing: Option<&'a RoutingToolset>,
     hop_number: usize,
     effective_max_hops: usize,
@@ -1113,6 +1214,8 @@ struct RoomCliRunParams<'a> {
     label: &'a str,
     estop_epoch: i64,
     readonly_mcp_budget: &'a crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
+    attachments: &'a [SavedChatAttachment],
+    extra_readable_dirs: &'a [PathBuf],
 }
 
 async fn persist_room_pass_usage(
@@ -1198,14 +1301,111 @@ async fn halt_room_with_guard(runtime: &RoomRunnerRuntime, room_id: &str, body: 
     }
 }
 
+async fn resolve_room_account_env(
+    runtime: &RoomRunnerRuntime,
+    provider: SupportedProvider,
+    account_id: Option<&str>,
+) -> Result<AccountRuntimeEnv, CliTurnError> {
+    let resolved = crate::bot_chat_runner::resolve_account_runtime_env(
+        &runtime.db,
+        &runtime.data_dir,
+        provider.id(),
+        account_id,
+        None,
+        false,
+    )
+    .await?;
+    let mut env = resolved.env;
+    if provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
+        let home = resolve_user_home_dir(&runtime.data_dir);
+        for (k, v) in
+            resolve_agy_env_for_session(&runtime.db, &runtime.data_dir, &home, account_id).await
+        {
+            env.entry(k).or_insert(v);
+        }
+    }
+    Ok(AccountRuntimeEnv {
+        env,
+        env_remove: resolved.env_remove,
+    })
+}
+
+fn collect_room_extra_readable_dirs(
+    runtime: &RoomRunnerRuntime,
+    room_id: &str,
+    attachments: &[SavedChatAttachment],
+) -> Vec<PathBuf> {
+    let mut dirs = crate::chat_attachments::collect_attachment_parent_dirs(attachments);
+    if let Some(room_dir) =
+        crate::chat_attachments::room_attachments_dir_if_exists(&runtime.data_dir, room_id)
+        && !dirs.contains(&room_dir)
+    {
+        dirs.push(room_dir);
+    }
+    dirs
+}
+
 async fn run_room_cli_pass(
     params: &RoomCliRunParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
-    let account_env = AccountRuntimeEnv {
-        env: params.agy_env.cloned().unwrap_or_default(),
-        env_remove: Vec::new(),
-    };
+    let effective_permission = ResolvedPermission::for_bot_turn(
+        params.tool_profile,
+        params.write_mode,
+        params.turn_context,
+    );
+    let staged_ro_attachments =
+        if effective_permission.policy() == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
+            && (!params.attachments.is_empty() || !params.extra_readable_dirs.is_empty())
+        {
+            let att_clone = params.attachments.to_vec();
+            let dir_clone = params.extra_readable_dirs.to_vec();
+            match tokio::task::spawn_blocking(move || {
+                crate::workspace_isolation::StagedReadOnlyAttachments::stage_for_turn(
+                    &att_clone,
+                    &dir_clone,
+                )
+            })
+            .await
+            {
+                Ok(Ok(staged)) => staged,
+                Ok(Err(err)) => {
+                    return TurnExecutionResult::Failed(BotTurnFailure {
+                        error: CliTurnError::new(
+                            "attachment_staging_failed",
+                            format!("첨부 파일 읽기 전용 격리에 실패했습니다: {err}"),
+                        ),
+                        provider: Some(params.provider.id().to_string()),
+                        model: params.model.map(ToString::to_string),
+                        tokens_used: 0,
+                    });
+                }
+                Err(err) => {
+                    return TurnExecutionResult::Failed(BotTurnFailure {
+                        error: CliTurnError::new(
+                            "attachment_staging_failed",
+                            format!("첨부 파일 읽기 전용 격리 작업이 실패했습니다: {err}"),
+                        ),
+                        provider: Some(params.provider.id().to_string()),
+                        model: params.model.map(ToString::to_string),
+                        tokens_used: 0,
+                    });
+                }
+            }
+        } else {
+            None
+        };
+    let (launch_attachments, launch_extra_dirs): (&[SavedChatAttachment], &[PathBuf]) =
+        if effective_permission.policy()
+            == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
+        {
+            match staged_ro_attachments.as_ref() {
+                Some(staged) => (staged.attachments(), staged.readable_dirs()),
+                None => (&[], &[]),
+            }
+        } else {
+            (params.attachments, params.extra_readable_dirs)
+        };
     let readonly_mcp_session =
         crate::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget(
             Arc::clone(&params.runtime.db),
@@ -1215,22 +1415,28 @@ async fn run_room_cli_pass(
             Some(params.readonly_mcp_budget.clone()),
         )
         .await;
-    let transport = params.provider.launch(&TurnRequest {
-        prompt: params.prompt,
-        resume_token: None,
-        model: params.model,
-        effort: None,
-        instructions: params.instructions,
-        handoff_context: params.transcript_context,
-        permission: ResolvedPermission::for_bot(params.tool_profile),
-        isolation: IsolationScope::Bot,
-        account_env: &account_env,
-        routing: params.routing.cloned(),
-        readonly_mcp: readonly_mcp_session
-            .as_ref()
-            .map(|session| session.attachment.clone()),
-        session_work_items_mcp: None,
-    });
+    let build_transport = |model_override: Option<&str>| {
+        params.provider.launch(&TurnRequest {
+            prompt: params.prompt,
+            resume_token: None,
+            model: model_override,
+            effort: None,
+            instructions: params.instructions,
+            handoff_context: params.transcript_context,
+            permission: effective_permission,
+            isolation: IsolationScope::Bot,
+            account_env: params.account_env,
+            routing: params.routing.cloned(),
+            readonly_mcp: readonly_mcp_session
+                .as_ref()
+                .map(|session| session.attachment.clone()),
+            session_work_items_mcp: None,
+            attachments: launch_attachments,
+            extra_readable_dirs: launch_extra_dirs,
+            cwd: Some(params.cli.cwd.as_path()),
+        })
+    };
+    let transport = build_transport(params.model);
     let is_acp = transport.is_acp();
     let provider_id = params.provider.id();
 
@@ -1257,10 +1463,63 @@ async fn run_room_cli_pass(
 
     let heartbeat_interval = params.runtime.state.progress_heartbeat_interval();
     let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
+    let file_sink = FileEvidenceSink::default();
     let activity_sink: crate::providers::drivers::ActivityLabelSink =
         Arc::new(std::sync::Mutex::new(None));
     let prefix_sha256 = compute_static_prefix_sha256(params.instructions.as_deref());
     let started_at_ms = chrono::Utc::now().timestamp_millis();
+    let _write_lease = if effective_permission.is_workspace_writable() {
+        let lease_outcome =
+            crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+                &params.cli.cwd,
+                Some(cancel_rx),
+                crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
+                || {
+                    emit_room_progress(
+                        params.runtime,
+                        &params.snapshot.room_id,
+                        params.snapshot.active_chain_id.as_deref(),
+                        params.bot_id,
+                        params.display_name,
+                        provider_id,
+                        params.model,
+                        params.hop_number,
+                        params.effective_max_hops,
+                        "waiting_workspace",
+                        "작업 폴더 대기 중…",
+                        CliProgressSignal::PHASE_START,
+                    );
+                },
+            )
+            .await;
+        match lease_outcome {
+            crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
+            crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
+                if let Some(session) = readonly_mcp_session {
+                    session.server.close();
+                }
+                return TurnExecutionResult::Cancelled {
+                    unsettled_tokens: 0,
+                };
+            }
+            crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
+                if let Some(session) = readonly_mcp_session {
+                    session.server.close();
+                }
+                return TurnExecutionResult::Failed(BotTurnFailure {
+                    error: CliTurnError::new(
+                        "workspace_lease_timeout",
+                        "작업 폴더 사용 대기 시간이 초과되었습니다.",
+                    ),
+                    provider: Some(provider_id.to_string()),
+                    model: params.model.map(ToString::to_string),
+                    tokens_used: 0,
+                });
+            }
+        }
+    } else {
+        None
+    };
     let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
     let mut acp_cancel_tx = Some(acp_cancel_tx);
     let pass_outcome = {
@@ -1272,7 +1531,7 @@ async fn run_room_cli_pass(
                 provider_label: provider_id,
                 heartbeat_interval,
                 usage_sink: Some(Arc::clone(&usage_sink)),
-                file_sink: None,
+                file_sink: Some(Arc::clone(&file_sink)),
                 activity_sink: Some(Arc::clone(&activity_sink)),
                 cancel_rx: Some(acp_cancel_rx),
             },
@@ -1322,6 +1581,88 @@ async fn run_room_cli_pass(
             }
             output = &mut cli_fut => RoomPassOutcome::Finished(Box::new(output)),
         }
+    };
+    let mut effective_model_used: Option<String> = params.model.map(ToString::to_string);
+    let pass_outcome = match pass_outcome {
+        RoomPassOutcome::Finished(output)
+            if params.provider == SupportedProvider::Codex
+                && matches!(output.as_ref(), Err(err) if err.code == "unsupported_model") =>
+        {
+            let err_msg = match output.as_ref() {
+                Err(err) => err.message.as_str(),
+                Ok(_) => "",
+            };
+            let cache = params.runtime.state.model_discovery();
+            if let Some(fallback_model) =
+                crate::model_discovery::resolve_codex_unsupported_model_fallback(
+                    cache.as_deref(),
+                    &params.runtime.data_dir,
+                    params.account_id,
+                    params.model,
+                    err_msg,
+                )
+            {
+                let retry_transport = build_transport(Some(fallback_model.as_str()));
+                let (retry_acp_cancel_tx, retry_acp_cancel_rx) = oneshot::channel::<()>();
+                let mut retry_acp_cancel_tx = Some(retry_acp_cancel_tx);
+                let activity_for_retry = Arc::clone(&activity_sink);
+                let mut retry_fut = std::pin::pin!(run_turn(
+                    params.cli,
+                    &retry_transport,
+                    TurnHandles {
+                        provider_label: provider_id,
+                        heartbeat_interval,
+                        usage_sink: Some(Arc::clone(&usage_sink)),
+                        file_sink: Some(Arc::clone(&file_sink)),
+                        activity_sink: Some(Arc::clone(&activity_sink)),
+                        cancel_rx: Some(retry_acp_cancel_rx),
+                    },
+                    |signal| {
+                        let active_label = activity_for_retry.lock().ok().and_then(|g| g.clone());
+                        emit_room_progress(
+                            params.runtime,
+                            &params.snapshot.room_id,
+                            params.snapshot.active_chain_id.as_deref(),
+                            params.bot_id,
+                            params.display_name,
+                            provider_id,
+                            Some(fallback_model.as_str()),
+                            params.hop_number,
+                            params.effective_max_hops,
+                            params.phase,
+                            active_label.as_deref().unwrap_or(params.label),
+                            signal,
+                        );
+                    },
+                ));
+                effective_model_used = Some(fallback_model.clone());
+                tokio::select! {
+                    biased;
+                    _ = &mut *cancel_rx => {
+                        if let Some(tx) = retry_acp_cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        RoomPassOutcome::Cancelled
+                    }
+                    trigger = wait_for_room_stop(
+                        params.runtime,
+                        &params.snapshot.room_id,
+                        params.snapshot.active_chain_id.as_deref(),
+                        params.bot_id,
+                        params.estop_epoch,
+                    ) => {
+                        if let Some(tx) = retry_acp_cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        RoomPassOutcome::Stopped(trigger)
+                    }
+                    retry_out = &mut retry_fut => RoomPassOutcome::Finished(Box::new(retry_out)),
+                }
+            } else {
+                RoomPassOutcome::Finished(output)
+            }
+        }
+        other => other,
     };
     if let Some(session) = readonly_mcp_session {
         session.server.close();
@@ -1375,14 +1716,14 @@ async fn run_room_cli_pass(
                             "모델이 답변을 반환하지 않았습니다.",
                         ),
                         provider: Some(provider_id.to_string()),
-                        model: params.model.map(ToString::to_string),
+                        model: effective_model_used.clone(),
                         tokens_used,
                     })
                 } else {
                     TurnExecutionResult::Succeeded(BotTurnOutput {
                         raw_text: out.parsed.text,
                         provider: provider_id.to_string(),
-                        model: params.model.map(ToString::to_string),
+                        model: effective_model_used.clone(),
                         tool_events: out.parsed.tool_events,
                         routing_call: out.routing_call.map(|call| *call),
                         tokens_used,
@@ -1406,7 +1747,7 @@ async fn run_room_cli_pass(
                 TurnExecutionResult::Failed(BotTurnFailure {
                     error: err,
                     provider: Some(provider_id.to_string()),
-                    model: params.model.map(ToString::to_string),
+                    model: effective_model_used,
                     tokens_used,
                 })
             }
@@ -1414,23 +1755,45 @@ async fn run_room_cli_pass(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_single_room_bot_cli(
-    runtime: &RoomRunnerRuntime,
-    snapshot: &RoomExecutionSnapshot,
-    run_id: &str,
-    bot: &Value,
-    active_members: &[String],
-    bots_by_id: &HashMap<String, Value>,
-    turn_prompt: &str,
-    exclude_message_id: Option<&str>,
+struct RoomBotExecParams<'a> {
+    runtime: &'a RoomRunnerRuntime,
+    snapshot: &'a RoomExecutionSnapshot,
+    run_id: &'a str,
+    bot: &'a Value,
+    active_members: &'a [String],
+    bots_by_id: &'a HashMap<String, Value>,
+    turn_prompt: &'a str,
+    exclude_message_id: Option<&'a str>,
     targeted_single: bool,
+    reply_all: bool,
     hop_number: usize,
     effective_max_hops: usize,
     estop_epoch: i64,
     suppress_bot_deep_drill: bool,
+    attachments: &'a [SavedChatAttachment],
+}
+
+async fn execute_single_room_bot_cli(
+    exec: &RoomBotExecParams<'_>,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
+    let RoomBotExecParams {
+        runtime,
+        snapshot,
+        run_id,
+        bot,
+        active_members,
+        bots_by_id,
+        turn_prompt,
+        exclude_message_id,
+        targeted_single,
+        reply_all,
+        hop_number,
+        effective_max_hops,
+        estop_epoch,
+        suppress_bot_deep_drill,
+        attachments,
+    } = *exec;
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
     if let Err(stop) = check_room_run_allowed(
         runtime,
@@ -1448,27 +1811,18 @@ async fn execute_single_room_bot_cli(
     }
 
     let tool_profile = tool_profile_for_bot(bot);
-    let allow_default_project = tool_profile == ToolProfile::ReadOnlyExplorer;
+    let write_mode = BotWriteMode::from_bot(bot);
     let bot_id_for_db = bot_id.clone();
     let resolved = run_db(&runtime.db, move |db| {
         let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
         let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
-        let project_dir = db.resolve_bot_project_dir(&bot_id_for_db, allow_default_project)?;
         let mut skill_events = Vec::new();
         collect_pinned_skill_events_from_db(db, &bot_id_for_db, &mut skill_events);
-        Ok((
-            provider,
-            model,
-            account_id,
-            instructions,
-            project_dir,
-            skill_events,
-        ))
+        Ok((provider, model, account_id, instructions, skill_events))
     })
     .await;
 
-    let (raw_provider, model, account_id, instructions, project_dir, skill_events) = match resolved
-    {
+    let (raw_provider, raw_model, account_id, instructions, skill_events) = match resolved {
         Ok(tuple) => tuple,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure {
@@ -1486,14 +1840,39 @@ async fn execute_single_room_bot_cli(
             return TurnExecutionResult::Failed(BotTurnFailure {
                 error: CliTurnError::new("unsupported_provider", err.to_string()),
                 provider: Some(raw_provider),
-                model,
+                model: raw_model,
                 tokens_used: 0,
             });
         }
     };
 
-    let cwd = project_dir.as_deref().unwrap_or(runtime.data_dir.as_path());
-    let cli = match ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, cwd) {
+    let model_cache = runtime.state.model_discovery();
+    let model = crate::model_discovery::sanitize_stale_pinned_model(
+        model_cache.as_deref(),
+        &runtime.data_dir,
+        provider.id(),
+        account_id.as_deref(),
+        raw_model,
+    );
+
+    let room_cwd = match crate::workspace_isolation::ensure_room_workspace_dir(
+        &runtime.data_dir,
+        &snapshot.room_id,
+    ) {
+        Ok(dir) => dir,
+        Err(err) => {
+            return TurnExecutionResult::Failed(BotTurnFailure {
+                error: CliTurnError::new(
+                    "room_workspace_unavailable",
+                    format!("그룹 룸 작업 디렉터리를 준비하지 못했습니다: {err}"),
+                ),
+                provider: Some(provider.id().to_string()),
+                model,
+                tokens_used: 0,
+            });
+        }
+    };
+    let cli = match ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd) {
         Ok(cli) => cli,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure {
@@ -1505,20 +1884,20 @@ async fn execute_single_room_bot_cli(
         }
     };
 
-    let agy_env = if provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
-        let home = resolve_user_home_dir(&runtime.data_dir);
-        Some(
-            resolve_agy_env_for_session(
-                &runtime.db,
-                &runtime.data_dir,
-                &home,
-                account_id.as_deref(),
-            )
-            .await,
-        )
-    } else {
-        None
+    let account_env = match resolve_room_account_env(runtime, provider, account_id.as_deref()).await
+    {
+        Ok(env) => env,
+        Err(err) => {
+            return TurnExecutionResult::Failed(BotTurnFailure {
+                error: err,
+                provider: Some(provider.id().to_string()),
+                model,
+                tokens_used: 0,
+            });
+        }
     };
+    let extra_readable_dirs =
+        collect_room_extra_readable_dirs(runtime, &snapshot.room_id, attachments);
 
     let display_name = sanitize_display_name(bot, &bot_id);
     let remaining_hops = effective_max_hops.saturating_sub(hop_number);
@@ -1539,13 +1918,16 @@ async fn execute_single_room_bot_cli(
         exclude_message_id,
         chain_summary.as_deref(),
     );
-    let mode_policy = RoomModePolicy::resolve(&snapshot.mode, targeted_single);
+    let effective_targeted_single = targeted_single && !reply_all;
+    let mode_policy =
+        RoomModePolicy::resolve_with_reply_all(&snapshot.mode, effective_targeted_single, reply_all);
     let allow_readonly_lookup = tool_profile == ToolProfile::ReadOnlyExplorer;
     let uses_mcp = provider.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools;
     let routing = if uses_mcp {
-        build_room_turn_mcp_toolset(
+        build_room_turn_mcp_toolset_with_reply_all(
             &snapshot.mode,
-            targeted_single,
+            effective_targeted_single,
+            reply_all,
             active_members,
             &bot_id,
             tool_profile,
@@ -1560,13 +1942,12 @@ async fn execute_single_room_bot_cli(
         has_mcp && allow_readonly_lookup,
         if uses_mcp { has_mcp } else { true },
     );
-    let shared_instructions =
-        EffectiveInstructions::load(&runtime.data_dir, project_dir.as_deref());
+    let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, None);
     let readonly_mcp_budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
     let room_turn_id = format!("room:{}:{}:hop{}", snapshot.room_id, run_id, hop_number);
     let outcome = async {
         if suppress_bot_deep_drill || !is_deep_drill_bot(bot) {
-            let role_prompt = build_room_role_prompt(&RoomRolePromptParams {
+            let mut role_prompt = build_room_role_prompt(&RoomRolePromptParams {
                 bot,
                 instructions: instructions.as_deref(),
                 shared_instructions: None,
@@ -1576,6 +1957,22 @@ async fn execute_single_room_bot_cli(
                 mode_contract,
                 tools_guidance,
             });
+            let single_perm = ResolvedPermission::for_bot_turn(
+                tool_profile,
+                write_mode,
+                BotTurnContext::Room {
+                    targeted_single: effective_targeted_single,
+                    is_deep_drill: false,
+                },
+            );
+            if single_perm.policy()
+                == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
+            {
+                role_prompt = role_prompt.replace(
+                    "Do not modify files, spawn sub-agents, or request Desktop GUI permissions.",
+                    "You may create or edit files inside your assigned workspace directory only. Do not modify files outside the workspace, spawn sub-agents, or request Desktop GUI permissions.",
+                );
+            }
             let turn_instructions =
                 TurnInstructions::compose(Some(role_prompt), shared_instructions);
             let prompt_with_budget = append_room_hop_budget_notice(turn_prompt, remaining_hops);
@@ -1589,13 +1986,18 @@ async fn execute_single_room_bot_cli(
                     provider,
                     account_id: account_id.as_deref(),
                     model: model.as_deref(),
-                    agy_env: agy_env.as_ref(),
+                    account_env: &account_env,
                     bot_id: &bot_id,
                     display_name: &display_name,
                     prompt: &prompt_with_budget,
                     instructions: &turn_instructions,
                     transcript_context: transcript_context.as_deref(),
                     tool_profile,
+                    write_mode,
+                    turn_context: BotTurnContext::Room {
+                        targeted_single: effective_targeted_single,
+                        is_deep_drill: false,
+                    },
                     routing: routing.as_ref(),
                     hop_number,
                     effective_max_hops,
@@ -1603,6 +2005,8 @@ async fn execute_single_room_bot_cli(
                     label: &label,
                     estop_epoch,
                     readonly_mcp_budget: &readonly_mcp_budget,
+                    attachments,
+                    extra_readable_dirs: &extra_readable_dirs,
                 },
                 cancel_rx,
             )
@@ -1647,13 +2051,15 @@ async fn execute_single_room_bot_cli(
                 provider,
                 account_id: account_id.as_deref(),
                 model: model.as_deref(),
-                agy_env: agy_env.as_ref(),
+                account_env: &account_env,
                 bot_id: &bot_id,
                 display_name: &display_name,
                 prompt: &pass1_prompt,
                 instructions: &pass1_turn_instructions,
                 transcript_context: transcript_context.as_deref(),
                 tool_profile: ToolProfile::NoTools,
+                write_mode,
+                turn_context: BotTurnContext::DeepDrillPass1,
                 routing: None,
                 hop_number,
                 effective_max_hops,
@@ -1661,6 +2067,8 @@ async fn execute_single_room_bot_cli(
                 label: &pass1_label,
                 estop_epoch,
                 readonly_mcp_budget: &readonly_mcp_budget,
+                attachments,
+                extra_readable_dirs: &extra_readable_dirs,
             },
             cancel_rx,
         )
@@ -1730,13 +2138,15 @@ async fn execute_single_room_bot_cli(
                 provider,
                 account_id: account_id.as_deref(),
                 model: model.as_deref(),
-                agy_env: agy_env.as_ref(),
+                account_env: &account_env,
                 bot_id: &bot_id,
                 display_name: &display_name,
                 prompt: &pass2_prompt_with_budget,
                 instructions: &pass2_turn_instructions,
                 transcript_context: transcript_context.as_deref(),
                 tool_profile,
+                write_mode,
+                turn_context: BotTurnContext::DeepDrillPass2,
                 routing: routing.as_ref(),
                 hop_number,
                 effective_max_hops,
@@ -1744,6 +2154,8 @@ async fn execute_single_room_bot_cli(
                 label: &pass2_label,
                 estop_epoch,
                 readonly_mcp_budget: &readonly_mcp_budget,
+                attachments,
+                extra_readable_dirs: &extra_readable_dirs,
             },
             cancel_rx,
         )
@@ -2049,12 +2461,11 @@ async fn run_room_deep_drill_entry_pass1(
     let estop_epoch = params.estop_epoch;
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
     let bot_id_for_db = bot_id.clone();
-    let Ok((raw_provider, model, account_id, instructions, project_dir)) =
+    let Ok((raw_provider, raw_model, account_id, instructions)) =
         run_db(&runtime.db, move |db| {
             let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
             let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
-            let project_dir = db.resolve_bot_project_dir(&bot_id_for_db, false)?;
-            Ok((provider, model, account_id, instructions, project_dir))
+            Ok((provider, model, account_id, instructions))
         })
         .await
     else {
@@ -2069,32 +2480,43 @@ async fn run_room_deep_drill_entry_pass1(
             tokens_used: 0,
         };
     };
-    let cwd = project_dir.as_deref().unwrap_or(runtime.data_dir.as_path());
-    let Ok(cli) = ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, cwd) else {
+    let model_cache = runtime.state.model_discovery();
+    let model = crate::model_discovery::sanitize_stale_pinned_model(
+        model_cache.as_deref(),
+        &runtime.data_dir,
+        provider.id(),
+        account_id.as_deref(),
+        raw_model,
+    );
+    let Ok(room_cwd) = crate::workspace_isolation::ensure_room_workspace_dir(
+        &runtime.data_dir,
+        &snapshot.room_id,
+    ) else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
             tokens_used: 0,
         };
     };
-    let agy_env = if provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
-        let home = resolve_user_home_dir(&runtime.data_dir);
-        Some(
-            resolve_agy_env_for_session(
-                &runtime.db,
-                &runtime.data_dir,
-                &home,
-                account_id.as_deref(),
-            )
-            .await,
-        )
-    } else {
-        None
+    let Ok(cli) = ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd)
+    else {
+        return DeepDrillEntryOutcome::Completed {
+            rewritten_prompt: None,
+            tokens_used: 0,
+        };
     };
+    let Ok(account_env) =
+        resolve_room_account_env(runtime, provider, account_id.as_deref()).await
+    else {
+        return DeepDrillEntryOutcome::Completed {
+            rewritten_prompt: None,
+            tokens_used: 0,
+        };
+    };
+    let extra_readable_dirs = collect_room_extra_readable_dirs(runtime, &snapshot.room_id, &[]);
     let display_name = sanitize_display_name(bot, &bot_id);
     let role = bot["role"].as_str().unwrap_or("assistant");
     let identity = build_bot_identity_prompt(&display_name, role);
-    let shared_instructions =
-        EffectiveInstructions::load(&runtime.data_dir, project_dir.as_deref());
+    let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, None);
     let pass1_instructions = instructions
         .as_deref()
         .map(str::trim)
@@ -2119,13 +2541,15 @@ async fn run_room_deep_drill_entry_pass1(
             provider,
             account_id: account_id.as_deref(),
             model: model.as_deref(),
-            agy_env: agy_env.as_ref(),
+            account_env: &account_env,
             bot_id: &bot_id,
             display_name: &display_name,
             prompt: &pass1_prompt,
             instructions: &pass1_turn_instructions,
             transcript_context: None,
             tool_profile: ToolProfile::NoTools,
+            write_mode: BotWriteMode::ReadOnly,
+            turn_context: BotTurnContext::DeepDrillPass1,
             routing: None,
             hop_number: 1,
             effective_max_hops,
@@ -2133,6 +2557,8 @@ async fn run_room_deep_drill_entry_pass1(
             label: &pass1_label,
             estop_epoch,
             readonly_mcp_budget: &readonly_mcp_budget,
+            attachments: &[],
+            extra_readable_dirs: &extra_readable_dirs,
         },
         cancel_rx,
     )
@@ -2208,23 +2634,69 @@ async fn execute_room_chain(
         return;
     }
 
-    let mention_hit = resolve_room_mentioned_bot(&req.trigger_content, &active_bots);
-    let (mut targeted_single, mut current_bot_id, mut initial_task_prompt) = match mention_hit {
-        Some((bot, cleaned_task)) => {
-            let target_id = bot["botId"].as_str().unwrap_or_default().to_string();
-            (true, target_id, cleaned_task)
+    let (
+        mut targeted_single,
+        mut sequential_targets,
+        mut current_bot_id,
+        mut initial_task_prompt,
+    ): (bool, Option<Vec<String>>, String, String) = match &req.reply_target {
+        RoomReplyTarget::Bot(target_id) => {
+            if !active_members.iter().any(|id| id == target_id) {
+                return;
+            }
+            (
+                true,
+                None,
+                target_id.clone(),
+                req.trigger_content.clone(),
+            )
         }
-        None => {
-            let Some(first_bot) = pick_initial_bot(&initial_snapshot, &active_members, req) else {
+        RoomReplyTarget::All => {
+            let Some(first_bot) = active_members.first().cloned() else {
                 return;
             };
-            (false, first_bot, req.trigger_content.clone())
+            (
+                false,
+                Some(active_members.clone()),
+                first_bot,
+                req.trigger_content.clone(),
+            )
+        }
+        RoomReplyTarget::Auto => {
+            let (mentioned_bots, cleaned_task) =
+                resolve_room_mentioned_bots(&req.trigger_content, &active_bots);
+            if mentioned_bots.len() == 1 {
+                let target_id = mentioned_bots[0]["botId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                (true, None, target_id, cleaned_task)
+            } else if mentioned_bots.len() >= 2 {
+                let subset: Vec<String> = mentioned_bots
+                    .iter()
+                    .filter_map(|b| b["botId"].as_str().map(ToString::to_string))
+                    .collect();
+                let Some(first_bot) = subset.first().cloned() else {
+                    return;
+                };
+                (false, Some(subset), first_bot, cleaned_task)
+            } else {
+                let Some(first_bot) = pick_initial_bot(&initial_snapshot, &active_members, req)
+                else {
+                    return;
+                };
+                (false, None, first_bot, req.trigger_content.clone())
+            }
         }
     };
 
-    let effective_max_hops = usize::try_from(initial_snapshot.max_hops)
-        .unwrap_or(MAX_EXECUTION_HOPS)
-        .clamp(1, MAX_EXECUTION_HOPS);
+    let mut effective_max_hops = if let Some(ref seq) = sequential_targets {
+        seq.len().max(1)
+    } else {
+        usize::try_from(initial_snapshot.max_hops)
+            .unwrap_or(MAX_EXECUTION_HOPS)
+            .clamp(1, MAX_EXECUTION_HOPS)
+    };
     let mut chain_deep_drill_used = false;
     if req.deep_drill
         && !initial_task_prompt.trim().is_empty()
@@ -2561,20 +3033,25 @@ async fn execute_room_chain(
             chain_deep_drill_used = true;
         }
 
+        let turn_started = std::time::Instant::now();
         match execute_single_room_bot_cli(
-            runtime,
-            &snapshot,
-            run_id,
-            bot_record,
-            &active_members,
-            &bots_by_id,
-            &turn_prompt,
-            exclude_msg_id,
-            targeted_single,
-            hop_number,
-            effective_max_hops,
-            estop_epoch,
-            suppress_bot_deep_drill,
+            &RoomBotExecParams {
+                runtime,
+                snapshot: &snapshot,
+                run_id,
+                bot: bot_record,
+                active_members: &active_members,
+                bots_by_id: &bots_by_id,
+                turn_prompt: &turn_prompt,
+                exclude_message_id: exclude_msg_id,
+                targeted_single,
+                reply_all: sequential_targets.is_some(),
+                hop_number,
+                effective_max_hops,
+                estop_epoch,
+                suppress_bot_deep_drill,
+                attachments: &req.attachments,
+            },
             cancel_rx,
         )
         .await
@@ -2662,9 +3139,13 @@ async fn execute_room_chain(
                 let sanitized = sanitize_room_cli_failure(&cli_err.message);
                 let settled_via_pass = pass_guard.settle_now(tokens_used).await;
                 let commit_tokens_delta = if settled_via_pass { 0 } else { tokens_used };
+                let elapsed_ms =
+                    i64::try_from(turn_started.elapsed().as_millis()).unwrap_or(i64::MAX);
                 let commit = RoomBotTurnCommit {
                     room_id: req.room_id.clone(),
                     expected_chain_id: expected_chain_id.clone(),
+                    expected_turn_seq: None,
+                    expected_turn_progress: Some((snapshot.hops, snapshot.standup_next_index)),
                     bot_id: current_bot_id.clone(),
                     content: format!("실행 실패 · {sanitized}"),
                     provider,
@@ -2673,17 +3154,14 @@ async fn execute_room_chain(
                     status: "failed".to_string(),
                     tool_events: Vec::new(),
                     tokens_used: commit_tokens_delta,
+                    duration_ms: Some(elapsed_ms),
                     action_proposal: None,
                     next: RoomTurnNext::Failed,
                 };
-                if let Err(err) =
-                    run_db(&runtime.db, move |db| db.commit_p4_room_bot_turn(&commit)).await
+                if commit_room_bot_turn_with_recovery(runtime, &commit)
+                    .await
+                    .is_some()
                 {
-                    eprintln!(
-                        "room_runner failed-turn commit failed for {}: {err}",
-                        req.room_id
-                    );
-                } else {
                     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                 }
                 return;
@@ -2717,12 +3195,14 @@ async fn execute_room_chain(
                     .as_ref()
                     .and_then(proposal_spec_to_db_insert);
 
+                let transition_members = sequential_targets.as_deref().unwrap_or(&active_members);
                 let next = decide_next_transition(&TransitionContext {
                     snapshot: &snapshot,
-                    active_members: &active_members,
+                    active_members: transition_members,
                     bots_by_id: &bots_by_id,
                     current_bot_id: &current_bot_id,
                     targeted_single,
+                    reply_all: sequential_targets.is_some(),
                     parsed: &parsed,
                     brief_text: &brief_text,
                     turns_executed,
@@ -2731,9 +3211,13 @@ async fn execute_room_chain(
 
                 let settled_via_pass = pass_guard.settle_now(tokens_used).await;
                 let commit_tokens_delta = if settled_via_pass { 0 } else { tokens_used };
+                let elapsed_ms =
+                    i64::try_from(turn_started.elapsed().as_millis()).unwrap_or(i64::MAX);
                 let commit = RoomBotTurnCommit {
                     room_id: req.room_id.clone(),
                     expected_chain_id: expected_chain_id.clone(),
+                    expected_turn_seq: None,
+                    expected_turn_progress: Some((snapshot.hops, snapshot.standup_next_index)),
                     bot_id: current_bot_id.clone(),
                     content: safe_content,
                     provider: Some(provider),
@@ -2742,16 +3226,13 @@ async fn execute_room_chain(
                     status: "done".to_string(),
                     tool_events,
                     tokens_used: commit_tokens_delta,
+                    duration_ms: Some(elapsed_ms),
                     action_proposal,
                     next,
                 };
-                let outcome = match run_db(&runtime.db, move |db| {
-                    db.commit_p4_room_bot_turn(&commit)
-                })
-                .await
-                {
-                    Ok(outcome) => outcome,
-                    Err(_) => return,
+                let Some(outcome) = commit_room_bot_turn_with_recovery(runtime, &commit).await
+                else {
+                    return;
                 };
                 if expected_chain_id.is_none() {
                     expected_chain_id = outcome.room["activeChainId"]
@@ -2781,15 +3262,18 @@ async fn execute_room_chain(
                     Some(next_id) => current_bot_id = next_id,
                     None => {
                         if outcome.room["state"].as_str() == Some("COMPLETED")
-                            && let Some((steered_msg_id, steered_content)) =
-                                latest_unhandled_steer_after_seq(
-                                    outcome.room["messages"]
-                                        .as_array()
-                                        .map(Vec::as_slice)
-                                        .unwrap_or(&[]),
-                                    expected_chain_id.as_deref(),
-                                    pre_turn_max_seq,
-                                )
+                            && let Some((
+                                steered_msg_id,
+                                steered_content,
+                                steered_reply_target_val,
+                            )) = latest_unhandled_steer_after_seq(
+                                outcome.room["messages"]
+                                    .as_array()
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]),
+                                expected_chain_id.as_deref(),
+                                pre_turn_max_seq,
+                            )
                         {
                             let rid_reopen = req.room_id.clone();
                             let prev_chain = expected_chain_id.clone();
@@ -2805,26 +3289,79 @@ async fn execute_room_chain(
                                     sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                                     expected_chain_id =
                                         reopened["activeChainId"].as_str().map(ToString::to_string);
+                                    let steered_reply_target = parse_persisted_reply_target(
+                                        steered_reply_target_val.as_ref(),
+                                    );
                                     trigger_message_id = Some(steered_msg_id);
-                                    if let Some((bot, cleaned_task)) =
-                                        resolve_room_mentioned_bot(&steered_content, &active_bots)
-                                    {
-                                        targeted_single = true;
-                                        current_bot_id =
-                                            bot["botId"].as_str().unwrap_or_default().to_string();
-                                        initial_task_prompt = cleaned_task;
-                                    } else {
-                                        targeted_single = false;
-                                        current_bot_id = if snapshot.mode == "coordinator"
-                                            && let Some(coord) =
-                                                snapshot.coordinator_bot_id.as_deref()
-                                            && active_members.iter().any(|id| id == coord)
+                                    match steered_reply_target {
+                                        RoomReplyTarget::Bot(target_id)
+                                            if active_members.iter().any(|id| id == &target_id) =>
                                         {
-                                            coord.to_string()
-                                        } else {
-                                            active_members[0].clone()
-                                        };
-                                        initial_task_prompt = steered_content;
+                                            targeted_single = true;
+                                            sequential_targets = None;
+                                            current_bot_id = target_id;
+                                            initial_task_prompt = steered_content;
+                                            effective_max_hops =
+                                                usize::try_from(initial_snapshot.max_hops)
+                                                    .unwrap_or(MAX_EXECUTION_HOPS)
+                                                    .clamp(1, MAX_EXECUTION_HOPS);
+                                        }
+                                        RoomReplyTarget::All => {
+                                            targeted_single = false;
+                                            sequential_targets = Some(active_members.clone());
+                                            current_bot_id = active_members[0].clone();
+                                            initial_task_prompt = steered_content;
+                                            effective_max_hops = active_members.len().max(1);
+                                        }
+                                        _ => {
+                                            let (mentioned_bots, cleaned_task) =
+                                                resolve_room_mentioned_bots(
+                                                    &steered_content,
+                                                    &active_bots,
+                                                );
+                                            if mentioned_bots.len() == 1 {
+                                                targeted_single = true;
+                                                sequential_targets = None;
+                                                current_bot_id = mentioned_bots[0]["botId"]
+                                                    .as_str()
+                                                    .unwrap_or_default()
+                                                    .to_string();
+                                                initial_task_prompt = cleaned_task;
+                                                effective_max_hops =
+                                                    usize::try_from(initial_snapshot.max_hops)
+                                                        .unwrap_or(MAX_EXECUTION_HOPS)
+                                                        .clamp(1, MAX_EXECUTION_HOPS);
+                                            } else if mentioned_bots.len() >= 2 {
+                                                let subset: Vec<String> = mentioned_bots
+                                                    .iter()
+                                                    .filter_map(|b| {
+                                                        b["botId"].as_str().map(ToString::to_string)
+                                                    })
+                                                    .collect();
+                                                targeted_single = false;
+                                                current_bot_id = subset[0].clone();
+                                                effective_max_hops = subset.len().max(1);
+                                                sequential_targets = Some(subset);
+                                                initial_task_prompt = cleaned_task;
+                                            } else {
+                                                targeted_single = false;
+                                                sequential_targets = None;
+                                                current_bot_id = if snapshot.mode == "coordinator"
+                                                    && let Some(coord) =
+                                                        snapshot.coordinator_bot_id.as_deref()
+                                                    && active_members.iter().any(|id| id == coord)
+                                                {
+                                                    coord.to_string()
+                                                } else {
+                                                    active_members[0].clone()
+                                                };
+                                                initial_task_prompt = steered_content;
+                                                effective_max_hops =
+                                                    usize::try_from(initial_snapshot.max_hops)
+                                                        .unwrap_or(MAX_EXECUTION_HOPS)
+                                                        .clamp(1, MAX_EXECUTION_HOPS);
+                                            }
+                                        }
                                     }
                                     turns_executed = 0;
                                     local_visits.clear();
@@ -2853,11 +3390,74 @@ async fn execute_room_chain(
     }
 }
 
+async fn commit_room_bot_turn_with_recovery(
+    runtime: &RoomRunnerRuntime,
+    commit: &RoomBotTurnCommit,
+) -> Option<af_desk_db::rooms::RoomBotTurnOutcome> {
+    let retry_delays_ms = [50u64, 150u64];
+    for attempt in 0..=retry_delays_ms.len() {
+        let cloned = commit.clone();
+        match run_db(&runtime.db, move |db| db.commit_p4_room_bot_turn(&cloned)).await {
+            Ok(outcome) => return Some(outcome),
+            Err(DbError::Conflict {
+                code: "room_chain_superseded" | "room_not_active" | "turn_seq_conflict",
+                ..
+            }) => {
+                return None;
+            }
+            Err(err) => {
+                if attempt < retry_delays_ms.len() {
+                    tokio::time::sleep(Duration::from_millis(retry_delays_ms[attempt])).await;
+                    continue;
+                }
+                eprintln!(
+                    "room_runner commit_p4_room_bot_turn failed after retries for {}: {err}",
+                    commit.room_id
+                );
+                let rid = commit.room_id.clone();
+                let cid = commit.expected_chain_id.clone();
+                let notice = "실행 실패 · 응답 저장 중 오류가 발생해 대화를 대기 상태로 복구했습니다.";
+                if let Ok(true) = run_db(&runtime.db, move |db| {
+                    db.recover_p4_room_to_idle_on_commit_failure(&rid, cid.as_deref(), notice)
+                })
+                .await
+                {
+                    sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn parse_persisted_reply_target(val: Option<&Value>) -> RoomReplyTarget {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return RoomReplyTarget::Auto;
+    };
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    match mode {
+        "all" => RoomReplyTarget::All,
+        "bot" => obj
+            .get("botId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|id| RoomReplyTarget::Bot(id.to_string()))
+            .unwrap_or(RoomReplyTarget::Auto),
+        _ => RoomReplyTarget::Auto,
+    }
+}
+
 fn latest_unhandled_steer_after_seq(
     messages: &[Value],
     chain_id: Option<&str>,
     pre_turn_max_seq: i64,
-) -> Option<(String, String)> {
+) -> Option<(String, String, Option<Value>)> {
     let cid = chain_id?;
     let msg = messages.iter().rev().find(|msg| {
         msg["senderRole"].as_str() == Some("user")
@@ -2871,7 +3471,8 @@ fn latest_unhandled_steer_after_seq(
         return None;
     }
     let msg_id = msg["messageId"].as_str().unwrap_or_default().to_string();
-    Some((msg_id, content.to_string()))
+    let reply_target = msg.get("replyTarget").cloned().filter(|v| !v.is_null());
+    Some((msg_id, content.to_string(), reply_target))
 }
 
 fn latest_owner_steer_message<'a>(
@@ -2910,6 +3511,7 @@ struct TransitionContext<'a> {
     bots_by_id: &'a HashMap<String, Value>,
     current_bot_id: &'a str,
     targeted_single: bool,
+    reply_all: bool,
     parsed: &'a ParsedRoomResponse,
     brief_text: &'a str,
     turns_executed: usize,
@@ -2917,7 +3519,8 @@ struct TransitionContext<'a> {
 }
 
 fn decide_next_transition(ctx: &TransitionContext<'_>) -> RoomTurnNext {
-    let policy = RoomModePolicy::resolve(&ctx.snapshot.mode, ctx.targeted_single);
+    let policy =
+        RoomModePolicy::resolve_with_reply_all(&ctx.snapshot.mode, ctx.targeted_single, ctx.reply_all);
     if policy.targeted_single {
         return RoomTurnNext::Completed;
     }
@@ -3409,6 +4012,7 @@ mod tests {
             cwd: dir.clone(),
         };
         let budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+        let account_env = AccountRuntimeEnv::default();
         let params = RoomCliRunParams {
             runtime: &runtime,
             snapshot: &snapshot,
@@ -3417,13 +4021,18 @@ mod tests {
             provider: SupportedProvider::Claude,
             account_id: Some("acct-1"),
             model: Some("claude-sonnet-5-5"),
-            agy_env: None,
+            account_env: &account_env,
             bot_id: "bot-a",
             display_name: "Alpha",
             prompt: "Review proposal",
             instructions: &turn_instructions,
             transcript_context: None,
             tool_profile: ToolProfile::NoTools,
+            write_mode: BotWriteMode::ReadOnly,
+            turn_context: BotTurnContext::Room {
+                targeted_single: false,
+                is_deep_drill: false,
+            },
             routing: None,
             hop_number: 1,
             effective_max_hops: 6,
@@ -3431,6 +4040,8 @@ mod tests {
             label: "Alpha",
             estop_epoch: 0,
             readonly_mcp_budget: &budget,
+            attachments: &[],
+            extra_readable_dirs: &[],
         };
         let before_ms = chrono::Utc::now().timestamp_millis();
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -3558,6 +4169,7 @@ mod tests {
                         bots_by_id: &bots_by_id,
                         current_bot_id: "bot-a",
                         targeted_single,
+                        reply_all: false,
                         parsed: &plain,
                         brief_text: "Plain reply",
                         turns_executed: 0,
@@ -3589,6 +4201,7 @@ mod tests {
                         bots_by_id: &bots_by_id,
                         current_bot_id: "bot-a",
                         targeted_single,
+                        reply_all: false,
                         parsed: &early_complete,
                         brief_text: "Early done",
                         turns_executed: 0,
@@ -3617,6 +4230,7 @@ mod tests {
                         bots_by_id: &bots_by_id,
                         current_bot_id: "bot-a",
                         targeted_single,
+                        reply_all: false,
                         parsed: &handoff,
                         brief_text: "Check C",
                         turns_executed: 0,
@@ -3669,7 +4283,9 @@ mod tests {
             trigger_message_id: None,
             trigger_content: "전체 논의 시작".to_string(),
             explicit_target_bot_id: None,
+            reply_target: RoomReplyTarget::Auto,
             deep_drill: false,
+            attachments: Vec::new(),
         };
         assert_eq!(
             pick_initial_bot(&standup_snap, &members, &req).as_deref(),
@@ -3987,5 +4603,171 @@ mod tests {
                 .active_chain_tokens_used,
             400
         );
+    }
+
+    #[test]
+    fn reply_all_policy_walks_all_members_sequentially_in_readonly_mode() {
+        let members = vec![
+            "bot-a".to_string(),
+            "bot-b".to_string(),
+            "bot-c".to_string(),
+        ];
+        let bots_by_id: HashMap<String, Value> = members
+            .iter()
+            .map(|id| (id.clone(), json!({ "botId": id, "displayName": id })))
+            .collect();
+        let snap = RoomExecutionSnapshot {
+            room_id: "room-all".to_string(),
+            name: "Coordinator Room".to_string(),
+            mode: "coordinator".to_string(),
+            coordinator_bot_id: Some("bot-a".to_string()),
+            state: "TURN_ACTIVE".to_string(),
+            turn_owner: Some("bot-a".to_string()),
+            turn_seq: 1,
+            hops: 0,
+            max_hops: 2,
+            standup_next_index: 0,
+            pending_pipeline_index: 0,
+            active_chain_id: Some("chain-all".to_string()),
+            active_chain_tokens_used: 0,
+            active_chain_token_budget: 50_000,
+            members: members.clone(),
+            messages: Vec::new(),
+            chain_visits: BTreeMap::new(),
+        };
+
+        let policy = RoomModePolicy::resolve_with_reply_all("coordinator", true, true);
+        assert!(policy.reply_all);
+        assert!(!policy.targeted_single);
+        assert!(!policy.offers_room_route_tool);
+        assert!(policy.auto_advance_without_handoff);
+        assert!(!policy.record_handoff_edge);
+        assert_eq!(
+            build_room_turn_mcp_toolset_with_reply_all(
+                "coordinator",
+                false,
+                true,
+                &members,
+                "bot-a",
+                ToolProfile::ReadOnlyExplorer,
+            ),
+            None
+        );
+
+        let ignored_controls = ParsedRoomResponse {
+            content: "Reply".to_string(),
+            handoff_summary: None,
+            handoff_to: Some("bot-c".to_string()),
+            handoff_brief: Some("skip b".to_string()),
+            control: Some(RoomControlAction::Complete),
+            action_proposal: None,
+        };
+        let step1 = decide_next_transition(&TransitionContext {
+            snapshot: &snap,
+            active_members: &members,
+            bots_by_id: &bots_by_id,
+            current_bot_id: "bot-a",
+            targeted_single: false,
+            reply_all: true,
+            parsed: &ignored_controls,
+            brief_text: "Reply",
+            turns_executed: 0,
+            effective_max_hops: members.len(),
+        });
+        assert!(matches!(
+            step1,
+            RoomTurnNext::NextBot { ref bot_id, record_handoff: false, .. } if bot_id == "bot-b"
+        ));
+
+        let step2 = decide_next_transition(&TransitionContext {
+            snapshot: &snap,
+            active_members: &members,
+            bots_by_id: &bots_by_id,
+            current_bot_id: "bot-b",
+            targeted_single: false,
+            reply_all: true,
+            parsed: &ignored_controls,
+            brief_text: "Reply",
+            turns_executed: 1,
+            effective_max_hops: members.len(),
+        });
+        assert!(matches!(
+            step2,
+            RoomTurnNext::NextBot { ref bot_id, record_handoff: false, .. } if bot_id == "bot-c"
+        ));
+
+        let step3 = decide_next_transition(&TransitionContext {
+            snapshot: &snap,
+            active_members: &members,
+            bots_by_id: &bots_by_id,
+            current_bot_id: "bot-c",
+            targeted_single: false,
+            reply_all: true,
+            parsed: &ignored_controls,
+            brief_text: "Reply",
+            turns_executed: 2,
+            effective_max_hops: members.len(),
+        });
+        assert!(matches!(step3, RoomTurnNext::Completed));
+    }
+
+    #[test]
+    fn resolve_room_mentioned_bots_collects_distinct_active_bots_in_mention_order() {
+        let bots = vec![
+            json!({ "botId": "bot-alpha", "state": "active", "slug": "alpha", "displayName": "알파" }),
+            json!({ "botId": "bot-beta", "state": "active", "slug": "beta", "displayName": "베타" }),
+            json!({ "botId": "bot-gamma", "state": "active", "slug": "gamma", "displayName": "감마" }),
+        ];
+
+        let (matched, task) =
+            resolve_room_mentioned_bots("@beta @alpha @beta 보안 검토해줘", &bots);
+        let ids: Vec<&str> = matched
+            .iter()
+            .filter_map(|b| b["botId"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["bot-beta", "bot-alpha"]);
+        assert_eq!(task, "보안 검토해줘");
+
+        let (single, single_task) = resolve_room_mentioned_bots("@gamma 단독 작업", &bots);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0]["botId"], "bot-gamma");
+        assert_eq!(single_task, "단독 작업");
+
+        let (ignored, _) = resolve_room_mentioned_bots("`@beta` `https://x/@alpha` 텍스트", &bots);
+        assert!(ignored.is_empty());
+    }
+
+    #[test]
+    fn latest_unhandled_steer_preserves_persisted_reply_target() {
+        let msgs = vec![
+            json!({
+                "messageId": "m-1",
+                "senderRole": "user",
+                "chainId": "c-1",
+                "seqOrder": 1,
+                "content": "초기 질문",
+            }),
+            json!({
+                "messageId": "m-2",
+                "senderRole": "user",
+                "chainId": "c-1",
+                "seqOrder": 2,
+                "content": "@beta 참고해서 모두 답변해줘",
+                "replyTarget": { "mode": "all" },
+            }),
+        ];
+        let found = latest_unhandled_steer_after_seq(&msgs, Some("c-1"), 1)
+            .expect("steered message should be detected");
+        assert_eq!(found.0, "m-2");
+        assert_eq!(found.1, "@beta 참고해서 모두 답변해줘");
+        assert_eq!(
+            parse_persisted_reply_target(found.2.as_ref()),
+            RoomReplyTarget::All
+        );
+        assert_eq!(
+            parse_persisted_reply_target(Some(&json!({ "mode": "bot", "botId": "bot-beta" }))),
+            RoomReplyTarget::Bot("bot-beta".to_string())
+        );
+        assert_eq!(parse_persisted_reply_target(None), RoomReplyTarget::Auto);
     }
 }

@@ -29,6 +29,25 @@ struct UnifiedComposerModelConfig {
     }
 }
 
+struct UnifiedComposerReplyTargetConfig {
+    let selection: RoomReplyTarget
+    let candidates: [RoomMentionParser.MentionCandidate]
+    let isDisabled: Bool
+    let onSelect: (RoomReplyTarget) -> Void
+
+    init(
+        selection: RoomReplyTarget,
+        candidates: [RoomMentionParser.MentionCandidate],
+        isDisabled: Bool = false,
+        onSelect: @escaping (RoomReplyTarget) -> Void
+    ) {
+        self.selection = selection
+        self.candidates = candidates
+        self.isDisabled = isDisabled
+        self.onSelect = onSelect
+    }
+}
+
 struct UnifiedChatComposer: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
@@ -50,6 +69,8 @@ struct UnifiedChatComposer: View {
     let attachments: Binding<[ChatAttachmentDraft]>?
     let onAttachmentError: ((String) -> Void)?
     let modelConfig: UnifiedComposerModelConfig?
+    let replyTargetConfig: UnifiedComposerReplyTargetConfig?
+    let footerLabel: String?
     let textFieldIdentifier: String
     let sendButtonIdentifier: String
     let voiceButtonIdentifier: String
@@ -67,6 +88,8 @@ struct UnifiedChatComposer: View {
         attachments: Binding<[ChatAttachmentDraft]>? = nil,
         onAttachmentError: ((String) -> Void)? = nil,
         modelConfig: UnifiedComposerModelConfig? = nil,
+        replyTargetConfig: UnifiedComposerReplyTargetConfig? = nil,
+        footerLabel: String? = nil,
         textFieldIdentifier: String = "composer-field",
         sendButtonIdentifier: String = "composer-send",
         voiceButtonIdentifier: String = "composer-voice-mic",
@@ -83,6 +106,8 @@ struct UnifiedChatComposer: View {
         self.attachments = attachments
         self.onAttachmentError = onAttachmentError
         self.modelConfig = modelConfig
+        self.replyTargetConfig = replyTargetConfig
+        self.footerLabel = footerLabel
         self.textFieldIdentifier = textFieldIdentifier
         self.sendButtonIdentifier = sendButtonIdentifier
         self.voiceButtonIdentifier = voiceButtonIdentifier
@@ -220,6 +245,74 @@ struct UnifiedChatComposer: View {
                         }
                         .accessibilityLabel(attachments != nil ? "첨부 및 빠른 작업" : "빠른 작업 메뉴")
                         .accessibilityIdentifier(attachments != nil ? "composer-plus" : "home-composer-plus")
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
+                    }
+
+                    if let replyTargetConfig {
+                        Menu {
+                            Button {
+                                replyTargetConfig.onSelect(.auto)
+                            } label: {
+                                if replyTargetConfig.selection == .auto {
+                                    Label("자동 (기본)", systemImage: "checkmark")
+                                } else {
+                                    Text("자동 (기본)")
+                                }
+                            }
+                            Button {
+                                replyTargetConfig.onSelect(.all)
+                            } label: {
+                                if replyTargetConfig.selection == .all {
+                                    Label("모든 봇", systemImage: "checkmark")
+                                } else {
+                                    Text("모든 봇")
+                                }
+                            }
+                            if !replyTargetConfig.candidates.isEmpty {
+                                Divider()
+                                ForEach(replyTargetConfig.candidates) { candidate in
+                                    let candidateTarget = RoomReplyTarget.bot(
+                                        botId: candidate.botId,
+                                        displayName: candidate.displayName
+                                    )
+                                    Button {
+                                        replyTargetConfig.onSelect(candidateTarget)
+                                    } label: {
+                                        if replyTargetConfig.selection == candidateTarget {
+                                            Label(candidate.displayName, systemImage: "checkmark")
+                                        } else {
+                                            Text(candidate.displayName)
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            let isExplicit = replyTargetConfig.selection != .auto
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Text(replyTargetConfig.selection.labelKo)
+                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                    .foregroundStyle(isExplicit ? palette.fg : palette.fg2)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Image(systemName: "chevron.down")
+                                    .font(AgentFlowFont.xxxs.weight(.semibold))
+                                    .foregroundStyle(palette.fg3)
+                                    .fixedSize()
+                            }
+                            .padding(.horizontal, AgentFlowSpace.u2 + 2)
+                            .frame(minHeight: 34)
+                            .background(Capsule(style: .continuous).fill(chipFill))
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(isExplicit ? palette.fg3 : palette.line, lineWidth: 1)
+                            )
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
+                        }
+                        .composerDisabled(replyTargetConfig.isDisabled)
+                        .accessibilityLabel(replyTargetConfig.selection.labelKo)
+                        .accessibilityIdentifier("room-reply-target-menu")
                     }
 
                     if let modelConfig {
@@ -281,6 +374,8 @@ struct UnifiedChatComposer: View {
                         .accessibilityLabel("보내기")
                         .accessibilityIdentifier(sendButtonIdentifier)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u3)
@@ -291,6 +386,25 @@ struct UnifiedChatComposer: View {
             )
             .overlay(TopHighlightOverlay(cornerRadius: 24, color: palette.hl))
             .overlay(shape.strokeBorder(palette.line2, lineWidth: 1))
+
+            if let cleanFooter = footerLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanFooter.isEmpty {
+                HStack(spacing: AgentFlowSpace.u1) {
+                    Image(systemName: "folder")
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg4)
+                        .fixedSize()
+                    Text(cleanFooter)
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, AgentFlowSpace.u2)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("작업 폴더 \(cleanFooter)")
+                .accessibilityIdentifier("room-workspace-footer")
+            }
         }
         .padding(.horizontal, AgentFlowSpace.u4)
         .padding(.top, AgentFlowSpace.u1)

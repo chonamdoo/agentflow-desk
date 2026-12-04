@@ -76,6 +76,7 @@ data class BotDto(
     val executionMode: String? = null,
     val provider: String? = null,
     val model: String? = null,
+    val writeMode: String? = null,
 )
 
 @Serializable
@@ -514,6 +515,8 @@ data class RoomMessageDto(
     val status: String? = null,
     val createdAt: Long? = null,
     val contentRevision: Long? = null,
+    val durationMs: Long? = null,
+    val elapsedMs: Long? = null,
     @Serializable(with = BotToolEventListSerializer::class)
     val toolEvents: List<BotToolEventDto> = emptyList(),
     @Serializable(with = BotToolEventListSerializer::class)
@@ -552,12 +555,24 @@ data class RoomDto(
     val qaRequests: List<JsonElement> = emptyList(),
     val handoffs: List<JsonElement> = emptyList(),
     val ownerCards: List<JsonElement> = emptyList(),
+    val workspacePath: String? = null,
+    val workspaceLabel: String? = null,
 )
 
 @Serializable
 data class RoomsResponseDto(
     val rooms: List<RoomDto> = emptyList(),
     val items: List<RoomDto> = emptyList(),
+)
+
+@Serializable
+data class RoomMessagesPageResponseDto(
+    val roomId: String = "",
+    val messages: List<RoomMessageDto> = emptyList(),
+    val items: List<RoomMessageDto> = emptyList(),
+    val hasMore: Boolean = false,
+    val nextBeforeSeq: JsonElement? = null,
+    val totalCount: Int? = null,
 )
 
 @Serializable
@@ -584,6 +599,12 @@ data class PatchRoomRequestDto(
 )
 
 @Serializable
+data class RoomReplyTargetDto(
+    val mode: String,
+    val botId: String? = null,
+)
+
+@Serializable
 data class SendRoomMessageRequestDto(
     val content: String,
     val turnSeq: Int? = null,
@@ -591,6 +612,7 @@ data class SendRoomMessageRequestDto(
     val sendMode: String? = null,
     val resume: Boolean? = null,
     val deepDrill: Boolean? = null,
+    val replyTarget: RoomReplyTargetDto? = null,
 )
 
 @Serializable

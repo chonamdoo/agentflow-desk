@@ -829,6 +829,7 @@ impl ProviderAdapter for ClaudeAdapter {
 
 const CLAUDE_READ_ONLY_SESSION_TOOLS: &str = "Read,Grep,Glob";
 const CLAUDE_READ_ONLY_BOT_TOOLS: &str = "Read,Grep,Glob,WebSearch,WebFetch";
+const CLAUDE_BOT_WORKSPACE_WRITE_TOOLS: &str = "Read,Edit,Write,Glob,Grep,WebSearch,WebFetch";
 
 fn claude_tool_profile_args(profile: ToolProfile, isolation: IsolationScope) -> Vec<String> {
     match profile {
@@ -849,27 +850,53 @@ fn claude_tool_profile_args(profile: ToolProfile, isolation: IsolationScope) -> 
     }
 }
 
+fn claude_abs_dir_glob_rule(tool: &str, dir: &Path) -> Option<String> {
+    let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let raw = resolved.display().to_string();
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let prefixed = if trimmed.starts_with('/') {
+        format!("/{trimmed}")
+    } else {
+        format!("//{trimmed}")
+    };
+    Some(format!("{tool}({prefixed}/**)"))
+}
+
 impl ClaudeAdapter {
     fn permission_plan_for_scope(
         &self,
         permission: ResolvedPermission,
         isolation: IsolationScope,
     ) -> Vec<String> {
-        let mut args = claude_tool_profile_args(permission.profile(), isolation);
-        match permission.policy() {
-            TurnPermissionPolicy::WorkspaceAutoEdit => {
-                args.push("--permission-mode".to_string());
-                args.push("auto".to_string());
+        let mut args = if permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
+            vec![
+                "--tools".to_string(),
+                CLAUDE_BOT_WORKSPACE_WRITE_TOOLS.to_string(),
+                "--permission-mode".to_string(),
+                "dontAsk".to_string(),
+            ]
+        } else {
+            let mut inner = claude_tool_profile_args(permission.profile(), isolation);
+            match permission.policy() {
+                TurnPermissionPolicy::WorkspaceAutoEdit => {
+                    inner.push("--permission-mode".to_string());
+                    inner.push("auto".to_string());
+                }
+                TurnPermissionPolicy::FullBypass => {
+                    inner.push("--dangerously-skip-permissions".to_string());
+                }
+                TurnPermissionPolicy::UnattendedReject => {
+                    inner.push("--permission-mode".to_string());
+                    inner.push("dontAsk".to_string());
+                }
+                TurnPermissionPolicy::BotWorkspaceWrite => {}
+                TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {}
             }
-            TurnPermissionPolicy::FullBypass => {
-                args.push("--dangerously-skip-permissions".to_string());
-            }
-            TurnPermissionPolicy::UnattendedReject => {
-                args.push("--permission-mode".to_string());
-                args.push("dontAsk".to_string());
-            }
-            TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::Supervised => {}
-        }
+            inner
+        };
         let has_mode = args
             .iter()
             .any(|arg| arg == "--permission-mode" || arg.starts_with("--permission-mode="));
@@ -893,19 +920,24 @@ fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
     if extra_tools.is_empty() {
         return;
     }
-    let joined = extra_tools.join(",");
     if let Some(idx) = args.iter().position(|arg| arg == "--allowedTools")
         && idx + 1 < args.len()
     {
-        if args[idx + 1].is_empty() {
-            args[idx + 1] = joined;
-        } else {
-            args[idx + 1].push(',');
-            args[idx + 1].push_str(&joined);
+        let mut existing: Vec<String> = args[idx + 1]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        for tool in extra_tools {
+            if !existing.iter().any(|cur| cur == tool) {
+                existing.push(tool.clone());
+            }
         }
+        args[idx + 1] = existing.join(",");
     } else {
         args.push("--allowedTools".to_string());
-        args.push(joined);
+        args.push(extra_tools.join(","));
     }
 }
 
@@ -942,8 +974,13 @@ impl TurnLauncher for ClaudeAdapter {
             .filter(|context| !context.is_empty());
         let handoff_context = available_handoff.filter(|_| request.resume_token.is_none());
 
+        let effective_prompt = crate::chat_attachments::append_attachments_prompt_block(
+            request.prompt,
+            handoff_context,
+            request.attachments,
+        );
         args.push("-p".to_string());
-        args.push(frame_prompt(request.prompt, None, handoff_context));
+        args.push(frame_prompt(&effective_prompt, None, handoff_context));
         args.push("--output-format".to_string());
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
@@ -972,6 +1009,79 @@ impl TurnLauncher for ClaudeAdapter {
             }
         }
         args.extend(self.permission_plan_for_scope(request.permission, request.isolation));
+        let mut readable_dirs =
+            crate::chat_attachments::collect_attachment_parent_dirs(request.attachments);
+        for extra_dir in request.extra_readable_dirs {
+            if !extra_dir.as_os_str().is_empty()
+                && !readable_dirs.iter().any(|existing| existing == extra_dir)
+            {
+                readable_dirs.push(extra_dir.clone());
+            }
+        }
+        for dir in &readable_dirs {
+            args.push("--add-dir".to_string());
+            args.push(dir.display().to_string());
+        }
+        let has_attachments = !request.attachments.is_empty();
+        let has_web_url = crate::chat_attachments::prompt_contains_http_url(request.prompt);
+        if request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
+            let mut scoped_rules: Vec<String> = Vec::new();
+            if let Some(cwd) = request.cwd {
+                for tool in ["Read", "Edit", "Write", "Glob", "Grep"] {
+                    if let Some(rule) = claude_abs_dir_glob_rule(tool, cwd) {
+                        scoped_rules.push(rule);
+                    }
+                }
+            }
+            for dir in &readable_dirs {
+                if let Some(rule) = claude_abs_dir_glob_rule("Read", dir) {
+                    scoped_rules.push(rule);
+                }
+            }
+            scoped_rules.push("WebSearch".to_string());
+            scoped_rules.push("WebFetch".to_string());
+            append_claude_allowed_tools(&mut args, &scoped_rules);
+        } else if (has_attachments || has_web_url)
+            && request.permission.policy() != TurnPermissionPolicy::UnattendedReject
+        {
+            let mut unlocked_tools: Vec<String> = Vec::new();
+            let mut allowed_rules: Vec<String> = Vec::new();
+            if has_attachments {
+                unlocked_tools.push("Read".to_string());
+                if request.permission.profile() == ToolProfile::NoTools && !readable_dirs.is_empty()
+                {
+                    for dir in &readable_dirs {
+                        if let Some(rule) = claude_abs_dir_glob_rule("Read", dir) {
+                            allowed_rules.push(rule);
+                        }
+                    }
+                } else if request.permission.profile() != ToolProfile::NoTools {
+                    allowed_rules.push("Read".to_string());
+                }
+            }
+            if has_web_url {
+                unlocked_tools.push("WebFetch".to_string());
+                allowed_rules.push("WebFetch".to_string());
+            }
+            if request.permission.profile() == ToolProfile::NoTools
+                && let Some(idx) = args.iter().position(|arg| arg == "--tools")
+                && idx + 1 < args.len()
+            {
+                let mut existing: Vec<String> = args[idx + 1]
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                for tool in &unlocked_tools {
+                    if !existing.iter().any(|cur| cur == tool) {
+                        existing.push(tool.clone());
+                    }
+                }
+                args[idx + 1] = existing.join(",");
+            }
+            append_claude_allowed_tools(&mut args, &allowed_rules);
+        }
         match request.isolation {
             IsolationScope::Session => {
                 if request.permission.allows_session_work_items_mcp()

@@ -223,7 +223,12 @@ fn workflow_progress_btw_never_executes_main_message(thread: Entity<ThreadPane>,
             pane.trigger_send(cx);
             pane.pending_attachments.push(attachment.clone());
             for (busy, draft) in [(true, "/btw 검토는 어디까지 됐어?"), (false, "/btw")] {
-                if !busy { assert!(pane.finish_send(1, Ok(()), cx).is_some()); }
+                if !busy {
+                    assert!(pane.finish_send(1, Ok(()), cx).is_some());
+                    assert!(pane.awaiting_turn_confirmation);
+                    pane.sync_working_timer(cx);
+                    assert!(pane.awaiting_turn_confirmation);
+                }
                 pane.composer.clear();
                 pane.composer.replace_text_in_range(None, draft);
                 pane.trigger_send(cx);

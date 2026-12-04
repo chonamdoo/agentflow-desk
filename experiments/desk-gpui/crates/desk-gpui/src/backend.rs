@@ -1980,7 +1980,7 @@ impl BackendController {
                 title: None,
                 text: Some(submit.text),
                 attachments: Vec::new(),
-                create_worktree: Some(submit.create_worktree),
+                create_worktree: None,
             };
             let res = client.start_session(&req).await.map_err(|e| e.to_string());
             if matches!(
@@ -3929,6 +3929,16 @@ impl BackendController {
         prompt: String,
         deep_drill: Option<bool>,
     ) {
+        self.run_bot_prompt_with_options_and_attachments(bot_id, prompt, deep_drill, Vec::new());
+    }
+
+    pub fn run_bot_prompt_with_options_and_attachments(
+        &self,
+        bot_id: String,
+        prompt: String,
+        deep_drill: Option<bool>,
+        attachments: Vec<crate::composer::ComposerAttachment>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Desk server".to_string(),
@@ -3940,6 +3950,29 @@ impl BackendController {
         let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let protocol_attachments = if attachments.is_empty() {
+                Vec::new()
+            } else {
+                match tokio::task::spawn_blocking(move || {
+                    crate::composer::build_protocol_attachments(&attachments)
+                })
+                .await
+                {
+                    Ok(Ok(encoded)) => encoded,
+                    Ok(Err(err)) => {
+                        let _ = tx.send(BackendMsg::BotsActionResult(Err(err))).await;
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(BackendMsg::BotsActionResult(Err(format!(
+                                "첨부 파일 인코딩에 실패했습니다: {err}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                }
+            };
             let client_msg_id = format!(
                 "gpui-{}",
                 std::time::SystemTime::now()
@@ -3948,17 +3981,137 @@ impl BackendController {
                     .unwrap_or(0)
             );
             let result = match client
-                .send_bot_message_with_options(&bot_id, &prompt, Some(&client_msg_id), deep_drill)
+                .send_bot_message_with_attachments(
+                    &bot_id,
+                    &prompt,
+                    conv.as_deref(),
+                    Some(&client_msg_id),
+                    deep_drill,
+                    &protocol_attachments,
+                )
                 .await
             {
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
                 Err(DeskError::HttpStatus {
                     status: 404 | 405, ..
-                }) => match client.create_bot_run(&bot_id, &prompt, None).await {
-                    Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
-                    Err(err) => Err(err.to_string()),
-                },
+                }) => {
+                    let fallback_prompt = if prompt.trim().is_empty() {
+                        "[첨부 파일]".to_string()
+                    } else {
+                        prompt.clone()
+                    };
+                    match client.create_bot_run(&bot_id, &fallback_prompt, None).await {
+                        Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
                 Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn update_bot_write_mode(&self, bot_id: String, write_mode: String) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
+        let active_patches = self.active_bot_patches.clone();
+        let completed_ref = self.last_bot_patch_completed_at.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            let patch_res = client
+                .patch_bot(
+                    &bot_id,
+                    &BotPatchRequest {
+                        write_mode: Some(write_mode),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            decrement_bot_patch_counter(&active_patches, &bot_id);
+            let result = match patch_res {
+                Ok(_) => {
+                    record_bot_patch_completed(&completed_ref, &bot_id);
+                    fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
+                        .await
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+        });
+    }
+
+    pub fn stop_bot_conversation(&self, bot_id: String, conversation_id: Option<String>) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
+                "Not connected to Desk server".to_string(),
+            )));
+            return;
+        };
+        let conv = conversation_id
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| self.active_bot_conversation(&bot_id));
+        let tx = self.ui_tx.clone();
+        let active_bot_slot = self.active_bot_slot.clone();
+        let active_bot_conversations = self.active_bot_conversations.clone();
+        self.runtime.spawn(async move {
+            let result = if let Some(conv_id) = conv {
+                match client.stop_bot_conversation(&bot_id, &conv_id).await {
+                    Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, Some(&conv_id), &tx).await,
+                    Err(DeskError::HttpStatus {
+                        status: 404 | 405, ..
+                    }) => match client
+                        .patch_bot(
+                            &bot_id,
+                            &BotPatchRequest {
+                                state: Some("paused".to_string()),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            fetch_and_emit_bots(
+                                &client,
+                                &active_bot_slot,
+                                &active_bot_conversations,
+                                &tx,
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err.to_string()),
+                    },
+                    Err(err) => Err(err.to_string()),
+                }
+            } else {
+                match client
+                    .patch_bot(
+                        &bot_id,
+                        &BotPatchRequest {
+                            state: Some("paused".to_string()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        fetch_and_emit_bots(
+                            &client,
+                            &active_bot_slot,
+                            &active_bot_conversations,
+                            &tx,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err.to_string()),
+                }
             };
             let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
         });
@@ -6231,16 +6384,50 @@ impl BackendController {
                 send_mode: None,
                 resume: None,
                 deep_drill: None,
+                reply_target: None,
+                attachments: Vec::new(),
             },
         );
     }
 
     pub fn send_room_message_with_options(&self, room_id: String, req: SendRoomMessageRequest) {
+        self.send_room_message_with_options_and_attachments(room_id, req, Vec::new());
+    }
+
+    pub fn send_room_message_with_options_and_attachments(
+        &self,
+        room_id: String,
+        mut req: SendRoomMessageRequest,
+        attachments: Vec<crate::composer::ComposerAttachment>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
+            if !attachments.is_empty() {
+                match tokio::task::spawn_blocking(move || {
+                    crate::composer::build_protocol_attachments(&attachments)
+                })
+                .await
+                {
+                    Ok(Ok(encoded)) => {
+                        req.attachments = encoded;
+                    }
+                    Ok(Err(err)) => {
+                        let _ = tx.send(BackendMsg::RoomActionResult(Err(err))).await;
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(BackendMsg::RoomActionResult(Err(format!(
+                                "첨부 파일 인코딩에 실패했습니다: {err}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                }
+            }
             let res = client
                 .send_room_message(&room_id, &req)
                 .await
@@ -6701,6 +6888,11 @@ fn build_preset_bot_create_request(
         kind: "specialist".to_string(),
         role: spec.role.clone(),
         autonomy_level: 0,
+        write_mode: Some(
+            crate::add_bot_modal::BotWriteModeChoice::default_for_preset_id(&spec.slug_base)
+                .wire_value()
+                .to_string(),
+        ),
         instructions_md: (!spec.instructions_md.trim().is_empty())
             .then(|| spec.instructions_md.clone()),
         execution_mode: Some(spec.execution_mode.clone()),
@@ -8034,12 +8226,12 @@ pub fn map_diff_response(
 
 fn is_no_checkpoints_error(err: &DeskError) -> bool {
     match err {
-        DeskError::HttpStatus {
-            status: 409,
-            message,
-        } => {
+        DeskError::HttpStatus { status, message } => {
             let lower = message.to_ascii_lowercase();
-            lower.contains("no_checkpoints") || lower.contains("no checkpoints yet")
+            lower.contains("session_file_evidence_unavailable")
+                || lower.contains("turn_file_evidence_unavailable")
+                || (*status == 409
+                    && (lower.contains("no_checkpoints") || lower.contains("no checkpoints yet")))
         }
         _ => false,
     }

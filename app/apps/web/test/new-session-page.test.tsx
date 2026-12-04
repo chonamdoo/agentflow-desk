@@ -155,14 +155,9 @@ describe("the New session draft", () => {
     expect(trigger.textContent).toBe("Project folder");
     expect(screen.getByTestId("new-session").textContent).toContain("isn't a git repository");
 
-    // The worktree is offered, disabled, with the reason.
     fireEvent.keyDown(trigger, { key: "Enter" });
-    const worktree = await screen.findByRole("menuitem", { name: /New worktree/ });
-    expect(worktree.getAttribute("aria-disabled")).toBe("true");
-    expect(worktree.textContent).toContain(
-      "Not a git repository: sessions run in the project folder",
-    );
-    const folder = screen.getByRole("menuitem", { name: /Project folder/ });
+    const folder = await screen.findByRole("menuitem", { name: /Project folder/ });
+    expect(screen.queryByRole("menuitem", { name: /New worktree/ })).toBeNull();
     expect(folder.textContent).toContain("C:\\Code\\storefront");
     fireEvent.keyDown(folder, { key: "Escape" });
 
@@ -172,15 +167,18 @@ describe("the New session draft", () => {
     expect(start.mock.calls[0]?.[0]).toMatchObject({ workspace: { mode: "repo_root" } });
   });
 
-  it("leaves the worktree to the server and shows no workspace picker in a git project", async () => {
+  it("defaults a git project to the local project folder without exposing a dead worktree option", async () => {
     const start = vi.fn<Start>(async () => ({ status: "started", sessionId: "s-new" }));
     const box = await openDraft(clientWith(start));
-    expect(screen.queryByRole("button", { name: "Workspace" })).toBeNull();
-    expect(screen.getByTestId("new-session").textContent).toContain("its own worktree and branch");
+    const trigger = await screen.findByRole("button", { name: "Workspace" });
+    expect(trigger.textContent).toBe("Project folder");
+    expect(screen.getByTestId("new-session").textContent).toContain(
+      "directly in the project folder",
+    );
     fireEvent.change(box, { target: { value: "Hey" } });
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
-    expect(start.mock.calls[0]?.[0]).not.toHaveProperty("workspace");
+    expect(start.mock.calls[0]?.[0]).toMatchObject({ workspace: { mode: "repo_root" } });
   });
 
   it("lists the project's `/` commands for the draft's provider before the session exists", async () => {
@@ -198,7 +196,7 @@ describe("the New session draft", () => {
     await openDraft(createMockClient());
     const preflight = await screen.findByTestId("new-session-preflight");
     expect(preflight.querySelector('[data-preflight="location"]')?.textContent).toContain(
-      "New worktree",
+      "Project folder",
     );
     expect(preflight.querySelector('[data-preflight="model"]')).not.toBeNull();
     expect(preflight.querySelector('[data-preflight="permission"]')).not.toBeNull();

@@ -177,7 +177,7 @@ describe("GitHub issues pre-flight sheet and non-occluding assignee menu", () =>
     const dialog = await screen.findByTestId("issue-start-dialog");
     expect(await within(dialog).findByTestId("issue-start-model")).toBeTruthy();
     expect(within(dialog).getByTestId("issue-start-permission")).toBeTruthy();
-    expect(dialog.textContent).toContain("New worktree");
+    expect(dialog.textContent).toContain("Project folder");
   });
 
   it("disables direct Start session and displays ConflictCard when matching work is already running", async () => {

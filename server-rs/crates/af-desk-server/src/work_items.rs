@@ -1793,6 +1793,9 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: Some(claude_active.attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
         });
         let claude_spec = claude_transport.spawn_spec();
         assert!(claude_spec.args.iter().any(|a| a == "--strict-mcp-config"));
@@ -1833,6 +1836,9 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: Some(claude_active.attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
         });
         assert!(
             !claude_bot_ignores
@@ -1879,6 +1885,9 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: Some(codex_active.attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
         });
         let codex_spec = codex_transport.spawn_spec();
         assert_eq!(
@@ -1937,6 +1946,9 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: Some(agy_active.attachment.clone()),
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
         });
         match agy_transport {
             TurnTransport::AcpSession { spawn, plan } => {

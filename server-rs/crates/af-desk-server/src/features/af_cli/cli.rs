@@ -619,9 +619,9 @@ fn parse_project_add_registration(stdout: &str) -> Option<Value> {
     Some(val)
 }
 
-type AfOpArgvResult = Result<Option<(Vec<String>, bool)>, (&'static str, String)>;
+pub(crate) type AfOpArgvResult = Result<Option<(Vec<String>, bool)>, (&'static str, String)>;
 
-fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
+pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
     let mut needs_project = true;
     let mut args = match op {
         "hold-global" => {
@@ -1252,6 +1252,29 @@ fn default_xdg_af_state_root_if_locked() -> Option<String> {
     let xdg = std::env::var("XDG_STATE_HOME").ok();
     let home = std::env::var("HOME").ok();
     default_xdg_af_state_root_if_locked_from(xdg.as_deref(), home.as_deref())
+}
+
+pub fn resolve_af_executable_with_default_xdg(
+    home_dir: &Path,
+    state_root_hint: Option<&Path>,
+) -> Result<PathBuf, AfInvokeError> {
+    let af_bin_env = read_env_var_opt("AF_BIN", "tools_lock_invalid")?;
+    let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
+    let effective_state_root_env = if state_root_hint.is_none()
+        && state_root_env.is_none()
+        && af_bin_env.is_none()
+        && fs::symlink_metadata(home_dir.join("tools.lock.json")).is_err()
+    {
+        default_xdg_af_state_root_if_locked()
+    } else {
+        state_root_env
+    };
+    resolve_af_executable_with_env(
+        home_dir,
+        state_root_hint,
+        af_bin_env.as_deref(),
+        effective_state_root_env.as_deref(),
+    )
 }
 
 pub async fn invoke_af_with_options(

@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
+use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
 use crate::model_discovery::{
     CODEX_MAX_PAGES, ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env,
     non_empty_str, read_json_line_matching, read_stderr_string, resolve_discovery_binary,
@@ -199,6 +200,14 @@ impl PermissionMapping for CodexAdapter {
         };
         let mut extra_args = Vec::new();
         match permission.policy() {
+            TurnPermissionPolicy::BotWorkspaceWrite => {
+                extra_args.push("-c".to_string());
+                extra_args.push("sandbox_mode=\"workspace-write\"".to_string());
+                extra_args.push("-c".to_string());
+                extra_args.push("approval_policy=\"never\"".to_string());
+                extra_args.push("-c".to_string());
+                extra_args.push("sandbox_workspace_write.network_access=false".to_string());
+            }
             TurnPermissionPolicy::WorkspaceAutoEdit => {
                 extra_args.push("-c".to_string());
                 extra_args.push("sandbox_mode=\"workspace-write\"".to_string());
@@ -280,6 +289,13 @@ impl TurnLauncher for CodexAdapter {
             None
         };
 
+        let enable_web_search = request.permission.policy() != TurnPermissionPolicy::UnattendedReject
+            && (request.permission.profile() == ToolProfile::ReadOnlyExplorer
+                || request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite
+                || crate::chat_attachments::prompt_contains_http_url(request.prompt));
+        if enable_web_search {
+            args.push("--search".to_string());
+        }
         args.push("exec".to_string());
         if let Some(tok) = clean_resume {
             args.push("resume".to_string());
@@ -287,6 +303,24 @@ impl TurnLauncher for CodexAdapter {
         }
         args.push("--json".to_string());
         args.push("--skip-git-repo-check".to_string());
+        for att in request.attachments.iter().filter(|att| att.is_image) {
+            args.push("-i".to_string());
+            args.push(att.path.display().to_string());
+        }
+        if clean_resume.is_none() {
+            let mut readable_dirs = collect_attachment_parent_dirs(request.attachments);
+            for extra_dir in request.extra_readable_dirs {
+                if !extra_dir.as_os_str().is_empty()
+                    && !readable_dirs.iter().any(|existing| existing == extra_dir)
+                {
+                    readable_dirs.push(extra_dir.clone());
+                }
+            }
+            for dir in &readable_dirs {
+                args.push("--add-dir".to_string());
+                args.push(dir.display().to_string());
+            }
+        }
         args.extend(
             CODEX_SESSION_ISOLATION_ARGS
                 .iter()
@@ -360,8 +394,13 @@ impl TurnLauncher for CodexAdapter {
                 }
             }
         }
-        args.push(frame_prompt(
+        let effective_prompt = append_attachments_prompt_block(
             request.prompt,
+            handoff_context,
+            request.attachments,
+        );
+        args.push(frame_prompt(
+            &effective_prompt,
             prefixed_role_prompt,
             handoff_context,
         ));

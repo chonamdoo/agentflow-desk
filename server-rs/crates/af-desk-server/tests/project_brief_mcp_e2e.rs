@@ -1307,6 +1307,9 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         routing: None,
         readonly_mcp: Some(attachment.clone()),
         session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
     });
     assert!(
         !claude_session
@@ -1330,6 +1333,9 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         routing: None,
         readonly_mcp: Some(attachment.clone()),
         session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
     });
     let claude_args = &claude_bot.spawn_spec().args;
     assert!(claude_args.iter().any(|a| a == "--strict-mcp-config"));
@@ -1383,6 +1389,9 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         routing: None,
         readonly_mcp: Some(attachment.clone()),
         session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
     });
     let codex_spec = codex_default.spawn_spec();
     assert_eq!(
@@ -1449,6 +1458,9 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         routing: None,
         readonly_mcp: Some(codemode_attachment),
         session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
     });
     let cm_args = &codex_cm.spawn_spec().args;
     let cm_sep = cm_args.iter().position(|a| a == "--").expect("sep");
@@ -1471,6 +1483,9 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         routing: None,
         readonly_mcp: Some(attachment),
         session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
     });
     match agy_bot {
         TurnTransport::AcpSession { spawn, plan } => {
@@ -2602,14 +2617,38 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
 
     let blocked_data_dir = fixture.root.join("blocked-claude-tmp-data");
     fs::create_dir_all(&blocked_data_dir).expect("mkdir blocked data dir");
-    fs::write(blocked_data_dir.join("tmp"), b"not-a-directory").expect("block tmp path");
+    let blocked_tmp = blocked_data_dir.join("tmp");
+    fs::write(&blocked_tmp, b"not-a-directory").expect("block tmp path");
+
+    let isolated_session = maybe_start_readonly_brief_mcp_for_bot_with_budget(
+        Arc::clone(&fixture.db),
+        blocked_data_dir.clone(),
+        &fixture.bot_id,
+        SupportedProvider::Claude,
+        Some(TurnReadOnlyCallBudget::default_budget()),
+    )
+    .await
+    .expect("default Claude attachment writes outside data_dir into isolated mcp tmp");
+    let isolated_cfg_path = isolated_session
+        .attachment
+        .mcp_config_path
+        .as_ref()
+        .expect("mcp config path");
+    assert!(
+        !isolated_cfg_path.starts_with(&blocked_data_dir),
+        "Claude MCP temp config must live outside data_dir: {}",
+        isolated_cfg_path.display()
+    );
+    drop(isolated_session);
+
     let failed_budget = TurnReadOnlyCallBudget::default_budget();
-    let failed_session = maybe_start_readonly_brief_mcp_for_bot_with_budget(
+    let failed_session = af_desk_server::readonly_brief_mcp::maybe_start_readonly_brief_mcp_for_bot_with_budget_and_tmp_dir(
         Arc::clone(&fixture.db),
         blocked_data_dir,
         &fixture.bot_id,
         SupportedProvider::Claude,
         Some(failed_budget.clone()),
+        Some(&blocked_tmp),
     )
     .await;
     assert!(

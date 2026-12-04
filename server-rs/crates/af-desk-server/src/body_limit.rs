@@ -104,6 +104,7 @@ pub fn resolve_api_body_limit(method: &Method, pathname: &str) -> usize {
             ["sessions"]
                 | ["sessions", _, "messages"]
                 | ["sessions", _, "steer"]
+                | ["sessions", _, "queue"]
                 | ["orchestration", "orchestrator", "messages"]
                 | ["orchestration", "projects", _, "pm", "messages"]
         ))

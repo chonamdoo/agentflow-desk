@@ -984,6 +984,47 @@ pub(crate) fn sanitize_stale_pinned_model(
     }
 }
 
+fn extract_rejected_model_from_error(err_message: &str) -> Option<String> {
+    let idx = err_message.find('\'')?;
+    let rest = &err_message[idx + 1..];
+    let end = rest.find('\'')?;
+    let candidate = rest[..end].trim();
+    (!candidate.is_empty() && !candidate.contains(char::is_whitespace))
+        .then(|| candidate.to_string())
+}
+
+pub(crate) fn resolve_codex_unsupported_model_fallback(
+    cache: Option<&ModelDiscoveryCache>,
+    data_dir: &Path,
+    account_id: Option<&str>,
+    rejected_model: Option<&str>,
+    err_message: &str,
+) -> Option<String> {
+    let extracted = extract_rejected_model_from_error(err_message);
+    let is_rejected = |candidate: &str| {
+        rejected_model.is_some_and(|r| r.eq_ignore_ascii_case(candidate))
+            || extracted
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(candidate))
+    };
+    let live_ids = cache
+        .and_then(|c| c.live_model_ids_for_provider("codex", account_id))
+        .or_else(|| load_live_model_ids_from_disk(data_dir, "codex"));
+    if let Some(ids) = live_ids
+        && let Some(found) = ids
+            .into_iter()
+            .find(|id| !id.trim().is_empty() && !is_rejected(id))
+    {
+        return Some(found);
+    }
+    for fallback in ["gpt-5.4", "gpt-5.3-codex", "gpt-5-codex"] {
+        if !is_rejected(fallback) {
+            return Some(fallback.to_string());
+        }
+    }
+    None
+}
+
 /// Isolated environment and binary discovery settings passed to `ModelDiscoverer`.
 pub struct ChildDiscoveryEnv {
     pub(crate) path: String,
@@ -1940,6 +1981,39 @@ mod tests {
             ),
             Some("opus".to_string())
         );
+
+        assert_eq!(
+            super::resolve_codex_unsupported_model_fallback(
+                Some(&cache),
+                &data_dir,
+                None,
+                None,
+                "The 'gpt-6-luna' model is not supported when using Codex with a ChatGPT account",
+            ),
+            Some("gpt-5.6-luna".to_string())
+        );
+        assert_eq!(
+            super::resolve_codex_unsupported_model_fallback(
+                Some(&cache),
+                &data_dir,
+                None,
+                None,
+                "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account",
+            ),
+            Some("gpt-6-luna".to_string())
+        );
+        let empty_dir = temp_dir("codex-fallback-empty");
+        assert_eq!(
+            super::resolve_codex_unsupported_model_fallback(
+                None,
+                &empty_dir,
+                None,
+                None,
+                "The 'gpt-6.2-sol' model is not supported",
+            ),
+            Some("gpt-5.4".to_string())
+        );
+        let _ = fs::remove_dir_all(&empty_dir);
 
         let _ = fs::remove_dir_all(&root);
     }

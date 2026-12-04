@@ -873,11 +873,6 @@ impl Render for NewSessionModal {
         let provider_label = self.state.selected_provider_label().to_string();
         let has_accounts = !self.state.accounts_for_selected_provider().is_empty();
         let account_label = self.state.selected_account_label();
-        let worktree_label = if self.state.create_worktree {
-            "새 워크트리 · ON"
-        } else {
-            "기본 경로 · OFF"
-        };
         let submitting = self.state.submitting;
         let on_close = self.on_close.clone();
         let (action_bg, action_fg) = primary_action_style(palette, !submitting);
@@ -957,7 +952,7 @@ impl Render for NewSessionModal {
                 div()
                     .text_xs()
                     .text_color(rgb(palette.fg3))
-                    .child("에이전트는 자기 워크트리와 브랜치에서 일합니다. 시작하기 전까지는 아무것도 만들어지지 않습니다."),
+                    .child("선택한 프로젝트 작업 폴더에서 새 대화를 시작합니다."),
             )
             .child(
                 div()
@@ -1080,36 +1075,7 @@ impl Render for NewSessionModal {
                                 }))
                                 .child(format!("계정: {account_label}")),
                         )
-                    })
-                    .child(
-                        div()
-                            .id("toggle-worktree-btn")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .bg(if self.state.create_worktree {
-                                palette.tint_bg(palette.done)
-                            } else {
-                                rgb(palette.s2)
-                            })
-                            .border_1()
-                            .border_color(if self.state.create_worktree {
-                                palette.tint_border(palette.done)
-                            } else {
-                                rgba(palette.line2)
-                            })
-                            .text_color(if self.state.create_worktree {
-                                rgb(palette.done)
-                            } else {
-                                rgb(palette.fg2)
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.create_worktree = !this.state.create_worktree;
-                                cx.notify();
-                            }))
-                            .child(worktree_label),
-                    ),
+                    }),
             )
             .child(
                 div()

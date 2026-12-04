@@ -79,9 +79,11 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           </div>
           <h2 className="t-display text-[var(--fg)]">{t("newSession.title")}</h2>
           <p className="t-body ink2 mt-2.5 max-w-[52ch]">
-            {resolved.workspace === "repo_root"
+            {project.isGitRepo === false
               ? t("newSession.descRepoRoot")
-              : t("newSession.descWorktree")}
+              : resolved.workspace === "repo_root"
+                ? t("newSession.descProjectFolder")
+                : t("newSession.descWorktree")}
           </p>
           <div
             data-testid="new-session-preflight"

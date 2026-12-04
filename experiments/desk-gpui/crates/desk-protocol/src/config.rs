@@ -68,7 +68,7 @@ impl SessionGate {
         self.0.connection_cycle.load(Ordering::Acquire)
     }
 
-    pub(crate) fn advance_connection_cycle(&self) {
+    pub fn advance_connection_cycle(&self) {
         self.0.connection_cycle.fetch_add(1, Ordering::AcqRel);
     }
 }

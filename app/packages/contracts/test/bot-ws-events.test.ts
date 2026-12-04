@@ -534,4 +534,111 @@ describe("Bot Platform realtime WS event contracts", () => {
       }).success,
     ).toBe(false);
   });
+
+  it("normalizes server-rs agent.* event envelopes when payload.type or turnId is omitted", () => {
+    const started = EventEnvelope.parse({
+      seq: 201,
+      sessionId: "sess-1",
+      type: "agent.turn.started",
+      payload: {
+        sessionId: "sess-1",
+        threadId: "th-1",
+        turn: { id: "turn-1", sessionId: "sess-1", threadId: "th-1", status: "running" },
+      },
+      ts: NOW_ISO,
+    });
+    expect(started.type).toBe("agent.turn.started");
+    if (started.type === "agent.turn.started") {
+      expect(started.payload.type).toBe("turn.started");
+      expect(started.payload.turnId).toBe("turn-1");
+      expect(started.payload.threadId).toBe("th-1");
+    }
+
+    const itemCompleted = EventEnvelope.parse({
+      seq: 202,
+      sessionId: "sess-1",
+      type: "agent.item.completed",
+      payload: {
+        sessionId: "sess-1",
+        threadId: "th-1",
+        turnId: "turn-1",
+        item: {
+          id: "item-1",
+          kind: "assistant_message",
+          status: "completed",
+          text: "hello",
+        },
+      },
+      ts: NOW_ISO,
+    });
+    expect(itemCompleted.type).toBe("agent.item.completed");
+    if (itemCompleted.type === "agent.item.completed") {
+      expect(itemCompleted.payload.type).toBe("item.completed");
+      expect(itemCompleted.payload.item.id).toBe("item-1");
+    }
+
+    const completedFromTurnObj = EventEnvelope.parse({
+      seq: 203,
+      sessionId: "sess-1",
+      type: "agent.turn.completed",
+      payload: {
+        sessionId: "sess-1",
+        threadId: "th-1",
+        turnId: null,
+        turn: { id: "turn-2", threadId: "th-1", status: "interrupted" },
+        interrupted: true,
+      },
+      ts: NOW_ISO,
+    });
+    expect(completedFromTurnObj.type).toBe("agent.turn.completed");
+    if (completedFromTurnObj.type === "agent.turn.completed") {
+      expect(completedFromTurnObj.payload.type).toBe("turn.completed");
+      expect(completedFromTurnObj.payload.turnId).toBe("turn-2");
+    }
+
+    expect(
+      EventEnvelope.safeParse({
+        seq: 205,
+        sessionId: "sess-1",
+        type: "agent.turn.completed",
+        payload: {
+          sessionId: "sess-1",
+          threadId: "th-1",
+          turnId: null,
+        },
+        ts: NOW_ISO,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      EventEnvelope.safeParse({
+        seq: 206,
+        sessionId: "sess-1",
+        type: "agent.turn.started",
+        payload: {
+          sessionId: "sess-1",
+          turn: { id: "turn-3" },
+        },
+        ts: NOW_ISO,
+      }).success,
+    ).toBe(false);
+
+    const failed = EventEnvelope.parse({
+      seq: 204,
+      sessionId: "sess-1",
+      type: "agent.turn.failed",
+      payload: {
+        sessionId: "sess-1",
+        threadId: "th-1",
+        turnId: "turn-1",
+        error: { code: "cli_failed", message: "boom", recoverable: true },
+      },
+      ts: NOW_ISO,
+    });
+    expect(failed.type).toBe("agent.turn.failed");
+    if (failed.type === "agent.turn.failed") {
+      expect(failed.payload.type).toBe("turn.failed");
+      expect(failed.payload.error.message).toBe("boom");
+    }
+  });
 });

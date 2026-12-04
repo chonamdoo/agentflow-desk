@@ -26,7 +26,11 @@ export function useArchivedSessions(projectId: string) {
  * a session fetched by id (`useSessionLookup`) takes the new one, and a project's archived list
  * reloads when a session in it changes or another one is archived.
  */
-export function syncSessionQueries(queryClient: QueryClient, env: EventEnvelope): void {
+export function syncSessionQueries(
+  queryClient: QueryClient,
+  env: EventEnvelope,
+  prevSession?: Session,
+): void {
   if (env.type === "project.rekeyed") {
     void queryClient.invalidateQueries({ queryKey: archivedSessionsKey(env.payload.fromId) });
     void queryClient.invalidateQueries({ queryKey: archivedSessionsKey(env.payload.toId) });
@@ -35,7 +39,18 @@ export function syncSessionQueries(queryClient: QueryClient, env: EventEnvelope)
   if (env.type !== "session.created" && env.type !== "session.updated") return;
   const { session } = env.payload;
   const record = sessionRecordKey(session.id);
-  if (queryClient.getQueryData<Session>(record)) queryClient.setQueryData(record, session);
+  const existingRecord = queryClient.getQueryData<Session>(record);
+  const previous = prevSession ?? existingRecord;
+  if (existingRecord) queryClient.setQueryData(record, session);
+  if (
+    env.type === "session.updated" &&
+    (!previous ||
+      previous.status !== session.status ||
+      previous.archivedAt !== session.archivedAt ||
+      previous.rootThreadId !== session.rootThreadId)
+  ) {
+    void queryClient.invalidateQueries({ queryKey: ["session", session.id] });
+  }
   if (!session.projectId || session.role === "orchestrator") return;
   const key = archivedSessionsKey(session.projectId);
   const list = queryClient.getQueryData<InfiniteData<ArchivedSessionsPage>>(key);

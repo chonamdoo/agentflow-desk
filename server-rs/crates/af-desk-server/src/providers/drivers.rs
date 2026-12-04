@@ -278,7 +278,7 @@ where
     F: FnMut(CliProgressSignal),
 {
     let mut cmd = cli.command_from_spec(spawn);
-    let child = cmd.spawn().map_err(|err| {
+    let mut child = cmd.spawn().map_err(|err| {
         CliTurnError::new(
             "cli_spawn_failed",
             format!("Failed to start {}: {err}", cli.binary.display()),
@@ -304,23 +304,17 @@ where
     tracker.file_sink = handles.file_sink.clone();
     tracker.activity_sink = handles.activity_sink.clone();
     tracker.evidence_sink = evidence_sink;
-    let collected = tokio::select! {
+    enum CollectRaceOutcome {
+        Cancelled,
+        Collected(Result<Result<CollectedChildOutput, std::io::Error>, tokio::time::error::Elapsed>),
+    }
+    let race_outcome = tokio::select! {
         biased;
-        _ = wait_cancel_opt(handles.cancel_rx) => {
-            reap_child_process_group(child_pgid, reap_grace).await;
-            pgid_guard.disarm();
-            let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
-            cli_err.usage = usage_sink
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .map(Box::new);
-            return Err(cli_err);
-        }
+        _ = wait_cancel_opt(handles.cancel_rx) => CollectRaceOutcome::Cancelled,
         outcome = tokio::time::timeout(
             timeout,
             collect_child_output_with_limits(
-                child,
+                &mut child,
                 ChildCollectConfig {
                     child_pgid,
                     reap_grace,
@@ -333,7 +327,28 @@ where
                 tracker,
                 on_progress,
             ),
-        ) => outcome,
+        ) => CollectRaceOutcome::Collected(outcome),
+    };
+
+    let collected = match race_outcome {
+        CollectRaceOutcome::Cancelled => {
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(
+                reap_child_process_group(child_pgid, reap_grace),
+                async {
+                    let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+                }
+            );
+            pgid_guard.disarm();
+            let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
+            cli_err.usage = usage_sink
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(Box::new);
+            return Err(cli_err);
+        }
+        CollectRaceOutcome::Collected(outcome) => outcome,
     };
 
     let CollectedChildOutput {
@@ -349,7 +364,13 @@ where
             output
         }
         Ok(Err(err)) => {
-            reap_child_process_group(child_pgid, reap_grace).await;
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(
+                reap_child_process_group(child_pgid, reap_grace),
+                async {
+                    let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+                }
+            );
             pgid_guard.disarm();
             let mut cli_err =
                 if err.kind() == ErrorKind::TimedOut && err.to_string() == "cli_startup_timeout" {
@@ -377,7 +398,13 @@ where
             return Err(cli_err);
         }
         Err(_) => {
-            reap_child_process_group(child_pgid, reap_grace).await;
+            let wait_limit = reap_grace + Duration::from_secs(1);
+            tokio::join!(
+                reap_child_process_group(child_pgid, reap_grace),
+                async {
+                    let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+                }
+            );
             pgid_guard.disarm();
             let mut cli_err = CliTurnError::new(
                 "turn_timeout",
@@ -2013,7 +2040,7 @@ async fn wait_cancel_opt(cancel_rx: Option<oneshot::Receiver<()>>) {
 }
 
 pub(crate) async fn collect_child_output_with_limits<F>(
-    mut child: tokio::process::Child,
+    child: &mut tokio::process::Child,
     cfg: ChildCollectConfig,
     mut tracker: StreamingUsageTracker,
     mut on_progress: F,

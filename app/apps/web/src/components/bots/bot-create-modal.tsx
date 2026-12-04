@@ -29,6 +29,7 @@ export interface CreateBotFormValues {
   readonly role: string;
   readonly kind: "primary" | "specialist";
   readonly autonomyLevel: 0 | 1 | 2 | 3;
+  readonly writeMode?: "read_only" | "workspace_write";
   readonly execTier: 1 | 2;
   readonly instructionsMd?: string;
   readonly avatarSeed?: string;
@@ -97,6 +98,23 @@ const QUICK_NL_CHIPS: ReadonlyArray<{
   },
 ];
 
+const CREATE_WRITE_MODES: ReadonlyArray<{
+  readonly mode: "read_only" | "workspace_write";
+  readonly title: string;
+  readonly description: string;
+}> = [
+  {
+    mode: "read_only",
+    title: "읽기 전용",
+    description: "파일을 읽고 분석·초안만 작성합니다",
+  },
+  {
+    mode: "workspace_write",
+    title: "작업 폴더 수정",
+    description: "연결된 프로젝트나 전용 폴더의 파일을 수정합니다",
+  },
+];
+
 const AVATAR_STYLE_SALTS = ["alpha", "orbit", "mint", "ember"] as const;
 
 export function BotCreateModal({
@@ -121,6 +139,7 @@ export function BotCreateModal({
   const [autonomyLevel, setAutonomyLevel] = useState<0 | 1 | 2 | 3>(
     initialDraft?.originTemplateId ? 0 : 1,
   );
+  const [writeMode, setWriteMode] = useState<"read_only" | "workspace_write">("read_only");
   const [execTier, setExecTier] = useState<1 | 2>(1);
   const [instructionsMd, setInstructionsMd] = useState(initialDraft?.instructionsMd ?? "");
   const [avatarStyleSalt, setAvatarStyleSalt] = useState<string>(AVATAR_STYLE_SALTS[0]);
@@ -248,6 +267,7 @@ export function BotCreateModal({
       setInstructionsMd(preview.suggestedInstructionsMd);
     }
     setAutonomyLevel(0);
+    setWriteMode("read_only");
     setNlSuggestedPermission(null);
     setBrowserReadEnabled(false);
     setBrowserInteractEnabled(false);
@@ -273,6 +293,7 @@ export function BotCreateModal({
       role: role.trim(),
       kind,
       autonomyLevel: isImportedOrigin ? 0 : autonomyLevel,
+      writeMode: isImportedOrigin ? "read_only" : writeMode,
       execTier,
       avatarSeed: effectiveAvatarSeed,
       execHostId: selectedHostId,
@@ -286,6 +307,9 @@ export function BotCreateModal({
 
   const effectiveBrowserRead = !originTemplateId && browserReadEnabled;
   const effectiveBrowserInteract = effectiveBrowserRead && browserInteractEnabled;
+  const effectiveWriteMode: "read_only" | "workspace_write" = originTemplateId
+    ? "read_only"
+    : writeMode;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-[2px]">
@@ -460,6 +484,41 @@ export function BotCreateModal({
             selectedAgentHarness={selectedAgentHarness}
             onSelectAgentHarness={setSelectedAgentHarness}
           />
+
+          <div
+            data-testid="create-bot-write-mode-section"
+            className="flex flex-col gap-2 rounded-[var(--r-lg,12px)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-3"
+          >
+            <span className="font-semibold text-muted-foreground">파일 권한</span>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {CREATE_WRITE_MODES.map((option) => {
+                const selected = effectiveWriteMode === option.mode;
+                const disabled = Boolean(originTemplateId) && option.mode === "workspace_write";
+                return (
+                  <button
+                    key={option.mode}
+                    type="button"
+                    data-testid={`create-bot-write-mode-${option.mode}`}
+                    aria-pressed={selected}
+                    disabled={disabled}
+                    onClick={() => setWriteMode(option.mode)}
+                    className={`flex flex-col gap-0.5 rounded-[var(--r-sm,7px)] border px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                      selected
+                        ? "border-[var(--action,var(--foreground))] bg-[var(--s2,var(--secondary))] text-foreground"
+                        : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    <span className="text-[11.5px] font-semibold text-foreground">
+                      {option.title}
+                    </span>
+                    <span className="text-[10.5px] leading-[1.4] text-muted-foreground">
+                      {option.description}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
           <div
             data-testid="create-bot-browser-section"

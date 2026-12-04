@@ -1776,6 +1776,8 @@ fn is_benign_empty_diff_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("no_checkpoints")
         || lower.contains("no checkpoints")
+        || lower.contains("session_file_evidence_unavailable")
+        || lower.contains("turn_file_evidence_unavailable")
         || (lower.contains("checkpoint")
             && (lower.contains("409") || lower.contains("not found") || lower.contains("none")))
 }
@@ -4620,6 +4622,12 @@ mod tests {
             "no checkpoints available for session"
         ));
         assert!(is_benign_empty_diff_error("409: checkpoint not found"));
+        assert!(is_benign_empty_diff_error(
+            "HTTP 409 Conflict: session_file_evidence_unavailable"
+        ));
+        assert!(is_benign_empty_diff_error(
+            "HTTP 404 Not Found: turn_file_evidence_unavailable"
+        ));
         assert!(!is_benign_empty_diff_error(
             "HTTP 500 Internal Server Error"
         ));

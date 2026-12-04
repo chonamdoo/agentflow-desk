@@ -6,6 +6,7 @@ use url::Url;
 
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
+use crate::sessions::MessageAttachment;
 
 pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -74,6 +75,8 @@ pub struct BotSummary {
     pub autonomy_level: u8,
     #[serde(default)]
     pub approval_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_mode: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub exec_tier: u8,
     #[serde(default)]
@@ -1214,6 +1217,8 @@ pub struct BotChatSendRequest {
     pub client_message_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep_drill: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
 }
 
 /// Response payload for `POST /api/bots/:id/messages`.
@@ -1294,6 +1299,8 @@ pub struct BotPatchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_tier: Option<u8>,
     #[serde(
         default,
@@ -1333,6 +1340,7 @@ impl BotPatchRequest {
             && self.soul_sha256.is_none()
             && self.autonomy_level.is_none()
             && self.approval_mode.is_none()
+            && self.write_mode.is_none()
             && self.exec_tier.is_none()
             && self.binding_id.is_none()
             && self.state.is_none()
@@ -1517,6 +1525,8 @@ pub struct CreateBotRequest {
     pub kind: String,
     pub role: String,
     pub autonomy_level: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions_md: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1783,25 +1793,67 @@ impl DeskClient {
         client_message_id: Option<&str>,
         deep_drill: Option<bool>,
     ) -> Result<BotChatSendResponse, DeskError> {
+        self.send_bot_message_with_attachments(
+            bot_id,
+            content,
+            None,
+            client_message_id,
+            deep_drill,
+            &[],
+        )
+        .await
+    }
+
+    pub async fn send_bot_message_with_attachments(
+        &self,
+        bot_id: &str,
+        content: &str,
+        conversation_id: Option<&str>,
+        client_message_id: Option<&str>,
+        deep_drill: Option<bool>,
+        attachments: &[MessageAttachment],
+    ) -> Result<BotChatSendResponse, DeskError> {
         let trimmed = content.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && attachments.is_empty() {
             return Err(DeskError::InvalidConfig(
-                "message content must not be empty".to_string(),
+                "message content or attachments must not be empty".to_string(),
             ));
         }
         let url = self.bot_scoped_url(bot_id, Some("messages"))?;
         let body = BotChatSendRequest {
             content: trimmed.to_string(),
-            prompt: Some(trimmed.to_string()),
+            prompt: (!trimmed.is_empty()).then(|| trimmed.to_string()),
             text: None,
-            conversation_id: None,
+            conversation_id: conversation_id
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
             client_message_id: client_message_id
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned),
             deep_drill,
+            attachments: attachments.to_vec(),
         };
         self.bots_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    pub async fn stop_bot_conversation(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+    ) -> Result<Value, DeskError> {
+        let trimmed_conv = conversation_id.trim();
+        if trimmed_conv.is_empty() || trimmed_conv == "." || trimmed_conv == ".." {
+            return Err(DeskError::InvalidConfig(
+                "conversation_id must not be empty or relative".to_string(),
+            ));
+        }
+        let encoded_conv = percent_encode_path_segment(trimmed_conv);
+        let suffix = format!("conversations/{encoded_conv}/stop");
+        let url = self.bot_scoped_url(bot_id, Some(&suffix))?;
+        self.bots_send_json(Method::POST, url, Some(&serde_json::json!({})))
+            .await
     }
 
     /// Calls `POST /api/bots/:id/approvals/:approvalId/execute` to consume and execute a parked approval.
@@ -2622,6 +2674,7 @@ mod tests {
             kind: "specialist".to_string(),
             role: "자료를 조사하고 핵심 브리프를 작성합니다.".to_string(),
             autonomy_level: 1,
+            write_mode: Some("workspace_write".to_string()),
             instructions_md: None,
             execution_mode: None,
             origin_template_id: None,
@@ -2636,6 +2689,7 @@ mod tests {
         assert_eq!(value["displayName"], "리서치 브리프 봇");
         assert_eq!(value["kind"], "specialist");
         assert_eq!(value["autonomyLevel"], 1);
+        assert_eq!(value["writeMode"], "workspace_write");
         assert!(value.get("instructionsMd").is_none());
         assert!(value.get("executionMode").is_none());
         assert!(value.get("originTemplateId").is_none());
@@ -2673,6 +2727,7 @@ mod tests {
                 kind: "specialist".to_string(),
                 role: "심화 실행".to_string(),
                 autonomy_level: 0,
+                write_mode: None,
                 instructions_md: detail.instructions_md.clone(),
                 execution_mode: Some(mode.to_string()),
                 origin_template_id: None,
@@ -3207,5 +3262,27 @@ mod tests {
         };
         assert!(!should_replace_bot_message(&same_rev_done, &same_rev_pass2));
         assert!(should_replace_bot_message(&same_rev_pass2, &same_rev_done));
+    }
+
+    #[test]
+    fn bot_chat_send_request_serializes_conversation_id_when_present() {
+        let with_conv = BotChatSendRequest {
+            content: "확인해줘".to_string(),
+            prompt: Some("확인해줘".to_string()),
+            text: None,
+            conversation_id: Some("conv-42".to_string()),
+            client_message_id: Some("gpui-1".to_string()),
+            deep_drill: None,
+            attachments: Vec::new(),
+        };
+        let v = serde_json::to_value(&with_conv).expect("serialize with conv");
+        assert_eq!(v.get("conversationId").and_then(Value::as_str), Some("conv-42"));
+
+        let without_conv = BotChatSendRequest {
+            conversation_id: None,
+            ..with_conv
+        };
+        let v_none = serde_json::to_value(&without_conv).expect("serialize without conv");
+        assert!(v_none.get("conversationId").is_none());
     }
 }

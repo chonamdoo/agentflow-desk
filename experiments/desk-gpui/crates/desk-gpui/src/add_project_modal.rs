@@ -129,6 +129,8 @@ pub struct AddProjectModalState {
     pub picking_folder: bool,
     pub error: Option<ProjectAddFailure>,
     pub show_raw_details: bool,
+    pub prefill_summary: Option<String>,
+    pub prefill_starter_prompt: Option<String>,
 }
 
 impl AddProjectModalState {
@@ -246,6 +248,17 @@ impl AddProjectModalState {
         self.picking_folder = false;
         self.error = None;
         self.show_raw_details = false;
+        self.prefill_summary = None;
+        self.prefill_starter_prompt = None;
+    }
+
+    pub fn set_room_prefill(&mut self, summary: Option<String>, starter_prompt: Option<String>) {
+        self.prefill_summary = summary
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.prefill_starter_prompt = starter_prompt
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
 }
 
@@ -295,6 +308,16 @@ impl AddProjectModal {
 
     pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.state.reset();
+        cx.notify();
+    }
+
+    pub fn set_room_prefill(
+        &mut self,
+        summary: Option<String>,
+        starter_prompt: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.set_room_prefill(summary, starter_prompt);
         cx.notify();
     }
 
@@ -1117,6 +1140,53 @@ impl Render for AddProjectModal {
             }
         }
 
+        if self.state.prefill_summary.is_some() || self.state.prefill_starter_prompt.is_some() {
+            let mut prefill_box = div()
+                .id("add-project-room-prefill-box")
+                .px_3()
+                .py_2p5()
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(palette.active_border())
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.ember))
+                        .child("그룹 대화에서 전달된 시작 초안"),
+                );
+            if let Some(summary) = self.state.prefill_summary.as_deref() {
+                prefill_box = prefill_box.child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .child(summary.to_string()),
+                );
+            }
+            if let Some(starter) = self.state.prefill_starter_prompt.as_deref()
+                && self.state.prefill_summary.as_deref() != Some(starter)
+            {
+                prefill_box = prefill_box.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg2))
+                        .child(starter.to_string()),
+                );
+            }
+            prefill_box = prefill_box.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(rgb(palette.fg3))
+                    .child("프로젝트를 등록하면 첫 작업 입력창에 자동으로 채워집니다."),
+            );
+            body = body.child(prefill_box);
+        }
+
         body = body.child(
             div()
                 .px_3()
@@ -1442,5 +1512,22 @@ mod tests {
         state.set_error(Some(*inexact));
         assert!(state.can_cleanup_v1_path().is_none());
         assert!(state.build_v1_cleanup_source().is_none());
+    }
+
+    #[test]
+    fn room_prefill_summary_and_starter_prompt_survive_until_reset() {
+        let mut state = AddProjectModalState::default();
+        state.set_room_prefill(
+            Some("  결제 리팩터링 요약  ".to_string()),
+            Some("  초기 구현을 시작해 주세요.  ".to_string()),
+        );
+        assert_eq!(state.prefill_summary.as_deref(), Some("결제 리팩터링 요약"));
+        assert_eq!(
+            state.prefill_starter_prompt.as_deref(),
+            Some("초기 구현을 시작해 주세요.")
+        );
+        state.reset();
+        assert!(state.prefill_summary.is_none());
+        assert!(state.prefill_starter_prompt.is_none());
     }
 }

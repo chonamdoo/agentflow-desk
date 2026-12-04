@@ -1,0 +1,637 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot};
+
+use crate::chat_attachments::SavedChatAttachment;
+
+static WORKSPACE_WRITE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>> =
+    OnceLock::new();
+
+pub const DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_STAGED_RO_ATTACHMENT_FILES: usize = 16;
+const MAX_STAGED_RO_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
+
+pub struct WorkspaceWriteLease {
+    _guard: OwnedMutexGuard<()>,
+}
+
+pub enum LeaseAcquireOutcome {
+    Acquired(WorkspaceWriteLease),
+    Cancelled,
+    TimedOut,
+}
+
+fn sanitize_workspace_segment(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        return fallback.to_string();
+    }
+    if cleaned == raw {
+        return cleaned;
+    }
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut suffix = String::with_capacity(8);
+    for b in &digest[..4] {
+        use std::fmt::Write;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    format!("{cleaned}-{suffix}")
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn set_dir_mode_0700(path: &Path) -> std::io::Result<()> {
+    set_mode(path, 0o700)
+}
+
+#[cfg(unix)]
+fn current_euid() -> std::io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    static CACHED_EUID: OnceLock<u32> = OnceLock::new();
+    if let Some(&uid) = CACHED_EUID.get() {
+        return Ok(uid);
+    }
+    let detected = fs::metadata("/proc/self")
+        .ok()
+        .map(|meta| meta.uid())
+        .or_else(|| {
+            let out = std::process::Command::new("/usr/bin/id")
+                .arg("-u")
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+        });
+    match detected {
+        Some(uid) => {
+            let _ = CACHED_EUID.set(uid);
+            Ok(uid)
+        }
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Unable to determine current effective user id",
+        )),
+    }
+}
+
+fn verify_secure_dir_metadata(meta: &fs::Metadata) -> std::io::Result<()> {
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Isolated workspace path is not a regular directory",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = current_euid()?;
+        if meta.uid() != expected_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Isolated workspace directory is not owned by the current user",
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Isolated workspace directory permissions are too permissive",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn create_secure_dir(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            verify_secure_dir_metadata(&meta)?;
+            set_dir_mode_0700(path)?;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)?;
+            set_dir_mode_0700(path)?;
+            let meta = fs::symlink_metadata(path)?;
+            verify_secure_dir_metadata(&meta)?;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn sibling_workspace_root(data_dir: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agentflow-desk");
+    match resolved.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(format!("{name}-workspaces")),
+        None => std::env::temp_dir().join(format!("{name}-workspaces")),
+    }
+}
+
+fn ensure_isolated_workspace_dir(
+    data_dir: &Path,
+    kind: &str,
+    scope_id: &str,
+) -> std::io::Result<PathBuf> {
+    let root = sibling_workspace_root(data_dir);
+    create_secure_dir(&root)?;
+    let kind_dir = root.join(sanitize_workspace_segment(kind, "misc"));
+    create_secure_dir(&kind_dir)?;
+    let target = kind_dir.join(sanitize_workspace_segment(scope_id, "default"));
+    create_secure_dir(&target)?;
+    let canon_root = fs::canonicalize(&root)?;
+    let canon_target = fs::canonicalize(&target)?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Isolated workspace escaped sibling root",
+        ));
+    }
+    if let Ok(canon_data) = fs::canonicalize(data_dir)
+        && (canon_target == canon_data || canon_target.starts_with(&canon_data))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Isolated workspace must remain outside data_dir",
+        ));
+    }
+    Ok(canon_target)
+}
+
+pub fn ensure_bot_workspace_dir(data_dir: &Path, bot_id: &str) -> std::io::Result<PathBuf> {
+    ensure_isolated_workspace_dir(data_dir, "bots", bot_id)
+}
+
+pub fn ensure_room_workspace_dir(data_dir: &Path, room_id: &str) -> std::io::Result<PathBuf> {
+    ensure_isolated_workspace_dir(data_dir, "rooms", room_id)
+}
+
+pub fn ensure_scratch_session_workspace_dir(
+    data_dir: &Path,
+    session_id: &str,
+) -> std::io::Result<PathBuf> {
+    ensure_isolated_workspace_dir(data_dir, "scratch", session_id)
+}
+
+pub fn ensure_isolated_mcp_tmp_dir() -> std::io::Result<PathBuf> {
+    let dir = std::env::temp_dir().join("afdesk-mcp");
+    create_secure_dir(&dir)?;
+    fs::canonicalize(&dir)
+}
+
+pub fn canonical_workspace_lease_key(cwd: &Path) -> PathBuf {
+    fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+}
+
+fn get_or_insert_workspace_lock(cwd: &Path) -> Arc<AsyncMutex<()>> {
+    let key = canonical_workspace_lease_key(cwd);
+    let map = WORKSPACE_WRITE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(AsyncMutex::new(()));
+    guard.insert(key, Arc::downgrade(&created));
+    created
+}
+
+pub async fn acquire_workspace_write_lease(cwd: &Path) -> WorkspaceWriteLease {
+    let lock = get_or_insert_workspace_lock(cwd);
+    let guard = lock.lock_owned().await;
+    WorkspaceWriteLease { _guard: guard }
+}
+
+pub async fn acquire_workspace_write_lease_cancellable<F>(
+    cwd: &Path,
+    cancel_rx: Option<&mut oneshot::Receiver<()>>,
+    timeout: Duration,
+    on_waiting: F,
+) -> LeaseAcquireOutcome
+where
+    F: FnOnce(),
+{
+    let lock = get_or_insert_workspace_lock(cwd);
+    if let Ok(guard) = lock.clone().try_lock_owned() {
+        return LeaseAcquireOutcome::Acquired(WorkspaceWriteLease { _guard: guard });
+    }
+    on_waiting();
+    let cancel_fut = async {
+        match cancel_rx {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = cancel_fut => LeaseAcquireOutcome::Cancelled,
+        guard = lock.lock_owned() => LeaseAcquireOutcome::Acquired(WorkspaceWriteLease { _guard: guard }),
+        _ = tokio::time::sleep(timeout) => LeaseAcquireOutcome::TimedOut,
+    }
+}
+
+pub struct StagedReadOnlyAttachments {
+    root_dir: PathBuf,
+    attachments: Vec<SavedChatAttachment>,
+    readable_dirs: Vec<PathBuf>,
+}
+
+struct StagedDirCleanupGuard {
+    dir: Option<PathBuf>,
+}
+
+impl Drop for StagedDirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = set_mode(&dir, 0o700);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+impl StagedReadOnlyAttachments {
+    pub fn stage_for_turn(
+        attachments: &[SavedChatAttachment],
+        extra_readable_dirs: &[PathBuf],
+    ) -> std::io::Result<Option<Self>> {
+        if attachments.is_empty() && extra_readable_dirs.is_empty() {
+            return Ok(None);
+        }
+        let raw_root = std::env::temp_dir().join(format!(
+            "afdesk-turn-att-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        create_secure_dir(&raw_root)?;
+        let root_dir = fs::canonicalize(&raw_root).unwrap_or(raw_root);
+        let mut cleanup_guard = StagedDirCleanupGuard {
+            dir: Some(root_dir.clone()),
+        };
+        let mut staged_attachments = Vec::with_capacity(attachments.len());
+        let mut seen_sources: HashSet<PathBuf> = HashSet::new();
+        let mut total_bytes = 0u64;
+        let mut copied_count = 0usize;
+
+        let make_dest_name = |src: &Path, idx: usize| -> String {
+            let base = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+                .unwrap_or("attachment");
+            format!("{idx:02}_{base}")
+        };
+
+        for att in attachments {
+            let Ok(meta) = fs::symlink_metadata(&att.path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(canon_src) = fs::canonicalize(&att.path) else {
+                continue;
+            };
+            let dest_name = make_dest_name(&canon_src, copied_count);
+            let dest_path = root_dir.join(dest_name);
+            fs::copy(&canon_src, &dest_path)?;
+            set_mode(&dest_path, 0o400)?;
+            seen_sources.insert(canon_src);
+            total_bytes = total_bytes.saturating_add(meta.len());
+            copied_count += 1;
+            let mut cloned = att.clone();
+            cloned.path = dest_path;
+            staged_attachments.push(cloned);
+        }
+
+        let mut extra_candidates: Vec<(std::time::SystemTime, String, PathBuf, u64)> = Vec::new();
+        for dir in extra_readable_dirs {
+            let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+                continue;
+            };
+            if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let src_path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&src_path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    continue;
+                }
+                let Ok(canon_src) = fs::canonicalize(&src_path) else {
+                    continue;
+                };
+                if !seen_sources.insert(canon_src.clone()) {
+                    continue;
+                }
+                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                let file_name = canon_src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                extra_candidates.push((modified, file_name, canon_src, meta.len()));
+            }
+        }
+        extra_candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        for (_, _, canon_src, file_len) in extra_candidates {
+            if copied_count >= MAX_STAGED_RO_ATTACHMENT_FILES
+                || total_bytes >= MAX_STAGED_RO_ATTACHMENT_BYTES
+            {
+                break;
+            }
+            if total_bytes.saturating_add(file_len) > MAX_STAGED_RO_ATTACHMENT_BYTES {
+                continue;
+            }
+            let dest_name = make_dest_name(&canon_src, copied_count);
+            let dest_path = root_dir.join(dest_name);
+            if fs::copy(&canon_src, &dest_path).is_ok() {
+                let _ = set_mode(&dest_path, 0o400);
+                total_bytes = total_bytes.saturating_add(file_len);
+                copied_count += 1;
+            }
+        }
+
+        if copied_count == 0 {
+            return Ok(None);
+        }
+        set_mode(&root_dir, 0o500)?;
+        cleanup_guard.dir = None;
+        Ok(Some(Self {
+            root_dir: root_dir.clone(),
+            attachments: staged_attachments,
+            readable_dirs: vec![root_dir],
+        }))
+    }
+
+    pub fn attachments(&self) -> &[SavedChatAttachment] {
+        &self.attachments
+    }
+
+    pub fn readable_dirs(&self) -> &[PathBuf] {
+        &self.readable_dirs
+    }
+}
+
+impl Drop for StagedReadOnlyAttachments {
+    fn drop(&mut self) {
+        let _ = set_mode(&self.root_dir, 0o700);
+        let _ = fs::remove_dir_all(&self.root_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sibling_workspaces_stay_outside_data_dir_with_0700_permissions() {
+        let base = std::env::temp_dir().join(format!(
+            "af-ws-iso-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let data_dir = base.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+
+        let bot_dir = ensure_bot_workspace_dir(&data_dir, "bot-1").expect("bot dir");
+        let room_dir = ensure_room_workspace_dir(&data_dir, "room-1").expect("room dir");
+        let scratch_dir =
+            ensure_scratch_session_workspace_dir(&data_dir, "sess-1").expect("scratch dir");
+        let canon_data = fs::canonicalize(&data_dir).expect("canon data");
+
+        for dir in [&bot_dir, &room_dir, &scratch_dir] {
+            assert!(dir.is_dir());
+            assert!(!dir.starts_with(&canon_data));
+            assert_ne!(dir, &canon_data);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(dir).expect("meta").permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700);
+            }
+        }
+        assert!(bot_dir.ends_with("bots/bot-1"));
+        assert!(room_dir.ends_with("rooms/room-1"));
+        assert!(scratch_dir.ends_with("scratch/sess-1"));
+
+        let mcp_tmp = ensure_isolated_mcp_tmp_dir().expect("mcp tmp");
+        assert!(!mcp_tmp.starts_with(&canon_data));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn workspace_write_lease_serializes_same_canonical_cwd() {
+        let base = std::env::temp_dir().join(format!(
+            "af-ws-lease-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        fs::create_dir_all(&base).expect("dir");
+        let lease1 = acquire_workspace_write_lease(&base).await;
+        let base_clone = base.clone();
+        let acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acquired_c = Arc::clone(&acquired);
+        let waiter = tokio::spawn(async move {
+            let _lease2 = acquire_workspace_write_lease(&base_clone).await;
+            acquired_c.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!acquired.load(std::sync::atomic::Ordering::SeqCst));
+        drop(lease1);
+        waiter.await.expect("waiter");
+        assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
+
+        let lease_hold = acquire_workspace_write_lease(&base).await;
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let waited_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waited_flag_c = Arc::clone(&waited_flag);
+        let cancel_handle = tokio::spawn({
+            let base_c = base.clone();
+            async move {
+                acquire_workspace_write_lease_cancellable(
+                    &base_c,
+                    Some(&mut cancel_rx),
+                    Duration::from_secs(10),
+                    || waited_flag_c.store(true, std::sync::atomic::Ordering::SeqCst),
+                )
+                .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(waited_flag.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = cancel_tx.send(());
+        assert!(matches!(
+            cancel_handle.await.expect("cancel task"),
+            LeaseAcquireOutcome::Cancelled
+        ));
+
+        let timeout_outcome = acquire_workspace_write_lease_cancellable(
+            &base,
+            None,
+            Duration::from_millis(25),
+            || {},
+        )
+        .await;
+        assert!(matches!(timeout_outcome, LeaseAcquireOutcome::TimedOut));
+        drop(lease_hold);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staged_readonly_attachments_copies_outside_data_dir_with_0500_0400_and_cleans_on_drop() {
+        let base = std::env::temp_dir().join(format!(
+            "af-stage-ro-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let data_dir = base.join("data");
+        let att_dir = data_dir.join("chat-attachments/bots/b1/conv-b1");
+        fs::create_dir_all(&att_dir).expect("att dir");
+        let extra_dir2 = data_dir.join("chat-attachments/bots/b1/conv-b2");
+        fs::create_dir_all(&extra_dir2).expect("extra dir 2");
+        let png_path = att_dir.join("shot.png");
+        let extra_path = att_dir.join("prior.txt");
+        let colliding_extra = extra_dir2.join("prior.txt");
+        fs::write(&png_path, b"\x89PNG\r\n\x1a\n1234").expect("write png");
+        fs::write(&extra_path, b"prior context").expect("write prior");
+        fs::write(&colliding_extra, b"prior context 2").expect("write colliding prior");
+
+        let saved = SavedChatAttachment {
+            id: "att-1".to_string(),
+            name: "shot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: 12,
+            path: png_path.clone(),
+            is_image: true,
+        };
+        let staged = StagedReadOnlyAttachments::stage_for_turn(
+            &[saved],
+            &[att_dir.clone(), extra_dir2.clone()],
+        )
+        .expect("stage")
+        .expect("some staged");
+        let staged_dir = staged.readable_dirs()[0].clone();
+        let staged_png = staged.attachments()[0].path.clone();
+        let canon_data = fs::canonicalize(&data_dir).expect("canon data");
+        assert!(!staged_dir.starts_with(&canon_data));
+        assert!(staged_png.starts_with(&staged_dir));
+        assert!(staged_dir.join("00_shot.png").exists());
+        assert!(staged_dir.join("01_prior.txt").exists());
+        assert!(staged_dir.join("02_prior.txt").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&staged_dir).expect("dir meta").permissions().mode() & 0o777;
+            let file_mode = fs::metadata(&staged_png).expect("file meta").permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o500);
+            assert_eq!(file_mode, 0o400);
+        }
+        drop(staged);
+        assert!(!staged_dir.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn staged_readonly_attachments_prioritizes_newest_mtime_when_capped() {
+        let base = std::env::temp_dir().join(format!(
+            "afdesk-ws-mtime-test-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let room_att_dir = base.join("room-att");
+        fs::create_dir_all(&room_att_dir).expect("create room att dir");
+        let epoch_base = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for idx in 0..20u64 {
+            let name = format!("file-{idx:02}.txt");
+            let path = room_att_dir.join(&name);
+            let file = fs::File::create(&path).expect("create file");
+            fs::write(&path, format!("content-{idx}")).expect("write file");
+            let mtime = epoch_base + Duration::from_secs(idx * 60);
+            file.set_modified(mtime).expect("set mtime");
+        }
+
+        let staged = StagedReadOnlyAttachments::stage_for_turn(&[], &[room_att_dir])
+            .expect("stage")
+            .expect("some staged");
+        let staged_dir = staged.readable_dirs()[0].clone();
+        let names: Vec<String> = fs::read_dir(&staged_dir)
+            .expect("read staged dir")
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(names.len(), MAX_STAGED_RO_ATTACHMENT_FILES);
+        for newest in 4..20u64 {
+            let suffix = format!("_file-{newest:02}.txt");
+            assert!(
+                names.iter().any(|n| n.ends_with(&suffix)),
+                "expected newest {suffix} in {names:?}"
+            );
+        }
+        for oldest in 0..4u64 {
+            let suffix = format!("_file-{oldest:02}.txt");
+            assert!(
+                !names.iter().any(|n| n.ends_with(&suffix)),
+                "expected oldest {suffix} excluded from {names:?}"
+            );
+        }
+        drop(staged);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_secure_dir_rejects_group_or_world_accessible_existing_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "afdesk-ws-perm-test-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        fs::create_dir_all(&base).expect("create base");
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        let err = create_secure_dir(&base).expect_err("0755 dir must fail closed");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        create_secure_dir(&base).expect("0700 owned dir must pass");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

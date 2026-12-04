@@ -618,6 +618,47 @@ impl ApprovalTier {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotWriteModeChoice {
+    #[default]
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+impl BotWriteModeChoice {
+    pub const ALL: [Self; 2] = [Self::ReadOnly, Self::WorkspaceWrite];
+
+    pub fn wire_value(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "읽기 전용",
+            Self::WorkspaceWrite => "작업 폴더 수정",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "파일 읽기·분석만 합니다.",
+            Self::WorkspaceWrite => "지정된 작업 폴더 안에서 파일을 만들고 수정합니다.",
+        }
+    }
+
+    pub fn default_for_preset_id(preset_id: &str) -> Self {
+        let lower_id = preset_id.trim().to_ascii_lowercase();
+        if matches!(lower_id.as_str(), "ui-design" | "coding-lead" | "coding") {
+            Self::WorkspaceWrite
+        } else {
+            Self::ReadOnly
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerBotRunEntry {
     pub title: String,
@@ -762,6 +803,7 @@ pub struct AddBotModalState {
     pub selected_template_id: Option<String>,
     pub selected_template_badge_chips: Vec<(String, StatusTone)>,
     pub approval_tier: ApprovalTier,
+    pub write_mode: BotWriteModeChoice,
     pub lock_safe_tier: bool,
     pub hosts: Vec<ExecHostChoice>,
     pub selected_host_id: String,
@@ -813,6 +855,7 @@ impl Default for AddBotModalState {
             selected_template_id: None,
             selected_template_badge_chips: Vec::new(),
             approval_tier: ApprovalTier::AskEveryTime,
+            write_mode: BotWriteModeChoice::ReadOnly,
             lock_safe_tier: false,
             hosts: vec![ExecHostChoice::local_default()],
             selected_host_id: "local".to_string(),
@@ -1002,6 +1045,7 @@ impl AddBotModalState {
         self.execution_mode = BotExecutionMode::default();
         self.role_composer.clear();
         self.approval_tier = ApprovalTier::AskEveryTime;
+        self.write_mode = BotWriteModeChoice::ReadOnly;
         self.lock_safe_tier = false;
         self.link_import_open = false;
         self.reset_subagent_defaults();
@@ -1027,6 +1071,7 @@ impl AddBotModalState {
         self.role_composer.clear();
         self.role_composer.replace_text_in_range(None, tpl.role);
         self.approval_tier = ApprovalTier::AskEveryTime;
+        self.write_mode = BotWriteModeChoice::ReadOnly;
         self.lock_safe_tier = true;
         self.link_import_open = false;
         self.reset_subagent_defaults();
@@ -1076,6 +1121,7 @@ impl AddBotModalState {
         self.role_composer.clear();
         self.role_composer.replace_text_in_range(None, &bot.role);
         self.approval_tier = ApprovalTier::AskEveryTime;
+        self.write_mode = BotWriteModeChoice::ReadOnly;
         self.lock_safe_tier = false;
         self.link_import_open = false;
         self.error_message = None;
@@ -1123,6 +1169,7 @@ impl AddBotModalState {
             &format!("{raw}에서 가져온 구성을 바탕으로 안전하게 작업을 수행합니다."),
         );
         self.approval_tier = ApprovalTier::AskEveryTime;
+        self.write_mode = BotWriteModeChoice::ReadOnly;
         self.lock_safe_tier = true;
         self.link_import_open = false;
         self.reset_subagent_defaults();
@@ -1150,6 +1197,7 @@ impl AddBotModalState {
             .replace_text_in_range(None, preset.default_instructions);
         self.instructions_composer.set_cursor_utf8(0);
         self.execution_mode = BotExecutionMode::from_wire(Some(preset.execution_mode));
+        self.write_mode = BotWriteModeChoice::default_for_preset_id(preset.slug_base);
         self.lock_safe_tier = false;
         self.reset_subagent_defaults();
         self.error_message = None;
@@ -1175,6 +1223,7 @@ impl AddBotModalState {
         self.selected_template_id = None;
         self.selected_template_badge_chips.clear();
         self.approval_tier = ApprovalTier::AskEveryTime;
+        self.write_mode = BotWriteModeChoice::ReadOnly;
         self.lock_safe_tier = false;
         self.selected_host_id = "local".to_string();
         self.selected_agent_harness = self
@@ -1861,6 +1910,11 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
         } else {
             self.approval_tier
         };
+        let write_mode = if self.lock_safe_tier {
+            BotWriteModeChoice::ReadOnly
+        } else {
+            self.write_mode
+        };
         let capabilities = if self.browser_enabled {
             let mut caps = vec![BotCapabilityInput {
                 capability: "browser.read".to_string(),
@@ -1887,6 +1941,7 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
             kind: "specialist".to_string(),
             role,
             autonomy_level: tier.autonomy_level(),
+            write_mode: Some(write_mode.wire_value().to_string()),
             instructions_md,
             execution_mode: Some(self.execution_mode.as_str().to_string()),
             origin_template_id: self.selected_template_id.clone(),
@@ -5211,26 +5266,29 @@ impl AddBotModal {
             .map(agent_outcome_hint)
             .unwrap_or_else(|| "기본 워크스페이스 에이전트 런타임으로 실행합니다.".to_string());
 
+        let selected_write_mode = if self.state.lock_safe_tier {
+            BotWriteModeChoice::ReadOnly
+        } else {
+            self.state.write_mode
+        };
         let mut tier_row = div()
             .w_full()
-            .min_w_0()
             .flex()
-            .flex_wrap()
-            .items_center()
+            .flex_col()
             .gap_1()
             .p_1()
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line));
-        for (idx, tier) in ApprovalTier::ALL.iter().copied().enumerate() {
-            let active = selected_tier == tier;
+        for (idx, mode) in BotWriteModeChoice::ALL.iter().copied().enumerate() {
+            let active = selected_write_mode == mode;
+            let locked = self.state.lock_safe_tier;
             tier_row = tier_row.child(
                 div()
-                    .id(("add-bot-tier", idx))
-                    .flex_1()
-                    .min_w_0()
-                    .px_2()
+                    .id(("add-bot-write-mode", idx))
+                    .w_full()
+                    .px_2p5()
                     .py_1p5()
                     .rounded(px(radius::SM))
                     .bg(if active {
@@ -5244,30 +5302,42 @@ impl AddBotModal {
                     } else {
                         crate::theme::transparent()
                     })
-                    .text_center()
-                    .text_size(px(11.0))
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .when(!locked, |row| {
+                        row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.write_mode = mode;
+                            cx.notify();
+                        }))
                     })
-                    .text_color(if active {
-                        rgb(palette.fg)
-                    } else if self.state.lock_safe_tier {
-                        rgb(palette.fg4)
-                    } else {
-                        rgb(palette.fg3)
-                    })
-                    .when(!self.state.lock_safe_tier, |d| {
-                        d.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.approval_tier = tier;
-                                cx.notify();
-                            }))
-                    })
-                    .child(tier.label()),
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                rgb(palette.fg)
+                            } else if locked {
+                                rgb(palette.fg4)
+                            } else {
+                                rgb(palette.fg2)
+                            })
+                            .child(mode.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(if locked && !active {
+                                rgb(palette.fg4)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .child(mode.description()),
+                    ),
             );
         }
 
@@ -9203,5 +9273,65 @@ mod tests {
         );
         assert_eq!(state.pending_latest_template_instructions(), None);
         assert!(!state.apply_latest_template_instructions());
+    }
+
+    #[test]
+    fn ui_design_and_coding_presets_default_to_workspace_write_mode() {
+        let mut ui_state = AddBotModalState::default();
+        ui_state.apply_preset(UI_DESIGN_PRESET_INDEX);
+        assert_eq!(ui_state.write_mode, BotWriteModeChoice::WorkspaceWrite);
+        let ui_req = ui_state.build_request().expect("ui design req");
+        assert_eq!(ui_req.write_mode.as_deref(), Some("workspace_write"));
+
+        let mut coding_state = AddBotModalState::default();
+        coding_state.apply_preset(1);
+        assert_eq!(coding_state.write_mode, BotWriteModeChoice::WorkspaceWrite);
+        let coding_req = coding_state.build_request().expect("coding req");
+        assert_eq!(coding_req.write_mode.as_deref(), Some("workspace_write"));
+
+        let mut research_state = AddBotModalState::default();
+        research_state.apply_preset(MARKET_RESEARCH_PRESET_INDEX);
+        assert_eq!(research_state.write_mode, BotWriteModeChoice::ReadOnly);
+        let research_req = research_state.build_request().expect("research req");
+        assert_eq!(research_req.write_mode.as_deref(), Some("read_only"));
+
+        assert_eq!(
+            BotWriteModeChoice::default_for_preset_id("ui-design"),
+            BotWriteModeChoice::WorkspaceWrite
+        );
+        assert_eq!(
+            BotWriteModeChoice::default_for_preset_id("coding-lead"),
+            BotWriteModeChoice::WorkspaceWrite
+        );
+        assert_eq!(
+            BotWriteModeChoice::default_for_preset_id("coding"),
+            BotWriteModeChoice::WorkspaceWrite
+        );
+        assert_eq!(
+            BotWriteModeChoice::default_for_preset_id("custom-bot"),
+            BotWriteModeChoice::ReadOnly
+        );
+
+        let mut tpl_state = AddBotModalState::default();
+        let ui_tpl = BOT_TEMPLATES
+            .iter()
+            .find(|t| t.id == UI_DESIGN_SLUG)
+            .expect("ui-design template");
+        tpl_state.apply_template(ui_tpl);
+        assert!(tpl_state.lock_safe_tier);
+        assert_eq!(tpl_state.write_mode, BotWriteModeChoice::ReadOnly);
+        tpl_state.write_mode = BotWriteModeChoice::WorkspaceWrite;
+        let locked_tpl_req = tpl_state.build_request().expect("locked template req");
+        assert_eq!(locked_tpl_req.write_mode.as_deref(), Some("read_only"));
+
+        let mut link_state = AddBotModalState::default();
+        link_state
+            .link_url_composer
+            .replace_text_in_range(None, "https://example.com/coding-bot.json");
+        link_state.apply_link_url().expect("link import");
+        assert!(link_state.lock_safe_tier);
+        link_state.write_mode = BotWriteModeChoice::WorkspaceWrite;
+        let locked_link_req = link_state.build_request().expect("locked link req");
+        assert_eq!(locked_link_req.write_mode.as_deref(), Some("read_only"));
     }
 }

@@ -223,6 +223,27 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         return SurfaceMapper.room(dto.room)
     }
 
+    public func fetchRoomMessagesPage(
+        roomId: String,
+        beforeSeq: String?,
+        limit: Int
+    ) async throws -> RoomMessagesPage? {
+        let (profile, token) = try await activeContext()
+        let encodedRoom = try encodedSegment(roomId, field: "roomId")
+        let clampedLimit = BoundedPaging.clampLimit(limit)
+        var queryItems = [URLQueryItem(name: "limit", value: String(clampedLimit))]
+        if let cleanBefore = beforeSeq?.trimmingCharacters(in: .whitespacesAndNewlines), !cleanBefore.isEmpty {
+            queryItems.append(URLQueryItem(name: "beforeSeq", value: cleanBefore))
+        }
+        let dto: RoomMessagesPageDTO = try await apiClient.get(
+            baseURL: profile.baseURL,
+            path: "/api/bots/rooms/\(encodedRoom)/messages",
+            queryItems: queryItems,
+            bearerToken: token
+        )
+        return SurfaceMapper.roomMessagesPage(dto, fallbackRoomId: roomId)
+    }
+
     public func createRoom(
         name: String,
         mode: String,
@@ -328,6 +349,30 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         resume: Bool,
         deepDrill: Bool?
     ) async throws -> RoomSummary {
+        try await sendRoomMessage(
+            roomId: roomId,
+            content: content,
+            turnSeq: turnSeq,
+            targetBotId: targetBotId,
+            attachments: attachments,
+            sendMode: sendMode,
+            resume: resume,
+            deepDrill: deepDrill,
+            replyTarget: nil
+        )
+    }
+
+    public func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool,
+        deepDrill: Bool?,
+        replyTarget: RoomReplyTarget?
+    ) async throws -> RoomSummary {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
@@ -343,7 +388,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
                 attachments: attachments,
                 sendMode: sendMode?.rawValue,
                 resume: resume ? true : nil,
-                deepDrill: deepDrill
+                deepDrill: deepDrill,
+                replyTarget: replyTarget
             ),
             bearerToken: token
         )

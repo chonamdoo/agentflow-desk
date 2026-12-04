@@ -1975,7 +1975,7 @@ async fn execute_dispatched_routine_run(
         "deepDrill": deep_drill,
     });
     let prepared = run_db(&runtime.db, move |db| {
-        prepare_bot_chat_turn(db, &prep_bot_id, &prep_body, BotChatOrigin::Direct)
+        prepare_bot_chat_turn(db, &prep_bot_id, &prep_body, BotChatOrigin::Routine)
     })
     .await;
 

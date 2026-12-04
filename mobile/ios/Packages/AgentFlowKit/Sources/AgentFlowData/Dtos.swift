@@ -56,6 +56,7 @@ public struct BotsListResponseDTO: Decodable, Sendable {
         public let pendingApprovals: Int?
         public let activeRunId: String?
         public let executionMode: String?
+        public let writeMode: String?
     }
     public let bots: [BotItemDTO]
 }
@@ -141,6 +142,7 @@ public struct BotDetailResponseDTO: Decodable, Sendable {
     public let providerPreference: ProviderPreference?
     public let bot: BotsListResponseDTO.BotItemDTO?
     public let executionMode: String?
+    public let writeMode: String?
     public let capabilities: [CapabilityDTO]?
     public let routines: [RoutineDTO]?
     public let deliverables: [DeliverableDTO]?
@@ -574,10 +576,16 @@ struct BotChatReceipt: Decodable {
 }
 
 enum DtoMapper {
-    static func mapBot(_ dto: BotsListResponseDTO.BotItemDTO, fallbackExecutionMode: String? = nil) -> BotSummary {
+    static func mapBot(
+        _ dto: BotsListResponseDTO.BotItemDTO,
+        fallbackExecutionMode: String? = nil,
+        fallbackWriteMode: String? = nil
+    ) -> BotSummary {
         let rawState = (dto.state ?? "IDLE").uppercased()
         let characterState = BotCharacterState(rawValue: rawState) ?? (rawState == "RUNNING" ? .working : .idle)
         let cardState = CardState(rawValue: rawState) ?? (rawState == "RUNNING" ? .working : .idle)
+        let rawWriteMode = (dto.writeMode ?? fallbackWriteMode)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedWriteMode = (rawWriteMode?.isEmpty == false) ? rawWriteMode : nil
         return BotSummary(
             id: dto.botId,
             slug: dto.slug,
@@ -589,7 +597,8 @@ enum DtoMapper {
             policyEpoch: dto.policyEpoch ?? 1,
             pendingApprovals: dto.pendingApprovals ?? 0,
             activeRunId: dto.activeRunId,
-            executionMode: BotExecutionMode(rawOptional: dto.executionMode ?? fallbackExecutionMode)
+            executionMode: BotExecutionMode(rawOptional: dto.executionMode ?? fallbackExecutionMode),
+            writeMode: resolvedWriteMode
         )
     }
 
@@ -881,7 +890,7 @@ extension DtoMapper {
         )
         let routines = (dto.routines ?? []).map { mapRoutine($0, fallbackBotId: dto.bot?.botId ?? "") }
         return BotDetailSnapshot(
-            bot: dto.bot.map { mapBot($0, fallbackExecutionMode: dto.executionMode) },
+            bot: dto.bot.map { mapBot($0, fallbackExecutionMode: dto.executionMode, fallbackWriteMode: dto.writeMode) },
             model: dto.providerPreference?.model,
             deliverables: mapDeliverables(dto),
             routines: routines,

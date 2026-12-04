@@ -48,6 +48,8 @@ import com.agentflow.mobile.core.model.ResumableSession
 import com.agentflow.mobile.core.model.ResumeRecoveryResult
 import com.agentflow.mobile.core.model.RoomCardActionKind
 import com.agentflow.mobile.core.model.RoomCardCommitResult
+import com.agentflow.mobile.core.model.RoomMessagesPage
+import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
@@ -340,6 +342,13 @@ interface DeskRealtimeRepository {
 interface RoomRepository {
     suspend fun listRooms(): Result<List<RoomSummary>>
     suspend fun getRoom(roomId: String): Result<RoomSummary>
+    suspend fun listRoomMessagesPage(
+        roomId: String,
+        beforeSeq: String? = null,
+        limit: Int = DEFAULT_ROOM_MESSAGES_PAGE_SIZE,
+    ): Result<RoomMessagesPage> = Result.failure(
+        UnsupportedOperationException("메시지 페이지 조회를 지원하지 않는 저장소입니다."),
+    )
     suspend fun createRoom(
         name: String,
         botIds: List<String>,
@@ -388,6 +397,16 @@ interface RoomRepository {
         resume: Boolean = false,
         deepDrill: Boolean?,
     ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq, attachments, sendMode, resume)
+    suspend fun sendMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int? = null,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        sendMode: RoomSendMode? = null,
+        resume: Boolean = false,
+        deepDrill: Boolean?,
+        replyTarget: RoomReplyTarget?,
+    ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq, attachments, sendMode, resume, deepDrill)
     suspend fun stopRoom(
         roomId: String,
         reason: String? = null,
@@ -411,6 +430,10 @@ interface RoomRepository {
         UnsupportedOperationException("카드 실행을 지원하지 않는 저장소입니다."),
     )
     fun observeRealtimeEvents(): Flow<DeskRealtimeEvent>
+
+    companion object {
+        const val DEFAULT_ROOM_MESSAGES_PAGE_SIZE: Int = 40
+    }
 }
 
 enum class HealthStudioFailureKind {

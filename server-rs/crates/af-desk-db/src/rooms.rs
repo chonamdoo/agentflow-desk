@@ -1,8 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
+use af_redact::{SecretVerdict, inspect_chat_markdown_for_persistence};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::write::{
@@ -111,6 +115,10 @@ pub struct RoomMessageMeta {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_events: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_target: Option<Value>,
 }
 
 /// Snapshot of room state and transcript needed by the multi-bot execution engine.
@@ -172,6 +180,8 @@ pub enum RoomTurnNext {
 pub struct RoomBotTurnCommit {
     pub room_id: String,
     pub expected_chain_id: Option<String>,
+    pub expected_turn_seq: Option<i64>,
+    pub expected_turn_progress: Option<(i64, i64)>,
     pub bot_id: String,
     pub content: String,
     pub provider: Option<String>,
@@ -180,8 +190,79 @@ pub struct RoomBotTurnCommit {
     pub status: String,
     pub tool_events: Vec<Value>,
     pub tokens_used: i64,
+    pub duration_ms: Option<i64>,
     pub action_proposal: Option<RoomActionProposalInsert>,
     pub next: RoomTurnNext,
+}
+
+fn sanitize_room_workspace_segment(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        return fallback.to_string();
+    }
+    if cleaned == raw {
+        return cleaned;
+    }
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut suffix = String::with_capacity(8);
+    for b in &digest[..4] {
+        use std::fmt::Write;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    format!("{cleaned}-{suffix}")
+}
+
+pub fn resolve_room_workspace_path(data_dir: &Path, room_id: &str) -> PathBuf {
+    let resolved = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("agentflow-desk");
+    let root = match resolved.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(format!("{name}-workspaces")),
+        None => std::env::temp_dir().join(format!("{name}-workspaces")),
+    };
+    let target = root
+        .join("rooms")
+        .join(sanitize_room_workspace_segment(room_id, "default"));
+    fs::canonicalize(&target).unwrap_or(target)
+}
+
+pub fn room_workspace_label(workspace_path: &Path, fallback: &str) -> String {
+    workspace_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+pub fn attach_room_workspace_fields(room: &mut Value, data_dir: &Path) {
+    let Some(room_id) = room
+        .get("roomId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return;
+    };
+    let workspace_path = resolve_room_workspace_path(data_dir, &room_id);
+    let workspace_label = room_workspace_label(&workspace_path, &room_id);
+    if let Some(map) = room.as_object_mut() {
+        map.insert(
+            "workspacePath".to_string(),
+            Value::String(workspace_path.display().to_string()),
+        );
+        map.insert("workspaceLabel".to_string(), Value::String(workspace_label));
+    }
 }
 
 /// Result returned after committing a bot turn to a room.
@@ -360,6 +441,9 @@ fn serialize_room_message(input: &MessageWireInput<'_>) -> Value {
         "model": input.meta.model,
         "status": input.meta.status,
         "toolEvents": input.meta.tool_events,
+        "durationMs": input.meta.duration_ms,
+        "elapsedMs": input.meta.duration_ms,
+        "replyTarget": input.meta.reply_target,
         "createdAt": input.created_at,
         "seqOrder": input.seq_order,
     })
@@ -879,6 +963,12 @@ fn insert_room_message_tx(
     now_ms: i64,
     meta: &RoomMessageMeta,
 ) -> Result<Value, DbError> {
+    if inspect_chat_markdown_for_persistence(body_text) != SecretVerdict::Clean {
+        return Err(DbError::InvalidInput {
+            code: "secret_detected",
+            message: "Refusing to persist unredacted secret in room message".to_string(),
+        });
+    }
     let purging: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'room' AND owner_id = ?1)",
         [room_id],
@@ -1335,7 +1425,10 @@ impl DeskDb {
                         continue;
                     }
                 }
-                let serialized = serialize_room_summary(conn, &row, false)?;
+                let mut serialized = serialize_room_summary(conn, &row, false)?;
+                if let Some(data_dir) = self.data_dir() {
+                    attach_room_workspace_fields(&mut serialized, data_dir);
+                }
                 if let Some(bid) = bot_filter.as_deref() {
                     let is_coord =
                         serialized.get("coordinatorBotId").and_then(Value::as_str) == Some(bid);
@@ -1638,7 +1731,235 @@ impl DeskDb {
                 });
             }
             let row = load_room_row(conn, room_id)?;
-            serialize_room_summary(conn, &row, true)
+            let mut room = serialize_room_summary(conn, &row, true)?;
+            if let Some(data_dir) = self.data_dir() {
+                attach_room_workspace_fields(&mut room, data_dir);
+            }
+            Ok(room)
+        })
+    }
+
+    pub fn reconcile_orphaned_rooms_on_boot(&self) -> Result<(usize, usize), DbError> {
+        const BOOT_ROOM_INTERRUPTION_NOTICE: &str =
+            "실행 중단 · 서버 재시작으로 이전 턴이 중단되었습니다.";
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut pass_stmt = tx.prepare(
+                    "SELECT chain_id, COALESCE(SUM(COALESCE(reserved, 0)), 0)
+                     FROM chain_pass
+                     WHERE actual IS NULL
+                     GROUP BY chain_id",
+                )?;
+                let chain_deltas: Vec<(String, i64)> = pass_stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(pass_stmt);
+
+                let settled_passes = tx.execute(
+                    "UPDATE chain_pass
+                     SET actual = COALESCE(reserved, 0), settled_at = ?1
+                     WHERE actual IS NULL",
+                    [now],
+                )?;
+                for (chain_id, delta) in &chain_deltas {
+                    if *delta > 0 {
+                        tx.execute(
+                            "UPDATE p4_room_chains
+                             SET tokens_used = tokens_used + ?1
+                             WHERE chain_id = ?2",
+                            params![delta, chain_id],
+                        )?;
+                    }
+                }
+
+                let mut stmt = tx.prepare(
+                    "SELECT room_id, active_chain_id, turn_seq
+                     FROM p4_rooms
+                     WHERE state IN ('TURN_ACTIVE', 'ROUTING')",
+                )?;
+                let orphaned_rooms: Vec<(String, Option<String>, i64)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+
+                let mut reconciled_rooms = 0usize;
+                for (room_id, active_chain_id, turn_seq) in &orphaned_rooms {
+                    let changed = tx.execute(
+                        "UPDATE p4_rooms
+                         SET state = 'IDLE',
+                             turn_owner = NULL,
+                             turn_seq = turn_seq + 1,
+                             updated_at = ?1
+                         WHERE room_id = ?2 AND state IN ('TURN_ACTIVE', 'ROUTING')",
+                        params![now, room_id],
+                    )?;
+                    if changed == 1 {
+                        reconciled_rooms += 1;
+                        let next_turn_seq = turn_seq + 1;
+                        let meta = RoomMessageMeta {
+                            turn_seq: Some(next_turn_seq),
+                            status: Some("failed".to_string()),
+                            ..RoomMessageMeta::default()
+                        };
+                        if let Ok(msg) = insert_room_message_tx(
+                            tx,
+                            room_id,
+                            active_chain_id.as_deref(),
+                            "system",
+                            "system",
+                            BOOT_ROOM_INTERRUPTION_NOTICE,
+                            now,
+                            &meta,
+                        ) {
+                            emit_room_message_event_tx(
+                                tx,
+                                room_id,
+                                active_chain_id.as_deref(),
+                                "IDLE",
+                                next_turn_seq,
+                                &msg,
+                            )?;
+                        }
+                        emit_room_updated_event_tx(tx, room_id)?;
+                    }
+                }
+                Ok((reconciled_rooms, settled_passes))
+            })
+        })
+    }
+
+    pub fn recover_p4_room_to_idle_on_commit_failure(
+        &self,
+        room_id: &str,
+        expected_chain_id: Option<&str>,
+        notice: &str,
+    ) -> Result<bool, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let room = load_room_row(tx, room_id)?;
+                if !matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING") {
+                    return Ok(false);
+                }
+                if let Some(expected) = expected_chain_id
+                    && room.active_chain_id.as_deref() != Some(expected)
+                {
+                    return Ok(false);
+                }
+                let next_turn_seq = room.turn_seq + 1;
+                let changed = tx.execute(
+                    "UPDATE p4_rooms
+                     SET state = 'IDLE',
+                         turn_owner = NULL,
+                         turn_seq = turn_seq + 1,
+                         updated_at = ?1
+                     WHERE room_id = ?2 AND turn_seq = ?3",
+                    params![now, room.room_id, room.turn_seq],
+                )?;
+                if changed != 1 {
+                    return Ok(false);
+                }
+                if let Some(cid) = room.active_chain_id.as_deref() {
+                    tx.execute(
+                        "UPDATE p4_room_chains SET status = 'closed' WHERE chain_id = ?1",
+                        [cid],
+                    )?;
+                }
+                let meta = RoomMessageMeta {
+                    turn_seq: Some(next_turn_seq),
+                    status: Some("failed".to_string()),
+                    ..RoomMessageMeta::default()
+                };
+                if let Ok(msg) = insert_room_message_tx(
+                    tx,
+                    room_id,
+                    room.active_chain_id.as_deref(),
+                    "system",
+                    "system",
+                    notice,
+                    now,
+                    &meta,
+                ) {
+                    emit_room_message_event_tx(
+                        tx,
+                        room_id,
+                        room.active_chain_id.as_deref(),
+                        "IDLE",
+                        next_turn_seq,
+                        &msg,
+                    )?;
+                }
+                emit_room_updated_event_tx(tx, room_id)?;
+                Ok(true)
+            })
+        })
+    }
+
+    pub fn append_p4_room_notice_message(
+        &self,
+        room_id: &str,
+        content: &str,
+        author_ref: Option<&str>,
+    ) -> Result<Value, DbError> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(DbError::InvalidInput {
+                code: "empty_message",
+                message: "Notice message content is required".to_string(),
+            });
+        }
+        let author = author_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("af-core");
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let purging: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM history_purge WHERE kind = 'room' AND owner_id = ?1)",
+                    [room_id],
+                    |r| r.get(0),
+                )?;
+                if purging {
+                    return Err(DbError::NotFound {
+                        code: "room_not_found",
+                        message: format!("No room {room_id}"),
+                    });
+                }
+                let room = load_room_row(tx, room_id)?;
+                if room.state == "ARCHIVED" {
+                    return Err(DbError::Conflict {
+                        code: "room_archived",
+                        message: format!("Room {room_id} is archived"),
+                    });
+                }
+                let meta = RoomMessageMeta {
+                    turn_seq: Some(room.turn_seq),
+                    status: Some("done".to_string()),
+                    ..RoomMessageMeta::default()
+                };
+                let msg = insert_room_message_tx(
+                    tx,
+                    room_id,
+                    room.active_chain_id.as_deref(),
+                    "system",
+                    author,
+                    trimmed,
+                    now,
+                    &meta,
+                )?;
+                emit_room_message_event_tx(
+                    tx,
+                    room_id,
+                    room.active_chain_id.as_deref(),
+                    &room.state,
+                    room.turn_seq,
+                    &msg,
+                )?;
+                emit_room_updated_event_tx(tx, room_id)?;
+                Ok(msg)
+            })
         })
     }
 
@@ -1768,7 +2089,13 @@ impl DeskDb {
         }
         self.with_conn(|conn| {
             let outcome = with_write_tx(conn, |tx| {
-                let _ = load_room_row(tx, room_id)?;
+                let room = load_room_row(tx, room_id)?;
+                if room.state == "ARCHIVED" {
+                    return Err(DbError::Conflict {
+                        code: "room_archived",
+                        message: format!("Cannot settle owner card in archived room {room_id}"),
+                    });
+                }
                 let rec = load_owner_card_by_id(tx, room_id, card_id)?;
                 if rec.kind != "action_proposal" {
                     return Err(DbError::InvalidInput {
@@ -1902,7 +2229,7 @@ impl DeskDb {
     ) -> Result<RoomBotTurnOutcome, DbError> {
         let now = now_millis();
         self.with_conn(|conn| {
-            let (msg, halted_reason, next_bot_id) = with_write_tx(conn, |tx| {
+            with_write_tx(conn, |tx| {
                 let mut room = load_room_row(tx, &input.room_id)?;
                 if matches!(
                     room.state.as_str(),
@@ -1923,6 +2250,38 @@ impl DeskDb {
                         code: "room_chain_superseded",
                         message: format!("Room {} moved to a newer chain", input.room_id),
                     });
+                }
+                if let Some(expected_seq) = input.expected_turn_seq
+                    && room.turn_seq != expected_seq
+                {
+                    return Err(DbError::Conflict {
+                        code: "turn_seq_conflict",
+                        message: format!(
+                            "Room {} turn_seq conflict: expected {expected_seq}, current {}",
+                            input.room_id, room.turn_seq
+                        ),
+                    });
+                }
+                if let Some((expected_hops, expected_standup_idx)) = input.expected_turn_progress {
+                    if !matches!(room.state.as_str(), "TURN_ACTIVE" | "ROUTING") {
+                        return Err(DbError::Conflict {
+                            code: "room_not_active",
+                            message: format!(
+                                "Room {} is no longer active for turn commit (state '{}')",
+                                input.room_id, room.state
+                            ),
+                        });
+                    }
+                    if room.hops != expected_hops || room.standup_next_index != expected_standup_idx
+                    {
+                        return Err(DbError::Conflict {
+                            code: "turn_seq_conflict",
+                            message: format!(
+                                "Room {} bot turn progress already advanced: expected ({expected_hops}, {expected_standup_idx}), current ({}, {})",
+                                input.room_id, room.hops, room.standup_next_index
+                            ),
+                        });
+                    }
                 }
 
                 let members = load_room_members(tx, &input.room_id)?;
@@ -1961,9 +2320,10 @@ impl DeskDb {
                     Ok(())
                 };
 
-                if matches!(input.next, RoomTurnNext::NextBot { .. })
-                    && token_budget > 0
-                    && tokens_used_after >= token_budget
+                let (msg, halted_reason, next_bot_id) = (|| -> Result<(Value, Option<String>, Option<String>), DbError> {
+                    if matches!(input.next, RoomTurnNext::NextBot { .. })
+                        && token_budget > 0
+                        && tokens_used_after >= token_budget
                 {
                     let next_turn_seq = room.turn_seq + 1;
                     let hop_num = u32::try_from(room.hops + 1).ok();
@@ -1977,6 +2337,7 @@ impl DeskDb {
                         model: input.model.clone(),
                         status: Some(input.status.clone()),
                         tool_events: input.tool_events.clone(),
+                        duration_ms: input.duration_ms,
                         ..RoomMessageMeta::default()
                     };
                     let msg = insert_room_message_tx(
@@ -2030,6 +2391,7 @@ impl DeskDb {
                                 model: input.model.clone(),
                                 status: Some(input.status.clone()),
                                 tool_events: input.tool_events.clone(),
+                                duration_ms: input.duration_ms,
                                 ..RoomMessageMeta::default()
                             };
                             let msg = insert_room_message_tx(
@@ -2087,6 +2449,7 @@ impl DeskDb {
                                 model: input.model.clone(),
                                 status: Some(input.status.clone()),
                                 tool_events: input.tool_events.clone(),
+                                duration_ms: input.duration_ms,
                                 ..RoomMessageMeta::default()
                             };
                             let msg = insert_room_message_tx(
@@ -2153,6 +2516,7 @@ impl DeskDb {
                             model: input.model.clone(),
                             status: Some(input.status.clone()),
                             tool_events: input.tool_events.clone(),
+                            duration_ms: input.duration_ms,
                             ..RoomMessageMeta::default()
                         };
                         let msg = insert_room_message_tx(
@@ -2224,6 +2588,7 @@ impl DeskDb {
                             model: input.model.clone(),
                             status: Some(input.status.clone()),
                             tool_events: input.tool_events.clone(),
+                            duration_ms: input.duration_ms,
                             ..RoomMessageMeta::default()
                         };
                         let msg = insert_room_message_tx(
@@ -2291,6 +2656,7 @@ impl DeskDb {
                             model: input.model.clone(),
                             status: Some("failed".to_string()),
                             tool_events: input.tool_events.clone(),
+                            duration_ms: input.duration_ms,
                             ..RoomMessageMeta::default()
                         };
                         let msg = insert_room_message_tx(
@@ -2334,14 +2700,15 @@ impl DeskDb {
                         Ok((msg, None, None))
                     }
                 }
-            })?;
-            let row = load_room_row(conn, &input.room_id)?;
-            let room = serialize_room_summary(conn, &row, true)?;
-            Ok(RoomBotTurnOutcome {
-                room,
-                message: msg,
-                halted_reason,
-                next_bot_id,
+                })()?;
+                let row = load_room_row(tx, &input.room_id)?;
+                let room_summary = serialize_room_summary(tx, &row, true)?;
+                Ok(RoomBotTurnOutcome {
+                    room: room_summary,
+                    message: msg,
+                    halted_reason,
+                    next_bot_id,
+                })
             })
         })
     }
@@ -2496,6 +2863,10 @@ impl DeskDb {
                     )?;
                 }
 
+                let persisted_reply_target = body
+                    .get("replyTarget")
+                    .filter(|v| v.is_object())
+                    .cloned();
                 let next_turn_seq = room.turn_seq + 1;
                 let msg = if let Some(content) = raw_content.as_deref() {
                     let msg_meta = RoomMessageMeta {
@@ -2509,6 +2880,7 @@ impl DeskDb {
                         },
                         in_room_handoff: room.mode == "pipeline"
                             && (handoff_flag || to_bot_req.is_some()),
+                        reply_target: persisted_reply_target,
                         ..RoomMessageMeta::default()
                     };
                     Some(insert_room_message_tx(
@@ -3353,6 +3725,8 @@ mod tests {
             .commit_p4_room_bot_turn(&RoomBotTurnCommit {
                 room_id: "room-wire-1".to_string(),
                 expected_chain_id: Some(first_chain.clone()),
+                expected_turn_seq: None,
+                expected_turn_progress: None,
                 bot_id: "bot-codex".to_string(),
                 content: "Option A uses local LRU.".to_string(),
                 provider: Some("codex".to_string()),
@@ -3361,6 +3735,7 @@ mod tests {
                 status: "done".to_string(),
                 tool_events: Vec::new(),
                 tokens_used: 0,
+                duration_ms: Some(3200),
                 action_proposal: None,
                 next: RoomTurnNext::Completed,
             })
@@ -3371,6 +3746,8 @@ mod tests {
         assert_eq!(bot_reply.message["content"], "Option A uses local LRU.");
         assert_eq!(bot_reply.message["provider"], "codex");
         assert_eq!(bot_reply.message["model"], "gpt-5.4");
+        assert_eq!(bot_reply.message["durationMs"], 3200);
+        assert_eq!(bot_reply.message["elapsedMs"], 3200);
 
         let followup = db
             .send_p4_room_message(
@@ -3457,6 +3834,8 @@ mod tests {
             .commit_p4_room_bot_turn(&RoomBotTurnCommit {
                 room_id: "room-interrupt-1".to_string(),
                 expected_chain_id: Some(chain_one.clone()),
+                expected_turn_seq: None,
+                expected_turn_progress: None,
                 bot_id: "bot-a".to_string(),
                 content: "Bot A update".to_string(),
                 provider: Some("codex".to_string()),
@@ -3465,6 +3844,7 @@ mod tests {
                 status: "done".to_string(),
                 tool_events: Vec::new(),
                 tokens_used: 120,
+                duration_ms: None,
                 action_proposal: None,
                 next: RoomTurnNext::NextBot {
                     bot_id: "bot-b".to_string(),
@@ -3613,6 +3993,8 @@ mod tests {
             .commit_p4_room_bot_turn(&RoomBotTurnCommit {
                 room_id: "room-budget-1".to_string(),
                 expected_chain_id: Some(chain_one.clone()),
+                expected_turn_seq: None,
+                expected_turn_progress: None,
                 bot_id: "bot-a".to_string(),
                 content: "Heavy analysis completed".to_string(),
                 provider: Some("codex".to_string()),
@@ -3621,6 +4003,7 @@ mod tests {
                 status: "done".to_string(),
                 tool_events: Vec::new(),
                 tokens_used: 550,
+                duration_ms: None,
                 action_proposal: None,
                 next: RoomTurnNext::NextBot {
                     bot_id: "bot-b".to_string(),
@@ -3679,6 +4062,8 @@ mod tests {
             .commit_p4_room_bot_turn(&RoomBotTurnCommit {
                 room_id: "room-budget-1".to_string(),
                 expected_chain_id: resumed["activeChainId"].as_str().map(ToString::to_string),
+                expected_turn_seq: None,
+                expected_turn_progress: None,
                 bot_id: "bot-a".to_string(),
                 content: "Final wrap-up over budget".to_string(),
                 provider: Some("codex".to_string()),
@@ -3687,6 +4072,7 @@ mod tests {
                 status: "done".to_string(),
                 tool_events: Vec::new(),
                 tokens_used: 600,
+                duration_ms: None,
                 action_proposal: None,
                 next: RoomTurnNext::Completed,
             })
@@ -3873,5 +4259,183 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn reconcile_orphaned_rooms_on_boot_resets_active_rooms_and_settles_chain_passes() {
+        let db = test_db();
+        let active = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-boot-active",
+                "name": "Boot Active",
+                "mode": "pipeline",
+                "members": ["bot-a", "bot-b"],
+                "starterPrompt": "Run pipeline"
+            }))
+            .expect("create active room");
+        let chain_id = active["activeChainId"]
+            .as_str()
+            .expect("chain id")
+            .to_string();
+        assert_eq!(active["state"], "TURN_ACTIVE");
+
+        db.reserve_chain_pass(&chain_id, "pass-orphan-1", 100)
+            .expect("reserve chain pass");
+
+        let done_room = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-boot-done",
+                "name": "Boot Done",
+                "mode": "standup",
+                "members": ["bot-a"],
+                "starterPrompt": "Finish"
+            }))
+            .expect("create done room");
+        db.commit_p4_room_bot_turn(&RoomBotTurnCommit {
+            room_id: "room-boot-done".to_string(),
+            expected_chain_id: done_room["activeChainId"].as_str().map(ToString::to_string),
+            expected_turn_seq: None,
+            expected_turn_progress: None,
+            bot_id: "bot-a".to_string(),
+            content: "Done".to_string(),
+            provider: Some("codex".to_string()),
+            model: None,
+            handoff_summary: None,
+            status: "done".to_string(),
+            tool_events: Vec::new(),
+            tokens_used: 0,
+            duration_ms: Some(10),
+            action_proposal: None,
+            next: RoomTurnNext::Completed,
+        })
+        .expect("complete room");
+
+        let (rooms_fixed, passes_fixed) = db
+            .reconcile_orphaned_rooms_on_boot()
+            .expect("reconcile on boot");
+        assert_eq!(rooms_fixed, 1);
+        assert_eq!(passes_fixed, 1);
+
+        let after_active = db.get_p4_room("room-boot-active").expect("get active");
+        assert_eq!(after_active["state"], "IDLE");
+        assert!(after_active["turnOwner"].is_null());
+        assert_eq!(after_active["activeChainTokensUsed"], 100);
+        assert!(
+            after_active["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .any(|m| m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("서버 재시작으로 이전 턴이 중단"))),
+            "boot reconciliation must post interruption notice: {after_active}"
+        );
+
+        let secret_rejected = db.append_p4_room_notice_message(
+            "room-boot-active",
+            "leaked sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF",
+            Some("system"),
+        );
+        assert!(matches!(
+            secret_rejected,
+            Err(DbError::InvalidInput {
+                code: "secret_detected",
+                ..
+            })
+        ));
+
+        let after_done = db.get_p4_room("room-boot-done").expect("get done");
+        assert_eq!(after_done["state"], "COMPLETED");
+
+        let unsettled_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM chain_pass WHERE actual IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(DbError::from)
+            })
+            .expect("count unsettled passes");
+        assert_eq!(unsettled_count, 0);
+
+        let (rooms_again, passes_again) = db
+            .reconcile_orphaned_rooms_on_boot()
+            .expect("idempotent second reconcile");
+        assert_eq!(rooms_again, 0);
+        assert_eq!(passes_again, 0);
+    }
+
+    #[test]
+    fn commit_p4_room_bot_turn_rejects_stale_turn_seq_and_progress_without_double_commit() {
+        let db = test_db();
+        let created = db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-idemp-1",
+                "name": "Idempotency Room",
+                "mode": "standup",
+                "members": ["bot-a", "bot-b"],
+                "starterPrompt": "Start"
+            }))
+            .expect("create room");
+        let chain_id = created["activeChainId"]
+            .as_str()
+            .expect("chain id")
+            .to_string();
+        let initial_seq = created["turnSeq"].as_i64().expect("turnSeq");
+
+        let commit = RoomBotTurnCommit {
+            room_id: "room-idemp-1".to_string(),
+            expected_chain_id: Some(chain_id.clone()),
+            expected_turn_seq: Some(initial_seq),
+            expected_turn_progress: Some((0, 0)),
+            bot_id: "bot-a".to_string(),
+            content: "First bot reply".to_string(),
+            provider: Some("codex".to_string()),
+            model: None,
+            handoff_summary: None,
+            status: "done".to_string(),
+            tool_events: Vec::new(),
+            tokens_used: 120,
+            duration_ms: Some(40),
+            action_proposal: None,
+            next: RoomTurnNext::NextBot {
+                bot_id: "bot-b".to_string(),
+                brief: "First bot reply".to_string(),
+                record_handoff: false,
+            },
+        };
+        let first = db.commit_p4_room_bot_turn(&commit).expect("first commit");
+        assert_eq!(first.room["activeChainTokensUsed"], 120);
+
+        let retry_stale_seq = db.commit_p4_room_bot_turn(&commit);
+        assert!(matches!(
+            retry_stale_seq,
+            Err(DbError::Conflict {
+                code: "turn_seq_conflict",
+                ..
+            })
+        ));
+
+        let mut retry_stale_progress = commit.clone();
+        retry_stale_progress.expected_turn_seq = None;
+        let retry_prog_err = db.commit_p4_room_bot_turn(&retry_stale_progress);
+        assert!(matches!(
+            retry_prog_err,
+            Err(DbError::Conflict {
+                code: "turn_seq_conflict",
+                ..
+            })
+        ));
+
+        let room_after = db.get_p4_room("room-idemp-1").expect("get room");
+        let assistant_msgs = room_after["messages"]
+            .as_array()
+            .expect("msgs")
+            .iter()
+            .filter(|m| m["senderRole"].as_str() == Some("assistant"))
+            .count();
+        assert_eq!(assistant_msgs, 1);
+        assert_eq!(room_after["activeChainTokensUsed"], 120);
     }
 }

@@ -134,6 +134,8 @@ export const enPages = {
   "newSession.title": "New session",
   "newSession.descRepoRoot":
     "Describe the task. The agent works in the project folder itself: it isn't a git repository, so there is no worktree. Nothing is created until you send.",
+  "newSession.descProjectFolder":
+    "Describe the task. The agent works directly in the project folder. Nothing is created until you send.",
   "newSession.descWorktree":
     "Describe the task. The agent works in its own worktree and branch. Nothing is created until you send.",
   "newSession.projectFolder": "Project folder",

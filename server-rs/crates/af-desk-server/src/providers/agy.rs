@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::agy_acp::{AGY_ACP_ARGS, AGY_ACP_ENV_DEFAULTS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan};
+use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
 use crate::model_discovery::{ChildDiscoveryEnv, DISCOVERY_TIMEOUT, apply_child_discovery_env};
 use crate::providers::drivers::{
     JsonStreamIngestor, StreamingUsageTracker, frame_prompt, json_f64, json_i64, non_empty_trimmed,
@@ -112,13 +113,16 @@ impl PermissionMapping for AgyAdapter {
 
     fn permission_plan(&self, permission: ResolvedPermission) -> AcpPermission {
         let sandbox = match permission.policy() {
-            TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject => true,
-            TurnPermissionPolicy::Supervised
-            | TurnPermissionPolicy::WorkspaceAutoEdit
-            | TurnPermissionPolicy::FullBypass => match permission.profile() {
-                ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => true,
-                ToolProfile::WriteWorker => false,
-            },
+            TurnPermissionPolicy::ReadOnly
+            | TurnPermissionPolicy::Supervised
+            | TurnPermissionPolicy::UnattendedReject
+            | TurnPermissionPolicy::BotWorkspaceWrite => true,
+            TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::FullBypass => {
+                match permission.profile() {
+                    ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer => true,
+                    ToolProfile::WriteWorker => false,
+                }
+            }
         };
         AcpPermission {
             sandbox,
@@ -156,10 +160,19 @@ impl TurnLauncher for AgyAdapter {
         };
 
         let perm = self.permission_plan(request.permission);
+        let prompt_with_attachments =
+            append_attachments_prompt_block(request.prompt, handoff_context, request.attachments);
+        let fallback_prompt_with_attachments =
+            append_attachments_prompt_block(request.prompt, available_handoff, request.attachments);
         let plan = AcpTurnPlan {
-            prompt: frame_prompt(request.prompt, prefixed_role_prompt, handoff_context),
-            fallback_prompt: clean_resume
-                .map(|_| frame_prompt(request.prompt, clean_role_prompt, available_handoff)),
+            prompt: frame_prompt(&prompt_with_attachments, prefixed_role_prompt, handoff_context),
+            fallback_prompt: clean_resume.map(|_| {
+                frame_prompt(
+                    &fallback_prompt_with_attachments,
+                    clean_role_prompt,
+                    available_handoff,
+                )
+            }),
             resume_session_id: clean_resume.map(str::to_string),
             surface_session_not_found: matches!(request.isolation, IsolationScope::Bot),
             model: clean_model.map(str::to_string),
@@ -174,6 +187,8 @@ impl TurnLauncher for AgyAdapter {
                 && request.permission.allows_session_work_items_mcp())
             .then(|| request.session_work_items_mcp.clone().map(Box::new))
             .flatten(),
+            attachments: request.attachments.to_vec(),
+            extra_readable_dirs: request.extra_readable_dirs.to_vec(),
         };
 
         let mut env = request.account_env.env.clone();
@@ -183,6 +198,18 @@ impl TurnLauncher for AgyAdapter {
         let mut args: Vec<String> = AGY_ACP_ARGS.iter().map(ToString::to_string).collect();
         if perm.sandbox {
             args.push(SANDBOX_ARG.to_string());
+        }
+        let mut readable_dirs = collect_attachment_parent_dirs(request.attachments);
+        for extra_dir in request.extra_readable_dirs {
+            if !extra_dir.as_os_str().is_empty()
+                && !readable_dirs.iter().any(|existing| existing == extra_dir)
+            {
+                readable_dirs.push(extra_dir.clone());
+            }
+        }
+        for dir in &readable_dirs {
+            args.push("--add-dir".to_string());
+            args.push(dir.display().to_string());
         }
         let mut env_remove = request.account_env.env_remove.clone();
         env_remove.extend(

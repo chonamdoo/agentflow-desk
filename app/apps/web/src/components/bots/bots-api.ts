@@ -1,4 +1,5 @@
 import {
+  type Attachment,
   type ParsedBotMessagePhase,
   parseBotMessagePhase,
   type StopReason,
@@ -11,6 +12,8 @@ import type {
   ImportBundleFile,
   InstallIntentPreview,
   PackInstallPreview,
+  RoomActionKind,
+  RoomReplyTarget,
   ScenarioPackV1,
   WalkthroughGraph,
   WorktreeCockpitSnapshot,
@@ -24,8 +27,101 @@ import type {
   FirstChatProposalItem,
   GuaranteeGradeBadgeInfo,
   LiveComputerFrame,
+  RoomOwnerCard,
   WorkspaceLinkItem,
 } from "./bot-workspace";
+
+export type { RoomActionKind, RoomReplyTarget };
+
+export interface BotRoomMessageRow {
+  readonly messageId: string;
+  readonly roomId: string;
+  readonly senderRole: "user" | "owner" | "assistant" | "system" | string;
+  readonly senderBotId?: string | null;
+  readonly authorRef?: string | null;
+  readonly content: string;
+  readonly hop?: number | null;
+  readonly turnSeq?: number | null;
+  readonly seqOrder?: number | null;
+  readonly status?: string | null;
+  readonly durationMs?: number | null;
+  readonly createdAt?: number | null;
+}
+
+export interface RoomActionProposalOption {
+  readonly optionId: string;
+  readonly actionKind: RoomActionKind;
+  readonly label: string;
+  readonly description?: string;
+  readonly params?: Record<string, unknown>;
+}
+
+export interface CommitRoomCardPrefill {
+  readonly projectId?: string | null;
+  readonly projectName?: string | null;
+  readonly projectPath?: string | null;
+  readonly defaultBranch?: string | null;
+  readonly branchName?: string | null;
+  readonly task?: string | null;
+  readonly botId?: string | null;
+  readonly displayName?: string | null;
+  readonly prompt?: string | null;
+  readonly name?: string | null;
+  readonly slug?: string | null;
+  readonly summary?: string | null;
+  readonly starterPrompt?: string | null;
+  readonly sourceRoomId?: string | null;
+  readonly sourceCardId?: string | null;
+}
+
+export interface CommitRoomCardPayload {
+  readonly actionKind?: RoomActionKind | string;
+  readonly optionId?: string;
+  readonly params?: Record<string, unknown>;
+}
+
+export type CommitRoomCardResult =
+  | {
+      readonly ok: true;
+      readonly status: string;
+      readonly committedAction: string;
+      readonly committedRef: string | null;
+      readonly delegated: boolean;
+      readonly afRunId: string | null;
+      readonly artifactPath: string | null;
+      readonly previewPath: string | null;
+      readonly message: string | null;
+      readonly prefill: CommitRoomCardPrefill | null;
+      readonly card: RoomOwnerCard | null;
+      readonly room: BotRoomSummary | null;
+      readonly alreadySettled?: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly statusCode?: number;
+      readonly code?: string;
+    };
+
+export interface PostBotRoomMessagePayload {
+  readonly content: string;
+  readonly replyTarget?: RoomReplyTarget;
+  readonly sendMode?: "steer" | "stop_and_send";
+  readonly attachments?: readonly Attachment[];
+}
+
+export type PostBotRoomMessageResult =
+  | {
+      readonly ok: true;
+      readonly room: BotRoomSummary | null;
+      readonly message: BotRoomMessageRow | null;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly statusCode?: number;
+      readonly code?: string;
+    };
 
 export interface BotsStatusPayload {
   readonly estop: boolean;
@@ -40,6 +136,8 @@ export interface BotsStatusPayload {
   readonly afBridgeReady?: boolean;
 }
 
+export type BotWriteMode = "read_only" | "workspace_write";
+
 export interface BotApiSummaryRow {
   readonly botId: string;
   readonly slug: string;
@@ -48,6 +146,7 @@ export interface BotApiSummaryRow {
   readonly role: string;
   readonly soulSha256?: string;
   readonly autonomyLevel: number;
+  readonly writeMode?: BotWriteMode;
   readonly execTier: number;
   readonly bindingId?: string | null;
   readonly policyEpoch: number;
@@ -266,6 +365,10 @@ function clampAutonomyLevel(level: number): 0 | 1 | 2 | 3 {
   return 0;
 }
 
+export function normalizeBotWriteMode(value: unknown): BotWriteMode {
+  return value === "workspace_write" ? "workspace_write" : "read_only";
+}
+
 function mapBotStateToStatus(state: string): BotRosterItem["status"] {
   if (state === "paused" || state === "archived" || state === "estopped") {
     return "paused";
@@ -299,6 +402,7 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     isPrimary: row.kind === "primary",
     status: mapBotStateToStatus(row.state),
     autonomyLevel: clampAutonomyLevel(row.autonomyLevel),
+    writeMode: normalizeBotWriteMode(row.writeMode),
     soulSha256: row.soulSha256 ?? "",
     modelLabel: "default",
     harnessLabel: `tier-${row.execTier}`,
@@ -328,6 +432,10 @@ export function mergeBotDetailIntoRosterItem(
     isPrimary: bot.kind === "primary",
     status: mapBotStateToStatus(bot.state),
     autonomyLevel: clampAutonomyLevel(bot.autonomyLevel),
+    writeMode:
+      bot.writeMode !== undefined
+        ? normalizeBotWriteMode(bot.writeMode)
+        : (base.writeMode ?? "read_only"),
     soulSha256: bot.soulSha256 ?? base.soulSha256,
     modelLabel:
       detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel,
@@ -580,7 +688,9 @@ export async function fetchBotsInitialHydration(
     bots: Array.isArray(botsRaw?.bots) ? botsRaw.bots : null,
     needsYouCards: Array.isArray(approvalsRaw?.cards) ? approvalsRaw.cards : null,
     packs: Array.isArray(packsRaw?.packs) ? packsRaw.packs : null,
-    rooms: Array.isArray(roomsRaw?.rooms) ? roomsRaw.rooms : null,
+    rooms: Array.isArray(roomsRaw?.rooms)
+      ? roomsRaw.rooms.map((room) => normalizeRoomSummary(room))
+      : null,
     studios,
     afProjects,
     library: Array.isArray(libraryRaw?.entries) ? libraryRaw.entries : null,
@@ -674,6 +784,7 @@ export async function patchBot(
   botId: string,
   patch: {
     autonomyLevel?: 0 | 1 | 2 | 3;
+    writeMode?: BotWriteMode;
     state?: "active" | "paused";
     capabilities?: ReadonlyArray<{ readonly capability: string; readonly scopeJson?: string }>;
   },
@@ -1389,4 +1500,346 @@ export function subscribeBotComputerStream(params: {
     source.close();
     params.onConnected(false);
   };
+}
+
+function readOptionalTrimmedString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readOptionalFiniteNumber(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  return null;
+}
+
+function readRecord(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return null;
+}
+
+async function readApiErrorDetails(
+  res: Response,
+  fallback: string,
+): Promise<{ readonly message: string; readonly code: string | null }> {
+  const errBody = readRecord(await res.json().catch(() => null));
+  const rawError = errBody?.error;
+  if (typeof rawError === "string" && rawError.trim()) {
+    return { message: rawError.trim(), code: null };
+  }
+  const errObj = readRecord(rawError);
+  const code = readOptionalTrimmedString(errObj?.code) ?? readOptionalTrimmedString(errBody?.code);
+  const msg =
+    readOptionalTrimmedString(errObj?.message) ??
+    readOptionalTrimmedString(errBody?.message) ??
+    code ??
+    `${fallback} (${res.status})`;
+  return { message: msg, code };
+}
+
+export function normalizeRoomMessageRow(raw: unknown, fallbackRoomId = ""): BotRoomMessageRow {
+  const obj = readRecord(raw) ?? {};
+  const messageId =
+    readOptionalTrimmedString(obj.messageId) ??
+    readOptionalTrimmedString(obj.msgId) ??
+    readOptionalTrimmedString(obj.id) ??
+    "";
+  const roomId = readOptionalTrimmedString(obj.roomId) ?? fallbackRoomId;
+  const senderRole =
+    readOptionalTrimmedString(obj.senderRole) ??
+    readOptionalTrimmedString(obj.role) ??
+    readOptionalTrimmedString(obj.originClass) ??
+    "assistant";
+  const senderBotId =
+    readOptionalTrimmedString(obj.senderBotId) ??
+    readOptionalTrimmedString(obj.botId) ??
+    readOptionalTrimmedString(obj.senderId) ??
+    null;
+  const authorRef = readOptionalTrimmedString(obj.authorRef) ?? null;
+  const content =
+    typeof obj.content === "string"
+      ? obj.content
+      : typeof obj.bodyText === "string"
+        ? obj.bodyText
+        : "";
+  const durationMs =
+    readOptionalFiniteNumber(obj.durationMs) ?? readOptionalFiniteNumber(obj.elapsedMs);
+  return {
+    messageId,
+    roomId,
+    senderRole,
+    senderBotId,
+    authorRef,
+    content,
+    hop: readOptionalFiniteNumber(obj.hop),
+    turnSeq: readOptionalFiniteNumber(obj.turnSeq),
+    seqOrder: readOptionalFiniteNumber(obj.seqOrder),
+    status: readOptionalTrimmedString(obj.status),
+    durationMs,
+    createdAt: readOptionalFiniteNumber(obj.createdAt),
+  };
+}
+
+function normalizeRoomMemberIds(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const ids: string[] = [];
+  for (const item of raw) {
+    if (typeof item === "string" && item.trim()) {
+      ids.push(item.trim());
+    } else {
+      const obj = readRecord(item);
+      const id = readOptionalTrimmedString(obj?.botId);
+      if (id) ids.push(id);
+    }
+  }
+  return ids;
+}
+
+export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
+  const obj = readRecord(raw) ?? {};
+  const roomId = readOptionalTrimmedString(obj.roomId) ?? "";
+  const members = normalizeRoomMemberIds(obj.members ?? obj.memberDetails);
+  const memberCount = readOptionalFiniteNumber(obj.memberCount) ?? (members ? members.length : 0);
+  const messages = Array.isArray(obj.messages)
+    ? obj.messages.map((entry) => normalizeRoomMessageRow(entry, roomId))
+    : undefined;
+  const ownerCards = Array.isArray(obj.ownerCards)
+    ? (obj.ownerCards as readonly RoomOwnerCard[])
+    : undefined;
+  const workspacePath = readOptionalTrimmedString(obj.workspacePath);
+  const workspaceLabel = readOptionalTrimmedString(obj.workspaceLabel);
+  return {
+    roomId,
+    name: readOptionalTrimmedString(obj.name) ?? roomId,
+    memberCount,
+    ...(members !== undefined ? { members } : {}),
+    activeChainStatus:
+      (readOptionalTrimmedString(obj.activeChainStatus) as BotRoomSummary["activeChainStatus"]) ??
+      "idle",
+    ...(readOptionalTrimmedString(obj.state)
+      ? { state: readOptionalTrimmedString(obj.state) ?? undefined }
+      : {}),
+    ...(typeof obj.activeChainTokensUsed === "number"
+      ? { activeChainTokensUsed: obj.activeChainTokensUsed }
+      : {}),
+    ...(typeof obj.activeChainTokenBudget === "number"
+      ? { activeChainTokenBudget: obj.activeChainTokenBudget }
+      : {}),
+    ...(typeof obj.chainTokenBudget === "number" ? { chainTokenBudget: obj.chainTokenBudget } : {}),
+    ...(ownerCards !== undefined ? { ownerCards } : {}),
+    ...(messages !== undefined ? { messages } : {}),
+    ...(obj.workspacePath !== undefined ? { workspacePath } : {}),
+    ...(obj.workspaceLabel !== undefined ? { workspaceLabel } : {}),
+  };
+}
+
+export async function fetchBotRoomDetail(
+  roomId: string,
+  signal?: AbortSignal,
+): Promise<BotRoomSummary | null> {
+  const payload = await fetchJsonOptional<Record<string, unknown>>(
+    `/api/bots/rooms/${encodeURIComponent(roomId)}`,
+    signal,
+  );
+  if (!payload) return null;
+  const inner = readRecord(payload.room) ?? payload;
+  const base = normalizeRoomSummary(inner);
+  const messages =
+    base.messages ??
+    (Array.isArray(payload.messages)
+      ? payload.messages.map((entry) => normalizeRoomMessageRow(entry, base.roomId || roomId))
+      : undefined);
+  const ownerCards =
+    base.ownerCards ??
+    (Array.isArray(payload.ownerCards)
+      ? (payload.ownerCards as readonly RoomOwnerCard[])
+      : undefined);
+  return {
+    ...base,
+    roomId: base.roomId || roomId,
+    ...(messages !== undefined ? { messages } : {}),
+    ...(ownerCards !== undefined ? { ownerCards } : {}),
+  };
+}
+
+export async function postBotRoomMessage(
+  roomId: string,
+  payload: PostBotRoomMessagePayload,
+): Promise<PostBotRoomMessageResult> {
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/bots/rooms/${encodeURIComponent(roomId)}/messages`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          content: payload.content,
+          ...(payload.replyTarget ? { replyTarget: payload.replyTarget } : {}),
+          ...(payload.sendMode ? { sendMode: payload.sendMode } : {}),
+          ...(payload.attachments && payload.attachments.length > 0
+            ? { attachments: payload.attachments }
+            : {}),
+        }),
+      },
+    );
+    if (!res.ok) {
+      const parsedErr = await readApiErrorDetails(res, "그룹 메시지 전송에 실패했습니다.");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
+      };
+    }
+    const body = readRecord(await res.json().catch(() => null));
+    const roomSource = readRecord(body?.room) ?? (body?.roomId ? body : null);
+    const room = roomSource ? normalizeRoomSummary(roomSource) : null;
+    const messageSource = readRecord(body?.message);
+    const message = messageSource ? normalizeRoomMessageRow(messageSource, roomId) : null;
+    return { ok: true, room, message };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+function normalizeCommitPrefill(raw: unknown): CommitRoomCardPrefill | null {
+  const obj = readRecord(raw);
+  if (!obj) return null;
+  return {
+    projectId: readOptionalTrimmedString(obj.projectId),
+    projectName: readOptionalTrimmedString(obj.projectName),
+    projectPath: readOptionalTrimmedString(obj.projectPath),
+    defaultBranch: readOptionalTrimmedString(obj.defaultBranch),
+    branchName: readOptionalTrimmedString(obj.branchName),
+    task: readOptionalTrimmedString(obj.task),
+    botId: readOptionalTrimmedString(obj.botId),
+    displayName: readOptionalTrimmedString(obj.displayName),
+    prompt: readOptionalTrimmedString(obj.prompt),
+    name: readOptionalTrimmedString(obj.name),
+    slug: readOptionalTrimmedString(obj.slug),
+    summary: readOptionalTrimmedString(obj.summary),
+    starterPrompt: readOptionalTrimmedString(obj.starterPrompt),
+    sourceRoomId: readOptionalTrimmedString(obj.sourceRoomId),
+    sourceCardId: readOptionalTrimmedString(obj.sourceCardId),
+  };
+}
+
+export async function commitRoomCard(
+  roomId: string,
+  cardId: string,
+  payload?: CommitRoomCardPayload,
+): Promise<CommitRoomCardResult> {
+  try {
+    const requestBody: Record<string, unknown> = {};
+    if (payload?.actionKind) {
+      requestBody.actionKind = payload.actionKind;
+    }
+    if (payload?.optionId) {
+      requestBody.optionId = payload.optionId;
+    }
+    if (payload?.params) {
+      requestBody.params = payload.params;
+    }
+    const res = await fetch(
+      `${serverOrigin}/api/bots/rooms/${encodeURIComponent(roomId)}/cards/${encodeURIComponent(cardId)}/commit`,
+      {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(requestBody),
+      },
+    );
+    if (!res.ok) {
+      const parsedErr = await readApiErrorDetails(
+        res,
+        res.status === 409 ? "이미 처리된 제안 카드입니다." : "제안 카드 실행에 실패했습니다.",
+      );
+      if (res.status === 409 && parsedErr.code === "card_already_settled") {
+        return {
+          ok: true,
+          status: "already_settled",
+          committedAction: payload?.actionKind ?? "",
+          committedRef: null,
+          delegated: false,
+          afRunId: null,
+          artifactPath: null,
+          previewPath: null,
+          message: parsedErr.message,
+          prefill: null,
+          card: null,
+          room: null,
+          alreadySettled: true,
+        };
+      }
+      return {
+        ok: false,
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
+      };
+    }
+    const body = readRecord(await res.json().catch(() => null)) ?? {};
+    const execution = readRecord(body.execution);
+    const cardRecord = readRecord(body.card) as RoomOwnerCard | null;
+    const roomSource = readRecord(body.room);
+    const room = roomSource ? normalizeRoomSummary(roomSource) : null;
+    const delegated =
+      typeof body.delegated === "boolean"
+        ? body.delegated
+        : typeof execution?.delegated === "boolean"
+          ? execution.delegated
+          : false;
+    const afRunId =
+      readOptionalTrimmedString(body.afRunId) ??
+      readOptionalTrimmedString(execution?.afRunId) ??
+      readOptionalTrimmedString(execution?.runId);
+    const artifactPath =
+      readOptionalTrimmedString(body.artifactPath) ??
+      readOptionalTrimmedString(execution?.artifactPath);
+    const previewPath =
+      readOptionalTrimmedString(body.previewPath) ??
+      readOptionalTrimmedString(execution?.previewPath);
+    const committedAction =
+      readOptionalTrimmedString(cardRecord?.committedAction) ??
+      readOptionalTrimmedString(execution?.actionKind) ??
+      readOptionalTrimmedString(body.committedAction) ??
+      readOptionalTrimmedString(body.actionKind) ??
+      payload?.actionKind ??
+      "";
+    const committedRef =
+      readOptionalTrimmedString(cardRecord?.committedRef) ??
+      readOptionalTrimmedString(body.committedRef) ??
+      artifactPath ??
+      previewPath ??
+      readOptionalTrimmedString(execution?.targetRef);
+    const status =
+      readOptionalTrimmedString(body.status) ??
+      readOptionalTrimmedString(execution?.status) ??
+      readOptionalTrimmedString(cardRecord?.status) ??
+      (committedAction === "dismiss" ? "dismissed" : "committed");
+    const message =
+      readOptionalTrimmedString(body.message) ??
+      readOptionalTrimmedString(execution?.message) ??
+      readOptionalTrimmedString(execution?.reason);
+    const prefill = normalizeCommitPrefill(body.prefill ?? execution?.prefill);
+    return {
+      ok: true,
+      status,
+      committedAction,
+      committedRef,
+      delegated,
+      afRunId,
+      artifactPath,
+      previewPath,
+      message,
+      prefill,
+      card: cardRecord,
+      room,
+    };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
 }

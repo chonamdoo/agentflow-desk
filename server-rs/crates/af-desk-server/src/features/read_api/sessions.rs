@@ -159,8 +159,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 Ok(s) => s,
                 Err(err) => return Some(db_error_response(err, ctx)),
             };
-            let folder = match crate::session_runner::resolve_effective_session_cwd(ctx.db, &session)
-                .await
+            let folder = match crate::session_runner::resolve_effective_session_cwd(
+                ctx.db,
+                ctx.data_dir,
+                &session,
+            )
+            .await
             {
                 Ok(dir) => dir,
                 Err((code, msg)) => {
@@ -200,8 +204,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 Ok(s) => s,
                 Err(err) => return Some(db_error_response(err, ctx)),
             };
-            let folder = match crate::session_runner::resolve_effective_session_cwd(ctx.db, &session)
-                .await
+            let folder = match crate::session_runner::resolve_effective_session_cwd(
+                ctx.db,
+                ctx.data_dir,
+                &session,
+            )
+            .await
             {
                 Ok(dir) => dir,
                 Err((code, msg)) => {

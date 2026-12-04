@@ -606,6 +606,7 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
     public let toolEvents: [BotToolActivity]
     public let createdAt: Date?
     public let contentRevision: Int?
+    public let durationMs: Int?
 
     public var id: String { messageId }
 
@@ -626,7 +627,8 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
         status: String = "done",
         toolEvents: [BotToolActivity] = [],
         createdAt: Date? = nil,
-        contentRevision: Int? = nil
+        contentRevision: Int? = nil,
+        durationMs: Int? = nil
     ) {
         self.messageId = messageId
         self.roomId = roomId
@@ -645,13 +647,27 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
         self.toolEvents = toolEvents
         self.createdAt = createdAt
         self.contentRevision = contentRevision
+        self.durationMs = durationMs
     }
 
     public var isFailed: Bool {
         status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
     }
 
+    public var durationBadgeKo: String? {
+        guard let durationMs, durationMs > 0 else { return nil }
+        let seconds = max(1, Int((Double(durationMs) / 1000.0).rounded()))
+        return "\(seconds)s 작업 완료"
+    }
+
     public func withToolEvents(_ nextToolEvents: [BotToolActivity]) -> RoomMessage {
+        withAuxiliaryFields(toolEvents: nextToolEvents, durationMs: durationMs)
+    }
+
+    public func withAuxiliaryFields(
+        toolEvents nextToolEvents: [BotToolActivity],
+        durationMs nextDurationMs: Int?
+    ) -> RoomMessage {
         RoomMessage(
             messageId: messageId,
             roomId: roomId,
@@ -669,7 +685,8 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
             status: status,
             toolEvents: nextToolEvents,
             createdAt: createdAt,
-            contentRevision: contentRevision
+            contentRevision: contentRevision,
+            durationMs: nextDurationMs
         )
     }
 
@@ -698,6 +715,8 @@ public struct RoomSummaryPatch: Sendable, Equatable, Hashable {
     public let activeChainId: String?
     public let haltReason: String?
     public let members: [String]?
+    public let workspacePath: String?
+    public let workspaceLabel: String?
 
     public init(
         roomId: String,
@@ -710,7 +729,9 @@ public struct RoomSummaryPatch: Sendable, Equatable, Hashable {
         maxHops: Int? = nil,
         activeChainId: String? = nil,
         haltReason: String? = nil,
-        members: [String]? = nil
+        members: [String]? = nil,
+        workspacePath: String? = nil,
+        workspaceLabel: String? = nil
     ) {
         self.roomId = roomId
         self.name = name
@@ -723,6 +744,8 @@ public struct RoomSummaryPatch: Sendable, Equatable, Hashable {
         self.activeChainId = activeChainId
         self.haltReason = haltReason
         self.members = members
+        self.workspacePath = workspacePath
+        self.workspaceLabel = workspaceLabel
     }
 }
 
@@ -837,6 +860,32 @@ public enum RoomSendMode: String, Sendable, Equatable, Hashable, Codable, CaseIt
         case .steer: return "진행 중 방향 전달"
         case .stopAndSend: return "멈추고 새로 보내기"
         }
+    }
+}
+
+public enum RoomReplyTarget: Sendable, Equatable, Hashable {
+    case auto
+    case all
+    case bot(botId: String, displayName: String)
+
+    public var labelKo: String {
+        switch self {
+        case .auto:
+            return "답장: 자동"
+        case .all:
+            return "답장: 모든 봇"
+        case .bot(_, let displayName):
+            let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            return "답장: \(trimmed.isEmpty ? "봇" : trimmed)"
+        }
+    }
+
+    public var targetBotId: String? {
+        if case .bot(let botId, _) = self {
+            let trimmed = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return nil
     }
 }
 
@@ -982,6 +1031,8 @@ public struct RoomCardCommitExecution: Sendable, Equatable, Hashable {
     public let title: String?
     public let prefill: RoomCardCommitPrefill?
     public let committedRef: String?
+    public let delegated: Bool?
+    public let afRunId: String?
 
     public init(
         actionKind: RoomCardActionKind? = nil,
@@ -991,7 +1042,9 @@ public struct RoomCardCommitExecution: Sendable, Equatable, Hashable {
         previewPath: String? = nil,
         title: String? = nil,
         prefill: RoomCardCommitPrefill? = nil,
-        committedRef: String? = nil
+        committedRef: String? = nil,
+        delegated: Bool? = nil,
+        afRunId: String? = nil
     ) {
         self.actionKind = actionKind
         self.targetSurface = targetSurface
@@ -1001,6 +1054,15 @@ public struct RoomCardCommitExecution: Sendable, Equatable, Hashable {
         self.title = title
         self.prefill = prefill
         self.committedRef = committedRef
+        self.delegated = delegated
+        self.afRunId = afRunId
+    }
+
+    public var isAfDelegated: Bool {
+        guard delegated == true, let runId = afRunId?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        return !runId.isEmpty
     }
 
     public func resolvedBotId(fallbackBotId: String? = nil) -> String? {
@@ -1024,6 +1086,9 @@ public struct RoomCardCommitExecution: Sendable, Equatable, Hashable {
     }
 
     public var settledFeedbackKo: String {
+        if isAfDelegated, let runId = afRunId?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return "새 브랜치 코딩 작업(\(runId))을 시작했습니다."
+        }
         switch actionKind {
         case .saveResearchArtifact:
             return "리서치 문서를 저장했습니다."
@@ -1050,6 +1115,56 @@ public struct RoomCardCommitResult: Sendable, Equatable, Hashable {
     public init(room: RoomSummary, execution: RoomCardCommitExecution? = nil) {
         self.room = room
         self.execution = execution
+    }
+
+    public var delegated: Bool? {
+        execution?.delegated
+    }
+
+    public var afRunId: String? {
+        execution?.afRunId
+    }
+}
+
+public struct RoomMessagesPage: Sendable, Equatable, Hashable {
+    public let roomId: String
+    public let messages: [RoomMessage]
+    public let hasMore: Bool
+    public let nextBeforeSeq: String?
+    public let totalCount: Int?
+
+    public init(
+        roomId: String,
+        messages: [RoomMessage],
+        hasMore: Bool = false,
+        nextBeforeSeq: String? = nil,
+        totalCount: Int? = nil
+    ) {
+        self.roomId = roomId
+        self.messages = messages
+        self.hasMore = hasMore
+        self.nextBeforeSeq = nextBeforeSeq
+        self.totalCount = totalCount
+    }
+}
+
+public struct RoomComposerDraft: Sendable, Equatable, Hashable {
+    public var composerText: String
+    public var replyTarget: RoomReplyTarget
+    public var attachments: [ChatAttachmentDraft]
+
+    public init(
+        composerText: String = "",
+        replyTarget: RoomReplyTarget = .auto,
+        attachments: [ChatAttachmentDraft] = []
+    ) {
+        self.composerText = composerText
+        self.replyTarget = replyTarget
+        self.attachments = attachments
+    }
+
+    public var isEmpty: Bool {
+        composerText.isEmpty && replyTarget == .auto && attachments.isEmpty
     }
 }
 
@@ -1090,6 +1205,8 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     public let activeChainTokensUsed: Int
     public let activeChainTokenBudget: Int
     public let ownerCards: [RoomOwnerCard]
+    public let workspacePath: String?
+    public let workspaceLabel: String?
 
     public init(
         id: String,
@@ -1115,7 +1232,9 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
         messages: [RoomMessage] = [],
         activeChainTokensUsed: Int = 0,
         activeChainTokenBudget: Int = 0,
-        ownerCards: [RoomOwnerCard] = []
+        ownerCards: [RoomOwnerCard] = [],
+        workspacePath: String? = nil,
+        workspaceLabel: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -1141,6 +1260,19 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
         self.activeChainTokensUsed = max(0, activeChainTokensUsed)
         self.activeChainTokenBudget = max(0, activeChainTokenBudget)
         self.ownerCards = ownerCards
+        self.workspacePath = workspacePath
+        self.workspaceLabel = workspaceLabel
+    }
+
+    public var displayWorkspaceLabel: String? {
+        if let label = workspaceLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            return label
+        }
+        if let path = workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            let basename = path.split(separator: "/").last.map(String.init) ?? ""
+            return basename.isEmpty ? nil : basename
+        }
+        return nil
     }
 
     public var roomMode: RoomMode {
@@ -1209,6 +1341,21 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
         normalizedState != "ARCHIVED" && normalizedState != "CLOSED" && normalizedState != "ESTOPPED"
     }
 
+    public func isActiveMemberBot(_ botId: String) -> Bool {
+        let cleanId = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+        let rosterIds = Set(members).union(memberDetails.map(\.botId))
+        guard !rosterIds.isEmpty else { return true }
+        guard rosterIds.contains(cleanId) else { return false }
+        if let detail = memberDetails.first(where: { $0.botId == cleanId }),
+           let rawState = detail.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawState.isEmpty
+        {
+            return rawState == "active"
+        }
+        return true
+    }
+
     public var metaLine: String {
         "구성원 \(memberCount)명 · \(roomMode.labelKo) · \(UserFacingCopy.roomStateLabelKo(state))"
     }
@@ -1261,7 +1408,9 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             messages: messages,
             activeChainTokensUsed: activeChainTokensUsed,
             activeChainTokenBudget: activeChainTokenBudget,
-            ownerCards: ownerCards
+            ownerCards: ownerCards,
+            workspacePath: patch.workspacePath ?? workspacePath,
+            workspaceLabel: patch.workspaceLabel ?? workspaceLabel
         )
     }
 
@@ -1301,8 +1450,74 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             messages: nextMessages,
             activeChainTokensUsed: activeChainTokensUsed,
             activeChainTokenBudget: activeChainTokenBudget,
-            ownerCards: ownerCards
+            ownerCards: ownerCards,
+            workspacePath: workspacePath,
+            workspaceLabel: workspaceLabel
         )
+    }
+
+    public func withMessages(_ nextMessages: [RoomMessage]) -> RoomSummary {
+        RoomSummary(
+            id: id,
+            name: name,
+            mode: mode,
+            state: state,
+            memberCount: memberCount,
+            maxHops: maxHops,
+            coordinatorBotId: coordinatorBotId,
+            turnOwner: turnOwner,
+            turnSeq: turnSeq,
+            hopCount: hopCount,
+            standupNextIndex: standupNextIndex,
+            policyEpoch: policyEpoch,
+            taint: taint,
+            starterPrompt: starterPrompt,
+            haltReason: haltReason,
+            activeChainId: activeChainId,
+            interruptRequested: interruptRequested,
+            inRoomHandoff: inRoomHandoff,
+            members: members,
+            memberDetails: memberDetails,
+            messages: nextMessages,
+            activeChainTokensUsed: activeChainTokensUsed,
+            activeChainTokenBudget: activeChainTokenBudget,
+            ownerCards: ownerCards,
+            workspacePath: workspacePath,
+            workspaceLabel: workspaceLabel
+        )
+    }
+
+    public func prependingOlderMessages(_ older: [RoomMessage]) -> RoomSummary {
+        guard !older.isEmpty else { return self }
+        var byId: [String: RoomMessage] = [:]
+        var orderedIds: [String] = []
+        for msg in older {
+            if let existing = byId[msg.messageId] {
+                byId[msg.messageId] = BotMessageMergePolicy.pick(local: existing, incoming: msg)
+            } else {
+                orderedIds.append(msg.messageId)
+                byId[msg.messageId] = msg
+            }
+        }
+        for msg in messages {
+            if let existing = byId[msg.messageId] {
+                byId[msg.messageId] = BotMessageMergePolicy.pick(local: existing, incoming: msg)
+            } else {
+                orderedIds.append(msg.messageId)
+                byId[msg.messageId] = msg
+            }
+        }
+        let merged = orderedIds.enumerated().compactMap { idx, id -> (Int, RoomMessage)? in
+            guard let msg = byId[id] else { return nil }
+            return (idx, msg)
+        }.sorted { lhs, rhs in
+            if lhs.1.turnSeq != rhs.1.turnSeq { return lhs.1.turnSeq < rhs.1.turnSeq }
+            let lDate = lhs.1.createdAt ?? .distantPast
+            let rDate = rhs.1.createdAt ?? .distantPast
+            if lDate != rDate { return lDate < rDate }
+            return lhs.0 < rhs.0
+        }.map(\.1)
+        return withMessages(merged)
     }
 
     public func mergingMessages(from previous: [RoomMessage]) -> RoomSummary {
@@ -1354,7 +1569,9 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
             messages: merged,
             activeChainTokensUsed: activeChainTokensUsed,
             activeChainTokenBudget: activeChainTokenBudget,
-            ownerCards: ownerCards
+            ownerCards: ownerCards,
+            workspacePath: workspacePath,
+            workspaceLabel: workspaceLabel
         )
     }
 }

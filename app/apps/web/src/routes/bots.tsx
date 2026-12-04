@@ -54,11 +54,13 @@ import {
   type BotGenUiBlockRow,
   type BotRunSummaryRow,
   type BotsStatusPayload,
+  type BotWriteMode,
   deleteBot,
   dispatchCardTicket,
   fetchBotGenUiBlocks,
   fetchBotMessages,
   fetchBotPageBundle,
+  fetchBotRoomDetail,
   fetchBotRuns,
   fetchBotScopedData,
   fetchBotsInitialHydration,
@@ -167,6 +169,10 @@ export function BotsPage({
   );
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(routeRoomId ?? null);
   const [rooms, setRooms] = useState<BotRoomSummary[]>(initialRooms);
+  const [roomsListEpoch, setRoomsListEpoch] = useState(0);
+  const [roomDetailsById, setRoomDetailsById] = useState<
+    Record<string, { readonly detail: BotRoomSummary; readonly epoch: number }>
+  >({});
   const [needsYouCards, setNeedsYouCards] = useState<BotCardItem[]>(initialNeedsYouCards);
   const [studios, setStudios] = useState<WorkspaceLinkItem[]>(initialStudios);
   const [afProjects, setAfProjects] = useState<WorkspaceLinkItem[]>(initialAfProjects);
@@ -228,6 +234,10 @@ export function BotsPage({
   const socketState = useConnectionStore((s) => s.socket);
   const prevSocketStateRef = useRef(socketState);
 
+  const loadRoomDetailRef = useRef<(roomId: string, signal?: AbortSignal) => Promise<void>>(
+    async () => undefined,
+  );
+
   useEffect(() => {
     if (routeBotId) {
       setSelectedBotId(routeBotId);
@@ -238,6 +248,9 @@ export function BotsPage({
 
   useEffect(() => {
     setSelectedRoomId(routeRoomId ?? null);
+    if (routeRoomId) {
+      void loadRoomDetailRef.current(routeRoomId);
+    }
   }, [routeRoomId]);
 
   useEffect(() => {
@@ -254,6 +267,80 @@ export function BotsPage({
   const pageScrollRef = useRef<HTMLDivElement>(null);
   const frameBlobLru = useMemo(() => new PreviewBlobLru({ maxEntries: 4 }), []);
   const mountedRef = useRef(true);
+  const roomSyncEpochRef = useRef(0);
+  const roomDetailSeqRef = useRef(new Map<string, number>());
+  const roomDetailAbortRef = useRef(new Map<string, AbortController>());
+  const loadRoomDetail = useCallback(async (roomId: string, signal?: AbortSignal) => {
+    const seq = (roomDetailSeqRef.current.get(roomId) ?? 0) + 1;
+    roomDetailSeqRef.current.set(roomId, seq);
+    roomDetailAbortRef.current.get(roomId)?.abort();
+    const localController = new AbortController();
+    roomDetailAbortRef.current.set(roomId, localController);
+    const forwardAbort = () => localController.abort();
+    if (signal) {
+      if (signal.aborted) {
+        localController.abort();
+      } else {
+        signal.addEventListener("abort", forwardAbort, { once: true });
+      }
+    }
+    try {
+      const detail = await fetchBotRoomDetail(roomId, localController.signal);
+      if (
+        signal?.aborted ||
+        localController.signal.aborted ||
+        !mountedRef.current ||
+        roomDetailSeqRef.current.get(roomId) !== seq ||
+        !detail
+      ) {
+        return;
+      }
+      const epoch = ++roomSyncEpochRef.current;
+      setRoomDetailsById((prev) => ({ ...prev, [roomId]: { detail, epoch } }));
+    } finally {
+      signal?.removeEventListener("abort", forwardAbort);
+      if (roomDetailAbortRef.current.get(roomId) === localController) {
+        roomDetailAbortRef.current.delete(roomId);
+      }
+    }
+  }, []);
+  loadRoomDetailRef.current = loadRoomDetail;
+  const handleSelectRoom = useCallback(
+    (roomId: string | null) => {
+      setSelectedRoomId(roomId);
+      if (roomId) {
+        void loadRoomDetail(roomId);
+      }
+    },
+    [loadRoomDetail],
+  );
+  const mergedRooms = useMemo(() => {
+    return rooms.map((room) => {
+      const entry = roomDetailsById[room.roomId];
+      if (!entry) return room;
+      const { detail, epoch } = entry;
+      if (roomsListEpoch > epoch) {
+        return {
+          ...detail,
+          ...room,
+          members: room.members ?? detail.members,
+          messages: room.messages ?? detail.messages,
+          ownerCards: room.ownerCards ?? detail.ownerCards,
+          workspacePath: room.workspacePath ?? detail.workspacePath,
+          workspaceLabel: room.workspaceLabel ?? detail.workspaceLabel,
+        };
+      }
+      return {
+        ...room,
+        ...detail,
+        members: detail.members ?? room.members,
+        messages: detail.messages ?? room.messages,
+        ownerCards: detail.ownerCards ?? room.ownerCards,
+        workspacePath: detail.workspacePath ?? room.workspacePath,
+        workspaceLabel: detail.workspaceLabel ?? room.workspaceLabel,
+      };
+    });
+  }, [rooms, roomsListEpoch, roomDetailsById]);
   const selectedRoomIdRef = useRef<string | null>(selectedRoomId);
   selectedRoomIdRef.current = selectedRoomId;
   const needsYouCardsRef = useRef(needsYouCards);
@@ -282,6 +369,10 @@ export function BotsPage({
       mountedRef.current = false;
       hydrationAbortRef.current?.abort();
       hydrationAbortRef.current = null;
+      for (const controller of roomDetailAbortRef.current.values()) {
+        controller.abort();
+      }
+      roomDetailAbortRef.current.clear();
       frameBlobLru.clear();
     };
   }, [frameBlobLru]);
@@ -330,6 +421,7 @@ export function BotsPage({
                     isPrimary: nextItem.isPrimary,
                     status: nextItem.status,
                     autonomyLevel: nextItem.autonomyLevel,
+                    writeMode: nextItem.writeMode ?? existing.writeMode ?? "read_only",
                     soulSha256: nextItem.soulSha256 || existing.soulSha256,
                   }
                 : nextItem;
@@ -353,7 +445,9 @@ export function BotsPage({
         }
         if (hydrated.rooms !== null) {
           const nextRooms = hydrated.rooms;
+          const nextEpoch = ++roomSyncEpochRef.current;
           setRooms(nextRooms);
+          setRoomsListEpoch(nextEpoch);
           const activeRoomId = selectedRoomIdRef.current;
           if (
             activeRoomId &&
@@ -363,6 +457,8 @@ export function BotsPage({
             setSelectedRoomId(null);
             selectedRoomIdRef.current = null;
             void routerRef.current?.navigate({ to: "/bots", replace: true });
+          } else if (activeRoomId && nextRooms.some((room) => room.roomId === activeRoomId)) {
+            void loadRoomDetail(activeRoomId, localController.signal);
           }
         }
         if (hydrated.studios && hydrated.studios.length > 0) {
@@ -384,7 +480,7 @@ export function BotsPage({
         }
       }
     },
-    [initialBots.length, initialLibrary.length, initialNeedsYouCards.length],
+    [initialBots.length, initialLibrary.length, initialNeedsYouCards.length, loadRoomDetail],
   );
 
   const loadLatestBotMessages = useCallback(
@@ -525,7 +621,11 @@ export function BotsPage({
     if (currentBotId) {
       void loadBotScope(currentBotId);
     }
-  }, [loadHydration, loadBotScope]);
+    const currentRoomId = selectedRoomIdRef.current;
+    if (currentRoomId) {
+      void loadRoomDetail(currentRoomId);
+    }
+  }, [loadHydration, loadBotScope, loadRoomDetail]);
 
   const scheduleLiveRefresh = useCallback(() => {
     if (liveRefreshQueuedRef.current) return;
@@ -893,6 +993,20 @@ export function BotsPage({
       setDispatchError(null);
       setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, autonomyLevel: level } : b)));
       void patchBot(botId, { autonomyLevel: level }).then((result) => {
+        if (!result.ok) {
+          setDispatchError(result.error);
+          triggerRefresh();
+        }
+      });
+    },
+    [triggerRefresh],
+  );
+
+  const handleWriteModeChange = useCallback(
+    (botId: string, writeMode: BotWriteMode) => {
+      setDispatchError(null);
+      setBots((prev) => prev.map((b) => (b.botId === botId ? { ...b, writeMode } : b)));
+      void patchBot(botId, { writeMode }).then((result) => {
         if (!result.ok) {
           setDispatchError(result.error);
           triggerRefresh();
@@ -1349,7 +1463,7 @@ export function BotsPage({
 
         <BotWorkspace
           bots={bots}
-          rooms={rooms}
+          rooms={mergedRooms}
           needsYouCards={needsYouCards}
           studios={studios}
           afProjects={afProjects}
@@ -1359,7 +1473,10 @@ export function BotsPage({
             setSelectedRoomId(null);
           }}
           selectedRoomId={selectedRoomId}
-          onSelectRoom={setSelectedRoomId}
+          onSelectRoom={handleSelectRoom}
+          onRefreshRoom={(roomId) => {
+            void loadRoomDetail(roomId);
+          }}
           onOpenCreateBot={() => {
             setCreateError(null);
             setCreateInitialDraft(null);
@@ -1370,6 +1487,7 @@ export function BotsPage({
           onTakeControl={handleTakeControl}
           onHandBackControl={handleHandBackControl}
           onAutonomyChange={handleAutonomyChange}
+          onWriteModeChange={handleWriteModeChange}
           onSubscribeComputerFrames={handleSubscribeComputerFrames}
           liveComputerFrame={liveComputerFrame}
           liveComputerConnected={liveComputerConnected}

@@ -211,4 +211,58 @@ describe("Bot UX simplification & Korean slug / plain-Korean permissions", () =>
     const confirmBtn = within(modal).getByRole("button", { name: "안전 모드로 추가" });
     expect(confirmBtn.textContent).toBe("안전 모드로 추가");
   });
+
+  it("shows plain 2-mode write selector in BotCreateModal and BotWorkspace without L0-L3 labels", () => {
+    const onSubmit = vi.fn();
+    render(<BotCreateModal open={true} onSubmit={onSubmit} onCancel={() => {}} />);
+
+    const dialog = screen.getByTestId("bot-create-modal");
+    const writeSection = within(dialog).getByTestId("create-bot-write-mode-section");
+    expect(writeSection.textContent).toContain("읽기 전용");
+    expect(writeSection.textContent).toContain("작업 폴더 수정");
+    expect(dialog.textContent).not.toMatch(/\bL[0-3]\b/);
+
+    fireEvent.change(within(dialog).getByLabelText("Bot display name"), {
+      target: { value: "디자인 봇" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Bot role"), {
+      target: { value: "화면 수정 도우미" },
+    });
+    fireEvent.click(within(dialog).getByTestId("create-bot-write-mode-workspace_write"));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create Bot" }));
+
+    expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        displayName: "디자인 봇",
+        writeMode: "workspace_write",
+      }),
+    );
+
+    cleanup();
+
+    const onWriteModeChange = vi.fn();
+    renderWithClient(
+      <BotWorkspace
+        bots={[makeBot({ writeMode: "read_only" })]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        focusBotTrigger={1}
+        onDispatchTicket={() => {}}
+        onWriteModeChange={onWriteModeChange}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("toggle-inspector-btn"));
+    const inspector = screen.getByTestId("bot-inspector");
+    fireEvent.click(within(inspector).getByRole("tab", { name: "확인 기준" }));
+    const writeSelector = within(inspector).getByTestId("bot-write-mode-selector");
+    expect(writeSelector.textContent).toContain("읽기 전용");
+    expect(writeSelector.textContent).toContain("작업 폴더 수정");
+    expect(inspector.textContent).not.toMatch(/\bL[0-3]\b/);
+
+    fireEvent.click(within(writeSelector).getByTestId("bot-write-mode-workspace_write"));
+    expect(onWriteModeChange).toHaveBeenCalledWith("bot-ux-1", "workspace_write");
+  });
 });

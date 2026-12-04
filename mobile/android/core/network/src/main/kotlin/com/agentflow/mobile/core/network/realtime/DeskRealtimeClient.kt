@@ -329,6 +329,9 @@ object DeskRealtimeEventParser {
             createdAtEpochMs = createdAtMs,
             toolEvents = toolEvents,
             contentRevision = obj["contentRevision"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull,
+            durationMs = obj["durationMs"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull
+                ?: obj["elapsedMs"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull,
+            seqOrder = obj.optionalInt("seqOrder"),
         )
     }
 

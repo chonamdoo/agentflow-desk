@@ -121,18 +121,21 @@ impl SendOutbox {
         Some(self.enqueue(origin, content))
     }
 
-    pub(super) fn capture_retry(
+    pub(crate) fn capture_retry(
         &mut self,
         server: Arc<str>,
         session: &str,
         prompt: String,
+        files: Vec<ComposerAttachment>,
         model_selection: Option<SendMessageModelSelection>,
     ) -> Option<Arc<SendIntent>> {
         let origin = Origin { server, chat: Chat::Existing(Arc::from(session)) };
-        if prompt.trim().is_empty() || self.entries.values().any(|entry| entry.intent.origin == origin && entry.failure.is_none()) {
+        if (prompt.trim().is_empty() && files.is_empty())
+            || self.entries.values().any(|entry| entry.intent.origin == origin && entry.failure.is_none())
+        {
             return None;
         }
-        Some(self.enqueue(origin, Arc::new(SendContent { text: prompt.into(), files: Vec::new(), start: None, model_selection })))
+        Some(self.enqueue(origin, Arc::new(SendContent { text: prompt.into(), files, start: None, model_selection })))
     }
 
     fn enqueue(&mut self, origin: Origin, content: Arc<SendContent>) -> Arc<SendIntent> {

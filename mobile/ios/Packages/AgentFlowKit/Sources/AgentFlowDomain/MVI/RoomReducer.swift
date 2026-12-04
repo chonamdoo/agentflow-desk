@@ -11,6 +11,7 @@ public struct RoomDetailState: Sendable, Equatable {
     public var isStopping: Bool
     public var isUpdatingMembers: Bool
     public var selectedSendMode: RoomSendMode
+    public var replyTarget: RoomReplyTarget
     public var deepDrill: Bool
     public var committingCardIds: Set<String>
     public var pendingBotHandoff: RoomBotHandoff?
@@ -23,8 +24,19 @@ public struct RoomDetailState: Sendable, Equatable {
     public var progressGuard: ProgressLivenessGuard
     public var errorMessage: String?
     public var awaitingReplySince: Date?
+    public var hasMoreMessages: Bool
+    public var nextBeforeSeq: String?
+    public var isLoadingOlderMessages: Bool
+    public var draftsByRoomId: [String: RoomComposerDraft]
+    public var sendingRoomIds: Set<String>
+    public var stoppingRoomIds: Set<String>
+    public var committingCardIdsByRoomId: [String: Set<String>]
+    public var inFlightSendDraftsByRoomId: [String: RoomComposerDraft]
+    public var loadOlderRequestToken: Int
+    public var activeLoadOlderRequestToken: Int?
 
     public static let awaitingReplyTimeoutSeconds: TimeInterval = 600
+    public static let defaultMessagePageSize = 40
 
     public init(
         roomId: String? = nil,
@@ -37,6 +49,7 @@ public struct RoomDetailState: Sendable, Equatable {
         isStopping: Bool = false,
         isUpdatingMembers: Bool = false,
         selectedSendMode: RoomSendMode = .steer,
+        replyTarget: RoomReplyTarget = .auto,
         deepDrill: Bool = false,
         committingCardIds: Set<String> = [],
         pendingBotHandoff: RoomBotHandoff? = nil,
@@ -48,7 +61,17 @@ public struct RoomDetailState: Sendable, Equatable {
         heartbeatSequence: Int = 0,
         progressGuard: ProgressLivenessGuard = ProgressLivenessGuard(),
         errorMessage: String? = nil,
-        awaitingReplySince: Date? = nil
+        awaitingReplySince: Date? = nil,
+        hasMoreMessages: Bool = false,
+        nextBeforeSeq: String? = nil,
+        isLoadingOlderMessages: Bool = false,
+        draftsByRoomId: [String: RoomComposerDraft] = [:],
+        sendingRoomIds: Set<String> = [],
+        stoppingRoomIds: Set<String> = [],
+        committingCardIdsByRoomId: [String: Set<String>] = [:],
+        inFlightSendDraftsByRoomId: [String: RoomComposerDraft] = [:],
+        loadOlderRequestToken: Int = 0,
+        activeLoadOlderRequestToken: Int? = nil
     ) {
         self.roomId = roomId
         self.room = room
@@ -60,6 +83,7 @@ public struct RoomDetailState: Sendable, Equatable {
         self.isStopping = isStopping
         self.isUpdatingMembers = isUpdatingMembers
         self.selectedSendMode = selectedSendMode
+        self.replyTarget = replyTarget
         self.deepDrill = deepDrill
         self.committingCardIds = committingCardIds
         self.pendingBotHandoff = pendingBotHandoff
@@ -72,6 +96,16 @@ public struct RoomDetailState: Sendable, Equatable {
         self.progressGuard = progressGuard
         self.errorMessage = errorMessage
         self.awaitingReplySince = awaitingReplySince
+        self.hasMoreMessages = hasMoreMessages
+        self.nextBeforeSeq = nextBeforeSeq
+        self.isLoadingOlderMessages = isLoadingOlderMessages
+        self.draftsByRoomId = draftsByRoomId
+        self.sendingRoomIds = sendingRoomIds
+        self.stoppingRoomIds = stoppingRoomIds
+        self.committingCardIdsByRoomId = committingCardIdsByRoomId
+        self.inFlightSendDraftsByRoomId = inFlightSendDraftsByRoomId
+        self.loadOlderRequestToken = loadOlderRequestToken
+        self.activeLoadOlderRequestToken = activeLoadOlderRequestToken
     }
 
     public var isRunning: Bool {
@@ -92,21 +126,26 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case open(roomId: String)
     case refresh
     case loaded(RoomSummary)
-    case loadFailed(String)
+    case loadedPage(room: RoomSummary, page: RoomMessagesPage)
+    case loadFailed(String, roomId: String? = nil)
+    case loadOlderMessages
+    case olderMessagesLoaded(roomId: String, page: RoomMessagesPage, requestToken: Int = 0)
+    case olderMessagesLoadFailed(roomId: String, message: String, requestToken: Int = 0)
     case updateComposer(String)
     case updateAttachments([ChatAttachmentDraft])
     case reportAttachmentError(String)
     case insertMention(token: String)
     case selectSendMode(RoomSendMode)
+    case selectReplyTarget(RoomReplyTarget)
     case toggleDeepDrill
     case sendMessage(candidates: [RoomMentionParser.MentionCandidate], now: Date)
     case resumeRoom(prompt: String?, now: Date)
-    case messageSent(RoomSummary)
-    case sendFailed(String)
+    case messageSent(RoomSummary, roomId: String? = nil)
+    case sendFailed(String, roomId: String? = nil)
     case stopRoom
     case stopBot(botId: String)
-    case roomStopped(RoomSummary)
-    case stopFailed(String)
+    case roomStopped(RoomSummary, roomId: String? = nil)
+    case stopFailed(String, roomId: String? = nil)
     case commitOwnerCard(
         cardId: String,
         actionKind: RoomCardActionKind,
@@ -114,15 +153,15 @@ public enum RoomDetailIntent: Sendable, Equatable {
         params: [String: String]?,
         now: Date
     )
-    case ownerCardCommitted(cardId: String, result: RoomCardCommitResult)
-    case ownerCardCommitSettledRemotely(cardId: String, status: RoomOwnerCardStatus, message: String)
-    case ownerCardCommitFailed(cardId: String, message: String)
+    case ownerCardCommitted(cardId: String, result: RoomCardCommitResult, roomId: String? = nil)
+    case ownerCardCommitSettledRemotely(cardId: String, status: RoomOwnerCardStatus, message: String, roomId: String? = nil)
+    case ownerCardCommitFailed(cardId: String, message: String, roomId: String? = nil)
     case consumeBotHandoff
     case dismissCommitHandoff
     case dismissCommitStatusBanner
     case updateMembers(name: String?, botIds: [String], mode: String?)
-    case roomUpdated(RoomSummary)
-    case updateFailed(String)
+    case roomUpdated(RoomSummary, roomId: String? = nil)
+    case updateFailed(String, roomId: String? = nil)
     case realtimeEvent(DeskRoomEvent, receivedAt: Date)
     case awaitingReplyTimedOut(since: Date)
     case dismissError
@@ -130,6 +169,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
 
 public enum RoomDetailEffect: Sendable, Equatable {
     case fetchRoom(roomId: String)
+    case fetchOlderMessages(roomId: String, beforeSeq: String, limit: Int, requestToken: Int = 0)
     case postMessage(
         roomId: String,
         content: String,
@@ -138,7 +178,8 @@ public enum RoomDetailEffect: Sendable, Equatable {
         attachments: [ChatAttachmentDraft] = [],
         sendMode: RoomSendMode? = nil,
         resume: Bool = false,
-        deepDrill: Bool? = nil
+        deepDrill: Bool? = nil,
+        replyTarget: RoomReplyTarget? = nil
     )
     case postStop(roomId: String)
     case postStopBot(roomId: String, botId: String)
@@ -162,13 +203,33 @@ public struct RoomDetailReducer: MviReducer {
         var next = state
         switch intent {
         case .open(let roomId):
-            let switchingRoom = next.roomId != roomId
-            next.roomId = roomId
+            let previousRoomId = next.roomId
+            let switchingRoom = previousRoomId != roomId
             if switchingRoom {
+                if let previousRoomId {
+                    Self.syncDraft(
+                        for: previousRoomId,
+                        text: next.composerText,
+                        replyTarget: next.replyTarget,
+                        attachments: next.attachments,
+                        in: &next.draftsByRoomId
+                    )
+                }
+                let restored = next.draftsByRoomId[roomId] ?? RoomComposerDraft()
                 next.room = nil
-                next.composerText = ""
-                next.attachments = []
-                next.committingCardIds = []
+                next.composerText = restored.composerText
+                next.attachments = restored.attachments
+                next.replyTarget = restored.replyTarget
+                next.isSending = next.sendingRoomIds.contains(roomId)
+                next.sendingAttachmentCount = next.inFlightSendDraftsByRoomId[roomId]?.attachments.count ?? 0
+                next.isStopping = next.stoppingRoomIds.contains(roomId)
+                next.isUpdatingMembers = false
+                next.committingCardIds = next.committingCardIdsByRoomId[roomId] ?? []
+                next.hasMoreMessages = false
+                next.nextBeforeSeq = nil
+                next.isLoadingOlderMessages = false
+                next.loadOlderRequestToken += 1
+                next.activeLoadOlderRequestToken = nil
                 next.pendingBotHandoff = nil
                 next.pendingCommitHandoff = nil
                 next.commitStatusBanner = nil
@@ -177,6 +238,7 @@ public struct RoomDetailReducer: MviReducer {
                 next.lastProgressAt = nil
                 next.awaitingReplySince = nil
             }
+            next.roomId = roomId
             next.isLoading = true
             next.deepDrill = false
             next.errorMessage = nil
@@ -190,12 +252,26 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
 
         case .loaded(let room):
+            if let currentRoomId = next.roomId, currentRoomId != room.id {
+                return ReduceResult(state: next)
+            }
             next.isLoading = false
             next.roomId = room.id
-            let mergedRoom = (next.room?.id == room.id)
-                ? room.mergingMessages(from: next.room?.messages ?? [])
-                : room
+            let mergedRoom = Self.mergeIncomingRoom(
+                room,
+                into: next.room,
+                hasMoreMessages: next.hasMoreMessages,
+                nextBeforeSeq: next.nextBeforeSeq
+            )
             next.room = mergedRoom
+            next.replyTarget = Self.reconcileReplyTarget(next.replyTarget, against: mergedRoom)
+            Self.syncDraft(
+                for: mergedRoom.id,
+                text: next.composerText,
+                replyTarget: next.replyTarget,
+                attachments: next.attachments,
+                in: &next.draftsByRoomId
+            )
             if Self.blocksAwaitingReply(mergedRoom) || Self.hasBotReplyAfterLastUserMessage(mergedRoom) {
                 next.awaitingReplySince = nil
             }
@@ -208,18 +284,141 @@ public struct RoomDetailReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
-        case .loadFailed(let message):
+        case .loadedPage(let room, let page):
+            if let currentRoomId = next.roomId, currentRoomId != room.id {
+                return ReduceResult(state: next)
+            }
             next.isLoading = false
+            next.roomId = room.id
+            let pagedRoom = room.withMessages(page.messages)
+            let resolvedRoom: RoomSummary
+            if let existing = next.room, existing.id == room.id, !existing.messages.isEmpty {
+                if Self.pagesOverlapOrContiguous(existing: existing.messages, incoming: page.messages) {
+                    resolvedRoom = pagedRoom.mergingMessages(from: existing.messages)
+                    if existing.messages.count <= page.messages.count {
+                        next.hasMoreMessages = page.hasMore
+                        next.nextBeforeSeq = page.nextBeforeSeq
+                    }
+                } else {
+                    resolvedRoom = pagedRoom
+                    next.hasMoreMessages = page.hasMore
+                    next.nextBeforeSeq = page.nextBeforeSeq
+                    next.loadOlderRequestToken += 1
+                    next.activeLoadOlderRequestToken = nil
+                    next.isLoadingOlderMessages = false
+                }
+            } else {
+                resolvedRoom = pagedRoom
+                next.hasMoreMessages = page.hasMore
+                next.nextBeforeSeq = page.nextBeforeSeq
+            }
+            next.room = resolvedRoom
+            next.replyTarget = Self.reconcileReplyTarget(next.replyTarget, against: resolvedRoom)
+            Self.syncDraft(
+                for: resolvedRoom.id,
+                text: next.composerText,
+                replyTarget: next.replyTarget,
+                attachments: next.attachments,
+                in: &next.draftsByRoomId
+            )
+            if Self.blocksAwaitingReply(resolvedRoom) || Self.hasBotReplyAfterLastUserMessage(resolvedRoom) {
+                next.awaitingReplySince = nil
+            }
+            if !resolvedRoom.isActive {
+                next.liveProgress = nil
+                next.progressStartedAt = nil
+                if resolvedRoom.isCompleted || resolvedRoom.isHalted {
+                    next.progressGuard.markRoomChainTerminal(roomId: resolvedRoom.id, chainId: resolvedRoom.activeChainId)
+                }
+            }
+            return ReduceResult(state: next)
+
+        case .loadFailed(let message, let explicitRoomId):
+            if let explicitRoomId, next.roomId != explicitRoomId {
+                return ReduceResult(state: next)
+            }
+            next.isLoading = false
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .loadOlderMessages:
+            guard let roomId = next.roomId,
+                  next.hasMoreMessages,
+                  !next.isLoadingOlderMessages,
+                  let beforeSeq = next.nextBeforeSeq,
+                  !beforeSeq.isEmpty else {
+                return ReduceResult(state: next)
+            }
+            next.loadOlderRequestToken += 1
+            let token = next.loadOlderRequestToken
+            next.activeLoadOlderRequestToken = token
+            next.isLoadingOlderMessages = true
+            next.errorMessage = nil
+            return ReduceResult(
+                state: next,
+                effects: [
+                    .fetchOlderMessages(
+                        roomId: roomId,
+                        beforeSeq: beforeSeq,
+                        limit: RoomDetailState.defaultMessagePageSize,
+                        requestToken: token
+                    )
+                ]
+            )
+
+        case .olderMessagesLoaded(let roomId, let page, let requestToken):
+            guard next.roomId == roomId else {
+                return ReduceResult(state: next)
+            }
+            if requestToken != 0, next.activeLoadOlderRequestToken != requestToken {
+                return ReduceResult(state: next)
+            }
+            next.activeLoadOlderRequestToken = nil
+            next.isLoadingOlderMessages = false
+            if let existing = next.room, existing.id == roomId {
+                next.room = existing.prependingOlderMessages(page.messages)
+            }
+            next.hasMoreMessages = page.hasMore
+            next.nextBeforeSeq = page.nextBeforeSeq
+            return ReduceResult(state: next)
+
+        case .olderMessagesLoadFailed(let roomId, let message, let requestToken):
+            guard next.roomId == roomId else {
+                return ReduceResult(state: next)
+            }
+            if requestToken != 0, next.activeLoadOlderRequestToken != requestToken {
+                return ReduceResult(state: next)
+            }
+            next.activeLoadOlderRequestToken = nil
+            next.isLoadingOlderMessages = false
             next.errorMessage = message
             return ReduceResult(state: next)
 
         case .updateComposer(let text):
             next.composerText = text
+            if let roomId = next.roomId {
+                Self.syncDraft(
+                    for: roomId,
+                    text: next.composerText,
+                    replyTarget: next.replyTarget,
+                    attachments: next.attachments,
+                    in: &next.draftsByRoomId
+                )
+            }
             return ReduceResult(state: next)
 
         case .updateAttachments(let items):
             next.attachments = items
             next.errorMessage = nil
+            if let roomId = next.roomId {
+                Self.syncDraft(
+                    for: roomId,
+                    text: next.composerText,
+                    replyTarget: next.replyTarget,
+                    attachments: next.attachments,
+                    in: &next.draftsByRoomId
+                )
+            }
             return ReduceResult(state: next)
 
         case .reportAttachmentError(let message):
@@ -228,10 +427,36 @@ public struct RoomDetailReducer: MviReducer {
 
         case .insertMention(let token):
             next.composerText = RoomMentionParser.applyMention(token: token, to: next.composerText)
+            if let roomId = next.roomId {
+                Self.syncDraft(
+                    for: roomId,
+                    text: next.composerText,
+                    replyTarget: next.replyTarget,
+                    attachments: next.attachments,
+                    in: &next.draftsByRoomId
+                )
+            }
             return ReduceResult(state: next)
 
         case .selectSendMode(let mode):
             next.selectedSendMode = mode
+            return ReduceResult(state: next)
+
+        case .selectReplyTarget(let target):
+            if let room = next.room, case .bot(let botId, _) = target, !room.isActiveMemberBot(botId) {
+                next.replyTarget = .auto
+            } else {
+                next.replyTarget = target
+            }
+            if let roomId = next.roomId {
+                Self.syncDraft(
+                    for: roomId,
+                    text: next.composerText,
+                    replyTarget: next.replyTarget,
+                    attachments: next.attachments,
+                    in: &next.draftsByRoomId
+                )
+            }
             return ReduceResult(state: next)
 
         case .toggleDeepDrill:
@@ -239,21 +464,39 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .sendMessage(let candidates, let now):
-            guard let roomId = next.roomId, !next.isSending else {
+            guard let roomId = next.roomId, !next.isSending, !next.sendingRoomIds.contains(roomId) else {
                 return ReduceResult(state: next)
             }
             if let room = next.room, !room.canSendMessage {
                 next.errorMessage = "보관되었거나 정지된 그룹 대화에는 메시지를 보낼 수 없습니다."
                 return ReduceResult(state: next)
             }
-            let trimmed = next.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawComposerText = next.composerText
+            let trimmed = rawComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
             let pendingAttachments = next.attachments
             guard !trimmed.isEmpty || !pendingAttachments.isEmpty else { return ReduceResult(state: next) }
+            if let room = next.room {
+                next.replyTarget = Self.reconcileReplyTarget(next.replyTarget, against: room)
+            }
             let targetBotId = RoomMentionParser.firstMentionedBotId(in: trimmed, candidates: candidates)
             let turnSeq = next.room?.turnSeq
             let activeSendMode: RoomSendMode? = (next.room?.isActive == true) ? next.selectedSendMode : nil
+            let activeReplyTarget: RoomReplyTarget? = (next.replyTarget == .auto) ? nil : next.replyTarget
+            next.inFlightSendDraftsByRoomId[roomId] = RoomComposerDraft(
+                composerText: rawComposerText,
+                replyTarget: next.replyTarget,
+                attachments: pendingAttachments
+            )
+            next.sendingRoomIds.insert(roomId)
             next.composerText = ""
             next.attachments = []
+            Self.syncDraft(
+                for: roomId,
+                text: "",
+                replyTarget: next.replyTarget,
+                attachments: [],
+                in: &next.draftsByRoomId
+            )
             next.isSending = true
             next.sendingAttachmentCount = pendingAttachments.count
             next.errorMessage = nil
@@ -270,13 +513,14 @@ public struct RoomDetailReducer: MviReducer {
                         attachments: pendingAttachments,
                         sendMode: activeSendMode,
                         resume: false,
-                        deepDrill: next.deepDrill ? true : nil
+                        deepDrill: next.deepDrill ? true : nil,
+                        replyTarget: activeReplyTarget
                     )
                 ]
             )
 
         case .resumeRoom(let prompt, let now):
-            guard let roomId = next.roomId, !next.isSending else {
+            guard let roomId = next.roomId, !next.isSending, !next.sendingRoomIds.contains(roomId) else {
                 return ReduceResult(state: next)
             }
             if let room = next.room, !room.canResume {
@@ -284,10 +528,28 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             let cleanPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let composerPrompt = next.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectivePrompt = (cleanPrompt?.isEmpty == false ? cleanPrompt! : nil)
+            let hasExplicitPrompt = cleanPrompt?.isEmpty == false
+            let rawComposerText = next.composerText
+            let composerPrompt = rawComposerText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let consumedComposer = !hasExplicitPrompt && !composerPrompt.isEmpty
+            let effectivePrompt = (hasExplicitPrompt ? cleanPrompt! : nil)
                 ?? (composerPrompt.isEmpty ? "계속 진행해 주세요." : composerPrompt)
-            next.composerText = ""
+            if consumedComposer {
+                next.inFlightSendDraftsByRoomId[roomId] = RoomComposerDraft(
+                    composerText: rawComposerText,
+                    replyTarget: next.replyTarget,
+                    attachments: []
+                )
+                next.composerText = ""
+                Self.syncDraft(
+                    for: roomId,
+                    text: "",
+                    replyTarget: next.replyTarget,
+                    attachments: next.attachments,
+                    in: &next.draftsByRoomId
+                )
+            }
+            next.sendingRoomIds.insert(roomId)
             next.isSending = true
             next.sendingAttachmentCount = 0
             next.errorMessage = nil
@@ -308,20 +570,75 @@ public struct RoomDetailReducer: MviReducer {
                 ]
             )
 
-        case .messageSent(let updatedRoom):
+        case .messageSent(let updatedRoom, let explicitRoomId):
+            let targetRoomId = explicitRoomId ?? updatedRoom.id
+            next.sendingRoomIds.remove(targetRoomId)
+            next.inFlightSendDraftsByRoomId.removeValue(forKey: targetRoomId)
+            guard next.roomId == targetRoomId else {
+                return ReduceResult(state: next)
+            }
             next.isSending = false
             next.sendingAttachmentCount = 0
-            next.room = updatedRoom
-            next.awaitingReplySince = Self.blocksAwaitingReply(updatedRoom) ? nil : next.lastProgressAt
-            if updatedRoom.isActive {
-                next.progressGuard.clearRoomChainTerminal(roomId: updatedRoom.id, chainId: updatedRoom.activeChainId)
-            } else if updatedRoom.isCompleted || updatedRoom.isHalted {
+            let mergedRoom = Self.mergeIncomingRoom(
+                updatedRoom,
+                into: next.room,
+                hasMoreMessages: next.hasMoreMessages,
+                nextBeforeSeq: next.nextBeforeSeq
+            )
+            next.room = mergedRoom
+            next.replyTarget = Self.reconcileReplyTarget(next.replyTarget, against: mergedRoom)
+            if next.composerText.isEmpty && next.attachments.isEmpty {
+                next.draftsByRoomId.removeValue(forKey: targetRoomId)
+            } else {
+                Self.syncDraft(
+                    for: targetRoomId,
+                    text: next.composerText,
+                    replyTarget: next.replyTarget,
+                    attachments: next.attachments,
+                    in: &next.draftsByRoomId
+                )
+            }
+            next.awaitingReplySince = Self.blocksAwaitingReply(mergedRoom) ? nil : next.lastProgressAt
+            if mergedRoom.isActive {
+                next.progressGuard.clearRoomChainTerminal(roomId: mergedRoom.id, chainId: mergedRoom.activeChainId)
+            } else if mergedRoom.isCompleted || mergedRoom.isHalted {
                 next.liveProgress = nil
-                next.progressGuard.markRoomChainTerminal(roomId: updatedRoom.id, chainId: updatedRoom.activeChainId)
+                next.progressGuard.markRoomChainTerminal(roomId: mergedRoom.id, chainId: mergedRoom.activeChainId)
             }
             return ReduceResult(state: next)
 
-        case .sendFailed(let message):
+        case .sendFailed(let message, let explicitRoomId):
+            let targetRoomId = explicitRoomId ?? next.roomId
+            if let targetRoomId {
+                next.sendingRoomIds.remove(targetRoomId)
+                let failedDraft = next.inFlightSendDraftsByRoomId.removeValue(forKey: targetRoomId)
+                if next.roomId != targetRoomId {
+                    if let failedDraft, !failedDraft.isEmpty {
+                        let existingDraft = next.draftsByRoomId[targetRoomId] ?? RoomComposerDraft()
+                        next.draftsByRoomId[targetRoomId] = Self.mergeFailedDraft(failedDraft, into: existingDraft)
+                    }
+                    return ReduceResult(state: next)
+                }
+                if let failedDraft {
+                    let merged = Self.mergeFailedDraft(
+                        failedDraft,
+                        into: RoomComposerDraft(
+                            composerText: next.composerText,
+                            replyTarget: next.replyTarget,
+                            attachments: next.attachments
+                        )
+                    )
+                    next.composerText = merged.composerText
+                    next.attachments = merged.attachments
+                    Self.syncDraft(
+                        for: targetRoomId,
+                        text: next.composerText,
+                        replyTarget: next.replyTarget,
+                        attachments: next.attachments,
+                        in: &next.draftsByRoomId
+                    )
+                }
+            }
             next.isSending = false
             next.sendingAttachmentCount = 0
             next.awaitingReplySince = nil
@@ -329,39 +646,63 @@ public struct RoomDetailReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .stopRoom:
-            guard let roomId = next.roomId, !next.isStopping else {
+            guard let roomId = next.roomId, !next.isStopping, !next.stoppingRoomIds.contains(roomId) else {
                 return ReduceResult(state: next)
             }
+            next.stoppingRoomIds.insert(roomId)
             next.isStopping = true
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.postStop(roomId: roomId)])
 
         case .stopBot(let botId):
-            guard let roomId = next.roomId, !next.isStopping else {
+            guard let roomId = next.roomId, !next.isStopping, !next.stoppingRoomIds.contains(roomId) else {
                 return ReduceResult(state: next)
             }
             let cleanBotId = botId.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanBotId.isEmpty else { return ReduceResult(state: next) }
+            next.stoppingRoomIds.insert(roomId)
             next.isStopping = true
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.postStopBot(roomId: roomId, botId: cleanBotId)])
 
-        case .roomStopped(let updatedRoom):
+        case .roomStopped(let updatedRoom, let explicitRoomId):
+            let targetRoomId = explicitRoomId ?? updatedRoom.id
+            next.stoppingRoomIds.remove(targetRoomId)
+            guard next.roomId == targetRoomId else {
+                return ReduceResult(state: next)
+            }
             next.isStopping = false
-            next.room = updatedRoom
+            let mergedRoom = Self.mergeIncomingRoom(
+                updatedRoom,
+                into: next.room,
+                hasMoreMessages: next.hasMoreMessages,
+                nextBeforeSeq: next.nextBeforeSeq
+            )
+            next.room = mergedRoom
             next.liveProgress = nil
             next.progressStartedAt = nil
             next.awaitingReplySince = nil
-            next.progressGuard.markRoomChainTerminal(roomId: updatedRoom.id, chainId: updatedRoom.activeChainId)
+            next.progressGuard.markRoomChainTerminal(roomId: mergedRoom.id, chainId: mergedRoom.activeChainId)
             return ReduceResult(state: next)
 
-        case .stopFailed(let message):
+        case .stopFailed(let message, let explicitRoomId):
+            let targetRoomId = explicitRoomId ?? next.roomId
+            if let targetRoomId {
+                next.stoppingRoomIds.remove(targetRoomId)
+                if next.roomId != targetRoomId {
+                    return ReduceResult(state: next)
+                }
+            }
             next.isStopping = false
             next.errorMessage = message
             return ReduceResult(state: next)
 
         case .commitOwnerCard(let cardId, let actionKind, let optionId, let params, let now):
-            guard let roomId = next.roomId, !next.committingCardIds.contains(cardId) else {
+            guard let roomId = next.roomId else {
+                return ReduceResult(state: next)
+            }
+            let roomCommitting = next.committingCardIdsByRoomId[roomId] ?? []
+            guard !next.committingCardIds.contains(cardId), !roomCommitting.contains(cardId) else {
                 return ReduceResult(state: next)
             }
             if let existingCard = next.room?.ownerCards.first(where: { $0.cardId == cardId }),
@@ -370,6 +711,9 @@ public struct RoomDetailReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.committingCardIds.insert(cardId)
+            var updatedSet = roomCommitting
+            updatedSet.insert(cardId)
+            next.committingCardIdsByRoomId[roomId] = updatedSet
             next.errorMessage = nil
             return ReduceResult(
                 state: next,
@@ -384,10 +728,20 @@ public struct RoomDetailReducer: MviReducer {
                 ]
             )
 
-        case .ownerCardCommitted(let cardId, let result):
+        case .ownerCardCommitted(let cardId, let result, let explicitRoomId):
+            let targetRoomId = explicitRoomId ?? result.room.id
+            Self.clearCommittingCard(cardId, for: targetRoomId, in: &next.committingCardIdsByRoomId)
+            guard next.roomId == targetRoomId else {
+                return ReduceResult(state: next)
+            }
             let priorCard = next.room?.ownerCards.first { $0.cardId == cardId }
             next.committingCardIds.remove(cardId)
-            next.room = result.room
+            next.room = Self.mergeIncomingRoom(
+                result.room,
+                into: next.room,
+                hasMoreMessages: next.hasMoreMessages,
+                nextBeforeSeq: next.nextBeforeSeq
+            )
             next.errorMessage = nil
             if let execution = result.execution {
                 if execution.actionKind == .continueWithBot,
@@ -399,14 +753,21 @@ public struct RoomDetailReducer: MviReducer {
                         prompt: execution.prefill?.prompt
                     )
                 }
-                if execution.requiresHumanConfirmation {
+                if execution.requiresHumanConfirmation && !execution.isAfDelegated {
                     next.pendingCommitHandoff = execution
                 }
                 next.commitStatusBanner = execution.settledFeedbackKo
             }
             return ReduceResult(state: next)
 
-        case .ownerCardCommitSettledRemotely(let cardId, let settledStatus, let message):
+        case .ownerCardCommitSettledRemotely(let cardId, let settledStatus, let message, let explicitRoomId):
+            let targetRoomId = explicitRoomId ?? next.roomId
+            if let targetRoomId {
+                Self.clearCommittingCard(cardId, for: targetRoomId, in: &next.committingCardIdsByRoomId)
+                if next.roomId != targetRoomId {
+                    return ReduceResult(state: next)
+                }
+            }
             next.committingCardIds.remove(cardId)
             next.errorMessage = message
             if let existing = next.room {
@@ -454,13 +815,22 @@ public struct RoomDetailReducer: MviReducer {
                     messages: existing.messages,
                     activeChainTokensUsed: existing.activeChainTokensUsed,
                     activeChainTokenBudget: existing.activeChainTokenBudget,
-                    ownerCards: updatedCards
+                    ownerCards: updatedCards,
+                    workspacePath: existing.workspacePath,
+                    workspaceLabel: existing.workspaceLabel
                 )
             }
             let effects: [RoomDetailEffect] = next.roomId.map { [.fetchRoom(roomId: $0)] } ?? []
             return ReduceResult(state: next, effects: effects)
 
-        case .ownerCardCommitFailed(let cardId, let message):
+        case .ownerCardCommitFailed(let cardId, let message, let explicitRoomId):
+            let targetRoomId = explicitRoomId ?? next.roomId
+            if let targetRoomId {
+                Self.clearCommittingCard(cardId, for: targetRoomId, in: &next.committingCardIdsByRoomId)
+                if next.roomId != targetRoomId {
+                    return ReduceResult(state: next)
+                }
+            }
             next.committingCardIds.remove(cardId)
             next.errorMessage = message
             return ReduceResult(state: next)
@@ -496,12 +866,33 @@ public struct RoomDetailReducer: MviReducer {
                 effects: [.patchRoom(roomId: roomId, name: name, botIds: uniqueBots, mode: mode)]
             )
 
-        case .roomUpdated(let updatedRoom):
+        case .roomUpdated(let updatedRoom, let explicitRoomId):
+            let targetRoomId = explicitRoomId ?? updatedRoom.id
+            guard next.roomId == targetRoomId else {
+                return ReduceResult(state: next)
+            }
             next.isUpdatingMembers = false
-            next.room = updatedRoom
+            let mergedRoom = Self.mergeIncomingRoom(
+                updatedRoom,
+                into: next.room,
+                hasMoreMessages: next.hasMoreMessages,
+                nextBeforeSeq: next.nextBeforeSeq
+            )
+            next.room = mergedRoom
+            next.replyTarget = Self.reconcileReplyTarget(next.replyTarget, against: mergedRoom)
+            Self.syncDraft(
+                for: targetRoomId,
+                text: next.composerText,
+                replyTarget: next.replyTarget,
+                attachments: next.attachments,
+                in: &next.draftsByRoomId
+            )
             return ReduceResult(state: next)
 
-        case .updateFailed(let message):
+        case .updateFailed(let message, let explicitRoomId):
+            if let explicitRoomId, next.roomId != explicitRoomId {
+                return ReduceResult(state: next)
+            }
             next.isUpdatingMembers = false
             next.errorMessage = message
             return ReduceResult(state: next)
@@ -554,6 +945,7 @@ public struct RoomDetailReducer: MviReducer {
             if let existing = state.room {
                 let updated = existing.applying(patch)
                 state.room = updated
+                state.replyTarget = Self.reconcileReplyTarget(state.replyTarget, against: updated)
                 if Self.blocksAwaitingReply(updated) || updated.normalizedState == "AWAITING_OWNER" {
                     state.awaitingReplySince = nil
                 }
@@ -627,5 +1019,105 @@ public struct RoomDetailReducer: MviReducer {
     private static func hasBotReplyAfterLastUserMessage(_ room: RoomSummary) -> Bool {
         guard let lastUser = room.messages.lastIndex(where: { $0.senderRole == .user }) else { return false }
         return room.messages[(lastUser + 1)...].contains { $0.senderRole == .assistant }
+    }
+
+    private static func reconcileReplyTarget(
+        _ target: RoomReplyTarget,
+        against room: RoomSummary
+    ) -> RoomReplyTarget {
+        guard case .bot(let botId, _) = target else { return target }
+        guard room.isActiveMemberBot(botId) else { return .auto }
+        return target
+    }
+
+    private static func syncDraft(
+        for roomId: String,
+        text: String,
+        replyTarget: RoomReplyTarget,
+        attachments: [ChatAttachmentDraft],
+        in drafts: inout [String: RoomComposerDraft]
+    ) {
+        let draft = RoomComposerDraft(composerText: text, replyTarget: replyTarget, attachments: attachments)
+        if draft.isEmpty {
+            drafts.removeValue(forKey: roomId)
+        } else {
+            drafts[roomId] = draft
+        }
+    }
+
+    private static func mergeFailedDraft(
+        _ failed: RoomComposerDraft,
+        into current: RoomComposerDraft
+    ) -> RoomComposerDraft {
+        let mergedText: String
+        if failed.composerText.isEmpty {
+            mergedText = current.composerText
+        } else if current.composerText.isEmpty {
+            mergedText = failed.composerText
+        } else if current.composerText.contains(failed.composerText) {
+            mergedText = current.composerText
+        } else {
+            mergedText = "\(failed.composerText)\n\(current.composerText)"
+        }
+        let existingIds = Set(current.attachments.map(\.id))
+        let missingAttachments = failed.attachments.filter { !existingIds.contains($0.id) }
+        let mergedAttachments = missingAttachments + current.attachments
+        return RoomComposerDraft(
+            composerText: mergedText,
+            replyTarget: current.replyTarget,
+            attachments: mergedAttachments
+        )
+    }
+
+    private static func clearCommittingCard(
+        _ cardId: String,
+        for roomId: String,
+        in map: inout [String: Set<String>]
+    ) {
+        guard var current = map[roomId] else { return }
+        current.remove(cardId)
+        if current.isEmpty {
+            map.removeValue(forKey: roomId)
+        } else {
+            map[roomId] = current
+        }
+    }
+
+    private static func mergeIncomingRoom(
+        _ incoming: RoomSummary,
+        into existing: RoomSummary?,
+        hasMoreMessages: Bool,
+        nextBeforeSeq: String?
+    ) -> RoomSummary {
+        guard let existing, existing.id == incoming.id else {
+            return incoming
+        }
+        guard hasMoreMessages,
+              let rawCursor = nextBeforeSeq?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let cursorSeq = Int(rawCursor) else {
+            return incoming.mergingMessages(from: existing.messages)
+        }
+        let existingIds = Set(existing.messages.map(\.messageId))
+        let minLoadedSeq = existing.messages.map(\.turnSeq).min().map { min($0, cursorSeq) } ?? cursorSeq
+        let windowedIncoming = incoming.messages.filter { msg in
+            msg.turnSeq >= minLoadedSeq || existingIds.contains(msg.messageId)
+        }
+        return incoming.withMessages(windowedIncoming).mergingMessages(from: existing.messages)
+    }
+
+    private static func pagesOverlapOrContiguous(
+        existing: [RoomMessage],
+        incoming: [RoomMessage]
+    ) -> Bool {
+        guard !existing.isEmpty, !incoming.isEmpty else { return true }
+        let existingIds = Set(existing.map(\.messageId))
+        if incoming.contains(where: { existingIds.contains($0.messageId) }) {
+            return true
+        }
+        guard let existingMaxSeq = existing.map(\.turnSeq).max(),
+              let incomingMinSeq = incoming.map(\.turnSeq).min() else {
+            return true
+        }
+        return incomingMinSeq <= existingMaxSeq + 1
     }
 }

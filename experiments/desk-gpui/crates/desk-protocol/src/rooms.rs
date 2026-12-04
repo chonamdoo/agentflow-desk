@@ -7,6 +7,7 @@ use crate::bots::null_as_default;
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 use crate::qa::QaRequest;
+use crate::sessions::MessageAttachment;
 
 /// Bounded execution mode for a multi-bot group room (`ADR-0005`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -118,6 +119,8 @@ pub struct RoomMessage {
     pub tool_output_blob_id: Option<String>,
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -181,6 +184,8 @@ struct RoomMessageWire {
     tool_output_blob_id: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     truncated: bool,
+    #[serde(default, alias = "elapsedMs", alias = "duration_ms", alias = "elapsed_ms")]
+    duration_ms: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for RoomMessage {
@@ -230,6 +235,7 @@ impl<'de> Deserialize<'de> for RoomMessage {
             created_at: raw.created_at,
             tool_output_blob_id: raw.tool_output_blob_id,
             truncated: raw.truncated,
+            duration_ms: raw.duration_ms,
         })
     }
 }
@@ -476,6 +482,18 @@ fn parse_action_proposal_option(index: usize, item: Value) -> Option<RoomActionP
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum RoomReplyTarget {
+    #[serde(rename = "bot")]
+    Bot {
+        #[serde(rename = "botId")]
+        bot_id: String,
+    },
+    #[serde(rename = "all")]
+    All,
+}
+
 /// Delivery mode when sending an owner message to a group room while a turn is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -639,6 +657,9 @@ pub fn merge_room_messages_page(
             if next.tool_output_blob_id.is_none() {
                 next.tool_output_blob_id = prev.tool_output_blob_id.clone();
             }
+            if next.duration_ms.is_none() {
+                next.duration_ms = prev.duration_ms;
+            }
             next.truncated = next.truncated || prev.truncated;
             *prev = next;
         } else {
@@ -679,6 +700,10 @@ pub struct RoomSummary {
     pub halt_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_more_before: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -735,6 +760,10 @@ struct RoomSummaryWire {
     halted_reason: Option<String>,
     #[serde(default, alias = "hasMore")]
     has_more_before: Option<bool>,
+    #[serde(default, alias = "workspace_path")]
+    workspace_path: Option<String>,
+    #[serde(default, alias = "workspace_label")]
+    workspace_label: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for RoomSummary {
@@ -768,6 +797,8 @@ impl<'de> Deserialize<'de> for RoomSummary {
             in_room_handoff: raw.in_room_handoff,
             halt_reason: raw.halt_reason.or(raw.halted_reason),
             has_more_before: raw.has_more_before,
+            workspace_path: raw.workspace_path,
+            workspace_label: raw.workspace_label,
         })
     }
 }
@@ -815,6 +846,29 @@ impl RoomSummary {
             self.max_hops
         }
     }
+
+    pub fn effective_workspace_label(&self) -> Option<String> {
+        if let Some(label) = self
+            .workspace_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(label.to_string());
+        }
+        self.workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    }
 }
 
 /// Full room detail including transcript messages.
@@ -858,6 +912,10 @@ pub struct SendRoomMessageRequest {
     pub resume: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep_drill: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_target: Option<RoomReplyTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
 }
 
 /// Request payload for `POST /bots/rooms/:id/cards/:cardId/commit`.
@@ -878,6 +936,9 @@ pub struct RoomCardCommitResult {
     pub card: Option<RoomOwnerCard>,
     pub committed_action: Option<String>,
     pub committed_ref: Option<String>,
+    pub delegated: Option<bool>,
+    pub af_run_id: Option<String>,
+    pub message: Option<String>,
     pub prefill: Option<Value>,
     pub raw: Value,
 }
@@ -909,6 +970,36 @@ impl RoomCardCommitResult {
                     .and_then(Value::as_str)
                     .map(str::to_string)
             });
+        let delegated = execution
+            .and_then(|e| e.get("delegated"))
+            .or_else(|| obj.and_then(|m| m.get("delegated")))
+            .and_then(Value::as_bool);
+        let af_run_id = execution
+            .and_then(|e| e.get("afRunId").or_else(|| e.get("af_run_id")))
+            .or_else(|| {
+                obj.and_then(|m| m.get("afRunId").or_else(|| m.get("af_run_id")))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let message = execution
+            .and_then(|e| {
+                e.get("message")
+                    .or_else(|| e.get("reason"))
+                    .or_else(|| e.get("fallbackReason"))
+            })
+            .or_else(|| {
+                obj.and_then(|m| {
+                    m.get("message")
+                        .or_else(|| m.get("reason"))
+                        .or_else(|| m.get("fallbackReason"))
+                })
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let committed_ref = card
             .as_ref()
             .and_then(|c| c.committed_ref.clone())
@@ -924,14 +1015,19 @@ impl RoomCardCommitResult {
                             .or_else(|| e.get("previewPath"))
                             .or_else(|| e.get("committedRef"))
                             .or_else(|| e.get("targetRef"))
+                            .or_else(|| e.get("afRunId"))
                     })
                     .and_then(Value::as_str)
                     .map(str::to_string)
             })
             .or_else(|| {
-                obj.and_then(|m| m.get("targetRef").or_else(|| m.get("artifactPath")))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
+                obj.and_then(|m| {
+                    m.get("targetRef")
+                        .or_else(|| m.get("artifactPath"))
+                        .or_else(|| m.get("afRunId"))
+                })
+                .and_then(Value::as_str)
+                .map(str::to_string)
             });
         let prefill = execution
             .and_then(|e| e.get("prefill"))
@@ -946,6 +1042,11 @@ impl RoomCardCommitResult {
                             || e.contains_key("localPath")
                             || e.contains_key("name")
                             || e.contains_key("slug")
+                            || e.contains_key("task")
+                            || e.contains_key("branchName")
+                            || e.contains_key("prompt")
+                            || e.contains_key("summary")
+                            || e.contains_key("starterPrompt")
                     })
                     .map(|e| Value::Object(e.clone()))
             });
@@ -957,6 +1058,9 @@ impl RoomCardCommitResult {
             card,
             committed_action,
             committed_ref,
+            delegated,
+            af_run_id,
+            message,
             prefill,
             raw,
         }
@@ -1025,6 +1129,10 @@ enum RoomDetailOrEnvelope {
         messages: Vec<RoomMessage>,
         #[serde(default, rename = "ownerCards", deserialize_with = "null_as_default")]
         owner_cards: Vec<RoomOwnerCard>,
+        #[serde(default, rename = "workspacePath", alias = "workspace_path")]
+        workspace_path: Option<String>,
+        #[serde(default, rename = "workspaceLabel", alias = "workspace_label")]
+        workspace_label: Option<String>,
     },
     Direct(RoomSummary),
 }
@@ -1036,9 +1144,17 @@ impl RoomDetailOrEnvelope {
                 mut room,
                 messages,
                 owner_cards,
+                workspace_path,
+                workspace_label,
             } => {
                 if room.owner_cards.is_empty() && !owner_cards.is_empty() {
                     room.owner_cards = owner_cards;
+                }
+                if room.workspace_path.is_none() {
+                    room.workspace_path = workspace_path;
+                }
+                if room.workspace_label.is_none() {
+                    room.workspace_label = workspace_label;
                 }
                 let resolved_messages = if messages.is_empty() {
                     room.messages.clone()
@@ -1199,9 +1315,9 @@ impl DeskClient {
         room_id: &str,
         req: &SendRoomMessageRequest,
     ) -> Result<RoomDetail, DeskError> {
-        if req.content.trim().is_empty() {
+        if req.content.trim().is_empty() && req.attachments.is_empty() {
             return Err(DeskError::InvalidConfig(
-                "send_room_message requires non-empty content".to_string(),
+                "send_room_message requires non-empty content or attachments".to_string(),
             ));
         }
         let body = serde_json::to_value(req).map_err(|err| {
@@ -1584,12 +1700,21 @@ mod tests {
             send_mode: Some(RoomSendMode::StopAndSend),
             resume: Some(true),
             deep_drill: Some(true),
+            reply_target: Some(RoomReplyTarget::Bot {
+                bot_id: "bot-coder".to_string(),
+            }),
+            attachments: Vec::new(),
         };
         let full_val = serde_json::to_value(&full).expect("serialize full");
         assert_eq!(full_val["sendMode"], "stop_and_send");
         assert_eq!(full_val["resume"], true);
         assert_eq!(full_val["turnSeq"], 3);
         assert_eq!(full_val["deepDrill"], true);
+        assert_eq!(
+            full_val["replyTarget"],
+            serde_json::json!({ "mode": "bot", "botId": "bot-coder" })
+        );
+        assert!(full_val.get("attachments").is_none());
 
         let steer = SendRoomMessageRequest {
             content: "이 점도 반영".to_string(),
@@ -1598,9 +1723,23 @@ mod tests {
             send_mode: Some(RoomSendMode::Steer),
             resume: None,
             deep_drill: None,
+            reply_target: Some(RoomReplyTarget::All),
+            attachments: vec![MessageAttachment::Image {
+                media_type: "image/png".to_string(),
+                source: crate::sessions::ImageAttachmentSource::Base64 {
+                    data: "iVBORw0KGgo=".to_string(),
+                },
+                name: Some("clip.png".to_string()),
+            }],
         };
         assert!(min_val.get("deepDrill").is_none());
-        assert_eq!(serde_json::to_value(&steer).expect("steer")["sendMode"], "steer");
+        assert!(min_val.get("replyTarget").is_none());
+        let steer_val = serde_json::to_value(&steer).expect("steer");
+        assert_eq!(steer_val["sendMode"], "steer");
+        assert_eq!(steer_val["replyTarget"], serde_json::json!({ "mode": "all" }));
+        assert_eq!(steer_val["attachments"][0]["type"], "image");
+        assert_eq!(steer_val["attachments"][0]["mediaType"], "image/png");
+        assert_eq!(steer_val["attachments"][0]["source"]["data"], "iVBORw0KGgo=");
     }
 
     #[test]
@@ -1777,6 +1916,133 @@ mod tests {
         assert_eq!(
             with_opt.last().map(|m| m.message_id.as_str()),
             Some("m-optimistic")
+        );
+    }
+
+    #[test]
+    fn room_workspace_and_message_duration_decode_with_backward_compatibility() {
+        let with_meta = r#"{
+            "room": {
+                "roomId": "room-ws-1",
+                "name": "테스트 룸",
+                "mode": "pipeline",
+                "state": "IDLE",
+                "workspacePath": "/tmp/desk-workspaces/rooms/room-ws-1",
+                "workspaceLabel": "테스트",
+                "members": ["bot-1", "bot-2"]
+            },
+            "messages": [
+                {
+                    "messageId": "m-dur-1",
+                    "roomId": "room-ws-1",
+                    "senderBotId": "bot-1",
+                    "senderRole": "assistant",
+                    "content": "검토 완료",
+                    "durationMs": 3420
+                },
+                {
+                    "messageId": "m-dur-2",
+                    "roomId": "room-ws-1",
+                    "senderBotId": "bot-2",
+                    "senderRole": "assistant",
+                    "content": "이전 서버 응답"
+                }
+            ]
+        }"#;
+        let parsed: RoomDetailOrEnvelope =
+            serde_json::from_str(with_meta).expect("parse room workspace and duration");
+        let detail = parsed.into_detail();
+        assert_eq!(
+            detail.room.workspace_path.as_deref(),
+            Some("/tmp/desk-workspaces/rooms/room-ws-1")
+        );
+        assert_eq!(detail.room.workspace_label.as_deref(), Some("테스트"));
+        assert_eq!(detail.room.effective_workspace_label().as_deref(), Some("테스트"));
+        assert_eq!(detail.messages[0].duration_ms, Some(3420));
+        assert_eq!(detail.messages[1].duration_ms, None);
+
+        let path_only = r#"{
+            "roomId": "room-ws-2",
+            "name": "경로만 있음",
+            "mode": "pipeline",
+            "state": "IDLE",
+            "workspacePath": "/Users/dev/workspaces/rooms/design-sprint",
+            "members": ["bot-1"]
+        }"#;
+        let summary: RoomSummary =
+            serde_json::from_str(path_only).expect("parse path-only summary");
+        assert_eq!(summary.workspace_label, None);
+        assert_eq!(
+            summary.effective_workspace_label().as_deref(),
+            Some("design-sprint")
+        );
+
+        let legacy_no_ws = r#"{
+            "roomId": "room-ws-3",
+            "name": "레거시",
+            "mode": "pipeline",
+            "state": "IDLE",
+            "members": ["bot-1"]
+        }"#;
+        let legacy: RoomSummary =
+            serde_json::from_str(legacy_no_ws).expect("parse legacy summary");
+        assert_eq!(legacy.workspace_path, None);
+        assert_eq!(legacy.workspace_label, None);
+        assert_eq!(legacy.effective_workspace_label(), None);
+    }
+
+    #[test]
+    fn commit_room_card_result_decodes_af_delegation_and_prefill_fallback() {
+        let delegated_raw = serde_json::json!({
+            "ok": true,
+            "delegated": true,
+            "afRunId": "run-abc-123",
+            "execution": {
+                "actionKind": "start_coding_new_branch",
+                "delegated": true,
+                "afRunId": "run-abc-123",
+                "prefill": {
+                    "projectId": "proj-1",
+                    "branchName": "feat/room-card",
+                    "task": "그룹 룸 카드 연결"
+                }
+            }
+        });
+        let delegated = RoomCardCommitResult::from_value(delegated_raw);
+        assert_eq!(delegated.delegated, Some(true));
+        assert_eq!(delegated.af_run_id.as_deref(), Some("run-abc-123"));
+        assert_eq!(
+            delegated.committed_action.as_deref(),
+            Some("start_coding_new_branch")
+        );
+
+        let fallback_raw = serde_json::json!({
+            "ok": true,
+            "execution": {
+                "actionKind": "start_coding_new_branch",
+                "delegated": false,
+                "reason": "af 바이너리를 찾을 수 없어 초안으로 전환했습니다.",
+                "prefill": {
+                    "projectId": "proj-1",
+                    "branchName": "feat/fallback-branch",
+                    "task": "브랜치 작업 초안"
+                }
+            }
+        });
+        let fallback = RoomCardCommitResult::from_value(fallback_raw);
+        assert_eq!(fallback.delegated, Some(false));
+        assert_eq!(fallback.af_run_id, None);
+        assert_eq!(
+            fallback.message.as_deref(),
+            Some("af 바이너리를 찾을 수 없어 초안으로 전환했습니다.")
+        );
+        assert_eq!(
+            fallback
+                .prefill
+                .as_ref()
+                .and_then(|v| v.get("branchName"))
+                .and_then(Value::as_str),
+            Some("feat/fallback-branch")
         );
     }
 }

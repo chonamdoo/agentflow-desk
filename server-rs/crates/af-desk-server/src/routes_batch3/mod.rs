@@ -7,7 +7,7 @@ pub mod studios_workbench_factory;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use af_desk_db::write_sessions::{ChatTurnModel, TurnEffortPatch};
@@ -54,6 +54,8 @@ pub struct Batch3State {
     pub session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub active_room_runs: Mutex<HashMap<String, ActiveRoomRunHandle>>,
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub card_commit_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    pub shutdown_rx: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     pub test_provider_bin: Mutex<Option<PathBuf>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
@@ -87,6 +89,31 @@ impl Batch3State {
                 .entry(room_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    pub fn card_commit_lock(&self, room_id: &str, card_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .card_commit_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let key = format!("{room_id}:{card_id}");
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let created = Arc::new(tokio::sync::Mutex::new(()));
+        guard.insert(key, Arc::downgrade(&created));
+        created
+    }
+
+    pub fn set_shutdown_rx(&self, rx: Option<tokio::sync::watch::Receiver<bool>>) {
+        if let Ok(mut guard) = self.shutdown_rx.lock() {
+            *guard = rx;
+        }
+    }
+
+    pub fn subscribe_shutdown(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.shutdown_rx.lock().ok().and_then(|guard| guard.clone())
     }
 
     /// Returns the active progress heartbeat interval, falling back to the 5-second default.

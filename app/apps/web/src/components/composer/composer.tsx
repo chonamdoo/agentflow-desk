@@ -298,7 +298,7 @@ export function SessionComposer({
   const { t } = useI18n();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const archived = useProjectArchived(session.projectId);
-  const { setText, clear } = useComposerStore.getState();
+  const { setText, addAttachments, clear } = useComposerStore.getState();
   const openSideChat = useLayoutStore((s) => s.openSideChat);
   const hasCompletedReply = useTranscriptsStore((s) =>
     hasCompletedAssistantReply(s.byId[session.id]),
@@ -315,13 +315,19 @@ export function SessionComposer({
   const send = useMutation({
     mutationFn: ({ sendMode, input }: { sendMode: SendMode; input: UserInputInit }) =>
       sendToSession(client, session, input, sendMode),
-    onMutate: () => clear(session.id),
+    onMutate: () => {
+      const snapshot = getDraft(useComposerStore.getState(), session.id);
+      clear(session.id);
+      return { snapshot };
+    },
     onSuccess: (_d, { sendMode }) => {
-      // Queued messages show in the tray above the composer.
       if (sendMode === "steer") toast("Sent to the running turn");
     },
-    onError: (e, { input }) => {
-      setText(session.id, input.text);
+    onError: (e, { input }, context) => {
+      setText(session.id, context?.snapshot.text ?? input.text);
+      if (context?.snapshot.attachments.length) {
+        addAttachments(session.id, context.snapshot.attachments);
+      }
       toast.error("Message not sent", { description: e.message });
     },
   });
@@ -337,7 +343,10 @@ export function SessionComposer({
       toast.error(t("composer.sideChatStartError"), { description: e.message });
     },
   });
-  const stop = useMutation({ mutationFn: () => client.interrupt(session.id) });
+  const stop = useMutation({
+    mutationFn: () => client.interrupt(session.id),
+    onError: (e) => toast.error("답변을 멈추지 못했습니다", { description: e.message }),
+  });
 
   // The server refuses input to an archived project's sessions: say so instead of a composer.
   if (archived) {

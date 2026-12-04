@@ -2,6 +2,7 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.AfActRequestDto
+import com.agentflow.mobile.core.network.dto.RoomMessagesPageResponseDto
 import com.agentflow.mobile.core.network.dto.RoomsResponseDto
 import com.agentflow.mobile.core.network.dto.DiffRequestDto
 import com.agentflow.mobile.core.network.dto.DiffResultDto
@@ -124,6 +125,11 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getRooms(): Response<RoomsResponseDto> = unused()
     override suspend fun createRoom(request: CreateRoomRequestDto): Response<JsonObject> = unused()
     override suspend fun getRoom(roomId: String): Response<JsonObject> = unused()
+    override suspend fun getRoomMessagesPage(
+        roomId: String,
+        limit: Int,
+        beforeSeq: String?,
+    ): Response<RoomMessagesPageResponseDto> = unused()
     override suspend fun updateRoom(roomId: String, request: PatchRoomRequestDto): Response<JsonObject> = unused()
     override suspend fun sendRoomMessage(roomId: String, request: SendRoomMessageRequestDto): Response<JsonObject> = unused()
     override suspend fun stopRoom(roomId: String, request: StopRoomRequestDto): Response<JsonObject> = unused()

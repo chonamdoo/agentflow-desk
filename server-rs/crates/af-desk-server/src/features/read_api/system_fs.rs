@@ -345,55 +345,75 @@ fn serve_artifact_file(
     with_sandboxed_artifact_headers(resp)
 }
 
-fn list_fs_directories(
+#[cfg(target_os = "macos")]
+const MACOS_TCC_PROTECTED_HOME_DIRS: &[&str] = &[
+    "Desktop",
+    "Downloads",
+    "Documents",
+    "Pictures",
+    "Movies",
+    "Music",
+    "Library",
+];
+
+#[cfg(target_os = "macos")]
+fn skip_git_probe_for_macos_tcc(resolved_entry: &Path, resolved_home: &Path) -> bool {
+    let Ok(rel) = resolved_entry.strip_prefix(resolved_home) else {
+        return false;
+    };
+    let Some(std::path::Component::Normal(first)) = rel.components().next() else {
+        return false;
+    };
+    let first_str = first.to_string_lossy();
+    MACOS_TCC_PROTECTED_HOME_DIRS
+        .iter()
+        .any(|dir| first_str.eq_ignore_ascii_case(dir))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn skip_git_probe_for_macos_tcc(_resolved_entry: &Path, _resolved_home: &Path) -> bool {
+    false
+}
+
+fn list_fs_directories_payload(
     requested: Option<&str>,
     show_hidden: bool,
-    ctx: &Batch1Context<'_>,
-) -> Response<Full<Bytes>> {
-    let home = std::env::var("HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/".to_string());
+    home: &str,
+    data_dir: &Path,
+) -> Result<Value, (StatusCode, &'static str, String)> {
     let target = match requested.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => PathBuf::from(p),
-        None => PathBuf::from(&home),
+        None => PathBuf::from(home),
     };
     let resolved_target = resolve_path_for_guard(&target);
-    if is_daemon_state_path(&resolved_target, ctx.data_dir, &home) {
-        return json_error_opts(
+    let resolved_home = resolve_path_for_guard(Path::new(home));
+    if is_daemon_state_path(&resolved_target, data_dir, home) {
+        return Err((
             StatusCode::FORBIDDEN,
             "forbidden_path",
-            "Access to daemon state directory is not allowed",
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+            "Access to daemon state directory is not allowed".to_string(),
+        ));
     }
     let Ok(meta) = fs::metadata(&resolved_target) else {
-        return json_error_opts(
+        return Err((
             StatusCode::NOT_FOUND,
             "folder_not_found",
-            &format!("Folder not found: {}", target.display()),
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+            format!("Folder not found: {}", target.display()),
+        ));
     };
     if !meta.is_dir() {
-        return json_error_opts(
+        return Err((
             StatusCode::BAD_REQUEST,
             "not_a_folder",
-            &format!("Not a folder: {}", target.display()),
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+            format!("Not a folder: {}", target.display()),
+        ));
     }
     let Ok(read_dir) = fs::read_dir(&resolved_target) else {
-        return json_error_opts(
+        return Err((
             StatusCode::FORBIDDEN,
             "folder_unreadable",
-            &format!("Cannot read {}", resolved_target.display()),
-            ctx.csp_host,
-            ctx.skip_csp,
-        );
+            format!("Cannot read {}", resolved_target.display()),
+        ));
     };
 
     let mut entries = Vec::new();
@@ -407,7 +427,7 @@ fn list_fs_directories(
         }
         let resolved_entry = resolve_path_for_guard(&full);
         if name.eq_ignore_ascii_case(".agent-flow")
-            || is_daemon_state_path(&resolved_entry, ctx.data_dir, &home)
+            || is_daemon_state_path(&resolved_entry, data_dir, home)
         {
             continue;
         }
@@ -416,7 +436,11 @@ fn list_fs_directories(
         if hidden && !show_hidden {
             continue;
         }
-        let is_git_repo = resolved_entry.join(".git").exists();
+        let is_git_repo = if skip_git_probe_for_macos_tcc(&resolved_entry, &resolved_home) {
+            false
+        } else {
+            resolved_entry.join(".git").exists()
+        };
         entries.push(json!({
             "name": name,
             "path": full.display().to_string(),
@@ -435,15 +459,31 @@ fn list_fs_directories(
     });
 
     let parent = resolved_target.parent().map(|p| p.display().to_string());
-    let payload = json!({
+    Ok(json!({
         "path": resolved_target.display().to_string(),
         "parent": parent,
         "home": home,
         "roots": [{ "name": "/", "path": "/" }],
         "entries": entries,
         "truncated": truncated,
-    });
-    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+    }))
+}
+
+fn list_fs_directories(
+    requested: Option<&str>,
+    show_hidden: bool,
+    ctx: &Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/".to_string());
+    match list_fs_directories_payload(requested, show_hidden, &home, ctx.data_dir) {
+        Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
+        Err((status, code, message)) => {
+            json_error_opts(status, code, &message, ctx.csp_host, ctx.skip_csp)
+        }
+    }
 }
 
 async fn read_config_file(
@@ -615,4 +655,122 @@ fn read_incident_tracking(data_dir: &Path) -> Value {
         }
     }
     json!({})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn list_fs_directories_skips_git_probe_on_macos_tcc_protected_home_subdirs() {
+        let root = std::env::temp_dir().join(format!(
+            "af-tcc-fs-test-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let fake_home = root.join("home");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+
+        for protected in MACOS_TCC_PROTECTED_HOME_DIRS {
+            fs::create_dir_all(fake_home.join(protected).join(".git")).expect("protected git dir");
+        }
+        fs::create_dir_all(fake_home.join("Projects").join(".git")).expect("projects git dir");
+        fs::create_dir_all(fake_home.join("Projects").join("Desktop").join(".git"))
+            .expect("nested desktop git dir");
+
+        let home_str = fake_home.display().to_string();
+        let home_payload = list_fs_directories_payload(None, false, &home_str, &data_dir)
+            .expect("list home");
+        let entries = home_payload["entries"].as_array().expect("entries array");
+
+        for protected in MACOS_TCC_PROTECTED_HOME_DIRS {
+            let entry = entries
+                .iter()
+                .find(|e| e["name"].as_str() == Some(*protected))
+                .unwrap_or_else(|| panic!("missing entry for {protected}"));
+            assert_eq!(
+                entry["isGitRepo"].as_bool(),
+                Some(false),
+                "expected .git probe to be skipped for $HOME/{protected}"
+            );
+        }
+        let projects = entries
+            .iter()
+            .find(|e| e["name"].as_str() == Some("Projects"))
+            .expect("Projects entry");
+        assert_eq!(projects["isGitRepo"].as_bool(), Some(true));
+
+        let projects_path = fake_home.join("Projects").display().to_string();
+        #[cfg(unix)]
+        {
+            let symlink_to_desktop = fake_home.join("Projects").join("link-desktop");
+            std::os::unix::fs::symlink(fake_home.join("Desktop"), &symlink_to_desktop)
+                .expect("symlink to Desktop");
+            let nested_library_sub = fake_home.join("Library").join("NestedApp");
+            fs::create_dir_all(nested_library_sub.join(".git")).expect("nested library git");
+            let library_path = fake_home.join("Library").display().to_string();
+            let lib_payload =
+                list_fs_directories_payload(Some(&library_path), false, &home_str, &data_dir)
+                    .expect("list library");
+            let nested_lib_entry = lib_payload["entries"]
+                .as_array()
+                .expect("library entries")
+                .iter()
+                .find(|e| e["name"].as_str() == Some("NestedApp"))
+                .expect("NestedApp entry");
+            assert_eq!(nested_lib_entry["isGitRepo"].as_bool(), Some(false));
+        }
+        let nested_payload =
+            list_fs_directories_payload(Some(&projects_path), false, &home_str, &data_dir)
+                .expect("list nested");
+        let nested_entries = nested_payload["entries"]
+            .as_array()
+            .expect("nested entries");
+        let nested_desktop = nested_entries
+            .iter()
+            .find(|e| e["name"].as_str() == Some("Desktop"))
+            .expect("nested Desktop");
+        assert_eq!(nested_desktop["isGitRepo"].as_bool(), Some(true));
+        #[cfg(unix)]
+        {
+            let link_entry = nested_entries
+                .iter()
+                .find(|e| e["name"].as_str() == Some("link-desktop"))
+                .expect("symlink entry");
+            assert_eq!(link_entry["isGitRepo"].as_bool(), Some(false));
+        }
+
+        let missing_path = fake_home.join("does-not-exist").display().to_string();
+        assert_eq!(
+            list_fs_directories_payload(Some(&missing_path), false, &home_str, &data_dir)
+                .unwrap_err()
+                .1,
+            "folder_not_found"
+        );
+        let file_path = fake_home.join("plain.txt");
+        fs::write(&file_path, b"hello").expect("write plain file");
+        let file_str = file_path.display().to_string();
+        assert_eq!(
+            list_fs_directories_payload(Some(&file_str), false, &home_str, &data_dir)
+                .unwrap_err()
+                .1,
+            "not_a_folder"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked_dir = fake_home.join("locked");
+            fs::create_dir_all(&locked_dir).expect("locked dir");
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            let locked_str = locked_dir.display().to_string();
+            let err = list_fs_directories_payload(Some(&locked_str), false, &home_str, &data_dir);
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755))
+                .expect("restore perms");
+            assert_eq!(err.unwrap_err().1, "folder_unreadable");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

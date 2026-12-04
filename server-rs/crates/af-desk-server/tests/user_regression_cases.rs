@@ -1984,6 +1984,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
             thread_id: turn["threadId"].as_str().unwrap().into(),
             turn_id: turn["turnId"].as_str().unwrap().into(),
             prompt: text.into(),
+            attachments: Vec::new(),
             is_queued_recovery: false,
         });
     };
@@ -2758,10 +2759,9 @@ exit 64
         None,
     );
     assert_eq!(plan_model.provider, "agy");
-    assert_eq!(
-        plan_inv.args,
-        af_desk_server::agy_acp::AGY_ACP_ARGS.to_vec()
-    );
+    let mut expected_plan_args = af_desk_server::agy_acp::AGY_ACP_ARGS.to_vec();
+    expected_plan_args.push("--sandbox");
+    assert_eq!(plan_inv.args, expected_plan_args);
     assert!(!plan_inv.args.iter().any(|a| a == "-p" || a == "--print" || a == "--effort"));
     let plan_acp = plan_inv.acp_turn.expect("agy workflow step runs over ACP");
     assert_eq!(plan_acp.prompt, "Draft plan");

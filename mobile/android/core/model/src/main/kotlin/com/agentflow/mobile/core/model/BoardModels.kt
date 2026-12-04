@@ -126,6 +126,8 @@ data class RoomSummary(
     val activeChainTokensUsed: Long = 0L,
     val activeChainTokenBudget: Long = 0L,
     val ownerCards: List<RoomOwnerCard> = emptyList(),
+    val workspacePath: String? = null,
+    val workspaceLabel: String? = null,
 ) {
     val effectiveMemberCount: Int
         get() = when {

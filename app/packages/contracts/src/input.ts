@@ -12,8 +12,9 @@ export const AttachmentSource = z.discriminatedUnion("type", [
 ]);
 export type AttachmentSource = z.infer<typeof AttachmentSource>;
 
-/** Largest attachment, image or file, a message may carry: 20 MB of bytes (before base64). */
-export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+export const MAX_TOTAL_ATTACHMENT_BYTES = 12 * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_MESSAGE = 4;
 
 /**
  * Where the bytes of a file attachment come from: inline base64 (a file the user attached in

@@ -841,10 +841,9 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
         Some("medium"),
         Some(&agy_env),
     );
-    assert_eq!(
-        agy_inv.args,
-        af_desk_server::agy_acp::AGY_ACP_ARGS.to_vec()
-    );
+    let mut expected_agy_args = af_desk_server::agy_acp::AGY_ACP_ARGS.to_vec();
+    expected_agy_args.push("--sandbox");
+    assert_eq!(agy_inv.args, expected_agy_args);
     assert!(!agy_inv.args.iter().any(|arg| arg == "-p" || arg == "--print"));
     assert_eq!(
         agy_inv.env.get("AGY_HOME").map(String::as_str),

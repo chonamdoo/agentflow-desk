@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod af_delegations;
 pub mod bot_home_skills;
 pub mod bot_policy;
 pub mod bot_skill_health;
@@ -32,6 +33,13 @@ pub mod write_realtime;
 pub mod write_sessions;
 pub mod write_usage;
 
+pub use af_delegations::{
+    AF_DELEGATION_STATUS_CANCELLED, AF_DELEGATION_STATUS_DONE_VERIFIED,
+    AF_DELEGATION_STATUS_FAILED, AF_DELEGATION_STATUS_NEEDS_YOU, AF_DELEGATION_STATUS_PENDING,
+    AF_DELEGATION_STATUS_RUNNING, AF_DELEGATION_STATUS_SUBMITTED, AfDelegationRecord,
+    CreateAfDelegationInput, UpdateAfDelegationStatusInput, is_terminal_af_delegation_status,
+    is_valid_af_delegation_status,
+};
 pub use bot_skill_health::{
     BOT_SKILL_HEALTH_SCHEMA_VERSION, BotHealthEntry, BotHealthStatus, BotSkillHealthSummary,
     BotSkillHealthTotals, DEFAULT_HEALTH_WINDOW_DAYS, MAX_HEALTH_WINDOW_DAYS,

@@ -34,18 +34,18 @@ use crate::providers::drivers::{
     resolve_account_env_for_spec, run_turn_with_evidence,
 };
 use crate::providers::{
-    AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotRouting, EffectiveInstructions,
-    IsolationScope, ProcessSpec, ProfileDirEnv, ProviderError, ResolvedPermission, StartupTimeout,
-    SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink, TurnInstructions,
-    TurnRequest, TurnTransport,
+    AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotRouting, BotTurnContext, BotWriteMode,
+    EffectiveInstructions, IsolationScope, ProcessSpec, ProfileDirEnv, ProviderError,
+    ResolvedPermission, StartupTimeout, SupportedProvider, TurnExecutionEvidence,
+    TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport,
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
 use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
-    InvocationTrace, ParsedCliOutput, ProviderCliOutput, ToolProfile, TurnPermissionPolicy,
-    UsagePersistenceTarget, UsageSnapshotSink, classify_cli_turn_error,
+    FileEvidenceSink, InvocationTrace, ParsedCliOutput, ProviderCliOutput, ToolProfile,
+    TurnPermissionPolicy, UsagePersistenceTarget, UsageSnapshotSink, classify_cli_turn_error,
     compute_static_prefix_sha256, emit_turn_progress, extract_claude_or_agy_tool_events,
     format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
     persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
@@ -643,6 +643,70 @@ pub(crate) fn strip_mention_boundary(after: &str) -> Option<&str> {
     })
 }
 
+fn mask_mention_non_text_ranges(prompt: &str) -> Vec<bool> {
+    let bytes = prompt.as_bytes();
+    let mut masked = vec![false; bytes.len()];
+    let mut i = 0usize;
+    let mut in_fence = false;
+    let mut in_inline_code = false;
+    while i < bytes.len() {
+        if !in_inline_code && bytes[i..].starts_with(b"```") {
+            for slot in &mut masked[i..(i + 3).min(bytes.len())] {
+                *slot = true;
+            }
+            in_fence = !in_fence;
+            i += 3;
+            continue;
+        }
+        if in_fence {
+            masked[i] = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            masked[i] = true;
+            in_inline_code = !in_inline_code;
+            i += 1;
+            continue;
+        }
+        if in_inline_code {
+            masked[i] = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"http://")
+            || bytes[i..].starts_with(b"https://")
+            || bytes[i..].starts_with(b"mailto:")
+        {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                masked[i] = true;
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    masked
+}
+
+fn strip_prefix_case_insensitive<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+    let mut h_chars = haystack.char_indices();
+    let mut n_chars = needle.chars();
+    let mut last_end = 0usize;
+    loop {
+        match n_chars.next() {
+            None => return Some(&haystack[last_end..]),
+            Some(nc) => {
+                let (idx, hc) = h_chars.next()?;
+                if hc.to_lowercase().ne(nc.to_lowercase()) {
+                    return None;
+                }
+                last_end = idx + hc.len_utf8();
+            }
+        }
+    }
+}
+
 fn match_bot_mention<'a>(
     prompt: &str,
     bots: &'a [Value],
@@ -663,16 +727,20 @@ fn match_bot_mention<'a>(
             }
         }
     }
-    names.sort_by_key(|(_, name)| std::cmp::Reverse(name.len()));
+    names.sort_by_key(|(_, name)| std::cmp::Reverse(name.chars().count()));
+    let masked = mask_mention_non_text_ranges(prompt);
 
     for (index, _) in prompt.match_indices('@') {
+        if masked.get(index).copied().unwrap_or(false) {
+            continue;
+        }
         let before = &prompt[..index];
         if before.ends_with(|ch: char| !ch.is_whitespace()) {
             continue;
         }
         let suffix = &prompt[index + 1..];
         if let Some((bot, after)) = names.iter().find_map(|(bot, name)| {
-            let after = suffix.strip_prefix(name.as_str())?;
+            let after = strip_prefix_case_insensitive(suffix, name.as_str())?;
             let after = strip_mention_boundary(after)?;
             Some((*bot, after))
         }) {
@@ -756,15 +824,36 @@ pub struct BotChatRuntime {
 #[derive(Clone)]
 pub enum BotChatOrigin {
     Direct,
+    Routine,
     Session {
         session_id: String,
         project_id: Option<String>,
         thread_id: String,
         turn_id: String,
         cwd: PathBuf,
+        is_bound_project: bool,
+        session_permission: ResolvedPermission,
+        plan_mode: bool,
         context: Option<String>,
         parent_invocation_id: String,
     },
+}
+
+impl BotChatOrigin {
+    pub(crate) fn turn_context(&self) -> BotTurnContext {
+        match self {
+            Self::Direct => BotTurnContext::Direct,
+            Self::Routine => BotTurnContext::Routine,
+            Self::Session {
+                session_permission,
+                plan_mode,
+                ..
+            } => BotTurnContext::Session {
+                session_permission: *session_permission,
+                plan_mode: *plan_mode,
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -773,6 +862,9 @@ struct BotTurnModelOverride {
     subscription_only: bool,
     effort: Option<String>,
     readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
+    attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
+    extra_readable_dirs: Vec<PathBuf>,
+    file_sink: Option<FileEvidenceSink>,
 }
 
 impl Default for BotTurnModelOverride {
@@ -783,6 +875,9 @@ impl Default for BotTurnModelOverride {
             effort: None,
             readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(
             ),
+            attachments: Vec::new(),
+            extra_readable_dirs: Vec::new(),
+            file_sink: None,
         }
     }
 }
@@ -792,6 +887,8 @@ pub struct BotChatTurn {
     pub(crate) subscription_only: bool,
     pub(crate) effort_override: Option<String>,
     pub(crate) attachment_context: Option<String>,
+    pub(crate) attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
+    pub(crate) file_sink: FileEvidenceSink,
     direct_cwd: Option<PathBuf>,
     bot: Value,
     conversation_id: String,
@@ -817,7 +914,7 @@ impl BotChatTurn {
 
     fn base_turn_id(&self) -> &str {
         match &self.origin {
-            BotChatOrigin::Direct => &self.message_id,
+            BotChatOrigin::Direct | BotChatOrigin::Routine => &self.message_id,
             BotChatOrigin::Session { turn_id, .. } => turn_id,
         }
     }
@@ -844,6 +941,8 @@ impl BotChatTurn {
             subscription_only: self.subscription_only,
             effort_override: self.effort_override.clone(),
             attachment_context: self.attachment_context.clone(),
+            attachments: self.attachments.clone(),
+            file_sink: Arc::clone(&self.file_sink),
             direct_cwd: self.direct_cwd.clone(),
             bot: self.bot.clone(),
             conversation_id: self.conversation_id.clone(),
@@ -925,16 +1024,15 @@ pub fn prepare_bot_chat_turn_with_registry(
         return Ok((result, None));
     };
     let trace = match &origin {
-        BotChatOrigin::Direct => InvocationTrace::root(),
+        BotChatOrigin::Direct | BotChatOrigin::Routine => InvocationTrace::root(),
         BotChatOrigin::Session {
             parent_invocation_id,
             ..
         } => InvocationTrace::child(parent_invocation_id.clone()),
     };
-    let direct_cwd = if matches!(origin, BotChatOrigin::Direct) {
-        let allow_default = tool_profile_for_bot(&bot) == ToolProfile::ReadOnlyExplorer;
+    let direct_cwd = if matches!(origin, BotChatOrigin::Direct | BotChatOrigin::Routine) {
         let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
-        db.resolve_bot_project_dir(canonical_id, allow_default)?
+        db.resolve_bot_project_dir(canonical_id)?
     } else {
         None
     };
@@ -943,6 +1041,8 @@ pub fn prepare_bot_chat_turn_with_registry(
         subscription_only: true,
         effort_override: None,
         attachment_context: None,
+        attachments: Vec::new(),
+        file_sink: FileEvidenceSink::default(),
         direct_cwd,
         bot,
         conversation_id: result["conversationId"]
@@ -1150,6 +1250,9 @@ pub struct BotResumeBindingInput<'a> {
     pub instructions: Option<&'a str>,
     pub execution_mode: &'a str,
     pub through_seq: i64,
+    pub write_mode: BotWriteMode,
+    pub attachments_dir: Option<&'a Path>,
+    pub afdesk_ro_enabled: bool,
 }
 
 fn append_binding_field(buf: &mut String, key: &str, value: &str) {
@@ -1159,6 +1262,7 @@ fn append_binding_field(buf: &mut String, key: &str, value: &str) {
 fn permission_binding_label(permission: ResolvedPermission) -> String {
     let policy = match permission.policy() {
         TurnPermissionPolicy::ReadOnly => "read_only",
+        TurnPermissionPolicy::BotWorkspaceWrite => "bot_workspace_write",
         TurnPermissionPolicy::Supervised => "supervised",
         TurnPermissionPolicy::WorkspaceAutoEdit => "workspace_auto_edit",
         TurnPermissionPolicy::FullBypass => "full_bypass",
@@ -1210,8 +1314,14 @@ pub fn compute_bot_resume_binding_hash(input: &BotResumeBindingInput<'_>) -> Str
     let instructions_sha256 = af_redact::sha256_hex(input.instructions.unwrap_or("").as_bytes());
     let execution_mode = input.execution_mode.trim();
     let through_seq = input.through_seq.to_string();
+    let write_mode = input.write_mode.as_str();
+    let attachments_dir = input
+        .attachments_dir
+        .map(canonical_project_dir_for_binding)
+        .unwrap_or_default();
+    let afdesk_ro = if input.afdesk_ro_enabled { "1" } else { "0" };
 
-    let mut payload = String::from("af-resume-binding/1\n");
+    let mut payload = String::from("af-resume-binding/2\n");
     append_binding_field(&mut payload, "provider", &provider_id);
     append_binding_field(&mut payload, "account", account);
     append_binding_field(&mut payload, "model", model);
@@ -1222,6 +1332,9 @@ pub fn compute_bot_resume_binding_hash(input: &BotResumeBindingInput<'_>) -> Str
     append_binding_field(&mut payload, "instructions_sha256", &instructions_sha256);
     append_binding_field(&mut payload, "execution_mode", execution_mode);
     append_binding_field(&mut payload, "through_seq", &through_seq);
+    append_binding_field(&mut payload, "write_mode", write_mode);
+    append_binding_field(&mut payload, "attachments_dir", &attachments_dir);
+    append_binding_field(&mut payload, "afdesk_ro", afdesk_ro);
     af_redact::sha256_hex(payload.as_bytes())
 }
 
@@ -1479,7 +1592,7 @@ struct BotUsageAttribution {
 impl BotUsageAttribution {
     fn from_origin(bot_id: &str, origin: &BotChatOrigin) -> Self {
         match origin {
-            BotChatOrigin::Direct => Self {
+            BotChatOrigin::Direct | BotChatOrigin::Routine => Self {
                 session_id: format!("bot:{bot_id}"),
                 project_id: None,
                 thread_id_override: None,
@@ -1506,7 +1619,7 @@ impl BotUsageAttribution {
 
     fn subagent_for_origin(bot_id: &str, origin: &BotChatOrigin) -> Self {
         match origin {
-            BotChatOrigin::Direct => Self {
+            BotChatOrigin::Direct | BotChatOrigin::Routine => Self {
                 session_id: format!("bot:{bot_id}"),
                 project_id: None,
                 thread_id_override: None,
@@ -1619,11 +1732,16 @@ struct BotCliTurn {
     shared_instructions: EffectiveInstructions,
     skill_events: Vec<Value>,
     tool_profile: ToolProfile,
+    write_mode: BotWriteMode,
+    bot_turn_context: BotTurnContext,
     trace: InvocationTrace,
     usage_attribution: BotUsageAttribution,
     subagent_pending: Option<SubagentPendingRegistry>,
     pending_usage: std::sync::Mutex<Option<PendingTurnUsageState>>,
     readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
+    attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
+    extra_readable_dirs: Vec<PathBuf>,
+    file_sink: Option<FileEvidenceSink>,
 }
 
 impl Drop for BotCliTurn {
@@ -1683,6 +1801,9 @@ pub fn try_build_bot_pass_invocation(
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
         });
         return Ok(match transport {
             TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
@@ -1832,7 +1953,7 @@ fn is_supported_isolated_provider(norm_provider: &str) -> bool {
         || LegacySubagentHarness::from_id(norm_provider).is_some()
 }
 
-async fn resolve_account_runtime_env(
+pub(crate) async fn resolve_account_runtime_env(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     provider: &str,
@@ -1941,6 +2062,7 @@ async fn resolve_account_runtime_env(
 struct BotCliSpec<'a> {
     bot: &'a Value,
     cwd: &'a Path,
+    is_bound_project: bool,
     provider: String,
     model: Option<String>,
     account_id: Option<String>,
@@ -1953,6 +2075,10 @@ struct BotCliSpec<'a> {
     trace: InvocationTrace,
     usage_attribution: BotUsageAttribution,
     readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
+    bot_turn_context: BotTurnContext,
+    attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
+    extra_readable_dirs: Vec<PathBuf>,
+    file_sink: Option<FileEvidenceSink>,
 }
 
 impl BotCliTurn {
@@ -2002,9 +2128,10 @@ impl BotCliTurn {
         } else {
             None
         };
-        let project_dir = (spec.cwd != runtime.data_dir.as_path()).then_some(spec.cwd);
+        let project_dir = spec.is_bound_project.then_some(spec.cwd);
         let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, project_dir);
         let bot_id = spec.bot["botId"].as_str().unwrap_or_default().to_string();
+        let write_mode = BotWriteMode::from_bot(spec.bot);
         Ok(Self {
             db: Arc::clone(&runtime.db),
             bot_id,
@@ -2021,11 +2148,16 @@ impl BotCliTurn {
             shared_instructions,
             skill_events: spec.skill_events,
             tool_profile: tool_profile_for_bot(spec.bot),
+            write_mode,
+            bot_turn_context: spec.bot_turn_context,
             trace: spec.trace,
             usage_attribution: spec.usage_attribution,
             subagent_pending: None,
             pending_usage: std::sync::Mutex::new(None),
             readonly_mcp_budget: spec.readonly_mcp_budget,
+            attachments: spec.attachments,
+            extra_readable_dirs: spec.extra_readable_dirs,
+            file_sink: spec.file_sink,
         })
     }
 
@@ -2033,6 +2165,7 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         bot: &Value,
         cwd: &Path,
+        is_bound_project: bool,
         context: Option<String>,
         trace: InvocationTrace,
         origin: &BotChatOrigin,
@@ -2043,6 +2176,9 @@ impl BotCliTurn {
         let selection = model_override.selection;
         let effort_override = model_override.effort;
         let readonly_mcp_budget = model_override.readonly_mcp_budget;
+        let attachments = model_override.attachments;
+        let extra_readable_dirs = model_override.extra_readable_dirs;
+        let file_sink = model_override.file_sink;
         let has_explicit_selection = selection.is_some();
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
         let (provider, raw_model, account_id, effort, instructions, skill_events) =
@@ -2091,6 +2227,7 @@ impl BotCliTurn {
             BotCliSpec {
                 bot,
                 cwd,
+                is_bound_project,
                 provider,
                 model,
                 account_id,
@@ -2103,6 +2240,10 @@ impl BotCliTurn {
                 trace,
                 usage_attribution,
                 readonly_mcp_budget,
+                bot_turn_context: origin.turn_context(),
+                attachments,
+                extra_readable_dirs,
+                file_sink,
             },
         )
         .await
@@ -2114,8 +2255,14 @@ impl BotCliTurn {
         turn: &BotChatTurn,
         extra_context: Option<String>,
     ) -> Result<Self, CliTurnError> {
-        let cwd = turn_cwd(runtime, turn);
-        let merged_extra = match (extra_context, turn.attachment_context.clone()) {
+        let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
+        let effective_attachment_context =
+            if BotWriteMode::from_bot(&turn.bot) == BotWriteMode::WorkspaceWrite {
+                None
+            } else {
+                turn.attachment_context.clone()
+            };
+        let merged_extra = match (extra_context, effective_attachment_context) {
             (Some(extra), Some(att)) => Some(format!("{extra}\n\n{att}")),
             (Some(extra), None) => Some(extra),
             (None, Some(att)) => Some(att),
@@ -2126,10 +2273,12 @@ impl BotCliTurn {
             (None, Some(extra)) => Some(extra),
             (prior, None) => prior,
         };
+        let extra_readable_dirs = turn_extra_readable_dirs(runtime, turn);
         Self::resolve_for_bot(
             runtime,
             &turn.bot,
             cwd.as_path(),
+            is_bound_project,
             context,
             turn.trace.clone(),
             &turn.origin,
@@ -2138,6 +2287,9 @@ impl BotCliTurn {
                 subscription_only: turn.subscription_only,
                 effort: turn.effort_override.clone(),
                 readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
+                attachments: turn.attachments.clone(),
+                extra_readable_dirs,
+                file_sink: Some(Arc::clone(&turn.file_sink)),
             },
         )
         .await
@@ -2147,11 +2299,13 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         turn: &BotChatTurn,
     ) -> Result<Self, CliTurnError> {
-        let cwd = turn_cwd(runtime, turn);
+        let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
+        let extra_readable_dirs = turn_extra_readable_dirs(runtime, turn);
         Self::resolve_for_bot(
             runtime,
             &turn.bot,
             cwd.as_path(),
+            is_bound_project,
             None,
             turn.trace.clone(),
             &turn.origin,
@@ -2160,6 +2314,9 @@ impl BotCliTurn {
                 subscription_only: turn.subscription_only,
                 effort: turn.effort_override.clone(),
                 readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
+                attachments: turn.attachments.clone(),
+                extra_readable_dirs,
+                file_sink: Some(Arc::clone(&turn.file_sink)),
             },
         )
         .await
@@ -2318,6 +2475,60 @@ impl BotCliTurn {
                 }
             }
         }
+        let effective_permission = ResolvedPermission::for_bot_turn(
+            tool_profile,
+            self.write_mode,
+            pass.pass_context,
+        );
+        let staged_ro_attachments =
+            if effective_permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite
+                && (!self.attachments.is_empty() || !self.extra_readable_dirs.is_empty())
+            {
+                let att_clone = self.attachments.clone();
+                let dir_clone = self.extra_readable_dirs.clone();
+                match tokio::task::spawn_blocking(move || {
+                    crate::workspace_isolation::StagedReadOnlyAttachments::stage_for_turn(
+                        &att_clone,
+                        &dir_clone,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(staged)) => staged,
+                    Ok(Err(err)) => {
+                        return Err((
+                            CliTurnError::new(
+                                "attachment_staging_failed",
+                                format!("첨부 파일 읽기 전용 격리에 실패했습니다: {err}"),
+                            ),
+                            snapshot_evidence(&evidence_sink),
+                        ));
+                    }
+                    Err(err) => {
+                        return Err((
+                            CliTurnError::new(
+                                "attachment_staging_failed",
+                                format!("첨부 파일 읽기 전용 격리 작업이 실패했습니다: {err}"),
+                            ),
+                            snapshot_evidence(&evidence_sink),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+        let (launch_attachments, launch_extra_dirs): (
+            &[crate::chat_attachments::SavedChatAttachment],
+            &[PathBuf],
+        ) =
+            if effective_permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
+                match staged_ro_attachments.as_ref() {
+                    Some(staged) => (staged.attachments(), staged.readable_dirs()),
+                    None => (&[], &[]),
+                }
+            } else {
+                (&self.attachments, &self.extra_readable_dirs)
+            };
         let (exec_transport, readonly_mcp_session) =
             if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
                 let session =
@@ -2337,12 +2548,15 @@ impl BotCliTurn {
                         effort: self.effort.as_deref(),
                         instructions: pass.instructions,
                         handoff_context: effective_context,
-                        permission: ResolvedPermission::for_bot(tool_profile),
+                        permission: effective_permission,
                         isolation: IsolationScope::Bot,
                         account_env: &account_env,
                         routing,
                         readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
                         session_work_items_mcp: None,
+                        attachments: launch_attachments,
+                        extra_readable_dirs: launch_extra_dirs,
+                        cwd: Some(self.cli.cwd.as_path()),
                     })
                     .with_trace(&self.trace);
                 (BotPassTransport::Official(transport), session)
@@ -2412,6 +2626,69 @@ impl BotCliTurn {
             Stopped(CliTurnError),
             Finished(Result<ProviderCliOutput, CliTurnError>),
         }
+        let _write_lease = if effective_permission.is_workspace_writable() {
+            let lease_outcome =
+                crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+                    &self.cli.cwd,
+                    cancel_rx.as_deref_mut(),
+                    crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
+                    || {
+                        cancel_ctx.runtime.realtime.publish_ephemeral_event(
+                            "bot.chat.progress",
+                            Some(self.bot_id.clone()),
+                            None,
+                            json!({
+                                "botId": self.bot_id,
+                                "conversationId": thread_id,
+                                "messageId": turn_id,
+                                "phase": "waiting_workspace",
+                                "label": "작업 폴더 대기 중…",
+                                "heartbeat": false,
+                                "hasOutput": false,
+                            }),
+                        );
+                    },
+                )
+                .await;
+            match lease_outcome {
+                crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
+                crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
+                    if let Some(session) = readonly_mcp_session {
+                        session.server.close();
+                    }
+                    return Err((
+                        CliTurnError::new("turn_cancelled", "봇 실행이 취소되었습니다."),
+                        snapshot_evidence(&evidence_sink),
+                    ));
+                }
+                crate::workspace_isolation::LeaseAcquireOutcome::TimedOut => {
+                    if let Some(session) = readonly_mcp_session {
+                        session.server.close();
+                    }
+                    return Err((
+                        CliTurnError::new(
+                            "workspace_lease_timeout",
+                            "작업 폴더 사용 대기 시간이 초과되었습니다.",
+                        ),
+                        snapshot_evidence(&evidence_sink),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(err) = check_bots_active(
+            cancel_ctx.runtime,
+            cancel_ctx.estop_epoch,
+            &cancel_ctx.targets,
+        )
+        .await
+        {
+            if let Some(session) = readonly_mcp_session {
+                session.server.close();
+            }
+            return Err((err, snapshot_evidence(&evidence_sink)));
+        }
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let pass_outcome = {
@@ -2426,7 +2703,7 @@ impl BotCliTurn {
                 provider_label: &self.provider,
                 heartbeat_interval: pass.heartbeat_interval,
                 usage_sink: Some(Arc::clone(&usage_sink)),
-                file_sink: None,
+                file_sink: self.file_sink.clone(),
                 activity_sink: None,
                 cancel_rx: Some(acp_cancel_rx),
             };
@@ -2627,6 +2904,7 @@ struct BotPassParams<'a> {
     resume_token: Option<&'a str>,
     instructions: &'a TurnInstructions,
     heartbeat_interval: Duration,
+    pass_context: BotTurnContext,
 }
 
 struct BotPassCancel<'a> {
@@ -2753,19 +3031,31 @@ async fn run_delegated_bot_turn(
             host_turn.bot_id().to_owned(),
             host_turn.bot["policyEpoch"].clone(),
         ),
-        (mentioned_id, mentioned_bot["policyEpoch"].clone()),
+        (mentioned_id.clone(), mentioned_bot["policyEpoch"].clone()),
     ];
     check_bots_active(runtime, host_turn.estop_epoch, &targets).await?;
     let trace = InvocationTrace::child(host_turn.trace.invocation_id.clone());
+    let delegated_cwd =
+        crate::workspace_isolation::ensure_bot_workspace_dir(&runtime.data_dir, &mentioned_id)
+            .map_err(|err| {
+                CliTurnError::new(
+                    "bot_workspace_unavailable",
+                    format!("봇 작업 디렉터리를 준비하지 못했습니다: {err}"),
+                )
+            })?;
+    let extra_readable_dirs = turn_extra_readable_dirs(runtime, host_turn);
     let cli = BotCliTurn::resolve_for_bot(
         runtime,
         mentioned_bot,
-        runtime.data_dir.as_path(),
+        delegated_cwd.as_path(),
+        false,
         None,
         trace.clone(),
-        &BotChatOrigin::Direct,
+        &BotChatOrigin::Routine,
         BotTurnModelOverride {
             readonly_mcp_budget: host_turn.readonly_mcp_budget.clone(),
+            attachments: host_turn.attachments.clone(),
+            extra_readable_dirs,
             ..BotTurnModelOverride::default()
         },
     )
@@ -2809,6 +3099,7 @@ async fn run_delegated_bot_turn(
                     resume_token: None,
                     instructions: &turn_instructions,
                     heartbeat_interval,
+                    pass_context: BotTurnContext::Subagent,
                 },
                 |signal| {
                     emit_bot_progress(runtime, host_turn, &trace, "single", &single_label, signal);
@@ -2851,6 +3142,7 @@ async fn run_delegated_bot_turn(
                 resume_token: None,
                 instructions: &rewrite_instructions,
                 heartbeat_interval,
+                pass_context: BotTurnContext::DeepDrillPass1,
             },
             ToolProfile::NoTools,
             |signal| {
@@ -2895,6 +3187,7 @@ async fn run_delegated_bot_turn(
                 resume_token: None,
                 instructions: &pass2_instructions,
                 heartbeat_interval,
+                pass_context: BotTurnContext::DeepDrillPass2,
             },
             |signal| {
                 emit_bot_progress(runtime, host_turn, &trace, "pass2", &pass2_label, signal);
@@ -2910,37 +3203,22 @@ async fn run_delegated_bot_turn(
 
 fn find_direct_delegation_target<'a>(
     turn: &'a BotChatTurn,
-    host_instructions: Option<&str>,
     bots: &'a [Value],
 ) -> Result<Option<(&'a Value, String)>, CliTurnError> {
     let host_id = turn.bot_id();
-    let mut sources: Vec<(&str, Option<String>)> = vec![(turn.prompt.as_str(), None)];
-    if let Some(instructions) = host_instructions.map(str::trim).filter(|s| !s.is_empty()) {
-        sources.push((instructions, Some(turn.prompt.clone())));
+    let source = turn.prompt.as_str();
+    if !source.contains('@') {
+        return Ok(None);
     }
-    if let Some(role) = turn.bot["role"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        sources.push((role, Some(turn.prompt.clone())));
-    }
-
-    for (source, override_task) in sources {
-        if !source.contains('@') {
-            continue;
+    if let Some((mentioned, parsed_task)) = resolve_mentioned_bot(source, bots) {
+        if mentioned["botId"].as_str() != Some(host_id) {
+            return Ok(Some((mentioned, parsed_task)));
         }
-        if let Some((mentioned, parsed_task)) = resolve_mentioned_bot(source, bots) {
-            if mentioned["botId"].as_str() != Some(host_id) {
-                let task = override_task.unwrap_or(parsed_task);
-                return Ok(Some((mentioned, task)));
-            }
-        } else if mentions_estopped_bot(source, bots) {
-            return Err(CliTurnError::new(
-                "estop_active",
-                "Desk emergency stop is active",
-            ));
-        }
+    } else if mentions_estopped_bot(source, bots) {
+        return Err(CliTurnError::new(
+            "estop_active",
+            "Desk emergency stop is active",
+        ));
     }
     Ok(None)
 }
@@ -2950,27 +3228,13 @@ async fn resolve_direct_delegation_context(
     turn: &BotChatTurn,
     cancel: Option<&mut oneshot::Receiver<()>>,
 ) -> Result<(Option<String>, Vec<Value>), CliTurnError> {
-    if !matches!(turn.origin, BotChatOrigin::Direct) {
-        return Ok((None, Vec::new()));
-    }
-    let host_id = turn.bot_id().to_owned();
-    let host_instructions = run_db(&runtime.db, move |db| db.get_bot_instructions_md(&host_id))
-        .await
-        .map_err(bot_db_error)?;
-    let has_any_at = turn.prompt.contains('@')
-        || host_instructions
-            .as_deref()
-            .is_some_and(|s| s.contains('@'))
-        || turn.bot["role"].as_str().is_some_and(|s| s.contains('@'));
-    if !has_any_at {
+    if !matches!(turn.origin, BotChatOrigin::Direct) || !turn.prompt.contains('@') {
         return Ok((None, Vec::new()));
     }
     let bots = run_db(&runtime.db, DeskDb::list_bots)
         .await
         .map_err(bot_db_error)?;
-    let Some((mentioned, task)) =
-        find_direct_delegation_target(turn, host_instructions.as_deref(), &bots)?
-    else {
+    let Some((mentioned, task)) = find_direct_delegation_target(turn, &bots)? else {
         return Ok((None, Vec::new()));
     };
     let mentioned_name = sanitize_progress_display_name(mentioned["displayName"].as_str());
@@ -3837,13 +4101,55 @@ fn build_failover_tool_event(
     })
 }
 
-fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> PathBuf {
+fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec<PathBuf> {
+    let mut dirs = crate::chat_attachments::collect_attachment_parent_dirs(&turn.attachments);
+    let candidate = match &turn.origin {
+        BotChatOrigin::Session { session_id, .. } => {
+            crate::chat_attachments::session_attachments_dir_if_exists(&runtime.data_dir, session_id)
+        }
+        BotChatOrigin::Direct | BotChatOrigin::Routine => {
+            crate::chat_attachments::bot_conversation_attachments_dir_if_exists(
+                &runtime.data_dir,
+                turn.bot_id(),
+                &turn.conversation_id,
+            )
+        }
+    };
+    if let Some(dir) = candidate
+        && !dirs.contains(&dir)
+    {
+        dirs.push(dir);
+    }
+    dirs
+}
+
+fn turn_cwd(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+) -> Result<(PathBuf, bool), CliTurnError> {
     match &turn.origin {
-        BotChatOrigin::Direct => turn
-            .direct_cwd
-            .clone()
-            .unwrap_or_else(|| runtime.data_dir.clone()),
-        BotChatOrigin::Session { cwd, .. } => cwd.clone(),
+        BotChatOrigin::Direct | BotChatOrigin::Routine => {
+            if let Some(cwd) = turn.direct_cwd.clone() {
+                Ok((cwd, true))
+            } else {
+                let isolated = crate::workspace_isolation::ensure_bot_workspace_dir(
+                    &runtime.data_dir,
+                    turn.bot_id(),
+                )
+                .map_err(|err| {
+                    CliTurnError::new(
+                        "bot_workspace_unavailable",
+                        format!("봇 작업 디렉터리를 준비하지 못했습니다: {err}"),
+                    )
+                })?;
+                Ok((isolated, false))
+            }
+        }
+        BotChatOrigin::Session {
+            cwd,
+            is_bound_project,
+            ..
+        } => Ok((cwd.clone(), *is_bound_project)),
     }
 }
 
@@ -3861,12 +4167,14 @@ async fn resolve_cli_for_slot(
     trace: InvocationTrace,
     usage_attribution: BotUsageAttribution,
 ) -> Result<BotCliTurn, CliTurnError> {
-    let cwd = turn_cwd(runtime, turn);
+    let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
+    let extra_readable_dirs = turn_extra_readable_dirs(runtime, turn);
     BotCliTurn::resolve_with_spec(
         runtime,
         BotCliSpec {
             bot: &turn.bot,
             cwd: &cwd,
+            is_bound_project,
             provider: slot.harness.clone(),
             model: slot.model.clone(),
             account_id: slot.account_id.clone(),
@@ -3879,6 +4187,10 @@ async fn resolve_cli_for_slot(
             trace,
             usage_attribution,
             readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
+            bot_turn_context: turn.origin.turn_context(),
+            attachments: turn.attachments.clone(),
+            extra_readable_dirs,
+            file_sink: Some(Arc::clone(&turn.file_sink)),
         },
     )
     .await
@@ -3906,6 +4218,7 @@ struct PassExecRequest<'a> {
     subagent_roster: Option<&'a [ResolvedSubagentSlot]>,
     phase: &'static str,
     label: &'a str,
+    pass_context: BotTurnContext,
 }
 
 async fn run_pass_with_failover(
@@ -3940,6 +4253,7 @@ async fn run_pass_with_failover_and_evidence(
                 resume_token: req.resume_token,
                 instructions: req.instructions,
                 heartbeat_interval,
+                pass_context: req.pass_context,
             },
             req.tool_profile,
             req.subagent_roster,
@@ -3990,6 +4304,7 @@ async fn run_pass_with_failover_and_evidence(
                     resume_token: None,
                     instructions: req.instructions,
                     heartbeat_interval,
+                    pass_context: req.pass_context,
                 },
                 req.tool_profile,
                 req.subagent_roster,
@@ -4017,6 +4332,73 @@ async fn run_pass_with_failover_and_evidence(
             Err((retry_err, retry_evidence)) => {
                 first_err = retry_err;
                 first_evidence = retry_evidence;
+            }
+        }
+    }
+
+    let retry_zero_side_effects =
+        first_evidence.tool_use_count == 0 && first_evidence.output_text_bytes == 0;
+    if first_err.code == "unsupported_model"
+        && retry_zero_side_effects
+        && primary_cli.provider == SupportedProvider::Codex.id()
+    {
+        let cache = runtime.state.model_discovery();
+        if let Some(fallback_model) =
+            crate::model_discovery::resolve_codex_unsupported_model_fallback(
+                cache.as_deref(),
+                &runtime.data_dir,
+                primary_cli.account_id.as_deref(),
+                primary_cli.model.as_deref(),
+                &first_err.message,
+            )
+        {
+            let retry_context = if primary_cli.context.is_some() {
+                primary_cli.context.clone()
+            } else if req.resume_token.is_some() {
+                load_turn_context(runtime, turn).await.ok().flatten()
+            } else {
+                None
+            };
+            let fallback_turn_id = format!("{}:codex-fallback-model", req.turn_id);
+            let fallback_attempt = primary_cli
+                .run_pass_output_with_evidence_and_overrides(
+                    BotPassCancel::for_turn(runtime, turn, cancel.as_deref_mut()),
+                    BotPassParams {
+                        thread_id: req.thread_id,
+                        turn_id: &fallback_turn_id,
+                        prompt: req.prompt,
+                        resume_token: None,
+                        instructions: req.instructions,
+                        heartbeat_interval,
+                        pass_context: req.pass_context,
+                    },
+                    req.tool_profile,
+                    req.subagent_roster,
+                    Some(Some(fallback_model.as_str())),
+                    retry_context.as_deref(),
+                    |signal| {
+                        emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
+                    },
+                )
+                .await;
+            match fallback_attempt {
+                Ok(output) => {
+                    return Ok(PassOutputWithFailover {
+                        text: output.text,
+                        resume_token: output.resume_token,
+                        cli_events: output.tool_events,
+                        routing_call: output.routing_call,
+                        used_provider: primary_cli.provider.clone(),
+                        used_model: Some(fallback_model),
+                        used_account_id: primary_cli.account_id.clone(),
+                        failover_event: None,
+                        failover_cli: None,
+                    });
+                }
+                Err((fb_err, fb_evidence)) => {
+                    first_err = fb_err;
+                    first_evidence = fb_evidence;
+                }
             }
         }
     }
@@ -4071,6 +4453,7 @@ async fn run_pass_with_failover_and_evidence(
                     resume_token: None,
                     instructions: req.instructions,
                     heartbeat_interval,
+                    pass_context: req.pass_context,
                 },
                 req.tool_profile,
                 req.subagent_roster,
@@ -4155,8 +4538,8 @@ async fn run_single_subagent_task(
         .or_else(|| turn.bot["role"].as_str())
         .unwrap_or("assistant");
     let identity = build_bot_identity_prompt(&display_name, role_name);
-    let cwd = turn_cwd(runtime, turn);
-    let project_dir = (cwd != runtime.data_dir).then_some(cwd.as_path());
+    let (cwd, is_bound_project) = turn_cwd(runtime, turn)?;
+    let project_dir = is_bound_project.then_some(cwd.as_path());
     let shared_instructions = EffectiveInstructions::load(&runtime.data_dir, project_dir);
     let instructions = base_instructions.as_deref().unwrap_or_default();
     let turn_instructions = TurnInstructions::with_bot_identity(
@@ -4203,6 +4586,7 @@ async fn run_single_subagent_task(
                             resume_token: None,
                             instructions: &turn_instructions,
                             heartbeat_interval,
+                            pass_context: BotTurnContext::Subagent,
                         },
                         |signal| {
                             emit_bot_progress(
@@ -4283,6 +4667,7 @@ async fn run_single_subagent_task(
                                 resume_token: None,
                                 instructions: &turn_instructions,
                                 heartbeat_interval,
+                                pass_context: BotTurnContext::Subagent,
                             },
                             |signal| {
                                 emit_bot_progress(
@@ -4539,6 +4924,7 @@ async fn run_subagent_fanout_and_synthesis(
             subagent_roster: None,
             phase: "synthesis",
             label: &synthesis_label,
+            pass_context: BotTurnContext::Subagent,
         },
     )
     .await?;
@@ -4606,9 +4992,15 @@ fn build_binding_hash_for_cli(
     base_instructions: &TurnInstructions,
     execution_mode: &str,
     through_seq: i64,
+    afdesk_ro_enabled: bool,
 ) -> Option<String> {
     let provider = SupportedProvider::from_id(&cli.provider).ok()?;
     let isolation_args = provider.isolation_binding_args(IsolationScope::Bot);
+    let effective_permission = ResolvedPermission::for_bot_turn(
+        cli.tool_profile,
+        cli.write_mode,
+        cli.bot_turn_context,
+    );
     Some(compute_bot_resume_binding_hash(&BotResumeBindingInput {
         provider: provider.id(),
         account: cli.account_id.as_deref(),
@@ -4617,7 +5009,10 @@ fn build_binding_hash_for_cli(
         project_dir: cli.cli.cwd.as_path(),
         isolation: IsolationScope::Bot,
         isolation_args: &isolation_args,
-        permission: ResolvedPermission::for_bot(cli.tool_profile),
+        permission: effective_permission,
+        write_mode: cli.write_mode,
+        attachments_dir: cli.extra_readable_dirs.first().map(PathBuf::as_path),
+        afdesk_ro_enabled,
         instructions: base_instructions.as_deref(),
         execution_mode,
         through_seq,
@@ -4636,9 +5031,14 @@ async fn run_bot_passes(
         resolve_direct_delegation_context(runtime, turn, cancel.as_deref_mut()).await?;
     merge_activity_events(tool_events, &delegation_events);
     check_bot_active(runtime, turn).await?;
-    let merged_extra = merge_optional_context(delegation_context, turn.attachment_context.clone());
     let mut cli = BotCliTurn::resolve_without_context(runtime, turn).await?;
     merge_activity_events(tool_events, &cli.skill_events);
+    let effective_attachment_context = if cli.write_mode == BotWriteMode::WorkspaceWrite {
+        None
+    } else {
+        turn.attachment_context.clone()
+    };
+    let merged_extra = merge_optional_context(delegation_context, effective_attachment_context);
 
     let bot_id_for_pool = turn.bot_id().to_owned();
     let primary_provider_for_pool = cli.provider.clone();
@@ -4725,9 +5125,19 @@ async fn run_bot_passes(
         None
     };
 
+    let bot_id_for_ro = turn.bot_id().to_owned();
+    let afdesk_ro_enabled = run_db(&runtime.db, move |db| {
+        Ok(crate::readonly_brief_mcp::is_bot_readonly_brief_mcp_eligible(db, &bot_id_for_ro))
+    })
+    .await
+    .unwrap_or(false);
+
     match &turn.origin {
         BotChatOrigin::Session { context, .. } => {
             cli.context = merge_optional_context(context.clone(), merged_extra.clone());
+        }
+        BotChatOrigin::Routine => {
+            cli.context = merged_extra.clone();
         }
         BotChatOrigin::Direct => {
             check_bot_active(runtime, turn).await?;
@@ -4747,7 +5157,13 @@ async fn run_bot_passes(
                 && merged_extra.is_none()
             {
                 let expected_hash = single_base_instructions.as_ref().and_then(|base_inst| {
-                    build_binding_hash_for_cli(&cli, base_inst, execution_mode, turn.user_seq - 1)
+                    build_binding_hash_for_cli(
+                        &cli,
+                        base_inst,
+                        execution_mode,
+                        turn.user_seq - 1,
+                        afdesk_ro_enabled,
+                    )
                 });
                 match (
                     lease.resume_token.as_deref(),
@@ -4824,6 +5240,7 @@ async fn run_bot_passes(
                 subagent_roster: Some(&pool.slots),
                 phase: "single",
                 label: &single_label,
+                pass_context: turn.origin.turn_context(),
             },
         )
         .await;
@@ -4880,6 +5297,7 @@ async fn run_bot_passes(
                             subagent_roster: Some(&pool.slots),
                             phase: "single",
                             label: &single_label,
+                            pass_context: turn.origin.turn_context(),
                         },
                     )
                     .await?
@@ -4932,6 +5350,7 @@ async fn run_bot_passes(
                     &base_instructions,
                     execution_mode,
                     turn.assistant_seq,
+                    afdesk_ro_enabled,
                 )
                 .map(|resume_binding_hash| PendingResumeRotation {
                     conversation_id: turn.conversation_id.clone(),
@@ -4985,6 +5404,7 @@ async fn run_bot_passes(
             subagent_roster: None,
             phase: "pass1",
             label: &pass1_label,
+            pass_context: BotTurnContext::DeepDrillPass1,
         },
     )
     .await?;
@@ -5035,6 +5455,7 @@ async fn run_bot_passes(
             subagent_roster: Some(&pool.slots),
             phase: "pass2",
             label: &pass2_label,
+            pass_context: BotTurnContext::DeepDrillPass2,
         },
     )
     .await?;
@@ -5898,6 +6319,9 @@ mod tests {
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                attachments: &[],
+                extra_readable_dirs: &[],
+                cwd: None,
             });
             match transport {
                 TurnTransport::OneShotCli { spawn, .. } => {
@@ -6227,6 +6651,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             subscription_only: true,
             effort_override: None,
             attachment_context: None,
+            attachments: Vec::new(),
             direct_cwd: None,
             bot: host,
             conversation_id: "conv-host".to_string(),
@@ -6240,16 +6665,10 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             ticket: None,
             readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(
             ),
+            file_sink: FileEvidenceSink::default(),
         };
-        let target = find_direct_delegation_target(
-            &turn,
-            Some("먼저 @딥드릴을 호출해 심화 분석한 뒤 시장 조사를 정리해 줘"),
-            &bots,
-        )
-        .expect("no estop error")
-        .expect("instructions mention resolved");
-        assert_eq!(target.0["botId"], "drill-id");
-        assert_eq!(target.1, "B2B SaaS 온보딩 시장 조사");
+        let target = find_direct_delegation_target(&turn, &bots).expect("no estop error");
+        assert!(target.is_none());
 
         let mut role_bot = turn.bot.clone();
         role_bot["role"] = json!("먼저 @딥드릴에게 심화 분석을 맡기는 역할");
@@ -6257,11 +6676,27 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             bot: role_bot,
             ..turn
         };
-        let role_target = find_direct_delegation_target(&role_turn, None, &bots)
+        let role_target =
+            find_direct_delegation_target(&role_turn, &bots).expect("no estop error");
+        assert!(role_target.is_none());
+
+        let prompt_turn = BotChatTurn {
+            prompt: "@딥드릴 B2B SaaS 온보딩 시장 조사".to_string(),
+            ..role_turn
+        };
+        let prompt_target = find_direct_delegation_target(&prompt_turn, &bots)
             .expect("no estop error")
-            .expect("role mention resolved");
-        assert_eq!(role_target.0["botId"], "drill-id");
-        assert_eq!(role_target.1, "B2B SaaS 온보딩 시장 조사");
+            .expect("prompt mention resolved");
+        assert_eq!(prompt_target.0["botId"], "drill-id");
+        assert_eq!(prompt_target.1, "B2B SaaS 온보딩 시장 조사");
+
+        let code_masked = resolve_mentioned_bot("Check `@딥드릴` and https://example.com/@딥드릴 only", &bots);
+        assert!(code_masked.is_none());
+        let fenced_masked = resolve_mentioned_bot("```\n@딥드릴 inside fence\n```", &bots);
+        assert!(fenced_masked.is_none());
+        let ci_match = resolve_mentioned_bot("please check @DEEP-DRILL status", &bots)
+            .expect("case-insensitive slug mention resolved");
+        assert_eq!(ci_match.0["botId"], "drill-id");
     }
 
     #[test]
@@ -7486,6 +7921,7 @@ done
                     resume_token: None,
                     instructions: &helper_instructions,
                     heartbeat_interval: Duration::from_secs(5),
+                    pass_context: BotTurnContext::Direct,
                 },
                 |_| {},
             )
@@ -7509,6 +7945,7 @@ done
                     resume_token: None,
                     instructions: &helper_instructions,
                     heartbeat_interval: Duration::from_secs(5),
+                    pass_context: BotTurnContext::Direct,
                 },
                 |_| {},
             )
@@ -7553,6 +7990,7 @@ done
                     resume_token: None,
                     instructions: &helper_instructions,
                     heartbeat_interval: Duration::from_secs(5),
+                    pass_context: BotTurnContext::Direct,
                 },
                 |_| {},
             )
@@ -7621,6 +8059,7 @@ done
             &runtime,
             &bot,
             &data_dir,
+            false,
             None,
             trace.clone(),
             &BotChatOrigin::Direct,
@@ -7643,6 +8082,7 @@ done
             &runtime,
             &bot,
             &project_dir,
+            true,
             None,
             trace,
             &BotChatOrigin::Session {
@@ -7651,6 +8091,9 @@ done
                 thread_id: "t1".to_string(),
                 turn_id: "tr1".to_string(),
                 cwd: project_dir.clone(),
+                is_bound_project: true,
+                session_permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
+                plan_mode: false,
                 context: None,
                 parent_invocation_id: "inv-parent".to_string(),
             },
@@ -7742,11 +8185,33 @@ done
             BotChatOrigin::Direct,
         )
         .expect("prepare default turn");
-        let resolved_default = turn_default.expect("turn").direct_cwd;
-        assert!(
-            resolved_default.as_deref() == Some(project_a.as_path())
-                || resolved_default.as_deref() == Some(project_b.as_path())
-        );
+        let turn_default = turn_default.expect("turn");
+        assert_eq!(turn_default.direct_cwd, None);
+        let state = Arc::new(Batch3State::default());
+        let realtime = Arc::new(Batch4State::default());
+        let runtime = BotChatRuntime {
+            db: Arc::new(DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db2")),
+            state,
+            realtime,
+            data_dir: data_dir.clone(),
+        };
+        let (isolated_cwd, is_bound) = turn_cwd(&runtime, &turn_default).expect("isolated cwd");
+        assert!(!is_bound);
+        assert!(!isolated_cwd.starts_with(&data_dir));
+        assert!(isolated_cwd.exists());
+
+        #[cfg(unix)]
+        {
+            let ws_root = crate::workspace_isolation::sibling_workspace_root(&data_dir);
+            let tampered_bot = ws_root.join("bots").join("tampered-bot");
+            fs::write(&tampered_bot, b"not-a-dir").expect("block bot dir");
+            let mut bad_turn = turn_default.clone_for_subagent();
+            bad_turn.bot["botId"] = json!("tampered-bot");
+            let err = turn_cwd(&runtime, &bad_turn)
+                .expect_err("tampered bot workspace must fail closed");
+            assert_eq!(err.code, "bot_workspace_unavailable");
+            let _ = fs::remove_file(&tampered_bot);
+        }
 
         let assistant_bot = db
             .create_bot(&json!({

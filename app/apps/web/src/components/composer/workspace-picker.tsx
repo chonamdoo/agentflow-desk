@@ -1,4 +1,4 @@
-import { Check, FolderOpen, GitBranch } from "lucide-react";
+import { Check, FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -7,7 +7,6 @@ import {
   DropdownMenuLabel,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { NOT_A_REPO_REASON } from "@/lib/new-session";
 import { TRIGGER_CLASS } from "./model-picker/trigger";
 
 /**
@@ -26,13 +25,6 @@ export function WorkspacePicker({ path }: { path: string }) {
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-80" data-testid="workspace-menu">
         <DropdownMenuLabel className="text-2xs">Where the new session runs</DropdownMenuLabel>
-        <DropdownMenuItem disabled className="items-start py-1.5">
-          <GitBranch className="mt-0.5 size-4" />
-          <span className="min-w-0 flex-1">
-            <span className="block text-[13px]">New worktree</span>
-            <span className="block text-2xs text-muted-foreground">{NOT_A_REPO_REASON}</span>
-          </span>
-        </DropdownMenuItem>
         <DropdownMenuItem className="items-start py-1.5">
           <FolderOpen className="mt-0.5 size-4" />
           <span className="min-w-0 flex-1">

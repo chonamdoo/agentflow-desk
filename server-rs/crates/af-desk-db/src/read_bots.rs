@@ -260,7 +260,8 @@ const BOT_SELECT: &str = "SELECT bot_id, slug, display_name, kind, role, soul_sh
     (SELECT value FROM desk_flags WHERE key = 'bot_subagent_config:' || bot_id),
     (SELECT value FROM desk_flags WHERE key = 'bot_tool_profile:' || bot_id),
     (SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || bot_id),
-    (SELECT value FROM desk_flags WHERE key = 'bot_soul:' || bot_id) FROM bots";
+    (SELECT value FROM desk_flags WHERE key = 'bot_soul:' || bot_id),
+    (SELECT value FROM desk_flags WHERE key = 'bot_write_mode:' || bot_id) FROM bots";
 
 fn bot_execution_mode(raw: Option<&str>) -> &'static str {
     match raw {
@@ -274,6 +275,13 @@ fn bot_tool_profile(raw: Option<&str>) -> Option<&'static str> {
         Some("read_only_explorer") => Some("read_only_explorer"),
         Some("no_tools") => Some("no_tools"),
         _ => None,
+    }
+}
+
+pub fn bot_write_mode(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
+        Some("workspace_write") => "workspace_write",
+        _ => "read_only",
     }
 }
 
@@ -309,6 +317,7 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let instructions_md: Option<String> = r.get(25)?;
+    let write_mode_raw: Option<String> = r.get(26)?;
     Ok(json!({
         "botId": bot_id,
         "slug": slug,
@@ -334,6 +343,7 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "executionMode": bot_execution_mode(r.get::<_, Option<String>>(21)?.as_deref()),
         "subagentConfig": subagent_config,
         "toolProfile": bot_tool_profile(tool_profile_raw.as_deref()),
+        "writeMode": bot_write_mode(write_mode_raw.as_deref()),
         "projectId": project_id,
         "instructionsMd": instructions_md,
         "roomEligible": room_eligible
@@ -704,6 +714,7 @@ impl DeskDb {
                 "instructionsMd": bot_flag_on_conn(conn, "bot_soul", id)?,
                 "executionMode": bot["executionMode"],
                 "toolProfile": bot["toolProfile"],
+                "writeMode": bot["writeMode"],
                 "projectId": bot["projectId"],
                 "providerPreference": bot_provider_preference_on_conn(conn, id)?,
                 "subagentConfig": bot["subagentConfig"].clone(),
@@ -712,11 +723,7 @@ impl DeskDb {
         })
     }
 
-    pub fn resolve_bot_project_dir(
-        &self,
-        bot_id: &str,
-        allow_default_project: bool,
-    ) -> Result<Option<PathBuf>, DbError> {
+    pub fn resolve_bot_project_dir(&self, bot_id: &str) -> Result<Option<PathBuf>, DbError> {
         self.with_conn(|conn| {
             let bot = get_bot_on_conn(conn, bot_id)?;
             let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
@@ -735,18 +742,33 @@ impl DeskDb {
                     return Ok(Some(dir));
                 }
             }
-            if !allow_default_project {
-                return Ok(None);
-            }
-            let fallback: Option<String> = conn
+            Ok(None)
+        })
+    }
+
+    pub fn bot_owns_conversation(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+    ) -> Result<bool, DbError> {
+        let trimmed_conv = conversation_id.trim();
+        if trimmed_conv.is_empty() {
+            return Ok(false);
+        }
+        self.with_conn(|conn| {
+            let bot = get_bot_on_conn(conn, bot_id)?;
+            let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
+            let owner: Option<String> = conn
                 .query_row(
-                    "SELECT path FROM projects WHERE archived_at IS NULL \
-                     ORDER BY pinned DESC, sort_order ASC, updated_at DESC, created_at DESC LIMIT 1",
-                    [],
+                    "SELECT bot_id FROM bot_conversations WHERE conversation_id = ?1 LIMIT 1",
+                    [trimmed_conv],
                     |r| r.get(0),
                 )
                 .optional()?;
-            Ok(fallback.map(PathBuf::from).filter(|p| p.is_dir()))
+            if let Some(owner_id) = owner {
+                return Ok(owner_id == canonical_id);
+            }
+            Ok(trimmed_conv == format!("conv-{canonical_id}"))
         })
     }
 

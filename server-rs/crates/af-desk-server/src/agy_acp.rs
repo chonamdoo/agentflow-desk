@@ -14,6 +14,10 @@ use crate::agy_routing::{
     DecisionGate, ROUTING_SERVER_NAME, RoutingCall, RoutingMcpServer, RoutingToolset,
     is_any_routing_tool_call,
 };
+use crate::chat_attachments::{
+    MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs,
+    encode_base64,
+};
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::{
     ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment, SupportedProvider,
@@ -69,7 +73,7 @@ const MODEL_CONFIG_ID: &str = "model";
 const MODE_CONFIG_ID: &str = "mode";
 const THOUGHT_LEVEL_CONFIG_ID: &str = "thought_level";
 const MODEL_PLACEHOLDER_PREFIX: &str = "MODEL_PLACEHOLDER_";
-const READ_ONLY_TOOL_KINDS: [&str; 4] = ["read", "search", "think", "fetch"];
+const READ_ONLY_TOOL_KINDS: [&str; 5] = ["read", "search", "think", "fetch", "web"];
 const INTERACTION_TOOL_PREFIX: &str = "interaction_";
 const ALLOW_ONCE_OR_REJECT_ONCE: [&str; 2] = ["allow_once", "reject_once"];
 const ALLOW_ANY_OR_REJECT: [&str; 3] = ["allow_once", "allow_always", "reject_once"];
@@ -114,6 +118,8 @@ pub struct AcpTurnPlan {
     pub routing: Option<RoutingToolset>,
     pub readonly_mcp: Option<Box<ReadOnlyMcpAttachment>>,
     pub session_work_items_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
+    pub attachments: Vec<SavedChatAttachment>,
+    pub extra_readable_dirs: Vec<PathBuf>,
 }
 
 /// Builds the `agy acp --stdio --process-per-session` invocation carrying `plan`.
@@ -131,9 +137,24 @@ pub fn build_agy_acp_invocation(
         ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer
     ) || matches!(
         plan.permission_policy,
-        TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject
+        TurnPermissionPolicy::ReadOnly
+            | TurnPermissionPolicy::Supervised
+            | TurnPermissionPolicy::UnattendedReject
+            | TurnPermissionPolicy::BotWorkspaceWrite
     ) {
         args.push(SANDBOX_ARG.to_string());
+    }
+    let mut readable_dirs = collect_attachment_parent_dirs(&plan.attachments);
+    for extra_dir in &plan.extra_readable_dirs {
+        if !extra_dir.as_os_str().is_empty()
+            && !readable_dirs.iter().any(|existing| existing == extra_dir)
+        {
+            readable_dirs.push(extra_dir.clone());
+        }
+    }
+    for dir in &readable_dirs {
+        args.push("--add-dir".to_string());
+        args.push(dir.display().to_string());
     }
     let env_remove = AGY_ACP_STRIP_ENV_KEYS
         .iter()
@@ -688,11 +709,228 @@ fn default_policy_for_profile(profile: ToolProfile) -> TurnPermissionPolicy {
     }
 }
 
-/// Computes the non-interactive ACP `session/request_permission` response for `profile` and `policy`.
-pub fn permission_outcome_for_policy(
+const BOT_WORKSPACE_WRITE_EDIT_KINDS: [&str; 4] = ["edit", "write", "delete", "move"];
+const BOT_WORKSPACE_WRITE_READ_KINDS: [&str; 2] = ["read", "search"];
+
+fn resolve_path_for_containment(target: &Path, base_cwd: &Path) -> Option<PathBuf> {
+    let raw = target.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('$')
+        || trimmed.contains('%')
+    {
+        return None;
+    }
+    let joined = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base_cwd.join(target)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&joined) {
+        return Some(canon);
+    }
+    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = joined.as_path();
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cur) {
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+            let canon_parent = std::fs::canonicalize(cur).ok()?;
+            let mut out = canon_parent;
+            for part in missing_tail.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        let name = cur.file_name()?;
+        missing_tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+fn path_is_within_root(target: &Path, root: &Path, base_cwd: &Path) -> bool {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    let Some(resolved) = resolve_path_for_containment(target, base_cwd) else {
+        return false;
+    };
+    resolved == canon_root || resolved.starts_with(&canon_root)
+}
+
+fn strip_file_uri_scheme_ci(raw: &str) -> Option<&str> {
+    let prefix = raw.get(..7)?;
+    if !prefix.eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    let rest = &raw[7..];
+    let stripped = if rest
+        .get(..9)
+        .is_some_and(|head| head.eq_ignore_ascii_case("localhost"))
+        && rest.as_bytes().get(9) == Some(&b'/')
+    {
+        &rest[9..]
+    } else {
+        rest
+    };
+    (!stripped.is_empty()).then_some(stripped)
+}
+
+fn normalize_acp_path_candidate(raw: &str, force_path_key: bool) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !force_path_key && (trimmed.contains('\n') || trimmed.contains('\r')) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return None;
+    }
+    if let Some(stripped) = strip_file_uri_scheme_ci(trimmed) {
+        return Some(PathBuf::from(stripped));
+    }
+    let looks_like_path = trimmed == "~"
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+        || trimmed.starts_with('$')
+        || trimmed.contains('/')
+        || trimmed.contains('\\');
+    if force_path_key || looks_like_path {
+        Some(PathBuf::from(trimmed))
+    } else {
+        None
+    }
+}
+
+fn is_acp_non_path_content_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "content"
+            | "contents"
+            | "new_string"
+            | "old_string"
+            | "newstring"
+            | "oldstring"
+            | "new_str"
+            | "old_str"
+            | "new_content"
+            | "old_content"
+            | "replacement"
+            | "replacementcontent"
+            | "replacement_content"
+            | "targetcontent"
+            | "target_content"
+            | "codecontent"
+            | "code_content"
+            | "patch"
+            | "diff"
+            | "text"
+            | "body"
+            | "query"
+            | "pattern"
+            | "regex"
+            | "glob"
+            | "instruction"
+            | "description"
+            | "summary"
+            | "message"
+    )
+}
+
+fn is_acp_path_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "path"
+            | "paths"
+            | "file"
+            | "files"
+            | "file_path"
+            | "filepath"
+            | "target_file"
+            | "targetfile"
+            | "absolutepath"
+            | "absolute_path"
+            | "directorypath"
+            | "directory_path"
+            | "directory"
+            | "dir"
+            | "folder"
+            | "destination"
+            | "dest"
+            | "new_path"
+            | "newpath"
+            | "old_path"
+            | "oldpath"
+            | "source"
+            | "src"
+            | "from"
+            | "to"
+            | "uri"
+            | "cwd"
+            | "root"
+    )
+}
+
+fn collect_acp_paths_from_value(val: &Value, force_path_key: bool, out: &mut Vec<PathBuf>) {
+    match val {
+        Value::String(s) => {
+            if let Some(p) = normalize_acp_path_candidate(s, force_path_key) {
+                out.push(p);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_acp_paths_from_value(item, force_path_key, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if !force_path_key && is_acp_non_path_content_key(k) {
+                    continue;
+                }
+                collect_acp_paths_from_value(v, force_path_key || is_acp_path_key(k), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_acp_tool_call_paths(tool_call: &Value) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(locations) = tool_call.get("locations").and_then(Value::as_array) {
+        for loc in locations {
+            if let Some(p) = loc
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(|s| normalize_acp_path_candidate(s, true))
+            {
+                out.push(p);
+            }
+        }
+    }
+    if let Some(raw_input) = tool_call.get("rawInput") {
+        collect_acp_paths_from_value(raw_input, false, &mut out);
+    }
+    out
+}
+
+fn permission_outcome_for_policy_with_context(
     profile: ToolProfile,
     policy: TurnPermissionPolicy,
     params: &Value,
+    cwd: Option<&Path>,
+    readable_dirs: &[PathBuf],
+    allow_attachment_reads_for_no_tools: bool,
+    allow_web_fetch_for_no_tools: bool,
 ) -> Value {
     let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
     let kind = tool_call
@@ -704,7 +942,74 @@ pub fn permission_outcome_for_policy(
         .get("toolCallId")
         .and_then(Value::as_str)
         .is_some_and(|id| !id.trim().is_empty());
-    if profile == ToolProfile::NoTools || policy == TurnPermissionPolicy::UnattendedReject {
+    if policy == TurnPermissionPolicy::UnattendedReject {
+        return select_permission(params, &REJECT_ONCE_ONLY);
+    }
+    if profile == ToolProfile::NoTools {
+        if allow_web_fetch_for_no_tools
+            && !is_interaction
+            && has_tool_call_id
+            && matches!(kind, "fetch" | "web")
+        {
+            return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+        }
+        if allow_attachment_reads_for_no_tools
+            && !is_interaction
+            && has_tool_call_id
+            && kind == "read"
+            && let Some(base_cwd) = cwd
+        {
+            let target_paths = extract_acp_tool_call_paths(tool_call);
+            if !target_paths.is_empty()
+                && target_paths.iter().all(|target| {
+                    readable_dirs
+                        .iter()
+                        .any(|dir| path_is_within_root(target, dir, base_cwd))
+                })
+            {
+                return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+            }
+        }
+        return select_permission(params, &REJECT_ONCE_ONLY);
+    }
+    if policy == TurnPermissionPolicy::BotWorkspaceWrite {
+        if is_interaction || !has_tool_call_id {
+            return select_permission(params, &REJECT_ONCE_ONLY);
+        }
+        let Some(base_cwd) = cwd else {
+            return select_permission(params, &REJECT_ONCE_ONLY);
+        };
+        if matches!(kind, "think" | "fetch" | "web") {
+            return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+        }
+        let target_paths = extract_acp_tool_call_paths(tool_call);
+        if BOT_WORKSPACE_WRITE_EDIT_KINDS.contains(&kind) {
+            let all_contained = !target_paths.is_empty()
+                && target_paths
+                    .iter()
+                    .all(|target| path_is_within_root(target, base_cwd, base_cwd));
+            let kinds: &[&str] = if all_contained {
+                &ALLOW_ONCE_OR_REJECT_ONCE
+            } else {
+                &REJECT_ONCE_ONLY
+            };
+            return select_permission(params, kinds);
+        }
+        if BOT_WORKSPACE_WRITE_READ_KINDS.contains(&kind) {
+            let all_allowed = !target_paths.is_empty()
+                && target_paths.iter().all(|target| {
+                    path_is_within_root(target, base_cwd, base_cwd)
+                        || readable_dirs
+                            .iter()
+                            .any(|dir| path_is_within_root(target, dir, base_cwd))
+                });
+            let kinds: &[&str] = if all_allowed {
+                &ALLOW_ONCE_OR_REJECT_ONCE
+            } else {
+                &REJECT_ONCE_ONLY
+            };
+            return select_permission(params, kinds);
+        }
         return select_permission(params, &REJECT_ONCE_ONLY);
     }
     if profile == ToolProfile::ReadOnlyExplorer || policy == TurnPermissionPolicy::ReadOnly {
@@ -724,14 +1029,22 @@ pub fn permission_outcome_for_policy(
     }
     let kinds: &[&str] = match policy {
         TurnPermissionPolicy::FullBypass => &ALLOW_ANY_OR_REJECT,
-        TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::Supervised => {
-            &ALLOW_ONCE_OR_REJECT_ONCE
-        }
-        TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject => {
-            &REJECT_ONCE_ONLY
-        }
+        TurnPermissionPolicy::WorkspaceAutoEdit => &ALLOW_ONCE_OR_REJECT_ONCE,
+        TurnPermissionPolicy::Supervised
+        | TurnPermissionPolicy::ReadOnly
+        | TurnPermissionPolicy::UnattendedReject
+        | TurnPermissionPolicy::BotWorkspaceWrite => &REJECT_ONCE_ONLY,
     };
     select_permission(params, kinds)
+}
+
+/// Computes the non-interactive ACP `session/request_permission` response for `profile` and `policy`.
+pub fn permission_outcome_for_policy(
+    profile: ToolProfile,
+    policy: TurnPermissionPolicy,
+    params: &Value,
+) -> Value {
+    permission_outcome_for_policy_with_context(profile, policy, params, None, &[], false, false)
 }
 
 #[cfg(test)]
@@ -998,6 +1311,7 @@ struct AgentCapabilities {
     can_load: bool,
     can_resume: bool,
     can_close: bool,
+    can_image_prompt: bool,
 }
 
 impl AgentCapabilities {
@@ -1013,6 +1327,10 @@ impl AgentCapabilities {
                 init.pointer("/agentCapabilities/sessionCapabilities/resume"),
             ),
             can_close: is_advertised(init.pointer("/agentCapabilities/sessionCapabilities/close")),
+            can_image_prompt: init
+                .pointer("/agentCapabilities/promptCapabilities/image")
+                .and_then(Value::as_bool)
+                == Some(true),
         }
     }
 }
@@ -1058,6 +1376,10 @@ impl RoutingAttachment {
 struct TurnState<F> {
     tool_profile: ToolProfile,
     permission_policy: TurnPermissionPolicy,
+    cwd: Option<PathBuf>,
+    readable_dirs: Vec<PathBuf>,
+    has_attachments: bool,
+    has_web_url: bool,
     routing: Option<RoutingAttachment>,
     readonly_mcp: Option<ReadOnlyMcpAttachment>,
     session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
@@ -1099,6 +1421,10 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         Self {
             tool_profile,
             permission_policy: default_policy_for_profile(tool_profile),
+            cwd: None,
+            readable_dirs: Vec::new(),
+            has_attachments: false,
+            has_web_url: false,
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
@@ -1414,7 +1740,15 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 {
                     select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
                 } else {
-                    permission_outcome_for_policy(self.tool_profile, self.permission_policy, params)
+                    permission_outcome_for_policy_with_context(
+                        self.tool_profile,
+                        self.permission_policy,
+                        params,
+                        self.cwd.as_deref(),
+                        &self.readable_dirs,
+                        self.has_attachments,
+                        self.has_web_url,
+                    )
                 };
                 json!({
                     "jsonrpc": "2.0",
@@ -1741,7 +2075,16 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
         state: &mut TurnState<F>,
         on_match: impl FnOnce(&mut TurnState<F>),
     ) -> Result<Value, AcpFailure> {
+        let inactivity_limit = crate::session_runner::inactivity_timeout_duration();
+        let mut last_activity = tokio::time::Instant::now();
         loop {
+            let remaining = inactivity_limit.saturating_sub(last_activity.elapsed());
+            if remaining.is_zero() {
+                return Err(AcpFailure::Protocol(format!(
+                    "AGY 응답이 {}초 동안 출력 없이 멈췄습니다",
+                    inactivity_limit.as_secs()
+                )));
+            }
             let incoming = tokio::select! {
                 line = read_bounded_line(&mut self.reader, &mut self.partial) => {
                     line.inspect_err(|_| state.mark_incomplete_file_stream())?
@@ -1749,6 +2092,12 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 _ = self.heartbeat.tick() => {
                     state.emit_heartbeat();
                     continue;
+                }
+                _ = tokio::time::sleep(remaining) => {
+                    return Err(AcpFailure::Protocol(format!(
+                        "AGY 응답이 {}초 동안 출력 없이 멈췄습니다",
+                        inactivity_limit.as_secs()
+                    )));
                 }
             };
             let Some(raw) = incoming else {
@@ -1760,6 +2109,7 @@ impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AcpConnection<W, R> {
                 }
                 continue;
             };
+            last_activity = tokio::time::Instant::now();
             if let Some(incoming_method) = message.get("method").and_then(Value::as_str) {
                 let incoming_params = message.get("params").cloned().unwrap_or(Value::Null);
                 match message.get("id").filter(|request_id| !request_id.is_null()) {
@@ -2382,6 +2732,31 @@ fn effective_model_for_state<F>(
         .or_else(|| effective_model(plan, setup))
 }
 
+async fn build_acp_prompt_blocks(
+    guarded_prompt: &str,
+    attachments: &[SavedChatAttachment],
+    allow_image_blocks: bool,
+) -> Vec<Value> {
+    let mut blocks = vec![json!({ "type": "text", "text": guarded_prompt })];
+    if !allow_image_blocks {
+        return blocks;
+    }
+    for att in attachments.iter().filter(|a| a.is_image) {
+        let Ok(bytes) = tokio::fs::read(&att.path).await else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_SINGLE_ATTACHMENT_BYTES {
+            continue;
+        }
+        blocks.push(json!({
+            "type": "image",
+            "data": encode_base64(&bytes),
+            "mimeType": att.mime_type,
+        }));
+    }
+    blocks
+}
+
 async fn drive_turn<W, R, F>(
     conn: &mut AcpConnection<W, R>,
     state: &mut TurnState<F>,
@@ -2430,9 +2805,11 @@ where
     state.usage.model = effective_model_for_state(plan, state, &opened.setup);
     state.capture_updates = true;
     let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
+    let prompt_blocks =
+        build_acp_prompt_blocks(&guarded_prompt, &plan.attachments, caps.can_image_prompt).await;
     let prompt_params = json!({
         "sessionId": opened.session_id,
-        "prompt": [{ "type": "text", "text": guarded_prompt }],
+        "prompt": prompt_blocks,
     });
     let result = match conn.send_request("session/prompt", prompt_params).await {
         Ok(prompt_id) => {
@@ -2575,13 +2952,24 @@ where
         on_progress,
     );
     state.permission_policy = request.plan.permission_policy;
+    let abs_cwd = absolute_cwd(request.cwd);
+    state.cwd = Some(abs_cwd.clone());
+    let mut readable_dirs = collect_attachment_parent_dirs(&request.plan.attachments);
+    for extra in &request.plan.extra_readable_dirs {
+        if !extra.as_os_str().is_empty() && !readable_dirs.iter().any(|d| d == extra) {
+            readable_dirs.push(extra.clone());
+        }
+    }
+    state.readable_dirs = readable_dirs;
+    state.has_attachments = !request.plan.attachments.is_empty();
+    state.has_web_url = crate::chat_attachments::prompt_contains_http_url(&request.plan.prompt);
     state.file_sink = request.file_sink;
     state.evidence_sink = request.evidence_sink;
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     state.readonly_mcp = request.plan.readonly_mcp.as_deref().cloned();
     state.session_work_items_mcp = request.plan.session_work_items_mcp.as_deref().cloned();
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
-    let cwd = absolute_cwd(request.cwd).display().to_string();
+    let cwd = abs_cwd.display().to_string();
     let timeout = turn_timeout_duration();
     let cancel_rx = request.cancel_rx.take();
     let outcome = tokio::select! {
@@ -2644,7 +3032,10 @@ where
         Err(TurnInterrupt::Cancelled) => {
             reap_child_process_group(child_pgid, reap_grace).await;
             pgid_guard.disarm();
-            Err(state.attach_usage(CliTurnError::new("cancelled", "AGY 응답이 취소되었습니다.")))
+            Err(state.attach_usage(CliTurnError::new(
+                "turn_cancelled",
+                "AGY 응답이 취소되었습니다.",
+            )))
         }
         Err(TurnInterrupt::TimedOut) => {
             reap_child_process_group(child_pgid, reap_grace).await;
@@ -2674,6 +3065,8 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            attachments: Vec::new(),
+            extra_readable_dirs: Vec::new(),
         }
     }
 
@@ -3293,6 +3686,8 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            attachments: Vec::new(),
+            extra_readable_dirs: Vec::new(),
         };
         let stop = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work")
             .await
@@ -4062,7 +4457,7 @@ done
         .await
         .err()
         .expect("cancelled turn returns error");
-        assert_eq!(err.code, "cancelled");
+        assert_eq!(err.code, "turn_cancelled");
         let transcript = std::fs::read_to_string(&log).expect("cancel log");
         let rpcs: Vec<Value> = transcript
             .lines()
@@ -6049,5 +6444,349 @@ done
                 "{label} must omit afdesk_work_items from session/new mcpServers"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn drive_turn_sends_acp_image_blocks_when_supported_and_adds_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "af-agy-acp-img-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let att_dir = root.join("chat-attachments").join("sessions").join("s1");
+        std::fs::create_dir_all(&att_dir).expect("att dir");
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 8, 9, 10];
+        let png_path = att_dir.join("img-1-screen.png");
+        std::fs::write(&png_path, png_bytes).expect("write png");
+
+        let saved = SavedChatAttachment {
+            id: "img-1".to_string(),
+            name: "screen.png".to_string(),
+            mime_type: "image/png".to_string(),
+            size_bytes: png_bytes.len(),
+            path: png_path.clone(),
+            is_image: true,
+        };
+
+        let mut plan_with_img = plan(ToolProfile::ReadOnlyExplorer);
+        plan_with_img.prompt =
+            crate::chat_attachments::append_attachments_prompt_block("화면 확인해줘", None, std::slice::from_ref(&saved));
+        plan_with_img.attachments = vec![saved.clone()];
+
+        let inv = build_agy_acp_invocation(plan_with_img.clone(), None);
+        assert!(
+            inv.args
+                .windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == att_dir.display().to_string()),
+            "agy invocation must pass --add-dir for attachments dir: {:?}",
+            inv.args
+        );
+
+        let blocks_supported =
+            build_acp_prompt_blocks(&plan_with_img.prompt, &plan_with_img.attachments, true).await;
+        assert_eq!(blocks_supported.len(), 2);
+        assert_eq!(blocks_supported[0]["type"], "text");
+        assert!(
+            blocks_supported[0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&png_path.display().to_string())
+        );
+        assert_eq!(blocks_supported[1]["type"], "image");
+        assert_eq!(blocks_supported[1]["mimeType"], "image/png");
+        assert_eq!(blocks_supported[1]["data"], encode_base64(&png_bytes));
+
+        let blocks_unsupported =
+            build_acp_prompt_blocks(&plan_with_img.prompt, &plan_with_img.attachments, false).await;
+        assert_eq!(blocks_unsupported.len(), 1);
+        assert_eq!(blocks_unsupported[0]["type"], "text");
+
+        let caps_yes = AgentCapabilities::from_init(&json!({
+            "agentCapabilities": {
+                "promptCapabilities": { "image": true }
+            }
+        }));
+        assert!(caps_yes.can_image_prompt);
+        let caps_no = AgentCapabilities::from_init(&json!({
+            "agentCapabilities": {
+                "promptCapabilities": { "image": false }
+            }
+        }));
+        assert!(!caps_no.can_image_prompt);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bot_workspace_write_enforces_cwd_containment_and_web_links_while_blocking_execute() {
+        let root = std::env::temp_dir().join(format!("agy-bww-{}", uuid::Uuid::new_v4()));
+        let workspace = root.join("workspace");
+        let attachments = root.join("attachments");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&attachments).expect("attachments");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        let options = json!([
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        let req = |kind: &str, path: Option<&Path>| {
+            let mut raw = json!({});
+            if let Some(p) = path {
+                raw["path"] = json!(p.display().to_string());
+            }
+            json!({
+                "toolCall": {
+                    "toolCallId": "tc-1",
+                    "kind": kind,
+                    "rawInput": raw
+                },
+                "options": options
+            })
+        };
+
+        let in_ws = workspace.join("app.html");
+        let out_file = outside.join("secret.txt");
+        let att_file = attachments.join("shot.png");
+
+        let allow_edit = permission_outcome_for_policy_with_context(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::BotWorkspaceWrite,
+            &req("edit", Some(&in_ws)),
+            Some(&workspace),
+            std::slice::from_ref(&attachments),
+            false,
+            false,
+        );
+        assert_eq!(allow_edit["optionId"], "allow");
+
+        let reject_escape = permission_outcome_for_policy_with_context(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::BotWorkspaceWrite,
+            &req("write", Some(&out_file)),
+            Some(&workspace),
+            std::slice::from_ref(&attachments),
+            false,
+            false,
+        );
+        assert_eq!(reject_escape["optionId"], "reject");
+
+        let reject_exec = permission_outcome_for_policy_with_context(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::BotWorkspaceWrite,
+            &req("execute", Some(&in_ws)),
+            Some(&workspace),
+            std::slice::from_ref(&attachments),
+            false,
+            false,
+        );
+        assert_eq!(reject_exec["optionId"], "reject");
+
+        let allow_att_read = permission_outcome_for_policy_with_context(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            &req("read", Some(&att_file)),
+            Some(&workspace),
+            std::slice::from_ref(&attachments),
+            true,
+            false,
+        );
+        assert_eq!(allow_att_read["optionId"], "allow");
+
+        let reject_outside_read_no_tools = permission_outcome_for_policy_with_context(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            &req("read", Some(&out_file)),
+            Some(&workspace),
+            std::slice::from_ref(&attachments),
+            true,
+            false,
+        );
+        assert_eq!(reject_outside_read_no_tools["optionId"], "reject");
+
+        let allow_web_fetch = permission_outcome_for_policy_with_context(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            &req("fetch", None),
+            Some(&workspace),
+            &[],
+            false,
+            true,
+        );
+        assert_eq!(allow_web_fetch["optionId"], "allow");
+
+        let allow_bww_fetch = permission_outcome_for_policy_with_context(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::BotWorkspaceWrite,
+            &req("fetch", None),
+            Some(&workspace),
+            &[],
+            false,
+            false,
+        );
+        assert_eq!(allow_bww_fetch["optionId"], "allow");
+
+        let reject_no_tools_search = permission_outcome_for_policy_with_context(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            &req("search", None),
+            Some(&workspace),
+            &[],
+            false,
+            true,
+        );
+        assert_eq!(reject_no_tools_search["optionId"], "reject");
+
+        let reject_empty_read = permission_outcome_for_policy_with_context(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::BotWorkspaceWrite,
+            &req("read", None),
+            Some(&workspace),
+            std::slice::from_ref(&attachments),
+            false,
+            false,
+        );
+        assert_eq!(reject_empty_read["optionId"], "reject");
+
+        let move_escape_req = json!({
+            "toolCall": {
+                "toolCallId": "tc-move",
+                "kind": "move",
+                "rawInput": {
+                    "from": in_ws.display().to_string(),
+                    "to": format!("file://{}", out_file.display())
+                }
+            },
+            "options": options
+        });
+        let reject_move_escape = permission_outcome_for_policy_with_context(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::BotWorkspaceWrite,
+            &move_escape_req,
+            Some(&workspace),
+            &[],
+            false,
+            false,
+        );
+        assert_eq!(reject_move_escape["optionId"], "reject");
+
+        #[cfg(unix)]
+        {
+            let dangling = workspace.join("escape-link.txt");
+            let outside_new = outside.join("created-via-dangling.txt");
+            std::os::unix::fs::symlink(&outside_new, &dangling).expect("dangling symlink");
+            let reject_dangling = permission_outcome_for_policy_with_context(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::BotWorkspaceWrite,
+                &req("write", Some(&dangling)),
+                Some(&workspace),
+                &[],
+                false,
+                false,
+            );
+            assert_eq!(reject_dangling["optionId"], "reject");
+        }
+
+        let write_with_code_content = json!({
+            "toolCall": {
+                "toolCallId": "tc-write-css",
+                "kind": "write",
+                "rawInput": {
+                    "path": in_ws.display().to_string(),
+                    "content": "/* css comment */\nbody { color: #111; }\n// js comment"
+                }
+            },
+            "options": options
+        });
+        assert_eq!(
+            permission_outcome_for_policy_with_context(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::BotWorkspaceWrite,
+                &write_with_code_content,
+                Some(&workspace),
+                &[],
+                false,
+                false,
+            )["optionId"],
+            "allow"
+        );
+
+        let edit_with_relative_import = json!({
+            "toolCall": {
+                "toolCallId": "tc-edit-import",
+                "kind": "edit",
+                "rawInput": {
+                    "path": in_ws.display().to_string(),
+                    "old_string": "../foo",
+                    "new_string": "/api/bots"
+                }
+            },
+            "options": options
+        });
+        assert_eq!(
+            permission_outcome_for_policy_with_context(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::BotWorkspaceWrite,
+                &edit_with_relative_import,
+                Some(&workspace),
+                &[],
+                false,
+                false,
+            )["optionId"],
+            "allow"
+        );
+
+        for dangerous_path in [
+            "~/.ssh/id_rsa",
+            "~root/.ssh/id_rsa",
+            "$HOME/.ssh/id_rsa",
+            "File:///etc/passwd",
+            "%2e%2e/outside",
+        ] {
+            let bad_req = json!({
+                "toolCall": {
+                    "toolCallId": "tc-bad-path",
+                    "kind": "read",
+                    "rawInput": { "path": dangerous_path }
+                },
+                "options": options
+            });
+            assert_eq!(
+                permission_outcome_for_policy_with_context(
+                    ToolProfile::ReadOnlyExplorer,
+                    TurnPermissionPolicy::BotWorkspaceWrite,
+                    &bad_req,
+                    Some(&workspace),
+                    &[],
+                    false,
+                    false,
+                )["optionId"],
+                "reject",
+                "path {dangerous_path} must be denied"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn supervised_policy_fails_closed_in_non_interactive_acp_turn() {
+        let req = json!({
+            "toolCall": {
+                "toolCallId": "tc-sup-exec",
+                "kind": "execute",
+                "rawInput": { "command": "rm -rf /tmp/x" }
+            },
+            "options": [
+                { "optionId": "allow", "kind": "allow_once" },
+                { "optionId": "reject", "kind": "reject_once" }
+            ]
+        });
+        let outcome = permission_outcome_for_policy(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::Supervised,
+            &req,
+        );
+        assert_eq!(outcome["optionId"], "reject");
     }
 }

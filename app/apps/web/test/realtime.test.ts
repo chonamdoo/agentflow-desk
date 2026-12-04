@@ -13,6 +13,7 @@ import { startRealtime } from "@/lib/realtime";
 import { snapshotQuery } from "@/lib/snapshot-query";
 import { applyDomainEvent } from "@/lib/snapshot-reducer";
 import { useConnectionStore } from "@/stores/connection";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { liveClient } from "./support/realtime";
 
 let stop: (() => void) | undefined;
@@ -649,5 +650,123 @@ describe("realtime runner status", () => {
           ).length,
       )
       .toBeGreaterThanOrEqual(2);
+  });
+
+  it("applies server-rs agent.* events without payload.type and invalidates session queries on session.updated", async () => {
+    const { snapshot, client, push } = await liveClient();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const first = snapshot.sessions[0];
+    if (!first) throw new Error("Missing session in mock snapshot");
+    const sid = "sess-live-rs";
+    const session: Session = { ...first, id: sid, status: "idle", rootThreadId: "th-rs" };
+
+    useTranscriptsStore.getState().load(
+      {
+        session,
+        seq: snapshot.seq,
+        threads: [
+          {
+            id: "th-rs",
+            sessionId: sid,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: session.createdAt,
+          },
+        ],
+        turns: [],
+        items: [],
+        earlierTurns: 0,
+      },
+      { replace: true },
+    );
+
+    stop = startRealtime(client, queryClient);
+    await expect
+      .poll(() => queryClient.getQueryData<Snapshot>(snapshotKey)?.seq)
+      .toBe(snapshot.seq);
+
+    const now = new Date().toISOString();
+    push({
+      type: "events",
+      events: [
+        {
+          seq: snapshot.seq + 1,
+          sessionId: sid,
+          ts: now,
+          type: "agent.turn.started",
+          payload: {
+            sessionId: sid,
+            threadId: "th-rs",
+            turn: { id: "turn-rs-1", sessionId: sid, threadId: "th-rs", status: "running" },
+          },
+        },
+        {
+          seq: snapshot.seq + 2,
+          sessionId: sid,
+          ts: now,
+          type: "agent.item.completed",
+          payload: {
+            sessionId: sid,
+            threadId: "th-rs",
+            turnId: "turn-rs-1",
+            item: {
+              id: "item-rs-1",
+              kind: "assistant_message",
+              status: "completed",
+              text: "live answer",
+            },
+          },
+        },
+        {
+          seq: snapshot.seq + 3,
+          sessionId: sid,
+          ts: now,
+          type: "agent.turn.completed",
+          payload: {
+            sessionId: sid,
+            threadId: "th-rs",
+            turnId: "turn-rs-1",
+          },
+        },
+        {
+          seq: snapshot.seq + 4,
+          sessionId: sid,
+          ts: now,
+          type: "session.updated",
+          payload: { session: { ...session, status: "running" } },
+        },
+        {
+          seq: snapshot.seq + 5,
+          sessionId: sid,
+          ts: now,
+          type: "session.updated",
+          payload: { session: { ...session, status: "running", updatedAt: now } },
+        },
+        {
+          seq: snapshot.seq + 6,
+          sessionId: sid,
+          ts: now,
+          type: "session.updated",
+          payload: { session: { ...session, status: "idle" } },
+        },
+      ],
+    });
+
+    await expect
+      .poll(() => useTranscriptsStore.getState().byId[sid]?.turns["turn-rs-1"]?.status)
+      .toBe("completed");
+    expect(useTranscriptsStore.getState().byId[sid]?.items["item-rs-1"]?.item).toMatchObject({
+      kind: "assistant_message",
+      text: "live answer",
+    });
+    const sessionInvalidations = invalidateSpy.mock.calls.filter(
+      (args) =>
+        JSON.stringify((args[0] as { queryKey?: unknown } | undefined)?.queryKey) ===
+        JSON.stringify(["session", sid]),
+    );
+    expect(sessionInvalidations).toHaveLength(2);
   });
 });

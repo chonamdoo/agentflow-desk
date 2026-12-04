@@ -113,11 +113,37 @@ fn classify_send_error(error: DeskError) -> SendFailure {
         DeskError::HttpStatus { status: 401 | 403, .. } => SendFailure::Rejected("이 대화에 메시지를 보낼 권한이 없어요.".into()),
         DeskError::HttpStatus { status: 404, .. } => SendFailure::Rejected("서버에서 이 대화를 찾지 못했어요.".into()),
         DeskError::HttpStatus { status: 413, .. } => SendFailure::Files("첨부 파일이 너무 커요. 더 작은 파일을 선택하세요.".into()),
+        DeskError::HttpStatus { status: 415, message } => {
+            let detail = message.trim();
+            if detail.is_empty() {
+                SendFailure::Files("지원하지 않는 첨부 파일 형식이에요.".into())
+            } else {
+                SendFailure::Files(format!("지원하지 않는 첨부 파일 형식이에요: {detail}"))
+            }
+        }
+        DeskError::HttpStatus { status: 400, message } if is_attachment_http_error(&message) => {
+            let detail = message.trim();
+            if detail.is_empty() {
+                SendFailure::Files("첨부 파일을 확인해 주세요.".into())
+            } else {
+                SendFailure::Files(format!("첨부 파일을 보낼 수 없어요: {detail}"))
+            }
+        }
         DeskError::HttpStatus { status, .. } if (400..500).contains(&status) && status != 408 => {
             SendFailure::Rejected(format!("서버가 메시지를 받지 않았어요 (HTTP {status})."))
         }
         _ => SendFailure::Unknown,
     }
+}
+
+fn is_attachment_http_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("attachment")
+        || lower.contains("too_many_attachments")
+        || lower.contains("unsupported_attachment")
+        || lower.contains("invalid_attachment")
+        || lower.contains("base64")
+        || lower.contains("mime")
 }
 
 #[cfg(test)]

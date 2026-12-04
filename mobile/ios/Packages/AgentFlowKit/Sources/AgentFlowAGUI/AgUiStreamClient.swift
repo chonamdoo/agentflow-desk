@@ -5,17 +5,26 @@ public struct AgUiReconnectPolicy: Sendable, Equatable {
     public let maxDelaySeconds: Double
     public let multiplier: Double
     public let maxAttempts: Int
+    public let maxRetryAfterSeconds: Double
+    public let minHealthyConnectionSeconds: Double
+    public let maxRetryAfterAttempts: Int
 
     public init(
         initialDelaySeconds: Double = 0.75,
         maxDelaySeconds: Double = 20.0,
         multiplier: Double = 2.0,
-        maxAttempts: Int = 6
+        maxAttempts: Int = 6,
+        maxRetryAfterSeconds: Double = 120.0,
+        minHealthyConnectionSeconds: Double = 5.0,
+        maxRetryAfterAttempts: Int? = nil
     ) {
         self.initialDelaySeconds = initialDelaySeconds
         self.maxDelaySeconds = maxDelaySeconds
         self.multiplier = multiplier
         self.maxAttempts = maxAttempts
+        self.maxRetryAfterSeconds = max(0, maxRetryAfterSeconds)
+        self.minHealthyConnectionSeconds = max(0, minHealthyConnectionSeconds)
+        self.maxRetryAfterAttempts = max(1, maxRetryAfterAttempts ?? max(1, maxAttempts * 4))
     }
 
     public func delaySeconds(forAttempt attempt: Int) -> Double {
@@ -44,6 +53,10 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
     private let session: URLSession
     private let reconnectPolicy: AgUiReconnectPolicy
     private let maxFrameBytes: Int
+    private let sleepHandler: @Sendable (Double) async throws -> Void
+    private let nowProvider: @Sendable () -> Date
+
+    public static let maxRetryAfterSeconds: Double = 120.0
 
     public static func makeStreamSessionConfiguration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.default
@@ -60,27 +73,87 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
         (400..<500).contains(statusCode) && statusCode != 429
     }
 
-    public init(
+    public static func parseRetryAfterSeconds(
+        _ headerValue: String?,
+        now: Date = Date(),
+        maxSeconds: Double = maxRetryAfterSeconds
+    ) -> Double? {
+        guard let trimmed = headerValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        let upperBound = max(0, maxSeconds)
+        if let seconds = Double(trimmed), seconds.isFinite {
+            guard seconds >= 0 else { return nil }
+            return min(upperBound, seconds)
+        }
+        let normalizedSpaces = trimmed.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let formats = [
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        ]
+        for format in formats {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = format
+            if let date = formatter.date(from: normalizedSpaces) {
+                let delta = max(0, date.timeIntervalSince(now))
+                return min(upperBound, delta)
+            }
+        }
+        return nil
+    }
+
+    public convenience init(
         session: URLSession = URLSessionAgUiStreamClient.makeStreamSession(),
         reconnectPolicy: AgUiReconnectPolicy = AgUiReconnectPolicy(),
         maxFrameBytes: Int = SseLineParser.defaultMaxFrameBytes
     ) {
+        self.init(
+            session: session,
+            reconnectPolicy: reconnectPolicy,
+            maxFrameBytes: maxFrameBytes,
+            sleep: { delay in
+                try await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+            },
+            now: Date.init
+        )
+    }
+
+    internal init(
+        session: URLSession,
+        reconnectPolicy: AgUiReconnectPolicy = AgUiReconnectPolicy(),
+        maxFrameBytes: Int = SseLineParser.defaultMaxFrameBytes,
+        sleep: @escaping @Sendable (Double) async throws -> Void,
+        now: @escaping @Sendable () -> Date = Date.init
+    ) {
         self.session = session
         self.reconnectPolicy = reconnectPolicy
         self.maxFrameBytes = maxFrameBytes
+        self.sleepHandler = sleep
+        self.nowProvider = now
     }
 
     public func stream(url: URL, bearerToken: String?) -> AsyncStream<AgUiStreamOutput> {
         let session = self.session
         let policy = self.reconnectPolicy
         let maxFrameBytes = self.maxFrameBytes
+        let sleepHandler = self.sleepHandler
+        let nowProvider = self.nowProvider
         return AsyncStream { continuation in
             let task = Task {
                 var attempt = 0
+                var retryAfterAttempts = 0
+                var hasStarted = false
                 var terminatedWithFailure = false
                 var lastEventId: String?
                 while !Task.isCancelled {
-                    continuation.yield(.status(attempt == 0 ? .connecting : .reconnecting(attempt: attempt)))
+                    continuation.yield(.status(hasStarted ? .reconnecting(attempt: max(1, attempt)) : .connecting))
+                    hasStarted = true
+                    var connectedAt: Date?
+                    var receivedEventCount = 0
                     do {
                         var request = URLRequest(url: url)
                         request.httpMethod = "GET"
@@ -105,13 +178,32 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                             continuation.yield(.status(.failed("AG-UI stream returned HTTP \(http.statusCode)")))
                             break
                         }
+                        if http.statusCode == 429 || http.statusCode == 503,
+                           let retryAfter = Self.parseRetryAfterSeconds(
+                               http.value(forHTTPHeaderField: "Retry-After"),
+                               now: nowProvider(),
+                               maxSeconds: policy.maxRetryAfterSeconds
+                           )
+                        {
+                            retryAfterAttempts += 1
+                            if retryAfterAttempts > policy.maxRetryAfterAttempts {
+                                terminatedWithFailure = true
+                                continuation.yield(.status(.failed("AG-UI stream returned HTTP \(http.statusCode) after retries")))
+                                break
+                            }
+                            let backoff = policy.delaySeconds(forAttempt: max(1, max(attempt + 1, retryAfterAttempts)))
+                            let waitSeconds = min(policy.maxRetryAfterSeconds, max(retryAfter, backoff))
+                            try await sleepHandler(waitSeconds)
+                            continue
+                        }
                         guard (200..<300).contains(http.statusCode) else {
                             throw URLError(.badServerResponse, userInfo: [
                                 NSLocalizedDescriptionKey: "AG-UI stream returned HTTP \(http.statusCode)"
                             ])
                         }
 
-                        attempt = 0
+                        connectedAt = nowProvider()
+                        receivedEventCount = 0
                         continuation.yield(.status(.connected))
 
                         var parser = SseLineParser(maxFrameBytes: maxFrameBytes)
@@ -122,6 +214,7 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                                     lastEventId = frameId
                                 }
                                 if let event = try? SseLineParser.decodeAgUiEvent(from: frame) {
+                                    receivedEventCount += 1
                                     continuation.yield(.event(event))
                                 }
                             }
@@ -132,11 +225,19 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                                 lastEventId = frameId
                             }
                             if let event = try? SseLineParser.decodeAgUiEvent(from: trailing) {
+                                receivedEventCount += 1
                                 continuation.yield(.event(event))
                             }
                         }
 
                         if Task.isCancelled { break }
+                        if let connectedAt,
+                           receivedEventCount > 0,
+                           nowProvider().timeIntervalSince(connectedAt) >= policy.minHealthyConnectionSeconds
+                        {
+                            attempt = 0
+                            retryAfterAttempts = 0
+                        }
                         attempt += 1
                         if attempt > policy.maxAttempts {
                             terminatedWithFailure = true
@@ -144,7 +245,7 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                             break
                         }
                         let delay = policy.delaySeconds(forAttempt: attempt)
-                        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        try await sleepHandler(delay)
                     } catch is CancellationError {
                         break
                     } catch let parserError as SseParserError {
@@ -152,6 +253,13 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                         continuation.yield(.status(.failed(parserError.localizedDescription)))
                         break
                     } catch {
+                        if let connectedAt,
+                           receivedEventCount > 0,
+                           nowProvider().timeIntervalSince(connectedAt) >= policy.minHealthyConnectionSeconds
+                        {
+                            attempt = 0
+                            retryAfterAttempts = 0
+                        }
                         attempt += 1
                         if attempt > policy.maxAttempts {
                             terminatedWithFailure = true
@@ -159,7 +267,7 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                             break
                         }
                         let delay = policy.delaySeconds(forAttempt: attempt)
-                        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                        try? await sleepHandler(delay)
                     }
                 }
                 if !terminatedWithFailure {

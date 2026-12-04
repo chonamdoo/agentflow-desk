@@ -298,6 +298,7 @@ impl ServerState {
                 let opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
                 if config.legacy_upstream.is_none() {
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
+                    let _ = opened.reconcile_orphaned_rooms_on_boot()?;
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
                     if config.host_mode == HostMode::Normal
@@ -362,6 +363,7 @@ impl ServerState {
         };
         let batch2_state = Arc::new(Batch2State::default());
         let batch3_state = Arc::new(Batch3State::default());
+        batch3_state.set_shutdown_rx(Some(shutdown_tx.subscribe()));
         if config.legacy_upstream.is_none() && db.is_some() && bound_port > 0 {
             batch3_state.set_local_mcp_endpoint(Some(resolve_local_mcp_endpoint(
                 bound_addr.ip,
@@ -406,6 +408,16 @@ impl ServerState {
                 Arc::clone(notify_db),
                 Arc::clone(&batch4_state),
             )));
+            if config.host_mode == HostMode::Normal
+                && let Some(dir) = &data_dir
+            {
+                let _ = crate::features::af_cli::delegation::resume_active_af_delegations_on_boot(
+                    Arc::clone(notify_db),
+                    Arc::clone(&batch4_state),
+                    dir.clone(),
+                    Some(shutdown_tx.subscribe()),
+                );
+            }
         }
         if config.legacy_upstream.is_none()
             && let Some(dir) = &data_dir

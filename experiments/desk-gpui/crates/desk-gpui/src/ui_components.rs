@@ -1028,14 +1028,14 @@ pub fn render_user_message_with_mentions_observed(
         })
         .collect();
 
-    let mut container = div().min_w_0().flex().flex_col().gap(px(4.0));
-    for line in text.split('\n') {
+    let mut container = div().block();
+    for (line_ix, line) in text.split('\n').enumerate() {
         let segments = parse_mention_segments(line, &names);
         let has_mention_in_line = segments
             .iter()
             .any(|seg| matches!(seg, MentionSegment::Mention(_)));
         if !has_mention_in_line {
-            let mut plain_row = div().min_w_0().block();
+            let mut plain_row = div().block().when(line_ix > 0, |el| el.mt(px(4.0)));
             if let Some(observer) = on_line_children.clone() {
                 plain_row = plain_row.on_children_prepainted(move |children, _, _| {
                     observer(children);
@@ -1045,23 +1045,23 @@ pub fn render_user_message_with_mentions_observed(
             if !trimmed.is_empty() {
                 plain_row = plain_row.child(
                     div()
-                        .min_w_0()
-                        .text_size(px(13.0))
-                        .line_height(px(21.0))
+                        .max_w_full()
                         .text_color(rgb(palette.fg))
                         .child(trimmed.to_string()),
                 );
+            } else {
+                plain_row = plain_row.child(div().h(px(10.0)));
             }
             container = container.child(plain_row);
             continue;
         }
         let mut line_row = div()
-            .min_w_0()
             .flex()
             .flex_wrap()
             .items_center()
             .gap_x(px(4.0))
-            .gap_y(px(2.0));
+            .gap_y(px(2.0))
+            .when(line_ix > 0, |el| el.mt(px(4.0)));
         if let Some(observer) = on_line_children.clone() {
             line_row = line_row.on_children_prepainted(move |children, _, _| {
                 observer(children);
@@ -1092,10 +1092,7 @@ pub fn render_user_message_with_mentions_observed(
                     if !trimmed.is_empty() {
                         line_row = line_row.child(
                             div()
-                                .flex_auto()
-                                .min_w_0()
-                                .text_size(px(13.0))
-                                .line_height(px(21.0))
+                                .max_w_full()
                                 .text_color(rgb(palette.fg))
                                 .child(trimmed.to_string()),
                         );

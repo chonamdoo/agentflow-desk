@@ -32,6 +32,7 @@ data class BotSummary(
     val executionMode: BotExecutionMode = BotExecutionMode.SINGLE_PASS,
     val provider: String? = null,
     val model: String? = null,
+    val writeMode: String? = null,
 ) {
     val isPaused: Boolean
         get() = cardState == CardState.PAUSED || stateRaw.equals("paused", ignoreCase = true)

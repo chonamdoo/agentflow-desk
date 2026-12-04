@@ -676,3 +676,28 @@ export const PatchBotRoutineRequestSchema = z
     message: "At least one routine field is required",
   });
 export type PatchBotRoutineRequest = z.infer<typeof PatchBotRoutineRequestSchema>;
+
+export const RoomReplyTargetSchema = z.discriminatedUnion("mode", [
+  z
+    .object({
+      mode: z.literal("bot"),
+      botId: z.string().trim().min(1).max(128),
+    })
+    .strict(),
+  z
+    .object({
+      mode: z.literal("all"),
+    })
+    .strict(),
+]);
+export type RoomReplyTarget = z.infer<typeof RoomReplyTargetSchema>;
+
+export const RoomActionKindSchema = z.enum([
+  "save_research_artifact",
+  "generate_wireframe_preview",
+  "start_coding_new_branch",
+  "create_new_project",
+  "continue_with_bot",
+  "dismiss",
+]);
+export type RoomActionKind = z.infer<typeof RoomActionKindSchema>;

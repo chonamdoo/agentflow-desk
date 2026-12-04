@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::agy_acp::{AGY_ACP_ARGS, AcpTurnPlan};
 use crate::agy_routing::RoutingToolset;
+use crate::chat_attachments::SavedChatAttachment;
 use crate::session_runner::{
     CliUsageSnapshot, ToolProfile, TurnPermissionPolicy, effective_permission_policy,
     effective_session_tool_profile_with_autonomy, effective_tool_profile_for_policy,
@@ -540,6 +541,50 @@ pub struct ResolvedPermission {
     unattended_non_full: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotWriteMode {
+    #[default]
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+impl BotWriteMode {
+    pub fn from_bot(bot: &Value) -> Self {
+        match bot
+            .get("writeMode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            Some("workspace_write") => Self::WorkspaceWrite,
+            _ => Self::ReadOnly,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BotTurnContext {
+    Direct,
+    Session {
+        session_permission: ResolvedPermission,
+        plan_mode: bool,
+    },
+    Room {
+        targeted_single: bool,
+        is_deep_drill: bool,
+    },
+    Routine,
+    DeepDrillPass1,
+    DeepDrillPass2,
+    Subagent,
+}
+
 impl ResolvedPermission {
     /// Resolves permission for a session using its stored autonomy setting.
     pub fn for_session(session: &SessionRecord) -> Self {
@@ -571,6 +616,75 @@ impl ResolvedPermission {
             profile: clamped_profile,
             unattended_non_full: false,
         }
+    }
+
+    pub fn for_bot_turn(
+        profile: ToolProfile,
+        write_mode: BotWriteMode,
+        context: BotTurnContext,
+    ) -> Self {
+        match context {
+            BotTurnContext::Routine
+            | BotTurnContext::DeepDrillPass1
+            | BotTurnContext::DeepDrillPass2
+            | BotTurnContext::Subagent => Self::for_bot(profile),
+            BotTurnContext::Direct => match write_mode {
+                BotWriteMode::WorkspaceWrite => Self {
+                    policy: TurnPermissionPolicy::BotWorkspaceWrite,
+                    profile: ToolProfile::WriteWorker,
+                    unattended_non_full: false,
+                },
+                BotWriteMode::ReadOnly => Self::for_bot(profile),
+            },
+            BotTurnContext::Session {
+                session_permission,
+                plan_mode,
+            } => {
+                let session_writable = !plan_mode
+                    && session_permission.profile() == ToolProfile::WriteWorker
+                    && !matches!(
+                        session_permission.policy(),
+                        TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject
+                    );
+                if write_mode == BotWriteMode::WorkspaceWrite && session_writable {
+                    Self {
+                        policy: TurnPermissionPolicy::BotWorkspaceWrite,
+                        profile: ToolProfile::WriteWorker,
+                        unattended_non_full: false,
+                    }
+                } else {
+                    Self::for_bot(profile)
+                }
+            }
+            BotTurnContext::Room {
+                targeted_single,
+                is_deep_drill,
+            } => {
+                if targeted_single
+                    && !is_deep_drill
+                    && write_mode == BotWriteMode::WorkspaceWrite
+                {
+                    Self {
+                        policy: TurnPermissionPolicy::BotWorkspaceWrite,
+                        profile: ToolProfile::WriteWorker,
+                        unattended_non_full: false,
+                    }
+                } else {
+                    Self::for_bot(profile)
+                }
+            }
+        }
+    }
+
+    pub const fn is_workspace_writable(self) -> bool {
+        matches!(self.profile, ToolProfile::WriteWorker)
+            && matches!(
+                self.policy,
+                TurnPermissionPolicy::BotWorkspaceWrite
+                    | TurnPermissionPolicy::Supervised
+                    | TurnPermissionPolicy::WorkspaceAutoEdit
+                    | TurnPermissionPolicy::FullBypass
+            )
     }
 
     /// Constructs a validated permission state from explicit profile, requested policy, and unattended flag.
@@ -806,6 +920,9 @@ pub struct TurnRequest<'a> {
     pub routing: Option<RoutingToolset>,
     pub readonly_mcp: Option<ReadOnlyMcpAttachment>,
     pub session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
+    pub attachments: &'a [SavedChatAttachment],
+    pub extra_readable_dirs: &'a [PathBuf],
+    pub cwd: Option<&'a Path>,
 }
 
 /// Concrete arguments and environment overrides for spawning a provider child process.
@@ -1029,5 +1146,90 @@ mod tests {
             )
             .allows_session_work_items_mcp()
         );
+    }
+
+    #[test]
+    fn resolved_permission_for_bot_turn_enforces_fail_closed_b_plus_matrix() {
+        let writable_session = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let readonly_session = ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer);
+
+        let direct_write = ResolvedPermission::for_bot_turn(
+            ToolProfile::ReadOnlyExplorer,
+            BotWriteMode::WorkspaceWrite,
+            BotTurnContext::Direct,
+        );
+        assert_eq!(direct_write.policy(), TurnPermissionPolicy::BotWorkspaceWrite);
+        assert!(direct_write.is_workspace_writable());
+
+        let direct_ro = ResolvedPermission::for_bot_turn(
+            ToolProfile::ReadOnlyExplorer,
+            BotWriteMode::ReadOnly,
+            BotTurnContext::Direct,
+        );
+        assert_eq!(direct_ro.policy(), TurnPermissionPolicy::ReadOnly);
+        assert!(!direct_ro.is_workspace_writable());
+
+        let session_write = ResolvedPermission::for_bot_turn(
+            ToolProfile::ReadOnlyExplorer,
+            BotWriteMode::WorkspaceWrite,
+            BotTurnContext::Session {
+                session_permission: writable_session,
+                plan_mode: false,
+            },
+        );
+        assert_eq!(session_write.policy(), TurnPermissionPolicy::BotWorkspaceWrite);
+
+        let room_targeted_write = ResolvedPermission::for_bot_turn(
+            ToolProfile::ReadOnlyExplorer,
+            BotWriteMode::WorkspaceWrite,
+            BotTurnContext::Room {
+                targeted_single: true,
+                is_deep_drill: false,
+            },
+        );
+        assert_eq!(
+            room_targeted_write.policy(),
+            TurnPermissionPolicy::BotWorkspaceWrite
+        );
+
+        let always_readonly_contexts = [
+            BotTurnContext::Routine,
+            BotTurnContext::DeepDrillPass1,
+            BotTurnContext::DeepDrillPass2,
+            BotTurnContext::Subagent,
+            BotTurnContext::Session {
+                session_permission: writable_session,
+                plan_mode: true,
+            },
+            BotTurnContext::Session {
+                session_permission: readonly_session,
+                plan_mode: false,
+            },
+            BotTurnContext::Room {
+                targeted_single: false,
+                is_deep_drill: false,
+            },
+            BotTurnContext::Room {
+                targeted_single: true,
+                is_deep_drill: true,
+            },
+        ];
+        for ctx in always_readonly_contexts {
+            let perm = ResolvedPermission::for_bot_turn(
+                ToolProfile::ReadOnlyExplorer,
+                BotWriteMode::WorkspaceWrite,
+                ctx,
+            );
+            assert_eq!(
+                perm.policy(),
+                TurnPermissionPolicy::ReadOnly,
+                "context {ctx:?} must always fail closed to ReadOnly"
+            );
+            assert!(!perm.is_workspace_writable());
+        }
     }
 }

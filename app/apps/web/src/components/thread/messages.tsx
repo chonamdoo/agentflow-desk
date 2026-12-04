@@ -1,5 +1,5 @@
 import { type Attachment, type ItemOf, splitSender } from "@codeden/contracts";
-import { AlertTriangle, Copy, FileText } from "lucide-react";
+import { AlertTriangle, Copy, FileArchive, FileText, Film, Music } from "lucide-react";
 import { useMemo, useState } from "react";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
 import { useClient } from "@/lib/api";
@@ -17,19 +17,95 @@ import { Markdown } from "./markdown";
 import { SenderMessage } from "./sender-message";
 
 /** A file (or an image shown by name): long names are cut with an ellipsis, full on hover. */
-function FileChip({ label, unavailable = false }: { label: string; unavailable?: boolean }) {
-  return (
-    <span
-      title={label}
-      data-attachment-fallback={unavailable ? "true" : undefined}
-      className="inline-flex h-7 max-w-64 items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 font-mono text-2xs text-muted-foreground"
-    >
+const VIDEO_CHIP_MEDIA_TYPES = new Set(["video/mp4", "video/quicktime", "video/webm"]);
+const AUDIO_CHIP_MEDIA_TYPES = new Set([
+  "audio/mpeg",
+  "audio/wav",
+  "audio/mp4",
+  "audio/ogg",
+  "audio/flac",
+  "audio/aac",
+]);
+
+type FileChipKind = "file" | "video" | "audio" | "archive";
+
+function resolveFileChipKind(attachment: Extract<Attachment, { type: "file" }>): FileChipKind {
+  const mediaType = attachment.mediaType?.trim().toLowerCase();
+  const target = (attachment.name ?? attachment.path).toLowerCase();
+  if (
+    (mediaType && VIDEO_CHIP_MEDIA_TYPES.has(mediaType)) ||
+    target.endsWith(".mp4") ||
+    target.endsWith(".mov") ||
+    target.endsWith(".webm")
+  ) {
+    return "video";
+  }
+  if (
+    (mediaType && AUDIO_CHIP_MEDIA_TYPES.has(mediaType)) ||
+    target.endsWith(".mp3") ||
+    target.endsWith(".wav") ||
+    target.endsWith(".m4a") ||
+    target.endsWith(".ogg") ||
+    target.endsWith(".flac") ||
+    target.endsWith(".aac")
+  ) {
+    return "audio";
+  }
+  if (mediaType === "application/zip" || target.endsWith(".zip")) {
+    return "archive";
+  }
+  return "file";
+}
+
+function FileChip({
+  label,
+  href,
+  kind = "file",
+  unavailable = false,
+}: {
+  label: string;
+  href?: string;
+  kind?: FileChipKind;
+  unavailable?: boolean;
+}) {
+  const className =
+    "inline-flex h-7 max-w-64 items-center gap-1.5 rounded-md border border-border bg-background/60 px-2 font-mono text-2xs text-muted-foreground";
+  const content = (
+    <>
       {unavailable ? (
         <AlertTriangle className="size-3.5 shrink-0 text-status-failed" />
+      ) : kind === "video" ? (
+        <Film className="size-3.5 shrink-0" />
+      ) : kind === "audio" ? (
+        <Music className="size-3.5 shrink-0" />
+      ) : kind === "archive" ? (
+        <FileArchive className="size-3.5 shrink-0" />
       ) : (
         <FileText className="size-3.5 shrink-0" />
       )}
       <span className="truncate">{label}</span>
+    </>
+  );
+  if (href && !unavailable) {
+    return (
+      <a
+        href={href}
+        target="_blank"
+        rel="noopener noreferrer"
+        title={label}
+        className={`${className} transition-colors hover:border-foreground/30 hover:text-foreground`}
+      >
+        {content}
+      </a>
+    );
+  }
+  return (
+    <span
+      title={label}
+      data-attachment-fallback={unavailable ? "true" : undefined}
+      className={className}
+    >
+      {content}
     </span>
   );
 }
@@ -42,10 +118,12 @@ function AttachmentView({
   attachment,
   image,
   src,
+  fileHref,
 }: {
   attachment: Attachment;
   image: number;
   src: string | undefined;
+  fileHref: string | undefined;
 }) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
 
@@ -53,7 +131,13 @@ function AttachmentView({
     return <FileChip label={degradedAttachmentPlaceholder()} unavailable />;
   }
   if (attachment.type === "file") {
-    return <FileChip label={attachmentFallbackLabel(attachment)} />;
+    return (
+      <FileChip
+        label={attachmentFallbackLabel(attachment)}
+        href={fileHref}
+        kind={resolveFileChipKind(attachment)}
+      />
+    );
   }
   const fallbackLabel = attachmentFallbackLabel(attachment);
   // Images are served from artifacts; the browser never loads a filesystem path. A path the
@@ -93,6 +177,12 @@ function Attachments({ id, attachments }: { id: string; attachments: Attachment[
       <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
         {attachments.map((a, i) => {
           const image = positions[i] ?? -1;
+          const fileHref =
+            a?.type === "file" &&
+            a.source?.type === "artifact" &&
+            a.source.artifactId.trim().length > 0
+              ? client.artifactUrl(a.source.artifactId)
+              : undefined;
           return (
             <AttachmentView
               // biome-ignore lint/suspicious/noArrayIndexKey: attachments have no ids and never reorder.
@@ -100,6 +190,7 @@ function Attachments({ id, attachments }: { id: string; attachments: Attachment[
               attachment={a}
               image={image}
               src={images[image]?.src}
+              fileHref={fileHref}
             />
           );
         })}
@@ -140,7 +231,7 @@ export function UserMessage({
       ) : (
         <>
           {text && (
-            <div className="max-w-[80%] rounded-2xl rounded-br-md bg-message px-3.5 py-2 text-[14px] leading-relaxed whitespace-pre-wrap text-foreground">
+            <div className="max-w-[80%] rounded-2xl rounded-br-md bg-message px-3.5 py-2 text-[14px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-foreground">
               {text}
             </div>
           )}

@@ -430,13 +430,45 @@ public final class AppStores {
                 case .fetchRoom(let roomId):
                     do {
                         let room = try await botRepo.fetchRoomDetail(roomId: roomId)
-                        dispatch(.loaded(room))
-                        await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                        let page = try? await botRepo.fetchRoomMessagesPage(
+                            roomId: roomId,
+                            beforeSeq: nil,
+                            limit: RoomDetailState.defaultMessagePageSize
+                        )
+                        if let page {
+                            dispatch(.loadedPage(room: room, page: page))
+                            let bounded = room.withMessages(page.messages)
+                            await MainActor.run { botsStore.send(.roomUpserted(bounded)) }
+                        } else {
+                            dispatch(.loaded(room))
+                            await MainActor.run { botsStore.send(.roomUpserted(room)) }
+                        }
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.loadFailed(Self.errorMessage(error)))
+                        dispatch(.loadFailed(Self.errorMessage(error), roomId: roomId))
                     }
-                case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume, let deepDrill):
+                case .fetchOlderMessages(let roomId, let beforeSeq, let limit, let requestToken):
+                    do {
+                        if let page = try await botRepo.fetchRoomMessagesPage(
+                            roomId: roomId,
+                            beforeSeq: beforeSeq,
+                            limit: limit
+                        ) {
+                            dispatch(.olderMessagesLoaded(roomId: roomId, page: page, requestToken: requestToken))
+                        } else {
+                            dispatch(
+                                .olderMessagesLoaded(
+                                    roomId: roomId,
+                                    page: RoomMessagesPage(roomId: roomId, messages: [], hasMore: false, nextBeforeSeq: nil),
+                                    requestToken: requestToken
+                                )
+                            )
+                        }
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.olderMessagesLoadFailed(roomId: roomId, message: Self.roomErrorMessage(error), requestToken: requestToken))
+                    }
+                case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume, let deepDrill, let replyTarget):
                     do {
                         let room = try await botRepo.sendRoomMessage(
                             roomId: roomId,
@@ -446,31 +478,32 @@ public final class AppStores {
                             attachments: attachments,
                             sendMode: sendMode,
                             resume: resume,
-                            deepDrill: deepDrill
+                            deepDrill: deepDrill,
+                            replyTarget: replyTarget
                         )
-                        dispatch(.messageSent(room))
+                        dispatch(.messageSent(room, roomId: roomId))
                         await MainActor.run { botsStore.send(.roomUpserted(room)) }
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.sendFailed(Self.roomErrorMessage(error)))
+                        dispatch(.sendFailed(Self.roomErrorMessage(error), roomId: roomId))
                     }
                 case .postStop(let roomId):
                     do {
                         let room = try await botRepo.stopRoom(roomId: roomId)
-                        dispatch(.roomStopped(room))
+                        dispatch(.roomStopped(room, roomId: roomId))
                         await MainActor.run { botsStore.send(.roomUpserted(room)) }
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.stopFailed(Self.roomErrorMessage(error)))
+                        dispatch(.stopFailed(Self.roomErrorMessage(error), roomId: roomId))
                     }
                 case .postStopBot(let roomId, let botId):
                     do {
                         let room = try await botRepo.stopRoom(roomId: roomId, botId: botId)
-                        dispatch(.roomStopped(room))
+                        dispatch(.roomStopped(room, roomId: roomId))
                         await MainActor.run { botsStore.send(.roomUpserted(room)) }
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.stopFailed(Self.roomErrorMessage(error)))
+                        dispatch(.stopFailed(Self.roomErrorMessage(error), roomId: roomId))
                     }
                 case .postCommitCard(let roomId, let cardId, let actionKind, let optionId, let params):
                     do {
@@ -481,31 +514,31 @@ public final class AppStores {
                             optionId: optionId,
                             params: params
                         )
-                        dispatch(.ownerCardCommitted(cardId: cardId, result: result))
+                        dispatch(.ownerCardCommitted(cardId: cardId, result: result, roomId: roomId))
                         await MainActor.run { botsStore.send(.roomUpserted(result.room)) }
                     } catch {
                         notifyIfUnauthorized(error)
                         if case DomainError.serverRefused(let code, _) = error {
                             if code == "card_already_settled" || code == "http_409" {
-                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .committed, message: "이미 처리된 카드입니다."))
+                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .committed, message: "이미 처리된 카드입니다.", roomId: roomId))
                                 return
                             }
                             if code == "card_expired" || code == "http_410" {
-                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .expired, message: "만료된 카드입니다."))
+                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .expired, message: "만료된 카드입니다.", roomId: roomId))
                                 return
                             }
                         }
                         if case DomainError.networkFailure(let message) = error {
                             if message == "HTTP 409" {
-                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .committed, message: "이미 처리된 카드입니다."))
+                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .committed, message: "이미 처리된 카드입니다.", roomId: roomId))
                                 return
                             }
                             if message == "HTTP 410" {
-                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .expired, message: "만료된 카드입니다."))
+                                dispatch(.ownerCardCommitSettledRemotely(cardId: cardId, status: .expired, message: "만료된 카드입니다.", roomId: roomId))
                                 return
                             }
                         }
-                        dispatch(.ownerCardCommitFailed(cardId: cardId, message: Self.roomErrorMessage(error)))
+                        dispatch(.ownerCardCommitFailed(cardId: cardId, message: Self.roomErrorMessage(error), roomId: roomId))
                     }
                 case .patchRoom(let roomId, let name, let botIds, let mode):
                     do {
@@ -517,11 +550,11 @@ public final class AppStores {
                             maxHops: nil,
                             coordinatorBotId: botIds.first
                         )
-                        dispatch(.roomUpdated(room))
+                        dispatch(.roomUpdated(room, roomId: roomId))
                         await MainActor.run { botsStore.send(.roomUpserted(room)) }
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.updateFailed(Self.errorMessage(error)))
+                        dispatch(.updateFailed(Self.errorMessage(error), roomId: roomId))
                     }
                 }
             }

@@ -8,6 +8,7 @@ use af_desk_db::bot_skill_health::{
     DEFAULT_HEALTH_WINDOW_DAYS, MAX_HEALTH_WINDOW_DAYS, MIN_HEALTH_WINDOW_DAYS,
 };
 use af_desk_db::history_paging::{parse_decimal_cursor, parse_history_page_limit};
+use af_desk_db::rooms::attach_room_workspace_fields;
 use af_desk_db::write::{new_uuid, now_millis, write_json_atomic};
 use af_desk_db::write_bots::{
     AppendMemoryNoteInput, ApproveMemoryProposalInput, ConsumeBotApprovalInput,
@@ -29,13 +30,19 @@ use crate::agy_routing::ALLOWED_ACTION_KINDS;
 use crate::artifact_security::with_sandboxed_artifact_headers;
 use crate::chat_attachments::{
     format_attachments_prompt_block, format_attachments_summary, ingest_chat_attachments,
+    register_saved_attachments_as_artifacts,
 };
 
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, spawn_bot_chat_turn,
 };
+use crate::features::af_cli::delegation::{
+    AfDelegationOutcome, AfDelegationParams, DelegationOrigin, abort_af_delegation_best_effort,
+    start_af_delegation,
+};
 use crate::room_runner::{
-    RoomRunRequest, RoomRunnerRuntime, cancel_active_room_run, has_active_room_run, spawn_room_run,
+    RoomReplyTarget, RoomRunRequest, RoomRunnerRuntime, cancel_active_room_run,
+    has_active_room_run, spawn_room_run,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, resolve_contained_path, run_db};
 use crate::routes_batch3::qa_summary_turn::{
@@ -688,6 +695,91 @@ fn has_non_empty_advance_content(body: &Value) -> bool {
         .is_some_and(|s| !s.trim().is_empty())
 }
 
+fn parse_room_reply_target(body: &Value) -> Result<RoomReplyTarget, (&'static str, String)> {
+    let Some(raw) = body.get("replyTarget") else {
+        return Ok(RoomReplyTarget::Auto);
+    };
+    if raw.is_null() {
+        return Ok(RoomReplyTarget::Auto);
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err((
+            "invalid_reply_target",
+            "replyTarget must be a JSON object".to_string(),
+        ));
+    };
+    let mode = obj
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match mode.as_str() {
+        "bot" => {
+            let Some(bot_id) = obj
+                .get("botId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err((
+                    "invalid_reply_target",
+                    "replyTarget.botId is required when replyTarget.mode is 'bot'".to_string(),
+                ));
+            };
+            Ok(RoomReplyTarget::Bot(bot_id.to_string()))
+        }
+        "all" => Ok(RoomReplyTarget::All),
+        _ => Err((
+            "invalid_reply_target",
+            "replyTarget.mode must be 'bot' or 'all'".to_string(),
+        )),
+    }
+}
+
+fn delegation_outcome_to_http_payload(outcome: AfDelegationOutcome) -> Value {
+    match outcome {
+        AfDelegationOutcome::Delegated {
+            delegation_id,
+            request_id,
+            af_run_id,
+            status,
+            project_id,
+            project_name,
+            project_path: _,
+            branch,
+            worktree,
+            prefill,
+        } => json!({
+            "ok": true,
+            "delegated": true,
+            "delegationId": delegation_id,
+            "requestId": request_id,
+            "afRunId": af_run_id,
+            "status": status,
+            "projectId": project_id,
+            "projectName": project_name,
+            "branch": branch,
+            "worktree": worktree,
+            "targetSurface": "af_run",
+            "prefill": prefill,
+        }),
+        AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code,
+            reason,
+            prefill,
+        } => json!({
+            "ok": true,
+            "delegated": false,
+            "reason": reason,
+            "fallbackReasonCode": fallback_reason_code,
+            "requiresHumanConfirmation": true,
+            "targetSurface": "session_start",
+            "prefill": prefill,
+        }),
+    }
+}
+
 async fn handle_rooms_route(
     method: &Method,
     sub: &str,
@@ -707,12 +799,17 @@ async fn handle_rooms_route(
                 })
                 .await;
                 Some(match res {
-                    Ok(rooms) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "rooms": rooms, "items": rooms }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok(mut rooms) => {
+                        for room in &mut rooms {
+                            attach_room_workspace_fields(room, ctx.data_dir);
+                        }
+                        json_response_opts(
+                            StatusCode::OK,
+                            &json!({ "rooms": rooms, "items": rooms }),
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(err) => db_error_response(err, &b1),
                 })
             }
@@ -734,7 +831,8 @@ async fn handle_rooms_route(
                     .unwrap_or(false);
                 let res = run_db(ctx.db, move |db| db.create_or_upsert_p4_room(&body)).await;
                 Some(match res {
-                    Ok(v) => {
+                    Ok(mut v) => {
+                        attach_room_workspace_fields(&mut v, ctx.data_dir);
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         if auto_run
                             && let Some(prompt_text) = starter_prompt
@@ -754,7 +852,9 @@ async fn handle_rooms_route(
                                     trigger_message_id,
                                     trigger_content: prompt_text,
                                     explicit_target_bot_id: None,
+                                    reply_target: RoomReplyTarget::Auto,
                                     deep_drill: create_deep_drill,
+                                    attachments: Vec::new(),
                                 },
                             );
                         }
@@ -774,7 +874,10 @@ async fn handle_rooms_route(
             Method::GET => {
                 let res = run_db(ctx.db, move |db| db.get_p4_room(&rid)).await;
                 Some(match res {
-                    Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                    Ok(mut v) => {
+                        attach_room_workspace_fields(&mut v, ctx.data_dir);
+                        json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                    }
                     Err(err) => db_error_response(err, &b1),
                 })
             }
@@ -785,7 +888,8 @@ async fn handle_rooms_route(
                 };
                 let res = run_db(ctx.db, move |db| db.update_p4_room(&rid, &body)).await;
                 Some(match res {
-                    Ok(v) => {
+                    Ok(mut v) => {
+                        attach_room_workspace_fields(&mut v, ctx.data_dir);
                         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
                     }
@@ -868,6 +972,36 @@ async fn handle_rooms_route(
     let room_id = rid.to_string();
     match action {
         "messages" => {
+            let reply_target = match parse_room_reply_target(&body) {
+                Ok(target) => target,
+                Err((code, msg)) => return Some(ctx.err(StatusCode::BAD_REQUEST, code, &msg)),
+            };
+            if let RoomReplyTarget::Bot(ref target_bot_id) = reply_target {
+                let rid_check = room_id.clone();
+                let bid_check = target_bot_id.clone();
+                let valid = run_db(ctx.db, move |db| {
+                    let snap = db.load_p4_room_execution_snapshot(&rid_check)?;
+                    if !snap.members.iter().any(|m| m == &bid_check) {
+                        return Ok(false);
+                    }
+                    Ok(db
+                        .get_bot(&bid_check)
+                        .ok()
+                        .is_some_and(|b| b["state"].as_str() == Some("active")))
+                })
+                .await;
+                match valid {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Some(ctx.err(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_reply_target",
+                            "지정한 봇이 이 그룹방의 활성 멤버가 아닙니다.",
+                        ));
+                    }
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                }
+            }
             let raw_body = body;
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let rid_for_att = room_id.clone();
@@ -892,6 +1026,14 @@ async fn handle_rooms_route(
                 &saved_attachments,
             )
             .await;
+            register_saved_attachments_as_artifacts(
+                ctx.db,
+                ctx.data_dir,
+                None,
+                None,
+                &saved_attachments,
+            )
+            .await;
             if let Some(summary) = format_attachments_summary(&saved_attachments)
                 && let Some(obj) = body.as_object_mut()
             {
@@ -910,7 +1052,6 @@ async fn handle_rooms_route(
                 };
                 obj.insert("content".to_string(), Value::String(combined));
             }
-            let attachment_context = format_attachments_prompt_block(&saved_attachments);
             let should_spawn = is_owner_room_message(&body);
             let is_stop_and_send = body
                 .get("sendMode")
@@ -939,15 +1080,10 @@ async fn handle_rooms_route(
                         v["steered"].as_bool() == Some(true) && has_active_room_run(ctx.state, &room_id);
                     let has_members = v["members"].as_array().is_some_and(|m| !m.is_empty());
                     if should_spawn && !steered_in_flight && has_members {
-                        let base_trigger = v["message"]["content"]
+                        let trigger_content = v["message"]["content"]
                             .as_str()
                             .unwrap_or_default()
                             .to_string();
-                        let trigger_content = match attachment_context.as_deref() {
-                            Some(block) if base_trigger.trim().is_empty() => block.to_string(),
-                            Some(block) => format!("{base_trigger}\n\n{block}"),
-                            None => base_trigger,
-                        };
                         let trigger_message_id = v["message"]["messageId"]
                             .as_str()
                             .map(ToString::to_string);
@@ -960,7 +1096,9 @@ async fn handle_rooms_route(
                                 trigger_message_id,
                                 trigger_content,
                                 explicit_target_bot_id: explicit_target,
+                                reply_target,
                                 deep_drill: room_deep_drill,
+                                attachments: saved_attachments,
                             },
                         );
                     } else if should_spawn && is_stop_and_send && !has_members {
@@ -1052,7 +1190,9 @@ async fn handle_rooms_route(
                             trigger_message_id: None,
                             trigger_content: last_user_content,
                             explicit_target_bot_id: explicit_target,
+                            reply_target: RoomReplyTarget::Auto,
                             deep_drill: false,
+                            attachments: Vec::new(),
                         },
                     );
                     Some(json_response_opts(
@@ -1096,6 +1236,128 @@ async fn handle_rooms_route(
                 }
                 Err(err) => db_error_response(err, &b1),
             })
+        }
+        "delegate-af" => {
+            let rid_lookup = room_id.clone();
+            let room = match run_db(ctx.db, move |db| db.get_p4_room(&rid_lookup)).await {
+                Ok(r) => r,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            if room["state"].as_str() == Some("ARCHIVED") {
+                return Some(ctx.err(
+                    StatusCode::CONFLICT,
+                    "room_archived",
+                    "Cannot delegate af run from an archived room",
+                ));
+            }
+            let task_raw = body
+                .get("task")
+                .or_else(|| body.get("prompt"))
+                .or_else(|| body.get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(task_str) = task_raw else {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "task is required for af delegation",
+                ));
+            };
+            let requested_project_id = body
+                .get("projectId")
+                .or_else(|| body.get("project"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let resolved_project = if let Some(pid) = requested_project_id {
+                match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+                    Ok(project) => Some(project),
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                }
+            } else {
+                None
+            };
+            let title = body
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(redact_card_artifact_text)
+                .unwrap_or_else(|| {
+                    room["name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("room-delegation")
+                        .to_string()
+                });
+            let slug = safe_artifact_slug(&title, "room-delegation");
+            let branch_name = safe_branch_name(
+                body.get("branchName").and_then(Value::as_str),
+                &slug,
+            );
+            let bot_id = body
+                .get("botId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    room["members"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| format!("room:{room_id}"));
+            let outcome = start_af_delegation(
+                ctx.db,
+                ctx.realtime,
+                ctx.data_dir,
+                AfDelegationParams {
+                    origin: DelegationOrigin::Room {
+                        room_id: room_id.clone(),
+                        card_id: None,
+                        bot_id,
+                    },
+                    project: resolved_project,
+                    title,
+                    task: redact_card_artifact_text(task_str),
+                    branch_name,
+                    provider: body
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    composition: body
+                        .get("composition")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    model: body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    effort: body
+                        .get("effort")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                    managed: body
+                        .get("managed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    taint: room["taint"].as_i64().unwrap_or(0) != 0,
+                },
+                ctx.state.subscribe_shutdown(),
+            )
+            .await;
+            let payload = delegation_outcome_to_http_payload(outcome);
+            Some(json_response_opts(
+                StatusCode::OK,
+                &payload,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
         }
         "archive" => {
             cancel_active_room_run(ctx.state, &room_id);
@@ -1339,6 +1601,12 @@ async fn handle_room_card_commit(
         }
     };
 
+    let _card_commit_guard = ctx
+        .state
+        .card_commit_lock(room_id, card_id)
+        .lock_owned()
+        .await;
+
     let rid_load = room_id.to_string();
     let cid_load = card_id.to_string();
     let loaded = run_db(ctx.db, move |db| {
@@ -1351,6 +1619,14 @@ async fn handle_room_card_commit(
         Ok(pair) => pair,
         Err(err) => return db_error_response(err, &b1),
     };
+
+    if room["state"].as_str() == Some("ARCHIVED") {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "room_archived",
+            "Cannot commit cards in an archived room",
+        );
+    }
 
     if card["kind"].as_str() != Some("action_proposal") {
         return ctx.err(
@@ -1408,6 +1684,7 @@ async fn handle_room_card_commit(
     };
 
     let mut created_file_to_cleanup: Option<PathBuf> = None;
+    let mut delegated_to_compensate: Option<(String, String, PathBuf)> = None;
     let (next_status, committed_ref, execution): (&str, Option<String>, Value) = match action_kind {
         "dismiss" => (
             "dismissed",
@@ -1554,28 +1831,103 @@ async fn handle_room_card_commit(
                     .or_else(|| card["reason"].as_str())
                     .unwrap_or("Implement proposed changes"),
             );
+            let origin_bot_id = param_str("botId")
+                .or_else(|| card["botId"].as_str().map(ToString::to_string))
+                .or_else(|| {
+                    room["members"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| format!("room:{room_id}"));
             let project_ref = resolved_project
                 .as_ref()
                 .map(|p| p.id.as_str())
-                .unwrap_or("unscoped");
-            let target_ref = format!("session_start:{project_ref}:{branch_name}");
-            let exec = json!({
-                "actionKind": "start_coding_new_branch",
-                "provenance": "user",
-                "requiresHumanConfirmation": true,
-                "targetSurface": "session_start",
-                "prefill": {
-                    "projectId": resolved_project.as_ref().map(|p| p.id.as_str()),
-                    "projectName": resolved_project.as_ref().map(|p| p.name.as_str()),
-                    "projectPath": resolved_project.as_ref().map(|p| p.path.as_str()),
-                    "defaultBranch": resolved_project.as_ref().and_then(|p| p.default_branch.as_deref()),
-                    "branchName": branch_name,
-                    "task": task,
-                    "sourceRoomId": room_id,
-                    "sourceCardId": card_id,
+                .unwrap_or("unscoped")
+                .to_string();
+            let outcome = start_af_delegation(
+                ctx.db,
+                ctx.realtime,
+                ctx.data_dir,
+                AfDelegationParams {
+                    origin: DelegationOrigin::Room {
+                        room_id: room_id.to_string(),
+                        card_id: Some(card_id.to_string()),
+                        bot_id: origin_bot_id,
+                    },
+                    project: resolved_project,
+                    title: redact_card_artifact_text(&title_hint),
+                    task,
+                    branch_name: branch_name.clone(),
+                    provider: param_str("provider"),
+                    composition: param_str("composition"),
+                    model: param_str("model"),
+                    effort: param_str("effort"),
+                    managed: params
+                        .get("managed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    taint: room["taint"].as_i64().unwrap_or(0) != 0,
                 },
-            });
-            ("committed", Some(target_ref), exec)
+                ctx.state.subscribe_shutdown(),
+            )
+            .await;
+            match outcome {
+                AfDelegationOutcome::Delegated {
+                    delegation_id,
+                    request_id,
+                    af_run_id,
+                    status,
+                    project_id,
+                    project_name,
+                    project_path,
+                    branch,
+                    worktree,
+                    prefill,
+                } => {
+                    delegated_to_compensate = Some((
+                        delegation_id.clone(),
+                        af_run_id.clone(),
+                        project_path,
+                    ));
+                    let target_ref = format!("af_run:{project_id}:{af_run_id}");
+                    let exec = json!({
+                        "actionKind": "start_coding_new_branch",
+                        "provenance": "user",
+                        "delegated": true,
+                        "delegationId": delegation_id,
+                        "requestId": request_id,
+                        "afRunId": af_run_id,
+                        "status": status,
+                        "projectId": project_id,
+                        "projectName": project_name,
+                        "branch": branch,
+                        "worktree": worktree,
+                        "targetSurface": "af_run",
+                        "prefill": prefill,
+                    });
+                    ("committed", Some(target_ref), exec)
+                }
+                AfDelegationOutcome::FallbackPrefill {
+                    fallback_reason_code,
+                    reason,
+                    prefill,
+                } => {
+                    let target_ref = format!("session_start:{project_ref}:{branch_name}");
+                    let exec = json!({
+                        "actionKind": "start_coding_new_branch",
+                        "provenance": "user",
+                        "delegated": false,
+                        "reason": reason,
+                        "fallbackReasonCode": fallback_reason_code,
+                        "requiresHumanConfirmation": true,
+                        "targetSurface": "session_start",
+                        "prefill": prefill,
+                    });
+                    ("committed", Some(target_ref), exec)
+                }
+            }
         }
         "create_new_project" => {
             let name = redact_card_artifact_text(
@@ -1700,6 +2052,18 @@ async fn handle_room_card_commit(
             )
         }
         Err(err) => {
+            if let Some((delegation_id, af_run_id, project_path)) = delegated_to_compensate {
+                abort_af_delegation_best_effort(
+                    ctx.db,
+                    ctx.realtime,
+                    ctx.data_dir,
+                    &project_path,
+                    &delegation_id,
+                    &af_run_id,
+                    "card_settlement_failed",
+                )
+                .await;
+            }
             if let Some(path) = created_file_to_cleanup
                 && let Err(rm_err) = fs::remove_file(&path)
             {
@@ -2612,6 +2976,38 @@ async fn handle_bot_subroute(
         });
     }
 
+    if let Some(conv_rest) = tail.strip_prefix("conversations/")
+        && let Some(conv_id) = conv_rest.strip_suffix("/stop")
+        && !conv_id.is_empty()
+        && !conv_id.contains('/')
+        && *method == Method::POST
+    {
+        let bid_check = bot_id.clone();
+        let cid_check = conv_id.to_string();
+        let owns = match run_db(ctx.db, move |db| {
+            db.bot_owns_conversation(&bid_check, &cid_check)
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        if !owns {
+            return Some(ctx.err(
+                StatusCode::NOT_FOUND,
+                "conversation_not_found",
+                "Bot conversation not found",
+            ));
+        }
+        crate::bot_chat_runner::cancel_active_bot_conversation_turns(conv_id);
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &json!({ "ok": true, "botId": bot_id, "conversationId": conv_id }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
     if let Some(conv_id) = tail.strip_prefix("conversations/")
         && !conv_id.is_empty()
         && !conv_id.contains('/')
@@ -2639,9 +3035,131 @@ async fn handle_bot_subroute(
         });
     }
 
+    if tail == "delegate-af" && *method == Method::POST {
+        let body = match ctx.parse_json_or_empty() {
+            Ok(v) => v,
+            Err(r) => return Some(*r),
+        };
+        let bid_lookup = bot_id.clone();
+        let bot = match run_db(ctx.db, move |db| db.get_bot(&bid_lookup)).await {
+            Ok(b) => b,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        let canonical_bot_id = bot["botId"].as_str().unwrap_or(&bot_id).to_string();
+        let task_raw = body
+            .get("task")
+            .or_else(|| body.get("prompt"))
+            .or_else(|| body.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(task_str) = task_raw else {
+            return Some(ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "task is required for af delegation",
+            ));
+        };
+        let explicit_project_id = body
+            .get("projectId")
+            .or_else(|| body.get("project"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let bound_project_id = bot
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let resolved_project = if let Some(pid) = explicit_project_id {
+            match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+                Ok(project) => Some(project),
+                Err(err) => return Some(db_error_response(err, &b1)),
+            }
+        } else if let Some(pid) = bound_project_id {
+            run_db(ctx.db, move |db| db.get_project(&pid)).await.ok()
+        } else {
+            None
+        };
+        let conversation_id = body
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let title = body
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(redact_card_artifact_text)
+            .unwrap_or_else(|| {
+                bot["displayName"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("bot-delegation")
+                    .to_string()
+            });
+        let slug = safe_artifact_slug(&title, "bot-delegation");
+        let branch_name =
+            safe_branch_name(body.get("branchName").and_then(Value::as_str), &slug);
+        let outcome = start_af_delegation(
+            ctx.db,
+            ctx.realtime,
+            ctx.data_dir,
+            AfDelegationParams {
+                origin: DelegationOrigin::Bot {
+                    bot_id: canonical_bot_id,
+                    conversation_id,
+                },
+                project: resolved_project,
+                title,
+                task: redact_card_artifact_text(task_str),
+                branch_name,
+                provider: body
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                composition: body
+                    .get("composition")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                model: body
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                effort: body
+                    .get("effort")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                managed: body
+                    .get("managed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                taint: false,
+            },
+            ctx.state.subscribe_shutdown(),
+        )
+        .await;
+        let payload = delegation_outcome_to_http_payload(outcome);
+        return Some(json_response_opts(
+            StatusCode::OK,
+            &payload,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+
     if tail == "messages" {
         if *method == Method::GET {
-            let conv_id = q.get("conversationId").filter(|s| !s.is_empty()).cloned();
+            let conv_id = q
+                .get("conversationId")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
             let has_before = q.contains_key("beforeSeq");
             let has_limit = q.contains_key("limit");
             if has_before || has_limit {
@@ -2687,9 +3205,34 @@ async fn handle_bot_subroute(
                 Err(r) => return Some(*r),
             };
             let data_dir_for_att = ctx.data_dir.to_path_buf();
-            let bid_for_att = bot_id.clone();
+            let bid_lookup = bot_id.clone();
+            let canonical_bid = match run_db(ctx.db, move |db| {
+                let bot = db.get_bot(&bid_lookup)?;
+                Ok(bot["botId"]
+                    .as_str()
+                    .unwrap_or(&bid_lookup)
+                    .to_string())
+            })
+            .await
+            {
+                Ok(id) => id,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let conv_id_for_att = raw_body
+                .get("conversationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("conv-{canonical_bid}"));
+            let bid_for_att = canonical_bid.clone();
             let ingest_res = tokio::task::spawn_blocking(move || {
-                ingest_chat_attachments(&data_dir_for_att, "bots", &bid_for_att, &raw_body)
+                crate::chat_attachments::ingest_bot_conversation_chat_attachments(
+                    &data_dir_for_att,
+                    &bid_for_att,
+                    &conv_id_for_att,
+                    &raw_body,
+                )
             })
             .await;
             let (mut body, saved_attachments) = match ingest_res {
@@ -2706,6 +3249,14 @@ async fn handle_bot_subroute(
             register_saved_attachments_as_temp_blobs(
                 ctx.db,
                 ctx.data_dir,
+                &saved_attachments,
+            )
+            .await;
+            register_saved_attachments_as_artifacts(
+                ctx.db,
+                ctx.data_dir,
+                None,
+                None,
                 &saved_attachments,
             )
             .await;
@@ -2864,6 +3415,7 @@ async fn handle_bot_subroute(
                     ));
                 }
             }
+            let attachments_for_turn = saved_attachments.clone();
             let res = run_db(ctx.db, move |db| {
                 let (payload, mut turn) =
                     prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Direct)?;
@@ -2871,6 +3423,7 @@ async fn handle_bot_subroute(
                     turn.model_selection = selection;
                     turn.effort_override = effort_override;
                     turn.attachment_context = attachment_context;
+                    turn.attachments = attachments_for_turn;
                 }
                 Ok((payload, turn))
             })

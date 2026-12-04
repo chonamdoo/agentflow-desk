@@ -617,6 +617,8 @@ fun AgentFlowAppShell(
                         onInsertMention = roomThreadViewModel::insertMention,
                         onSendMessage = { roomThreadViewModel.sendMessage() },
                         onSelectSendMode = roomThreadViewModel::selectSendMode,
+                        onSelectReplyTarget = roomThreadViewModel::selectReplyTarget,
+                        onReplyToBot = roomThreadViewModel::replyToBot,
                         onToggleDeepDrill = roomThreadViewModel::toggleDeepDrill,
                         onResumeRoom = roomThreadViewModel::resumeRoom,
                         onCommitOwnerCard = { card, actionKind, optionId, params ->
@@ -628,6 +630,7 @@ fun AgentFlowAppShell(
                         },
                         onStopRoom = { roomThreadViewModel.stopRoom() },
                         onStopBot = { botId -> roomThreadViewModel.stopRoom(botId = botId) },
+                        onLoadOlderMessages = roomThreadViewModel::loadOlderMessages,
                         onRetry = roomThreadViewModel::refresh,
                         onBack = ::pop,
                     )

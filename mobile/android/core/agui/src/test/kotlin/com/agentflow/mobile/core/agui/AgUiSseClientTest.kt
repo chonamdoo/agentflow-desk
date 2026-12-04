@@ -1,5 +1,9 @@
 package com.agentflow.mobile.core.agui
 
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
@@ -7,6 +11,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -249,6 +254,225 @@ data: {"type":"STATE_SNAPSHOT","snapshot":{"bot":{"state":"WORKING"}},"timestamp
                 AgUiConnectionStatus.FAILED,
                 signals.filterIsInstance<AgUiStreamSignal.ConnectionChanged>().last().status,
             )
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun sendsLastEventIdHeaderOnReconnectAfterReceivingSseIdFrame() = runTest {
+        val server = MockWebServer()
+        val firstPayload = buildString {
+            append("id: evt-17\n")
+            append("event: STATE_SNAPSHOT\n")
+            append("""data: {"type":"STATE_SNAPSHOT","snapshot":{"bot":{"state":"WORKING"}},"timestamp":10}""")
+            append("\n\n")
+        }
+        val secondPayload = buildString {
+            append("id: evt-18\n")
+            append("event: RUN_FINISHED\n")
+            append("""data: {"type":"RUN_FINISHED","threadId":"bot-42","runId":"run-9","outcome":"success","timestamp":11}""")
+            append("\n\n")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream; charset=utf-8")
+                .setBody(firstPayload),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream; charset=utf-8")
+                .setBody(secondPayload),
+        )
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.start()
+        try {
+            var nowMs = 1_000L
+            val client = AgUiSseClient(
+                httpClient = OkHttpClient(),
+                reconnectPolicy = AgUiReconnectPolicy(initialDelayMs = 10L, maxDelayMs = 20L, maxRetries = 2),
+                clockMs = {
+                    nowMs += 6_000L
+                    nowMs
+                },
+                delayFn = {},
+            )
+
+            val signals = client.streamBot(
+                baseUrl = server.url("/").toString().trimEnd('/'),
+                botId = "bot-42",
+                bearerToken = "tok_test_99",
+                once = false,
+            ).toList()
+
+            assertEquals(3, server.requestCount)
+            val req1 = server.takeRequest()
+            val req2 = server.takeRequest()
+            val req3 = server.takeRequest()
+            assertNull(req1.getHeader("Last-Event-ID"))
+            assertEquals("evt-17", req2.getHeader("Last-Event-ID"))
+            assertEquals("evt-18", req3.getHeader("Last-Event-ID"))
+            assertEquals(2, signals.filterIsInstance<AgUiStreamSignal.EventReceived>().size)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun honorsRetryAfterSecondsAndHttpDateOn429And503WithoutBurningRetryLimit() = runTest {
+        val server = MockWebServer()
+        val baseEpochMs = 1_750_000_000_000L
+        val retryHttpDate = DateTimeFormatter.RFC_1123_DATE_TIME.format(
+            Instant.ofEpochMilli(baseEpochMs + 5_000L).atOffset(ZoneOffset.UTC),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(429)
+                .setHeader("Retry-After", "3"),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(503)
+                .setHeader("Retry-After", retryHttpDate),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(429)
+                .setHeader("Retry-After", "999"),
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream; charset=utf-8")
+                .setBody(
+                    """id: evt-1
+event: STATE_SNAPSHOT
+data: {"type":"STATE_SNAPSHOT","snapshot":{"bot":{"state":"IDLE"}},"timestamp":12}
+
+""",
+                ),
+        )
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.start()
+        try {
+            val recordedDelays = mutableListOf<Long>()
+            val client = AgUiSseClient(
+                httpClient = OkHttpClient(),
+                reconnectPolicy = AgUiReconnectPolicy(
+                    initialDelayMs = 100L,
+                    maxDelayMs = 1_000L,
+                    maxRetries = 1,
+                ),
+                clockMs = { baseEpochMs },
+                delayFn = { ms -> recordedDelays += ms },
+            )
+
+            val signals = client.streamBot(
+                baseUrl = server.url("/").toString().trimEnd('/'),
+                botId = "bot-retry",
+                bearerToken = "tok_test_99",
+                once = false,
+            ).take(12).toList()
+
+            assertEquals(listOf(3_000L, 5_000L, AgUiSseClient.MAX_RETRY_AFTER_MS), recordedDelays.take(3))
+            assertTrue(signals.filterIsInstance<AgUiStreamSignal.EventReceived>().isNotEmpty())
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun capsPersistentZeroRetryAfterLoopAndAppliesGrowingBackoffFloor() = runTest {
+        val server = MockWebServer()
+        repeat(6) {
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(429)
+                    .setHeader("Retry-After", "0"),
+            )
+        }
+        server.start()
+        try {
+            val recordedDelays = mutableListOf<Long>()
+            val client = AgUiSseClient(
+                httpClient = OkHttpClient(),
+                reconnectPolicy = AgUiReconnectPolicy(
+                    initialDelayMs = 100L,
+                    maxDelayMs = 1_000L,
+                    maxRetries = 1,
+                ),
+                clockMs = { 1_750_000_000_000L },
+                delayFn = { ms -> recordedDelays += ms },
+            )
+
+            val signals = client.streamBot(
+                baseUrl = server.url("/").toString().trimEnd('/'),
+                botId = "bot-429-loop",
+                bearerToken = "tok_test_99",
+                once = false,
+            ).toList()
+
+            assertEquals(5, server.requestCount)
+            assertEquals(listOf(100L, 200L, 400L, 800L), recordedDelays)
+            val errors = signals.filterIsInstance<AgUiStreamSignal.StreamError>()
+            assertEquals(5, errors.size)
+            assertFalse(errors.last().willRetry)
+            assertEquals(
+                AgUiConnectionStatus.FAILED,
+                signals.filterIsInstance<AgUiStreamSignal.ConnectionChanged>().last().status,
+            )
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun discardsIncompleteSseFrameAndIdOnEofWithoutTrailingBlankLine() = runTest {
+        val server = MockWebServer()
+        val incompleteBody = buildString {
+            append("id: evt-1\n")
+            append("event: STATE_SNAPSHOT\n")
+            append("""data: {"type":"STATE_SNAPSHOT","snapshot":{"bot":{"state":"WORKING"}},"timestamp":10}""")
+            append("\n\n")
+            append("id: evt-truncated\n")
+            append("event: RUN_FINISHED\n")
+            append("""data: {"type":"RUN_FINISHED","threadId":"bot-42","runId":"run-9","outcome":"success","timestamp":11}""")
+        }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream; charset=utf-8")
+                .setBody(incompleteBody),
+        )
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.start()
+        try {
+            var nowMs = 1_000L
+            val client = AgUiSseClient(
+                httpClient = OkHttpClient(),
+                reconnectPolicy = AgUiReconnectPolicy(initialDelayMs = 10L, maxDelayMs = 20L, maxRetries = 1),
+                clockMs = {
+                    nowMs += 6_000L
+                    nowMs
+                },
+                delayFn = {},
+            )
+
+            val signals = client.streamBot(
+                baseUrl = server.url("/").toString().trimEnd('/'),
+                botId = "bot-eof-incomplete",
+                bearerToken = "tok_test_99",
+                once = false,
+            ).toList()
+
+            val events = signals.filterIsInstance<AgUiStreamSignal.EventReceived>().map { it.event }
+            assertEquals(1, events.size)
+            assertTrue(events.single() is AgUiEvent.StateSnapshot)
+            server.takeRequest()
+            val reconnectReq = server.takeRequest()
+            assertEquals("evt-1", reconnectReq.getHeader("Last-Event-ID"))
         } finally {
             server.shutdown()
         }

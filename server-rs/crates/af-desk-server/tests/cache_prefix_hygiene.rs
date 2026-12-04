@@ -53,6 +53,9 @@ fn claude_launch_args(
         routing: None,
         readonly_mcp: None,
         session_work_items_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: None,
     });
     match transport {
         TurnTransport::OneShotCli { spawn, .. } => spawn.args,

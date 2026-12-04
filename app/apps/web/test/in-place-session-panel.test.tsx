@@ -298,4 +298,41 @@ describe("the right panel of a session without a worktree (#409)", () => {
     pressCtrlBackslash();
     await waitFor(() => expect(panel()).not.toBeNull());
   });
+
+  it.each(["session_file_evidence_unavailable", "turn_file_evidence_unavailable"] as const)(
+    "treats %s as a benign empty state in DiffPanel",
+    async (code) => {
+      const client = clientWith(
+        makeSession({
+          id: `s-ev-${code}`,
+          projectId: "p-storefront",
+          role: "agent",
+          status: "idle",
+          provider: "claude",
+          purpose: "Check diff empty state",
+          workKey: `ev-${code}`,
+          cwd: "C:\\Code\\storefront",
+          worktreePath: null,
+          rootThreadId: "t-ev",
+        }),
+        {
+          gitStatus: async () => ({
+            branch: "main",
+            baseBranch: null,
+            ahead: 0,
+            behind: 0,
+            files: [],
+          }),
+          getDiff: async () => {
+            throw new ApiRequestError(409, code, "No file evidence recorded yet");
+          },
+        },
+      );
+      await renderShell(`s-ev-${code}`, client);
+      act(() => useLayoutStore.getState().openRightTab("diff"));
+      const diff = await screen.findByTestId("diff-panel");
+      await within(diff).findByText("No changes yet");
+      expect(diff.textContent).not.toContain("Couldn't load the diff");
+    },
+  );
 });

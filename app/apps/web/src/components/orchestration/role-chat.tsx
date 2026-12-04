@@ -67,18 +67,23 @@ export function StartComposer({
   const { t } = useI18n();
   const key = roleDraftKey(role, projectId);
   const draft = useComposerStore((s) => getDraft(s, key));
-  const { setText, clear } = useComposerStore.getState();
+  const { setText, addAttachments, clear } = useComposerStore.getState();
   // The input is captured at submit time: `onMutate` clears the draft before `mutationFn` runs.
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const send = useMutation({
     mutationFn: (input: UserInputInit) => client.orchestration.send(role, projectId, input),
     onMutate: () => {
+      const snapshot = getDraft(useComposerStore.getState(), key);
       setStartedAt(Date.now());
       clear(key);
+      return { snapshot };
     },
     onSettled: () => setStartedAt(null),
-    onError: (e, input) => {
-      setText(key, input.text);
+    onError: (e, input, context) => {
+      setText(key, context?.snapshot.text ?? input.text);
+      if (context?.snapshot.attachments.length) {
+        addAttachments(key, context.snapshot.attachments);
+      }
       toast.error(t("role.sendError"), { description: e.message });
     },
   });

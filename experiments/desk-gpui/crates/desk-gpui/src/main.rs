@@ -102,7 +102,8 @@ use crate::bench::BenchTracker;
 use crate::bot_import_views::AddBotImportHandlers;
 use crate::bots_pane::{
     BotChatMessageView, BotListItemView, BotRunItemView, BotWalkthroughNodeView,
-    BotWalkthroughView, BotsComposerPaste, BotsCopySelection, BotsFindInChat, BotsPane,
+    BotWalkthroughView, BotsComposerPaste, BotsCopySelection, BotsCutSelection, BotsFindInChat,
+    BotsPane,
     BotsPaneCallbacks, BotsSelectAll, display_bot_title,
 };
 use crate::channels_ops_view::{ChannelsOpsCopy, ChannelsOpsPaste};
@@ -185,7 +186,8 @@ use crate::theme::{
     transparent, type_scale,
 };
 use crate::thread_pane::{
-    ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadFindInChat, ThreadPane,
+    ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadCutSelection,
+    ThreadFindInChat, ThreadPane,
     ThreadSelectAll, can_interrupt_session,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
@@ -1890,6 +1892,9 @@ struct DeskApp {
     pending_archiving_session_ids: HashSet<String>,
     pending_archiving_session_snapshots: HashMap<String, PendingSessionArchiveRollback>,
     action_notice: Option<(String, bool)>,
+    pending_bot_composer_prefill: Option<(String, String)>,
+    pending_new_project_starter: Option<PendingProjectStarterPrefill>,
+    pending_project_draft_prefill: Option<(String, String)>,
     project_tasks_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     setup_state: SetupViewState,
@@ -2638,6 +2643,10 @@ impl DeskApp {
             );
             let backend_for_room_send_opts = backend.clone();
             let backend_for_bot_prompt_opts = backend.clone();
+            let backend_for_bot_prompt_attachments = backend.clone();
+            let backend_for_bot_write_mode = backend.clone();
+            let backend_for_bot_stop_conv = backend.clone();
+            let backend_for_room_send_attachments = backend.clone();
             let backend_for_room_halt_bot = backend.clone();
             let backend_for_room_card_commit = backend.clone();
             let backend_for_bot_page = backend.clone();
@@ -2659,9 +2668,29 @@ impl DeskApp {
             pane.on_run_prompt_with_deep_drill = Some(Arc::new(move |bot_id, prompt, deep_drill| {
                 backend_for_bot_prompt_opts.run_bot_prompt_with_options(bot_id, prompt, deep_drill);
             }));
+            pane.on_run_prompt_with_attachments =
+                Some(Arc::new(move |bot_id, prompt, deep_drill, attachments| {
+                    backend_for_bot_prompt_attachments.run_bot_prompt_with_options_and_attachments(
+                        bot_id,
+                        prompt,
+                        deep_drill,
+                        attachments,
+                    );
+                }));
+            pane.on_set_write_mode = Some(Arc::new(move |bot_id, write_mode| {
+                backend_for_bot_write_mode.update_bot_write_mode(bot_id, write_mode);
+            }));
+            pane.on_stop_bot_conversation = Some(Arc::new(move |bot_id, conv_id| {
+                backend_for_bot_stop_conv.stop_bot_conversation(bot_id, conv_id);
+            }));
             pane.on_send_room_message_options = Some(Arc::new(move |room_id, req| {
                 backend_for_room_send_opts.send_room_message_with_options(room_id, req);
             }));
+            pane.on_send_room_message_with_attachments =
+                Some(Arc::new(move |room_id, req, attachments| {
+                    backend_for_room_send_attachments
+                        .send_room_message_with_options_and_attachments(room_id, req, attachments);
+                }));
             pane.on_halt_room_bot = Some(Arc::new(move |room_id, bot_id| {
                 backend_for_room_halt_bot.halt_room_bot(room_id, bot_id);
             }));
@@ -3652,6 +3681,9 @@ impl DeskApp {
             pending_archiving_session_ids: HashSet::new(),
             pending_archiving_session_snapshots: HashMap::new(),
             action_notice: None,
+            pending_bot_composer_prefill: None,
+            pending_new_project_starter: None,
+            pending_project_draft_prefill: None,
             project_tasks_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             setup_state: SetupViewState::default(),
@@ -3865,7 +3897,7 @@ impl DeskApp {
         project_id: Option<String>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if !self.surface_state.can_start_work() {
             self.server_error = Some(if !self.surface_state.connection.connected {
                 "연결이 끊겨 새 작업을 시작할 수 없습니다.".to_string()
@@ -3874,7 +3906,7 @@ impl DeskApp {
                     .to_string()
             });
             cx.notify();
-            return;
+            return false;
         }
         let target_pid = resolve_new_task_target_project(
             project_id,
@@ -3930,6 +3962,7 @@ impl DeskApp {
         self.backend.refresh_mcp_preview(target_pid, None);
         self.sync_thread_resumable_session(cx);
         cx.notify();
+        true
     }
 
     fn active_draft_project_id(&self) -> Option<String> {
@@ -5322,12 +5355,33 @@ impl DeskApp {
             BackendMsg::RealtimeConnectionChanged(conn_state) => {
                 match conn_state {
                     ConnectionState::Open => {
+                        let was_disconnected = !self.surface_state.connection.connected;
                         self.surface_state.on_heartbeat_ok(current_hms());
                         self.sync_factory_stop(cx);
                         self.factory_stop
                             .update(cx, |control, cx| control.refresh(cx));
                         if let Some(bot_id) = self.active_bot_id.clone() {
                             self.backend.refresh_bot_scope(bot_id);
+                        }
+                        if was_disconnected {
+                            if let Some(active_sid) = self.active_session_id.clone() {
+                                let pane_active = {
+                                    let pane = self.thread_pane.read(cx);
+                                    pane.awaiting_turn_confirmation
+                                        || pane.sending()
+                                        || is_active_turn_status(&pane.session_status)
+                                };
+                                if self.last_active_session_was_running || pane_active {
+                                    let t_gen =
+                                        self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                                    self.backend.request_thread(active_sid, t_gen);
+                                }
+                            }
+                            if let Some(active_rid) =
+                                self.bots_pane.read(cx).active_room_id().map(str::to_string)
+                            {
+                                self.backend.load_room(active_rid);
+                            }
                         }
                     }
                     ConnectionState::Disconnected => {
@@ -5950,51 +6004,81 @@ impl DeskApp {
                 }
 
                 let active_draft_pid = self.active_draft_project_id();
-                match resolve_project_selection_target(
-                    &self.projects,
-                    &project_id,
-                    pending_task,
-                    active_draft_pid.as_deref(),
-                ) {
-                    ProjectSelectionTarget::OpenSession {
-                        session_id: sid,
-                        force_reload_if_same,
-                    } => {
-                        self.new_task_draft_mode = false;
-                        *self.draft_project_slot.lock().expect("draft_project") = None;
-                        *self.draft_model_slot.lock().expect("draft_model") = None;
-                        let changed = self.active_session_id.as_deref() != Some(sid.as_str());
-                        self.active_session_id = Some(sid.clone());
-                        *session_slot.lock().expect("sid") = Some(sid.clone());
-                        if changed {
-                            self.load_session_surfaces(&sid, cx);
-                        } else if force_reload_if_same {
-                            let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
-                            self.backend.request_thread(sid, t_gen);
+                let pending_starter_prefill = self
+                    .pending_project_draft_prefill
+                    .take_if(|(pid, _)| pid == &project_id)
+                    .map(|(_, text)| text);
+                if let Some(starter_text) = pending_starter_prefill {
+                    let project_name = self
+                        .projects
+                        .iter()
+                        .find(|p| p.id == project_id)
+                        .map(|p| p.name.clone());
+                    self.new_task_draft_mode = true;
+                    self.active_session_id = None;
+                    *session_slot.lock().expect("sid") = None;
+                    *self.draft_project_slot.lock().expect("draft_project") =
+                        Some(project_id.clone());
+                    *self.draft_model_slot.lock().expect("draft_model") = None;
+                    self.pending_thread_focus = true;
+                    self.task_pane.update(cx, |pane, _| {
+                        pane.collapsed_projects.remove(&project_id);
+                    });
+                    self.diff_pane.update(cx, |pane, cx| {
+                        pane.clear_session();
+                        cx.notify();
+                    });
+                    self.thread_pane.update(cx, |pane, cx| {
+                        pane.begin_new_task_draft(project_name);
+                        pane.set_composer_prefill(&starter_text, cx);
+                    });
+                } else {
+                    match resolve_project_selection_target(
+                        &self.projects,
+                        &project_id,
+                        pending_task,
+                        active_draft_pid.as_deref(),
+                    ) {
+                        ProjectSelectionTarget::OpenSession {
+                            session_id: sid,
+                            force_reload_if_same,
+                        } => {
+                            self.new_task_draft_mode = false;
+                            *self.draft_project_slot.lock().expect("draft_project") = None;
+                            *self.draft_model_slot.lock().expect("draft_model") = None;
+                            let changed = self.active_session_id.as_deref() != Some(sid.as_str());
+                            self.active_session_id = Some(sid.clone());
+                            *session_slot.lock().expect("sid") = Some(sid.clone());
+                            if changed {
+                                self.load_session_surfaces(&sid, cx);
+                            } else if force_reload_if_same {
+                                let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                                self.backend.request_thread(sid, t_gen);
+                            }
                         }
-                    }
-                    ProjectSelectionTarget::OpenNewTaskDraft { project_name } => {
-                        self.new_task_draft_mode = true;
-                        self.active_session_id = None;
-                        *session_slot.lock().expect("sid") = None;
-                        *self.draft_project_slot.lock().expect("draft_project") =
-                            Some(project_id.clone());
-                        *self.draft_model_slot.lock().expect("draft_model") = None;
-                        self.pending_thread_focus = true;
-                        self.task_pane.update(cx, |pane, _| {
-                            pane.collapsed_projects.remove(&project_id);
-                        });
-                        self.diff_pane.update(cx, |pane, cx| {
-                            pane.clear_session();
-                            cx.notify();
-                        });
-                        self.thread_pane.update(cx, |pane, cx| {
-                            pane.begin_new_task_draft(project_name);
-                            cx.notify();
-                        });
-                    }
-                    ProjectSelectionTarget::ShowTasksPrTab => {
-                        self.project_tab = ProjectTab::TasksPr;
+                        ProjectSelectionTarget::OpenNewTaskDraft { project_name } => {
+                            self.new_task_draft_mode = true;
+                            self.active_session_id = None;
+                            *session_slot.lock().expect("sid") = None;
+                            *self.draft_project_slot.lock().expect("draft_project") =
+                                Some(project_id.clone());
+                            *self.draft_model_slot.lock().expect("draft_model") = None;
+                            self.pending_thread_focus = true;
+                            self.task_pane.update(cx, |pane, _| {
+                                pane.collapsed_projects.remove(&project_id);
+                            });
+                            self.diff_pane.update(cx, |pane, cx| {
+                                pane.clear_session();
+                                cx.notify();
+                            });
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.begin_new_task_draft(project_name);
+                                cx.notify();
+                            });
+                        }
+                        ProjectSelectionTarget::ShowTasksPrTab => {
+                            self.project_tab = ProjectTab::TasksPr;
+                        }
                     }
                 }
                 self.sync_sidebar_projects(cx);
@@ -6536,6 +6620,8 @@ impl DeskApp {
                     Err(err) => {
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.loading = false;
+                            pane.awaiting_turn_confirmation = false;
+                            pane.sync_working_timer(cx);
                             pane.error_message = Some(err);
                             cx.notify();
                         });
@@ -7127,8 +7213,15 @@ impl DeskApp {
                 self.active_bot_id = Some(bot_id.clone());
                 self.center_mode = CenterMode::Bots;
                 self.pending_bot_focus = true;
+                let prefill_prompt = self
+                    .pending_bot_composer_prefill
+                    .take_if(|(target_id, _)| target_id == &bot_id)
+                    .map(|(_, prompt)| prompt);
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.select_bot_external(bot_id.clone(), cx);
+                    if let Some(prompt) = prefill_prompt.as_deref() {
+                        pane.prefill_bot_composer(&bot_id, prompt, cx);
+                    }
                 });
                 if self.hydration.bots_dirty {
                     self.hydration.bots_dirty = false;
@@ -7260,11 +7353,93 @@ impl DeskApp {
                         match committed.committed_action.as_deref() {
                             Some("start_coding_new_branch") => {
                                 let project_id = committed
-                                    .prefill
-                                    .as_ref()
-                                    .and_then(|v| v.get("projectId").and_then(|p| p.as_str()))
+                                    .raw
+                                    .get("execution")
+                                    .and_then(|e| e.get("projectId"))
+                                    .and_then(|p| p.as_str())
+                                    .or_else(|| {
+                                        committed
+                                            .prefill
+                                            .as_ref()
+                                            .and_then(|v| v.get("projectId").and_then(|p| p.as_str()))
+                                    })
+                                    .or_else(|| {
+                                        committed.raw.get("projectId").and_then(|p| p.as_str())
+                                    })
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
                                     .map(str::to_string);
-                                self.begin_new_project_task(project_id, None, cx);
+                                if let Some(af_run_id) = committed
+                                    .af_run_id
+                                    .as_deref()
+                                    .filter(|_| committed.delegated != Some(false))
+                                {
+                                    let target_pid = resolve_delegated_af_run_project(
+                                        project_id.as_deref(),
+                                        self.active_project_id.as_deref(),
+                                        &self.projects,
+                                    );
+                                    if let Some(pid) = target_pid {
+                                        self.active_project_id = Some(pid.clone());
+                                        self.sync_self_improvement_project_scope();
+                                        self.center_mode = CenterMode::Project;
+                                        self.last_workspace_mode = CenterMode::Project;
+                                        self.project_tab = ProjectTab::TasksPr;
+                                        self.active_qa_run = Some(af_run_id.to_string());
+                                        self.backend.list_af_compositions(generation, pid.clone());
+                                        self.ensure_qa_hydrated(
+                                            Some(pid),
+                                            Some(af_run_id.to_string()),
+                                        );
+                                        self.action_notice = Some((
+                                            format!("af 코딩 실행을 시작했습니다 ({af_run_id})."),
+                                            false,
+                                        ));
+                                    } else {
+                                        self.action_notice = Some((
+                                            format!(
+                                                "af 코딩 실행을 시작했습니다 ({af_run_id}). 프로젝트 목록을 새로고침합니다."
+                                            ),
+                                            false,
+                                        ));
+                                    }
+                                    self.backend.refresh_af_state();
+                                    self.backend.refresh_snapshot();
+                                    self.sync_sidebar_projects(cx);
+                                    self.sync_sidebar_selection(cx);
+                                } else {
+                                    let branch_name = committed
+                                        .prefill
+                                        .as_ref()
+                                        .and_then(|v| {
+                                            v.get("branchName")
+                                                .or_else(|| v.get("branch"))
+                                                .and_then(|b| b.as_str())
+                                        })
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string);
+                                    let prefill_text = format_start_coding_new_branch_prefill(
+                                        committed.prefill.as_ref(),
+                                    );
+                                    if self.begin_new_project_task(project_id, None, cx) {
+                                        if let Some(text) = prefill_text.as_deref() {
+                                            self.thread_pane.update(cx, |pane, cx| {
+                                                pane.set_composer_prefill(text, cx);
+                                            });
+                                        }
+                                        if let Some(msg) = committed.message {
+                                            self.action_notice = Some((msg, false));
+                                        } else if let Some(branch) = branch_name {
+                                            self.action_notice = Some((
+                                                format!(
+                                                    "새 브랜치({branch}) 작업 초안을 입력창에 채웠습니다."
+                                                ),
+                                                false,
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                             Some("create_new_project") => {
                                 let prefill_path = committed
@@ -7280,6 +7455,26 @@ impl DeskApp {
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
                                     .map(str::to_string);
+                                let summary = committed
+                                    .prefill
+                                    .as_ref()
+                                    .and_then(|v| v.get("summary").and_then(|s| s.as_str()))
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                let starter_prompt = committed
+                                    .prefill
+                                    .as_ref()
+                                    .and_then(|v| v.get("starterPrompt").and_then(|s| s.as_str()))
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                self.pending_new_project_starter = (summary.is_some()
+                                    || starter_prompt.is_some())
+                                .then(|| PendingProjectStarterPrefill {
+                                    summary: summary.clone(),
+                                    starter_prompt: starter_prompt.clone(),
+                                });
                                 self.show_add_project_modal = true;
                                 self.pending_add_project_focus = true;
                                 let mode = self.theme_mode;
@@ -7288,8 +7483,8 @@ impl DeskApp {
                                     m.reset(cx);
                                     if let Some(path) = prefill_path.as_deref() {
                                         m.state.path_composer.replace_text_in_range(None, path);
-                                        cx.notify();
                                     }
+                                    m.set_room_prefill(summary, starter_prompt, cx);
                                 });
                             }
                             Some("continue_with_bot") => {
@@ -7310,7 +7505,18 @@ impl DeskApp {
                                             .map(str::to_string)
                                     })
                                     .or(fallback_bot_id);
+                                let prompt = committed
+                                    .prefill
+                                    .as_ref()
+                                    .and_then(|v| v.get("prompt").and_then(|p| p.as_str()))
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
                                 if let Some(bot_id) = target_bot {
+                                    if let Some(prompt_text) = prompt {
+                                        self.pending_bot_composer_prefill =
+                                            Some((bot_id.clone(), prompt_text));
+                                    }
                                     let _ =
                                         self.backend.ui_tx.try_send(BackendMsg::SelectBot(bot_id));
                                 }
@@ -9086,8 +9292,9 @@ impl DeskApp {
                                         &cmd,
                                     );
                                 cx.write_to_clipboard(ClipboardItem::new_string(full));
-                                self.provider_accounts_state.login_command_notice =
-                                    Some(format!("{err} 명령을 클립보드에 복사했습니다."));
+                                self.provider_accounts_state.login_command_notice = Some(format!(
+                                    "{err} 명령을 클립보드에 복사했습니다. 터미널에 붙여 넣어 실행해 주세요."
+                                ));
                             }
                         }
                     }
@@ -9168,8 +9375,9 @@ impl DeskApp {
                     }
                     Err(err) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(cmd_line.clone()));
-                        self.setup_state.error_message =
-                            Some(format!("{err} 명령을 클립보드에 복사했습니다: {cmd_line}"));
+                        self.setup_state.error_message = Some(format!(
+                            "{err} 명령을 클립보드에 복사했습니다. 터미널에 붙여 넣어 실행해 주세요: {cmd_line}"
+                        ));
                     }
                 }
                 cx.notify();
@@ -9218,7 +9426,7 @@ impl DeskApp {
                                         fallback_command.clone(),
                                     ));
                                     self.setup_state.error_message = Some(format!(
-                                        "{err} 명령을 클립보드에 복사했습니다: {fallback_command}"
+                                        "{err} 명령을 클립보드에 복사했습니다. 터미널에 붙여 넣어 실행해 주세요: {fallback_command}"
                                     ));
                                 }
                             }
@@ -9263,6 +9471,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenAddProjectModal => {
+                self.pending_new_project_starter = None;
                 self.show_add_project_modal = true;
                 self.pending_add_project_focus = true;
                 let mode = self.theme_mode;
@@ -9273,6 +9482,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::CloseAddProjectModal => {
+                self.pending_new_project_starter = None;
                 self.show_add_project_modal = false;
                 self.add_project_modal.update(cx, |m, cx| {
                     m.set_busy(false, cx);
@@ -9283,12 +9493,21 @@ impl DeskApp {
             }
             BackendMsg::AddProjectResult(res) => match res {
                 Ok(maybe_pid) => {
+                    let starter_prefill = self.pending_new_project_starter.take().and_then(|s| {
+                        format_create_new_project_starter_prefill(
+                            s.summary.as_deref(),
+                            s.starter_prompt.as_deref(),
+                        )
+                    });
                     self.show_add_project_modal = false;
                     self.add_project_modal.update(cx, |m, cx| {
                         m.set_busy(false, cx);
                         m.reset(cx);
                     });
                     if let Some(pid) = maybe_pid {
+                        if let Some(prefill_text) = starter_prefill {
+                            self.pending_project_draft_prefill = Some((pid.clone(), prefill_text));
+                        }
                         let _ = self.backend.ui_tx.try_send(BackendMsg::SelectProject(pid));
                     } else {
                         self.sync_sidebar_selection(cx);
@@ -10587,14 +10806,43 @@ impl DeskApp {
             self.diff_pane.update(cx, |pane, _| {
                 pane.set_workspace_context(repo_label, branch, worktree_path);
             });
-            let now_running = self
+            let meta_status = self
                 .sessions_meta
                 .get(&active_sid)
-                .is_some_and(|m| is_active_turn_status(&m.status));
+                .map(|m| m.status.clone());
+            let now_running = meta_status
+                .as_deref()
+                .is_some_and(is_active_turn_status);
             let prev_running = self.last_active_session_was_running;
             self.last_active_session_was_running = now_running;
+            let mut should_request_thread = false;
+            if let Some(next_status) = meta_status {
+                self.thread_pane.update(cx, |pane, cx| {
+                    if should_sync_thread_status_from_desk_state(
+                        pane.session_id.as_deref(),
+                        &active_sid,
+                        &pane.session_status,
+                        &next_status,
+                        pane.sending() || pane.awaiting_turn_confirmation,
+                    ) {
+                        let pane_was_running = is_active_turn_status(&pane.session_status);
+                        pane.session_status = next_status;
+                        pane.awaiting_turn_confirmation = false;
+                        pane.sync_working_timer(cx);
+                        cx.notify();
+                        if pane_was_running != now_running {
+                            should_request_thread = true;
+                        }
+                    }
+                });
+            }
             if prev_running && !now_running {
+                should_request_thread = true;
                 self.refresh_active_workspace_inspector(&active_sid, cx);
+            }
+            if should_request_thread {
+                let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                self.backend.request_thread(active_sid, t_gen);
             }
         }
         let bot_picker_providers = self.picker_providers.clone();
@@ -10702,6 +10950,7 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
         state: bot.state,
         autonomy_level: bot.autonomy_level,
         approval_mode: bot.approval_mode,
+        write_mode: bot.write_mode,
         exec_tier: bot.exec_tier,
         policy_epoch: bot.policy_epoch,
         soul_sha256: bot.soul_sha256,
@@ -14647,6 +14896,23 @@ fn resolve_new_task_target_project(
         .or_else(|| projects.first().map(|p| p.id.clone()))
 }
 
+fn resolve_delegated_af_run_project(
+    explicit_project_id: Option<&str>,
+    active_project_id: Option<&str>,
+    projects: &[ProjectOverview],
+) -> Option<String> {
+    if let Some(req_pid) = explicit_project_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return projects
+            .iter()
+            .find(|p| p.id == req_pid)
+            .map(|p| p.id.clone());
+    }
+    active_project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|aid| projects.iter().find(|p| p.id == aid).map(|p| p.id.clone()))
+}
+
 fn cycle_project_id(
     projects: &[ProjectOverview],
     active_project_id: Option<&str>,
@@ -14755,6 +15021,30 @@ fn is_active_turn_status(status: &str) -> bool {
         status.trim().to_ascii_lowercase().as_str(),
         "active" | "working" | "running" | "busy" | "starting" | "waiting" | "queued"
     )
+}
+
+pub(crate) fn should_sync_thread_status_from_desk_state(
+    pane_session_id: Option<&str>,
+    active_sid: &str,
+    pane_status: &str,
+    meta_status: &str,
+    pane_sending: bool,
+) -> bool {
+    if pane_session_id != Some(active_sid) {
+        return false;
+    }
+    let current = pane_status.trim();
+    let next = meta_status.trim();
+    if next.is_empty() || current.eq_ignore_ascii_case(next) {
+        return false;
+    }
+    if current.eq_ignore_ascii_case("loading") || current.eq_ignore_ascii_case("draft") {
+        return false;
+    }
+    if pane_sending && !is_active_turn_status(next) {
+        return false;
+    }
+    true
 }
 
 fn should_show_diff_after_load(
@@ -15320,10 +15610,12 @@ fn build_app_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-q", QuitApp, None),
         KeyBinding::new("secondary-v", ComposerPaste, Some("ThreadPane")),
         KeyBinding::new("secondary-c", ThreadCopySelection, Some("ThreadPane")),
+        KeyBinding::new("secondary-x", ThreadCutSelection, Some("ThreadPane")),
         KeyBinding::new("secondary-a", ThreadSelectAll, Some("ThreadPane")),
         KeyBinding::new("secondary-f", ThreadFindInChat, Some("ThreadPane")),
         KeyBinding::new("secondary-v", BotsComposerPaste, Some("BotsPane")),
         KeyBinding::new("secondary-c", BotsCopySelection, Some("BotsPane")),
+        KeyBinding::new("secondary-x", BotsCutSelection, Some("BotsPane")),
         KeyBinding::new("secondary-a", BotsSelectAll, Some("BotsPane")),
         KeyBinding::new("secondary-f", BotsFindInChat, Some("BotsPane")),
         KeyBinding::new("secondary-v", NewSessionPaste, Some("NewSessionModal")),
@@ -15854,6 +16146,72 @@ fn is_session_or_project_archived(
             .map(str::trim)
             .filter(|pid| !pid.is_empty())
             .is_some_and(|pid| archived_project_ids.contains(pid))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingProjectStarterPrefill {
+    summary: Option<String>,
+    starter_prompt: Option<String>,
+}
+
+fn format_start_coding_new_branch_prefill(prefill: Option<&serde_json::Value>) -> Option<String> {
+    let prefill = prefill?;
+    let branch_name = prefill
+        .get("branchName")
+        .or_else(|| prefill.get("branch"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let default_branch = prefill
+        .get("defaultBranch")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let task = prefill
+        .get("task")
+        .or_else(|| prefill.get("prompt"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (branch_name, task) {
+        (Some(branch), Some(task_body)) => {
+            if let Some(base) = default_branch {
+                Some(format!("[새 브랜치: {branch} · 기준: {base}]\n{task_body}"))
+            } else {
+                Some(format!("[새 브랜치: {branch}]\n{task_body}"))
+            }
+        }
+        (Some(branch), None) => {
+            if let Some(base) = default_branch {
+                Some(format!(
+                    "[새 브랜치: {branch} · 기준: {base}]\n이 브랜치에서 코딩 작업을 시작해 주세요."
+                ))
+            } else {
+                Some(format!(
+                    "[새 브랜치: {branch}]\n이 브랜치에서 코딩 작업을 시작해 주세요."
+                ))
+            }
+        }
+        (None, Some(task_body)) => Some(task_body.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn format_create_new_project_starter_prefill(
+    summary: Option<&str>,
+    starter_prompt: Option<&str>,
+) -> Option<String> {
+    let summary = summary.map(str::trim).filter(|s| !s.is_empty());
+    let starter = starter_prompt.map(str::trim).filter(|s| !s.is_empty());
+    match (summary, starter) {
+        (Some(sum), Some(prompt)) if sum == prompt => Some(prompt.to_string()),
+        (Some(sum), Some(prompt)) => {
+            Some(format!("[프로젝트 요약]\n{sum}\n\n[시작 지시]\n{prompt}"))
+        }
+        (Some(sum), None) => Some(sum.to_string()),
+        (None, Some(prompt)) => Some(prompt.to_string()),
+        (None, None) => None,
+    }
 }
 
 #[cfg(test)]
@@ -17978,6 +18336,7 @@ mod tests {
                 state: "idle".to_string(),
                 autonomy_level,
                 approval_mode: Some(approval_mode.to_string()),
+                write_mode: None,
                 exec_tier: 1,
                 policy_epoch: 1,
                 soul_sha256: None,
@@ -18076,6 +18435,7 @@ mod tests {
                 state: "idle".to_string(),
                 autonomy_level,
                 approval_mode: Some(approval_mode.to_string()),
+                write_mode: None,
                 exec_tier: 1,
                 policy_epoch: 1,
                 soul_sha256: None,
@@ -18562,5 +18922,143 @@ mod tests {
         };
         assert!(!first_of_two.should_restore_workspace(CenterMode::WorkspaceEmpty, None, None));
         assert!(second_of_two.should_restore_workspace(CenterMode::WorkspaceEmpty, None, None));
+    }
+
+    #[test]
+    fn desk_state_status_sync_clears_stuck_running_thread_without_clobbering_inflight_send() {
+        assert!(should_sync_thread_status_from_desk_state(
+            Some("sess-1"),
+            "sess-1",
+            "running",
+            "idle",
+            false,
+        ));
+        assert!(should_sync_thread_status_from_desk_state(
+            Some("sess-1"),
+            "sess-1",
+            "working",
+            "failed",
+            false,
+        ));
+        assert!(should_sync_thread_status_from_desk_state(
+            Some("sess-1"),
+            "sess-1",
+            "idle",
+            "running",
+            true,
+        ));
+        assert!(!should_sync_thread_status_from_desk_state(
+            Some("sess-1"),
+            "sess-1",
+            "running",
+            "idle",
+            true,
+        ));
+        assert!(!should_sync_thread_status_from_desk_state(
+            Some("sess-1"),
+            "sess-1",
+            "loading",
+            "idle",
+            false,
+        ));
+        assert!(!should_sync_thread_status_from_desk_state(
+            Some("sess-1"),
+            "sess-1",
+            "draft",
+            "idle",
+            false,
+        ));
+        assert!(!should_sync_thread_status_from_desk_state(
+            Some("sess-2"),
+            "sess-1",
+            "running",
+            "idle",
+            false,
+        ));
+        assert!(!should_sync_thread_status_from_desk_state(
+            Some("sess-1"),
+            "sess-1",
+            "idle",
+            "idle",
+            false,
+        ));
+    }
+
+    #[test]
+    fn room_card_prefill_formatters_preserve_branch_task_summary_and_starter_prompt() {
+        let coding = format_start_coding_new_branch_prefill(Some(&serde_json::json!({
+            "projectId": "proj-1",
+            "branchName": "feat/room-ux",
+            "defaultBranch": "main",
+            "task": "그룹 룸 답장 피커를 구현해 주세요."
+        })));
+        assert_eq!(
+            coding.as_deref(),
+            Some("[새 브랜치: feat/room-ux · 기준: main]\n그룹 룸 답장 피커를 구현해 주세요.")
+        );
+
+        let coding_branch_only = format_start_coding_new_branch_prefill(Some(&serde_json::json!({
+            "branch": "feat/only-branch"
+        })));
+        assert!(
+            coding_branch_only
+                .as_deref()
+                .is_some_and(|s| s.contains("feat/only-branch"))
+        );
+
+        let proj_distinct = format_create_new_project_starter_prefill(
+            Some("모바일 결제 MVP"),
+            Some("결제 화면 프로토타입을 먼저 구성해 주세요."),
+        );
+        assert_eq!(
+            proj_distinct.as_deref(),
+            Some("[프로젝트 요약]\n모바일 결제 MVP\n\n[시작 지시]\n결제 화면 프로토타입을 먼저 구성해 주세요.")
+        );
+
+        let proj_same = format_create_new_project_starter_prefill(
+            Some("동일 문구"),
+            Some("동일 문구"),
+        );
+        assert_eq!(proj_same.as_deref(), Some("동일 문구"));
+
+        let projects = vec![
+            ProjectOverview {
+                id: "proj-a".to_string(),
+                name: "A".to_string(),
+                branch: None,
+                is_af_managed: true,
+                held: false,
+                working_count: 0,
+                merge_ready_count: 0,
+                pending_confirm_count: 0,
+                primary_session_id: None,
+                tasks: Vec::new(),
+            },
+            ProjectOverview {
+                id: "proj-b".to_string(),
+                name: "B".to_string(),
+                branch: None,
+                is_af_managed: true,
+                held: false,
+                working_count: 0,
+                merge_ready_count: 0,
+                pending_confirm_count: 0,
+                primary_session_id: None,
+                tasks: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            resolve_delegated_af_run_project(Some("proj-b"), Some("proj-a"), &projects).as_deref(),
+            Some("proj-b")
+        );
+        assert_eq!(
+            resolve_delegated_af_run_project(Some("proj-missing"), Some("proj-a"), &projects),
+            None
+        );
+        assert_eq!(
+            resolve_delegated_af_run_project(None, Some("proj-a"), &projects).as_deref(),
+            Some("proj-a")
+        );
+        assert_eq!(resolve_delegated_af_run_project(None, None, &projects), None);
     }
 }

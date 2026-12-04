@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -25,7 +27,10 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,8 +49,11 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -104,6 +112,7 @@ import com.agentflow.mobile.core.model.RoomOwnerCardKind
 import com.agentflow.mobile.core.model.RoomOwnerCardOption
 import com.agentflow.mobile.core.model.RoomOwnerCardStatus
 import com.agentflow.mobile.core.model.RoomProgressState
+import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.core.model.StatusTone
@@ -169,6 +178,10 @@ fun RoomThreadScreen(
     onInsertMention: (String) -> Unit,
     onSendMessage: () -> Unit,
     onSelectSendMode: (RoomSendMode) -> Unit = {},
+    onSelectReplyTarget: (RoomReplyTarget) -> Unit = {},
+    onReplyToBot: (botId: String, botName: String) -> Unit = { botId, botName ->
+        onSelectReplyTarget(RoomReplyTarget.Bot(botId = botId, botName = botName))
+    },
     onToggleDeepDrill: () -> Unit = {},
     onResumeRoom: (String?) -> Unit = {},
     onCommitOwnerCard: (
@@ -181,6 +194,7 @@ fun RoomThreadScreen(
     onUpdateRoom: (name: String?, botIds: List<String>?, mode: String?) -> Unit,
     onStopRoom: () -> Unit,
     onStopBot: (String) -> Unit = {},
+    onLoadOlderMessages: () -> Unit = {},
     onRetry: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -192,6 +206,7 @@ fun RoomThreadScreen(
         hostMode != HostMode.QUARANTINE &&
         hostMode != HostMode.ADOPTING
     var showEditMembersSheet by remember { mutableStateOf(false) }
+    val composerFocusRequester = remember(room?.roomId) { FocusRequester() }
 
     val botsById = remember(installedBots) { installedBots.associateBy { it.botId } }
     val memberBots = remember(room, installedBots) {
@@ -201,6 +216,10 @@ fun RoomThreadScreen(
         memberIds.map { id ->
             val installed = botsById[id]
             val detail = room?.memberDetails?.firstOrNull { it.botId == id }
+            val inactiveDetail = detail?.state.equals("paused", ignoreCase = true) ||
+                detail?.state.equals("archived", ignoreCase = true) ||
+                detail?.state.equals("disabled", ignoreCase = true)
+            val active = !inactiveDetail && installed?.isPaused != true
             RoomParticipantInfo(
                 botId = id,
                 displayName = installed?.displayName ?: detail?.displayName ?: id,
@@ -209,9 +228,12 @@ fun RoomThreadScreen(
                 characterState = installed?.characterState ?: BotCharacterState.IDLE,
                 providerModelBadge = detail?.providerModelBadge
                     ?: formatProviderModelBadge(installed?.provider, installed?.model),
+                isActiveMember = active,
             )
         }
     }
+    val activeMemberBots = remember(memberBots) { memberBots.filter { it.isActiveMember } }
+    val activeMemberBotIds = remember(activeMemberBots) { activeMemberBots.mapTo(mutableSetOf()) { it.botId } }
 
     var liveNowMs by remember(room?.roomId, state.activeProgress?.botId, state.activeProgress?.chainId) {
         mutableStateOf(maxOf(nowMs, System.currentTimeMillis()))
@@ -412,6 +434,16 @@ fun RoomThreadScreen(
                     )
                 }
             } else {
+                if (state.hasMoreMessages) {
+                    item(key = "room-load-older", contentType = "load-older") {
+                        SecondaryActionButton(
+                            label = if (state.isLoadingOlderMessages) "불러오는 중…" else "이전 메시지 더 보기",
+                            onClick = onLoadOlderMessages,
+                            enabled = !state.isLoadingOlderMessages,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
                 items(
                     items = room.messages,
                     key = { "rmsg-" + it.messageId },
@@ -429,8 +461,18 @@ fun RoomThreadScreen(
                                         avatarSeed = bot.identitySeed,
                                         characterState = bot.characterState,
                                         providerModelBadge = formatProviderModelBadge(bot.provider, bot.model),
+                                        isActiveMember = bot.botId in activeMemberBotIds,
                                     )
                                 }
+                        },
+                        activeMemberBotIds = activeMemberBotIds,
+                        onReplyToBot = if (canMutate && room.canSendMessage) {
+                            { botId, botName ->
+                                onReplyToBot(botId, botName)
+                                runCatching { composerFocusRequester.requestFocus() }
+                            }
+                        } else {
+                            null
                         },
                     )
                 }
@@ -502,10 +544,14 @@ fun RoomThreadScreen(
                 isCompleted = room.isCompleted,
                 hasPendingAskOwner = hasPendingAskOwner,
                 selectedSendMode = state.selectedSendMode,
+                replyTarget = state.replyTarget,
+                workspaceLabel = room.workspaceLabel,
+                focusRequester = composerFocusRequester,
                 deepDrillEnabled = state.deepDrill,
-                participants = memberBots,
+                participants = activeMemberBots,
                 onEdit = onEditInput,
                 onSelectSendMode = onSelectSendMode,
+                onSelectReplyTarget = onSelectReplyTarget,
                 onToggleDeepDrill = onToggleDeepDrill,
                 onAddAttachment = onAddAttachment,
                 onRemoveAttachment = onRemoveAttachment,
@@ -538,6 +584,7 @@ internal data class RoomParticipantInfo(
     val avatarSeed: String,
     val characterState: BotCharacterState,
     val providerModelBadge: String?,
+    val isActiveMember: Boolean = true,
 )
 
 internal fun buildRoomProgressWorkingCard(
@@ -751,6 +798,7 @@ private fun RoomCommitHandoffCard(
         else -> "데스크톱 확인이 필요합니다"
     }
     val detailLines = buildList {
+        execution.afRunId?.takeIf { it.isNotBlank() }?.let { add("실행 ID: $it") }
         prefill?.projectName?.takeIf { it.isNotBlank() }?.let { add("대상 프로젝트: $it") }
         prefill?.branchName?.takeIf { it.isNotBlank() }?.let { add("제안 브랜치: $it") }
         prefill?.name?.takeIf { it.isNotBlank() }?.let { add("프로젝트 이름: $it") }
@@ -958,6 +1006,8 @@ private fun RoomOwnerCardView(
 private fun RoomMessageRow(
     message: RoomMessage,
     participant: RoomParticipantInfo?,
+    activeMemberBotIds: Set<String> = emptySet(),
+    onReplyToBot: ((botId: String, botName: String) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     when {
@@ -1054,6 +1104,9 @@ private fun RoomMessageRow(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            message.durationBadgeKo?.let { durationLabel ->
+                                MonoTag(durationLabel)
+                            }
                             if (badge != null) {
                                 MonoTag(badge)
                             }
@@ -1065,8 +1118,24 @@ private fun RoomMessageRow(
                             }
                         }
                     }
-                    if (message.content.isNotBlank()) {
-                        CopyTextButton(text = message.content)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (message.content.isNotBlank()) {
+                            CopyTextButton(text = message.content)
+                        }
+                        val replyBotId = message.senderBotId?.trim()?.takeIf { it.isNotEmpty() }
+                        val canQuickReply = message.senderRole.equals("assistant", ignoreCase = true) &&
+                            replyBotId != null &&
+                            replyBotId in activeMemberBotIds &&
+                            onReplyToBot != null
+                        if (canQuickReply) {
+                            RoomQuickReplyButton(
+                                botName = senderName,
+                                onClick = { onReplyToBot(replyBotId, senderName) },
+                            )
+                        }
                     }
                 }
                 if (message.content.isNotBlank()) {
@@ -1096,6 +1165,226 @@ private fun RoomMessageRow(
 }
 
 @Composable
+private fun RoomQuickReplyButton(
+    botName: String,
+    onClick: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val chipShape = RoundedCornerShape(AgentFlowRadius.sm)
+    Box(
+        modifier = Modifier
+            .sizeIn(minWidth = 44.dp, minHeight = 44.dp)
+            .clip(chipShape)
+            .clickable(
+                role = Role.Button,
+                onClickLabel = "$botName 에게 답장",
+                onClick = onClick,
+            )
+            .semantics { contentDescription = "이 봇에게 답장" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .background(tokens.s2, chipShape)
+                .border(1.dp, tokens.line, chipShape)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = "↩",
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.fg2,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+@Composable
+private fun RoomReplyTargetPicker(
+    replyTarget: RoomReplyTarget,
+    participants: List<RoomParticipantInfo>,
+    enabled: Boolean,
+    onSelect: (RoomReplyTarget) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
+    var expanded by remember { mutableStateOf(false) }
+    val isTargeted = replyTarget !is RoomReplyTarget.Auto
+
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .heightIn(min = 44.dp)
+                .clip(pillShape)
+                .then(
+                    if (enabled) {
+                        Modifier.clickable(
+                            role = Role.Button,
+                            onClickLabel = "답장 대상 선택",
+                            onClick = { expanded = true },
+                        )
+                    } else {
+                        Modifier
+                    },
+                ),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Row(
+                modifier = Modifier
+                    .heightIn(min = 34.dp)
+                    .clip(pillShape)
+                    .background(if (isTargeted) tokens.s3 else tokens.sunk, pillShape)
+                    .border(
+                        width = 1.dp,
+                        color = when {
+                            !enabled -> tokens.line
+                            isTargeted -> tokens.running.copy(alpha = 0.55f)
+                            else -> tokens.line2
+                        },
+                        shape = pillShape,
+                    )
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = replyTarget.chipLabelKo,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = when {
+                        !enabled -> tokens.fg4
+                        isTargeted -> tokens.fg
+                        else -> tokens.fg2
+                    },
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Icon(
+                    imageVector = DsIcons.ChevronDown,
+                    contentDescription = null,
+                    tint = if (enabled) tokens.fg3 else tokens.fg4,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = tokens.s2,
+            shape = RoundedCornerShape(AgentFlowRadius.lg),
+            border = BorderStroke(1.dp, tokens.line2),
+        ) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "자동",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                trailingIcon = if (replyTarget is RoomReplyTarget.Auto) {
+                    {
+                        Icon(
+                            imageVector = DsIcons.Check,
+                            contentDescription = "선택됨",
+                            tint = tokens.running,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                } else {
+                    null
+                },
+                onClick = {
+                    onSelect(RoomReplyTarget.Auto)
+                    expanded = false
+                },
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "모든 봇",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = tokens.fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                trailingIcon = if (replyTarget is RoomReplyTarget.All) {
+                    {
+                        Icon(
+                            imageVector = DsIcons.Check,
+                            contentDescription = "선택됨",
+                            tint = tokens.running,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                } else {
+                    null
+                },
+                onClick = {
+                    onSelect(RoomReplyTarget.All)
+                    expanded = false
+                },
+            )
+            participants.forEach { member ->
+                val selected = (replyTarget as? RoomReplyTarget.Bot)?.botId == member.botId
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            text = member.displayName,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    trailingIcon = if (selected) {
+                        {
+                            Icon(
+                                imageVector = DsIcons.Check,
+                                contentDescription = "선택됨",
+                                tint = tokens.running,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    } else {
+                        null
+                    },
+                    onClick = {
+                        onSelect(RoomReplyTarget.Bot(botId = member.botId, botName = member.displayName))
+                        expanded = false
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RoomWorkspaceFooter(
+    workspaceLabel: String,
+) {
+    val tokens = AgentFlowTokens.colors
+    Text(
+        text = "📁 $workspaceLabel",
+        style = MaterialTheme.typography.labelSmall,
+        color = tokens.fg3,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp),
+    )
+}
+
+@Composable
 private fun RoomComposerBar(
     roomKey: String,
     input: String,
@@ -1106,10 +1395,14 @@ private fun RoomComposerBar(
     isCompleted: Boolean,
     hasPendingAskOwner: Boolean,
     selectedSendMode: RoomSendMode,
+    replyTarget: RoomReplyTarget,
+    workspaceLabel: String?,
+    focusRequester: FocusRequester,
     deepDrillEnabled: Boolean = false,
     participants: List<RoomParticipantInfo>,
     onEdit: (String) -> Unit,
     onSelectSendMode: (RoomSendMode) -> Unit,
+    onSelectReplyTarget: (RoomReplyTarget) -> Unit,
     onToggleDeepDrill: () -> Unit = {},
     onAddAttachment: (ChatAttachmentDraft) -> Unit,
     onRemoveAttachment: (String) -> Unit,
@@ -1179,6 +1472,7 @@ private fun RoomComposerBar(
                 )
             }
         }
+        val cleanWorkspaceLabel = workspaceLabel?.trim()?.takeIf { it.isNotEmpty() }
         UnifiedChatComposer(
             value = input,
             placeholder = when {
@@ -1186,7 +1480,7 @@ private fun RoomComposerBar(
                 isRunning && selectedSendMode == RoomSendMode.STEER -> "진행 중인 대화에 방향 추가 (@봇 멘션)"
                 isRunning -> "멈추고 새 지시 보내기 (@봇 멘션)"
                 isCompleted -> "후속 메시지를 보내 이어가기 (@봇 멘션)"
-                else -> "그룹에 메시지 보내기 (@봇 멘션)"
+                else -> "그룹에 메시지 보내기, @로 봇 멘션"
             },
             canSend = canSend,
             isSending = isSending,
@@ -1196,6 +1490,19 @@ private fun RoomComposerBar(
             showModelPicker = false,
             attachments = attachments,
             onRemoveAttachment = onRemoveAttachment,
+            focusRequester = focusRequester,
+            leadingActionSlot = {
+                RoomReplyTargetPicker(
+                    replyTarget = replyTarget,
+                    participants = participants,
+                    enabled = !isSending,
+                    onSelect = onSelectReplyTarget,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            },
+            footerSlot = cleanWorkspaceLabel?.let { label ->
+                { RoomWorkspaceFooter(workspaceLabel = label) }
+            },
         )
         if (showAttachmentSheet) {
             ChatAttachmentSheet(

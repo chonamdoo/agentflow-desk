@@ -5,7 +5,9 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.RoomCardActionKind
 import com.agentflow.mobile.core.model.RoomCardCommitResult
 import com.agentflow.mobile.core.model.RoomCardRemoteSettledException
+import com.agentflow.mobile.core.model.RoomMessagesPage
 import com.agentflow.mobile.core.model.RoomOwnerCardStatus
+import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSendMode
 import com.agentflow.mobile.core.model.RoomSendResult
 import com.agentflow.mobile.core.model.RoomSummary
@@ -13,6 +15,7 @@ import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.CommitRoomCardRequestDto
 import com.agentflow.mobile.core.network.dto.CreateRoomRequestDto
 import com.agentflow.mobile.core.network.dto.PatchRoomRequestDto
+import com.agentflow.mobile.core.network.dto.RoomReplyTargetDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
 import kotlinx.serialization.json.JsonObject
@@ -78,6 +81,28 @@ class RoomRepositoryImpl @Inject constructor(
             )
         }
         DeskMappers.decodeRoomPayload(body)
+    }
+
+    override suspend fun listRoomMessagesPage(
+        roomId: String,
+        beforeSeq: String?,
+        limit: Int,
+    ): Result<RoomMessagesPage> = runCatching {
+        requireConnectedHost()
+        val response = api.getRoomMessagesPage(
+            roomId = roomId,
+            limit = limit.coerceIn(1, 100),
+            beforeSeq = beforeSeq?.trim()?.takeIf { it.isNotEmpty() },
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (!response.isSuccessful || body == null) {
+            val err = parseApiError(response.errorBody()?.string())
+            throw IllegalStateException(
+                mapRoomError(response.code(), err?.code, err?.message, "이전 메시지를 불러오지 못했습니다"),
+            )
+        }
+        DeskMappers.mapRoomMessagesPage(body, roomId)
     }
 
     override suspend fun createRoom(
@@ -182,6 +207,17 @@ class RoomRepositoryImpl @Inject constructor(
         sendMode: RoomSendMode?,
         resume: Boolean,
         deepDrill: Boolean?,
+    ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq, attachments, sendMode, resume, deepDrill, null)
+
+    override suspend fun sendMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        sendMode: RoomSendMode?,
+        resume: Boolean,
+        deepDrill: Boolean?,
+        replyTarget: RoomReplyTarget?,
     ): Result<RoomSendResult> = runCatching {
         requireMutableScope()
         val cleanContent = content.trim()
@@ -195,6 +231,7 @@ class RoomRepositoryImpl @Inject constructor(
                     dataBase64 = it.dataBase64,
                 )
             }
+        val replyTargetDto = toReplyTargetDto(replyTarget)
         val response = api.sendRoomMessage(
             roomId = roomId,
             request = SendRoomMessageRequestDto(
@@ -204,6 +241,7 @@ class RoomRepositoryImpl @Inject constructor(
                 sendMode = sendMode?.wire,
                 resume = if (resume) true else null,
                 deepDrill = deepDrill,
+                replyTarget = replyTargetDto,
             ),
         )
         if (response.code() == 401) throw UnauthorizedSessionException()
@@ -294,14 +332,26 @@ class RoomRepositoryImpl @Inject constructor(
             )
         }
         DeskMappers.decodeRoomCardCommitResult(body)
-            ?: RoomCardCommitResult(
-                room = getRoom(roomId).getOrThrow(),
-                execution = DeskMappers.decodeRoomCardCommitExecution(body),
-            )
+            ?: DeskMappers.decodeRoomCardCommitExecution(body).let { execution ->
+                RoomCardCommitResult(
+                    room = getRoom(roomId).getOrThrow(),
+                    execution = execution,
+                    delegated = execution?.delegated,
+                    afRunId = execution?.afRunId,
+                )
+            }
     }
 
     override fun observeRealtimeEvents(): Flow<DeskRealtimeEvent> =
         realtimeRepository.observeEvents()
+
+    private fun toReplyTargetDto(target: RoomReplyTarget?): RoomReplyTargetDto? = when (target) {
+        null, RoomReplyTarget.Auto -> null
+        RoomReplyTarget.All -> RoomReplyTargetDto(mode = "all")
+        is RoomReplyTarget.Bot -> target.botId.trim().takeIf { it.isNotEmpty() }?.let {
+            RoomReplyTargetDto(mode = "bot", botId = it)
+        }
+    }
 
     private fun requireConnectedHost() {
         if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()

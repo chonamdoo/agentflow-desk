@@ -606,7 +606,7 @@ describe("WorkingCard", () => {
     expect(transcriptEl.textContent).not.toContain("guard-hook");
   });
 
-  it("hides internal orchestration MCP calls in WorkGroup and Transcript, keeps WorkingCard <=3 deduplicated steps without inline Stop", () => {
+  it("hides internal orchestration MCP calls in WorkGroup and Transcript, keeps WorkingCard <=3 deduplicated steps with inline Stop wired", async () => {
     const mcpPmCall = {
       id: "mcp-1",
       kind: "tool_call" as const,
@@ -708,6 +708,7 @@ describe("WorkingCard", () => {
       expect(step.detail ?? "").not.toContain("git status --short");
     }
 
+    const interrupt = vi.fn(async () => undefined);
     renderWithClient(
       <TimelineRowView
         row={{ key: "working:t-orch", type: "working", turn }}
@@ -715,9 +716,12 @@ describe("WorkingCard", () => {
         transcript={transcript}
         threadId="th-orch"
       />,
+      { ...createMockClient(), interrupt },
     );
     const card = screen.getByTestId("working-turn-t-orch");
-    expect(within(card).queryByRole("button", { name: "멈추기" })).toBeNull();
+    const stopBtn = within(card).getByRole("button", { name: "멈추기" });
+    fireEvent.click(stopBtn);
+    await waitFor(() => expect(interrupt).toHaveBeenCalledWith("s-orch"));
 
     const { container: transcriptEl } = renderWithClient(
       <Transcript transcript={transcript} threadId="th-orch" sessionId="s-orch" />,

@@ -82,3 +82,7 @@ harness = false
 [[test]]
 name = "project_header_layout"
 harness = false
+
+[[test]]
+name = "room_composer_layout"
+harness = false

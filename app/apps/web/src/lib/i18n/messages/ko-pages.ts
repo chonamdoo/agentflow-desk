@@ -138,6 +138,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "newSession.title": "새 작업 시작",
   "newSession.descRepoRoot":
     "작업을 설명해 주세요. git 저장소가 아니므로 워크트리 없이 프로젝트 폴더에서 직접 작업합니다. 메시지를 보내기 전까지는 생성되지 않습니다.",
+  "newSession.descProjectFolder":
+    "작업을 설명해 주세요. 에이전트가 프로젝트 폴더에서 직접 작업합니다. 메시지를 보내기 전까지는 생성되지 않습니다.",
   "newSession.descWorktree":
     "작업을 설명해 주세요. 에이전트가 전용 워크트리와 브랜치에서 작업합니다. 메시지를 보내기 전까지는 생성되지 않습니다.",
   "newSession.projectFolder": "프로젝트 폴더",

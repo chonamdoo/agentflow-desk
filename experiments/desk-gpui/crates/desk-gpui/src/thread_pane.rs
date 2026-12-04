@@ -9,6 +9,7 @@ use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,22 +18,22 @@ use desk_protocol::{
     ResumableSessionEntry, SendMessageModelSelection, SessionWorkItem, StartSessionRequest,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent,
-    SharedString, Styled,
-    StyledText, TextAlign, TextRun, UTF16Selection, Window, WrappedLine, actions, anchored,
-    deferred, div, list, prelude::*, px, rgb, rgba, size,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
+    ElementId, ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, Hitbox, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollHandle, ScrollWheelEvent,
+    SharedString, Styled, StyledText, TextAlign, TextRun, UTF16Selection, Window, WrappedLine,
+    actions, anchored, deferred, div, list, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::{
-    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, CursorBlink,
-    add_composer_attachments, build_composer_text_runs,
-    clamp_composer_scroll, compute_wrapped_caret,
-    estimate_wrapped_rows, paint_wrapped_selection, remove_composer_attachment,
-    render_attach_button, render_attachment_chips,
+    COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState, CursorBlink,
+    add_composer_attachments, add_composer_clipboard_images, build_composer_text_runs,
+    clamp_composer_scroll, cleanup_clipboard_temp_attachment, cleanup_clipboard_temp_attachments,
+    clipboard_item_images, compute_wrapped_caret, estimate_wrapped_rows, hit_test_wrapped_lines,
+    paint_wrapped_selection, remove_composer_attachment, render_attach_button,
+    render_attachment_chips, visual_vertical_move_utf8,
 };
 use crate::genui_view::{
     GenUiCallbacks, GenUiChoiceHandler, GenUiRenderContext, GenUiToggleHandler,
@@ -70,10 +71,10 @@ use crate::ui_components::{
     render_user_message_bubble, render_user_message_with_mentions,
 };
 use crate::working_card::{
-    WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData, WorkingDetails,
-    WorkingFileEntry, WorkingHeaderKind, WorkingStage, WorkingStep, WorkingStepKind,
-    WorkingVisualState, default_failed_note, default_late_note, default_stopped_note,
-    format_done_summary, render_working_card,
+    WORKING_LATE_THRESHOLD_MS, WorkingActionHandler, WorkingCardCallbacks, WorkingCardData,
+    WorkingDetails, WorkingFileEntry, WorkingHeaderKind, WorkingStage, WorkingStep,
+    WorkingStepKind, WorkingVisualState, default_failed_note, default_late_note,
+    default_stopped_note, format_done_summary, render_working_card,
 };
 
 pub const THREAD_READING_MAX_WIDTH_PX: f32 = 780.0;
@@ -88,6 +89,7 @@ actions!(
     [
         ComposerPaste,
         ThreadCopySelection,
+        ThreadCutSelection,
         ThreadSelectAll,
         ThreadFindInChat
     ]
@@ -1475,6 +1477,8 @@ pub struct ThreadPane {
     unread_message_id: Option<String>,
     composer_bounds: Option<Bounds<Pixels>>,
     composer_caret_pos: Option<Point<Pixels>>,
+    composer_lines: Rc<Vec<WrappedLine>>,
+    composer_drag: ComposerDragState,
     composer_scroll_y: Pixels,
     composer_content_height: Pixels,
     composer_viewport_height: Pixels,
@@ -1518,6 +1522,9 @@ pub struct ThreadPane {
     working_last_prompt: Option<gpui::SharedString>,
     working_last_attachments: Vec<ComposerAttachment>,
     working_progress: ThreadTurnProgressTracker,
+    pub(crate) awaiting_turn_confirmation: bool,
+    pub(crate) working_was_active: bool,
+    pub(crate) pending_stop_after_send: bool,
     working_tick_gen: u64,
     working_tick_task: Option<gpui::Task<()>>,
     submitted_a2ui_labels: HashMap<String, String>,
@@ -1612,6 +1619,8 @@ impl ThreadPane {
             unread_message_id: None,
             composer_bounds: None,
             composer_caret_pos: None,
+            composer_lines: Rc::new(Vec::new()),
+            composer_drag: ComposerDragState::default(),
             composer_scroll_y: px(0.0),
             composer_content_height: px(THREAD_COMPOSER_LINE_HEIGHT_PX),
             composer_viewport_height: px(THREAD_COMPOSER_MIN_HEIGHT_PX),
@@ -1652,6 +1661,9 @@ impl ThreadPane {
             working_last_prompt: None,
             working_last_attachments: Vec::new(),
             working_progress: ThreadTurnProgressTracker::default(),
+            awaiting_turn_confirmation: false,
+            working_was_active: false,
+            pending_stop_after_send: false,
             working_tick_gen: 0,
             working_tick_task: None,
             submitted_a2ui_labels: HashMap::new(),
@@ -2340,6 +2352,7 @@ impl ThreadPane {
     fn select_chat(&mut self, chat: Chat) {
         let next = self.send_server.as_ref().map(|server| Origin { server: server.clone(), chat });
         if next == self.outbox.active { return; }
+        self.composer_drag.end_drag();
         self.expanded_send_files = None;
         if self.outbox.active.is_none() {
             self.outbox.active = next;
@@ -2618,6 +2631,7 @@ impl ThreadPane {
     }
 
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
+        self.composer_drag.end_drag();
         let chat = self.outbox.fresh_chat();
         self.select_chat(chat);
         self.draft_project = (self.capture_start)().project_id;
@@ -2647,6 +2661,19 @@ impl ThreadPane {
         self.last_a2ui_submit = None;
         self.a2ui_toggle_overrides.clear();
         self.reset_working_tracking();
+    }
+
+    pub fn set_composer_prefill(&mut self, text: &str, cx: &mut Context<Self>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.search_focused = false;
+        self.composer.clear();
+        self.composer.replace_text_in_range(None, trimmed);
+        self.composer_scroll_y = px(0.0);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
     }
 
     fn submit_a2ui_reply(&mut self, text: String, cx: &mut Context<Self>) {
@@ -2690,8 +2717,12 @@ impl ThreadPane {
         self.working_stopped_by_user = false;
         self.working_last_user_item_id = None;
         self.working_last_prompt = None;
+        cleanup_clipboard_temp_attachments(&self.working_last_attachments);
         self.working_last_attachments.clear();
         self.working_progress.reset();
+        self.awaiting_turn_confirmation = false;
+        self.working_was_active = false;
+        self.pending_stop_after_send = false;
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
         self.working_tick_task = None;
     }
@@ -2729,24 +2760,53 @@ impl ThreadPane {
     }
 
     fn is_turn_active(&self) -> bool {
-        self.sending() || can_interrupt_session(&self.session_status)
+        self.sending()
+            || self.awaiting_turn_confirmation
+            || can_interrupt_session(&self.session_status)
     }
 
     fn can_stop_composer_turn(&self) -> bool {
-        is_composer_turn_stoppable(self.controls_ready(), &self.session_status, self.sending())
+        is_composer_turn_stoppable(
+            self.controls_ready(),
+            &self.session_status,
+            self.sending() || self.awaiting_turn_confirmation,
+        )
+    }
+
+    fn sync_working_timer_state(&mut self, now: Instant) -> bool {
+        let is_active = self.is_turn_active();
+        let was_active = self.working_was_active;
+        self.working_was_active = is_active;
+        if is_active {
+            if !was_active {
+                self.working_started_at = Some(now);
+                self.working_last_activity_at = Some(now);
+                self.working_progress.begin_turn();
+            } else {
+                if self.working_started_at.is_none() {
+                    self.working_started_at = Some(now);
+                }
+                if self.working_last_activity_at.is_none() {
+                    self.working_last_activity_at = Some(now);
+                }
+            }
+            self.working_final_elapsed_ms = None;
+            self.working_stopped_by_user = false;
+        } else {
+            self.working_progress.finish_turn();
+            if let Some(started) = self.working_started_at
+                && self.working_final_elapsed_ms.is_none()
+            {
+                let elapsed = now.saturating_duration_since(started).as_millis();
+                self.working_final_elapsed_ms = Some(elapsed.min(u64::MAX as u128) as u64);
+            }
+        }
+        is_active
     }
 
     pub fn sync_working_timer(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if self.is_turn_active() {
-            if self.working_started_at.is_none() {
-                self.working_started_at = Some(now);
-            }
-            if self.working_last_activity_at.is_none() {
-                self.working_last_activity_at = Some(now);
-            }
-            self.working_final_elapsed_ms = None;
-            self.working_stopped_by_user = false;
+        if self.sync_working_timer_state(now) {
             if self.working_tick_task.is_some() {
                 return;
             }
@@ -2773,18 +2833,9 @@ impl ThreadPane {
                 }
             });
             self.working_tick_task = Some(task);
-        } else {
-            self.working_progress.finish_turn();
-            if let Some(started) = self.working_started_at
-                && self.working_final_elapsed_ms.is_none()
-            {
-                let elapsed = now.saturating_duration_since(started).as_millis();
-                self.working_final_elapsed_ms = Some(elapsed.min(u64::MAX as u128) as u64);
-            }
-            if self.working_tick_task.is_some() {
-                self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
-                self.working_tick_task = None;
-            }
+        } else if self.working_tick_task.is_some() {
+            self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
+            self.working_tick_task = None;
         }
     }
 
@@ -2792,7 +2843,7 @@ impl ThreadPane {
         let mut card = build_thread_working_card_data(
             self.session_id.as_deref().unwrap_or("draft"),
             &self.session_status,
-            self.sending(),
+            self.sending() || self.awaiting_turn_confirmation,
             &self.items,
             self.error_message.as_deref(),
             self.working_started_at,
@@ -2815,16 +2866,25 @@ impl ThreadPane {
             let elapsed = Instant::now().saturating_duration_since(started).as_millis();
             self.working_final_elapsed_ms = Some(elapsed.min(u64::MAX as u128) as u64);
         }
+        let was_sending = self.sending();
+        let was_active = self.is_turn_active();
         self.working_stopped_by_user = true;
+        self.working_was_active = false;
+        self.awaiting_turn_confirmation = false;
         self.working_progress.finish_turn();
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
         self.working_tick_task = None;
-        self.trigger_stop_or_interrupt();
+        if was_sending && !can_interrupt_session(&self.session_status) {
+            self.pending_stop_after_send = true;
+        }
+        self.trigger_stop_or_interrupt(was_active);
         cx.notify();
     }
 
-    fn trigger_stop_or_interrupt(&self) {
-        if self.controls_ready() && can_interrupt_session(&self.session_status) {
+    fn trigger_stop_or_interrupt(&self, force_interrupt_if_active: bool) {
+        if self.controls_ready()
+            && (can_interrupt_session(&self.session_status) || force_interrupt_if_active)
+        {
             (self.on_interrupt)();
         } else if self.controls_ready() && can_stop_session(&self.session_status) {
             (self.on_stop_session)();
@@ -2850,6 +2910,7 @@ impl ThreadPane {
         self.working_last_user_item_id = Some(item_id);
         if !echoes_local {
             self.working_last_prompt = (!trimmed.is_empty()).then(|| gpui::SharedString::new(trimmed));
+            cleanup_clipboard_temp_attachments(&self.working_last_attachments);
             self.working_last_attachments.clear();
         }
     }
@@ -2934,7 +2995,23 @@ impl ThreadPane {
         let offscreen_draft = (!failed).then(|| self.outbox.entries.get(&id)).flatten()
             .filter(|entry| matches!(entry.intent.origin.chat, Chat::New(_)) && self.outbox.active.as_ref() != Some(&entry.intent.origin))
             .map(|entry| entry.intent.origin.clone());
+        let completed_files = (!failed)
+            .then(|| self.outbox.entries.get(&id).map(|entry| entry.intent.content.files.clone()))
+            .flatten()
+            .unwrap_or_default();
         let active = self.outbox.finish(id, result.err());
+        if !failed && !completed_files.is_empty() {
+            for att in &completed_files {
+                let still_referenced = self
+                    .working_last_attachments
+                    .iter()
+                    .chain(self.pending_attachments.iter())
+                    .any(|kept| kept.path == att.path);
+                if !still_referenced {
+                    cleanup_clipboard_temp_attachment(&att.path);
+                }
+            }
+        }
         if let Some(origin) = offscreen_draft
             && !self.outbox.entries.values().any(|entry| entry.intent.origin == origin)
             && self.saved_inputs.get(&origin).is_some_and(|saved| saved.composer.text().is_empty() && saved.files.is_empty())
@@ -2949,6 +3026,13 @@ impl ThreadPane {
                 {
                     self.submitted_a2ui_labels.remove(&block);
                 }
+            } else if self.pending_stop_after_send {
+                self.pending_stop_after_send = false;
+                self.awaiting_turn_confirmation = false;
+                self.working_stopped_by_user = true;
+                self.trigger_stop_or_interrupt(true);
+            } else {
+                self.awaiting_turn_confirmation = !can_interrupt_session(&self.session_status);
             }
             self.sync_working_timer(cx);
         }
@@ -3061,6 +3145,7 @@ impl ThreadPane {
                 self.working_last_prompt = Some(gpui::SharedString::new(trimmed));
             }
         }
+        self.awaiting_turn_confirmation = false;
         let now = Instant::now();
         if self.is_turn_active() {
             if self.working_started_at.is_none() {
@@ -3274,6 +3359,76 @@ impl ThreadPane {
         }
     }
 
+    fn on_cut_selection(
+        &mut self,
+        _: &ThreadCutSelection,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.text_selection.borrow().has_selection() {
+            return;
+        }
+        let in_search = self.search_open && self.search_focused;
+        if let Some(cut) = self.active_composer_mut().cut_selected() {
+            cx.write_to_clipboard(ClipboardItem::new_string(cut));
+            if in_search {
+                self.sync_search_list();
+            } else {
+                self.reset_mention_nav();
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn composer_text_origin(&self) -> Option<Point<Pixels>> {
+        let bounds = self.composer_bounds?;
+        Some(gpui::point(
+            bounds.left() + px(THREAD_COMPOSER_PAD_X_PX),
+            bounds.top() + px(THREAD_COMPOSER_PAD_Y_PX) - self.composer_scroll_y,
+        ))
+    }
+
+    fn composer_hit_test_utf8(&self, position: Point<Pixels>) -> usize {
+        let Some(origin) = self.composer_text_origin() else {
+            return self.composer.text().len();
+        };
+        hit_test_wrapped_lines(
+            self.composer.text(),
+            &self.composer_lines,
+            origin.x,
+            origin.y,
+            px(THREAD_COMPOSER_LINE_HEIGHT_PX),
+            position,
+        )
+    }
+
+    fn move_composer_vertical(&mut self, delta_rows: i32, select: bool) {
+        if let Some(origin) = self.composer_text_origin()
+            && let Some(target) = visual_vertical_move_utf8(
+                self.composer.text(),
+                self.composer.cursor_utf8(),
+                &self.composer_lines,
+                origin.x,
+                origin.y,
+                px(THREAD_COMPOSER_LINE_HEIGHT_PX),
+                delta_rows,
+            )
+        {
+            if select {
+                self.composer.extend_selection_utf8(target);
+            } else {
+                self.composer.set_cursor_utf8(target);
+            }
+            return;
+        }
+        if delta_rows < 0 {
+            self.composer.move_up_with_select(select);
+        } else {
+            self.composer.move_down_with_select(select);
+        }
+    }
+
     fn on_select_all(&mut self, _: &ThreadSelectAll, _window: &mut Window, cx: &mut Context<Self>) {
         self.active_composer_mut().select_all();
         cx.notify();
@@ -3325,7 +3480,12 @@ impl ThreadPane {
     pub(crate) fn retry_session_prompt(&mut self, connection: u64, session: &str, prompt: String, cx: &mut Context<Self>) -> bool {
         if self.send_connection() != Some(connection) { return false; }
         let Some(server) = self.send_server.clone() else { return false; };
-        let Some(intent) = self.outbox.capture_retry(server, session, prompt, None) else { return false; };
+        let files = if self.session_id.as_deref() == Some(session) {
+            self.working_last_attachments.clone()
+        } else {
+            Vec::new()
+        };
+        let Some(intent) = self.outbox.capture_retry(server, session, prompt, files, None) else { return false; };
         if self.outbox.active.as_ref() == Some(&intent.origin) {
             self.dispatch_send(intent, cx);
         } else {
@@ -3341,10 +3501,19 @@ impl ThreadPane {
         self.working_last_activity_at = Some(now);
         self.working_final_elapsed_ms = None;
         self.working_stopped_by_user = false;
+        self.pending_stop_after_send = false;
         self.working_details_expanded = false;
         self.working_last_user_item_id = None;
         self.working_last_prompt = (!intent.content.text.is_empty()).then(|| intent.content.text.clone());
-        self.working_last_attachments = intent.content.files.clone();
+        let prev_working_attachments =
+            std::mem::replace(&mut self.working_last_attachments, intent.content.files.clone());
+        for old in &prev_working_attachments {
+            if !self.working_last_attachments.iter().any(|cur| cur.path == old.path)
+                && !self.pending_attachments.iter().any(|cur| cur.path == old.path)
+            {
+                cleanup_clipboard_temp_attachment(&old.path);
+            }
+        }
         self.working_progress.begin_turn();
         self.sync_working_timer(cx);
         self.snap_to_bottom();
@@ -3418,6 +3587,34 @@ impl ThreadPane {
             {
                 self.open_attachment_picker(cx);
                 cx.stop_propagation();
+            } else if !in_search && !ks.modifiers.alt && !self.composer.is_composing() {
+                match ks.key.as_str() {
+                    "left" => {
+                        self.composer.move_line_start_with_select(ks.modifiers.shift);
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "right" => {
+                        self.composer.move_line_end_with_select(ks.modifiers.shift);
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "up" => {
+                        self.composer.move_home_with_select(ks.modifiers.shift);
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "down" => {
+                        self.composer.move_end_with_select(ks.modifiers.shift);
+                        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -3605,7 +3802,7 @@ impl ThreadPane {
                 if self.composer.is_composing() {
                     return;
                 }
-                self.composer.move_left();
+                self.composer.move_left_with_select(ks.modifiers.shift);
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -3614,7 +3811,25 @@ impl ThreadPane {
                 if self.composer.is_composing() {
                     return;
                 }
-                self.composer.move_right();
+                self.composer.move_right_with_select(ks.modifiers.shift);
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "up" => {
+                if self.composer.is_composing() {
+                    return;
+                }
+                self.move_composer_vertical(-1, ks.modifiers.shift);
+                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            "down" => {
+                if self.composer.is_composing() {
+                    return;
+                }
+                self.move_composer_vertical(1, ks.modifiers.shift);
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -3623,7 +3838,7 @@ impl ThreadPane {
                 if self.composer.is_composing() {
                     return;
                 }
-                self.composer.move_home();
+                self.composer.move_home_with_select(ks.modifiers.shift);
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -3632,7 +3847,7 @@ impl ThreadPane {
                 if self.composer.is_composing() {
                     return;
                 }
-                self.composer.move_end();
+                self.composer.move_end_with_select(ks.modifiers.shift);
                 CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -3642,16 +3857,34 @@ impl ThreadPane {
     }
 
     fn on_paste(&mut self, _: &ComposerPaste, _window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            if self.search_open && self.search_focused {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if self.search_open && self.search_focused {
+            if let Some(text) = item.text() {
                 self.search_composer
                     .replace_text_in_range(None, &text.replace('\n', " "));
                 self.sync_search_list();
-            } else {
-                self.composer.replace_text_in_range(None, &text);
-                self.reset_mention_nav();
-                CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                cx.notify();
             }
+            return;
+        }
+        let images = clipboard_item_images(&item);
+        if !images.is_empty() {
+            let (added, errors) =
+                add_composer_clipboard_images(&mut self.pending_attachments, &images);
+            if !errors.is_empty() {
+                self.error_message = Some(errors.join(" · "));
+            } else if added > 0 {
+                self.error_message = None;
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(text) = item.text() {
+            self.composer.replace_text_in_range(None, &text);
+            self.reset_mention_nav();
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
     }
@@ -3691,9 +3924,10 @@ impl EntityInputHandler for ThreadPane {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        let comp = self.active_composer();
         Some(UTF16Selection {
-            range: self.active_composer().selected_text_range_utf16(),
-            reversed: false,
+            range: comp.selected_text_range_utf16(),
+            reversed: comp.is_selection_reversed(),
         })
     }
 
@@ -3778,16 +4012,21 @@ impl EntityInputHandler for ThreadPane {
 
     fn character_index_for_point(
         &mut self,
-        _point: Point<Pixels>,
+        point: Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        if self.search_open && self.search_focused {
+            return None;
+        }
+        let utf8 = self.composer_hit_test_utf8(point);
+        Some(self.composer.utf8_to_utf16_offset(utf8))
     }
 }
 
 struct ThreadComposerPrepaint {
-    lines: Vec<WrappedLine>,
+    lines: Rc<Vec<WrappedLine>>,
+    hitbox: Hitbox,
     wrap_width: Pixels,
     caret_pos: Point<Pixels>,
     scroll_y: Pixels,
@@ -3799,6 +4038,7 @@ struct ComposerInputHook {
     text: String,
     placeholder: SharedString,
     selected: Range<usize>,
+    cursor_utf8: usize,
     marked: Option<Range<usize>>,
     focused: bool,
     caret_visible: bool,
@@ -3940,7 +4180,7 @@ impl gpui::Element for ComposerInputHook {
         let viewport_height = (viewport_bottom - viewport_top).max(line_height);
         let origin = gpui::point(bounds.left() + px(THREAD_COMPOSER_PAD_X_PX), viewport_top);
         let raw_caret =
-            compute_wrapped_caret(&self.text, self.selected.end, &lines, origin, line_height);
+            compute_wrapped_caret(&self.text, self.cursor_utf8, &lines, origin, line_height);
         let scroll_y = clamp_composer_scroll(
             raw_caret.y,
             content_height,
@@ -3950,17 +4190,21 @@ impl gpui::Element for ComposerInputHook {
             self.scroll_y,
         );
         let caret_pos = gpui::point(raw_caret.x, raw_caret.y - scroll_y);
+        let shared_lines = Rc::new(lines);
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         self.pane.update(cx, |pane, _| {
             pane.composer_bounds = Some(bounds);
             pane.composer_caret_pos = Some(caret_pos);
+            pane.composer_lines = Rc::clone(&shared_lines);
             pane.composer_scroll_y = scroll_y;
             pane.composer_content_height = content_height;
             pane.composer_viewport_height = viewport_height;
         });
 
         ThreadComposerPrepaint {
-            lines,
+            lines: shared_lines,
+            hitbox,
             wrap_width,
             caret_pos,
             scroll_y,
@@ -3983,6 +4227,69 @@ impl gpui::Element for ComposerInputHook {
             ElementInputHandler::new(bounds, self.pane.clone()),
             cx,
         );
+        window.set_cursor_style(CursorStyle::IBeam, &prepaint.hitbox);
+
+        let pane_down = self.pane.clone();
+        let hitbox_down = prepaint.hitbox.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !hitbox_down.is_hovered(window)
+            {
+                return;
+            }
+            pane_down.update(cx, |pane, cx| {
+                pane.context_menu = None;
+                pane.model_picker.close();
+                pane.search_focused = false;
+                pane.text_selection.borrow_mut().clear();
+                let offset = pane.composer_hit_test_utf8(event.position);
+                pane.composer_drag.begin_click(
+                    &mut pane.composer,
+                    offset,
+                    event.click_count,
+                    event.modifiers.shift,
+                );
+                CursorBlink::touch(pane, |v| &mut v.cursor_blink, cx);
+                pane.focus_handle.focus(window);
+                cx.notify();
+            });
+            cx.stop_propagation();
+        });
+
+        let pane_move = self.pane.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Bubble || !pane_move.read(cx).composer_drag.active {
+                return;
+            }
+            pane_move.update(cx, |pane, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    if pane.composer_drag.end_drag() {
+                        cx.notify();
+                    }
+                    return;
+                }
+                let offset = pane.composer_hit_test_utf8(event.position);
+                if pane.composer_drag.update_drag(&mut pane.composer, offset) {
+                    cx.notify();
+                }
+            });
+        });
+
+        let pane_up = self.pane.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !pane_up.read(cx).composer_drag.active
+            {
+                return;
+            }
+            pane_up.update(cx, |pane, cx| {
+                if pane.composer_drag.end_drag() {
+                    cx.notify();
+                }
+            });
+        });
 
         let line_height = px(THREAD_COMPOSER_LINE_HEIGHT_PX);
         let content_bounds = Bounds::new(
@@ -3992,6 +4299,9 @@ impl gpui::Element for ComposerInputHook {
                 (bounds.size.height - px(4.0)).max(px(0.0)),
             ),
         );
+        let show_selection = (self.focused || self.pane.read(cx).composer_drag.active)
+            && !self.text.is_empty()
+            && self.selected.start < self.selected.end;
         window.with_content_mask(
             Some(gpui::ContentMask {
                 bounds: content_bounds,
@@ -3999,8 +4309,7 @@ impl gpui::Element for ComposerInputHook {
             |window| {
                 let origin_x = bounds.left() + px(THREAD_COMPOSER_PAD_X_PX);
                 let start_y = bounds.top() + px(THREAD_COMPOSER_PAD_Y_PX) - prepaint.scroll_y;
-                if self.focused && !self.text.is_empty() && self.selected.start < self.selected.end
-                {
+                if show_selection {
                     paint_wrapped_selection(
                         &self.text,
                         &self.selected,
@@ -4014,7 +4323,7 @@ impl gpui::Element for ComposerInputHook {
                     );
                 }
                 let mut y = start_y;
-                for line in &prepaint.lines {
+                for line in prepaint.lines.iter() {
                     let line_origin = gpui::point(origin_x, y);
                     let _ = line.paint_background(
                         line_origin,
@@ -4027,7 +4336,7 @@ impl gpui::Element for ComposerInputHook {
                     let _ = line.paint(line_origin, line_height, TextAlign::Left, None, window, cx);
                     y += line.size(line_height).height;
                 }
-                if self.caret_visible {
+                if self.caret_visible && self.selected.is_empty() {
                     window.paint_quad(gpui::fill(
                         Bounds::new(
                             gpui::point(prepaint.caret_pos.x, prepaint.caret_pos.y + px(2.0)),
@@ -4650,6 +4959,7 @@ impl Render for ThreadPane {
             .tab_group()
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_copy_selection))
+            .on_action(cx.listener(Self::on_cut_selection))
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_find_in_chat))
             .on_key_down(cx.listener(Self::on_key_down))
@@ -5064,7 +5374,8 @@ impl Render for ThreadPane {
                         workspace_root,
                     };
                     let evidence_row = ((item.role_kind == ThreadRoleKind::Assistant
-                        && item.meta.as_deref() != Some("작성 중…"))
+                        && item.meta.as_deref() != Some("작성 중…")
+                        && item.file_evidence.is_some())
                         || (item.role_kind == ThreadRoleKind::Error && item.file_evidence.is_some())).then(|| {
                         let pane = pane_entity.read(cx);
                         let id = item.id.clone();
@@ -5148,10 +5459,18 @@ impl Render for ThreadPane {
 
         let mut root = root.child(body);
         if let Some(working_card) = self.build_working_card_data(Instant::now()) {
+            let pane_stop = cx.entity().clone();
             let pane_retry = cx.entity().clone();
             let pane_toggle = cx.entity().clone();
+            let on_stop: Option<WorkingActionHandler> = self.can_stop_composer_turn().then(|| {
+                Arc::new(move |cx: &mut App| {
+                    pane_stop.update(cx, |this, cx| {
+                        this.stop_active_working_turn(cx);
+                    });
+                }) as WorkingActionHandler
+            });
             let callbacks = WorkingCardCallbacks {
-                on_stop: None,
+                on_stop,
                 on_retry: Some(Arc::new(move |cx| {
                     pane_retry.update(cx, |this, cx| {
                         this.retry_last_working_prompt(cx);
@@ -5383,6 +5702,7 @@ impl Render for ThreadPane {
                             "메시지 또는 작업을 입력하세요…".into()
                         },
                         selected: self.composer.selected_range(),
+                        cursor_utf8: self.composer.cursor_utf8(),
                         marked: self.composer.marked_range(),
                         focused: composer_focused,
                         caret_visible: composer_caret_visible,
@@ -6508,9 +6828,12 @@ fn render_assistant_message(
                 } else {
                     code
                 };
+                let block_id = md_ctx.next_block_id();
                 let code_lines = div()
+                    .id(("thread-code-scroll", block_id))
                     .w_full()
                     .min_w_0()
+                    .overflow_x_scroll()
                     .px_3p5()
                     .py_3()
                     .font_family(crate::theme::MONO_FONT_FAMILY)
@@ -6518,7 +6841,7 @@ fn render_assistant_message(
                     .line_height(px(19.5))
                     .text_color(rgb(palette.fg2))
                     .child(SelectableText::new(
-                        md_ctx.next_block_id(),
+                        block_id,
                         StyledText::new(display_code),
                         selection.clone(),
                         focus_handle.clone(),
@@ -7523,7 +7846,7 @@ impl ThreadTurnProgressTracker {
         turn_id: &str,
         label: &str,
         _phase: Option<&str>,
-        _heartbeat: bool,
+        heartbeat: bool,
         working_last_activity_at: &mut Option<Instant>,
         now: Instant,
     ) -> bool {
@@ -7535,14 +7858,16 @@ impl ThreadTurnProgressTracker {
             if self.finished_turn_ids.contains(turn_key) {
                 return false;
             }
-            if let Some(active) = self.active_turn_id.as_deref()
-                && active != turn_key
+            if let Some(prev_turn_id) = self.active_turn_id.as_deref()
+                && prev_turn_id != turn_key
             {
-                return false;
+                self.finished_turn_ids.insert(prev_turn_id.to_string());
             }
             self.active_turn_id = Some(turn_key.to_string());
         }
-        *working_last_activity_at = Some(now);
+        if !heartbeat {
+            *working_last_activity_at = Some(now);
+        }
         let trimmed_label = label.trim();
         if !trimmed_label.is_empty() {
             self.phase_label = Some(trimmed_label.to_string());
@@ -8722,7 +9047,7 @@ mod tests {
             "turn-1",
             "도구 결과 분석 중…",
             Some("thinking"),
-            true,
+            false,
             &mut last_activity,
             at_25s,
         ));
@@ -9324,5 +9649,164 @@ mod tests {
         let cleared_retry = outbox.retry_with_model(retried.id, None, None).unwrap();
         assert!(cleared_retry.content.model_selection.is_none());
         assert_eq!(cleared_retry.content.files.len(), 1);
+    }
+
+    #[test]
+    fn heartbeat_only_progress_does_not_mask_late_stall_and_handoff_turn_advances() {
+        let base = Instant::now();
+        let mut tracker = ThreadTurnProgressTracker::default();
+        let mut last_activity = Some(base);
+
+        let at_10s = base + Duration::from_secs(10);
+        assert!(tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-1",
+            "turn-1",
+            "UI 디자인 응답 생성 중…",
+            Some("thinking"),
+            true,
+            &mut last_activity,
+            at_10s,
+        ));
+        assert_eq!(last_activity, Some(base));
+        assert_eq!(
+            tracker.phase_label.as_deref(),
+            Some("UI 디자인 응답 생성 중…")
+        );
+
+        let at_25s = base + Duration::from_secs(25);
+        assert!(tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-1",
+            "turn-1",
+            "UI 디자인 응답 생성 중…",
+            Some("thinking"),
+            true,
+            &mut last_activity,
+            at_25s,
+        ));
+        assert_eq!(last_activity, Some(base));
+
+        let late_card = build_thread_working_card_data(
+            "sess-1",
+            "running",
+            false,
+            &[],
+            None,
+            Some(base),
+            last_activity,
+            None,
+            false,
+            false,
+            at_25s,
+        )
+        .expect("late card");
+        assert_eq!(late_card.visual_state, WorkingVisualState::Late);
+        assert_eq!(late_card.header_status_label(), "응답이 늦습니다");
+
+        let at_28s = base + Duration::from_secs(28);
+        assert!(tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-1",
+            "turn-2",
+            "후속 에이전트 검토 중…",
+            Some("thinking"),
+            false,
+            &mut last_activity,
+            at_28s,
+        ));
+        assert_eq!(tracker.active_turn_id.as_deref(), Some("turn-2"));
+        assert_eq!(last_activity, Some(at_28s));
+        assert_eq!(
+            tracker.phase_label.as_deref(),
+            Some("후속 에이전트 검토 중…")
+        );
+
+        assert!(!tracker.apply_progress(
+            Some("sess-1"),
+            true,
+            "sess-1",
+            "turn-1",
+            "오래된 턴 이벤트",
+            Some("thinking"),
+            false,
+            &mut last_activity,
+            at_28s + Duration::from_secs(1),
+        ));
+        assert_eq!(tracker.active_turn_id.as_deref(), Some("turn-2"));
+    }
+
+    #[test]
+    fn finish_send_confirmation_window_keeps_turn_active_until_thread_loaded_confirms_status() {
+        let base = Instant::now();
+        let mut tracker = ThreadTurnProgressTracker::default();
+        let mut last_activity = Some(base);
+
+        let awaiting_confirmation_after_ok = !can_interrupt_session("idle");
+        assert!(awaiting_confirmation_after_ok);
+
+        let active_during_send = true;
+        assert!(tracker.apply_progress(
+            Some("sess-1"),
+            active_during_send,
+            "sess-1",
+            "turn-1",
+            "응답 생성 중…",
+            Some("thinking"),
+            false,
+            &mut last_activity,
+            base + Duration::from_secs(1),
+        ));
+
+        let active_after_finish_send_ok = awaiting_confirmation_after_ok || can_interrupt_session("idle");
+        assert!(active_after_finish_send_ok);
+        assert!(!tracker.finished_turn_ids.contains("turn-1"));
+
+        let at_2s = base + Duration::from_secs(2);
+        assert!(tracker.apply_progress(
+            Some("sess-1"),
+            active_after_finish_send_ok,
+            "sess-1",
+            "turn-1",
+            "파일 읽는 중…",
+            Some("tool"),
+            false,
+            &mut last_activity,
+            at_2s,
+        ));
+        assert_eq!(tracker.phase_label.as_deref(), Some("파일 읽는 중…"));
+
+        let card_during_gap = build_thread_working_card_data(
+            "sess-1",
+            "idle",
+            awaiting_confirmation_after_ok,
+            &[],
+            None,
+            Some(base),
+            last_activity,
+            None,
+            false,
+            false,
+            at_2s,
+        )
+        .expect("working card remains active during confirmation gap");
+        assert_eq!(card_during_gap.visual_state, WorkingVisualState::Active);
+
+        tracker.finish_turn();
+        assert!(tracker.finished_turn_ids.contains("turn-1"));
+        assert!(!tracker.apply_progress(
+            Some("sess-1"),
+            false,
+            "sess-1",
+            "turn-1",
+            "종료 후 지연 이벤트",
+            Some("thinking"),
+            true,
+            &mut last_activity,
+            base + Duration::from_secs(3),
+        ));
     }
 }
