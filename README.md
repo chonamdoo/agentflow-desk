@@ -75,9 +75,9 @@ Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-des
 > **지원 환경**: macOS 14.0 (Sonoma) 이상, Apple Silicon Mac (M1 이상). Intel Mac은 지원하지 않습니다.
 
 1. [Releases (`v0.7.12`)](https://github.com/chonamdoo/agentflow/releases/tag/v0.7.12)에서 `AgentFlow-0.7.12-apple-silicon.dmg`를 내려받아 `AgentFlow.app`을 `응용 프로그램(Applications)` 폴더로 복사합니다.
-2. Ad-hoc 서명 프리뷰 빌드이므로 처음 실행할 때 Gatekeeper 경고가 나타나면 아래 명령을 터미널에서 한 번 실행한 뒤 앱을 엽니다.
+2. Apple 공증이 없는 Ad-hoc 서명 프리뷰 빌드이므로, 다른 Mac에서 처음 실행할 때 Gatekeeper 경고나 "손상되었기 때문에 열 수 없습니다" 안내가 나타나면 아래 명령을 터미널에서 한 번 실행한 뒤 앱을 엽니다.
    ```sh
-   xattr -dr com.apple.quarantine /Applications/AgentFlow.app
+   xattr -cr /Applications/AgentFlow.app
    ```
 3. 앱을 열고 AI 제공자 계정을 연결한 뒤, 프로젝트를 추가하거나 `그룹 대화 +`에서 기본 팀 파이프라인 5종 중 하나를 선택해 첫 작업을 시작합니다.
 
@@ -173,7 +173,7 @@ shasum -a 256 -c AgentFlow-0.7.12-apple-silicon.dmg.sha256
 
 ```sh
 shasum -a 256 AgentFlow-0.7.12-apple-silicon.dmg
-# 338ac995900d09941e2f445c71c1b6ac33fbb9a63cf2cb741cfe9bf938ad1de8  AgentFlow-0.7.12-apple-silicon.dmg
+# fbedb63cddda16689fa3f236a3355dc5b37034d71b8e3b848b5d8a4828d57b2b  AgentFlow-0.7.12-apple-silicon.dmg
 ```
 
 업데이트할 때는 새 DMG의 `AgentFlow.app`으로 `응용 프로그램` 폴더의 앱을 덮어쓰면 됩니다. 로컬 데이터와 설정(`~/.agentflow-desk`)은 그대로 유지됩니다.
