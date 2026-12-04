@@ -368,6 +368,8 @@ pub struct UsageSessionSummary {
     pub session_id: String,
     pub totals: TokenCountsSummary,
     pub turns: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_turn_context_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

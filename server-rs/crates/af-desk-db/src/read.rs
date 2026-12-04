@@ -1610,9 +1610,11 @@ impl DeskDb {
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
+            let mut latest_turn_context_tokens: Option<u64> = None;
             let mut stmt = conn.prepare(
-                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens
-                 FROM usage_ledger WHERE session_id = ?1",
+                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0)
+                 FROM usage_ledger WHERE session_id = ?1
+                 ORDER BY updated_at DESC, ts DESC, rowid DESC",
             )?;
             let rows = stmt.query_map([session_id], |r| {
                 Ok((
@@ -1627,10 +1629,12 @@ impl DeskDb {
                     r.get::<_, String>(8)?,
                     r.get::<_, i64>(9)?,
                     r.get::<_, i64>(10)?,
+                    r.get::<_, i64>(11)?,
                 ))
             })?;
             for row in rows {
-                let (provider, model, inp, outp, cr, cw, reas, cost, ts, cw5m, cw1h) = row?;
+                let (provider, model, inp, outp, cr, cw, reas, cost, ts, cw5m, cw1h, last_ctx) =
+                    row?;
                 if range.has_bounds() {
                     let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
                         continue;
@@ -1638,6 +1642,9 @@ impl DeskDb {
                     if !range.contains(dt_utc) {
                         continue;
                     }
+                }
+                if latest_turn_context_tokens.is_none() && last_ctx > 0 {
+                    latest_turn_context_tokens = Some(last_ctx as u64);
                 }
                 let inp = uncached_ledger_input(&provider, inp, cw);
                 let cost_val = resolve_turn_cost_usd(
@@ -1674,6 +1681,7 @@ impl DeskDb {
                 session_id: session_id.to_string(),
                 totals,
                 turns,
+                latest_turn_context_tokens,
             })
         })
     }
@@ -3216,5 +3224,123 @@ mod tests {
         let proj = db.usage_project("p-think").expect("project usage");
         assert_eq!(proj.totals.total_tokens, 1_090);
         assert!((proj.totals.cost_usd - 0.0026875).abs() < 1e-9);
+    }
+
+    #[test]
+    fn usage_session_populates_latest_turn_context_tokens_without_cumulative_fallback() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-ctx".to_string(),
+            turn_id: "t-1".to_string(),
+            thread_id: "th-1".to_string(),
+            project_id: None,
+            provider: "claude".to_string(),
+            account_id: None,
+            model: "claude-sonnet-5-5".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 10_000,
+            output_tokens: 1_000,
+            cache_read_tokens: 75_000,
+            cache_write_tokens: 5_000,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T10:00:00Z".to_string()),
+            last_context_tokens: Some(90_000),
+            ..Default::default()
+        })
+        .expect("insert turn 1");
+
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-ctx".to_string(),
+            turn_id: "t-2".to_string(),
+            thread_id: "th-1".to_string(),
+            project_id: None,
+            provider: "codex".to_string(),
+            account_id: None,
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 20_000,
+            output_tokens: 2_000,
+            cache_read_tokens: 145_000,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T10:05:00Z".to_string()),
+            last_context_tokens: Some(165_000),
+            ..Default::default()
+        })
+        .expect("insert turn 2");
+
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-ctx".to_string(),
+            turn_id: "t-3".to_string(),
+            thread_id: "th-1".to_string(),
+            project_id: None,
+            provider: "agy".to_string(),
+            account_id: None,
+            model: "gemini-4-neon".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 400_000,
+            output_tokens: 5_000,
+            cache_read_tokens: 1_600_000,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T10:10:00Z".to_string()),
+            last_context_tokens: None,
+            ..Default::default()
+        })
+        .expect("insert turn 3 without context");
+
+        let with_ctx = db.usage_session("s-ctx").expect("session with context");
+        assert_eq!(with_ctx.turns, 3);
+        assert_eq!(with_ctx.latest_turn_context_tokens, Some(165_000));
+        let with_ctx_json = serde_json::to_value(&with_ctx).expect("serialize");
+        assert_eq!(with_ctx_json["latestTurnContextTokens"], 165_000);
+
+        let out_of_range = db
+            .usage_session_in_range("s-ctx", Some("2026-12-01"), Some("2026-12-01"), 0)
+            .expect("empty date range");
+        assert_eq!(out_of_range.turns, 0);
+        assert_eq!(out_of_range.latest_turn_context_tokens, None);
+
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-legacy-zero".to_string(),
+            turn_id: "t-1".to_string(),
+            thread_id: "th-2".to_string(),
+            project_id: None,
+            provider: "agy".to_string(),
+            account_id: None,
+            model: "gemini-4-neon".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            automation_id: None,
+            input_tokens: 500_000,
+            output_tokens: 10_000,
+            cache_read_tokens: 1_500_000,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            reported_cost_usd: None,
+            ts: Some("2026-11-30T11:00:00Z".to_string()),
+            last_context_tokens: None,
+            ..Default::default()
+        })
+        .expect("insert legacy zero-context row");
+
+        let without_ctx = db
+            .usage_session("s-legacy-zero")
+            .expect("session without context");
+        assert_eq!(without_ctx.turns, 1);
+        assert_eq!(without_ctx.totals.total_tokens, 2_010_000);
+        assert_eq!(without_ctx.latest_turn_context_tokens, None);
+        let without_ctx_json = serde_json::to_value(&without_ctx).expect("serialize");
+        assert!(without_ctx_json.get("latestTurnContextTokens").is_none());
     }
 }

@@ -414,48 +414,8 @@ fn apply_account_search_action(
     }
 }
 
-fn prompt_context_token_sum(totals: &desk_protocol::TokenCountsSummary) -> u64 {
-    let prompt_side = totals
-        .input_tokens
-        .max(0)
-        .saturating_add(totals.cache_read_tokens.max(0))
-        .saturating_add(totals.cache_write_tokens.max(0)) as u64;
-    if prompt_side > 0 {
-        prompt_side
-    } else {
-        totals.total_tokens.max(0) as u64
-    }
-}
-
-fn estimate_latest_turn_context_tokens(
-    prev: Option<&UsageSessionSummary>,
-    prev_latest: Option<u64>,
-    current: &UsageSessionSummary,
-) -> Option<u64> {
-    if let Some(explicit) = current.latest_turn_context_tokens {
-        return Some(explicit);
-    }
-    let cur_turns = current.turns.max(current.totals.turns).max(0) as u64;
-    let cur_sum = prompt_context_token_sum(&current.totals);
-    if cur_sum == 0 {
-        return None;
-    }
-    if let Some(prev) = prev {
-        let prev_turns = prev.turns.max(prev.totals.turns).max(0) as u64;
-        let prev_sum = prompt_context_token_sum(&prev.totals);
-        if cur_turns > prev_turns && cur_sum >= prev_sum {
-            let delta_turns = cur_turns - prev_turns;
-            let delta_sum = cur_sum - prev_sum;
-            return Some(delta_sum / delta_turns);
-        }
-        if cur_turns == prev_turns
-            && cur_sum == prev_sum
-            && let Some(kept) = prev_latest
-        {
-            return Some(kept);
-        }
-    }
-    Some(cur_sum / cur_turns.max(1))
+fn estimate_latest_turn_context_tokens(current: &UsageSessionSummary) -> Option<u64> {
+    current.latest_turn_context_tokens.filter(|&tokens| tokens > 0)
 }
 
 #[derive(Debug, Default)]
@@ -485,11 +445,7 @@ impl BoundedSessionUsageCache {
     }
 
     fn insert(&mut self, session_id: String, summary: UsageSessionSummary) {
-        let estimated = estimate_latest_turn_context_tokens(
-            self.entries.get(&session_id),
-            self.latest_turn_context.get(&session_id).copied(),
-            &summary,
-        );
+        let estimated = estimate_latest_turn_context_tokens(&summary);
         self.order.retain(|id| id != &session_id);
         self.order.push_back(session_id.clone());
         if let Some(tokens) = estimated {
@@ -17251,6 +17207,30 @@ mod tests {
 
         let mut ctx_cache = BoundedSessionUsageCache::new(8);
         ctx_cache.insert(
+            "missing-context-large-cumulative".to_string(),
+            UsageSessionSummary {
+                session_id: "missing-context-large-cumulative".to_string(),
+                totals: TokenCountsSummary {
+                    input_tokens: 400_000,
+                    cache_read_tokens: 1_600_000,
+                    output_tokens: 40_000,
+                    total_tokens: 2_040_000,
+                    turns: 1,
+                    ..Default::default()
+                },
+                turns: 1,
+                latest_turn_context_tokens: None,
+            },
+        );
+        let missing_ctx = ctx_cache.latest_context_tokens("missing-context-large-cumulative");
+        assert_eq!(missing_ctx, None);
+        assert!(!thread_pane::should_show_compact_suggestion(
+            false,
+            missing_ctx,
+            false
+        ));
+
+        ctx_cache.insert(
             "ten-short-turns".to_string(),
             UsageSessionSummary {
                 session_id: "ten-short-turns".to_string(),
@@ -17263,7 +17243,7 @@ mod tests {
                     ..Default::default()
                 },
                 turns: 10,
-                latest_turn_context_tokens: None,
+                latest_turn_context_tokens: Some(30_000),
             },
         );
         let ten_turn_ctx = ctx_cache.latest_context_tokens("ten-short-turns");
@@ -17287,7 +17267,7 @@ mod tests {
                     ..Default::default()
                 },
                 turns: 1,
-                latest_turn_context_tokens: None,
+                latest_turn_context_tokens: Some(165_000),
             },
         );
         let single_turn_ctx = ctx_cache.latest_context_tokens("single-large-turn");
@@ -17314,11 +17294,11 @@ mod tests {
                 latest_turn_context_tokens: None,
             },
         );
-        let jumped_turn_ctx = ctx_cache.latest_context_tokens("ten-short-turns");
-        assert_eq!(jumped_turn_ctx, Some(160_000));
-        assert!(thread_pane::should_show_compact_suggestion(
+        let omitted_after_update = ctx_cache.latest_context_tokens("ten-short-turns");
+        assert_eq!(omitted_after_update, None);
+        assert!(!thread_pane::should_show_compact_suggestion(
             false,
-            jumped_turn_ctx,
+            omitted_after_update,
             false
         ));
 
@@ -17328,6 +17308,40 @@ mod tests {
         }
         cap_qa_verdicts_cache(&mut verdicts);
         assert!(verdicts.len() <= MAX_QA_VERDICTS_CACHE_ENTRIES);
+    }
+
+    #[test]
+    fn estimate_latest_turn_context_tokens_returns_none_without_server_context() {
+        let legacy_or_agy = UsageSessionSummary {
+            session_id: "s-agy".to_string(),
+            totals: TokenCountsSummary {
+                input_tokens: 500_000,
+                cache_read_tokens: 1_500_000,
+                cache_write_tokens: 100_000,
+                output_tokens: 20_000,
+                total_tokens: 2_120_000,
+                turns: 1,
+                ..Default::default()
+            },
+            turns: 1,
+            latest_turn_context_tokens: None,
+        };
+        assert_eq!(estimate_latest_turn_context_tokens(&legacy_or_agy), None);
+
+        let zero_context = UsageSessionSummary {
+            latest_turn_context_tokens: Some(0),
+            ..legacy_or_agy.clone()
+        };
+        assert_eq!(estimate_latest_turn_context_tokens(&zero_context), None);
+
+        let explicit_context = UsageSessionSummary {
+            latest_turn_context_tokens: Some(182_000),
+            ..legacy_or_agy
+        };
+        assert_eq!(
+            estimate_latest_turn_context_tokens(&explicit_context),
+            Some(182_000)
+        );
     }
 
     #[test]

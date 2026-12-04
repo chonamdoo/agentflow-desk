@@ -6770,13 +6770,20 @@ pub fn format_context_tokens_korean(tokens: u64) -> String {
     }
 }
 
+pub fn format_idle_compact_suggestion_body(context_tokens: u64) -> String {
+    let token_badge = format_context_tokens_korean(context_tokens);
+    format!(
+        "현재 컨텍스트 {token_badge}입니다. 응답 품질을 유지하려면 새 작업을 열어 깔끔하게 시작할 수 있습니다."
+    )
+}
+
 pub fn render_idle_compact_suggestion_card(
     context_tokens: u64,
     palette: ThemePalette,
     on_new_task: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let token_badge = format_context_tokens_korean(context_tokens);
+    let body_text = format_idle_compact_suggestion_body(context_tokens);
     div()
         .w_full()
         .rounded(px(radius::MD))
@@ -6808,9 +6815,7 @@ pub fn render_idle_compact_suggestion_card(
                     div()
                         .text_size(px(11.0))
                         .text_color(rgb(palette.fg3))
-                        .child(format!(
-                            "현재 누적 {token_badge}입니다. 응답 품질을 유지하려면 새 작업을 열어 깔끔하게 시작할 수 있습니다."
-                        )),
+                        .child(body_text),
                 ),
         )
         .child(
@@ -8201,6 +8206,10 @@ mod tests {
         assert_eq!(format_context_tokens_korean(850), "850 토큰");
         assert_eq!(format_context_tokens_korean(150_000), "150K 토큰");
         assert_eq!(format_context_tokens_korean(1_250_000), "1.2M 토큰");
+        assert_eq!(
+            format_idle_compact_suggestion_body(185_000),
+            "현재 컨텍스트 185K 토큰입니다. 응답 품질을 유지하려면 새 작업을 열어 깔끔하게 시작할 수 있습니다."
+        );
 
         let mut dismissed = std::collections::VecDeque::new();
         record_dismissed_compact_session(&mut dismissed, "sess-a".to_string());

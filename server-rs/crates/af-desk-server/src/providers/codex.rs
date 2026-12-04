@@ -643,11 +643,66 @@ fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) {
     snapshot.reasoning_tokens = reasoning;
 }
 
-fn extract_codex_token_count_usage(val: &Value) -> Option<(&Value, bool)> {
-    let is_token_count = val.get("type").and_then(Value::as_str) == Some("token_count")
+fn is_codex_token_count_event(val: &Value) -> bool {
+    val.get("type").and_then(Value::as_str) == Some("token_count")
         || val.pointer("/payload/type").and_then(Value::as_str) == Some("token_count")
-        || val.pointer("/msg/type").and_then(Value::as_str) == Some("token_count");
-    if !is_token_count {
+        || val.pointer("/msg/type").and_then(Value::as_str) == Some("token_count")
+}
+
+fn extract_codex_last_token_usage(val: &Value) -> Option<&Value> {
+    if !is_codex_token_count_event(val) {
+        return None;
+    }
+    val.pointer("/payload/info/last_token_usage")
+        .or_else(|| val.pointer("/info/last_token_usage"))
+        .or_else(|| val.pointer("/msg/info/last_token_usage"))
+        .filter(|u| u.is_object())
+}
+
+fn codex_context_tokens_from_last_usage(usage: &Value) -> Option<i64> {
+    let raw_input = json_i64(usage, &["input_tokens", "inputTokens"])
+        .unwrap_or(0)
+        .max(0);
+    let cached = json_i64(
+        usage,
+        &[
+            "cached_input_tokens",
+            "cachedInputTokens",
+            "cache_read_input_tokens",
+            "cache_read_tokens",
+        ],
+    )
+    .unwrap_or(0)
+    .max(0);
+    let cache_write = json_i64(
+        usage,
+        &[
+            "cache_write_input_tokens",
+            "cacheWriteInputTokens",
+            "cache_write_tokens",
+        ],
+    )
+    .unwrap_or(0)
+    .max(0);
+    let step_context = raw_input.max(cached.saturating_add(cache_write));
+    (step_context > 0).then_some(step_context)
+}
+
+fn apply_codex_last_context_usage(usage: &Value, snapshot: &mut CliUsageSnapshot) {
+    let Some(step_context) = codex_context_tokens_from_last_usage(usage) else {
+        return;
+    };
+    let metrics = snapshot.cache_metrics_mut();
+    metrics.last_context_tokens = Some(step_context);
+    metrics.peak_context_tokens = Some(
+        metrics
+            .peak_context_tokens
+            .map_or(step_context, |prev| prev.max(step_context)),
+    );
+}
+
+fn extract_codex_token_count_usage(val: &Value) -> Option<(&Value, bool)> {
+    if !is_codex_token_count_event(val) {
         return None;
     }
     if let Some(u) = val
@@ -658,12 +713,7 @@ fn extract_codex_token_count_usage(val: &Value) -> Option<(&Value, bool)> {
     {
         return Some((u, true));
     }
-    if let Some(u) = val
-        .pointer("/payload/info/last_token_usage")
-        .or_else(|| val.pointer("/info/last_token_usage"))
-        .or_else(|| val.pointer("/msg/info/last_token_usage"))
-        .filter(|u| u.is_object())
-    {
+    if let Some(u) = extract_codex_last_token_usage(val) {
         return Some((u, false));
     }
     val.get("usage")
@@ -701,6 +751,9 @@ pub(crate) fn ingest_codex_value(
         apply_codex_usage_object(usage, snapshot);
         snapshot.is_cumulative = true;
         return;
+    }
+    if let Some(last_usage) = extract_codex_last_token_usage(val) {
+        apply_codex_last_context_usage(last_usage, snapshot);
     }
     if !*saw_turn_completed && let Some((usage, is_cum)) = extract_codex_token_count_usage(val) {
         apply_codex_usage_object(usage, snapshot);
@@ -895,5 +948,146 @@ async fn discover_codex_models(
             format!("{err}: {stderr}")
         }),
         Err(_) => Err("Timed out discovering codex models".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn ingest_codex_extracts_last_context_alongside_total_token_usage() {
+        let mut snap = CliUsageSnapshot::default();
+        let mut saw_completed = false;
+
+        let step1 = json!({
+            "type": "token_count",
+            "info": {
+                "total_token_usage": {
+                    "input_tokens": 120_000,
+                    "cached_input_tokens": 80_000,
+                    "output_tokens": 1_200,
+                    "reasoning_output_tokens": 200
+                },
+                "last_token_usage": {
+                    "input_tokens": 64_000,
+                    "cached_input_tokens": 40_000,
+                    "output_tokens": 700
+                }
+            }
+        });
+        ingest_codex_value(&step1, &mut snap, &mut saw_completed);
+        assert!(snap.is_cumulative);
+        assert_eq!(snap.input_tokens, 40_000);
+        assert_eq!(snap.cache_read_tokens, 80_000);
+        assert_eq!(snap.output_tokens, 1_200);
+        assert_eq!(snap.reasoning_tokens, 200);
+        assert_eq!(snap.last_context_tokens(), Some(64_000));
+        assert_eq!(snap.peak_context_tokens(), Some(64_000));
+
+        let step2 = json!({
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 310_000,
+                        "cached_input_tokens": 240_000,
+                        "output_tokens": 2_500
+                    },
+                    "last_token_usage": {
+                        "input_tokens": 190_000,
+                        "cached_input_tokens": 160_000,
+                        "output_tokens": 1_300
+                    }
+                }
+            }
+        });
+        ingest_codex_value(&step2, &mut snap, &mut saw_completed);
+        assert_eq!(snap.input_tokens, 70_000);
+        assert_eq!(snap.cache_read_tokens, 240_000);
+        assert_eq!(snap.last_context_tokens(), Some(190_000));
+        assert_eq!(snap.peak_context_tokens(), Some(190_000));
+
+        let step3 = json!({
+            "msg": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 365_000,
+                        "cached_input_tokens": 280_000,
+                        "output_tokens": 3_000
+                    },
+                    "last_token_usage": {
+                        "input_tokens": 55_000,
+                        "cached_input_tokens": 40_000,
+                        "output_tokens": 500
+                    }
+                }
+            }
+        });
+        ingest_codex_value(&step3, &mut snap, &mut saw_completed);
+        assert_eq!(snap.last_context_tokens(), Some(55_000));
+        assert_eq!(snap.peak_context_tokens(), Some(190_000));
+
+        let completed = json!({
+            "type": "turn.completed",
+            "usage": {
+                "input_tokens": 370_000,
+                "cached_input_tokens": 282_000,
+                "output_tokens": 3_100
+            }
+        });
+        ingest_codex_value(&completed, &mut snap, &mut saw_completed);
+        assert!(saw_completed);
+        assert!(snap.is_cumulative);
+        assert_eq!(snap.input_tokens, 88_000);
+        assert_eq!(snap.cache_read_tokens, 282_000);
+        assert_eq!(snap.output_tokens, 3_100);
+        assert_eq!(snap.last_context_tokens(), Some(55_000));
+        assert_eq!(snap.peak_context_tokens(), Some(190_000));
+    }
+
+    #[test]
+    fn ingest_codex_does_not_treat_total_token_usage_as_last_context() {
+        let mut snap = CliUsageSnapshot::default();
+        let mut saw_completed = false;
+
+        let total_only = json!({
+            "type": "token_count",
+            "info": {
+                "total_token_usage": {
+                    "input_tokens": 450_000,
+                    "cached_input_tokens": 350_000,
+                    "output_tokens": 4_000
+                }
+            }
+        });
+        ingest_codex_value(&total_only, &mut snap, &mut saw_completed);
+        assert!(snap.is_cumulative);
+        assert_eq!(snap.input_tokens, 100_000);
+        assert_eq!(snap.cache_read_tokens, 350_000);
+        assert_eq!(snap.last_context_tokens(), None);
+        assert_eq!(snap.peak_context_tokens(), None);
+
+        let last_only = json!({
+            "type": "token_count",
+            "info": {
+                "last_token_usage": {
+                    "input_tokens": 42_000,
+                    "cached_input_tokens": 30_000,
+                    "output_tokens": 600
+                }
+            }
+        });
+        let mut last_only_snap = CliUsageSnapshot::default();
+        let mut last_only_done = false;
+        ingest_codex_value(&last_only, &mut last_only_snap, &mut last_only_done);
+        assert!(!last_only_snap.is_cumulative);
+        assert_eq!(last_only_snap.input_tokens, 12_000);
+        assert_eq!(last_only_snap.cache_read_tokens, 30_000);
+        assert_eq!(last_only_snap.last_context_tokens(), Some(42_000));
+        assert_eq!(last_only_snap.peak_context_tokens(), Some(42_000));
     }
 }
