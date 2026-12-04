@@ -93,14 +93,19 @@ export function Segmented<T extends string>({
   options,
   onChange,
   testId,
+  wrap = false,
 }: {
   value: T;
   options: { value: T; label: string; disabled?: boolean; title?: string }[];
   onChange: (v: T) => void;
   testId?: string;
+  wrap?: boolean;
 }) {
   return (
-    <div className="seg" data-testid={testId}>
+    <div
+      className={cn("seg", wrap && "max-w-full flex-wrap gap-0.5 rounded-[var(--r-lg)]")}
+      data-testid={testId}
+    >
       {options.map((o) => (
         <button
           key={o.value}

@@ -2466,11 +2466,15 @@ impl DeskApp {
         let agent_cfg_client_slot = client_slot.clone();
         let agent_cfg_runtime = backend.runtime.clone();
         let agent_cfg_back_tx = backend.ui_tx.clone();
+        let agent_cfg_style_tx = backend.ui_tx.clone();
         let agent_cfg_sync_backend = backend.clone();
         let agent_config_pane = cx.new(|cx| {
             let mut pane = AgentConfigPane::new(cx);
             pane.set_on_back_to_settings(Arc::new(move |_, _| {
                 let _ = agent_cfg_back_tx.try_send(BackendMsg::NavigateSettings);
+            }));
+            pane.set_on_open_response_style_settings(Arc::new(move |_, _| {
+                let _ = agent_cfg_style_tx.try_send(BackendMsg::NavigateSettingsGeneral);
             }));
             pane.set_on_sync_cli(Arc::new(move |project_id| {
                 agent_cfg_sync_backend.sync_agent_config_to_cli(project_id, None);
@@ -4445,6 +4449,35 @@ impl DeskApp {
         }
     }
 
+    fn navigate_to_settings(
+        &mut self,
+        target_tab: Option<crate::settings_pane::SettingsTab>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = target_tab {
+            self.settings_pane.update(cx, |p, cx| {
+                p.active_tab = tab;
+                p.active_field = None;
+                cx.notify();
+            });
+        }
+        self.center_mode = CenterMode::Settings;
+        self.ensure_mcp_marketplace_hydrated(true);
+        self.ensure_connections_hydrated(true);
+        self.backend.refresh_network_status();
+        self.backend.refresh_provider_accounts();
+        self.backend.refresh_usage_limits();
+        self.backend.refresh_factory_settings();
+        self.backend.refresh_self_improvement_settings();
+        self.factory_stop
+            .update(cx, |control, cx| control.refresh(cx));
+        self.backend.refresh_settings_document();
+        self.backend.refresh_computer_status();
+        self.settings_pane.read(cx).refresh_active_tab_data();
+        self.sync_sidebar_selection(cx);
+        cx.notify();
+    }
+
     fn sync_factory_stop(&self, cx: &mut Context<Self>) {
         let connection = self.backend.factory_connection();
         self.factory_stop
@@ -4670,8 +4703,10 @@ impl DeskApp {
             });
             self.bots_pane
                 .update(cx, |pane, cx| pane.set_registry(Default::default(), cx));
-            self.agent_config_pane
-                .update(cx, |pane, _| pane.set_registry(Default::default()));
+            self.agent_config_pane.update(cx, |pane, cx| {
+                pane.set_registry(Default::default());
+                pane.set_response_style(desk_protocol::ResponseStyleSettings::default(), cx);
+            });
             self.global_search_modal
                 .update(cx, |modal, _| modal.set_registry(Default::default()));
             self.reports_pane.update(cx, |pane, cx| {
@@ -5468,21 +5503,10 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::NavigateSettings => {
-                self.center_mode = CenterMode::Settings;
-                self.ensure_mcp_marketplace_hydrated(true);
-                self.ensure_connections_hydrated(true);
-                self.backend.refresh_network_status();
-                self.backend.refresh_provider_accounts();
-                self.backend.refresh_usage_limits();
-                self.backend.refresh_factory_settings();
-                self.backend.refresh_self_improvement_settings();
-                self.factory_stop
-                    .update(cx, |control, cx| control.refresh(cx));
-                self.backend.refresh_settings_document();
-                self.backend.refresh_computer_status();
-                self.settings_pane.read(cx).refresh_active_tab_data();
-                self.sync_sidebar_selection(cx);
-                cx.notify();
+                self.navigate_to_settings(None, cx);
+            }
+            BackendMsg::NavigateSettingsGeneral => {
+                self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::General), cx);
             }
             BackendMsg::NavigateConnections => {
                 self.center_mode = CenterMode::Connections;
@@ -8922,15 +8946,17 @@ impl DeskApp {
                     self.settings_document_connection
                         .store(connection, Ordering::Release);
                     self.setup_state.settings_setup_completed = doc.is_setup_completed();
+                    let response_style = doc.response_style.clone();
                     self.settings_pane.update(cx, |p, cx| {
                         p.apply_settings_document(*doc, cx);
+                    });
+                    self.agent_config_pane.update(cx, |p, cx| {
+                        p.set_response_style(response_style, cx);
                     });
                 }
                 Err(err) => {
                     self.settings_pane.update(cx, |p, cx| {
-                        p.busy = false;
-                        p.notice = Some((err, true));
-                        cx.notify();
+                        p.apply_settings_error(err, cx);
                     });
                 }
             },
@@ -9289,6 +9315,7 @@ impl DeskApp {
                 &snap.runner.providers,
                 &settings_doc.models,
             );
+            let response_style = settings_doc.response_style.clone();
             self.settings_pane.update(cx, |p, cx| {
                 p.sync_from_snapshot(
                     &snap.settings,
@@ -9298,6 +9325,9 @@ impl DeskApp {
                     &snap.server_version,
                     cx,
                 );
+            });
+            self.agent_config_pane.update(cx, |p, cx| {
+                p.set_response_style(response_style, cx);
             });
             self.settings_providers = snap
                 .settings

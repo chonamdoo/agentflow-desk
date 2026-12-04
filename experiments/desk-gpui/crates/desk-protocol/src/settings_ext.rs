@@ -57,6 +57,101 @@ fn default_provider_id() -> String {
     "claude".to_string()
 }
 
+fn default_response_style_preset() -> String {
+    "default".to_string()
+}
+
+fn deserialize_response_style_preset<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    Ok(opt
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_response_style_preset))
+}
+
+pub const MAX_RESPONSE_STYLE_CUSTOM_CHARS: usize = 4000;
+
+pub const RESPONSE_STYLE_PRESETS: &[(&str, &str, &str)] = &[
+    (
+        "default",
+        "쉬운 설명 · 간결체",
+        "기본 · 쉬운 말(ELI5)과 간결한 문장(ASD-STE100)으로 답변합니다.",
+    ),
+    (
+        "concise",
+        "실용 · 핵심형",
+        "결론·근거·다음 행동만 군더더기 없이 짧게 답변합니다.",
+    ),
+    (
+        "friendly",
+        "친근 · 협업형",
+        "부드럽고 협력적인 말투로 맥락과 선택지를 함께 안내합니다.",
+    ),
+    (
+        "custom",
+        "직접 입력",
+        "아래 입력 칸에 적은 말투 규칙을 모든 에이전트에 적용합니다.",
+    ),
+    (
+        "none",
+        "사용 안 함",
+        "별도 말투 지침 없이 모델 기본 말투와 공통 지침만 사용합니다.",
+    ),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponseStyleSettings {
+    #[serde(
+        default = "default_response_style_preset",
+        deserialize_with = "deserialize_response_style_preset"
+    )]
+    pub preset: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub custom_text: String,
+}
+
+impl Default for ResponseStyleSettings {
+    fn default() -> Self {
+        Self {
+            preset: default_response_style_preset(),
+            custom_text: String::new(),
+        }
+    }
+}
+
+impl ResponseStyleSettings {
+    pub fn normalized_preset(&self) -> &'static str {
+        match self.preset.trim().to_ascii_lowercase().as_str() {
+            "concise" => "concise",
+            "friendly" => "friendly",
+            "custom" => "custom",
+            "none" => "none",
+            _ => "default",
+        }
+    }
+
+    pub fn label_ko(&self) -> &'static str {
+        let id = self.normalized_preset();
+        RESPONSE_STYLE_PRESETS
+            .iter()
+            .find(|(preset_id, _, _)| *preset_id == id)
+            .map(|(_, label, _)| *label)
+            .unwrap_or("쉬운 설명 · 간결체")
+    }
+
+    pub fn description_ko(&self) -> &'static str {
+        let id = self.normalized_preset();
+        RESPONSE_STYLE_PRESETS
+            .iter()
+            .find(|(preset_id, _, _)| *preset_id == id)
+            .map(|(_, _, desc)| *desc)
+            .unwrap_or("기본 · 쉬운 말(ELI5)과 간결한 문장(ASD-STE100)으로 답변합니다.")
+    }
+}
+
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
@@ -654,6 +749,12 @@ pub struct SettingsDocument {
     pub image_generation: ImageGenerationSettings,
     #[serde(default)]
     pub voice: VoiceSettings,
+    #[serde(
+        rename = "responseStyle",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub response_style: ResponseStyleSettings,
     #[serde(default)]
     pub setup: SetupSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1598,6 +1699,54 @@ mod tests {
         assert_eq!(full_doc.image_generation.daily_cap, 25);
         assert_eq!(full_doc.voice.dictation.local.model, "small");
         assert!(full_doc.voice.read_aloud.enabled);
+        assert_eq!(full_doc.response_style.preset, "default");
+        assert!(full_doc.response_style.custom_text.is_empty());
+    }
+
+    #[test]
+    fn response_style_settings_roundtrip_and_legacy_defaults() {
+        let legacy = json!({
+            "appearance": { "theme": "dark", "language": "ko" }
+        });
+        let legacy_doc = SettingsDocument::from_snapshot_value(&legacy);
+        assert_eq!(legacy_doc.response_style.preset, "default");
+        assert_eq!(legacy_doc.response_style.custom_text, "");
+        assert_eq!(legacy_doc.response_style.normalized_preset(), "default");
+        assert_eq!(legacy_doc.response_style.label_ko(), "쉬운 설명 · 간결체");
+
+        let null_style = json!({ "responseStyle": null });
+        let null_doc = SettingsDocument::from_snapshot_value(&null_style);
+        assert_eq!(null_doc.response_style, ResponseStyleSettings::default());
+
+        let empty_style = json!({ "responseStyle": {} });
+        let empty_doc = SettingsDocument::from_snapshot_value(&empty_style);
+        assert_eq!(empty_doc.response_style, ResponseStyleSettings::default());
+
+        for (preset, expected_label, _) in RESPONSE_STYLE_PRESETS {
+            let input = json!({
+                "responseStyle": {
+                    "preset": preset,
+                    "customText": "핵심만 먼저 말해 주세요."
+                }
+            });
+            let parsed = SettingsDocument::from_snapshot_value(&input);
+            assert_eq!(parsed.response_style.preset, *preset);
+            assert_eq!(parsed.response_style.normalized_preset(), *preset);
+            assert_eq!(parsed.response_style.label_ko(), *expected_label);
+            assert_eq!(
+                parsed.response_style.custom_text,
+                "핵심만 먼저 말해 주세요."
+            );
+
+            let serialized = serde_json::to_value(&parsed).unwrap();
+            assert_eq!(serialized["responseStyle"]["preset"], *preset);
+            assert_eq!(
+                serialized["responseStyle"]["customText"],
+                "핵심만 먼저 말해 주세요."
+            );
+            let roundtripped: SettingsDocument = serde_json::from_value(serialized).unwrap();
+            assert_eq!(roundtripped.response_style, parsed.response_style);
+        }
     }
 
     #[test]

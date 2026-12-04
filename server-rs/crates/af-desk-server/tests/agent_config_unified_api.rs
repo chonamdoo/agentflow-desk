@@ -8,7 +8,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use af_desk_server::agent_instructions::DEFAULT_AGENTFLOW_INSTRUCTIONS_MD;
+use af_desk_server::agent_instructions::{
+    DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, DEFAULT_RESPONSE_STYLE_PROMPT_MD,
+    wrap_cli_sync_managed_section,
+};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::spawn_server;
 use bytes::Bytes;
@@ -172,7 +175,7 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     assert_eq!(global_files[0]["role"], "primary");
     assert_eq!(global_files[0]["scope"], "user");
     assert_eq!(global_files[0]["exists"], false);
-    assert_eq!(global_files[0]["isDefault"], true);
+    assert_eq!(global_files[0]["isDefault"], false);
     assert!(
         global_files
             .iter()
@@ -189,18 +192,19 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(missing_global["exists"], false);
-    assert_eq!(missing_global["isDefault"], true);
-    assert_eq!(missing_global["content"], DEFAULT_AGENTFLOW_INSTRUCTIONS_MD);
+    assert_eq!(missing_global["isDefault"], false);
+    assert_eq!(missing_global["content"], "");
+    assert_eq!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, "");
     let default_sha = missing_global["sha256"]
         .as_str()
-        .expect("default sha256")
+        .expect("empty sha256")
         .to_string();
-    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("기본 응답 지침"));
-    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("쉬운 설명 (ELI5 원칙)"));
-    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("간결한 문장 (ASD-STE100 원칙)"));
-    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("단일 책임"));
-    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("기본 점검 기준"));
-    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("8가지 설계·작성 원칙"));
+    assert!(DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("## 기본 응답 말투 (쉬운 설명 · 간결체)"));
+    assert!(DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("ASD-STE100"));
+    assert!(DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("ELI5"));
+    assert!(!DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("10 Core Checks"));
+    assert!(!DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("8 Design Principles"));
+    assert!(!DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("Single Responsibility Principle (SRP)"));
 
     let (st, default_diff_same) = http_req(
         port,
@@ -209,13 +213,13 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
         Some(json!({
             "root": "agentflow",
             "path": "INSTRUCTIONS.md",
-            "content": DEFAULT_AGENTFLOW_INSTRUCTIONS_MD
+            "content": ""
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(default_diff_same["changed"], false);
-    assert_eq!(default_diff_same["isDefault"], true);
+    assert_eq!(default_diff_same["isDefault"], false);
     assert_eq!(default_diff_same["diff"], "");
 
     let (st, default_diff_edit) = http_req(
@@ -225,13 +229,13 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
         Some(json!({
             "root": "agentflow",
             "path": "INSTRUCTIONS.md",
-            "content": format!("{DEFAULT_AGENTFLOW_INSTRUCTIONS_MD}\nExtra team rule\n")
+            "content": "Extra team rule\n"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(default_diff_edit["changed"], true);
-    assert_eq!(default_diff_edit["isDefault"], true);
+    assert_eq!(default_diff_edit["isDefault"], false);
     assert!(
         default_diff_edit["diff"]
             .as_str()
@@ -250,11 +254,15 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     assert_eq!(default_sync["ok"], true);
     let default_synced_claude =
         fs::read_to_string(home_dir.join(".claude/CLAUDE.md")).expect("read default synced");
-    assert!(default_synced_claude.contains("기본 응답 지침"));
-    assert!(default_synced_claude.contains("쉬운 설명 (ELI5 원칙)"));
-    assert!(default_synced_claude.contains("간결한 문장 (ASD-STE100 원칙)"));
-    assert!(!default_synced_claude.contains("단일 책임"));
-    assert!(!default_synced_claude.contains("기본 점검 기준"));
+    assert_eq!(
+        default_synced_claude,
+        wrap_cli_sync_managed_section(DEFAULT_RESPONSE_STYLE_PROMPT_MD)
+    );
+    assert!(default_synced_claude.contains("기본 응답 말투 (쉬운 설명 · 간결체)"));
+    assert!(default_synced_claude.contains("ASD-STE100"));
+    assert!(default_synced_claude.contains("ELI5"));
+    assert!(!default_synced_claude.contains("10 Core Checks"));
+    assert!(!default_synced_claude.contains("Single Responsibility Principle (SRP)"));
 
     let (st, default_sess) = http_req(
         port,
@@ -283,9 +291,17 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     assert_eq!(st, StatusCode::OK);
     let default_loaded_files = default_loaded["files"].as_array().expect("loaded files");
     assert!(
-        default_loaded_files
+        default_loaded_files.iter().any(|f| {
+            f["root"] == "agentflow"
+                && f["role"] == "response_style"
+                && f["name"] == "응답 말투 (쉬운 설명 · 간결체)"
+                && f["isDefault"] == true
+        })
+    );
+    assert!(
+        !default_loaded_files
             .iter()
-            .any(|f| f["root"] == "agentflow" && f["role"] == "primary" && f["isDefault"] == true)
+            .any(|f| f["root"] == "agentflow" && f["role"] == "primary" && f["scope"] == "user")
     );
 
     let (st, put_global) = http_req(
@@ -463,11 +479,19 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
         .expect("backupPath should be created when overwriting existing CLI file");
     assert!(Path::new(backup_path).exists(), "backup file must exist at {backup_path}");
     let backup_contents = fs::read_to_string(backup_path).expect("read backup file");
-    assert_eq!(backup_contents, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD);
+    assert_eq!(
+        backup_contents,
+        wrap_cli_sync_managed_section(DEFAULT_RESPONSE_STYLE_PROMPT_MD)
+    );
 
     let synced_claude =
         fs::read_to_string(home_dir.join(".claude/CLAUDE.md")).expect("read synced claude");
-    assert_eq!(synced_claude, "Always run tests before finishing.\n");
+    assert_eq!(
+        synced_claude,
+        wrap_cli_sync_managed_section(&format!(
+            "{DEFAULT_RESPONSE_STYLE_PROMPT_MD}\n\nAlways run tests before finishing.\n"
+        ))
+    );
     assert!(!synced_claude.contains("[Global Instructions]"));
     assert!(!synced_claude.contains("[Project Instructions]"));
     assert!(!synced_claude.contains("Keep API handlers stateless."));
@@ -524,6 +548,76 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(del_global["deleted"], true);
     assert!(!data_dir.join("INSTRUCTIONS.md").exists());
+
+    let (st, settings_get) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        settings_get["responseStyle"],
+        json!({ "preset": "default", "customText": "" })
+    );
+
+    let (st, bad_preset) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "responseStyle": { "preset": "invalid_preset" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "bad preset: {bad_preset}");
+
+    let (st, set_none) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "responseStyle": { "preset": "none" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "set none: {set_none}");
+    assert_eq!(set_none["responseStyle"]["preset"], "none");
+
+    let (st, clean_sync) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/sync-cli",
+        Some(json!({ "targets": ["claude"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "clean sync: {clean_sync}");
+    assert_eq!(clean_sync["ok"], true);
+    assert_eq!(clean_sync["outcomes"][0]["status"], "cleaned");
+    assert!(!home_dir.join(".claude/CLAUDE.md").exists());
+
+    let (st, empty_sync) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/sync-cli",
+        Some(json!({ "targets": ["claude"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "empty sync: {empty_sync}");
+    assert_eq!(empty_sync["error"]["code"], "instructions_not_found");
+
+    fs::write(
+        home_dir.join(".claude/CLAUDE.md"),
+        format!(
+            "User local note.\n\n{}",
+            wrap_cli_sync_managed_section(DEFAULT_RESPONSE_STYLE_PROMPT_MD)
+        ),
+    )
+    .expect("write mixed local + managed claude md");
+    let (st, partial_clean) = http_req(
+        port,
+        Method::POST,
+        "/api/agent-config/sync-cli",
+        Some(json!({ "targets": ["claude"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "partial clean: {partial_clean}");
+    assert_eq!(partial_clean["outcomes"][0]["status"], "cleaned");
+    assert_eq!(
+        fs::read_to_string(home_dir.join(".claude/CLAUDE.md")).expect("read preserved local"),
+        "User local note.\n"
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

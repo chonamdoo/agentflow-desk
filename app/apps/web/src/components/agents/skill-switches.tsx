@@ -39,6 +39,7 @@ export function useSkillSwitches(projectId: string | null) {
 
   const ask = async (skill: AgentSkill, enabled: boolean) => {
     const { root, projectId: fileProject, path } = skill.file;
+    if (root !== "home" && root !== "project" && root !== "auto_memory") return;
     const req: SkillSwitchRequest = {
       root,
       ...(fileProject ? { projectId: fileProject } : {}),

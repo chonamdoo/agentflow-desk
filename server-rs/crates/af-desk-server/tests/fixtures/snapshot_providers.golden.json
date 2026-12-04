@@ -8,7 +8,7 @@
     "version": null,
     "providers": [],
     "lastError": null,
-    "responsive": null
+    "responsive": false
   },
   "providers": [
     {

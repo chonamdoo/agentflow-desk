@@ -169,6 +169,14 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "agents.mcp.subtab.marketplace": "마켓플레이스",
   "agents.mcp.subtab.manual": "설치됨 · 수동 설정",
   "agents.tab.hooks": "훅",
+  "agents.commonGroup": "공통 지침",
+  "agents.instructions.emptyBadge": "비어 있음",
+  "agents.instructions.rowDesc": "Claude · Codex · Antigravity 공통 지침",
+  "agents.instructions.emptyRowDesc": "비어 있음 · 추가 지침을 입력해 공통 적용",
+  "agents.instructions.emptyPlaceholder":
+    "비어 있습니다. 추가 지침을 입력하면 Claude · Codex · Antigravity에 공통 적용됩니다. (응답 말투 설정과 함께 동작)",
+  "agents.instructions.emptyHint":
+    "현재 공통 지침(INSTRUCTIONS.md)이 비어 있습니다. 추가 규칙을 입력하고 저장하면 Claude · Codex · Antigravity에 공통 적용되며, 설정 → 일반 → 응답 말투와 함께 동작합니다.",
   "project.localFolder": "로컬 폴더",
   "project.remoteMissingTitle": "이 폴더의 origin에 해당 GitHub 원격 저장소가 더 이상 없습니다",
   "project.remoteMissingAria": "GitHub 원격 저장소 없음",

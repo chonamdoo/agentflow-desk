@@ -7,8 +7,8 @@ import {
   AgentConfigDeleteResponse,
   AgentConfigDiff,
   AgentConfigFileContent,
+  type AgentConfigFileLocator,
   AgentConfigListResponse,
-  type AgentConfigLocator,
   AgentConfigWriteResponse,
   AgentSkillListResponse,
   BrowserNavigateResponse,
@@ -61,7 +61,7 @@ export function qs(values: Record<string, string | number | boolean | null | und
   return params.size ? `?${params}` : "";
 }
 
-const locatorQs = (l: AgentConfigLocator, extra: Record<string, string | undefined> = {}) =>
+const locatorQs = (l: AgentConfigFileLocator, extra: Record<string, string | undefined> = {}) =>
   qs({ root: l.root, projectId: l.projectId, path: l.path, ...extra });
 
 /** `/api/sessions/:id/browser/*`, `/api/browser/dev-servers` and the `/ws/browser` socket. */

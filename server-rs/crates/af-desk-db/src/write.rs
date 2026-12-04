@@ -2838,6 +2838,7 @@ fn apply_settings_patch_on_conn(
     data_dir: &Path,
     patch: &Value,
 ) -> Result<Value, DbError> {
+    crate::settings::validate_response_style_patch(patch)?;
     let mut base = try_read_settings_json(data_dir)?;
     let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);

@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use desk_protocol::{
     AfState, ComputerStatusDto, CustomModelEntry, GitHubConnectionResponse, ImageEnginesResponse,
-    ImageTestResponse, NetworkPutRequest, NetworkSettingsResponse, Project, ProjectPatchResult,
-    ProjectSettingsPatch, ProviderInfo, RemoteDevice, SecretsListResponse, SettingsDocument,
-    TokenSaverLevel, UpdateMode, UpdateNotesResponse, UpdateStatusResponse,
+    ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest,
+    NetworkSettingsResponse, Project, ProjectPatchResult, ProjectSettingsPatch, ProviderInfo,
+    RESPONSE_STYLE_PRESETS, RemoteDevice, ResponseStyleSettings, SecretsListResponse,
+    SettingsDocument, TokenSaverLevel, UpdateMode, UpdateNotesResponse, UpdateStatusResponse,
     VoiceInventoryResponse, is_valid_http_endpoint_host, validate_network_password,
     validate_secret_key,
 };
@@ -77,6 +78,7 @@ impl SettingsTab {
 /// Active text input fields inside `SettingsPane`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsTextField {
+    ResponseStyleCustom,
     CustomModelId,
     CustomModelLabel,
     HttpEndpointHost,
@@ -402,6 +404,107 @@ fn autonomy_label_ko(level: &str) -> &str {
         .unwrap_or(level)
 }
 
+#[derive(Debug, Clone, Default)]
+struct ResponseStyleUiState {
+    confirmed: ResponseStyleSettings,
+    pending_patch: bool,
+    custom_editor_open: bool,
+}
+
+impl ResponseStyleUiState {
+    fn is_custom_editor_visible(&self, current: &ResponseStyleSettings) -> bool {
+        self.custom_editor_open || current.normalized_preset() == "custom"
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        current: &mut ResponseStyleSettings,
+        incoming: ResponseStyleSettings,
+        active_field: Option<SettingsTextField>,
+        input: &mut ComposerBuffer,
+    ) {
+        if self.pending_patch {
+            return;
+        }
+        self.confirmed = incoming.clone();
+        *current = incoming;
+        if current.normalized_preset() == "custom" {
+            self.custom_editor_open = true;
+        }
+        if !self.custom_editor_open
+            || (active_field != Some(SettingsTextField::ResponseStyleCustom)
+                && input.text().is_empty()
+                && !current.custom_text.is_empty())
+        {
+            sync_response_style_custom_buffer(active_field, &current.custom_text, input);
+        }
+    }
+
+    fn apply_settings_document(
+        &mut self,
+        current: &mut ResponseStyleSettings,
+        incoming: ResponseStyleSettings,
+        active_field: Option<SettingsTextField>,
+        input: &mut ComposerBuffer,
+    ) -> bool {
+        self.confirmed = incoming.clone();
+        *current = incoming;
+        let was_pending = self.pending_patch;
+        self.pending_patch = false;
+        if current.normalized_preset() == "custom" {
+            self.custom_editor_open = true;
+        } else if was_pending {
+            self.custom_editor_open = false;
+        }
+        if !self.custom_editor_open
+            || was_pending
+            || (active_field != Some(SettingsTextField::ResponseStyleCustom)
+                && input.text().is_empty()
+                && !current.custom_text.is_empty())
+        {
+            sync_response_style_custom_buffer(active_field, &current.custom_text, input);
+        }
+        was_pending
+    }
+
+    fn apply_settings_error(&mut self, current: &mut ResponseStyleSettings) -> bool {
+        if !self.pending_patch {
+            return false;
+        }
+        self.pending_patch = false;
+        *current = self.confirmed.clone();
+        true
+    }
+}
+
+fn validate_response_style_custom_text(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_string();
+    let count = trimmed.chars().count();
+    if count == 0 {
+        return Err("직접 입력할 응답 말투를 입력해 주세요.".to_string());
+    }
+    if count > MAX_RESPONSE_STYLE_CUSTOM_CHARS {
+        return Err(format!(
+            "응답 말투는 최대 {MAX_RESPONSE_STYLE_CUSTOM_CHARS}자까지 입력할 수 있습니다 (현재 {count}자)."
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn sync_response_style_custom_buffer(
+    active_field: Option<SettingsTextField>,
+    custom_text: &str,
+    buf: &mut ComposerBuffer,
+) {
+    if active_field != Some(SettingsTextField::ResponseStyleCustom) && buf.text() != custom_text {
+        let mut next = ComposerBuffer::new();
+        if !custom_text.is_empty() {
+            next.replace_text_in_range(None, custom_text);
+        }
+        *buf = next;
+    }
+}
+
 pub(crate) fn computer_permission_badge(granted: bool) -> (&'static str, &'static str, StatusTone) {
     if granted {
         ("✓", "허용됨", StatusTone::Done)
@@ -475,6 +578,7 @@ pub struct SettingsPane {
     pub theme_mode: ThemeMode,
     pub active_tab: SettingsTab,
     pub settings: SettingsDocument,
+    response_style_ui: ResponseStyleUiState,
     pub server_version: String,
     pub raw_providers: Vec<PickerProvider>,
     pub projects: Vec<Project>,
@@ -499,6 +603,7 @@ pub struct SettingsPane {
     pub busy: bool,
     pub notice: Option<(String, bool)>,
     pub active_field: Option<SettingsTextField>,
+    pub response_style_custom_input: ComposerBuffer,
     pub custom_model_id: ComposerBuffer,
     pub custom_model_label: ComposerBuffer,
     pub http_host_input: ComposerBuffer,
@@ -527,6 +632,7 @@ impl SettingsPane {
             theme_mode: ThemeMode::Dark,
             active_tab: SettingsTab::General,
             settings: SettingsDocument::default(),
+            response_style_ui: ResponseStyleUiState::default(),
             server_version: String::new(),
             raw_providers: Vec::new(),
             projects: Vec::new(),
@@ -551,6 +657,7 @@ impl SettingsPane {
             busy: false,
             notice: None,
             active_field: None,
+            response_style_custom_input: ComposerBuffer::default(),
             custom_model_id: ComposerBuffer::default(),
             custom_model_label: ComposerBuffer::default(),
             http_host_input: ComposerBuffer::default(),
@@ -589,7 +696,19 @@ impl SettingsPane {
         server_version: &str,
         cx: &mut Context<Self>,
     ) {
-        self.settings = SettingsDocument::from_snapshot_value(settings_val);
+        let incoming_doc = SettingsDocument::from_snapshot_value(settings_val);
+        let incoming_style = incoming_doc.response_style.clone();
+        let preserved_style = self.settings.response_style.clone();
+        self.settings = incoming_doc;
+        if self.response_style_ui.pending_patch {
+            self.settings.response_style = preserved_style;
+        }
+        self.response_style_ui.apply_snapshot(
+            &mut self.settings.response_style,
+            incoming_style,
+            self.active_field,
+            &mut self.response_style_custom_input,
+        );
         self.raw_providers = parse_picker_providers(raw_providers);
         self.projects = projects.iter().filter(|p| p.archived_at.is_none()).cloned().collect();
         for p in &self.projects {
@@ -621,9 +740,35 @@ impl SettingsPane {
 
     /// Updates cached `SettingsDocument` after a `GET`/`PATCH /api/settings` response.
     pub fn apply_settings_document(&mut self, doc: SettingsDocument, cx: &mut Context<Self>) {
+        let incoming_style = doc.response_style.clone();
         self.settings = doc;
+        let saved_style = self.response_style_ui.apply_settings_document(
+            &mut self.settings.response_style,
+            incoming_style,
+            self.active_field,
+            &mut self.response_style_custom_input,
+        );
         self.busy = false;
+        if saved_style {
+            self.notice = Some(("응답 말투를 저장했습니다.".to_string(), false));
+        }
         cx.notify();
+    }
+
+    pub fn apply_settings_error(&mut self, err: String, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.response_style_ui
+            .apply_settings_error(&mut self.settings.response_style);
+        self.notice = Some((err, true));
+        cx.notify();
+    }
+
+    fn sync_response_style_input_from_settings(&mut self) {
+        sync_response_style_custom_buffer(
+            self.active_field,
+            &self.settings.response_style.custom_text,
+            &mut self.response_style_custom_input,
+        );
     }
 
     fn effective_project_autonomy(&self, proj: &Project) -> String {
@@ -715,6 +860,7 @@ impl SettingsPane {
 
     fn active_composer(&self) -> Option<&ComposerBuffer> {
         match self.active_field? {
+            SettingsTextField::ResponseStyleCustom => Some(&self.response_style_custom_input),
             SettingsTextField::CustomModelId => Some(&self.custom_model_id),
             SettingsTextField::CustomModelLabel => Some(&self.custom_model_label),
             SettingsTextField::HttpEndpointHost => Some(&self.http_host_input),
@@ -726,6 +872,7 @@ impl SettingsPane {
 
     fn active_composer_mut(&mut self) -> Option<&mut ComposerBuffer> {
         match self.active_field? {
+            SettingsTextField::ResponseStyleCustom => Some(&mut self.response_style_custom_input),
             SettingsTextField::CustomModelId => Some(&mut self.custom_model_id),
             SettingsTextField::CustomModelLabel => Some(&mut self.custom_model_label),
             SettingsTextField::HttpEndpointHost => Some(&mut self.http_host_input),
@@ -867,6 +1014,9 @@ impl SettingsPane {
             }
             "enter" => {
                 match field {
+                    SettingsTextField::ResponseStyleCustom => {
+                        self.submit_response_style_custom(cx);
+                    }
                     SettingsTextField::CustomModelId | SettingsTextField::CustomModelLabel => {
                         self.submit_custom_model(cx);
                     }
@@ -904,6 +1054,32 @@ impl SettingsPane {
                 }
             }
         }
+    }
+
+    fn submit_response_style_custom(&mut self, cx: &mut Context<Self>) {
+        let trimmed = match validate_response_style_custom_text(self.response_style_custom_input.text()) {
+            Ok(text) => text,
+            Err(err) => {
+                self.notice = Some((err, true));
+                cx.notify();
+                return;
+            }
+        };
+        self.busy = true;
+        self.response_style_ui.pending_patch = true;
+        self.response_style_ui.custom_editor_open = true;
+        self.settings.response_style.preset = "custom".to_string();
+        self.settings.response_style.custom_text = trimmed.clone();
+        self.active_field = None;
+        self.sync_response_style_input_from_settings();
+        self.notice = None;
+        (self.callbacks.on_patch_settings)(json!({
+            "responseStyle": {
+                "preset": "custom",
+                "customText": trimmed
+            }
+        }));
+        cx.notify();
     }
 
     fn submit_custom_model(&mut self, cx: &mut Context<Self>) {
@@ -1445,6 +1621,7 @@ impl SettingsPane {
 
     fn composer_for_field(&self, field: SettingsTextField) -> &ComposerBuffer {
         match field {
+            SettingsTextField::ResponseStyleCustom => &self.response_style_custom_input,
             SettingsTextField::CustomModelId => &self.custom_model_id,
             SettingsTextField::CustomModelLabel => &self.custom_model_label,
             SettingsTextField::HttpEndpointHost => &self.http_host_input,
@@ -1693,9 +1870,195 @@ impl SettingsPane {
         )
     }
 
+    fn render_response_style_card(
+        &self,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let show_custom_editor = self
+            .response_style_ui
+            .is_custom_editor_visible(&self.settings.response_style);
+        let active_preset = if show_custom_editor {
+            "custom"
+        } else {
+            self.settings.response_style.normalized_preset()
+        };
+        let selected_desc = RESPONSE_STYLE_PRESETS
+            .iter()
+            .find(|(preset_id, _, _)| *preset_id == active_preset)
+            .map(|(_, _, desc)| *desc)
+            .unwrap_or_else(|| self.settings.response_style.description_ko());
+        let mut card = Self::render_section_card(
+            palette,
+            "응답 말투",
+            Some("모든 에이전트의 기본 답변 말투를 선택합니다."),
+        );
+
+        let mut preset_pills = div().max_w_full().flex().flex_wrap().gap(px(6.0));
+        for &(preset_id, label, _) in RESPONSE_STYLE_PRESETS {
+            let active = active_preset == preset_id;
+            preset_pills = preset_pills.child(Self::render_pill_button(
+                format!("settings-response-style-{preset_id}"),
+                label,
+                active,
+                palette,
+                move |this, _, cx| {
+                    this.notice = None;
+                    if preset_id == "custom" {
+                        this.response_style_ui.custom_editor_open = true;
+                        this.sync_response_style_input_from_settings();
+                        let existing = this.settings.response_style.custom_text.trim().to_string();
+                        if !existing.is_empty()
+                            && existing.chars().count() <= MAX_RESPONSE_STYLE_CUSTOM_CHARS
+                        {
+                            this.settings.response_style.preset = "custom".to_string();
+                            this.busy = true;
+                            this.response_style_ui.pending_patch = true;
+                            (this.callbacks.on_patch_settings)(json!({
+                                "responseStyle": {
+                                    "preset": "custom",
+                                    "customText": existing
+                                }
+                            }));
+                        }
+                    } else {
+                        this.response_style_ui.custom_editor_open = false;
+                        this.settings.response_style.preset = preset_id.to_string();
+                        if this.active_field == Some(SettingsTextField::ResponseStyleCustom) {
+                            this.active_field = None;
+                        }
+                        this.busy = true;
+                        this.response_style_ui.pending_patch = true;
+                        (this.callbacks.on_patch_settings)(json!({
+                            "responseStyle": { "preset": preset_id }
+                        }));
+                    }
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+
+        card = card
+            .child(Self::render_setting_row(
+                palette,
+                "말투 프리셋",
+                None,
+                self.probe_children("response-style-pills", preset_pills),
+            ))
+            .child(
+                self.probe_children(
+                    "response-style-desc",
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(11.5))
+                        .line_height(px(17.0))
+                        .text_color(rgb(palette.fg2))
+                        .child(format!(
+                            "{selected_desc} Claude · Codex · Antigravity에 공통 지침 (INSTRUCTIONS.md)과 함께 적용됩니다."
+                        )),
+                ),
+            );
+
+        if show_custom_editor {
+            let draft_trimmed = self.response_style_custom_input.text().trim();
+            let char_count = draft_trimmed.chars().count();
+            let over_limit = char_count > MAX_RESPONSE_STYLE_CUSTOM_CHARS;
+            let custom_row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div().flex_1().min_w(px(220.0)).child(self.render_input_box(
+                        SettingsInputSpec {
+                            id: "settings-response-style-custom-input",
+                            field: SettingsTextField::ResponseStyleCustom,
+                            placeholder: "예: 초보자도 이해하기 쉽게 핵심부터 짧게 답변해 주세요.",
+                            masked: false,
+                        },
+                        palette,
+                        is_focused,
+                        caret_visible,
+                        cx,
+                    )),
+                )
+                .child(Self::render_action_button(
+                    "settings-response-style-custom-apply",
+                    "말투 적용",
+                    true,
+                    palette,
+                    |this, _, cx| this.submit_response_style_custom(cx),
+                    cx,
+                ));
+            let meta_hint = if over_limit {
+                format!("최대 {MAX_RESPONSE_STYLE_CUSTOM_CHARS}자까지 입력할 수 있습니다.")
+            } else if draft_trimmed.is_empty() {
+                "말투 규칙을 입력한 뒤 '말투 적용'을 누르면 저장됩니다.".to_string()
+            } else if self.response_style_ui.confirmed.normalized_preset() != "custom"
+                || self.response_style_ui.confirmed.custom_text.trim() != draft_trimmed
+            {
+                "'말투 적용'을 눌러 변경 사항을 저장하세요.".to_string()
+            } else {
+                "저장된 직접 입력 말투가 적용 중입니다.".to_string()
+            };
+            let custom_meta = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .text_size(px(11.0))
+                        .text_color(if over_limit {
+                            rgb(palette.failed)
+                        } else {
+                            rgb(palette.fg3)
+                        })
+                        .child(meta_hint),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_size(px(11.0))
+                        .text_color(if over_limit {
+                            rgb(palette.failed)
+                        } else {
+                            rgb(palette.fg3)
+                        })
+                        .child(format!("{char_count}/{MAX_RESPONSE_STYLE_CUSTOM_CHARS}")),
+                );
+            card = card
+                .child(self.probe_children("response-style-custom-row", custom_row))
+                .child(self.probe_children("response-style-custom-meta", custom_meta));
+        }
+
+        self.probe_children(
+            "response-style-card",
+            div().w_full().flex_shrink_0().child(card),
+        )
+    }
+
     fn render_general_tab(
         &mut self,
         palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
@@ -1766,6 +2129,7 @@ impl SettingsPane {
                     )),
             ));
         col = col.child(appearance);
+        col = col.child(self.render_response_style_card(palette, is_focused, caret_visible, cx));
         col = col.child(self.render_computer_control_card(palette, cx));
 
         let followups_enabled = self.settings.followups.enabled;
@@ -4262,7 +4626,7 @@ impl SettingsPane {
         });
 
         let body = match self.active_tab {
-            SettingsTab::General => self.render_general_tab(palette, cx),
+            SettingsTab::General => self.render_general_tab(palette, is_focused, caret_visible, cx),
             SettingsTab::Models => {
                 self.render_models_tab(palette, is_focused, caret_visible, cx)
             }
@@ -4808,22 +5172,46 @@ pub fn measure_settings_pane_layout_in_window(
         p
     });
 
-    let viewports = [(900.0_f32, 640.0_f32), (1024.0, 700.0), (1280.0, 800.0)];
+    let viewports = [
+        (900.0_f32, 640.0_f32),
+        (1024.0, 700.0),
+        (1120.0, 720.0),
+        (1280.0, 800.0),
+        (1440.0, 900.0),
+    ];
     let themes = [ThemeMode::Dark, ThemeMode::Light];
     let mut measurements = Vec::with_capacity(themes.len() * SettingsTab::ALL.len() * viewports.len());
+    let bounds_overlap = |a: &Bounds<Pixels>, b: &Bounds<Pixels>| -> bool {
+        let al = f32::from(a.left());
+        let ar = f32::from(a.right());
+        let at = f32::from(a.top());
+        let ab = f32::from(a.bottom());
+        let bl = f32::from(b.left());
+        let br = f32::from(b.right());
+        let bt = f32::from(b.top());
+        let bb = f32::from(b.bottom());
+        al < br - 0.5 && bl < ar - 0.5 && at < bb - 0.5 && bt < ab - 0.5
+    };
 
     for mode in themes {
         for tab in SettingsTab::ALL {
-            let autonomy_modes: &[&str] = if tab == SettingsTab::Environment {
-                &["auto", "full"]
-            } else {
-                &["auto"]
+            let variants: &[(&str, &str)] = match tab {
+                SettingsTab::General => &[("auto", "default"), ("auto", "custom")],
+                SettingsTab::Environment => &[("auto", "default"), ("full", "default")],
+                _ => &[("auto", "default")],
             };
-            for &autonomy_default in autonomy_modes {
+            for &(autonomy_default, style_preset) in variants {
                 pane.update(cx, |p, cx| {
                     p.theme_mode = mode;
                     p.active_tab = tab;
                     p.settings.autonomy.default = autonomy_default.to_string();
+                    p.settings.response_style.preset = style_preset.to_string();
+                    p.response_style_ui.custom_editor_open = style_preset == "custom";
+                    if style_preset == "custom" {
+                        p.settings.response_style.custom_text =
+                            "핵심 결론을 먼저 말하고 근거를 짧게 정리해 주세요.".to_string();
+                        p.sync_response_style_input_from_settings();
+                    }
                     cx.notify();
                 });
 
@@ -4932,6 +5320,9 @@ pub fn measure_settings_pane_layout_in_window(
                     let probed = probe_slot.borrow();
                     if tab == SettingsTab::General {
                         for req in [
+                            "response-style-card",
+                            "response-style-pills",
+                            "response-style-desc",
                             "computer-control-card",
                             "computer-control-rows",
                             "computer-control-actions",
@@ -4939,9 +5330,164 @@ pub fn measure_settings_pane_layout_in_window(
                         ] {
                             if !probed.iter().any(|(tag, _)| tag.starts_with(req)) {
                                 return Err(format!(
-                                    "missing probe tag '{req}' on General at {win_w}x{win_h} ({mode:?})"
+                                    "missing probe tag '{req}' on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
                                 ));
                             }
+                        }
+                        if style_preset == "custom"
+                            && !probed
+                                .iter()
+                                .any(|(tag, _)| tag.starts_with("response-style-custom-row"))
+                        {
+                            return Err(format!(
+                                "missing probe tag 'response-style-custom-row' on General (custom) at {win_w}x{win_h} ({mode:?})"
+                            ));
+                        }
+                        let card_b = probed
+                            .iter()
+                            .find(|(tag, _)| tag == "response-style-card[0]")
+                            .map(|(_, b)| *b)
+                            .ok_or_else(|| {
+                                format!(
+                                    "missing response-style-card[0] on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                )
+                            })?;
+                        let pills: Vec<Bounds<Pixels>> = probed
+                            .iter()
+                            .filter(|(tag, _)| tag.starts_with("response-style-pills["))
+                            .map(|(_, b)| *b)
+                            .collect();
+                        if pills.len() != RESPONSE_STYLE_PRESETS.len() {
+                            return Err(format!(
+                                "expected {} response-style pills, got {} on General ({style_preset}) at {win_w}x{win_h} ({mode:?})",
+                                RESPONSE_STYLE_PRESETS.len(),
+                                pills.len()
+                            ));
+                        }
+                        for (i, pill) in pills.iter().enumerate() {
+                            let pw = f32::from(pill.size.width);
+                            let ph = f32::from(pill.size.height);
+                            if pw < 52.0 || !(16.0..=36.0).contains(&ph) {
+                                return Err(format!(
+                                    "response-style pill #{i} wrapped or crushed ({pw:.1}x{ph:.1}) on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                ));
+                            }
+                            if f32::from(pill.left()) < f32::from(card_b.left()) - 0.5
+                                || f32::from(pill.right()) > f32::from(card_b.right()) + 0.5
+                            {
+                                return Err(format!(
+                                    "response-style pill #{i} clipped outside card on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                ));
+                            }
+                            for (j, other) in pills.iter().enumerate().take(i) {
+                                if bounds_overlap(pill, other) {
+                                    return Err(format!(
+                                        "response-style pills #{j} and #{i} overlap on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                    ));
+                                }
+                            }
+                        }
+                        let desc_b = probed
+                            .iter()
+                            .find(|(tag, _)| tag == "response-style-desc[0]")
+                            .map(|(_, b)| *b)
+                            .ok_or_else(|| {
+                                format!(
+                                    "missing response-style-desc[0] on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                )
+                            })?;
+                        if f32::from(desc_b.size.width) < 200.0
+                            || f32::from(desc_b.size.height) < 16.0
+                            || f32::from(desc_b.left()) < f32::from(card_b.left()) - 0.5
+                            || f32::from(desc_b.right()) > f32::from(card_b.right()) + 0.5
+                        {
+                            return Err(format!(
+                                "response-style-desc invalid bounds {:?} inside card {:?} at {win_w}x{win_h} ({mode:?})",
+                                desc_b, card_b
+                            ));
+                        }
+                        for (i, pill) in pills.iter().enumerate() {
+                            if bounds_overlap(pill, &desc_b) {
+                                return Err(format!(
+                                    "response-style pill #{i} overlaps description on General ({style_preset}) at {win_w}x{win_h} ({mode:?})"
+                                ));
+                            }
+                        }
+                        let pill_summary: Vec<String> = pills
+                            .iter()
+                            .map(|b| {
+                                format!(
+                                    "{:.1}x{:.1}",
+                                    f32::from(b.size.width),
+                                    f32::from(b.size.height)
+                                )
+                            })
+                            .collect();
+                        if style_preset == "custom" {
+                            let custom_items: Vec<Bounds<Pixels>> = probed
+                                .iter()
+                                .filter(|(tag, _)| tag.starts_with("response-style-custom-row["))
+                                .map(|(_, b)| *b)
+                                .collect();
+                            if custom_items.len() != 2 {
+                                return Err(format!(
+                                    "expected 2 items in response-style-custom-row, got {} at {win_w}x{win_h} ({mode:?})",
+                                    custom_items.len()
+                                ));
+                            }
+                            let inp = custom_items[0];
+                            let btn = custom_items[1];
+                            let (iw, ih) = (f32::from(inp.size.width), f32::from(inp.size.height));
+                            let (bw, bh) = (f32::from(btn.size.width), f32::from(btn.size.height));
+                            if iw < 200.0
+                                || !(28.0..=40.0).contains(&ih)
+                                || bw < 54.0
+                                || !(16.0..=38.0).contains(&bh)
+                                || bounds_overlap(&inp, &btn)
+                                || bounds_overlap(&desc_b, &inp)
+                                || bounds_overlap(&desc_b, &btn)
+                                || f32::from(inp.right()) > f32::from(card_b.right()) + 0.5
+                                || f32::from(btn.right()) > f32::from(card_b.right()) + 0.5
+                            {
+                                return Err(format!(
+                                    "response-style-custom-row invalid inp={iw:.1}x{ih:.1} btn={bw:.1}x{bh:.1} at {win_w}x{win_h} ({mode:?})"
+                                ));
+                            }
+                            let meta_items: Vec<Bounds<Pixels>> = probed
+                                .iter()
+                                .filter(|(tag, _)| tag.starts_with("response-style-custom-meta["))
+                                .map(|(_, b)| *b)
+                                .collect();
+                            if meta_items.len() != 2
+                                || bounds_overlap(&meta_items[0], &meta_items[1])
+                                || bounds_overlap(&inp, &meta_items[0])
+                                || bounds_overlap(&btn, &meta_items[1])
+                                || !(12.0..=28.0).contains(&f32::from(meta_items[1].size.height))
+                            {
+                                return Err(format!(
+                                    "response-style-custom-meta invalid {:?} at {win_w}x{win_h} ({mode:?})",
+                                    meta_items
+                                ));
+                            }
+                            println!(
+                                "response_style_layout {style_preset}/{mode:?}@{win_w:.0}x{win_h:.0}: card={:.1}x{:.1} pills=[{}] desc={:.1}x{:.1} input={iw:.1}x{ih:.1} apply={bw:.1}x{bh:.1} counter={:.1}x{:.1}",
+                                f32::from(card_b.size.width),
+                                f32::from(card_b.size.height),
+                                pill_summary.join(", "),
+                                f32::from(desc_b.size.width),
+                                f32::from(desc_b.size.height),
+                                f32::from(meta_items[1].size.width),
+                                f32::from(meta_items[1].size.height),
+                            );
+                        } else {
+                            println!(
+                                "response_style_layout {style_preset}/{mode:?}@{win_w:.0}x{win_h:.0}: card={:.1}x{:.1} pills=[{}] desc={:.1}x{:.1}",
+                                f32::from(card_b.size.width),
+                                f32::from(card_b.size.height),
+                                pill_summary.join(", "),
+                                f32::from(desc_b.size.width),
+                                f32::from(desc_b.size.height),
+                            );
                         }
                     }
                     if tab == SettingsTab::Environment {
@@ -4980,7 +5526,7 @@ pub fn measure_settings_pane_layout_in_window(
                         }
                     }
 
-                    if autonomy_default == "auto" {
+                    if autonomy_default == "auto" && style_preset == "default" {
                         measurements.push(SettingsLayoutMeasurement {
                             theme: mode,
                             tab,
@@ -5063,6 +5609,8 @@ mod tests {
             "허용된 외부 모델 주소(HTTPS)",
             "자동 · 워크스페이스 편집 (기본 권장)",
             "전체 허용 (위험 · 모든 확인 건너뛰기)",
+            "응답 말투",
+            "말투 적용",
         ] {
             assert!(prod_src.contains(required), "missing updated copy: {required}");
         }
@@ -5131,5 +5679,95 @@ mod tests {
         let (ko_err, ko_is_err) = sanitize_computer_feedback_ko(Err("권한 초기화에 실패했습니다.".to_string()));
         assert!(ko_is_err);
         assert_eq!(ko_err, "권한 초기화에 실패했습니다.");
+    }
+
+    #[test]
+    fn response_style_custom_buffer_syncs_only_when_not_actively_editing() {
+        let mut buf = ComposerBuffer::default();
+        sync_response_style_custom_buffer(None, "핵심만 먼저 말해 주세요.", &mut buf);
+        assert_eq!(buf.text(), "핵심만 먼저 말해 주세요.");
+
+        sync_response_style_custom_buffer(
+            Some(SettingsTextField::ResponseStyleCustom),
+            "서버에서 온 다른 값",
+            &mut buf,
+        );
+        assert_eq!(buf.text(), "핵심만 먼저 말해 주세요.");
+
+        sync_response_style_custom_buffer(
+            Some(SettingsTextField::SecretKey),
+            "서버에서 온 다른 값",
+            &mut buf,
+        );
+        assert_eq!(buf.text(), "서버에서 온 다른 값");
+
+        assert!(validate_response_style_custom_text("   ").is_err());
+        assert_eq!(
+            validate_response_style_custom_text("  짧게 설명해 주세요. ").unwrap(),
+            "짧게 설명해 주세요."
+        );
+        let at_limit = "가".repeat(MAX_RESPONSE_STYLE_CUSTOM_CHARS);
+        assert_eq!(
+            validate_response_style_custom_text(&at_limit).unwrap().chars().count(),
+            MAX_RESPONSE_STYLE_CUSTOM_CHARS
+        );
+        let over_limit = "가".repeat(MAX_RESPONSE_STYLE_CUSTOM_CHARS + 1);
+        assert!(validate_response_style_custom_text(&over_limit).is_err());
+    }
+
+    #[test]
+    fn response_style_snapshot_preserves_custom_editor_and_in_flight_patch() {
+        let mut ui = ResponseStyleUiState::default();
+        let mut current = ResponseStyleSettings::default();
+        let mut input = ComposerBuffer::default();
+
+        ui.custom_editor_open = true;
+        input.replace_text_in_range(None, "작성 중인 말투");
+        ui.apply_snapshot(
+            &mut current,
+            ResponseStyleSettings {
+                preset: "default".to_string(),
+                custom_text: String::new(),
+            },
+            None,
+            &mut input,
+        );
+        assert!(ui.custom_editor_open);
+        assert!(ui.is_custom_editor_visible(&current));
+        assert_eq!(input.text(), "작성 중인 말투");
+
+        ui.custom_editor_open = false;
+        ui.pending_patch = true;
+        current.preset = "concise".to_string();
+        ui.apply_snapshot(
+            &mut current,
+            ResponseStyleSettings {
+                preset: "default".to_string(),
+                custom_text: String::new(),
+            },
+            None,
+            &mut input,
+        );
+        assert!(ui.pending_patch);
+        assert_eq!(current.preset, "concise");
+
+        assert!(ui.apply_settings_error(&mut current));
+        assert!(!ui.pending_patch);
+        assert_eq!(current.preset, "default");
+
+        ui.pending_patch = true;
+        current.preset = "friendly".to_string();
+        let saved = ui.apply_settings_document(
+            &mut current,
+            ResponseStyleSettings {
+                preset: "friendly".to_string(),
+                custom_text: String::new(),
+            },
+            None,
+            &mut input,
+        );
+        assert!(saved);
+        assert!(!ui.pending_patch);
+        assert_eq!(current.preset, "friendly");
     }
 }

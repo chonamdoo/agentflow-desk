@@ -53,11 +53,15 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 79);
+    assert_eq!(releases.len(), 81);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
         "Bundled coding-and-review-principles skill missing from embedded skills.lock.json"
+    );
+    assert!(
+        embedded_ids.contains("database-design"),
+        "Bundled database-design skill missing from embedded skills.lock.json"
     );
     assert!(
         embedded_ids.contains("multi-platform-ui-design"),
@@ -993,16 +997,28 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
     let releases = reviewed_releases().expect("reviewed releases");
     let embedded = releases
         .iter()
+        .rev()
         .find(|r| r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID)
         .expect("embedded coding-and-review-principles release");
+    assert_eq!(embedded.release.version, "1.1.0");
     let expected_pin = format!(
         "{MANDATORY_CODING_PRINCIPLES_SKILL_ID}@sha256:{}",
         embedded.release.tree.sha256
     );
     assert!(embedded.parsed.instructions_md.contains("10 Core Checks"));
-    assert!(embedded.parsed.instructions_md.contains("단일 책임"));
+    assert!(
+        embedded
+            .parsed
+            .instructions_md
+            .contains("Single Responsibility Principle (SRP)")
+    );
     assert!(embedded.parsed.instructions_md.contains("No-Comments"));
-    assert!(embedded.parsed.instructions_md.contains("UI 레이아웃 실측"));
+    assert!(
+        embedded
+            .parsed
+            .instructions_md
+            .contains("Measured UI layout verification")
+    );
 
     let coding_empty = resolve_auto_skills(&empty_ws.root, AutoSkillTaskKind::Coding, None, 1)
         .expect("resolve coding empty");
@@ -1231,6 +1247,111 @@ fn resolves_multi_platform_ui_design_on_ui_queries_and_pin_without_backend_pollu
                 .any(|s| s.id == "multi-platform-ui-design"),
             "Non-UI task ({task_kind:?}, {query:?}) must not be polluted by multi-platform-ui-design: {:?}",
             resolved.skills.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn database_design_resolves_for_rdb_nosql_concurrency_and_migration_queries_without_ui_cross_trigger()
+{
+    let releases = reviewed_releases().expect("reviewed releases");
+    let embedded = releases
+        .iter()
+        .find(|r| r.id == "database-design")
+        .expect("embedded database-design release");
+    let expected_pin = format!("database-design@sha256:{}", embedded.release.tree.sha256);
+
+    let ws = TempWorkspace::new("db-design-queries");
+    ws.write("main.go", "package main\nfunc main() {}\n");
+
+    let go_coding = resolve_auto_skills(&ws.root, AutoSkillTaskKind::Coding, None, 1)
+        .expect("manifestless Go workspace must still resolve mandatory coding principles");
+    assert_eq!(go_coding.skills[0].id, MANDATORY_CODING_PRINCIPLES_SKILL_ID);
+
+    for query in [
+        "database schema design",
+        "postgresql index deadlock migration",
+        "mysql innodb deadlock transaction isolation",
+        "mongodb redis cache",
+        "dynamodb partition key sharding",
+        "EXPLAIN ANALYZE query plan tuning",
+        "DB 스키마 설계 및 디비 인덱스 튜닝",
+        "디비 스키마 인덱스 트랜잭션",
+        "트랜잭션 격리 수준과 데드락 방지",
+        "레디스 캐시 및 몽고DB 샤딩",
+    ] {
+        let resolved = resolve_auto_skills(
+            &ws.root,
+            AutoSkillTaskKind::General,
+            Some(query),
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve db query");
+        let matched = resolved
+            .skills
+            .iter()
+            .find(|s| s.id == "database-design")
+            .unwrap_or_else(|| {
+                panic!(
+                    "Expected database-design for query '{query}', got {:?}",
+                    resolved.skills.iter().map(|s| &s.id).collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(matched.pinned_ref(), expected_pin);
+    }
+
+    let ui_ws = TempWorkspace::new("non-db-ui");
+    ui_ws.write("package.json", r#"{"dependencies":{"react":"19.0.0"}}"#);
+    for (task_kind, query) in [
+        (AutoSkillTaskKind::Coding, None),
+        (AutoSkillTaskKind::General, Some("UI design system tokens")),
+        (AutoSkillTaskKind::General, Some("React button component layout")),
+        (AutoSkillTaskKind::General, Some("API design REST endpoint")),
+        (AutoSkillTaskKind::General, Some("화면 디자인 시안")),
+        (AutoSkillTaskKind::General, Some("Explain React hooks")),
+        (AutoSkillTaskKind::General, Some("Fix index.ts")),
+        (AutoSkillTaskKind::General, Some("Update Cargo.lock")),
+        (AutoSkillTaskKind::General, Some("React Native migration")),
+        (AutoSkillTaskKind::General, Some("HTTP browser cache")),
+        (AutoSkillTaskKind::General, Some("UI pagination component")),
+        (AutoSkillTaskKind::General, Some("이미지 캐시 추가")),
+        (AutoSkillTaskKind::General, Some("배열 인덱스 버그")),
+        (AutoSkillTaskKind::General, Some("샌드박스 격리")),
+        (AutoSkillTaskKind::General, Some("zod schema")),
+        (AutoSkillTaskKind::General, Some("JSON schema")),
+        (AutoSkillTaskKind::General, Some("GraphQL 스키마")),
+    ] {
+        let resolved = resolve_auto_skills(
+            &ui_ws.root,
+            task_kind,
+            query,
+            DEFAULT_MAX_AUTO_SKILLS,
+        )
+        .expect("resolve non-db");
+        assert!(
+            !resolved.skills.iter().any(|s| s.id == "database-design"),
+            "Non-DB task ({task_kind:?}, {query:?}) must not be polluted by database-design: {:?}",
+            resolved.skills.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+    }
+
+    let pr_plan = resolve_auto_skills(
+        &ui_ws.root,
+        AutoSkillTaskKind::Coding,
+        Some("PR review plan"),
+        DEFAULT_MAX_AUTO_SKILLS,
+    )
+    .expect("resolve PR review plan on react workspace");
+    let react_idx = pr_plan
+        .skills
+        .iter()
+        .position(|s| s.id == "react-development-guide")
+        .expect("react-development-guide must remain ranked in top skills");
+    if let Some(plan_idx) = pr_plan.skills.iter().position(|s| s.id == "plan-reviewer") {
+        assert!(
+            react_idx < plan_idx,
+            "non-query-primary niche skill plan-reviewer must not outrank stack guides: {:?}",
+            pr_plan.skills.iter().map(|s| (&s.id, s.score)).collect::<Vec<_>>()
         );
     }
 }

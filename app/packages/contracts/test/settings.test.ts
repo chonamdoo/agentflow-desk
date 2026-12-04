@@ -5,7 +5,11 @@ import {
   defaultSettings,
   ModelRef,
   normalizeWorkflowDefaultKey,
+  RESPONSE_STYLE_MAX_CUSTOM_CHARS,
+  RESPONSE_STYLE_PRESETS,
+  ResponseStylePreset,
   Settings,
+  Snapshot,
   speechExcerpt,
   UiLanguage,
 } from "../src";
@@ -300,5 +304,102 @@ describe("Settings.af.workflowDefaults", () => {
 
     expect(AfWorkflowModelDefault.safeParse({ model: "   " }).success).toBe(false);
     expect(AfWorkflowModelDefault.safeParse({ provider: "other" }).success).toBe(false);
+  });
+});
+
+describe("Settings.responseStyle and live snapshot compatibility", () => {
+  it("defaults to default preset with empty customText when omitted in legacy settings", () => {
+    expect(defaultSettings().responseStyle).toEqual({ preset: "default", customText: "" });
+    expect(Settings.parse({ appearance: { theme: "dark" } }).responseStyle).toEqual({
+      preset: "default",
+      customText: "",
+    });
+  });
+
+  it("round-trips all presets and enforces preset enum and 4000-char Unicode cap", () => {
+    for (const preset of RESPONSE_STYLE_PRESETS) {
+      expect(ResponseStylePreset.parse(preset)).toBe(preset);
+      const parsed = Settings.parse({
+        responseStyle: { preset, customText: preset === "custom" ? "짧게 핵심만 답변" : "" },
+      });
+      expect(parsed.responseStyle.preset).toBe(preset);
+      expect(Settings.parse(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
+    }
+    expect(Settings.safeParse({ responseStyle: { preset: "invalid" } }).success).toBe(false);
+    expect(
+      Settings.safeParse({
+        responseStyle: {
+          preset: "custom",
+          customText: "가".repeat(RESPONSE_STYLE_MAX_CUSTOM_CHARS),
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      Settings.safeParse({
+        responseStyle: {
+          preset: "custom",
+          customText: "가".repeat(RESPONSE_STYLE_MAX_CUSTOM_CHARS + 1),
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("parses live Rust server snapshot with nullable responsive and partial provider capabilities", () => {
+    const parsed = Snapshot.parse({
+      seq: 1,
+      serverVersion: "0.7.12",
+      generatedAt: "2026-12-04T10:00:00.000Z",
+      settings: { responseStyle: { preset: "concise", customText: "" } },
+      projects: [],
+      sessions: [],
+      archivedSessionCounts: {},
+      inbox: [],
+      automations: [],
+      scheduled: [],
+      runner: {
+        state: "disconnected",
+        runnerId: null,
+        version: null,
+        lastError: null,
+        responsive: null,
+        providers: [
+          {
+            id: "claude",
+            displayName: "Claude Code",
+            models: [],
+            capabilities: {
+              reasoningEffort: true,
+            },
+          },
+          {
+            id: "codex",
+            displayName: "Codex",
+            models: [
+              {
+                id: "gpt-5.4",
+                label: "GPT-5.4",
+                efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "future_tier"],
+                defaultEffort: "medium",
+              },
+            ],
+            capabilities: {
+              reasoningEffort: true,
+            },
+          },
+        ],
+      },
+      runners: [],
+    });
+    expect(parsed.runner.responsive).toBe(false);
+    expect(parsed.runner.providers[0]?.capabilities.reasoningEffort).toBe(true);
+    expect(parsed.runner.providers[0]?.capabilities.resume).toBe(false);
+    expect(parsed.runner.providers[1]?.models[0]?.efforts).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(parsed.settings.responseStyle).toEqual({ preset: "concise", customText: "" });
   });
 });

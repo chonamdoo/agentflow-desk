@@ -624,6 +624,7 @@ fn verify_audit_matrix(
                 let req_tags: &[&str] = match tab {
                     AgentConfigTab::Files => &[
                         "body-header",
+                        "files-response-style-bar",
                         "files-list-hdr",
                         "files-row-hdr",
                         "files-legacy-hdr",
@@ -798,6 +799,50 @@ fn verify_audit_matrix(
                         );
                     }
                     pane.update(cx, |p, cx| {
+                        let mut empty_files = sample_files();
+                        if let Some(first) = empty_files.first_mut() {
+                            first.exists = false;
+                            first.is_default = Some(false);
+                        }
+                        p.set_snapshot_data(
+                            AgentConfigSnapshotData {
+                                files: empty_files,
+                                loaded_file: Some(AgentConfigFileContent {
+                                    root: "agentflow".to_string(),
+                                    path: "INSTRUCTIONS.md".to_string(),
+                                    exists: false,
+                                    is_default: false,
+                                    content: String::new(),
+                                    sha256: String::new(),
+                                }),
+                                mcp_servers: sample_mcp_servers(),
+                                hooks: sample_hooks(),
+                                skills: sample_skills(),
+                                loaded_session: Some(sample_loaded_populated()),
+                            },
+                            cx,
+                        );
+                    });
+                    let (empty_outer, empty_children, empty_probed) =
+                        measure_body_children(window, cx, pane, palette, pane_w, pane_h);
+                    check_body_geometry(
+                        &format!("tab[{vp_name}][{theme_name}][FilesEmptyPrimary]"),
+                        pane_w,
+                        empty_outer,
+                        &empty_children,
+                        &empty_probed,
+                        &[
+                            "body-header",
+                            "files-response-style-bar",
+                            "files-empty-instructions-hint",
+                            "files-list-hdr",
+                            "files-row-hdr",
+                            "files-toolbar",
+                            "files-split",
+                        ],
+                        failures,
+                    );
+                    pane.update(cx, |p, cx| {
                         p.pending_cli_sync_confirm = true;
                         cx.notify();
                     });
@@ -906,6 +951,167 @@ fn verify_audit_matrix(
                     });
                 }
             }
+        }
+    }
+
+    let bounds_overlap = |a: &Bounds<Pixels>, b: &Bounds<Pixels>| -> bool {
+        let al = f32::from(a.left());
+        let ar = f32::from(a.right());
+        let at = f32::from(a.top());
+        let ab = f32::from(a.bottom());
+        let bl = f32::from(b.left());
+        let br = f32::from(b.right());
+        let bt = f32::from(b.top());
+        let bb = f32::from(b.bottom());
+        al < br - 0.5 && bl < ar - 0.5 && at < bb - 0.5 && bt < ab - 0.5
+    };
+    let five_windows = [
+        (900.0_f32, 640.0_f32),
+        (1024.0, 700.0),
+        (1120.0, 720.0),
+        (1280.0, 800.0),
+        (1440.0, 900.0),
+    ];
+    for (win_w, win_h) in five_windows {
+        let pane_w = win_w - 260.0;
+        for (theme_name, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
+            let palette = ThemePalette::for_mode(mode);
+            pane.update(cx, |p, cx| {
+                p.theme_mode = mode;
+                p.active_tab = AgentConfigTab::Files;
+                p.set_response_style(desk_protocol::ResponseStyleSettings::default(), cx);
+                let mut empty_files = sample_files();
+                if let Some(first) = empty_files.first_mut() {
+                    first.exists = false;
+                    first.is_default = Some(false);
+                }
+                p.set_snapshot_data(
+                    AgentConfigSnapshotData {
+                        files: empty_files,
+                        loaded_file: Some(AgentConfigFileContent {
+                            root: "agentflow".to_string(),
+                            path: "INSTRUCTIONS.md".to_string(),
+                            exists: false,
+                            is_default: false,
+                            content: String::new(),
+                            sha256: String::new(),
+                        }),
+                        mcp_servers: sample_mcp_servers(),
+                        hooks: sample_hooks(),
+                        skills: sample_skills(),
+                        loaded_session: Some(sample_loaded_populated()),
+                    },
+                    cx,
+                );
+            });
+            let (outer, children, probed) =
+                measure_body_children(window, cx, pane, palette, pane_w, win_h);
+            check_body_geometry(
+                &format!("agent_cfg_5vp[{win_w:.0}x{win_h:.0}][{theme_name}]"),
+                pane_w,
+                outer,
+                &children,
+                &probed,
+                &[
+                    "files-response-style-bar",
+                    "files-empty-instructions-hint",
+                    "files-row-hdr",
+                    "files-toolbar-left",
+                    "files-toolbar-actions",
+                ],
+                failures,
+            );
+            let bar_items: Vec<Bounds<Pixels>> = probed
+                .iter()
+                .filter(|(t, _)| t.starts_with("files-response-style-bar["))
+                .map(|(_, b)| *b)
+                .collect();
+            let row0_items: Vec<Bounds<Pixels>> = probed
+                .iter()
+                .filter(|(t, _)| t == "files-row-hdr[0]" || t == "files-row-hdr[1]")
+                .take(2)
+                .map(|(_, b)| *b)
+                .collect();
+            let tb_left: Vec<Bounds<Pixels>> = probed
+                .iter()
+                .filter(|(t, _)| t.starts_with("files-toolbar-left["))
+                .map(|(_, b)| *b)
+                .collect();
+            let hint_items: Vec<Bounds<Pixels>> = probed
+                .iter()
+                .filter(|(t, _)| t.starts_with("files-empty-instructions-hint["))
+                .map(|(_, b)| *b)
+                .collect();
+            if bar_items.len() != 2 {
+                failures.push(format!(
+                    "agent_cfg_5vp[{win_w:.0}x{win_h:.0}][{theme_name}]: expected 2 items in files-response-style-bar, got {}",
+                    bar_items.len()
+                ));
+                continue;
+            }
+            let (bar_txt, bar_btn) = (bar_items[0], bar_items[1]);
+            let (bt_w, bt_h) = (f32::from(bar_txt.size.width), f32::from(bar_txt.size.height));
+            let (bb_w, bb_h) = (f32::from(bar_btn.size.width), f32::from(bar_btn.size.height));
+            if bt_w < 200.0
+                || bt_h < 14.0
+                || bb_w < 54.0
+                || !(16.0..=36.0).contains(&bb_h)
+                || bounds_overlap(&bar_txt, &bar_btn)
+            {
+                failures.push(format!(
+                    "agent_cfg_5vp[{win_w:.0}x{win_h:.0}][{theme_name}]: bad style bar txt={bt_w:.1}x{bt_h:.1} btn={bb_w:.1}x{bb_h:.1}"
+                ));
+            }
+            if row0_items.len() < 2
+                || bounds_overlap(&row0_items[0], &row0_items[1])
+                || !(12.0..=22.0).contains(&f32::from(row0_items[0].size.height))
+                || !(14.0..=32.0).contains(&f32::from(row0_items[1].size.height))
+            {
+                failures.push(format!(
+                    "agent_cfg_5vp[{win_w:.0}x{win_h:.0}][{theme_name}]: bad primary row title/badge {:?}",
+                    row0_items
+                ));
+            }
+            for (i, a) in tb_left.iter().enumerate() {
+                for (j, b) in tb_left.iter().enumerate().take(i) {
+                    if bounds_overlap(a, b) {
+                        failures.push(format!(
+                            "agent_cfg_5vp[{win_w:.0}x{win_h:.0}][{theme_name}]: files-toolbar-left[{j}] overlaps [{i}]"
+                        ));
+                    }
+                }
+            }
+            let Some(tb_badge) = tb_left.last().copied() else {
+                failures.push(format!(
+                    "agent_cfg_5vp[{win_w:.0}x{win_h:.0}][{theme_name}]: missing toolbar empty badge"
+                ));
+                continue;
+            };
+            let (tbb_w, tbb_h) = (f32::from(tb_badge.size.width), f32::from(tb_badge.size.height));
+            if tbb_w < 44.0 || !(14.0..=32.0).contains(&tbb_h) {
+                failures.push(format!(
+                    "agent_cfg_5vp[{win_w:.0}x{win_h:.0}][{theme_name}]: bad toolbar badge {tbb_w:.1}x{tbb_h:.1}"
+                ));
+            }
+            let Some(hint_b) = hint_items.first().copied() else {
+                failures.push(format!(
+                    "agent_cfg_5vp[{win_w:.0}x{win_h:.0}][{theme_name}]: missing empty hint"
+                ));
+                continue;
+            };
+            let (hw, hh) = (f32::from(hint_b.size.width), f32::from(hint_b.size.height));
+            if hw < 200.0 || hh < 16.0 || bounds_overlap(&tb_badge, &hint_b) {
+                failures.push(format!(
+                    "agent_cfg_5vp[{win_w:.0}x{win_h:.0}][{theme_name}]: bad hint {hw:.1}x{hh:.1}"
+                ));
+            }
+            println!(
+                "agent_cfg_empty_layout {theme_name}@{win_w:.0}x{win_h:.0}(pane={pane_w:.0}): bar_txt={bt_w:.1}x{bt_h:.1} bar_btn={bb_w:.1}x{bb_h:.1} list_title={:.1}x{:.1} list_badge={:.1}x{:.1} tb_badge={tbb_w:.1}x{tbb_h:.1} hint={hw:.1}x{hh:.1}",
+                f32::from(row0_items[0].size.width),
+                f32::from(row0_items[0].size.height),
+                f32::from(row0_items[1].size.width),
+                f32::from(row0_items[1].size.height),
+            );
         }
     }
 

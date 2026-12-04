@@ -208,6 +208,7 @@ pub enum BackendMsg {
     NavigateHome,
     NavigateConfirm,
     NavigateSettings,
+    NavigateSettingsGeneral,
     NavigateConnections,
     NavigateAutomations,
     SelectSchedule,

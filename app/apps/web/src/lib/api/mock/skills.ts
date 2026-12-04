@@ -1,4 +1,9 @@
-import type { AgentConfigDiff, AgentSkill, SkillVisibility } from "@codeden/contracts";
+import type {
+  AgentConfigDiff,
+  AgentConfigProvider,
+  AgentSkill,
+  SkillVisibility,
+} from "@codeden/contracts";
 import type { AgentConfigApi } from "../feature-apis";
 import { configFiles } from "./fixtures/config";
 
@@ -27,7 +32,10 @@ export function mockSkillsApi(
   const states = new Map<string, State>([["frontend-design", { value: "name-only" }]]);
   const skills = (): AgentSkill[] =>
     configFiles
-      .filter((f) => f.kind === "skill")
+      .filter(
+        (f): f is (typeof configFiles)[number] & { provider: AgentConfigProvider } =>
+          f.kind === "skill" && f.provider !== "all",
+      )
       .map((f) => {
         const state = states.get(f.name);
         const visibility = state && state.value !== "off" ? state.value : undefined;

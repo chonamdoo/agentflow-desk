@@ -7528,7 +7528,13 @@ done
         .expect("resolve direct bot cli");
         assert_eq!(
             direct_cli.shared_instructions.as_deref(),
-            Some("[Global Instructions]\nBot global rule.")
+            Some(
+                format!(
+                    "[Response Style]\n{}\n\n[Global Instructions]\nBot global rule.",
+                    crate::agent_instructions::DEFAULT_RESPONSE_STYLE_PROMPT_MD
+                )
+                .as_str()
+            )
         );
 
         let project_cli = BotCliTurn::resolve_for_bot(
@@ -7553,7 +7559,11 @@ done
         assert_eq!(
             project_cli.shared_instructions.as_deref(),
             Some(
-                "[Global Instructions]\nBot global rule.\n\n[Project Instructions]\nBot project rule."
+                format!(
+                    "[Response Style]\n{}\n\n[Global Instructions]\nBot global rule.\n\n[Project Instructions]\nBot project rule.",
+                    crate::agent_instructions::DEFAULT_RESPONSE_STYLE_PROMPT_MD
+                )
+                .as_str()
             )
         );
         assert!(

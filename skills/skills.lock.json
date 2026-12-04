@@ -814,6 +814,36 @@
             "upstream": null
           },
           "revoked": false
+        },
+        {
+          "version": "1.1.0",
+          "source": {
+            "path": "skills/desk/coding-and-review-principles/1.1.0",
+            "baseCommit": "c30d96225a9f6554ab9abe84caddbecbf84499b9"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "c24f9ab5a28ef2d6830a3f01c54cf8af26054d7d390dbb8b6299f694b030fb4f",
+              "bytes": 5433
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "e6242bb4b0749c3a437e90c9bd01f58fc1c3a155869c717f640a293c7e5260d4"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "c6490acadebca1f60c811f7a17a0acb9eabc3751a88f3a773f64c7110c8541ab",
+            "bytes": 5110
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
         }
       ]
     },
@@ -960,6 +990,42 @@
           "provenance": {
             "origin": "agentflow-desk",
             "upstream": "agentFlow@b421c977"
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
+      "id": "database-design",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/database-design/1.0.0",
+            "baseCommit": "c30d96225a9f6554ab9abe84caddbecbf84499b9"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "3f3006a82ed66985c39966503556f723d2a1de71522ee7c686a1c031b53a86bb",
+              "bytes": 13697
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "d98fd2b517befcd10f13c399458c7f6a1d68c57efc6987ff8d36fac3a62f2bb2"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "d19b88ed7dced4f0e5248f2043a24770476b5f7f4dd4bf4142c81b9470449425",
+            "bytes": 13349
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
           },
           "revoked": false
         }

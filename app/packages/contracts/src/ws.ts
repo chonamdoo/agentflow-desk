@@ -30,7 +30,7 @@ export const RunnerConnectionStatus = z.object({
   version: z.string().nullable(),
   providers: z.array(ProviderInfo),
   lastError: z.string().nullable(),
-  responsive: z.boolean().optional(),
+  responsive: z.preprocess((v) => (v === null ? false : v), z.boolean().optional()),
 });
 export type RunnerConnectionStatus = z.infer<typeof RunnerConnectionStatus>;
 

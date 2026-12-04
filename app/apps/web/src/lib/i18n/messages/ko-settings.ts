@@ -72,6 +72,34 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.inactiveForHelp": "정리 전 활동이 없는 일수입니다.",
   "settings.general.daysBeforeCleanup": "정리 전 일수",
   "settings.general.days": "일",
+  "settings.responseStyle.title": "응답 말투",
+  "settings.responseStyle.desc":
+    "Claude · Codex · Antigravity에 공통 적용할 답변 말투를 선택합니다. 공통 지침(INSTRUCTIONS.md)과 함께 동작합니다.",
+  "settings.responseStyle.presetLabel": "말투 프리셋",
+  "settings.responseStyle.preset.default.label": "쉬운 설명 · 간결체",
+  "settings.responseStyle.preset.default.desc":
+    "기본 · 쉬운 말(ELI5)과 간결한 문장(ASD-STE100)으로 답변합니다.",
+  "settings.responseStyle.preset.concise.label": "실용 · 핵심형",
+  "settings.responseStyle.preset.concise.desc":
+    "결론·근거·다음 행동만 군더더기 없이 짧게 답변합니다.",
+  "settings.responseStyle.preset.friendly.label": "친근 · 협업형",
+  "settings.responseStyle.preset.friendly.desc":
+    "부드럽고 협력적인 말투로 맥락과 선택지를 함께 안내합니다.",
+  "settings.responseStyle.preset.custom.label": "직접 입력",
+  "settings.responseStyle.preset.custom.desc":
+    "직접 적은 말투 규칙을 Claude · Codex · Antigravity에 공통 적용합니다.",
+  "settings.responseStyle.preset.none.label": "사용 안 함",
+  "settings.responseStyle.preset.none.desc":
+    "별도 말투 지침 없이 모델 기본 말투와 공통 지침만 사용합니다.",
+  "settings.responseStyle.customLabel": "직접 입력 말투 규칙",
+  "settings.responseStyle.customHelp":
+    "여기에 적은 말투 규칙을 모든 프로바이더에 공통 적용합니다. 말투를 끄려면 '사용 안 함'을 선택하세요.",
+  "settings.responseStyle.customPlaceholder":
+    "예: 결론을 먼저 3줄 이내로 요약하고, 기술 용어는 괄호로 짧게 풀어 설명해 주세요.",
+  "settings.responseStyle.customCharCount": "{count} / {max}자",
+  "settings.responseStyle.customOverLimit": "최대 {max}자까지 입력할 수 있습니다.",
+  "settings.responseStyle.saveButton": "말투 적용",
+  "settings.responseStyle.saving": "저장 중...",
   "settings.tokenSaver.title": "토큰 절약 모드",
   "settings.tokenSaver.noneLoaded": "로드된 프로바이더 없음",
   "settings.tokenSaver.desc":

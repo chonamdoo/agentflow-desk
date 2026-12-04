@@ -79,7 +79,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         "version": null,
                         "providers": providers,
                         "lastError": null,
-                        "responsive": null,
+                        "responsive": false,
                     }),
                 };
                 let projection = ProjectionReader::for_data_dir(&data_dir);

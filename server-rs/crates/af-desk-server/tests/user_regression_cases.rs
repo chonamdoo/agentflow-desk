@@ -1740,12 +1740,19 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     let wsys_idx = worker_args
         .iter()
         .position(|a| a == "--append-system-prompt")
-        .expect("claude worker receives default unified instructions");
-    assert!(worker_args[wsys_idx + 1].contains("[Global Instructions]"));
-    assert!(worker_args[wsys_idx + 1].contains("기본 응답 지침"));
-    assert!(worker_args[wsys_idx + 1].contains("쉬운 설명 (ELI5 원칙)"));
-    assert!(worker_args[wsys_idx + 1].contains("coding-and-review-principles@sha256:"));
-    assert!(worker_args[wsys_idx + 1].contains("기본 점검 기준"));
+        .expect("claude worker receives default response style");
+    assert!(worker_args[wsys_idx + 1].contains("[Response Style]"));
+    assert!(worker_args[wsys_idx + 1].contains("기본 응답 말투 (쉬운 설명 · 간결체)"));
+    assert!(worker_args[wsys_idx + 1].contains("ASD-STE100"));
+    assert!(!worker_args[wsys_idx + 1].contains("[Global Instructions]"));
+    assert!(!worker_args[wsys_idx + 1].contains("[Auto-Loaded Stack Skills]"));
+    let wprompt_idx = worker_args
+        .iter()
+        .position(|a| a == "-p")
+        .expect("claude worker -p prompt");
+    assert!(worker_args[wprompt_idx + 1].contains("coding-and-review-principles@sha256:"));
+    assert!(worker_args[wprompt_idx + 1].contains("10 Core Checks"));
+    assert!(worker_args[wprompt_idx + 1].ends_with("\n\n[User Message]\nplain worker task"));
     let worker_joined = worker_args.join("\n");
     assert!(!worker_joined.contains("AgentFlow Project Manager"));
     assert!(!worker_joined.contains("AgentFlow Home Orchestrator"));
@@ -1885,7 +1892,7 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
         .unwrap()
         .split_once("\n\n[User Message]\n")
         .expect("switched provider receives handoff");
-    assert!(prefix.starts_with("[Role & Workspace Context]\n[Global Instructions]\n"));
+    assert!(prefix.starts_with("[Role & Workspace Context]\n[Response Style]\n"));
     let handoff_idx = prefix
         .find("[Previous Conversation Handoff]\n")
         .expect("switched provider receives previous conversation handoff section");
@@ -2565,12 +2572,13 @@ for arg in "$@"; do
   fi
 done
 if [ "$IS_CLAUDE" -eq 1 ]; then
-  if [ "$2" = "earlier question" ]; then
+  last_line=$(printf '%s\n' "$2" | tail -n 1)
+  if [ "$last_line" = "earlier question" ]; then
     printf '%s\n' '{"result":"earlier answer","session_id":"previous-native-session"}'
     exit 0
   fi
   printf '%s\n' '{"is_error":true,"result":"You'\''ve hit your weekly limit · resets Monday 00:00 UTC"}'
-  if [ "$2" = "trigger weekly limit codex" ]; then
+  if [ "$last_line" = "trigger weekly limit codex" ]; then
     exit 0
   fi
   exit 1

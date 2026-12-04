@@ -1,4 +1,10 @@
-import type { AgentConfigDiff, AgentConfigFile, AgentConfigLocator } from "@codeden/contracts";
+import {
+  type AgentConfigDiff,
+  type AgentConfigFile,
+  type AgentConfigFileContent,
+  type AgentConfigFileLocator,
+  isUnifiedInstructionsFile,
+} from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, RotateCcw, Save, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -18,9 +24,10 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { ageShort } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { PatchDialog } from "./patch-dialog";
 
-export const locatorOf = (f: AgentConfigLocator): AgentConfigLocator => ({
+export const locatorOf = (f: AgentConfigFileLocator): AgentConfigFileLocator => ({
   root: f.root,
   projectId: f.projectId,
   path: f.path,
@@ -51,6 +58,7 @@ export function ConfigFileEditor({
 }) {
   const client = useClient();
   const queryClient = useQueryClient();
+  const { t } = useI18n();
   const locator = locatorOf(file);
   const key = ["agent-config-file", locator.root, locator.projectId ?? "", locator.path];
   const content = useQuery({ queryKey: key, queryFn: () => client.agentConfig.read(locator) });
@@ -81,7 +89,14 @@ export function ConfigFileEditor({
         expectedSha256: content.data?.sha256 ?? null,
       }),
     onSuccess: (res) => {
-      queryClient.setQueryData(key, res.file);
+      const updatedFile: AgentConfigFileContent = res.file ?? {
+        ...locator,
+        absolutePath: content.data?.absolutePath ?? file.absolutePath,
+        exists: true,
+        content: draft,
+        sha256: "sha256" in res ? res.sha256 : null,
+      };
+      queryClient.setQueryData(key, updatedFile);
       setReview(false);
       onChanged();
       toast.success(`Saved ${file.name}`, {
@@ -112,9 +127,17 @@ export function ConfigFileEditor({
   });
 
   const exists = content.data?.exists ?? file.exists;
+  const isUnifiedInstructions = isUnifiedInstructionsFile(file);
+  const showEmptyInstructionsHint =
+    isUnifiedInstructions && Boolean(content.data) && !exists && draft.trim() === "";
+  const effectivePlaceholder =
+    placeholder ??
+    (isUnifiedInstructions
+      ? t("agents.instructions.emptyPlaceholder")
+      : "Write instructions every session should follow…");
   return (
     <div hidden={hidden} className="flex min-w-0 flex-1 flex-col" data-testid="config-file-editor">
-      <div className="flex min-h-12 shrink-0 items-center gap-2 border-b border-line bg-s1 px-4 py-1.5 max-md:h-auto max-md:flex-wrap max-md:gap-y-1 max-md:px-2">
+      <div className="flex min-h-12 shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-b border-line bg-s1 px-4 py-1.5 max-md:h-auto max-md:px-2">
         {onBack && (
           <Button
             size="icon-sm"
@@ -132,7 +155,14 @@ export function ConfigFileEditor({
         >
           {file.absolutePath}
         </code>
-        {!exists && <span className="chip shrink-0 px-2 py-0.5 font-mono text-3xs">new file</span>}
+        {!exists && (
+          <span
+            className="chip shrink-0 px-2 py-0.5 font-mono text-3xs"
+            data-testid={isUnifiedInstructions ? "instructions-empty-badge" : undefined}
+          >
+            {isUnifiedInstructions ? t("agents.instructions.emptyBadge") : "new file"}
+          </span>
+        )}
         {dirty && (
           <span
             className="size-1.5 shrink-0 rounded-full bg-[var(--needs)]"
@@ -171,6 +201,14 @@ export function ConfigFileEditor({
           <Save /> Review & save
         </Button>
       </div>
+      {showEmptyInstructionsHint && (
+        <div
+          data-testid="instructions-empty-hint"
+          className="shrink-0 border-b border-line bg-s1/60 px-4 py-2 text-2xs leading-relaxed text-fg3"
+        >
+          {t("agents.instructions.emptyHint")}
+        </div>
+      )}
       <div className="min-h-0 flex-1 bg-sunk p-3">
         <div className="term h-full overflow-hidden p-0">
           {content.data ? (
@@ -180,7 +218,7 @@ export function ConfigFileEditor({
               value={draft}
               onChange={setDraft}
               onSave={() => dirty && void openReview()}
-              placeholder={placeholder ?? "Write instructions every session should follow…"}
+              placeholder={effectivePlaceholder}
             />
           ) : content.error ? (
             <p className="p-5 text-xs text-[var(--failed)]">{errorText(content.error)}</p>

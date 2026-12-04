@@ -7,32 +7,19 @@ import { ApprovalDecider, ApprovalDecision } from "./items";
  * on the provider id (Principle 5).
  */
 export const ProviderCapabilities = z.object({
-  /** Sessions can be resumed from `resumeToken()`. */
-  resume: z.boolean(),
-  /** Input can be injected into a running turn. */
-  steer: z.boolean(),
-  interrupt: z.boolean(),
-  /** Tool approvals can be routed to CodeDen. */
-  approvals: z.boolean(),
-  /** The agent can ask structured questions. */
-  userQuestions: z.boolean(),
-  /** Subagents surface as child threads. */
-  subagents: z.boolean(),
-  /** The conversation can be rolled back to an earlier turn. */
-  rollback: z.boolean(),
-  /**
-   * A conversation can be forked, leaving the original untouched: the runner's `provider.fork`
-   * copies it into a new one (a new resume token), and `SessionOptions.forkFrom` does the same
-   * as a session opens.
-   */
-  fork: z.boolean(),
-  /** Image attachments are accepted as input. */
-  images: z.boolean(),
-  planMode: z.boolean(),
-  reasoningEffort: z.boolean(),
-  /** MCP servers can be injected (required for CodeDen tools). */
-  mcp: z.boolean(),
-  skills: z.boolean(),
+  resume: z.boolean().default(false),
+  steer: z.boolean().default(false),
+  interrupt: z.boolean().default(false),
+  approvals: z.boolean().default(false),
+  userQuestions: z.boolean().default(false),
+  subagents: z.boolean().default(false),
+  rollback: z.boolean().default(false),
+  fork: z.boolean().default(false),
+  images: z.boolean().default(false),
+  planMode: z.boolean().default(false),
+  reasoningEffort: z.boolean().default(false),
+  mcp: z.boolean().default(false),
+  skills: z.boolean().default(false),
   /**
    * An autonomy change reaches a running turn from its next tool call. When false (or absent),
    * a running turn keeps its autonomy and the change applies from the next turn.
@@ -98,8 +85,14 @@ export const ModelInfo = z.object({
   resolvedId: z.string().optional(),
   label: z.string(),
   description: z.string().optional(),
-  efforts: z.array(ReasoningEffort).default([]),
-  defaultEffort: ReasoningEffort.optional(),
+  efforts: z.preprocess(
+    (v) => (Array.isArray(v) ? v.filter((item) => ReasoningEffort.safeParse(item).success) : v),
+    z.array(ReasoningEffort).default([]),
+  ),
+  defaultEffort: z.preprocess(
+    (v) => (ReasoningEffort.safeParse(v).success ? v : undefined),
+    ReasoningEffort.optional(),
+  ),
   isDefault: z.boolean().optional(),
   contextWindow: z.int().positive().optional(),
 });

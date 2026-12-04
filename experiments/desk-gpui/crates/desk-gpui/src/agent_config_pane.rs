@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use desk_protocol::{
     AgentConfigDiffResponse, AgentConfigFileContent, AgentConfigFileDescriptor,
     AgentConfigSyncCliResponse, AgentHookItem, AgentMcpServerItem, AgentSkillItem, DeskClient,
-    LoadedSessionAgentConfig, ProviderRegistry, WriteAgentConfigFileRequest,
+    LoadedSessionAgentConfig, ProviderRegistry, ResponseStyleSettings, WriteAgentConfigFileRequest,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -378,17 +378,64 @@ fn format_provider_label_ko(registry: &ProviderRegistry, raw: &str) -> String {
     registry.display_name(trimmed)
 }
 
-fn format_common_instructions_subtitle(registry: &ProviderRegistry) -> String {
+fn format_common_providers_label(registry: &ProviderRegistry) -> String {
     let names: Vec<String> = registry
         .cli_sync_ids()
         .into_iter()
         .map(|id| registry.display_name(id))
         .collect();
     if names.is_empty() {
-        "Claude · Codex · Antigravity 공통 적용".to_string()
+        "Claude · Codex · Antigravity".to_string()
     } else {
-        format!("{} 공통 적용", names.join(" · "))
+        names.join(" · ")
     }
+}
+
+fn format_common_instructions_subtitle(registry: &ProviderRegistry) -> String {
+    format!("{} 공통 적용", format_common_providers_label(registry))
+}
+
+pub fn format_response_style_summary(
+    style: &ResponseStyleSettings,
+    registry: &ProviderRegistry,
+) -> String {
+    let label = style.label_ko();
+    let providers = format_common_providers_label(registry);
+    match style.normalized_preset() {
+        "default" => format!("응답 말투: {label} (숨김 기본 적용 · {providers} 공통)"),
+        "none" => format!("응답 말투: {label} (모델 기본 말투 사용 · {providers} 공통)"),
+        "custom" => {
+            let custom = style.custom_text.trim();
+            if custom.is_empty() {
+                format!("응답 말투: {label} (미입력 · {providers} 공통)")
+            } else {
+                format!(
+                    "응답 말투: {label} ({} · {providers} 공통)",
+                    truncate_utf8_preview(custom, 28, "…")
+                )
+            }
+        }
+        _ => format!("응답 말투: {label} (적용 중 · {providers} 공통)"),
+    }
+}
+
+pub fn format_empty_primary_instructions_hint(registry: &ProviderRegistry) -> String {
+    format!(
+        "비어 있습니다. 추가 지침을 입력하면 {}에 공통 적용됩니다 (응답 말투와 함께 동작).",
+        format_common_providers_label(registry)
+    )
+}
+
+fn is_hidden_internal_skill_name(name: &str) -> bool {
+    name.trim()
+        .eq_ignore_ascii_case("coding-and-review-principles")
+}
+
+fn visible_skills(skills: &[AgentSkillItem]) -> Vec<&AgentSkillItem> {
+    skills
+        .iter()
+        .filter(|skill| !is_hidden_internal_skill_name(&skill.name))
+        .collect()
 }
 
 fn format_scope_label_ko(raw: &str) -> String {
@@ -497,10 +544,13 @@ pub fn parse_loaded_skill_items(
     items
         .iter()
         .enumerate()
-        .map(|(idx, item)| {
+        .filter_map(|(idx, item)| {
             let title = non_empty_str_field(item, "name")
                 .or_else(|| non_empty_str_field(item, "title"))
                 .unwrap_or_else(|| summarize_loaded_entry(item, &format!("스킬 {}", idx + 1)));
+            if is_hidden_internal_skill_name(&title) {
+                return None;
+            }
             let mut badges = Vec::new();
             if let Some(provider) = non_empty_str_field(item, "provider") {
                 badges.push(format_provider_label_ko(registry, &provider));
@@ -519,12 +569,12 @@ pub fn parse_loaded_skill_items(
                 }
             });
             let subtitle = non_empty_str_field(item, "path");
-            LoadedDetailItem {
+            Some(LoadedDetailItem {
                 title,
                 subtitle,
                 badges,
                 status_pill,
-            }
+            })
         })
         .collect()
 }
@@ -608,6 +658,18 @@ pub fn format_cli_sync_banner(
                     parts.push(format!("{cli_label}({path_label}) 동기화됨 · 백업: {bp}"));
                 } else {
                     parts.push(format!("{cli_label}({path_label}) 동기화됨"));
+                }
+            }
+            "cleaned" => {
+                synced_count += 1;
+                if let Some(bp) = backup {
+                    parts.push(format!(
+                        "{cli_label}({path_label}) 외부 CLI의 AgentFlow 관리 블록을 정리했습니다 · 백업: {bp}"
+                    ));
+                } else {
+                    parts.push(format!(
+                        "{cli_label}({path_label}) 외부 CLI의 AgentFlow 관리 블록을 정리했습니다"
+                    ));
                 }
             }
             "unchanged" => {
@@ -781,7 +843,9 @@ pub struct AgentConfigPane {
     client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
     runtime: Option<Arc<Runtime>>,
     on_back_to_settings: Option<BackToSettingsCallback>,
+    on_open_response_style_settings: Option<BackToSettingsCallback>,
     on_sync_cli: Option<SyncCliCallback>,
+    response_style: ResponseStyleSettings,
     registry: ProviderRegistry,
     projects: Vec<AgentConfigProjectRef>,
     sessions: Vec<AgentConfigSessionRef>,
@@ -851,7 +915,9 @@ impl AgentConfigPane {
             client_slot: None,
             runtime: None,
             on_back_to_settings: None,
+            on_open_response_style_settings: None,
             on_sync_cli: None,
+            response_style: ResponseStyleSettings::default(),
             registry: ProviderRegistry::default(),
             projects: Vec::new(),
             sessions: Vec::new(),
@@ -921,6 +987,17 @@ impl AgentConfigPane {
 
     pub fn set_on_back_to_settings(&mut self, cb: BackToSettingsCallback) {
         self.on_back_to_settings = Some(cb);
+    }
+
+    pub fn set_on_open_response_style_settings(&mut self, cb: BackToSettingsCallback) {
+        self.on_open_response_style_settings = Some(cb);
+    }
+
+    pub fn set_response_style(&mut self, style: ResponseStyleSettings, cx: &mut Context<Self>) {
+        if self.response_style != style {
+            self.response_style = style;
+            cx.notify();
+        }
     }
 
     pub fn set_on_sync_cli(&mut self, cb: SyncCliCallback) {
@@ -2280,6 +2357,47 @@ impl AgentConfigPane {
             palette,
         ));
 
+        let on_open_style = self
+            .on_open_response_style_settings
+            .clone()
+            .or_else(|| self.on_back_to_settings.clone());
+        let style_summary = format_response_style_summary(&self.response_style, &self.registry);
+        root = root.child(self.probe_children(
+            "files-response-style-bar",
+            well_surface(palette)
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .py(px(9.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .max_w_full()
+                        .text_size(px(12.0))
+                        .line_height(px(17.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(palette.fg))
+                        .child(style_summary),
+                )
+                .child(render_action_chip(
+                    "agent-cfg-change-response-style",
+                    "말투 변경",
+                    on_open_style.is_some(),
+                    palette,
+                    move |_, window, cx| {
+                        if let Some(cb) = &on_open_style {
+                            cb(window, cx);
+                        }
+                    },
+                )),
+        ));
+
         if self.new_file_open {
             root = root.child(
                 card_surface(palette)
@@ -2489,6 +2607,11 @@ impl AgentConfigPane {
             );
             let sel_is_primary = is_primary_file_selection(sel_root, sel_path, &self.files);
             let sel_is_legacy = is_legacy_file_selection(sel_root, sel_path, &self.files);
+            let loaded_is_empty = self
+                .loaded_file
+                .as_ref()
+                .is_none_or(|f| f.content.trim().is_empty());
+            let is_empty_primary = sel_is_primary && !exists && loaded_is_empty;
             let import_root = sel_root.clone();
             let import_path = sel_path.clone();
             let mut toolbar = self.probe_children(
@@ -2532,7 +2655,15 @@ impl AgentConfigPane {
                                         "읽기 전용 · 기존 CLI 참고 파일",
                                     ))
                                 })
-                                .when(is_default, |row| {
+                                .when(is_empty_primary, |row| {
+                                    row.child(status_pill(
+                                        palette,
+                                        "○",
+                                        "비어 있음",
+                                        StatusTone::Idle,
+                                    ))
+                                })
+                                .when(!is_empty_primary && is_default, |row| {
                                     row.child(status_pill(
                                         palette,
                                         "✓",
@@ -2540,7 +2671,7 @@ impl AgentConfigPane {
                                         StatusTone::Done,
                                     ))
                                 })
-                                .when(!sel_is_legacy && !exists && !is_default, |row| {
+                                .when(!sel_is_legacy && !exists && !is_default && !is_empty_primary, |row| {
                                     row.child(neutral_chip(palette, "새 파일"))
                                 })
                                 .when(!sel_is_legacy && dirty, |row| {
@@ -2672,6 +2803,21 @@ impl AgentConfigPane {
             }
             editor_col = editor_col.child(toolbar);
 
+            if sel_is_primary && !exists && self.file_draft.text().trim().is_empty() {
+                editor_col = editor_col.child(self.probe_children(
+                    "files-empty-instructions-hint",
+                    well_surface(palette)
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .text_size(px(11.5))
+                        .line_height(px(17.0))
+                        .text_color(rgb(palette.fg2))
+                        .child(format_empty_primary_instructions_hint(&self.registry)),
+                ));
+            }
+
             let editor_active =
                 !sel_is_legacy && self.active_field == Some(AgentFieldKey::FileEditor);
             let editor_focused = self.focus_handle.is_focused(window);
@@ -2764,6 +2910,11 @@ impl AgentConfigPane {
                                     view: cx.entity(),
                                     palette,
                                     text: self.file_draft.text().to_string(),
+                                    placeholder: if sel_is_primary && !exists {
+                                        Some("추가 공통 지침을 입력하세요 (비워 두면 선택한 응답 말투만 적용)")
+                                    } else {
+                                        None
+                                    },
                                     selected: self.file_draft.selected_range(),
                                     marked: self.file_draft.marked_range(),
                                     is_active: editor_active,
@@ -2835,8 +2986,14 @@ impl AgentConfigPane {
         let r = file.root.clone();
         let p = file.path.clone();
         let is_primary = file.is_primary();
+        let is_selected_with_content = selected
+            && self
+                .loaded_file
+                .as_ref()
+                .is_some_and(|f| !f.content.trim().is_empty());
+        let show_empty_primary = is_primary && !file.exists && !is_selected_with_content;
         let title_text = if is_primary {
-            "공통 지침 (INSTRUCTIONS.md)".to_string()
+            "공통 지침".to_string()
         } else {
             truncate_utf8_preview(file.display_title(), 28, "…")
         };
@@ -2895,19 +3052,23 @@ impl AgentConfigPane {
                                 )
                                 .child(status_pill(
                                     palette,
-                                    if file.exists || file.is_default == Some(true) {
+                                    if file.exists || (!show_empty_primary && file.is_default == Some(true)) {
                                         "✓"
+                                    } else if show_empty_primary {
+                                        "○"
                                     } else {
                                         "+"
                                     },
                                     if file.exists {
                                         "있음"
+                                    } else if show_empty_primary {
+                                        "비어 있음"
                                     } else if file.is_default == Some(true) {
                                         "기본 내장"
                                     } else {
                                         "미생성"
                                     },
-                                    if file.exists || file.is_default == Some(true) {
+                                    if file.exists || (!show_empty_primary && file.is_default == Some(true)) {
                                         StatusTone::Done
                                     } else {
                                         StatusTone::Idle
@@ -2930,11 +3091,22 @@ impl AgentConfigPane {
                             .font_family(MONO_FONT_FAMILY)
                             .text_size(px(10.5))
                             .text_color(rgb(palette.fg4))
-                            .child(format!(
-                                "{} · {}",
-                                format_provider_label_ko(&self.registry, file.resolved_provider()),
-                                format_scope_label_ko(file.resolved_scope())
-                            )),
+                            .child(if is_primary {
+                                format!(
+                                    "{} · {}",
+                                    file.path,
+                                    format_scope_label_ko(file.resolved_scope())
+                                )
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    format_provider_label_ko(
+                                        &self.registry,
+                                        file.resolved_provider()
+                                    ),
+                                    format_scope_label_ko(file.resolved_scope())
+                                )
+                            }),
                     ),
             )
     }
@@ -3981,6 +4153,7 @@ impl AgentConfigPane {
     }
 
     fn render_skills_tab(&self, palette: &'static ThemePalette) -> gpui::Div {
+        let skills = visible_skills(&self.skills);
         let mut root = div()
             .w_full()
             .flex_shrink_0()
@@ -3992,9 +4165,9 @@ impl AgentConfigPane {
                 .text_size(px(14.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg))
-                .child(format!("에이전트 스킬 ({})", self.skills.len())),
+                .child(format!("에이전트 스킬 ({})", skills.len())),
         );
-        if self.skills.is_empty() {
+        if skills.is_empty() {
             root = root.child(
                 well_surface(palette)
                     .w_full()
@@ -4004,7 +4177,7 @@ impl AgentConfigPane {
                     .child("등록된 스킬이 없습니다. '메모리 · 파일' 탭에서 skills/ 경로로 새 스킬을 추가할 수 있습니다."),
             );
         } else {
-            for skill in &self.skills {
+            for skill in skills {
                 let enabled = skill.enabled.unwrap_or(true);
                 root = root.child(
                     self.probe_children(
@@ -4893,6 +5066,7 @@ struct AgentMultilineEditorHook {
     view: Entity<AgentConfigPane>,
     palette: &'static ThemePalette,
     text: String,
+    placeholder: Option<&'static str>,
     selected: Range<usize>,
     marked: Option<Range<usize>>,
     is_active: bool,
@@ -5179,6 +5353,47 @@ impl gpui::Element for AgentMultilineEditorHook {
                     cx,
                 );
             }
+            if self.text.is_empty()
+                && let Some(placeholder) = self.placeholder
+            {
+                let font = gpui::font(MONO_FONT_FAMILY);
+                let display: SharedString = placeholder.into();
+                let runs = [TextRun {
+                    len: display.len(),
+                    font,
+                    color: rgb(self.palette.fg4).into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                let text_left =
+                    bounds.left() + px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX);
+                let visible_right = if viewport_bounds.size.width > px(0.0) {
+                    viewport_bounds.right().min(bounds.right())
+                } else {
+                    bounds.right()
+                };
+                let wrap_width =
+                    (visible_right - text_left - px(EDITOR_TEXT_PAD_X_PX)).max(px(120.0));
+                let line_height = px(EDITOR_LINE_HEIGHT_PX);
+                if let Ok(lines) = window
+                    .text_system()
+                    .shape_text(display, px(11.5), &runs, Some(wrap_width), None)
+                {
+                    let mut y = bounds.top() + px(EDITOR_TOP_PAD_PX);
+                    for line in &lines {
+                        let _ = line.paint(
+                            gpui::point(text_left, y),
+                            line_height,
+                            gpui::TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        y += line.size(line_height).height;
+                    }
+                }
+            }
             if self.is_active
                 && self.focused
                 && let Some(pos) = prepaint.caret_pos
@@ -5455,6 +5670,21 @@ mod tests {
         let partial_err_msg = format_cli_sync_banner(&registry, &partial_err_resp).unwrap_err();
         assert!(partial_err_msg.contains("Claude(CLAUDE.md) 동기화됨"));
         assert!(partial_err_msg.contains("Codex 오류(권한 거부)"));
+
+        let cleaned_resp = AgentConfigSyncCliResponse {
+            ok: true,
+            outcomes: vec![desk_protocol::CliSyncTargetOutcome {
+                root: "claude".to_string(),
+                path: "CLAUDE.md".to_string(),
+                status: "cleaned".to_string(),
+                reason: None,
+                backup_path: None,
+            }],
+        };
+        let cleaned_banner = format_cli_sync_banner(&registry, &cleaned_resp).unwrap();
+        assert!(
+            cleaned_banner.contains("Claude(CLAUDE.md) 외부 CLI의 AgentFlow 관리 블록을 정리했습니다")
+        );
     }
 
     #[test]
@@ -5594,5 +5824,83 @@ mod tests {
         assert!(!MCP_SESSION_ISOLATION_NOTICE.contains("봇 연결 설정"));
         assert!(CLI_SYNC_DEFAULT_PROFILE_NOTICE.contains("기본 프로필 계정"));
         assert!(CLI_SYNC_DEFAULT_PROFILE_NOTICE.contains("중복 적용될 수 있습니다"));
+    }
+
+    #[test]
+    fn response_style_summary_and_empty_instructions_hint_render_clean_korean() {
+        let registry = ProviderRegistry::default();
+        let default_style = ResponseStyleSettings::default();
+        let summary = format_response_style_summary(&default_style, &registry);
+        assert_eq!(
+            summary,
+            "응답 말투: 쉬운 설명 · 간결체 (숨김 기본 적용 · Claude · Codex · Antigravity 공통)"
+        );
+
+        let concise = ResponseStyleSettings {
+            preset: "concise".to_string(),
+            custom_text: String::new(),
+        };
+        assert!(format_response_style_summary(&concise, &registry).contains("실용 · 핵심형"));
+
+        let custom = ResponseStyleSettings {
+            preset: "custom".to_string(),
+            custom_text: "짧고 명확하게 답변".to_string(),
+        };
+        let custom_summary = format_response_style_summary(&custom, &registry);
+        assert!(custom_summary.contains("직접 입력"));
+        assert!(custom_summary.contains("짧고 명확하게 답변"));
+
+        let none_style = ResponseStyleSettings {
+            preset: "none".to_string(),
+            custom_text: String::new(),
+        };
+        assert!(format_response_style_summary(&none_style, &registry).contains("사용 안 함"));
+
+        assert_eq!(
+            format_empty_primary_instructions_hint(&registry),
+            "비어 있습니다. 추가 지침을 입력하면 Claude · Codex · Antigravity에 공통 적용됩니다 (응답 말투와 함께 동작)."
+        );
+    }
+
+    #[test]
+    fn internal_coding_and_review_principles_skill_remains_hidden() {
+        let skills = vec![
+            AgentSkillItem {
+                name: "coding-and-review-principles".to_string(),
+                provider: "agentflow".to_string(),
+                enabled: Some(true),
+                visibility: Some("켜짐".to_string()),
+                path: Some("skills/coding-and-review-principles/SKILL.md".to_string()),
+            },
+            AgentSkillItem {
+                name: "write-for-work".to_string(),
+                provider: "agentflow".to_string(),
+                enabled: Some(true),
+                visibility: Some("켜짐".to_string()),
+                path: Some("skills/write-for-work/SKILL.md".to_string()),
+            },
+        ];
+        let shown = visible_skills(&skills);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].name, "write-for-work");
+
+        let registry = ProviderRegistry::default();
+        let loaded = parse_loaded_skill_items(
+            &registry,
+            &[
+                json!({
+                    "name": "coding-and-review-principles",
+                    "provider": "agentflow",
+                    "enabled": true
+                }),
+                json!({
+                    "name": "write-for-work",
+                    "provider": "agentflow",
+                    "enabled": true
+                }),
+            ],
+        );
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title, "write-for-work");
     }
 }

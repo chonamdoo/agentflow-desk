@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::settings::KNOWN_PROVIDER_IDS;
 use af_desk_db::{DeskDb, SessionRecord};
 use af_desk_server::agent_instructions::{
-    DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, global_instructions_path, project_instructions_path,
+    DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, DEFAULT_RESPONSE_STYLE_PROMPT_MD,
+    RESPONSE_STYLE_SECTION_HEADER, global_instructions_path, project_instructions_path,
     sync_instructions_to_installed_clis,
 };
 use af_desk_server::agy_acp::permission_outcome_for_policy;
@@ -375,19 +376,26 @@ async fn every_provider_injects_default_and_project_instructions() {
     fs::create_dir_all(&data_dir).expect("data dir");
     fs::create_dir_all(project_dir.join(".agent-flow")).expect("project af dir");
 
+    assert_eq!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, "");
     let baseline_effective = EffectiveInstructions::load(&data_dir, None);
     let baseline_text = baseline_effective
         .as_deref()
-        .expect("baseline default instructions must load when INSTRUCTIONS.md absent");
-    assert!(baseline_text.contains("[Global Instructions]"));
-    assert!(baseline_text.contains(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.trim()));
+        .expect("default response style must load when INSTRUCTIONS.md absent");
+    assert!(baseline_text.contains(RESPONSE_STYLE_SECTION_HEADER));
+    assert!(baseline_text.contains(DEFAULT_RESPONSE_STYLE_PROMPT_MD.trim()));
+    assert!(!baseline_text.contains("[Global Instructions]"));
 
+    let global_rule = "Always include exact file paths.";
+    fs::write(global_instructions_path(&data_dir), global_rule).expect("write global rule");
     let proj_rule = "Conformance project boundary rule.";
     fs::write(project_instructions_path(&project_dir), proj_rule).expect("write project rule");
     let project_effective = EffectiveInstructions::load(&data_dir, Some(&project_dir));
     let project_text = project_effective
         .as_deref()
-        .expect("project instructions must load");
+        .expect("response style + global + project instructions must load");
+    assert!(project_text.contains(RESPONSE_STYLE_SECTION_HEADER));
+    assert!(project_text.contains("[Global Instructions]"));
+    assert!(project_text.contains(global_rule));
     assert!(project_text.contains("[Project Instructions]"));
     assert!(project_text.contains(proj_rule));
 
@@ -418,8 +426,9 @@ async fn every_provider_injects_default_and_project_instructions() {
             provider,
             &first,
             false,
-            DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.trim(),
+            DEFAULT_RESPONSE_STYLE_PROMPT_MD.trim(),
         );
+        assert_instructions_delivered(provider, &first, false, global_rule);
         assert_instructions_delivered(provider, &first, false, proj_rule);
 
         let resume = provider.launch(&TurnRequest {

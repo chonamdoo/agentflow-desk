@@ -60,8 +60,16 @@ export function NewConfigFileDialog({
         { create: true },
       ),
     onSuccess: (res) => {
-      toast.success(`Created ${name}`, { description: res.file.absolutePath });
-      onCreated(res.file);
+      const loc = newConfigLocation(kind, provider, scope, name, projectId);
+      const createdFile: AgentConfigFileContent = res.file ?? {
+        ...loc,
+        absolutePath: loc.path,
+        exists: true,
+        content: newConfigTemplate(kind, provider, name, description),
+        sha256: "sha256" in res ? res.sha256 : null,
+      };
+      toast.success(`Created ${name}`, { description: createdFile.absolutePath });
+      onCreated(createdFile);
       onOpenChange(false);
       setName("");
       setDescription("");

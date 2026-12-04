@@ -165,6 +165,14 @@ export const enPages = {
   "agents.mcp.subtab.marketplace": "Marketplace",
   "agents.mcp.subtab.manual": "Installed & Manual",
   "agents.tab.hooks": "Hooks",
+  "agents.commonGroup": "Common instructions",
+  "agents.instructions.emptyBadge": "empty",
+  "agents.instructions.rowDesc": "Shared instructions for Claude · Codex · Antigravity",
+  "agents.instructions.emptyRowDesc": "Empty · add instructions shared across providers",
+  "agents.instructions.emptyPlaceholder":
+    "Empty. Add shared instructions to apply across Claude · Codex · Antigravity alongside your response style setting.",
+  "agents.instructions.emptyHint":
+    "Common instructions (INSTRUCTIONS.md) are currently empty. Rules saved here apply across Claude · Codex · Antigravity alongside Settings → General → Response style.",
   "project.localFolder": "Local folder",
   "project.remoteMissingTitle": "The folder no longer has this GitHub remote on origin",
   "project.remoteMissingAria": "GitHub remote missing",

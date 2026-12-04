@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use af_desk_db::settings::{ResponseStyleSettingsData, read_response_style_settings};
 use af_skill_bundle::auto_resolve::{
     AutoSkillResolution, AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS,
     MANDATORY_CODING_PRINCIPLES_SKILL_ID, MAX_AUTO_SKILLS_LIMIT, ResolvedAutoSkill,
@@ -22,22 +23,70 @@ use crate::providers::SupportedProvider;
 /// Canonical filename for unified AgentFlow agent instructions.
 pub const AGENTFLOW_INSTRUCTIONS_FILENAME: &str = "INSTRUCTIONS.md";
 
-/// Built-in default unified instructions (ELI5 + ASD-STE100 starter shared across Claude, Codex, and Antigravity).
-pub const DEFAULT_AGENTFLOW_INSTRUCTIONS_MD: &str = r#"# 기본 응답 지침 (Claude · Codex · Antigravity 공통)
+pub const DEFAULT_AGENTFLOW_INSTRUCTIONS_MD: &str = "";
 
-## 쉬운 설명 (ELI5 원칙)
-- 결론과 이유, 다음 할 일을 먼저 말한다.
-- 전문 용어를 처음 쓸 때는 일상어로 짧게 풀어 설명한다.
-- 억지 비유나 과장 표현은 쓰지 않는다.
+pub const RESPONSE_STYLE_SECTION_HEADER: &str = "[Response Style]";
 
-## 간결한 문장 (ASD-STE100 원칙)
-- 한 문장에 한 가지 내용만 담고 짧게 쓴다.
-- 수동형 대신 누가 무엇을 하는지 드러나는 능동형으로 쓴다.
-- 같은 개념에는 같은 용어를 일관되게 쓴다.
+pub const DEFAULT_RESPONSE_STYLE_PROMPT_MD: &str = r#"## 기본 응답 말투 (쉬운 설명 · 간결체)
 
-## 정확성
-- 코드, 명령어, 파일 경로, 오류 문구는 원문 그대로 유지한다.
-- 확인하지 않은 내용은 추측하지 않고 확인이 필요하다고 밝힌다."#;
+- **결론 먼저**: 서론·인사·미사여구 없이 첫 1~2문장에 핵심 답과 상태를 먼저 쓴다.
+- **한 문장 한 사실 (ASD-STE100)**: 문장을 짧고 단순한 능동태로 쓴다(설명은 한 문장 20~25어절 이내, 절차는 동작 하나당 한 줄). 수동태·이중 부정·긴 관계절·4개 이상 명사 연쇄를 피한다.
+- **쉬운 말 + 용어 고정 (ELI5)**: 중학생도 한 번에 이해할 일상어를 쓰되, 사실·수치·제약·리스크는 하나도 빼지 않는다. 같은 개념은 답변 끝까지 같은 단어로 부르고, 꼭 필요한 전문 용어·약어는 처음 나올 때만 괄호로 1회 짧게 풀어 쓴다.
+- **목록 우선**: 항목이나 단계가 3개 이상이면 긴 문단 대신 번호 목록·글머리표·표로 정리한다.
+- **기술 원문 보존**: 코드, CLI 명령, 파일 경로, 심볼명, 에러 원문은 절대 번역하거나 바꾸지 않는다.
+- **검증 기준**: 독자가 추가 질문 없이 바로 다음 행동을 할 수 있고, 엔지니어가 대조해도 기술 사실이 100% 일치하게 쓴다."#;
+
+pub const CONCISE_RESPONSE_STYLE_PROMPT_MD: &str = r#"## 응답 말투 (실용 · 핵심형)
+
+- **핵심만 전달**: 인사·서론·부연 설명 없이 결론, 근거, 다음 행동만 짧게 쓴다.
+- **목록 정리**: 항목이나 단계가 여럿이면 짧은 글머리표나 번호 목록으로 정리한다.
+- **기술 원문 보존**: 코드, CLI 명령, 파일 경로, 심볼명, 에러 원문은 절대 번역하거나 바꾸지 않는다.
+- **사실 정확성**: 확인하지 않은 내용은 추측하지 않고 확인이 필요하다고 밝힌다."#;
+
+pub const FRIENDLY_RESPONSE_STYLE_PROMPT_MD: &str = r#"## 응답 말투 (친근 · 협업형)
+
+- **협력적인 어조**: 부드럽고 협력적인 말투로 맥락과 선택지를 명확하게 안내한다.
+- **읽기 쉬운 구성**: 핵심 요약 뒤에 배경, 대안, 다음 행동을 단계별로 정리한다.
+- **기술 원문 보존**: 코드, CLI 명령, 파일 경로, 심볼명, 에러 원문은 절대 번역하거나 바꾸지 않는다.
+- **사실 정확성**: 친근한 표현을 쓰더라도 사실·수치·제약·리스크는 빠짐없이 정확하게 전달한다."#;
+
+pub fn response_style_preset_label(preset: &str) -> &'static str {
+    match preset {
+        "concise" => "실용 · 핵심형",
+        "friendly" => "친근 · 협업형",
+        "custom" => "직접 입력",
+        "none" => "사용 안 함",
+        _ => "쉬운 설명 · 간결체",
+    }
+}
+
+pub fn resolve_response_style_prompt(style: &ResponseStyleSettingsData) -> Option<String> {
+    match style.preset.as_str() {
+        "concise" => Some(CONCISE_RESPONSE_STYLE_PROMPT_MD.to_string()),
+        "friendly" => Some(FRIENDLY_RESPONSE_STYLE_PROMPT_MD.to_string()),
+        "custom" => {
+            let trimmed = style.custom_text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        "none" => None,
+        _ => Some(DEFAULT_RESPONSE_STYLE_PROMPT_MD.to_string()),
+    }
+}
+
+pub fn load_active_response_style(data_dir: &Path) -> (ResponseStyleSettingsData, Option<String>) {
+    let settings_path = data_dir.join("settings.json");
+    let style = match read_regular_utf8_guarded_outcome(&settings_path, Some(data_dir)) {
+        GuardedReadOutcome::Present(raw) => serde_json::from_str::<Value>(&raw)
+            .ok()
+            .map(|parsed| read_response_style_settings(&parsed))
+            .unwrap_or_default(),
+        GuardedReadOutcome::NotFound | GuardedReadOutcome::Rejected => {
+            ResponseStyleSettingsData::default()
+        }
+    };
+    let prompt = resolve_response_style_prompt(&style);
+    (style, prompt)
+}
 
 const MAX_INSTRUCTIONS_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DIFF_DP_CELLS: usize = 4_000_000;
@@ -235,6 +284,7 @@ pub fn resolve_workspace_auto_skills_injection(
     if has_mandatory
         && let Some(mandatory_release) = releases
             .iter()
+            .rev()
             .find(|r| !r.release.revoked && r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID)
     {
         seen_ids.insert(mandatory_release.id.clone());
@@ -276,7 +326,11 @@ pub fn resolve_workspace_auto_skills_injection(
         if pin.is_empty() || !seen_ids.insert(pin.to_string()) {
             continue;
         }
-        let Some(found) = releases.iter().find(|r| !r.release.revoked && r.id == pin) else {
+        let Some(found) = releases
+            .iter()
+            .rev()
+            .find(|r| !r.release.revoked && r.id == pin)
+        else {
             continue;
         };
         let resolved = ResolvedAutoSkill {
@@ -655,7 +709,6 @@ fn read_regular_utf8_guarded(path: &Path, guard_parent: Option<&Path>) -> Option
     }
 }
 
-/// Loads only the global `INSTRUCTIONS.md` verbatim for manual CLI synchronization, or `DEFAULT_AGENTFLOW_INSTRUCTIONS_MD` when absent.
 pub fn load_global_instructions_for_cli_sync(
     data_dir: &Path,
 ) -> Result<String, AgentInstructionsError> {
@@ -672,57 +725,69 @@ pub fn load_global_instructions_for_cli_sync(
         }
         Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Ok(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.to_string());
+            return Ok(
+                resolve_response_style_prompt(&ResponseStyleSettingsData::default())
+                    .unwrap_or_default(),
+            );
         }
         Err(err) => return Err(AgentInstructionsError::Io(err.to_string())),
     }
     let global_path = global_instructions_path(data_dir);
-    let meta = match fs::symlink_metadata(&global_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Ok(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.to_string());
+    let user_global = match fs::symlink_metadata(&global_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AgentInstructionsError::SymlinkRejected(
+                    global_path.display().to_string(),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(AgentInstructionsError::NotRegularFile(
+                    global_path.display().to_string(),
+                ));
+            }
+            if meta.len() > MAX_INSTRUCTIONS_BYTES {
+                return Err(AgentInstructionsError::TooLarge(
+                    global_path.display().to_string(),
+                ));
+            }
+            let bytes = fs::read(&global_path)
+                .map_err(|err| AgentInstructionsError::Io(err.to_string()))?;
+            let text = String::from_utf8(bytes).map_err(|_| {
+                AgentInstructionsError::InvalidUtf8(global_path.display().to_string())
+            })?;
+            Some(text)
         }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => return Err(AgentInstructionsError::Io(err.to_string())),
     };
-    if meta.file_type().is_symlink() {
-        return Err(AgentInstructionsError::SymlinkRejected(
-            global_path.display().to_string(),
-        ));
+    let (_, style_prompt) = load_active_response_style(data_dir);
+    match (style_prompt, user_global) {
+        (Some(style), Some(user)) if !user.trim().is_empty() => {
+            Ok(format!("{}\n\n{user}", style.trim()))
+        }
+        (Some(style), _) => Ok(style),
+        (None, Some(user)) if !user.trim().is_empty() => Ok(user),
+        (None, _) => Ok(String::new()),
     }
-    if !meta.is_file() {
-        return Err(AgentInstructionsError::NotRegularFile(
-            global_path.display().to_string(),
-        ));
-    }
-    if meta.len() > MAX_INSTRUCTIONS_BYTES {
-        return Err(AgentInstructionsError::TooLarge(
-            global_path.display().to_string(),
-        ));
-    }
-    let bytes =
-        fs::read(&global_path).map_err(|err| AgentInstructionsError::Io(err.to_string()))?;
-    String::from_utf8(bytes)
-        .map_err(|_| AgentInstructionsError::InvalidUtf8(global_path.display().to_string()))
 }
 
-/// Loads global and optional project `INSTRUCTIONS.md`, falling back to `DEFAULT_AGENTFLOW_INSTRUCTIONS_MD` when global file is absent and rejecting symlinks.
 pub fn load_effective_instructions(data_dir: &Path, project_dir: Option<&Path>) -> Option<String> {
     let mut sections = Vec::new();
+    let (_, style_prompt) = load_active_response_style(data_dir);
+    if let Some(style) = style_prompt {
+        let trimmed = style.trim();
+        if !trimmed.is_empty() {
+            sections.push(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{trimmed}"));
+        }
+    }
     let global_path = global_instructions_path(data_dir);
-    match read_regular_utf8_guarded_outcome(&global_path, Some(data_dir)) {
-        GuardedReadOutcome::Present(raw) => {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                sections.push(format!("[Global Instructions]\n{trimmed}"));
-            }
+    if let GuardedReadOutcome::Present(raw) =
+        read_regular_utf8_guarded_outcome(&global_path, Some(data_dir))
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            sections.push(format!("[Global Instructions]\n{trimmed}"));
         }
-        GuardedReadOutcome::NotFound => {
-            sections.push(format!(
-                "[Global Instructions]\n{}",
-                DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.trim()
-            ));
-        }
-        GuardedReadOutcome::Rejected => {}
     }
     if let Some(proj_dir) = project_dir
         && !is_symlink_path(proj_dir).unwrap_or(true)
@@ -1175,13 +1240,42 @@ fn sync_single_cli_target(content: &str, home: &Path, target: &str) -> CliSyncTa
     }
 }
 
-/// Explicitly and manually syncs unified instructions content to installed provider CLI files, rejecting symlinks.
-pub fn sync_instructions_to_installed_clis(
-    content: &str,
-    home: &Path,
-    targets: Option<&[String]>,
-) -> Vec<CliSyncTargetOutcome> {
-    let resolved_targets: Vec<String> = match targets {
+pub const CLI_SYNC_MANAGED_START: &str = "<!-- agentflow-desk:managed:start -->";
+pub const CLI_SYNC_MANAGED_END: &str = "<!-- agentflow-desk:managed:end -->";
+
+pub fn wrap_cli_sync_managed_section(content: &str) -> String {
+    let trimmed = content.trim_end_matches('\n');
+    format!("{CLI_SYNC_MANAGED_START}\n{trimmed}\n{CLI_SYNC_MANAGED_END}\n")
+}
+
+pub fn strip_cli_sync_managed_section(raw: &str) -> Option<String> {
+    if let Some(start_idx) = raw.find(CLI_SYNC_MANAGED_START) {
+        let after_start = start_idx + CLI_SYNC_MANAGED_START.len();
+        if let Some(end_rel) = raw[after_start..].find(CLI_SYNC_MANAGED_END) {
+            let end_idx = after_start + end_rel + CLI_SYNC_MANAGED_END.len();
+            let before = raw[..start_idx].trim_end_matches(['\r', '\n']);
+            let after = raw[end_idx..].trim_start_matches(['\r', '\n']);
+            let merged = match (before.is_empty(), after.is_empty()) {
+                (true, true) => String::new(),
+                (false, true) => format!("{before}\n"),
+                (true, false) => after.to_string(),
+                (false, false) => format!("{before}\n\n{after}"),
+            };
+            return Some(merged);
+        }
+    }
+    let trimmed = raw.trim();
+    if trimmed == DEFAULT_RESPONSE_STYLE_PROMPT_MD.trim()
+        || trimmed == CONCISE_RESPONSE_STYLE_PROMPT_MD.trim()
+        || trimmed == FRIENDLY_RESPONSE_STYLE_PROMPT_MD.trim()
+    {
+        return Some(String::new());
+    }
+    None
+}
+
+fn resolve_sync_targets(targets: Option<&[String]>) -> Vec<String> {
+    match targets {
         None => SupportedProvider::ALL
             .into_iter()
             .filter(|provider| provider.descriptor().cli_sync.is_some())
@@ -1198,10 +1292,156 @@ pub fn sync_instructions_to_installed_clis(
             }
             ordered
         }
-    };
-    resolved_targets
+    }
+}
+
+/// Explicitly and manually syncs unified instructions content to installed provider CLI files, rejecting symlinks.
+pub fn sync_instructions_to_installed_clis(
+    content: &str,
+    home: &Path,
+    targets: Option<&[String]>,
+) -> Vec<CliSyncTargetOutcome> {
+    resolve_sync_targets(targets)
         .iter()
         .map(|target| sync_single_cli_target(content, home, target))
+        .collect()
+}
+
+pub fn sync_managed_instructions_to_installed_clis(
+    content: &str,
+    home: &Path,
+    targets: Option<&[String]>,
+) -> Vec<CliSyncTargetOutcome> {
+    let wrapped = wrap_cli_sync_managed_section(content);
+    sync_instructions_to_installed_clis(&wrapped, home, targets)
+}
+
+fn clean_single_cli_target(home: &Path, target: &str) -> CliSyncTargetOutcome {
+    let Some((root, parent_dir, rel_path)) = cli_sync_spec(home, target) else {
+        return outcome_with_status(
+            target,
+            "",
+            "error",
+            Some(format!("Unsupported CLI target: {target}")),
+            None,
+        );
+    };
+    let parent_meta = match fs::symlink_metadata(&parent_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return outcome_with_status(
+                root,
+                rel_path,
+                "skipped",
+                Some("CLI configuration directory is not installed".to_string()),
+                None,
+            );
+        }
+        Err(err) => {
+            return outcome_with_status(root, rel_path, "error", Some(err.to_string()), None);
+        }
+    };
+    if parent_meta.file_type().is_symlink() {
+        return outcome_with_status(
+            root,
+            rel_path,
+            "error",
+            Some("Refusing to write into symlinked CLI directory".to_string()),
+            None,
+        );
+    }
+    if !parent_meta.is_dir() {
+        return outcome_with_status(
+            root,
+            rel_path,
+            "error",
+            Some("CLI configuration path is not a directory".to_string()),
+            None,
+        );
+    }
+    let target_file = parent_dir.join(rel_path);
+    let existing_bytes = match fs::symlink_metadata(&target_file) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return outcome_with_status(
+                root,
+                rel_path,
+                "error",
+                Some("Refusing to overwrite symlinked CLI instructions file".to_string()),
+                None,
+            );
+        }
+        Ok(meta) if !meta.is_file() => {
+            return outcome_with_status(
+                root,
+                rel_path,
+                "error",
+                Some("Target instructions path is not a regular file".to_string()),
+                None,
+            );
+        }
+        Ok(meta) if meta.len() > MAX_INSTRUCTIONS_BYTES => {
+            return outcome_with_status(
+                root,
+                rel_path,
+                "error",
+                Some(format!(
+                    "Target instructions file exceeds {} bytes limit",
+                    MAX_INSTRUCTIONS_BYTES
+                )),
+                None,
+            );
+        }
+        Ok(_) => match fs::read(&target_file) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return outcome_with_status(root, rel_path, "error", Some(err.to_string()), None);
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return outcome_with_status(root, rel_path, "unchanged", None, None);
+        }
+        Err(err) => {
+            return outcome_with_status(root, rel_path, "error", Some(err.to_string()), None);
+        }
+    };
+    let Ok(existing_text) = String::from_utf8(existing_bytes.clone()) else {
+        return outcome_with_status(root, rel_path, "unchanged", None, None);
+    };
+    let Some(cleaned) = strip_cli_sync_managed_section(&existing_text) else {
+        return outcome_with_status(root, rel_path, "unchanged", None, None);
+    };
+    let backup_dest = match resolve_backup_file_path(&parent_dir, rel_path) {
+        Ok(path) => path,
+        Err(err) => return outcome_with_status(root, rel_path, "error", Some(err), None),
+    };
+    if let Err(err) = atomic_write_regular_file(&parent_dir, &backup_dest, &existing_bytes) {
+        return outcome_with_status(root, rel_path, "error", Some(err), None);
+    }
+    let backup_path = Some(backup_dest.display().to_string());
+    let write_outcome = if cleaned.trim().is_empty() {
+        fs::remove_file(&target_file).map_err(|err| err.to_string())
+    } else {
+        atomic_write_regular_file(&parent_dir, &target_file, cleaned.as_bytes())
+    };
+    match write_outcome {
+        Ok(()) => outcome_with_status(
+            root,
+            rel_path,
+            "cleaned",
+            Some("Removed AgentFlow managed section".to_string()),
+            backup_path,
+        ),
+        Err(err) => outcome_with_status(root, rel_path, "error", Some(err), backup_path),
+    }
+}
+
+pub fn clean_synced_instructions_from_installed_clis(
+    home: &Path,
+    targets: Option<&[String]>,
+) -> Vec<CliSyncTargetOutcome> {
+    resolve_sync_targets(targets)
+        .iter()
+        .map(|target| clean_single_cli_target(home, target))
         .collect()
 }
 
@@ -1306,7 +1546,7 @@ pub fn discover_agent_config_files(
             scope: "project",
             kind: "instructions",
             name: AGENTFLOW_INSTRUCTIONS_FILENAME,
-            description: "프로젝트 공통 지침 (Claude · Codex · AGY 자동 적용)",
+            description: "프로젝트 공통 지침 (Claude · Codex · Antigravity 자동 적용)",
             full_path: &primary_path,
             project_id: clean_pid,
             is_default: false,
@@ -1335,12 +1575,11 @@ pub fn discover_agent_config_files(
         }
     } else {
         let primary_path = global_instructions_path(data_dir);
-        let global_missing_on_disk = !is_regular_non_symlink_file(&primary_path)
-            && !is_symlink_path(&primary_path).unwrap_or(true);
-        let description = if global_missing_on_disk {
-            "기본 내장 공통 지침 적용 중 · 저장하면 사용자 지침으로 덮어씁니다 (Claude · Codex · AGY)"
+        let global_exists = is_regular_non_symlink_file(&primary_path);
+        let description = if global_exists {
+            "전역 공통 지침 (Claude · Codex · Antigravity 자동 적용)"
         } else {
-            "전역 공통 지침 (Claude · Codex · AGY 자동 적용)"
+            "비어 있음 · 추가 지침을 입력하면 응답 말투와 함께 Claude · Codex · Antigravity에 자동 적용됩니다"
         };
         files.push(build_config_file_entry(ConfigFileEntrySpec {
             root: "agentflow",
@@ -1353,7 +1592,7 @@ pub fn discover_agent_config_files(
             description,
             full_path: &primary_path,
             project_id: None,
-            is_default: global_missing_on_disk,
+            is_default: false,
         }));
     }
 
@@ -1647,6 +1886,9 @@ pub fn discover_skills_readonly(data_dir: &Path, project_dir: Option<&Path>) -> 
             );
         }
     }
+    skills.retain(|item| {
+        item.get("name").and_then(Value::as_str) != Some(MANDATORY_CODING_PRINCIPLES_SKILL_ID)
+    });
     skills
 }
 
@@ -1669,21 +1911,37 @@ pub fn discover_loaded_session_config(
     let norm_provider = normalize_provider_filter(provider);
     let mut files = Vec::new();
 
-    let global_path = global_instructions_path(data_dir);
-    let global_on_disk = is_regular_non_symlink_file(&global_path);
-    let global_default_active = !global_on_disk && !is_symlink_path(&global_path).unwrap_or(true);
-    if global_on_disk || global_default_active {
-        let (name, description) = if global_on_disk {
-            (
-                AGENTFLOW_INSTRUCTIONS_FILENAME,
-                "전역 공통 지침 (자동 주입)",
-            )
+    let (style_settings, style_prompt) = load_active_response_style(data_dir);
+    if style_prompt.is_some() {
+        let preset_label = response_style_preset_label(&style_settings.preset);
+        let style_name = format!("응답 말투 ({preset_label})");
+        let style_description = if style_settings.preset == "custom" {
+            "사용자 정의 응답 말투 (Claude · Codex · Antigravity 자동 주입)".to_string()
         } else {
-            (
-                "INSTRUCTIONS.md (기본 내장)",
-                "기본 응답 지침 · ELI5·ASD-STE100 원칙 (자동 주입)",
-            )
+            format!("기본 응답 말투 · {preset_label} (Claude · Codex · Antigravity 자동 주입)")
         };
+        let settings_path = data_dir.join("settings.json");
+        files.push(json!({
+            "root": "agentflow",
+            "path": "settings.json#responseStyle",
+            "role": "response_style",
+            "provider": "all",
+            "scope": "user",
+            "kind": "response_style",
+            "name": style_name,
+            "description": style_description,
+            "exists": false,
+            "isDefault": style_settings.preset != "custom",
+            "absolutePath": settings_path.display().to_string(),
+            "projectId": Value::Null,
+            "modifiedAt": modified_at_iso(&settings_path),
+        }));
+    }
+
+    let global_path = global_instructions_path(data_dir);
+    let global_has_content = read_regular_utf8_guarded(&global_path, Some(data_dir))
+        .is_some_and(|raw| !raw.trim().is_empty());
+    if global_has_content {
         files.push(build_config_file_entry(ConfigFileEntrySpec {
             root: "agentflow",
             rel_path: AGENTFLOW_INSTRUCTIONS_FILENAME,
@@ -1691,11 +1949,11 @@ pub fn discover_loaded_session_config(
             provider: "all",
             scope: "user",
             kind: "instructions",
-            name,
-            description,
+            name: AGENTFLOW_INSTRUCTIONS_FILENAME,
+            description: "전역 공통 지침 (자동 주입)",
             full_path: &global_path,
             project_id: None,
-            is_default: global_default_active,
+            is_default: false,
         }));
     }
 
@@ -1794,23 +2052,25 @@ mod tests {
     }
 
     #[test]
-    fn load_effective_instructions_uses_default_when_missing_and_overrides_when_saved() {
+    fn load_effective_instructions_emits_response_style_and_combines_with_user_instructions() {
         let root = temp_dir("combine");
         let data_dir = root.join("data");
         let project_dir = root.join("project");
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(project_dir.join(".agent-flow")).unwrap();
 
+        assert_eq!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, "");
+
         let default_only = load_effective_instructions(&data_dir, Some(&project_dir))
-            .expect("default global instructions");
-        assert!(default_only.starts_with("[Global Instructions]\n"));
-        assert!(default_only.contains("# 기본 응답 지침 (Claude · Codex · Antigravity 공통)"));
-        assert!(default_only.contains("쉬운 설명 (ELI5 원칙)"));
-        assert!(default_only.contains("간결한 문장 (ASD-STE100 원칙)"));
-        assert!(!default_only.contains("단일 책임"));
-        assert!(!default_only.contains("기본 점검 기준"));
-        assert!(!default_only.contains("8가지 설계·작성 원칙"));
-        assert!(!default_only.contains("AgentFlow 기본 공통 지침"));
+            .expect("default response style instructions");
+        assert!(default_only.starts_with("[Response Style]\n"));
+        assert!(default_only.contains("## 기본 응답 말투 (쉬운 설명 · 간결체)"));
+        assert!(default_only.contains("ASD-STE100"));
+        assert!(default_only.contains("ELI5"));
+        assert!(!default_only.contains("[Global Instructions]"));
+        assert!(!default_only.contains("10 Core Checks"));
+        assert!(!default_only.contains("8 Design Principles"));
+        assert!(!default_only.contains("Single Responsibility Principle (SRP)"));
 
         fs::write(
             project_instructions_path(&project_dir),
@@ -1818,9 +2078,11 @@ mod tests {
         )
         .unwrap();
         let default_plus_project = load_effective_instructions(&data_dir, Some(&project_dir))
-            .expect("default global plus project");
-        assert!(default_plus_project.contains("쉬운 설명 (ELI5 원칙)"));
-        assert!(!default_plus_project.contains("단일 책임"));
+            .expect("default style plus project");
+        assert!(default_plus_project.contains("[Response Style]\n"));
+        assert!(default_plus_project.contains("## 기본 응답 말투 (쉬운 설명 · 간결체)"));
+        assert!(!default_plus_project.contains("[Global Instructions]"));
+        assert!(!default_plus_project.contains("Single Responsibility Principle (SRP)"));
         assert!(default_plus_project.contains("[Project Instructions]\nRun unit tests first."));
 
         fs::write(
@@ -1828,16 +2090,65 @@ mod tests {
             "  Use concise Korean.  \n",
         )
         .unwrap();
+        let combined = load_effective_instructions(&data_dir, Some(&project_dir))
+            .expect("style plus global plus project");
+        assert!(combined.starts_with("[Response Style]\n"));
+        assert!(combined.contains("## 기본 응답 말투 (쉬운 설명 · 간결체)"));
+        assert!(combined.contains("\n\n[Global Instructions]\nUse concise Korean."));
+        assert!(combined.contains("\n\n[Project Instructions]\nRun unit tests first."));
+
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"concise","customText":""}}"#,
+        )
+        .unwrap();
+        let concise = load_effective_instructions(&data_dir, None).expect("concise style");
+        assert!(concise.contains("## 응답 말투 (실용 · 핵심형)"));
+        assert!(concise.contains("[Global Instructions]\nUse concise Korean."));
+
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"friendly","customText":""}}"#,
+        )
+        .unwrap();
+        let friendly = load_effective_instructions(&data_dir, None).expect("friendly style");
+        assert!(friendly.contains("## 응답 말투 (친근 · 협업형)"));
+
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"custom","customText":"  Always start with TL;DR.  "}}"#,
+        )
+        .unwrap();
+        let custom = load_effective_instructions(&data_dir, None).expect("custom style");
+        assert!(custom.starts_with("[Response Style]\nAlways start with TL;DR."));
+        assert!(custom.contains("[Global Instructions]\nUse concise Korean."));
+
+        fs::remove_file(global_instructions_path(&data_dir)).unwrap();
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"custom","customText":"   "}}"#,
+        )
+        .unwrap();
+        assert_eq!(load_effective_instructions(&data_dir, None), None);
+
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"none","customText":"ignored"}}"#,
+        )
+        .unwrap();
+        assert_eq!(load_effective_instructions(&data_dir, None), None);
+
+        fs::write(global_instructions_path(&data_dir), "Only global rule.").unwrap();
         assert_eq!(
-            load_effective_instructions(&data_dir, Some(&project_dir)),
-            Some("[Global Instructions]\nUse concise Korean.\n\n[Project Instructions]\nRun unit tests first.".to_string())
+            load_effective_instructions(&data_dir, None),
+            Some("[Global Instructions]\nOnly global rule.".to_string())
         );
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn discover_reports_is_default_until_global_instructions_exist_on_disk() {
+    fn discover_reports_empty_instructions_and_active_response_style_in_loaded_config() {
         let root = temp_dir("default-discover");
         let data_dir = root.join("data");
         let home = root.join("home");
@@ -1847,20 +2158,39 @@ mod tests {
         let files_before = discover_agent_config_files(&data_dir, &home, None, None);
         assert_eq!(files_before["files"][0]["root"], "agentflow");
         assert_eq!(files_before["files"][0]["exists"], false);
-        assert_eq!(files_before["files"][0]["isDefault"], true);
+        assert_eq!(files_before["files"][0]["isDefault"], false);
 
         let loaded_before =
             discover_loaded_session_config(&data_dir, &home, None, "s-default", "codex", json!([]));
         let loaded_files = loaded_before["files"].as_array().unwrap();
         assert_eq!(loaded_files.len(), 1);
-        assert_eq!(loaded_files[0]["role"], "primary");
+        assert_eq!(loaded_files[0]["role"], "response_style");
+        assert_eq!(loaded_files[0]["name"], "응답 말투 (쉬운 설명 · 간결체)");
         assert_eq!(loaded_files[0]["isDefault"], true);
-        assert_eq!(loaded_files[0]["exists"], false);
 
         fs::write(global_instructions_path(&data_dir), "Custom global").unwrap();
         let files_after = discover_agent_config_files(&data_dir, &home, None, None);
         assert_eq!(files_after["files"][0]["exists"], true);
         assert_eq!(files_after["files"][0]["isDefault"], false);
+
+        let loaded_after =
+            discover_loaded_session_config(&data_dir, &home, None, "s-both", "codex", json!([]));
+        let loaded_after_files = loaded_after["files"].as_array().unwrap();
+        assert_eq!(loaded_after_files.len(), 2);
+        assert_eq!(loaded_after_files[0]["role"], "response_style");
+        assert_eq!(loaded_after_files[1]["role"], "primary");
+        assert_eq!(loaded_after_files[1]["name"], "INSTRUCTIONS.md");
+
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"none","customText":""}}"#,
+        )
+        .unwrap();
+        let loaded_none_style =
+            discover_loaded_session_config(&data_dir, &home, None, "s-none", "codex", json!([]));
+        let loaded_none_files = loaded_none_style["files"].as_array().unwrap();
+        assert_eq!(loaded_none_files.len(), 1);
+        assert_eq!(loaded_none_files[0]["role"], "primary");
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1881,6 +2211,18 @@ mod tests {
         symlink(&outside, global_instructions_path(&data_dir)).unwrap();
         symlink(&outside, project_instructions_path(&project_dir)).unwrap();
 
+        let with_default_style = load_effective_instructions(&data_dir, Some(&project_dir))
+            .expect("default response style still emits when symlinks rejected");
+        assert!(with_default_style.starts_with("[Response Style]\n"));
+        assert!(!with_default_style.contains("SECRET_TOKEN=1234"));
+        assert!(!with_default_style.contains("[Global Instructions]"));
+        assert!(!with_default_style.contains("[Project Instructions]"));
+
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"none","customText":""}}"#,
+        )
+        .unwrap();
         assert_eq!(
             load_effective_instructions(&data_dir, Some(&project_dir)),
             None
@@ -2030,18 +2372,31 @@ mod tests {
         .unwrap();
 
         let default_sync = load_global_instructions_for_cli_sync(&data_dir).unwrap();
-        assert_eq!(default_sync, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD);
+        assert_eq!(default_sync, DEFAULT_RESPONSE_STYLE_PROMPT_MD);
         assert!(!default_sync.contains("[Global Instructions]"));
         assert!(!default_sync.contains("Secret project rule"));
 
         fs::write(global_instructions_path(&data_dir), "Global raw text\n").unwrap();
+        let combined_sync = load_global_instructions_for_cli_sync(&data_dir).unwrap();
+        assert_eq!(
+            combined_sync,
+            format!("{DEFAULT_RESPONSE_STYLE_PROMPT_MD}\n\nGlobal raw text\n")
+        );
+        assert!(!combined_sync.contains("[Global Instructions]"));
+
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"none","customText":""}}"#,
+        )
+        .unwrap();
         let raw_sync = load_global_instructions_for_cli_sync(&data_dir).unwrap();
         assert_eq!(raw_sync, "Global raw text\n");
-        assert!(!raw_sync.contains("[Global Instructions]"));
+
+        fs::remove_file(global_instructions_path(&data_dir)).unwrap();
+        assert_eq!(load_global_instructions_for_cli_sync(&data_dir).unwrap(), "");
 
         let outside = root.join("secret.txt");
         fs::write(&outside, "secret").unwrap();
-        fs::remove_file(global_instructions_path(&data_dir)).unwrap();
         symlink(&outside, global_instructions_path(&data_dir)).unwrap();
         let err = load_global_instructions_for_cli_sync(&data_dir).unwrap_err();
         assert!(matches!(err, AgentInstructionsError::SymlinkRejected(_)));
@@ -2141,7 +2496,11 @@ mod tests {
                 .pinned_ref
                 .contains("@sha256:")
         );
-        assert!(coding_empty.prompt_section.contains("단일 책임"));
+        assert!(
+            coding_empty
+                .prompt_section
+                .contains("Single Responsibility Principle (SRP)")
+        );
         assert!(
             !coding_empty
                 .prompt_section
@@ -2194,7 +2553,7 @@ mod tests {
         assert!(
             coding_tight_budget_pins
                 .prompt_section
-                .contains("단일 책임")
+                .contains("Single Responsibility Principle (SRP)")
         );
 
         let review_disabled = resolve_workspace_auto_skills_injection(

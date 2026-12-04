@@ -2,6 +2,7 @@ import {
   type AgentConfigFile,
   type AgentConfigKind,
   AgentConfigProvider,
+  isUnifiedInstructionsFile,
 } from "@codeden/contracts";
 import { useQuery } from "@tanstack/react-query";
 import { FilePlus2, FileText, FolderOpen, Plus } from "lucide-react";
@@ -10,6 +11,7 @@ import { EmptyState, ProviderMark } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { useViewport } from "@/lib/viewport";
 import { ConfigFileEditor } from "./config-file-editor";
@@ -69,6 +71,7 @@ export function ConfigFilesView({
   onFilesChanged?: () => void;
 }) {
   const files = useAgentConfigFiles(projectId);
+  const { t } = useI18n();
   const changed = () => {
     void files.refetch();
     onFilesChanged?.();
@@ -83,10 +86,16 @@ export function ConfigFilesView({
     setFileOpen(true);
   };
   const list = (files.data?.files ?? [])
-    .filter((f) => kinds.includes(f.kind))
+    .filter((f) => kinds.includes(f.kind) || (kinds.includes("memory") && isUnifiedInstructionsFile(f)))
     .sort((a, b) => scopeOrder[a.scope] - scopeOrder[b.scope] || a.path.localeCompare(b.path));
+  const unifiedGroup = list.filter((f) => f.provider === "all" || isUnifiedInstructionsFile(f));
+  const unifiedKeys = new Set(unifiedGroup.map(fileKey));
   const current =
-    list.find((f) => fileKey(f) === selectedKey) ?? list.find((f) => f.exists) ?? list[0] ?? null;
+    list.find((f) => fileKey(f) === selectedKey) ??
+    unifiedGroup[0] ??
+    list.find((f) => f.exists) ??
+    list[0] ??
+    null;
   const showList = !phone || !fileOpen || !current;
   const showFile = !phone || !showList;
 
@@ -96,7 +105,7 @@ export function ConfigFilesView({
         hidden={!showList}
         className={cn(
           "flex flex-col bg-sunk",
-          phone ? "min-w-0 flex-1" : "w-80 shrink-0 border-r border-line",
+          phone ? "min-w-0 flex-1" : "w-64 shrink-0 border-r border-line lg:w-80",
         )}
       >
         {create && (
@@ -120,8 +129,26 @@ export function ConfigFilesView({
           {files.error && (
             <p className="p-2 text-xs text-[var(--failed)]">{(files.error as Error).message}</p>
           )}
+          {unifiedGroup.length > 0 && (
+            <div className="mb-4 last:mb-0" data-testid="config-group-common">
+              <div className="caps flex items-center gap-2 px-2 pb-1.5 text-3xs font-bold text-fg4">
+                <FileText className="size-3.5" /> {t("agents.commonGroup")}
+              </div>
+              <div className="lst">
+                {unifiedGroup.map((f) => (
+                  <FileRow
+                    key={fileKey(f)}
+                    file={f}
+                    active={current ? fileKey(current) === fileKey(f) : false}
+                    onSelect={() => open(fileKey(f))}
+                    addon={rowAddon?.(f)}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
           {PROVIDERS.map((p) => {
-            const group = list.filter((f) => f.provider === p.id);
+            const group = list.filter((f) => f.provider === p.id && !unifiedKeys.has(fileKey(f)));
             if (group.length === 0) return null;
             return (
               <div key={p.id} className="mb-4 last:mb-0">
@@ -194,7 +221,14 @@ function FileRow({
   onSelect: () => void;
   addon?: RowAddon;
 }) {
+  const { t } = useI18n();
+  const isUnified = isUnifiedInstructionsFile(f);
   const label = f.kind === "skill" || f.kind === "subagent" ? f.name : f.path;
+  const subtitle = isUnified
+    ? !f.exists
+      ? t("agents.instructions.emptyRowDesc")
+      : (f.description ?? t("agents.instructions.rowDesc"))
+    : (f.description ?? (f.root === "home" ? `~/${f.path}` : f.path));
   return (
     <div
       style={{ gridTemplateColumns: addon?.end ? "minmax(0, 1fr) auto" : "minmax(0, 1fr)" }}
@@ -220,12 +254,15 @@ function FileRow({
           <span className={cn("t-ui block truncate", !f.exists ? "text-fg3" : "text-fg")}>
             {label}
           </span>
-          <span className="mt-0.5 block truncate text-3xs text-fg4">
-            {f.description ?? (f.root === "home" ? `~/${f.path}` : f.path)}
-          </span>
+          <span className="mt-0.5 block truncate text-3xs text-fg4">{subtitle}</span>
         </span>
         <span className="mt-0.5 flex shrink-0 flex-col items-end gap-0.5 font-mono text-3xs">
           <span className={scopeTone[f.scope]}>{scopeLabel[f.scope]}</span>
+          {isUnified && !f.exists && (
+            <span className="text-fg4" data-testid="instructions-row-empty">
+              {t("agents.instructions.emptyBadge")}
+            </span>
+          )}
           {f.onDemand && <span className="text-fg4">on demand</span>}
           {f.kind === "auto_memory" && <span className="text-fg4">auto</span>}
           {addon?.chip}

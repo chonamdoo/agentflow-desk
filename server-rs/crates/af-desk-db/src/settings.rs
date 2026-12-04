@@ -8,6 +8,110 @@ use crate::migrate::DbError;
 
 pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor", "gemini"];
 pub const SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY: &str = "draft_only";
+pub const RESPONSE_STYLE_PRESETS: &[&str] = &["default", "concise", "friendly", "custom", "none"];
+pub const RESPONSE_STYLE_DEFAULT_PRESET: &str = "default";
+pub const RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS: usize = 4000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResponseStyleSettingsData {
+    pub preset: String,
+    pub custom_text: String,
+}
+
+impl Default for ResponseStyleSettingsData {
+    fn default() -> Self {
+        Self {
+            preset: RESPONSE_STYLE_DEFAULT_PRESET.to_string(),
+            custom_text: String::new(),
+        }
+    }
+}
+
+pub fn is_valid_response_style_preset(preset: &str) -> bool {
+    RESPONSE_STYLE_PRESETS.contains(&preset)
+}
+
+pub fn read_response_style_settings(settings: &Value) -> ResponseStyleSettingsData {
+    let section = settings.get("responseStyle").and_then(Value::as_object);
+    let preset = section
+        .and_then(|obj| obj.get("preset"))
+        .and_then(Value::as_str)
+        .filter(|value| is_valid_response_style_preset(value))
+        .unwrap_or(RESPONSE_STYLE_DEFAULT_PRESET)
+        .to_string();
+    let custom_text = section
+        .and_then(|obj| obj.get("customText"))
+        .and_then(Value::as_str)
+        .map(|text| {
+            text.chars()
+                .take(RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    ResponseStyleSettingsData {
+        preset,
+        custom_text,
+    }
+}
+
+fn normalize_response_style_in_place(settings: &mut Value) {
+    let normalized = read_response_style_settings(settings);
+    if let Some(root) = settings.as_object_mut() {
+        root.insert(
+            "responseStyle".to_string(),
+            json!({
+                "preset": normalized.preset,
+                "customText": normalized.custom_text,
+            }),
+        );
+    }
+}
+
+pub(crate) fn validate_response_style_patch(patch: &Value) -> Result<(), DbError> {
+    let Some(section) = patch.get("responseStyle") else {
+        return Ok(());
+    };
+    let Some(obj) = section.as_object() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "responseStyle must be an object".to_string(),
+        });
+    };
+    if let Some(preset_val) = obj.get("preset") {
+        let Some(preset) = preset_val.as_str() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "responseStyle.preset must be one of: default, concise, friendly, custom, none".to_string(),
+            });
+        };
+        if !is_valid_response_style_preset(preset) {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: format!(
+                    "Invalid responseStyle.preset '{preset}'; expected one of: default, concise, friendly, custom, none"
+                ),
+            });
+        }
+    }
+    if let Some(custom_val) = obj.get("customText") {
+        let Some(text) = custom_val.as_str() else {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: "responseStyle.customText must be a string".to_string(),
+            });
+        };
+        if text.chars().count() > RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS {
+            return Err(DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                message: format!(
+                    "responseStyle.customText must not exceed {RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS} characters"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -156,6 +260,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
         }
     }
     validate_self_improvement_patch(patch)?;
+    validate_response_style_patch(patch)?;
     let Some(providers) = patch.get("providers") else {
         return Ok(());
     };
@@ -479,6 +584,10 @@ pub fn default_settings_json() -> Value {
         },
         "theme": "system",
         "locale": "ko",
+        "responseStyle": {
+            "preset": RESPONSE_STYLE_DEFAULT_PRESET,
+            "customText": ""
+        },
         "providers": {
             "disabled": [],
             "default": "claude",
@@ -590,6 +699,7 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
         .into());
     }
     deep_merge_in_place(&mut base, parsed);
+    normalize_response_style_in_place(&mut base);
     sync_setup_completion_fields(&mut base, None, false);
     Ok(base)
 }
@@ -1340,6 +1450,145 @@ mod tests {
                 capture_review_lessons: true,
                 proposal_mode: "draft_only".to_string(),
             }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn response_style_settings_defaults_validates_and_deep_merges() {
+        let dir = temp_dir("response-style-settings");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let defaults = try_read_settings_json(&dir).expect("default settings");
+        assert_eq!(
+            defaults["responseStyle"],
+            json!({ "preset": "default", "customText": "" })
+        );
+        assert_eq!(
+            read_response_style_settings(&defaults),
+            ResponseStyleSettingsData::default()
+        );
+
+        fs::write(dir.join("settings.json"), r#"{"theme":"dark","locale":"en"}"#)
+            .expect("write legacy settings");
+        let legacy = try_read_settings_json(&dir).expect("legacy settings without responseStyle");
+        assert_eq!(
+            legacy["responseStyle"],
+            json!({ "preset": "default", "customText": "" })
+        );
+
+        let non_obj = db
+            .patch_settings_json(&dir, &json!({ "responseStyle": "concise" }))
+            .expect_err("non-object responseStyle must fail");
+        assert!(matches!(
+            non_obj,
+            DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            }
+        ));
+
+        let invalid_preset = db
+            .patch_settings_json(&dir, &json!({ "responseStyle": { "preset": "pirate" } }))
+            .expect_err("unknown preset must fail");
+        assert!(matches!(
+            invalid_preset,
+            DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            }
+        ));
+
+        let invalid_custom_type = db
+            .patch_settings_json(&dir, &json!({ "responseStyle": { "customText": 123 } }))
+            .expect_err("non-string customText must fail");
+        assert!(matches!(
+            invalid_custom_type,
+            DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            }
+        ));
+
+        let too_long = "가".repeat(RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS + 1);
+        let over_limit = db
+            .patch_settings_json(&dir, &json!({ "responseStyle": { "customText": too_long } }))
+            .expect_err("customText exceeding 4000 Unicode chars must fail");
+        assert!(matches!(
+            over_limit,
+            DbError::InvalidInput {
+                code: "invalid_settings_patch",
+                ..
+            }
+        ));
+
+        let exact_limit = "한".repeat(RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS);
+        let updated_custom = db
+            .patch_settings_json(
+                &dir,
+                &json!({ "responseStyle": { "preset": "custom", "customText": exact_limit } }),
+            )
+            .expect("4000 Unicode chars customText must succeed");
+        assert_eq!(updated_custom["responseStyle"]["preset"], json!("custom"));
+        assert_eq!(
+            updated_custom["responseStyle"]["customText"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS
+        );
+
+        let merged_preset = db
+            .patch_settings_json(&dir, &json!({ "responseStyle": { "preset": "friendly" } }))
+            .expect("partial preset update must deep merge");
+        assert_eq!(merged_preset["responseStyle"]["preset"], json!("friendly"));
+        assert_eq!(
+            merged_preset["responseStyle"]["customText"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS
+        );
+
+        for preset in RESPONSE_STYLE_PRESETS {
+            let res = db
+                .patch_settings_json(&dir, &json!({ "responseStyle": { "preset": preset } }))
+                .expect("every allowed preset must succeed");
+            assert_eq!(res["responseStyle"]["preset"], json!(preset));
+        }
+
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"theme":"dark","responseStyle":"corrupted"}"#,
+        )
+        .expect("write corrupted responseStyle string");
+        let recovered_str =
+            try_read_settings_json(&dir).expect("corrupted string responseStyle must recover");
+        assert_eq!(
+            recovered_str["responseStyle"],
+            json!({ "preset": "default", "customText": "" })
+        );
+
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"theme":"dark","responseStyle":{"preset":"bogus","customText":42}}"#,
+        )
+        .expect("write corrupted responseStyle object");
+        let recovered_obj =
+            try_read_settings_json(&dir).expect("corrupted object responseStyle must recover");
+        assert_eq!(
+            recovered_obj["responseStyle"],
+            json!({ "preset": "default", "customText": "" })
+        );
+        let repaired = db
+            .patch_settings_json(&dir, &json!({ "responseStyle": { "preset": "concise" } }))
+            .expect("PATCH must succeed and repair corrupted persisted responseStyle");
+        assert_eq!(
+            repaired["responseStyle"],
+            json!({ "preset": "concise", "customText": "" })
         );
 
         let _ = fs::remove_dir_all(&dir);

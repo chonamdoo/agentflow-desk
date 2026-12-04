@@ -21,6 +21,7 @@ import { HttpEndpointHostsSettings, ProviderSecretKeysSettings } from "./http-en
 import { ModelVisibilitySettings } from "./model-visibility";
 import { ProviderAccountsSettings } from "./provider-accounts";
 import { ProviderHistorySettings } from "./provider-history";
+import { ResponseStyleSettingsSection } from "./response-style";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
 import { TokenSaverSettingsSection } from "./token-saver";
 import { UpdateModeSetting } from "./update-mode";
@@ -125,6 +126,7 @@ export function GeneralSettings() {
           />
         </SettingRow>
       </SettingsSection>
+      <ResponseStyleSettingsSection />
       <TokenSaverSettingsSection />
       <AgentEnvironmentSettings />
       <SettingsSection title={t("settings.general.backgroundTitle")}>

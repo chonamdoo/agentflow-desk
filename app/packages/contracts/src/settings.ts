@@ -207,6 +207,34 @@ function normalizeSetupSettings(value: unknown): unknown {
   };
 }
 
+export const RESPONSE_STYLE_PRESETS = [
+  "default",
+  "concise",
+  "friendly",
+  "custom",
+  "none",
+] as const;
+
+export const ResponseStylePreset = z.enum(RESPONSE_STYLE_PRESETS);
+export type ResponseStylePreset = z.infer<typeof ResponseStylePreset>;
+
+export const RESPONSE_STYLE_MAX_CUSTOM_CHARS = 4000;
+
+export function countResponseStyleChars(text: string): number {
+  return [...text].length;
+}
+
+export const ResponseStyleSettings = z.object({
+  preset: ResponseStylePreset.default("default"),
+  customText: z
+    .string()
+    .refine((value) => countResponseStyleChars(value) <= RESPONSE_STYLE_MAX_CUSTOM_CHARS, {
+      message: `responseStyle.customText must be at most ${RESPONSE_STYLE_MAX_CUSTOM_CHARS} characters`,
+    })
+    .default(""),
+});
+export type ResponseStyleSettings = z.infer<typeof ResponseStyleSettings>;
+
 const SettingsObject = z.object({
   schemaVersion: z.literal(1).default(1),
   appearance: z
@@ -485,6 +513,7 @@ const SettingsObject = z.object({
       remoteRegistryHosts: z.array(HttpEndpointHostSchema).default([]),
     })
     .prefault({}),
+  responseStyle: ResponseStyleSettings.prefault({}),
 });
 export const Settings = z.preprocess(normalizeSetupSettings, SettingsObject);
 export type Settings = z.infer<typeof SettingsObject>;

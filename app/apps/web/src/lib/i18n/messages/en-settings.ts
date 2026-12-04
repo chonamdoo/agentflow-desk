@@ -69,6 +69,34 @@ export const enSettings = {
   "settings.general.inactiveForHelp": "Days without activity before cleanup.",
   "settings.general.daysBeforeCleanup": "Days before cleanup",
   "settings.general.days": "days",
+  "settings.responseStyle.title": "Response style",
+  "settings.responseStyle.desc":
+    "Choose the shared response tone applied across Claude · Codex · Antigravity alongside common instructions (INSTRUCTIONS.md).",
+  "settings.responseStyle.presetLabel": "Style preset",
+  "settings.responseStyle.preset.default.label": "Plain & concise",
+  "settings.responseStyle.preset.default.desc":
+    "Default · Explains clearly in plain language (ELI5) with short sentences (ASD-STE100).",
+  "settings.responseStyle.preset.concise.label": "Practical & brief",
+  "settings.responseStyle.preset.concise.desc":
+    "Answers briefly with only the conclusion, evidence, and next action.",
+  "settings.responseStyle.preset.friendly.label": "Friendly & collaborative",
+  "settings.responseStyle.preset.friendly.desc":
+    "Uses a warm, collaborative tone that explains context and options together.",
+  "settings.responseStyle.preset.custom.label": "Custom",
+  "settings.responseStyle.preset.custom.desc":
+    "Applies your custom tone rules across Claude · Codex · Antigravity.",
+  "settings.responseStyle.preset.none.label": "None",
+  "settings.responseStyle.preset.none.desc":
+    "Uses the model default tone and common instructions without extra style rules.",
+  "settings.responseStyle.customLabel": "Custom style rules",
+  "settings.responseStyle.customHelp":
+    "These tone rules apply across all providers. Choose None to turn off response style.",
+  "settings.responseStyle.customPlaceholder":
+    "e.g. Start with a 3-line summary and briefly explain technical terms in parentheses.",
+  "settings.responseStyle.customCharCount": "{count} / {max} chars",
+  "settings.responseStyle.customOverLimit": "Up to {max} characters allowed.",
+  "settings.responseStyle.saveButton": "Apply style",
+  "settings.responseStyle.saving": "Saving...",
   "settings.tokenSaver.title": "Token saver",
   "settings.tokenSaver.noneLoaded": "none of the loaded providers",
   "settings.tokenSaver.desc":

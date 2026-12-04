@@ -11,6 +11,21 @@ import { Id, Timestamp } from "./common";
 export const AgentConfigProvider = z.enum(["claude", "codex", "agy"]);
 export type AgentConfigProvider = z.infer<typeof AgentConfigProvider>;
 
+export const AgentConfigFileProvider = z.enum(["claude", "codex", "agy", "all"]);
+export type AgentConfigFileProvider = z.infer<typeof AgentConfigFileProvider>;
+
+export const AgentConfigRoot = z.enum([
+  "home",
+  "project",
+  "auto_memory",
+  "agentflow",
+  "claude",
+  "codex",
+  "gemini",
+  "agy",
+]);
+export type AgentConfigRoot = z.infer<typeof AgentConfigRoot>;
+
 /** Agent-config screens that exist only for some providers. */
 export interface AgentConfigFeatures {
   /** CodeDen lists and edits this provider's hooks (`/api/agent-config/hooks`). */
@@ -42,7 +57,14 @@ export const providersWith = (feature: keyof AgentConfigFeatures): AgentConfigPr
  * - `auto_memory`: files in Claude's auto-memory folder (`MEMORY.md` is the index).
  * - `skill`: a skill's `SKILL.md`. - `subagent`: a subagent definition.
  */
-export const AgentConfigKind = z.enum(["memory", "rule", "auto_memory", "skill", "subagent"]);
+export const AgentConfigKind = z.enum([
+  "memory",
+  "rule",
+  "auto_memory",
+  "skill",
+  "subagent",
+  "instructions",
+]);
 export type AgentConfigKind = z.infer<typeof AgentConfigKind>;
 
 /** `user`: the user's home config. `project`: shared in the repo. `local`: personal, per project. */
@@ -57,54 +79,76 @@ export type AgentConfigScope = z.infer<typeof AgentConfigScope>;
  */
 export const AgentConfigLocator = z.object({
   root: z.enum(["home", "project", "auto_memory"]),
-  /** Required for `project` and `auto_memory`. */
-  projectId: Id.optional(),
-  /** Relative to the root, `/`-separated. */
+  projectId: z.preprocess((v) => (v === null ? undefined : v), Id.optional()),
   path: z.string().min(1).max(1_000),
 });
 export type AgentConfigLocator = z.infer<typeof AgentConfigLocator>;
 
-/** One discovered file. */
-export const AgentConfigFile = AgentConfigLocator.extend({
-  provider: AgentConfigProvider,
+export const AgentConfigFileLocator = AgentConfigLocator.extend({
+  root: AgentConfigRoot,
+});
+export type AgentConfigFileLocator = z.infer<typeof AgentConfigFileLocator>;
+
+export const AgentConfigFile = AgentConfigFileLocator.extend({
+  provider: AgentConfigFileProvider,
   kind: AgentConfigKind,
   scope: AgentConfigScope,
-  /** Display name: the file name, or the skill/subagent name. */
   name: z.string(),
-  /** `description` from the front matter (skills, subagents). */
   description: z.string().optional(),
   absolutePath: z.string(),
   exists: z.boolean(),
-  sizeBytes: z.int().nonnegative(),
-  modifiedAt: Timestamp.nullable(),
-  /** Loaded only when the agent reads files in that folder (nested CLAUDE.md). */
+  sizeBytes: z.int().nonnegative().default(0),
+  modifiedAt: Timestamp.nullable().default(null),
   onDemand: z.boolean().optional(),
+  role: z.string().optional(),
+  isDefault: z.boolean().optional(),
 });
 export type AgentConfigFile = z.infer<typeof AgentConfigFile>;
 
-/** `GET /api/agent-config/files?projectId=&provider=&kind=`. */
+export function isUnifiedInstructionsFile(
+  file: Pick<AgentConfigFile, "root" | "kind" | "path" | "name">,
+): boolean {
+  return (
+    file.root === "agentflow" ||
+    file.kind === "instructions" ||
+    file.path === "INSTRUCTIONS.md" ||
+    file.path.endsWith("/INSTRUCTIONS.md") ||
+    file.name === "INSTRUCTIONS.md"
+  );
+}
+
 export const AgentConfigListQuery = z.object({
   projectId: Id.optional(),
-  provider: AgentConfigProvider.optional(),
+  provider: AgentConfigFileProvider.optional(),
   kind: AgentConfigKind.optional(),
 });
 export type AgentConfigListQuery = z.infer<typeof AgentConfigListQuery>;
 
 export const AgentConfigListResponse = z.object({
   files: z.array(AgentConfigFile),
-  /** Claude's auto-memory folder for the project (when `projectId` was given). */
-  autoMemoryDir: z.string().nullable(),
+  autoMemoryDir: z.string().nullable().default(null),
 });
 export type AgentConfigListResponse = z.infer<typeof AgentConfigListResponse>;
 
-/** `GET /api/agent-config/file?root=&projectId=&path=`. Missing files read as empty. */
-export const AgentConfigFileContent = AgentConfigLocator.extend({
+export const AgentConfigFileContent = AgentConfigFileLocator.extend({
   absolutePath: z.string(),
   exists: z.boolean(),
   content: z.string(),
   sha256: z.string().nullable(),
+  isDefault: z.boolean().optional(),
 });
 export type AgentConfigFileContent = z.infer<typeof AgentConfigFileContent>;
+
+export const AgentConfigFileWriteRequest = AgentConfigFileLocator.extend({
+  content: z.string().max(2 * 1024 * 1024),
+  expectedSha256: z.string().nullable().optional(),
+});
+export type AgentConfigFileWriteRequest = z.infer<typeof AgentConfigFileWriteRequest>;
+
+export const AgentConfigFileDiffRequest = AgentConfigFileLocator.extend({
+  content: z.string().max(2 * 1024 * 1024),
+});
+export type AgentConfigFileDiffRequest = z.infer<typeof AgentConfigFileDiffRequest>;
 
 /**
  * `PUT /api/agent-config/file` (create or overwrite) and `POST /api/agent-config/file`
@@ -118,21 +162,29 @@ export const AgentConfigWriteRequest = AgentConfigLocator.extend({
 export type AgentConfigWriteRequest = z.infer<typeof AgentConfigWriteRequest>;
 
 /** Result of a write or delete; `backupPath` is the copy taken first (null for new files). */
-export const AgentConfigWriteResponse = z.object({
-  file: AgentConfigFileContent,
-  backupPath: z.string().nullable(),
-});
+export const AgentConfigWriteResponse = z.union([
+  z.object({
+    file: AgentConfigFileContent,
+    backupPath: z.string().nullable(),
+  }),
+  z.object({
+    ok: z.literal(true),
+    sha256: z.string().nullable(),
+    file: AgentConfigFileContent.optional(),
+    backupPath: z.string().nullable().optional(),
+  }),
+]);
 export type AgentConfigWriteResponse = z.infer<typeof AgentConfigWriteResponse>;
 
-/** `DELETE /api/agent-config/file?root=&projectId=&path=` (`&folder=1` deletes a skill folder). */
 export const AgentConfigDeleteQuery = AgentConfigLocator.extend({
   folder: z.enum(["0", "1"]).optional(),
 });
 export type AgentConfigDeleteQuery = z.infer<typeof AgentConfigDeleteQuery>;
 
 export const AgentConfigDeleteResponse = z.object({
+  ok: z.literal(true).optional(),
   deleted: z.boolean(),
-  backupPath: z.string().nullable(),
+  backupPath: z.string().nullable().default(null),
 });
 export type AgentConfigDeleteResponse = z.infer<typeof AgentConfigDeleteResponse>;
 

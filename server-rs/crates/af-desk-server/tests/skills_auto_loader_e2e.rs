@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::{
     AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, AutoSkillsPolicy,
-    DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, MAX_AUTO_SKILLS_PROMPT_BYTES,
-    MAX_RESUMED_SKILL_REMINDER_BYTES, persist_session_skill_receipts,
+    DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, DEFAULT_RESPONSE_STYLE_PROMPT_MD,
+    MAX_AUTO_SKILLS_PROMPT_BYTES, MAX_RESUMED_SKILL_REMINDER_BYTES,
+    RESPONSE_STYLE_SECTION_HEADER, discover_skills_readonly, persist_session_skill_receipts,
     resolve_workspace_auto_skills_injection, session_skill_receipts_path,
     skill_receipt_set_fingerprint,
 };
@@ -1075,12 +1076,13 @@ async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_lo
 #[tokio::test]
 async fn coding_and_review_turns_always_inject_bundled_principles_while_general_turns_and_starter_stay_clean()
  {
-    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("기본 응답 지침"));
-    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("쉬운 설명 (ELI5 원칙)"));
-    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("간결한 문장 (ASD-STE100 원칙)"));
-    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("단일 책임"));
-    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("기본 점검 기준"));
-    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("8가지 설계·작성 원칙"));
+    assert_eq!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, "");
+    assert!(DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("## 기본 응답 말투 (쉬운 설명 · 간결체)"));
+    assert!(DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("ASD-STE100"));
+    assert!(DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("ELI5"));
+    assert!(!DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("10 Core Checks"));
+    assert!(!DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("8 Design Principles"));
+    assert!(!DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("Single Responsibility Principle (SRP)"));
 
     for provider in ALL_PROVIDERS {
         let env = TempEnv::new(&format!("mandatory-principles-{provider}"));
@@ -1126,8 +1128,9 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
             "provider={provider} coding receipts={coding_receipts:?}"
         );
         assert!(coding_skills_text.contains("coding-and-review-principles@sha256:"));
-        assert!(coding_skills_text.contains("단일 책임"));
-        assert!(coding_inst_text.contains("쉬운 설명 (ELI5 원칙)"));
+        assert!(coding_skills_text.contains("Single Responsibility Principle (SRP)"));
+        assert!(coding_inst_text.contains(RESPONSE_STYLE_SECTION_HEADER));
+        assert!(coding_inst_text.contains("기본 응답 말투 (쉬운 설명 · 간결체)"));
 
         let (review_sess, _) = db
             .create_session(&json!({
@@ -1190,10 +1193,11 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         );
         let general_text = general_inst
             .as_deref()
-            .expect("general starter instructions");
-        assert!(general_text.contains("쉬운 설명 (ELI5 원칙)"));
+            .expect("general response style instructions");
+        assert!(general_text.contains(RESPONSE_STYLE_SECTION_HEADER));
+        assert!(general_text.contains("기본 응답 말투 (쉬운 설명 · 간결체)"));
         assert!(!general_text.contains("coding-and-review-principles@sha256:"));
-        assert!(!general_text.contains("단일 책임"));
+        assert!(!general_text.contains("Single Responsibility Principle (SRP)"));
 
         let (general_pinned_sess, _) = db
             .create_session(&json!({
@@ -2253,5 +2257,165 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
         sym_nested.effective_prompt.contains("rust"),
         "intermediate symlink pointing inside proj must still be rejected and fall back to proj_path: {}",
         sym_nested.effective_prompt
+    );
+}
+
+#[tokio::test]
+async fn coding_and_review_principles_applies_to_manifestless_languages_but_skips_pure_db_design_and_projectless_sessions()
+ {
+    let env = TempEnv::new("lang-agnostic-and-db-scope");
+    let db = env.open_empty_db();
+
+    fs::write(
+        env.workspace.join("main.go"),
+        "package main\nfunc main() {}\n",
+    )
+    .expect("write go source");
+    fs::write(env.workspace.join("helper.cpp"), "int add(int a, int b) { return a + b; }\n")
+        .expect("write cpp source");
+    fs::write(env.workspace.join("deploy.sh"), "#!/bin/sh\necho ok\n").expect("write shell script");
+
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "PolyglotUnrecognizedRepo",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+
+    let (coding_sess, _) = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": "codex",
+            "role": "worker",
+            "cwd": env.workspace.display().to_string(),
+        }))
+        .expect("coding session");
+    let go_coding = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &coding_sess,
+        &coding_sess.cwd,
+        "Add graceful shutdown to main.go",
+    )
+    .await;
+    assert_eq!(
+        go_coding.loaded_receipt[0].slug,
+        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    );
+    let go_inst = go_coding.instructions.as_deref().expect("go instructions");
+    assert!(go_inst.contains(RESPONSE_STYLE_SECTION_HEADER));
+    assert!(go_inst.contains("10 Core Checks"));
+    assert!(go_inst.contains("Single Responsibility Principle (SRP)"));
+
+    let (review_sess, _) = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": "agy",
+            "role": "reviewer",
+            "cwd": env.workspace.display().to_string(),
+        }))
+        .expect("review session");
+    let cpp_review = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &review_sess,
+        &review_sess.cwd,
+        "Review helper.cpp changes",
+    )
+    .await;
+    assert_eq!(
+        cpp_review.loaded_receipt[0].slug,
+        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    );
+
+    for db_prompt in [
+        "DB 스키마 설계 초안 만들어줘",
+        "주문/결제 ERD와 데이터 모델링 정리해줘",
+        "주문 레코드 테이블 설계해줘",
+        "DB 스키마 설계 리뷰해줘",
+        "Design the database schema for multi-tenant billing",
+        "Normalize orders table using functional dependency analysis for DB schema design",
+    ] {
+        let db_design = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &coding_sess,
+            &coding_sess.cwd,
+            db_prompt,
+        )
+        .await;
+        assert!(
+            !db_design
+                .loaded_receipt
+                .iter()
+                .any(|r| r.slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+            "pure DB schema design must skip coding-and-review-principles for prompt={db_prompt}"
+        );
+        assert!(
+            db_design
+                .loaded_receipt
+                .iter()
+                .any(|r| r.slug == "database-design"),
+            "pure DB schema design must auto-load database-design for prompt={db_prompt}"
+        );
+        let db_inst = db_design.instructions.as_deref().expect("style still active");
+        assert!(db_inst.contains(RESPONSE_STYLE_SECTION_HEADER));
+        assert!(db_inst.contains("database-design@sha256:"));
+        assert!(!db_inst.contains("coding-and-review-principles@sha256:"));
+    }
+
+    let db_plus_code = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &coding_sess,
+        &coding_sess.cwd,
+        "DB 스키마 설계하고 Go 마이그레이션 코드 구현해줘",
+    )
+    .await;
+    assert_eq!(
+        db_plus_code.loaded_receipt[0].slug,
+        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    );
+    assert!(
+        db_plus_code
+            .loaded_receipt
+            .iter()
+            .any(|r| r.slug == "database-design"),
+        "combined DB+code turn must auto-load both coding-and-review-principles and database-design"
+    );
+
+    let (adhoc_sess, _) = db
+        .create_session(&json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": ".",
+        }))
+        .expect("projectless ad-hoc session");
+    let adhoc = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &adhoc_sess,
+        &adhoc_sess.cwd,
+        "Explain how HTTP caching works",
+    )
+    .await;
+    assert!(adhoc.loaded_receipt.is_empty());
+    let adhoc_inst = adhoc.instructions.as_deref().expect("style still active");
+    assert!(adhoc_inst.contains(RESPONSE_STYLE_SECTION_HEADER));
+    assert!(!adhoc.effective_prompt.contains("coding-and-review-principles@sha256:"));
+
+    fs::create_dir_all(
+        env.data_dir
+            .join("skills-cache/releases")
+            .join(MANDATORY_CODING_PRINCIPLES_SKILL_ID)
+            .join("1.0.0"),
+    )
+    .expect("create hidden cache dir");
+    let visible_skills = discover_skills_readonly(&env.data_dir, Some(&env.workspace));
+    assert!(
+        !visible_skills
+            .iter()
+            .any(|s| s["name"] == MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+        "coding-and-review-principles must stay hidden from UI Skills tab"
     );
 }

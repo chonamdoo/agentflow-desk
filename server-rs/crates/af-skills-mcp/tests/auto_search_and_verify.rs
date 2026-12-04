@@ -633,8 +633,8 @@ fn mcp_exposes_readonly_coding_and_review_principles_for_coding_and_review_only(
     let body_text = fetched["result"]["structuredContent"]["skill"]["files"][0]["text"]
         .as_str()
         .expect("skill text");
-    assert!(body_text.contains("단일 책임"));
-    assert!(body_text.contains("UI 레이아웃 실측"));
+    assert!(body_text.contains("Single Responsibility Principle (SRP)"));
+    assert!(body_text.contains("Measured UI layout verification"));
 
     for task_kind in ["coding", "code_review"] {
         let search = wire
@@ -814,4 +814,100 @@ fn mcp_exposes_readonly_multi_platform_ui_design_with_receipts_and_no_backend_po
             .any(|r| r.kind == "load" && r.method == "tools/call:skills_get" && r.sha256.is_some()),
         "skills_get must record immutable sha256 load receipt"
     );
+}
+
+#[test]
+fn database_design_skill_is_published_in_mcp_and_matches_db_queries_without_ui_cross_trigger() {
+    let wire = SkillsWireState::from_embedded(None).expect("wire");
+
+    let fetched = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "skills_get",
+                "arguments": { "id": "database-design" }
+            }
+        }))
+        .expect("skills_get database-design");
+    assert_eq!(fetched["result"]["isError"], false);
+    assert_eq!(
+        fetched["result"]["structuredContent"]["skill"]["id"],
+        "database-design"
+    );
+    let body_text = fetched["result"]["structuredContent"]["skill"]["files"][0]["text"]
+        .as_str()
+        .expect("database-design text");
+    assert!(body_text.contains("PostgreSQL"));
+    assert!(body_text.contains("Redis"));
+
+    for (req_id, query) in [
+        (2, "database schema design and indexing"),
+        (3, "PostgreSQL transaction isolation deadlock"),
+        (4, "DB 스키마 설계 및 마이그레이션"),
+    ] {
+        let search = wire
+            .dispatch_request(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_skills",
+                    "arguments": {
+                        "taskKind": "general",
+                        "query": query,
+                        "limit": 6
+                    }
+                }
+            }))
+            .expect("db search");
+        assert_eq!(search["result"]["isError"], false);
+        let skills = search["result"]["structuredContent"]["skills"]
+            .as_array()
+            .expect("skills");
+        assert!(
+            skills.iter().any(|s| s["id"] == "database-design"),
+            "Expected database-design for query '{query}', got {skills:?}"
+        );
+    }
+
+    for (req_id, bad_query) in [
+        (5, "UI design system tokens"),
+        (6, "React layout animation"),
+        (7, "Explain React hooks"),
+        (8, "Fix index.ts"),
+        (9, "Update Cargo.lock"),
+        (10, "HTTP browser cache"),
+        (11, "이미지 캐시 추가"),
+        (12, "배열 인덱스 버그"),
+        (13, "샌드박스 격리"),
+        (14, "zod schema"),
+        (15, "JSON schema"),
+        (16, "GraphQL 스키마"),
+    ] {
+        let search = wire
+            .dispatch_request(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_skills",
+                    "arguments": {
+                        "taskKind": "general",
+                        "query": bad_query,
+                        "limit": 6
+                    }
+                }
+            }))
+            .expect("ui search");
+        assert_eq!(search["result"]["isError"], false);
+        let skills = search["result"]["structuredContent"]["skills"]
+            .as_array()
+            .expect("skills");
+        assert!(
+            !skills.iter().any(|s| s["id"] == "database-design"),
+            "Non-DB search '{bad_query}' must not return database-design"
+        );
+    }
 }

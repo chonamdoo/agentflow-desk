@@ -1,12 +1,12 @@
 import type {
   AgentConfigDeleteResponse,
   AgentConfigDiff,
-  AgentConfigDiffRequest,
   AgentConfigFileContent,
+  AgentConfigFileDiffRequest,
+  AgentConfigFileLocator,
+  AgentConfigFileWriteRequest,
   AgentConfigListQuery,
   AgentConfigListResponse,
-  AgentConfigLocator,
-  AgentConfigWriteRequest,
   AgentConfigWriteResponse,
   AgentSkillListResponse,
   AnySecretKey,
@@ -143,17 +143,17 @@ export interface BrowserApi {
 
 export interface AgentConfigApi {
   list(query: AgentConfigListQuery): Promise<AgentConfigListResponse>;
-  read(locator: AgentConfigLocator): Promise<AgentConfigFileContent>;
+  read(locator: AgentConfigFileLocator): Promise<AgentConfigFileContent>;
   /** Create or overwrite; `create` refuses an existing file (409 `file_exists`). */
   write(
-    req: AgentConfigWriteRequest,
+    req: AgentConfigFileWriteRequest,
     opts?: { create?: boolean },
   ): Promise<AgentConfigWriteResponse>;
   remove(
-    locator: AgentConfigLocator,
+    locator: AgentConfigFileLocator,
     opts?: { folder?: boolean },
   ): Promise<AgentConfigDeleteResponse>;
-  diff(req: AgentConfigDiffRequest): Promise<AgentConfigDiff>;
+  diff(req: AgentConfigFileDiffRequest): Promise<AgentConfigDiff>;
   listMcp(projectId: string | null): Promise<McpServerListResponse>;
   upsertMcp(req: McpServerUpsertRequest): Promise<McpServerWriteResponse>;
   removeMcp(target: McpServerTarget): Promise<McpServerWriteResponse>;

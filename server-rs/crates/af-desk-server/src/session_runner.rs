@@ -2660,6 +2660,73 @@ fn text_indicates_code_review(text: &str) -> bool {
         || lower.contains("리뷰해")
 }
 
+fn contains_ascii_token(lower: &str, token: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == token)
+}
+
+fn text_mentions_db_schema_design(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("db 스키마 설계")
+        || lower.contains("디비 스키마 설계")
+        || lower.contains("데이터베이스 스키마 설계")
+        || lower.contains("스키마 설계")
+        || lower.contains("데이터 모델링")
+        || lower.contains("테이블 설계")
+        || lower.contains("db 설계")
+        || lower.contains("디비 설계")
+        || lower.contains("schema design")
+        || lower.contains("database schema")
+        || lower.contains("db schema")
+        || lower.contains("data modeling")
+        || lower.contains("data modelling")
+        || contains_ascii_token(&lower, "erd")
+}
+
+fn contains_korean_code_word(lower: &str) -> bool {
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find("코드") {
+        let abs = offset + pos;
+        let prev_char = lower[..abs].chars().next_back();
+        if !matches!(prev_char, Some('레' | '바')) {
+            return true;
+        }
+        offset = abs + "코드".len();
+    }
+    false
+}
+
+fn text_mentions_code_development(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    contains_korean_code_word(&lower)
+        || lower.contains("구현")
+        || lower.contains("리팩터")
+        || lower.contains("리팩토")
+        || lower.contains("함수")
+        || lower.contains("컴포넌트")
+        || lower.contains("테스트")
+        || lower.contains("버그")
+        || lower.contains("패치")
+        || lower.contains("클래스")
+        || lower.contains("모듈")
+        || lower.contains("api 개발")
+        || lower.contains("implement")
+        || lower.contains("coding")
+        || lower.contains("refactor")
+        || contains_ascii_token(&lower, "function")
+        || contains_ascii_token(&lower, "functions")
+        || lower.contains("component")
+        || lower.contains("unit test")
+        || lower.contains("bugfix")
+        || lower.contains("fix bug")
+        || lower.contains("pull request")
+        || lower.contains("migration code")
+        || contains_ascii_token(&lower, "code")
+        || contains_ascii_token(&lower, "patch")
+        || contains_ascii_token(&lower, "pr")
+}
+
 /// Infers the automatic stack-aware skill loading policy for a Desk session turn, defaulting ON for coding/review sessions with caller opt-out and owner-pin merge support.
 pub fn infer_session_auto_skills_policy(
     session: &SessionRecord,
@@ -2720,8 +2787,14 @@ pub fn infer_session_auto_skills_policy(
         .and_then(|m| m.get("taskKind"))
         .and_then(Value::as_str)
         .and_then(AutoSkillTaskKind::parse);
+    let prompt_db = turn_prompt.is_some_and(text_mentions_db_schema_design);
+    let purpose_db = text_mentions_db_schema_design(&session.purpose);
+    let has_db_intent = prompt_db || purpose_db;
+    let prompt_code = turn_prompt.is_some_and(text_mentions_code_development);
+    let purpose_code = text_mentions_code_development(&session.purpose);
+    let pure_db_schema_design = has_db_intent && !prompt_code && !purpose_code;
     let task_kind = explicit_task_kind.unwrap_or_else(|| {
-        if role_lower == "orchestrator" {
+        if role_lower == "orchestrator" || pure_db_schema_design {
             AutoSkillTaskKind::General
         } else if role_lower.contains("review")
             || turn_prompt.is_some_and(text_indicates_code_review)
@@ -2742,7 +2815,18 @@ pub fn infer_session_auto_skills_policy(
 
     let query_hint = {
         let p = session.purpose.trim();
-        (!p.is_empty() && !p.eq_ignore_ascii_case("session")).then(|| p.to_string())
+        let purpose_part = (!p.is_empty() && !p.eq_ignore_ascii_case("session")).then_some(p);
+        if has_db_intent {
+            let prompt_part = turn_prompt.map(str::trim).filter(|s| !s.is_empty());
+            match (purpose_part, prompt_part) {
+                (Some(a), Some(b)) => Some(format!("{a} {b}")),
+                (Some(a), None) => Some(a.to_string()),
+                (None, Some(b)) => Some(b.to_string()),
+                (None, None) => None,
+            }
+        } else {
+            purpose_part.map(ToString::to_string)
+        }
     };
 
     AutoSkillsPolicy {

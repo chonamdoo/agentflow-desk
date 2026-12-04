@@ -1,7 +1,7 @@
 import {
   type AgentConfigDiff,
   type AgentConfigFileContent,
-  type AgentConfigLocator,
+  type AgentConfigFileLocator,
   type AnySecretKey,
   type ImageEnginesResponse,
   type McpMarketplaceInstallView,
@@ -63,15 +63,15 @@ export function naiveDiff(path: string, before: string, after: string): AgentCon
   };
 }
 
-const key = (l: AgentConfigLocator) => `cfg:${l.root}:${l.projectId ?? ""}:${l.path}`;
+const key = (l: AgentConfigFileLocator) => `cfg:${l.root}:${l.projectId ?? ""}:${l.path}`;
 
 function mockAgentConfig(world: MockWorld): AgentConfigApi {
   let servers: McpServerEntry[] = structuredClone(mcpServers);
   const hooksApi = mockHooksApi(naiveDiff);
   const { skills, ...skillsApi } = mockSkillsApi(naiveDiff);
-  const content = (l: AgentConfigLocator) =>
+  const content = (l: AgentConfigFileLocator) =>
     world.files.get(key(l)) ?? configContents[l.path] ?? "";
-  const read = (l: AgentConfigLocator): AgentConfigFileContent => {
+  const read = (l: AgentConfigFileLocator): AgentConfigFileContent => {
     const text = content(l);
     const known = configFiles.find((f) => f.path === l.path && f.root === l.root);
     return {

@@ -14,11 +14,11 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::agent_instructions::{
-    AGENTFLOW_INSTRUCTIONS_FILENAME, AgentInstructionsError, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD,
-    compute_unified_diff, discover_agent_config_files, discover_hooks_readonly,
-    discover_loaded_session_config, discover_skills_readonly, global_instructions_path,
-    load_global_instructions_for_cli_sync, project_instructions_path,
-    sync_instructions_to_installed_clis,
+    AGENTFLOW_INSTRUCTIONS_FILENAME, AgentInstructionsError,
+    clean_synced_instructions_from_installed_clis, compute_unified_diff,
+    discover_agent_config_files, discover_hooks_readonly, discover_loaded_session_config,
+    discover_skills_readonly, global_instructions_path, load_global_instructions_for_cli_sync,
+    project_instructions_path, sync_managed_instructions_to_installed_clis,
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::auth::IngressMode;
@@ -414,7 +414,6 @@ struct ResolvedAgentConfigTarget {
     normalized_rel: String,
     target_path: PathBuf,
     allow_create_parent: bool,
-    is_global_agentflow: bool,
 }
 
 struct AgentConfigBaseline {
@@ -434,16 +433,6 @@ fn read_agent_config_baseline(
             content: loaded.content,
             sha256: loaded.sha256,
         }),
-        None if resolved.is_global_agentflow => {
-            let content = DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.to_string();
-            let sha256 = sha256_lower_hex(content.as_bytes());
-            Ok(AgentConfigBaseline {
-                exists: false,
-                is_default: true,
-                content,
-                sha256,
-            })
-        }
         None => Ok(AgentConfigBaseline {
             exists: false,
             is_default: false,
@@ -834,6 +823,20 @@ async fn handle_agent_config(
             }
         };
         if global_content.trim().is_empty() {
+            let clean_outcomes =
+                clean_synced_instructions_from_installed_clis(&home_path, targets.as_deref());
+            let any_action = clean_outcomes
+                .iter()
+                .any(|o| o.status == "cleaned" || o.status == "error");
+            if any_action {
+                let ok = !clean_outcomes.iter().any(|o| o.status == "error");
+                return Some(json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "ok": ok, "outcomes": clean_outcomes }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
             return Some(json_error_opts(
                 StatusCode::BAD_REQUEST,
                 "instructions_not_found",
@@ -843,8 +846,11 @@ async fn handle_agent_config(
             ));
         }
 
-        let outcomes =
-            sync_instructions_to_installed_clis(&global_content, &home_path, targets.as_deref());
+        let outcomes = sync_managed_instructions_to_installed_clis(
+            &global_content,
+            &home_path,
+            targets.as_deref(),
+        );
         let ok = !outcomes.iter().any(|o| o.status == "error");
         return Some(json_response_opts(
             StatusCode::OK,
@@ -1206,7 +1212,6 @@ async fn resolve_agent_config_file_target(
             ));
         }
         let resolved_proj = resolve_optional_project_dir(project_id, ctx).await?;
-        let is_global_agentflow = resolved_proj.is_none();
         let target = if let Some((_, proj_dir)) = resolved_proj {
             if is_symlink_path_flag(&proj_dir) {
                 return Err(json_error_opts(
@@ -1322,7 +1327,6 @@ async fn resolve_agent_config_file_target(
             normalized_rel,
             target_path: target,
             allow_create_parent: true,
-            is_global_agentflow,
         });
     }
 
@@ -1435,7 +1439,6 @@ async fn resolve_agent_config_file_target(
         normalized_rel,
         target_path,
         allow_create_parent: true,
-        is_global_agentflow: false,
     })
 }
 

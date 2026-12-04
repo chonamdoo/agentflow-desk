@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  AgentConfigDeleteResponse,
   AgentConfigFile,
+  AgentConfigFileContent,
+  AgentConfigListResponse,
   AgentConfigLocator,
+  AgentConfigWriteResponse,
   AgentSkill,
   AgentSkillListResponse,
   HookChangeRequest,
   HookListResponse,
   HookWriteResponse,
+  isUnifiedInstructionsFile,
   LoadedAgentConfig,
   McpServerSpec,
   McpServerTestRequest,
@@ -306,5 +311,76 @@ describe("agent configuration contracts", () => {
     expect(McpServerTestResult.safeParse({ ...failed, stage: "other", error: "x" }).success).toBe(
       false,
     );
+  });
+
+  it("parses Rust server unified instructions, provider-named roots, and write/delete payloads", () => {
+    const listed = AgentConfigListResponse.parse({
+      files: [
+        {
+          root: "agentflow",
+          path: "INSTRUCTIONS.md",
+          role: "primary",
+          provider: "all",
+          scope: "user",
+          kind: "instructions",
+          name: "INSTRUCTIONS.md",
+          description: "전역 공통 지침",
+          exists: false,
+          isDefault: false,
+          absolutePath: "/tmp/af/INSTRUCTIONS.md",
+          projectId: null,
+          modifiedAt: null,
+        },
+        {
+          root: "claude",
+          path: "CLAUDE.md",
+          role: "legacy",
+          provider: "claude",
+          scope: "user",
+          kind: "memory",
+          name: "CLAUDE.md",
+          exists: true,
+          absolutePath: "/Users/test/.claude/CLAUDE.md",
+          projectId: null,
+          modifiedAt: null,
+        },
+        {
+          root: "codex",
+          path: "AGENTS.md",
+          role: "legacy",
+          provider: "codex",
+          scope: "user",
+          kind: "memory",
+          name: "AGENTS.md",
+          exists: false,
+          absolutePath: "/Users/test/.codex/AGENTS.md",
+          projectId: null,
+          modifiedAt: null,
+        },
+      ],
+      autoMemoryDir: null,
+    });
+    expect(listed.files).toHaveLength(3);
+    expect(listed.files[0] && isUnifiedInstructionsFile(listed.files[0])).toBe(true);
+    expect(listed.files[1]?.root).toBe("claude");
+    expect(listed.files[2]?.root).toBe("codex");
+
+    const content = AgentConfigFileContent.parse({
+      root: "agentflow",
+      path: "INSTRUCTIONS.md",
+      absolutePath: "/tmp/af/INSTRUCTIONS.md",
+      exists: false,
+      isDefault: false,
+      content: "",
+      sha256: null,
+    });
+    expect(content.content).toBe("");
+
+    const writeRust = AgentConfigWriteResponse.parse({ ok: true, sha256: "abc123" });
+    expect("ok" in writeRust && writeRust.sha256).toBe("abc123");
+
+    const deleteRust = AgentConfigDeleteResponse.parse({ ok: true, deleted: true });
+    expect(deleteRust.deleted).toBe(true);
+    expect(deleteRust.backupPath).toBeNull();
   });
 });
