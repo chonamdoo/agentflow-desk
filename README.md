@@ -3,7 +3,7 @@
   <h1>AgentFlow Desk</h1>
   <p>코딩 에이전트 세션, 1:1·멀티 봇 협업, 작업 흐름(DAG), 코드 변경(diff) 검토, 모바일 연결을 한 창에서 다루는 macOS 네이티브 앱</p>
   <p>
-    <a href="https://github.com/chonamdoo/agentflow/releases"><img src="https://img.shields.io/badge/Release-v0.7.11-3B82F6" alt="Release v0.7.11" /></a>
+    <a href="https://github.com/chonamdoo/agentflow/releases/tag/v0.7.12"><img src="https://img.shields.io/badge/Release-v0.7.12-3B82F6" alt="Release v0.7.12" /></a>
     <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0B0D12?logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" />
     <img src="https://img.shields.io/badge/UI-Rust%20GPUI%20(Metal%20%2B%20CoreText)-F5A93C" alt="Rust GPUI" />
     <img src="https://img.shields.io/badge/Server-Standalone%20Rust-1F2937" alt="Standalone Rust Server" />
@@ -12,7 +12,7 @@
   <p>
     <a href="#화면-미리보기">화면 미리보기</a> |
     <a href="#빠른-시작">빠른 시작</a> |
-    <a href="#주요-기능-v0711">주요 기능</a> |
+    <a href="#주요-기능-v0712">주요 기능</a> |
     <a href="#저장소-구성과-기술-스택">기술 스택</a> |
     <a href="#브랜치와-기여-규칙">기여 규칙</a> |
     <a href="#다운로드와-무결성-확인">다운로드</a>
@@ -31,7 +31,7 @@ Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-des
   <tr>
     <td align="center">
       <img src="./docs/assets/01-desktop-home.jpg" alt="다크 모드 홈과 프로젝트 작업 공간" />
-      <br /><sub><b>1. 홈과 작업 공간 (다크 모드)</b><br />왼쪽 탐색 막대에서 홈, 확인, 작업 흐름, 건강 스튜디오, 프로젝트, 1:1 봇과 그룹 대화를 오가고 가운데에서 작업을 지시합니다.</sub>
+      <br /><sub><b>1. 홈과 작업 공간 (다크 모드)</b><br />왼쪽 탐색 막대에서 홈, 확인, 작업 흐름, 운영 점검, 프로젝트, 1:1 봇과 그룹 대화를 오가고 가운데에서 작업을 지시합니다.</sub>
     </td>
   </tr>
   <tr>
@@ -74,7 +74,7 @@ Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-des
 
 > **지원 환경**: macOS 14.0 (Sonoma) 이상, Apple Silicon Mac (M1 이상). Intel Mac은 지원하지 않습니다.
 
-1. [Releases](https://github.com/chonamdoo/agentflow/releases)에서 `AgentFlow-0.7.11-apple-silicon.dmg`를 내려받아 `AgentFlow.app`을 `응용 프로그램(Applications)` 폴더로 복사합니다.
+1. [Releases (`v0.7.12`)](https://github.com/chonamdoo/agentflow/releases/tag/v0.7.12)에서 `AgentFlow-0.7.12-apple-silicon.dmg`를 내려받아 `AgentFlow.app`을 `응용 프로그램(Applications)` 폴더로 복사합니다.
 2. Ad-hoc 서명 프리뷰 빌드이므로 처음 실행할 때 Gatekeeper 경고가 나타나면 아래 명령을 터미널에서 한 번 실행한 뒤 앱을 엽니다.
    ```sh
    xattr -dr com.apple.quarantine /Applications/AgentFlow.app
@@ -104,10 +104,13 @@ cargo test --manifest-path experiments/desk-gpui/Cargo.toml
 sh tools/lint-diff.sh --staged
 ```
 
-## 주요 기능 (v0.7.11)
+## 주요 기능 (v0.7.12)
 
 | 영역 | 동작과 범위 |
 |---|---|
+| **`운영 점검` (봇·스킬 관리)** | `봇·스킬 상태`, `문제 재현`, `스킬 자동 개선` 3개 탭으로 봇 실행 상태, 장애 재현 절차, 스킬 개선 이력을 한 화면에서 점검합니다. macOS GPUI, Android, iOS에 동일한 한국어 용어를 적용했습니다. |
+| **오토 컴팩션 내성 `할 일` 원장과 3프로바이더 Todo MCP** | SQLite 기반 세션별 `할 일` 원장(`session_work_items`)과 GPUI 체크리스트 바를 제공합니다. 수동 `/compact`나 CLI 오토 컴팩션 뒤에도 미완료 작업과 원문 제약을 복원하며, Claude·Codex·Antigravity 세션에 세션 범위 MCP(`afdesk_work_items`)를 자동 연결합니다. 완료 확정(`verified_done`)은 검증 근거(`evidence_ref`)와 사용자 경로에서만 허용합니다. |
+| **컨텍스트 스코핑과 `에이전트 구성`** | 기본 `INSTRUCTIONS.md`를 ELI5·ASD-STE100 스타일 스타터로 단순화하고 상세 코딩·리뷰 원칙과 4플랫폼 UI 디자인 가이드를 읽기 전용 번들 스킬로 분리했습니다. 모노레포 작업 경로(`cwd`) 기준으로 스킬을 스캔하고 Claude 리뷰 전환 시 중복 스킬 주입을 제거해 호스트 주입 크기를 56% 줄였으며(`55,234 B` → 약 `24 KiB`), `에이전트 구성` 화면에 외부 MCP 격리 정책과 기본 프로필 동기화 중복 안내 배너를 배치했습니다. |
 | **프로젝트 작업 공간과 보조 패널** | `대화`, `작업 · PR`, `QA`, `팩토리 · 장애` 탭으로 프로젝트 작업을 관리합니다. 오른쪽 보조 패널에서 파일 트리(`폴더`), 세션·커밋 전 코드 변경(`변경`), 로컬 웹 미리보기(`브라우저`), `Git · 터미널`을 대화와 나란히 확인합니다. |
 | **1:1 봇과 멀티 봇 그룹 대화** | 봇마다 역할, 지시문, 기본 모델, 4단계 승인 수준을 지정합니다. 그룹 대화는 `파이프라인`(순서대로 이어받기), `스탠드업`(차례대로 보고), `코디네이터`(조정자 분배) 방식을 지원합니다. 등록된 봇이 0개여도 기본 팀 파이프라인 5종을 고르면 필요한 봇을 자동 생성해 대화방을 엽니다. |
 | **빠른 봇 프리셋 18종과 지시문 동기화** | `딥 드릴`, `코딩`, `UI 디자인`, `QA 검증`, `시장조사`, `회귀 테스트 수호`, `코드 단순화 감사`, `기획·의사결정 검증` 등 18종 빠른 프리셋을 제공하며, 기존 봇 지시문을 최신 템플릿에 맞춰 동기화할 수 있습니다. |
@@ -137,7 +140,7 @@ sh tools/lint-diff.sh --staged
 | `app/apps/web/` | 로컬 웹 클라이언트 UI | TypeScript, React, TanStack Query, Zod |
 | `mobile/android/` | Android 네이티브 동반 앱 | Kotlin, Jetpack Compose |
 | `mobile/ios/` | iOS 네이티브 동반 앱 | Swift, SwiftUI |
-| `docs/adr/` | 아키텍처 결정 기록 (`ADR-0001`~`ADR-0021`) | Markdown |
+| `docs/adr/` | 아키텍처 결정 기록 (`ADR-0001`~`ADR-0023`) | Markdown |
 | `skills/` | 번들 스킬 패키지와 버전 잠금 파일(`skills.lock.json`) | Markdown, JSON |
 
 ## 브랜치와 기여 규칙
@@ -148,8 +151,8 @@ sh tools/lint-diff.sh --staged
 |---|---|---|
 | `feat/<topic>` | 기능 추가 | `feat/room-deep-drill-toggle` |
 | `fix/<topic>` | 버그·회귀 수정 | `fix/qa-device-shutdown-guard` |
-| `docs/<topic>` | 문서·가이드 정리 | `docs/v0.7.11-korean-readme` |
-| `release/v<x.y.z>` | 버전 올림과 릴리스 패키징 | `release/v0.7.11` |
+| `docs/<topic>` | 문서·가이드 정리 | `docs/v0.7.12-korean-readme` |
+| `release/v<x.y.z>` | 버전 올림과 릴리스 패키징 | `release/v0.7.12` |
 
 - 커밋 전에 변경분을 스테이징하고 `sh tools/lint-diff.sh --staged`를 실행해 ADR·아키텍처 규칙과 주석 린트를 통과시킵니다.
 - 작업 범위, 금지 규칙, 리뷰 라운드 상한(최대 3라운드)은 [`AGENTS.md`](./AGENTS.md)와 [`REVIEW.md`](./REVIEW.md)를 따릅니다.
@@ -158,19 +161,19 @@ sh tools/lint-diff.sh --staged
 
 최신 macOS Apple Silicon DMG와 체크섬 파일은 공개 배포 저장소에서 내려받습니다.
 
-- 배포 페이지: [chonamdoo/agentflow](https://github.com/chonamdoo/agentflow/releases)
+- 배포 페이지: [chonamdoo/agentflow (`v0.7.12`)](https://github.com/chonamdoo/agentflow/releases/tag/v0.7.12)
 
 내려받은 파일의 SHA-256 해시를 검증하려면 아래 명령을 실행합니다.
 
 ```sh
-shasum -a 256 -c AgentFlow-0.7.11-apple-silicon.dmg.sha256
+shasum -a 256 -c AgentFlow-0.7.12-apple-silicon.dmg.sha256
 ```
 
 `.sha256` 파일 없이 해시값을 직접 비교할 때는 다음 명령을 사용합니다.
 
 ```sh
-shasum -a 256 AgentFlow-0.7.11-apple-silicon.dmg
-# 88b9148c7accb7953c7d6ab150b24520a2aa1754622d02aca79efc17007d6b53  AgentFlow-0.7.11-apple-silicon.dmg
+shasum -a 256 AgentFlow-0.7.12-apple-silicon.dmg
+# 338ac995900d09941e2f445c71c1b6ac33fbb9a63cf2cb741cfe9bf938ad1de8  AgentFlow-0.7.12-apple-silicon.dmg
 ```
 
 업데이트할 때는 새 DMG의 `AgentFlow.app`으로 `응용 프로그램` 폴더의 앱을 덮어쓰면 됩니다. 로컬 데이터와 설정(`~/.agentflow-desk`)은 그대로 유지됩니다.
@@ -178,6 +181,6 @@ shasum -a 256 AgentFlow-0.7.11-apple-silicon.dmg
 ## 문서와 라이선스
 
 - 개발·기여 규칙: [`AGENTS.md`](./AGENTS.md), [`REVIEW.md`](./REVIEW.md)
-- 핵심 정책 문서: [`docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md`](./docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md), [`docs/adr/0021-bot-and-room-deep-drill-policy.md`](./docs/adr/0021-bot-and-room-deep-drill-policy.md)
+- 핵심 정책 문서: [`docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md`](./docs/adr/0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md), [`docs/adr/0021-bot-and-room-deep-drill-policy.md`](./docs/adr/0021-bot-and-room-deep-drill-policy.md), [`docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md`](./docs/adr/0022-context-compaction-multisession-and-efficiency-gates.md), [`docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md`](./docs/adr/0023-large-codebase-context-scoping-and-harness-boundaries.md)
 - 서드파티 고지: [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)
 - 라이선스: **MIT** 또는 **Apache-2.0** 듀얼 라이선스
