@@ -35,6 +35,12 @@ const EDITOR_TEXT_PAD_X_PX: f32 = 10.0;
 const EDITOR_TOP_PAD_PX: f32 = 10.0;
 const EDITOR_LINE_HEIGHT_PX: f32 = 19.0;
 
+/// User-facing policy notice explaining session MCP isolation in the MCP configuration tab.
+pub const MCP_SESSION_ISOLATION_NOTICE: &str = "보안 격리 정책에 따라 일반 대화 세션에는 내장 작업 목록(할 일) 도구만 자동 연결됩니다. 여기에 등록한 외부 MCP 서버는 참고·봇 연결 설정으로 저장되며 격리된 코딩 세션에 자동 전달되지 않습니다.";
+
+/// User-facing notice warning about duplicate instructions when syncing to external CLIs on a default profile.
+pub const CLI_SYNC_DEFAULT_PROFILE_NOTICE: &str = "기본 프로필 계정에서 외부 CLI에 동기화하면 Desk 세션과 지침이 중복 적용될 수 있습니다.";
+
 /// Callback triggered when returning from `AgentConfigPane` to Settings.
 pub type BackToSettingsCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 
@@ -2209,6 +2215,48 @@ impl AgentConfigPane {
         )
     }
 
+    fn render_policy_notice_banner(
+        &self,
+        probe_tag: &'static str,
+        icon: IconName,
+        tone: StatusTone,
+        message: &'static str,
+        palette: &'static ThemePalette,
+    ) -> gpui::Div {
+        let (tone_fg, tone_bg, tone_border) = palette.badge_colors(tone);
+        self.probe_children(
+            probe_tag,
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(radius::LG))
+                .bg(tone_bg)
+                .border_1()
+                .border_color(tone_border)
+                .flex()
+                .items_start()
+                .gap(px(9.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .pt(px(2.0))
+                        .child(icon_svg(icon, 14.0, tone_fg)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .max_w_full()
+                        .text_size(px(12.0))
+                        .line_height(px(18.0))
+                        .text_color(rgb(palette.fg))
+                        .child(message),
+                ),
+        )
+    }
+
     fn render_files_tab(
         &self,
         palette: &'static ThemePalette,
@@ -2228,6 +2276,13 @@ impl AgentConfigPane {
         let new_root_count = new_file_roots.len();
 
         let mut root = div().w_full().flex_shrink_0().flex().flex_col().gap(px(12.0));
+        root = root.child(self.render_policy_notice_banner(
+            "files-cli-sync-notice",
+            IconName::Alert,
+            StatusTone::Needs,
+            CLI_SYNC_DEFAULT_PROFILE_NOTICE,
+            palette,
+        ));
 
         if self.new_file_open {
             root = root.child(
@@ -2731,17 +2786,20 @@ impl AgentConfigPane {
             );
         }
 
-        root.child(self.probe_children(
-            "files-split",
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_start()
-                .gap(px(14.0))
-                .child(self.probe_children("files-list-col", list_col))
-                .child(editor_col),
-        ))
+        self.probe_children(
+            "files-tab",
+            root.child(self.probe_children(
+                "files-split",
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(14.0))
+                    .child(self.probe_children("files-list-col", list_col))
+                    .child(editor_col),
+            )),
+        )
     }
 
     fn render_file_list_card(
@@ -3040,6 +3098,14 @@ impl AgentConfigPane {
                 ),
         ));
 
+        root = root.child(self.render_policy_notice_banner(
+            "mcp-isolation-banner",
+            IconName::Shield,
+            StatusTone::Sealed,
+            MCP_SESSION_ISOLATION_NOTICE,
+            palette,
+        ));
+
         if self.mcp_form_open {
             root = root.child(
                 card_surface(palette)
@@ -3333,7 +3399,7 @@ impl AgentConfigPane {
                 ));
             }
         }
-        root
+        self.probe_children("mcp-tab", root)
     }
 
     fn render_loaded_tab(
@@ -4152,9 +4218,21 @@ impl AgentConfigPane {
                             div()
                                 .flex_1()
                                 .min_w(px(200.0))
-                                .text_size(px(12.0))
-                                .text_color(rgb(palette.fg))
-                                .child("전역 INSTRUCTIONS.md만 설치된 CLI(~/.claude, ~/.codex, ~/.gemini)로 복사합니다. 기존 파일이 있으면 .bak 백업 후 교체합니다."),
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(rgb(palette.fg))
+                                        .child("전역 INSTRUCTIONS.md만 설치된 CLI(~/.claude, ~/.codex, ~/.gemini)로 복사합니다. 기존 파일이 있으면 .bak 백업 후 교체합니다."),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(palette.fg2))
+                                        .child(CLI_SYNC_DEFAULT_PROFILE_NOTICE),
+                                ),
                         )
                         .child(
                             div()
@@ -5397,5 +5475,14 @@ mod tests {
             "docs/custom.md",
             &files
         ));
+    }
+
+    #[test]
+    fn policy_honesty_notices_match_expected_plain_korean_copy() {
+        assert!(MCP_SESSION_ISOLATION_NOTICE.contains("보안 격리 정책"));
+        assert!(MCP_SESSION_ISOLATION_NOTICE.contains("내장 작업 목록(할 일) 도구"));
+        assert!(MCP_SESSION_ISOLATION_NOTICE.contains("자동 전달되지 않습니다"));
+        assert!(CLI_SYNC_DEFAULT_PROFILE_NOTICE.contains("기본 프로필 계정"));
+        assert!(CLI_SYNC_DEFAULT_PROFILE_NOTICE.contains("중복 적용될 수 있습니다"));
     }
 }

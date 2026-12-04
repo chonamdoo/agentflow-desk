@@ -3921,10 +3921,126 @@ fn measure_agent_config_pane(
                 );
             }
         } else if tab == AgentConfigTab::Files {
+            let notice_box = require_probed_tag(&scope, &probed, "files-tab[0]", failures);
+            let split_box = require_probed_tag(&scope, &probed, "files-tab[1]", failures);
+            let notice_icon =
+                require_probed_tag(&scope, &probed, "files-cli-sync-notice[0]", failures);
+            let notice_text =
+                require_probed_tag(&scope, &probed, "files-cli-sync-notice[1]", failures);
             let _ = require_probed_tag(&scope, &probed, "files-list-col[0]", failures);
             let _ = require_probed_tag(&scope, &probed, "files-toolbar[0]", failures);
             let _ = require_probed_tag(&scope, &probed, "files-toolbar-left[0]", failures);
             let _ = require_probed_tag(&scope, &probed, "files-toolbar-actions[0]", failures);
+            if let (Some(banner), Some(split), Some(icon), Some(text)) =
+                (notice_box, split_box, notice_icon, notice_text)
+            {
+                let top_pad = px_f(text.origin.y) - px_f(banner.origin.y);
+                let bottom_pad = bottom_of(banner) - bottom_of(text);
+                println!(
+                    "  [{scope} notice] banner=({:.1},{:.1} {:.1}x{:.1}) icon=({:.1}x{:.1}) text=({:.1},{:.1} {:.1}x{:.1}) pad=({:.1}/{:.1}) split_y={:.1}",
+                    px_f(banner.origin.x),
+                    px_f(banner.origin.y),
+                    px_f(banner.size.width),
+                    px_f(banner.size.height),
+                    px_f(icon.size.width),
+                    px_f(icon.size.height),
+                    px_f(text.origin.x),
+                    px_f(text.origin.y),
+                    px_f(text.size.width),
+                    px_f(text.size.height),
+                    top_pad,
+                    bottom_pad,
+                    px_f(split.origin.y),
+                );
+                if px_f(banner.size.width) < 300.0 || px_f(banner.size.height) < 24.0 {
+                    failures.push(format!(
+                        "{scope}: files-cli-sync-notice banner collapsed ({:.1}x{:.1})",
+                        px_f(banner.size.width),
+                        px_f(banner.size.height),
+                    ));
+                }
+                if px_f(text.size.width) < 200.0 {
+                    failures.push(format!(
+                        "{scope}: files-cli-sync-notice text squeezed to w={:.1} (<200.0)",
+                        px_f(text.size.width),
+                    ));
+                }
+                if (top_pad - bottom_pad).abs() > EPS {
+                    failures.push(format!(
+                        "{scope}: files-cli-sync-notice asymmetric vertical padding top={top_pad:.1} bottom={bottom_pad:.1}"
+                    ));
+                }
+                if bottom_of(banner) > px_f(split.origin.y) + EPS {
+                    failures.push(format!(
+                        "{scope}: files-cli-sync-notice bottom {:.1} overlaps files-split top {:.1}",
+                        bottom_of(banner),
+                        px_f(split.origin.y),
+                    ));
+                }
+            }
+        } else if tab == AgentConfigTab::Mcp {
+            let hdr_box = require_probed_tag(&scope, &probed, "mcp-tab[0]", failures);
+            let banner_box = require_probed_tag(&scope, &probed, "mcp-tab[1]", failures);
+            let first_card = require_probed_tag(&scope, &probed, "mcp-tab[2]", failures);
+            let banner_icon =
+                require_probed_tag(&scope, &probed, "mcp-isolation-banner[0]", failures);
+            let banner_text =
+                require_probed_tag(&scope, &probed, "mcp-isolation-banner[1]", failures);
+            if let (Some(hdr), Some(banner), Some(card), Some(icon), Some(text)) =
+                (hdr_box, banner_box, first_card, banner_icon, banner_text)
+            {
+                let top_pad = px_f(text.origin.y) - px_f(banner.origin.y);
+                let bottom_pad = bottom_of(banner) - bottom_of(text);
+                println!(
+                    "  [{scope} notice] banner=({:.1},{:.1} {:.1}x{:.1}) icon=({:.1}x{:.1}) text=({:.1},{:.1} {:.1}x{:.1}) pad=({:.1}/{:.1}) hdr_b={:.1} card0_y={:.1}",
+                    px_f(banner.origin.x),
+                    px_f(banner.origin.y),
+                    px_f(banner.size.width),
+                    px_f(banner.size.height),
+                    px_f(icon.size.width),
+                    px_f(icon.size.height),
+                    px_f(text.origin.x),
+                    px_f(text.origin.y),
+                    px_f(text.size.width),
+                    px_f(text.size.height),
+                    top_pad,
+                    bottom_pad,
+                    bottom_of(hdr),
+                    px_f(card.origin.y),
+                );
+                if px_f(banner.size.width) < 300.0 || px_f(banner.size.height) < 24.0 {
+                    failures.push(format!(
+                        "{scope}: mcp-isolation-banner collapsed ({:.1}x{:.1})",
+                        px_f(banner.size.width),
+                        px_f(banner.size.height),
+                    ));
+                }
+                if px_f(text.size.width) < 200.0 {
+                    failures.push(format!(
+                        "{scope}: mcp-isolation-banner text squeezed to w={:.1} (<200.0)",
+                        px_f(text.size.width),
+                    ));
+                }
+                if (top_pad - bottom_pad).abs() > EPS {
+                    failures.push(format!(
+                        "{scope}: mcp-isolation-banner asymmetric vertical padding top={top_pad:.1} bottom={bottom_pad:.1}"
+                    ));
+                }
+                if bottom_of(hdr) > px_f(banner.origin.y) + EPS {
+                    failures.push(format!(
+                        "{scope}: mcp-hdr bottom {:.1} overlaps mcp-isolation-banner top {:.1}",
+                        bottom_of(hdr),
+                        px_f(banner.origin.y),
+                    ));
+                }
+                if bottom_of(banner) > px_f(card.origin.y) + EPS {
+                    failures.push(format!(
+                        "{scope}: mcp-isolation-banner bottom {:.1} overlaps first mcp-card top {:.1}",
+                        bottom_of(banner),
+                        px_f(card.origin.y),
+                    ));
+                }
+            }
         }
 
         if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
@@ -3987,12 +4103,16 @@ fn measure_agent_config_pane(
                     | "body-header"
                     | "body-header-actions"
                     | "tab-strip"
+                    | "files-tab"
+                    | "files-cli-sync-notice"
                     | "files-list-col"
                     | "files-list-hdr"
                     | "files-split"
                     | "files-toolbar"
                     | "files-toolbar-left"
                     | "files-toolbar-actions"
+                    | "mcp-tab"
+                    | "mcp-isolation-banner"
                     | "loaded-pills"
                     | "loaded-summary-hdr"
             ) {
@@ -4023,6 +4143,10 @@ fn measure_agent_config_pane(
             "body-root[0]",
             "body-root[1]",
             "body-root[2]",
+            "files-tab[0]",
+            "files-tab[1]",
+            "files-cli-sync-notice[0]",
+            "files-cli-sync-notice[1]",
             "files-toolbar[0]",
             "files-toolbar-left[0]",
             "files-toolbar-actions[0]",
