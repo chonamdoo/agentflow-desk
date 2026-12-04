@@ -5938,7 +5938,7 @@ impl DeskApp {
                     return;
                 }
                 match result {
-                    Ok((title, status, items, raw_count, work_items, snap_seq)) => {
+                    Ok((title, status, items, raw_count, work_items, snap_seq, archived)) => {
                         let clean_title = normalize_session_title(&title);
                         let prev_running = self.last_active_session_was_running;
                         let now_running = is_active_turn_status(&status);
@@ -5947,6 +5947,7 @@ impl DeskApp {
                             pane.session_id = Some(session_id.clone());
                             pane.session_title = clean_title;
                             pane.session_status = status;
+                            pane.session_archived = archived;
                             pane.set_items(session_id.clone(), items);
                             pane.apply_ordered_work_items(
                                 session_id.clone(),

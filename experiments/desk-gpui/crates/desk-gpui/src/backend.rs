@@ -241,6 +241,7 @@ pub enum BackendMsg {
                 usize,
                 Vec<SessionWorkItem>,
                 u64,
+                bool,
             ),
             String,
         >,
@@ -1555,7 +1556,12 @@ impl BackendController {
                     let views = build_thread_items(&snap);
                     let work_items = snap.work_items;
                     let seq = snap.seq;
-                    Ok((title, status, views, raw_item_count, work_items, seq))
+                    let archived = snap
+                        .session
+                        .archived_at
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty());
+                    Ok((title, status, views, raw_item_count, work_items, seq, archived))
                 });
             let _ = tx
                 .send(BackendMsg::ThreadLoaded {
@@ -7200,6 +7206,9 @@ pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
         }
         DeskError::HttpStatus { status, message } => {
             let lower = message.to_ascii_lowercase();
+            if lower.contains("session_archived") {
+                return "보관된 대화에서는 작업 항목을 변경할 수 없습니다.".to_string();
+            }
             if lower.contains("work_item_not_found") || *status == 404 {
                 return "작업 항목을 찾을 수 없습니다. 목록을 새로 불러온 뒤 다시 시도해 주세요."
                     .to_string();
@@ -11013,6 +11022,13 @@ Idle: 2
             (
                 DeskError::Transport("connection refused".to_string()),
                 "서버와 통신하지 못했습니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 409,
+                    message: r#"{"code":"session_archived"}"#.to_string(),
+                },
+                "보관된 대화에서는 작업 항목을 변경할 수 없습니다",
             ),
             (
                 DeskError::HttpStatus {

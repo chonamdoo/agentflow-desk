@@ -1785,6 +1785,12 @@ fn measure_thread_work_items_bar(
     let pane_h = win_h - CHROME_H;
     let sample_items = sample_audit_work_items();
     let bulk_items = sample_bulk_audit_work_items(15);
+    let all_closed_items: Vec<SessionWorkItem> = bulk_items
+        .iter()
+        .filter(|item| !item.is_open())
+        .take(3)
+        .cloned()
+        .collect();
     let sample_messages = sample_audit_thread_messages(6);
 
     let pane = cx.new(|cx| {
@@ -1799,18 +1805,25 @@ fn measure_thread_work_items_bar(
         p
     });
 
-    let cases: [(&str, bool, &[SessionWorkItem]); 3] = [
-        ("collapsed", false, &sample_items),
-        ("expanded", true, &sample_items),
-        ("expanded_bulk15", true, &bulk_items),
+    let cases: [(&str, bool, bool, bool, &[SessionWorkItem]); 8] = [
+        ("collapsed_open", false, false, false, &sample_items),
+        ("collapsed_all_done", false, false, false, &all_closed_items),
+        ("expanded_open_only", true, false, false, &sample_items),
+        ("expanded_with_completed_toggle", true, true, false, &sample_items),
+        ("expanded_bulk15", true, true, false, &bulk_items),
+        ("all_done_expanded_default", true, false, false, &all_closed_items),
+        ("all_done_expanded_history", true, true, false, &all_closed_items),
+        ("archived_readonly", true, false, true, &sample_items),
     ];
 
-    for (state_label, expanded, items) in cases {
+    for (state_label, expanded, show_closed, archived, items) in cases {
         let child_probe: ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
         let pane_probe = new_probe();
         pane.update(cx, |p, cx| {
             p.set_work_items("audit-work-items-sess".to_string(), items.to_vec());
+            p.session_archived = archived;
             p.work_items_expanded = expanded;
+            p.work_items_show_closed = show_closed;
             p.layout_probe = Some(Arc::clone(&pane_probe));
             p.work_items_layout_probe = Some(Rc::clone(&child_probe));
             cx.notify();
@@ -1867,6 +1880,19 @@ fn measure_thread_work_items_bar(
             }
         }
 
+        let open_count = items.iter().filter(|item| item.is_open()).count();
+        let done_count = items
+            .iter()
+            .filter(|item| item.status == "verified_done")
+            .count();
+        let dropped_count = items.len().saturating_sub(open_count + done_count);
+        let closed_count = items.len().saturating_sub(open_count);
+        let displayed: Vec<&SessionWorkItem> = if show_closed {
+            items.iter().collect()
+        } else {
+            items.iter().filter(|item| item.is_open()).collect()
+        };
+
         let mut required_tags: Vec<String> = vec![
             "work-items-bar[0]".to_string(),
             "work-items-card-sections[0]".to_string(),
@@ -1874,23 +1900,61 @@ fn measure_thread_work_items_bar(
             "work-items-header[1]".to_string(),
             "work-items-header-left[0]".to_string(),
             "work-items-header-left[1]".to_string(),
-            "work-items-header-left[2]".to_string(),
             "work-items-header-actions[0]".to_string(),
-            "work-items-header-actions[1]".to_string(),
         ];
+        let mut header_left_next_idx = 2usize;
+        if (open_count > 0 && done_count > 0) || (open_count == 0 && dropped_count > 0) {
+            required_tags.push(format!("work-items-header-left[{header_left_next_idx}]"));
+            header_left_next_idx += 1;
+        }
+        if archived {
+            required_tags.push(format!("work-items-header-left[{header_left_next_idx}]"));
+        }
+        if open_count > 0 && !archived {
+            required_tags.push("work-items-header-actions[1]".to_string());
+        } else if archived
+            && probed
+                .iter()
+                .any(|(t, _)| t == "work-items-header-actions[1]")
+        {
+            failures.push(format!(
+                "{scope}: archived session rendered mutation CTA in work-items-header-actions[1]"
+            ));
+        }
         let mut chip_exact: Vec<String> = Vec::new();
         if expanded {
-            required_tags.push("work-items-card-sections[1]".to_string());
-            for (idx, item) in items.iter().enumerate() {
+            if closed_count > 0 {
+                required_tags.push("work-items-filter-bar[0]".to_string());
+            }
+            if !displayed.is_empty() {
+                required_tags.push("work-items-viewport[0]".to_string());
+            }
+            for (idx, item) in displayed.iter().enumerate() {
                 required_tags.push(format!("work-items-rows[{idx}]"));
                 required_tags.push(format!("work-items-row-{idx}[0]"));
                 required_tags.push(format!("work-items-row-left-{idx}[0]"));
                 required_tags.push(format!("work-items-row-left-{idx}[1]"));
                 chip_exact.push(format!("work-items-row-left-{idx}[0]"));
-                if item.is_open() {
+                if item.is_open() && !archived {
                     required_tags.push(format!("work-items-row-{idx}[1]"));
                     required_tags.push(format!("work-items-row-actions-{idx}[0]"));
                     required_tags.push(format!("work-items-row-actions-{idx}[1]"));
+                } else if archived
+                    && probed
+                        .iter()
+                        .any(|(t, _)| t == &format!("work-items-row-actions-{idx}[0]"))
+                {
+                    failures.push(format!(
+                        "{scope}: archived session rendered row mutation buttons for row {idx}"
+                    ));
+                }
+            }
+            if !show_closed && closed_count > 0 {
+                let forbidden_tag = format!("work-items-rows[{}]", displayed.len());
+                if probed.iter().any(|(t, _)| t == &forbidden_tag) {
+                    failures.push(format!(
+                        "{scope}: closed items leaked into default expanded list ({forbidden_tag})"
+                    ));
                 }
             }
         }
@@ -1904,57 +1968,61 @@ fn measure_thread_work_items_bar(
             &[
                 "work-items-header-left[",
                 "work-items-header-actions[",
+                "work-items-filter-bar[",
                 "work-items-row-actions-",
             ],
             &chip_exact_refs,
             failures,
         );
 
-        if expanded {
-            let mut measured_vh = 0.0_f32;
-            if let Some(viewport) =
-                require_probed_tag(&scope, &probed, "work-items-card-sections[1]", failures)
-            {
-                let vh = px_f(viewport.size.height);
-                measured_vh = vh;
-                if vh <= 0.0 || vh > WORK_ITEMS_LIST_MAX_H_PX + EPS {
-                    failures.push(format!(
-                        "{scope}: work-items scroll viewport height {vh:.1} outside (0, {:.1}]",
-                        WORK_ITEMS_LIST_MAX_H_PX
-                    ));
-                }
+        let mut measured_vh = 0.0_f32;
+        if expanded
+            && !displayed.is_empty()
+            && let Some(viewport) =
+                require_probed_tag(&scope, &probed, "work-items-viewport[0]", failures)
+        {
+            let vh = px_f(viewport.size.height);
+            measured_vh = vh;
+            if vh <= 0.0 || vh > WORK_ITEMS_LIST_MAX_H_PX + EPS {
+                failures.push(format!(
+                    "{scope}: work-items scroll viewport height {vh:.1} outside (0, {:.1}]",
+                    WORK_ITEMS_LIST_MAX_H_PX
+                ));
             }
-            if let Some(bar) = require_probed_tag(&scope, &probed, "work-items-bar[0]", failures) {
-                let bh = px_f(bar.size.height);
-                let max_bar_h = WORK_ITEMS_LIST_MAX_H_PX + 140.0;
+        }
+        if let Some(bar) = require_probed_tag(&scope, &probed, "work-items-bar[0]", failures) {
+            let bh = px_f(bar.size.height);
+            let bw = px_f(bar.size.width);
+            if expanded {
+                let max_bar_h = WORK_ITEMS_LIST_MAX_H_PX + 210.0;
                 if bh > max_bar_h + EPS {
                     failures.push(format!(
                         "{scope}: work-items bar height {bh:.1} exceeds cap {max_bar_h:.1}"
                     ));
                 }
-                if let Some(thread_list) = map.get("thread-list").copied() {
-                    let list_h = px_f(thread_list.size.height);
-                    let send_b = map
-                        .get("thread-send-btn")
-                        .copied()
-                        .map(bottom_of)
-                        .unwrap_or(0.0);
-                    println!(
-                        "[{scope}] bar_h={bh:.1} viewport_h={measured_vh:.1} thread_list_h={list_h:.1} send_b={send_b:.1}/{:.1}",
-                        bottom_of(outer)
-                    );
-                    if list_h < 40.0 {
-                        failures.push(format!(
-                            "{scope}: thread-list height {list_h:.1} crushed below 40.0px"
-                        ));
-                    }
-                    if px_f(thread_list.origin.y) + EPS < bottom_of(bar) {
-                        failures.push(format!(
-                            "{scope}: thread-list y {:.1} overlaps work-items-bar bottom {:.1}",
-                            px_f(thread_list.origin.y),
-                            bottom_of(bar)
-                        ));
-                    }
+            }
+            if let Some(thread_list) = map.get("thread-list").copied() {
+                let list_h = px_f(thread_list.size.height);
+                let send_b = map
+                    .get("thread-send-btn")
+                    .copied()
+                    .map(bottom_of)
+                    .unwrap_or(0.0);
+                println!(
+                    "[{scope}] bar={bw:.1}x{bh:.1} viewport_h={measured_vh:.1} thread_list_h={list_h:.1} send_b={send_b:.1}/{:.1}",
+                    bottom_of(outer)
+                );
+                if list_h < 32.0 {
+                    failures.push(format!(
+                        "{scope}: thread-list height {list_h:.1} crushed below 32.0px"
+                    ));
+                }
+                if px_f(thread_list.origin.y) + EPS < bottom_of(bar) {
+                    failures.push(format!(
+                        "{scope}: thread-list y {:.1} overlaps work-items-bar bottom {:.1}",
+                        px_f(thread_list.origin.y),
+                        bottom_of(bar)
+                    ));
                 }
             }
         }
