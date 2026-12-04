@@ -161,14 +161,31 @@ const ESTOP_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LegacySubagentHarness {
-    Gemini,
     Cursor,
+}
+
+fn is_retired_legacy_provider(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case("gemini")
+}
+
+fn unsupported_or_retired_provider_error(raw: &str) -> CliTurnError {
+    let trimmed = raw.trim();
+    if is_retired_legacy_provider(trimmed) {
+        CliTurnError::new(
+            "unsupported_provider",
+            "Gemini CLI 프로바이더는 은퇴해 더 이상 실행할 수 없습니다. 봇 또는 하위 에이전트 설정을 claude, codex, agy, cursor 중 하나로 변경해 주세요.",
+        )
+    } else {
+        CliTurnError::new(
+            "unsupported_provider",
+            format!("지원하지 않는 프로바이더입니다: {trimmed}"),
+        )
+    }
 }
 
 impl LegacySubagentHarness {
     fn from_id(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "gemini" => Some(Self::Gemini),
             "cursor" => Some(Self::Cursor),
             _ => None,
         }
@@ -176,20 +193,12 @@ impl LegacySubagentHarness {
 
     const fn id(self) -> &'static str {
         match self {
-            Self::Gemini => "gemini",
             Self::Cursor => "cursor",
         }
     }
 
     const fn subscription_env_removals(self) -> &'static [&'static str] {
         match self {
-            Self::Gemini => &[
-                "GOOGLE_APPLICATION_CREDENTIALS",
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-                "GOOGLE_CLOUD_PROJECT",
-                "GOOGLE_CLOUD_LOCATION",
-            ],
             Self::Cursor => &[],
         }
     }
@@ -207,17 +216,6 @@ impl LegacySubagentHarness {
         let resolved = if p.is_absolute() { p } else { data_dir.join(p) };
         let val = resolved.display().to_string();
         match self {
-            Self::Gemini => {
-                env.insert("GEMINI_CLI_HOME".to_string(), val);
-                env.insert(
-                    "XDG_CONFIG_HOME".to_string(),
-                    resolved.join("config").display().to_string(),
-                );
-                env.insert(
-                    "XDG_DATA_HOME".to_string(),
-                    resolved.join("data").display().to_string(),
-                );
-            }
             Self::Cursor => {
                 env.insert("CURSOR_CONFIG_DIR".to_string(), val);
                 env.insert(
@@ -232,19 +230,11 @@ impl LegacySubagentHarness {
     fn bind_api_key_env(
         self,
         env: &mut BTreeMap<String, String>,
-        env_remove: &mut Vec<String>,
+        _env_remove: &mut Vec<String>,
         api_key: &str,
-        endpoint_url: Option<&str>,
+        _endpoint_url: Option<&str>,
     ) {
-        let clean_endpoint = endpoint_url.map(str::trim).filter(|s| !s.is_empty());
         match self {
-            Self::Gemini => {
-                env.insert("GEMINI_API_KEY".to_string(), api_key.to_string());
-                if clean_endpoint.is_none() {
-                    env_remove.push("GOOGLE_GEMINI_BASE_URL".to_string());
-                    env_remove.push("GEMINI_API_BASE".to_string());
-                }
-            }
             Self::Cursor => {
                 env.insert("CURSOR_API_KEY".to_string(), api_key.to_string());
             }
@@ -289,11 +279,6 @@ fn legacy_readonly_subagent_invocation(
         args.push(m.to_string());
     }
     match (harness, clamped_profile) {
-        (LegacySubagentHarness::Gemini, ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer) => {
-            args.push("--approval-mode".to_string());
-            args.push("plan".to_string());
-            args.push("--sandbox".to_string());
-        }
         (LegacySubagentHarness::Cursor, ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer) => {
             args.push("--mode".to_string());
             args.push("plan".to_string());
@@ -308,7 +293,7 @@ fn legacy_readonly_subagent_invocation(
     }
 }
 
-fn apply_legacy_gemini_usage_object(meta: &Value, snapshot: &mut CliUsageSnapshot) {
+fn apply_legacy_subagent_usage_object(meta: &Value, snapshot: &mut CliUsageSnapshot) {
     let prompt_tokens = json_i64(meta, &["promptTokenCount", "prompt_token_count"]);
     let raw_input = prompt_tokens
         .or_else(|| json_i64(meta, &["input_tokens", "inputTokens"]))
@@ -368,7 +353,7 @@ fn apply_legacy_gemini_usage_object(meta: &Value, snapshot: &mut CliUsageSnapsho
     snapshot.reasoning_tokens = thoughts;
 }
 
-fn ingest_legacy_gemini_value(val: &Value, snapshot: &mut CliUsageSnapshot) {
+fn ingest_legacy_subagent_usage_value(val: &Value, snapshot: &mut CliUsageSnapshot) {
     if let Some(m) = non_empty_trimmed(val.get("model"))
         .or_else(|| non_empty_trimmed(val.get("modelVersion")))
         .or_else(|| non_empty_trimmed(val.pointer("/response/modelVersion")))
@@ -398,7 +383,7 @@ fn ingest_legacy_gemini_value(val: &Value, snapshot: &mut CliUsageSnapshot) {
         .filter(|v| v.is_object());
     if let Some(m) = meta {
         let mut candidate = CliUsageSnapshot::default();
-        apply_legacy_gemini_usage_object(m, &mut candidate);
+        apply_legacy_subagent_usage_object(m, &mut candidate);
         if candidate.has_tokens() {
             snapshot.input_tokens = candidate.input_tokens;
             snapshot.output_tokens = candidate.output_tokens;
@@ -456,11 +441,10 @@ impl JsonStreamIngestor for LegacySubagentIngestor {
 
     fn ingest_value(&mut self, val: &Value, snapshot: &mut CliUsageSnapshot) {
         match self.harness {
-            LegacySubagentHarness::Gemini => ingest_legacy_gemini_value(val, snapshot),
             LegacySubagentHarness::Cursor => {
                 ingest_claude_value(val, snapshot, &mut self.cursor_saw_result);
                 if !snapshot.has_tokens() {
-                    ingest_legacy_gemini_value(val, snapshot);
+                    ingest_legacy_subagent_usage_value(val, snapshot);
                 }
             }
         }
@@ -909,7 +893,11 @@ pub fn prepare_bot_chat_turn_with_registry(
     if let Some(dd) = explicit_deep_drill
         && let Some(obj) = bot.as_object_mut()
     {
-        let next_mode = if dd { REWRITE_AND_EXECUTE } else { "single_pass" };
+        let next_mode = if dd {
+            REWRITE_AND_EXECUTE
+        } else {
+            "single_pass"
+        };
         obj.insert("executionMode".to_string(), json!(next_mode));
         obj.insert("deepDrillOverride".to_string(), json!(dd));
     }
@@ -1986,25 +1974,13 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         spec: BotCliSpec<'_>,
     ) -> Result<Self, CliTurnError> {
-        let runtime_env = resolve_account_runtime_env(
-            &runtime.db,
-            &runtime.data_dir,
-            &spec.provider,
-            spec.account_id.as_deref(),
-            spec.profile_dir.as_deref(),
-            spec.subscription_only,
-        )
-        .await?;
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
                 ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, spec.cwd)?
             }
             Err(_) => {
                 let Some(legacy) = LegacySubagentHarness::from_id(&spec.provider) else {
-                    return Err(CliTurnError::new(
-                        "unsupported_provider",
-                        format!("지원하지 않는 프로바이더입니다: {}", spec.provider),
-                    ));
+                    return Err(unsupported_or_retired_provider_error(&spec.provider));
                 };
                 ProviderCli::resolve_named(
                     &runtime.state,
@@ -2015,6 +1991,15 @@ impl BotCliTurn {
                 )?
             }
         };
+        let runtime_env = resolve_account_runtime_env(
+            &runtime.db,
+            &runtime.data_dir,
+            &spec.provider,
+            spec.account_id.as_deref(),
+            spec.profile_dir.as_deref(),
+            spec.subscription_only,
+        )
+        .await?;
         let agy_env = if SupportedProvider::from_id(&spec.provider)
             .is_ok_and(|p| p.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome)
         {
@@ -2367,10 +2352,7 @@ impl BotCliTurn {
                 )
             } else {
                 return Err((
-                    CliTurnError::new(
-                        "unsupported_provider",
-                        format!("지원하지 않는 프로바이더입니다: {}", self.provider),
-                    ),
+                    unsupported_or_retired_provider_error(&self.provider),
                     snapshot_evidence(&evidence_sink),
                 ));
             };
@@ -6786,9 +6768,17 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }))
         .expect("codex key");
         db.create_provider_account(&json!({
+            "id": "acc-cursor-key",
+            "providerKind": "cursor",
+            "label": "Cursor Key",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:cursor_secret_1"
+        }))
+        .expect("cursor key");
+        db.create_provider_account(&json!({
             "id": "acc-gemini-key",
             "providerKind": "gemini",
-            "label": "Gemini Key",
+            "label": "Retired Gemini Key",
             "authMode": "api_key",
             "vaultSecretRef": "vault:gemini_secret_1"
         }))
@@ -6804,7 +6794,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
         fs::write(
             dir.join("secrets.json"),
-            r#"{"claude_secret_1":"sk-ant-test-1","codex_secret_1":"sk-openai-test-1","gemini_secret_1":"gem-test-1"}"#,
+            r#"{"claude_secret_1":"sk-ant-test-1","codex_secret_1":"sk-openai-test-1","cursor_secret_1":"cur-test-1","gemini_secret_1":"gem-test-1"}"#,
         )
         .expect("write secrets");
 
@@ -6875,24 +6865,54 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .contains(&"OPENAI_API_BASE".to_string())
         );
 
-        let gemini_env =
+        let cursor_env =
+            resolve_account_runtime_env(&db, &dir, "cursor", Some("acc-cursor-key"), None, false)
+                .await
+                .expect("cursor env");
+        assert_eq!(
+            cursor_env.env.get("CURSOR_API_KEY").map(String::as_str),
+            Some("cur-test-1")
+        );
+
+        db.create_provider_account(&json!({
+            "id": "acc-cursor-iso",
+            "providerKind": "cursor",
+            "label": "Cursor Isolated",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/cursor-iso-1"
+        }))
+        .expect("cursor iso");
+        let cursor_iso_env =
+            resolve_account_runtime_env(&db, &dir, "cursor", Some("acc-cursor-iso"), None, false)
+                .await
+                .expect("cursor iso env");
+        let expected_cursor_home = dir.join("profiles/cursor-iso-1");
+        assert_eq!(
+            cursor_iso_env
+                .env
+                .get("CURSOR_CONFIG_DIR")
+                .map(String::as_str),
+            Some(expected_cursor_home.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            cursor_iso_env
+                .env
+                .get("XDG_CONFIG_HOME")
+                .map(String::as_str),
+            Some(
+                expected_cursor_home
+                    .join("config")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+
+        let retired_gemini_key_err =
             resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-key"), None, false)
                 .await
-                .expect("gemini env");
-        assert_eq!(
-            gemini_env.env.get("GEMINI_API_KEY").map(String::as_str),
-            Some("gem-test-1")
-        );
-        assert!(
-            gemini_env
-                .env_remove
-                .contains(&"GOOGLE_GEMINI_BASE_URL".to_string())
-        );
-        assert!(
-            gemini_env
-                .env_remove
-                .contains(&"GEMINI_API_BASE".to_string())
-        );
+                .expect_err("retired gemini api_key binding must fail closed");
+        assert_eq!(retired_gemini_key_err.code, "account_binding_unsupported");
 
         db.create_provider_account(&json!({
             "id": "acc-gemini-iso",
@@ -6903,46 +6923,11 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "profileDir": "profiles/gemini-iso-1"
         }))
         .expect("gemini iso");
-        let gemini_iso_env =
+        let retired_gemini_iso_err =
             resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-iso"), None, false)
                 .await
-                .expect("gemini iso env");
-        let expected_gemini_home = dir.join("profiles/gemini-iso-1");
-        assert_eq!(
-            gemini_iso_env
-                .env
-                .get("GEMINI_CLI_HOME")
-                .map(String::as_str),
-            Some(expected_gemini_home.to_string_lossy().as_ref())
-        );
-        assert_eq!(
-            gemini_iso_env
-                .env
-                .get("XDG_CONFIG_HOME")
-                .map(String::as_str),
-            Some(
-                expected_gemini_home
-                    .join("config")
-                    .to_string_lossy()
-                    .as_ref()
-            )
-        );
-        assert_eq!(
-            gemini_iso_env.env.get("XDG_DATA_HOME").map(String::as_str),
-            Some(expected_gemini_home.join("data").to_string_lossy().as_ref())
-        );
-        for stripped in [
-            "GOOGLE_APPLICATION_CREDENTIALS",
-            "GEMINI_API_KEY",
-            "GOOGLE_API_KEY",
-            "GOOGLE_CLOUD_PROJECT",
-            "GOOGLE_CLOUD_LOCATION",
-        ] {
-            assert!(
-                gemini_iso_env.env_remove.contains(&stripped.to_string()),
-                "gemini subscription_cli + isolated_dir must strip {stripped}"
-            );
-        }
+                .expect_err("retired gemini isolated_dir binding must fail closed");
+        assert_eq!(retired_gemini_iso_err.code, "account_binding_unsupported");
 
         db.create_provider_account(&json!({
             "id": "acc-claude-iso",
@@ -7034,19 +7019,19 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(unknown_iso_err.code, "account_binding_unsupported");
 
         db.create_provider_account(&json!({
-            "id": "acc-gemini-empty-dir",
-            "providerKind": "gemini",
-            "label": "Gemini Empty Dir",
+            "id": "acc-cursor-empty-dir",
+            "providerKind": "cursor",
+            "label": "Cursor Empty Dir",
             "authMode": "subscription_cli",
             "profileIsolation": "isolated_dir",
             "profileDir": "   "
         }))
-        .expect("gemini empty dir");
+        .expect("cursor empty dir");
         let empty_dir_err = resolve_account_runtime_env(
             &db,
             &dir,
-            "gemini",
-            Some("acc-gemini-empty-dir"),
+            "cursor",
+            Some("acc-cursor-empty-dir"),
             None,
             false,
         )
@@ -7073,7 +7058,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
     #[test]
     fn subagent_bot_pass_invocation_preserves_handback_and_readonly_for_supported_harnesses() {
-        for harness in ["gemini", "agy", "cursor", "codex", "claude"] {
+        for harness in ["agy", "cursor", "codex", "claude"] {
             let inv = build_bot_pass_invocation(
                 harness,
                 "check logs",
@@ -7096,14 +7081,6 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 "{harness} missing read-only boundary: {joined}"
             );
             match harness {
-                "gemini" => {
-                    assert!(
-                        inv.args
-                            .windows(2)
-                            .any(|w| w == ["--approval-mode", "plan"])
-                    );
-                    assert!(inv.args.iter().any(|a| a == "--sandbox"));
-                }
                 "agy" => {
                     assert_eq!(
                         inv.args,
@@ -7128,6 +7105,63 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         }
         assert!(!is_bot_cli_provider("opencode"));
         assert!(!is_supported_isolated_provider("opencode"));
+        assert!(!is_bot_cli_provider("gemini"));
+        assert!(!is_supported_isolated_provider("gemini"));
+        assert!(is_bot_cli_provider("cursor"));
+        assert!(is_supported_isolated_provider("cursor"));
+        assert!(is_bot_cli_provider("agy"));
+        assert!(is_supported_isolated_provider("agy"));
+
+        let retired_inv_err = try_build_bot_pass_invocation(&CliTurnInvocationInput {
+            provider: "gemini",
+            prompt: "check logs",
+            resume_token: None,
+            model: None,
+            effort: None,
+            agy_env: None,
+            role_prompt: Some("Identity"),
+            handoff_context: None,
+            tool_profile: ToolProfile::NoTools,
+            permission_policy: TurnPermissionPolicy::ReadOnly,
+        })
+        .expect_err("retired gemini harness must fail closed without panicking");
+        assert!(matches!(retired_inv_err, ProviderError::Unsupported { .. }));
+
+        let retired_err = unsupported_or_retired_provider_error("gemini");
+        assert_eq!(retired_err.code, "unsupported_provider");
+        assert!(retired_err.message.contains("은퇴"));
+        assert!(retired_err.message.contains("agy"));
+        assert!(retired_err.message.contains("cursor"));
+
+        let stale_slots = vec![
+            BotSubagentSpec {
+                harness: "gemini".to_string(),
+                model: Some("gemini-2.5-pro".to_string()),
+                effort: None,
+                account_id: None,
+                role: Some("retired-slot".to_string()),
+            },
+            BotSubagentSpec {
+                harness: "cursor".to_string(),
+                model: None,
+                effort: None,
+                account_id: None,
+                role: Some("active-cursor".to_string()),
+            },
+            BotSubagentSpec {
+                harness: "agy".to_string(),
+                model: Some("gemini-4-neon".to_string()),
+                effort: None,
+                account_id: None,
+                role: Some("active-agy".to_string()),
+            },
+        ];
+        let resolved_slots = resolve_explicit_subagent_slots(&stale_slots, &[], &[], &[], &[], 0);
+        let resolved_harnesses: Vec<&str> = resolved_slots
+            .iter()
+            .map(|slot| slot.harness.as_str())
+            .collect();
+        assert_eq!(resolved_harnesses, vec!["cursor", "agy"]);
     }
 
     #[cfg(unix)]

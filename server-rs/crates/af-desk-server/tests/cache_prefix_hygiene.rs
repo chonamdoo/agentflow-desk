@@ -194,12 +194,12 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
     )
     .await;
     assert!(
-        turn1
+        !turn1
             .instructions
             .as_deref()
             .expect("turn1 system")
             .contains(AUTO_SKILLS_SECTION_HEADER),
-        "turn 1 must keep auto-skills in system prompt"
+        "ADR-0015 PR-5: Claude static system prompt must not carry dynamic auto-skills"
     );
     assert!(
         !turn1
@@ -208,6 +208,11 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
             .expect("turn1 system")
             .contains("Current UTC date:"),
         "static system prompt must not carry dynamic UTC date"
+    );
+    assert!(
+        turn1.effective_prompt.contains(AUTO_SKILLS_SECTION_HEADER),
+        "turn 1 must carry auto-skills in user turn layer: {}",
+        turn1.effective_prompt
     );
     assert!(
         turn1
@@ -287,16 +292,30 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
     let sys3 = cli_flag_value(&inv3.args, "--append-system-prompt").expect("sys3");
     assert_eq!(sys1.as_bytes(), sys2.as_bytes());
     assert_eq!(sys2.as_bytes(), sys3.as_bytes());
-    assert!(sys1.contains(AUTO_SKILLS_SECTION_HEADER));
-    assert!(sys2.contains(AUTO_SKILLS_SECTION_HEADER));
+    assert!(!sys1.contains(AUTO_SKILLS_SECTION_HEADER));
+    assert!(!sys2.contains(AUTO_SKILLS_SECTION_HEADER));
+    assert!(!sys3.contains(AUTO_SKILLS_SECTION_HEADER));
     assert!(!sys3.contains("Task kind: code_review"));
 
+    let prompt1 = cli_flag_value(&inv1.args, "-p").expect("prompt1");
     let prompt2 = cli_flag_value(&inv2.args, "-p").expect("prompt2");
     let prompt3 = cli_flag_value(&inv3.args, "-p").expect("prompt3");
+    assert!(prompt1.contains(AUTO_SKILLS_SECTION_HEADER), "{prompt1}");
+    assert!(
+        prompt1.contains("coding-and-review-principles@sha256:"),
+        "{prompt1}"
+    );
     assert!(prompt2.contains(AUTO_SKILLS_REMINDER_HEADER), "{prompt2}");
     assert!(!prompt2.contains(AUTO_SKILLS_SECTION_HEADER), "{prompt2}");
     assert!(prompt3.contains(AUTO_SKILLS_SECTION_HEADER), "{prompt3}");
     assert!(prompt3.contains("code-review"), "{prompt3}");
+    assert_eq!(
+        format!("{sys3}\n{prompt3}")
+            .matches(AUTO_SKILLS_SECTION_HEADER)
+            .count(),
+        1,
+        "T3 review switch must inject auto-skills exactly once (zero system+user duplication)"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -39,12 +39,12 @@ use crate::prompt_compaction::{
 use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
     self, ProviderCli, TurnHandles, json_f64, json_i64, json_object_has_error_signal,
-    non_empty_trimmed, parse_json_objects_rev, run_turn,
+    non_empty_trimmed, parse_json_objects_rev, run_turn_with_evidence,
 };
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ProfileDirEnv, ProviderError,
-    ResolvedPermission, StreamDialect, SupportedProvider, TurnInstructions, TurnRequest,
-    TurnTransport, UsageMode,
+    ResolvedPermission, StreamDialect, SupportedProvider, TurnExecutionEvidence,
+    TurnExecutionEvidenceSink, TurnInstructions, TurnRequest, TurnTransport, UsageMode,
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
@@ -2447,37 +2447,65 @@ pub(crate) async fn resolve_effective_session_cwd(
     ))
 }
 
+#[derive(Debug, Default)]
+struct SessionProjectMetadata {
+    project_name: Option<String>,
+    instructions_dir: Option<PathBuf>,
+    skill_scan_dir: Option<PathBuf>,
+}
+
 async fn resolve_session_project_metadata(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     project_id: Option<&str>,
     cwd: &str,
-) -> (Option<String>, Option<PathBuf>) {
+) -> SessionProjectMetadata {
     let trimmed_cwd = cwd.trim();
     let cwd_fallback = (!is_placeholder_session_cwd(trimmed_cwd)
         && Path::new(trimmed_cwd) != data_dir)
         .then(|| PathBuf::from(trimmed_cwd));
+    let explicit_cwd_dir = cwd_fallback
+        .as_ref()
+        .filter(|dir| {
+            std::fs::symlink_metadata(dir)
+                .map(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+                .unwrap_or(false)
+        })
+        .cloned();
     let Some(pid) = project_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
     else {
-        return (None, cwd_fallback);
+        return SessionProjectMetadata {
+            project_name: None,
+            instructions_dir: cwd_fallback.clone(),
+            skill_scan_dir: explicit_cwd_dir.or(cwd_fallback),
+        };
     };
     let Ok(project) = run_db(db, move |d| d.get_project(&pid)).await else {
-        return (None, cwd_fallback);
+        return SessionProjectMetadata {
+            project_name: None,
+            instructions_dir: cwd_fallback.clone(),
+            skill_scan_dir: explicit_cwd_dir.or(cwd_fallback),
+        };
     };
     let proj_path = PathBuf::from(&project.path);
-    let effective_dir = if project_instructions_path(&proj_path).is_file() {
-        Some(proj_path)
+    let instructions_dir = if project_instructions_path(&proj_path).is_file() {
+        Some(proj_path.clone())
     } else if let Some(ref cwd_dir) = cwd_fallback
         && project_instructions_path(cwd_dir).is_file()
     {
         Some(cwd_dir.clone())
     } else {
-        Some(proj_path)
+        Some(proj_path.clone())
     };
-    (Some(project.name), effective_dir)
+    let skill_scan_dir = explicit_cwd_dir.or(Some(proj_path));
+    SessionProjectMetadata {
+        project_name: Some(project.name),
+        instructions_dir,
+        skill_scan_dir,
+    }
 }
 
 async fn load_effective_session_autonomy(
@@ -2958,33 +2986,23 @@ async fn prepare_session_turn_context_inner(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
     let role_lower = session.role.trim().to_ascii_lowercase();
-    let (project_name, workspace_dir) = if role_lower == "orchestrator" {
-        (None, None)
+    let project_meta = if role_lower == "orchestrator" {
+        SessionProjectMetadata::default()
     } else {
         resolve_session_project_metadata(db, data_dir, session.project_id.as_deref(), cwd).await
     };
 
-    let (static_auto_injection, auto_injection) = if let Some(dir) = workspace_dir.clone() {
+    let auto_injection = if let Some(dir) = project_meta.skill_scan_dir.clone() {
         let data_dir_owned = data_dir.to_path_buf();
         let settings = read_settings_json(data_dir);
         let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
-        let static_policy = (inst_policy.channel
-            == crate::providers::InstructionChannel::SystemPromptEveryTurn)
-            .then(|| infer_session_auto_skills_policy(session, &settings, None));
         tokio::task::spawn_blocking(move || {
-            let turn_inj =
-                resolve_workspace_auto_skills_injection(&data_dir_owned, &dir, &turn_policy);
-            let static_inj = match static_policy {
-                Some(ref sp) if sp.task_kind == turn_policy.task_kind => turn_inj.clone(),
-                Some(ref sp) => resolve_workspace_auto_skills_injection(&data_dir_owned, &dir, sp),
-                None => None,
-            };
-            (static_inj, turn_inj)
+            resolve_workspace_auto_skills_injection(&data_dir_owned, &dir, &turn_policy)
         })
         .await
-        .unwrap_or((None, None))
+        .unwrap_or(None)
     } else {
-        (None, None)
+        None
     };
 
     let orchestrator_projects: Vec<(String, String)> = if role_lower == "orchestrator" {
@@ -3017,10 +3035,10 @@ async fn prepare_session_turn_context_inner(
             "pm" => {
                 let role = build_role_system_prompt(&RolePromptContext {
                     role: "pm",
-                    project_name: project_name.as_deref(),
+                    project_name: project_meta.project_name.as_deref(),
                     cwd,
                 });
-                (role, workspace_dir.clone())
+                (role, project_meta.instructions_dir.clone())
             }
             "orchestrator" => {
                 let role = build_role_system_prompt(&RolePromptContext {
@@ -3030,7 +3048,7 @@ async fn prepare_session_turn_context_inner(
                 });
                 (role, None)
             }
-            _ => (None, workspace_dir.clone()),
+            _ => (None, project_meta.instructions_dir.clone()),
         };
         let shared_instructions = EffectiveInstructions::load(data_dir, project_dir.as_deref());
         TurnInstructions::compose(role_prompt, shared_instructions)
@@ -3053,23 +3071,22 @@ async fn prepare_session_turn_context_inner(
     let fingerprint_changed = prior_fp.as_deref() != Some(current_fp.as_str());
 
     if inst_policy.channel == crate::providers::InstructionChannel::SystemPromptEveryTurn {
-        let pinned_instructions = match static_auto_injection.as_ref() {
-            Some(static_inj) => base_instructions.with_section(&static_inj.prompt_section),
-            None => base_instructions,
-        };
-        let static_fp = static_auto_injection
-            .as_ref()
-            .map(|s| skill_receipt_set_fingerprint(&s.loaded_receipt));
-        let turn_differs_from_static = static_fp.as_deref() != Some(current_fp.as_str());
-        let reminder_section = (!turn_differs_from_static && has_resume)
-            .then(|| resumed_skill_reminder_section(&injection));
-        let skill_prefix = if turn_differs_from_static {
+        let needs_full_injection = !has_resume
+            || turn_requires_full_resumed_skill_reinjection(
+                session,
+                prompt,
+                &current_fp,
+                prior_fp.as_deref(),
+            );
+        let reminder_section =
+            (!needs_full_injection).then(|| resumed_skill_reminder_section(&injection));
+        let skill_prefix = if needs_full_injection {
             Some(injection.prompt_section.as_str())
         } else {
             reminder_section.as_deref()
         };
         return PreparedSessionTurnContext {
-            instructions: pinned_instructions,
+            instructions: base_instructions,
             effective_prompt: assemble_session_turn_prompt(
                 prompt,
                 turn_context.as_deref(),
@@ -4387,21 +4404,8 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
 
         let prepared_turn =
             prepare_session_turn_context(&db, &data_dir, &session, &preferred_cwd, &prompt).await;
-        if prepared_turn.persist_loaded_receipt && !prepared_turn.loaded_receipt.is_empty() {
-            let receipt_dir = data_dir.clone();
-            let receipt_sid = session.id.clone();
-            let receipts_to_persist = prepared_turn.loaded_receipt.clone();
-            let persist_res = tokio::task::spawn_blocking(move || {
-                persist_session_skill_receipts(&receipt_dir, &receipt_sid, &receipts_to_persist)
-            })
-            .await;
-            if let Ok(Err(err)) = persist_res {
-                eprintln!(
-                    "session skill receipt persistence failed for {}: {err}",
-                    session.id
-                );
-            }
-        }
+        let persist_loaded_receipt = prepared_turn.persist_loaded_receipt;
+        let loaded_receipt = prepared_turn.loaded_receipt;
         let instructions = prepared_turn.instructions;
         let prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let turn_context_delivery = prepared_turn.turn_context_delivery;
@@ -4518,6 +4522,8 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let file_sink = FileEvidenceSink::default();
         let activity_sink: crate::providers::drivers::ActivityLabelSink =
             Arc::new(std::sync::Mutex::new(None));
+        let evidence_sink: TurnExecutionEvidenceSink =
+            Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::default()));
         let (acp_cancel_tx, acp_cancel_rx) = oneshot::channel::<()>();
         let mut acp_cancel_tx = Some(acp_cancel_tx);
         let cancel_timeout = cancel_timeout_duration();
@@ -4532,20 +4538,26 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 cancel_rx: Some(acp_cancel_rx),
             };
             let activity_for_progress = Arc::clone(&activity_sink);
-            let mut cli_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |signal| {
-                let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
-                emit_turn_progress(
-                    &realtime,
-                    &session.id,
-                    &turn_id,
-                    active_label
-                        .as_deref()
-                        .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
-                    Some("running"),
-                    signal,
-                    Some(&trace),
-                );
-            }));
+            let mut cli_fut = std::pin::pin!(run_turn_with_evidence(
+                &cli,
+                &transport,
+                handles,
+                Some(Arc::clone(&evidence_sink)),
+                |signal| {
+                    let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
+                    emit_turn_progress(
+                        &realtime,
+                        &session.id,
+                        &turn_id,
+                        active_label
+                            .as_deref()
+                            .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                        Some("running"),
+                        signal,
+                        Some(&trace),
+                    );
+                }
+            ));
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => {
@@ -4576,10 +4588,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                             cancel_rx: None,
                         };
                         let activity_for_fallback = Arc::clone(&activity_sink);
-                        let mut fallback_fut = std::pin::pin!(run_turn(
+                        let mut fallback_fut = std::pin::pin!(run_turn_with_evidence(
                             &cli,
                             &fallback_transport,
                             fallback_handles,
+                            Some(Arc::clone(&evidence_sink)),
                             |signal| {
                                 let active_label =
                                     activity_for_fallback.lock().ok().and_then(|g| g.clone());
@@ -4674,6 +4687,29 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
                 if let Some(delivery) = work_items_delivery {
                     delivery.commit_delivered(delivered_resume_token);
+                }
+                let prompt_dispatched = evidence_sink
+                    .lock()
+                    .ok()
+                    .is_some_and(|ev| ev.prompt_dispatched);
+                if prompt_dispatched && persist_loaded_receipt && !loaded_receipt.is_empty() {
+                    let receipt_dir = data_dir.clone();
+                    let receipt_sid = session.id.clone();
+                    let receipts_to_persist = loaded_receipt;
+                    let persist_res = tokio::task::spawn_blocking(move || {
+                        persist_session_skill_receipts(
+                            &receipt_dir,
+                            &receipt_sid,
+                            &receipts_to_persist,
+                        )
+                    })
+                    .await;
+                    if let Ok(Err(err)) = persist_res {
+                        eprintln!(
+                            "session skill receipt persistence failed for {}: {err}",
+                            session.id
+                        );
+                    }
                 }
                 persist_session_turn_usage(
                     &db,
@@ -9052,6 +9088,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .expect("persist receipts");
         let turn1_instructions = after_early_failure.instructions.clone();
+        assert!(
+            !turn1_instructions
+                .as_deref()
+                .unwrap_or_default()
+                .contains(crate::agent_instructions::AUTO_SKILLS_SECTION_HEADER),
+            "ADR-0015 PR-5: Claude static system prompt must not contain auto-skills"
+        );
         after_early_failure.commit_turn_context_delivered(session.resume_token.as_deref());
 
         let turn2_coding = super::prepare_session_turn_context_inner(
@@ -9162,7 +9205,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(
             turn4_compact
                 .effective_prompt
-                .contains(crate::agent_instructions::AUTO_SKILLS_REMINDER_HEADER),
+                .contains(crate::agent_instructions::AUTO_SKILLS_SECTION_HEADER),
             "{}",
             turn4_compact.effective_prompt
         );

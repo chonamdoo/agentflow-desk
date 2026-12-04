@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use af_skill_bundle::auto_resolve::{
     AutoSkillResolution, AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS,
     MANDATORY_CODING_PRINCIPLES_SKILL_ID, MAX_AUTO_SKILLS_LIMIT, ResolvedAutoSkill,
-    detect_workspace_stacks, is_mandatory_skill_for_task, resolve_auto_skills,
+    detect_workspace_stacks, is_mandatory_skill_for_task, resolve_auto_skills_with_budget,
 };
 use af_skill_bundle::fs_no_follow::{append_line_no_follow, read_utf8_no_follow_ancestors};
 use af_skill_bundle::registry::reviewed_releases;
@@ -105,9 +105,9 @@ fn format_auto_skills_prompt_section(
     resolution: &AutoSkillResolution,
     loaded_receipt: &[LoadedSkillReceiptEntry],
     byte_budget: usize,
-) -> (String, Vec<usize>) {
+) -> (String, Vec<usize>, bool) {
     if byte_budget == 0 || resolution.skills.is_empty() {
-        return (String::new(), Vec::new());
+        return (String::new(), Vec::new(), false);
     }
     let stacks_text = if resolution.detected_stacks.is_empty() {
         "none (core baseline)".to_string()
@@ -125,7 +125,7 @@ fn format_auto_skills_prompt_section(
         resolution.task_kind.as_str()
     );
     if prefix.len() >= byte_budget {
-        return (String::new(), Vec::new());
+        return (String::new(), Vec::new(), true);
     }
 
     let receipt_lines: Vec<String> = loaded_receipt
@@ -135,17 +135,19 @@ fn format_auto_skills_prompt_section(
     let max_receipt_bytes: usize = receipt_lines.iter().map(String::len).sum();
     let body_budget = byte_budget.saturating_sub(prefix.len().saturating_add(max_receipt_bytes));
     if body_budget < 64 {
-        return (String::new(), Vec::new());
+        return (String::new(), Vec::new(), true);
     }
 
     let mut bodies = String::new();
     let mut included_indices = Vec::new();
+    let mut any_body_truncated = false;
     let skill_count = resolution.skills.len().max(1);
 
     for (idx, skill) in resolution.skills.iter().enumerate() {
         let remaining = body_budget.saturating_sub(bodies.len());
         let header = format!("\n\n### Skill: {}\n", skill.pinned_ref());
         if remaining <= header.len().saturating_add(32) {
+            any_body_truncated = true;
             break;
         }
         let skills_left = skill_count.saturating_sub(idx).max(1);
@@ -161,6 +163,7 @@ fn format_auto_skills_prompt_section(
         let body = if skill.instructions_md.len() <= max_body {
             skill.instructions_md.as_str().to_string()
         } else {
+            any_body_truncated = true;
             let suffix = "\n[truncated to prompt budget]";
             let avail = max_body.saturating_sub(suffix.len());
             if avail < 24 {
@@ -175,6 +178,7 @@ fn format_auto_skills_prompt_section(
         }
         if bodies.len() + header.len() + body.len() > body_budget {
             let allowed = body_budget.saturating_sub(bodies.len() + header.len());
+            any_body_truncated = true;
             if allowed < 32 {
                 break;
             }
@@ -189,7 +193,7 @@ fn format_auto_skills_prompt_section(
     }
 
     if included_indices.is_empty() {
-        return (String::new(), Vec::new());
+        return (String::new(), Vec::new(), any_body_truncated);
     }
 
     let mut out = prefix;
@@ -200,7 +204,7 @@ fn format_auto_skills_prompt_section(
     }
     out.push_str(&bodies);
     debug_assert!(out.len() <= byte_budget);
-    (out, included_indices)
+    (out, included_indices, any_body_truncated)
 }
 
 /// Resolves stack-matched embedded skills for `workspace_dir` offline, merges owner-pinned skills without duplicates, and formats a bounded prompt section whose `loaded_receipt` matches strictly the skills included in the prompt.
@@ -272,10 +276,7 @@ pub fn resolve_workspace_auto_skills_injection(
         if pin.is_empty() || !seen_ids.insert(pin.to_string()) {
             continue;
         }
-        let Some(found) = releases
-            .iter()
-            .find(|r| !r.release.revoked && r.id == pin)
-        else {
+        let Some(found) = releases.iter().find(|r| !r.release.revoked && r.id == pin) else {
             continue;
         };
         let resolved = ResolvedAutoSkill {
@@ -290,16 +291,20 @@ pub fn resolve_workspace_auto_skills_injection(
             body_bytes: found.parsed.body_bytes,
             instructions_md: found.parsed.instructions_md.clone(),
         };
-        candidate_receipts.push(LoadedSkillReceiptEntry::from_resolved(&resolved, "owner_pin"));
+        candidate_receipts.push(LoadedSkillReceiptEntry::from_resolved(
+            &resolved,
+            "owner_pin",
+        ));
         candidate_skills.push(resolved);
     }
 
     let (detected_stacks, mut truncated_by_budget) = if policy.enabled {
-        match resolve_auto_skills(
+        match resolve_auto_skills_with_budget(
             workspace_dir,
             policy.task_kind,
             policy.query_hint.as_deref(),
             clamped_max,
+            policy.byte_budget,
         ) {
             Ok(auto) => {
                 let target_cap = clamped_max.max(candidate_skills.len());
@@ -336,7 +341,7 @@ pub fn resolve_workspace_auto_skills_injection(
         byte_budget: policy.byte_budget,
         truncated_by_budget,
     };
-    let (prompt_section, included_indices) = format_auto_skills_prompt_section(
+    let (prompt_section, included_indices, body_truncated) = format_auto_skills_prompt_section(
         &candidate_resolution,
         &candidate_receipts,
         policy.byte_budget,
@@ -344,7 +349,7 @@ pub fn resolve_workspace_auto_skills_injection(
     if included_indices.is_empty() {
         return None;
     }
-    if included_indices.len() < candidate_resolution.skills.len() {
+    if body_truncated || included_indices.len() < candidate_resolution.skills.len() {
         truncated_by_budget = true;
     }
 
@@ -383,10 +388,7 @@ pub fn format_resumed_turn_prompt_with_auto_skills(
 }
 
 /// Frames an unchanged live resumed turn with a compact `<= 512 B` pinned-ref reminder so multi-turn resumed history never bloats linearly.
-pub fn format_resumed_turn_skill_reminder(
-    prompt: &str,
-    injection: &AutoSkillsInjection,
-) -> String {
+pub fn format_resumed_turn_skill_reminder(prompt: &str, injection: &AutoSkillsInjection) -> String {
     let mut reminder = String::from(AUTO_SKILLS_REMINDER_HEADER);
     reminder.push('\n');
     for (idx, entry) in injection.loaded_receipt.iter().enumerate() {
@@ -584,7 +586,10 @@ fn read_regular_utf8_guarded_outcome(
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_INSTRUCTIONS_BYTES {
         return GuardedReadOutcome::Rejected;
     }
-    match fs::read(path).ok().and_then(|bytes| String::from_utf8(bytes).ok()) {
+    match fs::read(path)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+    {
         Some(text) => GuardedReadOutcome::Present(text),
         None => GuardedReadOutcome::Rejected,
     }
@@ -641,7 +646,8 @@ pub fn load_global_instructions_for_cli_sync(
             global_path.display().to_string(),
         ));
     }
-    let bytes = fs::read(&global_path).map_err(|err| AgentInstructionsError::Io(err.to_string()))?;
+    let bytes =
+        fs::read(&global_path).map_err(|err| AgentInstructionsError::Io(err.to_string()))?;
     String::from_utf8(bytes)
         .map_err(|_| AgentInstructionsError::InvalidUtf8(global_path.display().to_string()))
 }
@@ -822,9 +828,7 @@ pub fn compute_unified_diff(old: &str, new: &str, label: &str) -> String {
         .filter_map(|(idx, op)| (!matches!(op, DiffOp::Equal(_, _))).then_some(idx))
         .collect();
     if changed_indices.is_empty() {
-        return format!(
-            "--- a/{header_label}\n+++ b/{header_label}\n@@ -1,0 +1,0 @@\n"
-        );
+        return format!("--- a/{header_label}\n+++ b/{header_label}\n@@ -1,0 +1,0 @@\n");
     }
 
     let mut hunks: Vec<(usize, usize)> = Vec::new();
@@ -926,8 +930,16 @@ fn cli_sync_spec(home: &Path, target: &str) -> Option<(&'static str, PathBuf, &'
     Some((provider.id(), home.join(sync.user_dir), sync.file_name))
 }
 
-fn atomic_write_regular_file(parent_dir: &Path, target_file: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp_name = format!(".agentflow-sync-{}-{}.tmp", std::process::id(), Uuid::new_v4());
+fn atomic_write_regular_file(
+    parent_dir: &Path,
+    target_file: &Path,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let tmp_name = format!(
+        ".agentflow-sync-{}-{}.tmp",
+        std::process::id(),
+        Uuid::new_v4()
+    );
     let tmp_path = parent_dir.join(tmp_name);
     let write_res = (|| -> Result<(), std::io::Error> {
         let mut file = OpenOptions::new()
@@ -1251,7 +1263,8 @@ pub fn discover_agent_config_files(
             if let Some(sync) = desc.cli_sync
                 && let Some(legacy_file) = sync.project_legacy_file
             {
-                let description = format!("프로젝트 기존 {} 지침 (참고 · 가져오기)", desc.display_name);
+                let description =
+                    format!("프로젝트 기존 {} 지침 (참고 · 가져오기)", desc.display_name);
                 files.push(build_config_file_entry(ConfigFileEntrySpec {
                     root: "project",
                     rel_path: legacy_file,
@@ -1320,12 +1333,7 @@ pub fn discover_agent_config_files(
     })
 }
 
-fn push_hooks_from_settings_file(
-    path: &Path,
-    guard_dir: &Path,
-    scope: &str,
-    out: &mut Vec<Value>,
-) {
+fn push_hooks_from_settings_file(path: &Path, guard_dir: &Path, scope: &str, out: &mut Vec<Value>) {
     let Some(raw) = read_regular_utf8_guarded(path, Some(guard_dir)) else {
         return;
     };
@@ -1347,7 +1355,10 @@ fn push_hooks_from_settings_file(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let group_enabled = group.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let group_enabled = group
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             if let Some(nested) = group.get("hooks").and_then(Value::as_array) {
                 for hook in nested {
                     let command = hook
@@ -1554,7 +1565,13 @@ pub fn discover_skills_readonly(data_dir: &Path, project_dir: Option<&Path>) -> 
     let mut seen = BTreeSet::new();
     let mut skills = Vec::new();
     collect_cached_release_skills(&data_dir.join("skills-cache"), &mut seen, &mut skills);
-    collect_skill_dir_entries(&data_dir.join("skills"), "agentflow", "user", &mut seen, &mut skills);
+    collect_skill_dir_entries(
+        &data_dir.join("skills"),
+        "agentflow",
+        "user",
+        &mut seen,
+        &mut skills,
+    );
     if let Some(proj_dir) = project_dir {
         let af_dir = proj_dir.join(".agent-flow");
         if !is_symlink_path(&af_dir).unwrap_or(true) {
@@ -1604,7 +1621,10 @@ pub fn discover_loaded_session_config(
     let global_default_active = !global_on_disk && !is_symlink_path(&global_path).unwrap_or(true);
     if global_on_disk || global_default_active {
         let (name, description) = if global_on_disk {
-            (AGENTFLOW_INSTRUCTIONS_FILENAME, "전역 공통 지침 (자동 주입)")
+            (
+                AGENTFLOW_INSTRUCTIONS_FILENAME,
+                "전역 공통 지침 (자동 주입)",
+            )
         } else {
             (
                 "INSTRUCTIONS.md (기본 내장)",
@@ -1636,8 +1656,14 @@ pub fn discover_loaded_session_config(
                 .get("provider")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let entry_scope = entry.get("scope").and_then(Value::as_str).unwrap_or_default();
-            let entry_root = entry.get("root").and_then(Value::as_str).unwrap_or_default();
+            let entry_scope = entry
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let entry_root = entry
+                .get("root")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             if entry_root == "agentflow" && entry_scope == "user" {
                 continue;
             }
@@ -1733,14 +1759,22 @@ mod tests {
         assert!(!default_only.contains("8가지 설계·작성 원칙"));
         assert!(!default_only.contains("AgentFlow 기본 공통 지침"));
 
-        fs::write(project_instructions_path(&project_dir), "Run unit tests first.").unwrap();
+        fs::write(
+            project_instructions_path(&project_dir),
+            "Run unit tests first.",
+        )
+        .unwrap();
         let default_plus_project = load_effective_instructions(&data_dir, Some(&project_dir))
             .expect("default global plus project");
         assert!(default_plus_project.contains("쉬운 설명 (ELI5 원칙)"));
         assert!(!default_plus_project.contains("단일 책임"));
         assert!(default_plus_project.contains("[Project Instructions]\nRun unit tests first."));
 
-        fs::write(global_instructions_path(&data_dir), "  Use concise Korean.  \n").unwrap();
+        fs::write(
+            global_instructions_path(&data_dir),
+            "  Use concise Korean.  \n",
+        )
+        .unwrap();
         assert_eq!(
             load_effective_instructions(&data_dir, Some(&project_dir)),
             Some("[Global Instructions]\nUse concise Korean.\n\n[Project Instructions]\nRun unit tests first.".to_string())
@@ -1762,14 +1796,8 @@ mod tests {
         assert_eq!(files_before["files"][0]["exists"], false);
         assert_eq!(files_before["files"][0]["isDefault"], true);
 
-        let loaded_before = discover_loaded_session_config(
-            &data_dir,
-            &home,
-            None,
-            "s-default",
-            "codex",
-            json!([]),
-        );
+        let loaded_before =
+            discover_loaded_session_config(&data_dir, &home, None, "s-default", "codex", json!([]));
         let loaded_files = loaded_before["files"].as_array().unwrap();
         assert_eq!(loaded_files.len(), 1);
         assert_eq!(loaded_files[0]["role"], "primary");
@@ -1800,15 +1828,25 @@ mod tests {
         symlink(&outside, global_instructions_path(&data_dir)).unwrap();
         symlink(&outside, project_instructions_path(&project_dir)).unwrap();
 
-        assert_eq!(load_effective_instructions(&data_dir, Some(&project_dir)), None);
+        assert_eq!(
+            load_effective_instructions(&data_dir, Some(&project_dir)),
+            None
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn compute_unified_diff_handles_identical_and_changed_lines() {
-        assert_eq!(compute_unified_diff("a\nb\n", "a\nb\n", "INSTRUCTIONS.md"), "");
-        let diff = compute_unified_diff("alpha\nbeta\ngamma\n", "alpha\nbeta2\ngamma\ndelta\n", "INSTRUCTIONS.md");
+        assert_eq!(
+            compute_unified_diff("a\nb\n", "a\nb\n", "INSTRUCTIONS.md"),
+            ""
+        );
+        let diff = compute_unified_diff(
+            "alpha\nbeta\ngamma\n",
+            "alpha\nbeta2\ngamma\ndelta\n",
+            "INSTRUCTIONS.md",
+        );
         assert!(diff.contains("--- a/INSTRUCTIONS.md"));
         assert!(diff.contains("+++ b/INSTRUCTIONS.md"));
         assert!(diff.contains("-beta"));
@@ -1858,8 +1896,21 @@ mod tests {
         let project_dir = root.join("proj");
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(home.join(".claude")).unwrap();
-        fs::create_dir_all(project_dir.join(".agent-flow").join("skills").join("lint-check")).unwrap();
-        fs::create_dir_all(data_dir.join("skills-cache").join("releases").join("release-audit").join("1.0.0")).unwrap();
+        fs::create_dir_all(
+            project_dir
+                .join(".agent-flow")
+                .join("skills")
+                .join("lint-check"),
+        )
+        .unwrap();
+        fs::create_dir_all(
+            data_dir
+                .join("skills-cache")
+                .join("releases")
+                .join("release-audit")
+                .join("1.0.0"),
+        )
+        .unwrap();
 
         fs::write(global_instructions_path(&data_dir), "Global rule").unwrap();
         fs::write(project_instructions_path(&project_dir), "Project rule").unwrap();
@@ -1869,12 +1920,17 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            project_dir.join(".agent-flow").join("skills").join("lint-check").join("SKILL.md"),
+            project_dir
+                .join(".agent-flow")
+                .join("skills")
+                .join("lint-check")
+                .join("SKILL.md"),
             "# lint-check",
         )
         .unwrap();
 
-        let files_resp = discover_agent_config_files(&data_dir, &home, Some(&project_dir), Some("p1"));
+        let files_resp =
+            discover_agent_config_files(&data_dir, &home, Some(&project_dir), Some("p1"));
         let files = files_resp["files"].as_array().unwrap();
         assert_eq!(files[0]["root"], "agentflow");
         assert_eq!(files[0]["path"], "INSTRUCTIONS.md");
@@ -1882,7 +1938,12 @@ mod tests {
         assert_eq!(files[0]["provider"], "all");
         assert_eq!(files[0]["scope"], "project");
         assert_eq!(files[0]["exists"], true);
-        assert!(files_resp["autoMemoryDir"].as_str().unwrap().contains("memory"));
+        assert!(
+            files_resp["autoMemoryDir"]
+                .as_str()
+                .unwrap()
+                .contains("memory")
+        );
 
         let loaded = discover_loaded_session_config(
             &data_dir,
@@ -1909,7 +1970,11 @@ mod tests {
         let project_dir = root.join("proj");
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(project_dir.join(".agent-flow")).unwrap();
-        fs::write(project_instructions_path(&project_dir), "Secret project rule").unwrap();
+        fs::write(
+            project_instructions_path(&project_dir),
+            "Secret project rule",
+        )
+        .unwrap();
 
         let default_sync = load_global_instructions_for_cli_sync(&data_dir).unwrap();
         assert_eq!(default_sync, DEFAULT_AGENTFLOW_INSTRUCTIONS_MD);
@@ -1949,8 +2014,14 @@ mod tests {
         assert_eq!(first[0].status, "synced");
         let backup = first[0].backup_path.as_ref().expect("backup path created");
         assert!(backup.contains("CLAUDE.md.bak-"));
-        assert_eq!(fs::read_to_string(backup).unwrap(), "Original user Claude instructions");
-        assert_eq!(fs::read_to_string(&claude_md).unwrap(), "Updated global instructions");
+        assert_eq!(
+            fs::read_to_string(backup).unwrap(),
+            "Original user Claude instructions"
+        );
+        assert_eq!(
+            fs::read_to_string(&claude_md).unwrap(),
+            "Updated global instructions"
+        );
 
         let second = sync_instructions_to_installed_clis(
             "Updated global instructions",
@@ -1985,7 +2056,8 @@ mod tests {
     }
 
     #[test]
-    fn resolve_workspace_auto_skills_injection_enforces_mandatory_coding_principles_and_excludes_general() {
+    fn resolve_workspace_auto_skills_injection_enforces_mandatory_coding_principles_and_excludes_general()
+     {
         use af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID;
 
         let root = temp_dir("mandatory-principles");
@@ -2011,9 +2083,17 @@ mod tests {
             coding_empty.loaded_receipt[0].slug,
             MANDATORY_CODING_PRINCIPLES_SKILL_ID
         );
-        assert!(coding_empty.loaded_receipt[0].pinned_ref.contains("@sha256:"));
+        assert!(
+            coding_empty.loaded_receipt[0]
+                .pinned_ref
+                .contains("@sha256:")
+        );
         assert!(coding_empty.prompt_section.contains("단일 책임"));
-        assert!(!coding_empty.prompt_section.contains("[truncated to prompt budget]"));
+        assert!(
+            !coding_empty
+                .prompt_section
+                .contains("[truncated to prompt budget]")
+        );
 
         let coding_pinned_full = resolve_workspace_auto_skills_injection(
             &data_dir,
@@ -2027,8 +2107,7 @@ mod tests {
         )
         .expect("coding with owner pins");
         assert_eq!(
-            coding_pinned_full.loaded_receipt[0].slug,
-            MANDATORY_CODING_PRINCIPLES_SKILL_ID,
+            coding_pinned_full.loaded_receipt[0].slug, MANDATORY_CODING_PRINCIPLES_SKILL_ID,
             "Mandatory coding-and-review-principles must occupy priority slot 0 ahead of owner pins"
         );
         assert_eq!(
@@ -2056,11 +2135,14 @@ mod tests {
         )
         .expect("coding disabled autoLoad with saturated owner pins and tight budget");
         assert_eq!(
-            coding_tight_budget_pins.loaded_receipt[0].slug,
-            MANDATORY_CODING_PRINCIPLES_SKILL_ID,
+            coding_tight_budget_pins.loaded_receipt[0].slug, MANDATORY_CODING_PRINCIPLES_SKILL_ID,
             "slot 0 mandatory skill must survive disabled autoLoad and saturated owner pins"
         );
-        assert!(coding_tight_budget_pins.prompt_section.contains("단일 책임"));
+        assert!(
+            coding_tight_budget_pins
+                .prompt_section
+                .contains("단일 책임")
+        );
 
         let review_disabled = resolve_workspace_auto_skills_injection(
             &data_dir,
@@ -2139,6 +2221,98 @@ mod tests {
             MANDATORY_CODING_PRINCIPLES_SKILL_ID
         );
         assert_eq!(general_pinned.loaded_receipt[0].source, "owner_pin");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_skills_budget_matches_resolver_and_reports_body_truncation_honestly() {
+        assert_eq!(MAX_AUTO_SKILLS_PROMPT_BYTES, 24 * 1024);
+
+        let root =
+            std::env::temp_dir().join(format!("af-auto-skills-trunc-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let empty_ws = root.join("empty");
+        let rust_ws = root.join("rust-ws");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&empty_ws).expect("empty");
+        fs::create_dir_all(&rust_ws).expect("rust-ws");
+        fs::write(
+            rust_ws.join("Cargo.toml"),
+            "[package]\nname = \"budget-align\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("cargo");
+
+        let rust_default = resolve_workspace_auto_skills_injection(
+            &data_dir,
+            &rust_ws,
+            &AutoSkillsPolicy::default(),
+        )
+        .expect("rust default injection");
+        assert!(
+            rust_default.resolution.total_body_bytes <= MAX_AUTO_SKILLS_PROMPT_BYTES,
+            "resolver budget must align with 24 KiB prompt budget: {}",
+            rust_default.resolution.total_body_bytes
+        );
+        assert!(rust_default.prompt_section.len() <= MAX_AUTO_SKILLS_PROMPT_BYTES);
+        assert!(
+            rust_default.resolution.truncated_by_budget,
+            "overflowing candidates beyond 24 KiB must report truncated_by_budget = true"
+        );
+
+        let single_truncated = resolve_workspace_auto_skills_injection(
+            &data_dir,
+            &empty_ws,
+            &AutoSkillsPolicy {
+                enabled: false,
+                task_kind: AutoSkillTaskKind::Coding,
+                max_skills: 1,
+                byte_budget: 2_048,
+                pinned_skill_ids: Vec::new(),
+                query_hint: None,
+            },
+        )
+        .expect("single mandatory skill with tight budget");
+        assert_eq!(single_truncated.loaded_receipt.len(), 1);
+        assert_eq!(
+            single_truncated.loaded_receipt[0].slug,
+            MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        );
+        assert!(
+            single_truncated
+                .prompt_section
+                .contains("[truncated to prompt budget]"),
+            "tight budget must truncate skill body"
+        );
+        assert!(
+            single_truncated.resolution.truncated_by_budget,
+            "body truncation must set truncated_by_budget = true even when all skills are included"
+        );
+        assert!(single_truncated.prompt_section.len() <= 2_048);
+
+        let single_untruncated = resolve_workspace_auto_skills_injection(
+            &data_dir,
+            &empty_ws,
+            &AutoSkillsPolicy {
+                enabled: false,
+                task_kind: AutoSkillTaskKind::Coding,
+                max_skills: 1,
+                byte_budget: MAX_AUTO_SKILLS_PROMPT_BYTES,
+                pinned_skill_ids: Vec::new(),
+                query_hint: None,
+            },
+        )
+        .expect("single mandatory skill with full budget");
+        assert_eq!(single_untruncated.loaded_receipt.len(), 1);
+        assert!(
+            !single_untruncated
+                .prompt_section
+                .contains("[truncated to prompt budget]")
+        );
+        assert!(
+            !single_untruncated.resolution.truncated_by_budget,
+            "untruncated single skill must report truncated_by_budget = false"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

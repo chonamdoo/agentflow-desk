@@ -82,10 +82,7 @@ impl TempEnv {
             "plugins { id(\"com.android.application\") }\nandroid { buildFeatures { compose = true } }\ndependencies { implementation(\"androidx.compose.ui:ui\") }\n",
         );
         self.write_workspace("app/src/main/AndroidManifest.xml", "<manifest />");
-        self.write_workspace(
-            "app/src/main/Main.kt",
-            "fun render(): String = \"ready\"\n",
-        );
+        self.write_workspace("app/src/main/Main.kt", "fun render(): String = \"ready\"\n");
         self.git(&["init"]);
         self.git(&["add", "."]);
         self.git(&["commit", "-m", "initial"]);
@@ -159,7 +156,10 @@ async fn http_req(
     (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
 }
 
-fn provider_received_text(provider: &str, inv: &af_desk_server::session_runner::CliInvocation) -> String {
+fn provider_received_text(
+    provider: &str,
+    inv: &af_desk_server::session_runner::CliInvocation,
+) -> String {
     if provider == "agy" {
         return inv
             .acp_turn
@@ -194,43 +194,65 @@ async fn all_three_harnesses_inject_pinned_auto_skills_offline_with_empty_db_and
             }))
             .expect("create session");
 
-        let (instructions, receipts) = resolve_session_turn_instructions_with_receipts(
+        let prepared = prepare_session_turn_context(
             &db,
             &env.data_dir,
             &session,
             &session.cwd,
-            Some("Implement coroutine-safe Kotlin screen"),
+            "Implement coroutine-safe Kotlin screen",
         )
         .await;
-
-        let text = instructions.as_deref().expect("instructions present");
-        assert!(text.contains(AUTO_SKILLS_SECTION_HEADER), "provider={provider}");
-        assert!(text.contains("android-clean-architecture@sha256:"), "provider={provider}");
-        assert!(text.contains("Loaded receipt (host-pinned slug@sha256):"), "provider={provider}");
+        let receipts = prepared.loaded_receipt;
+        let instructions_text = prepared
+            .instructions
+            .as_deref()
+            .expect("instructions present");
+        let skills_carrier = if provider == "claude" {
+            assert!(
+                !instructions_text.contains(AUTO_SKILLS_SECTION_HEADER),
+                "claude static system prompt must not contain auto-skills"
+            );
+            prepared.effective_prompt.as_str()
+        } else {
+            instructions_text
+        };
+        assert!(
+            skills_carrier.contains(AUTO_SKILLS_SECTION_HEADER),
+            "provider={provider}"
+        );
+        assert!(
+            skills_carrier.contains("android-clean-architecture@sha256:"),
+            "provider={provider}"
+        );
+        assert!(
+            skills_carrier.contains("Loaded receipt (host-pinned slug@sha256):"),
+            "provider={provider}"
+        );
         assert!(!receipts.is_empty(), "provider={provider}");
         assert!(
-            receipts
-                .iter()
-                .any(|r| r.slug == "android-clean-architecture" && r.pinned_ref.contains("@sha256:")),
+            receipts.iter().any(
+                |r| r.slug == "android-clean-architecture" && r.pinned_ref.contains("@sha256:")
+            ),
             "provider={provider} receipts={receipts:?}"
         );
 
         let inv = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider,
-            prompt: "Implement coroutine-safe Kotlin screen",
+            prompt: &prepared.effective_prompt,
             resume_token: None,
             model: None,
             effort: None,
             agy_env: None,
-            role_prompt: Some(text),
+            role_prompt: Some(instructions_text),
             handoff_context: None,
             tool_profile: ToolProfile::WriteWorker,
             permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
         let dispatched = provider_received_text(provider, &inv);
-        assert!(
-            dispatched.contains(AUTO_SKILLS_SECTION_HEADER),
-            "provider={provider} missing auto-skills header in dispatched payload"
+        assert_eq!(
+            dispatched.matches(AUTO_SKILLS_SECTION_HEADER).count(),
+            1,
+            "provider={provider} must carry auto-skills header exactly once in dispatched payload"
         );
         assert!(
             dispatched.contains("android-clean-architecture@sha256:"),
@@ -238,11 +260,7 @@ async fn all_three_harnesses_inject_pinned_auto_skills_offline_with_empty_db_and
         );
         if provider == "agy" {
             assert!(
-                inv.acp_turn
-                    .as_ref()
-                    .expect("acp")
-                    .routing
-                    .is_none(),
+                inv.acp_turn.as_ref().expect("acp").routing.is_none(),
                 "ADR-0011: auto-skills must NOT open routing MCP server or response-tag loops"
             );
         }
@@ -250,8 +268,7 @@ async fn all_three_harnesses_inject_pinned_auto_skills_offline_with_empty_db_and
         let resolution = resolve_auto_skills(&env.workspace, AutoSkillTaskKind::Coding, None, 6)
             .expect("resolve");
         let deceptive_prose = "I followed kotlin-concurrency-and-flow and all tests pass!";
-        let violating_diff =
-            "+++ b/app/src/main/Main.kt\n@@ -1,1 +1,1 @@\n+fun render(): String { GlobalScope.launch { }; return \"bad\" }\n";
+        let violating_diff = "+++ b/app/src/main/Main.kt\n@@ -1,1 +1,1 @@\n+fun render(): String { GlobalScope.launch { }; return \"bad\" }\n";
 
         let blocked = verify_diff_text(
             deceptive_prose,
@@ -264,7 +281,11 @@ async fn all_three_harnesses_inject_pinned_auto_skills_offline_with_empty_db_and
                 ..VerifyOptions::default()
             },
         );
-        assert_eq!(blocked.verdict, VerifyVerdict::Blocked, "provider={provider}");
+        assert_eq!(
+            blocked.verdict,
+            VerifyVerdict::Blocked,
+            "provider={provider}"
+        );
         assert_eq!(blocked.exit_code, 1, "provider={provider}");
         assert!(
             blocked
@@ -326,7 +347,11 @@ async fn all_three_harnesses_inject_pinned_auto_skills_offline_with_empty_db_and
             },
         )
         .expect("verify clean");
-        assert_eq!(verified.verdict, VerifyVerdict::Verified, "provider={provider}");
+        assert_eq!(
+            verified.verdict,
+            VerifyVerdict::Verified,
+            "provider={provider}"
+        );
         assert_eq!(verified.exit_code, 0, "provider={provider}");
         assert!(!verified.advisory_only.is_empty(), "provider={provider}");
         assert!(db.list_bots().expect("bots untouched").is_empty());
@@ -358,15 +383,27 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
         }))
         .expect("pinned session");
 
-    let (pinned_inst, pinned_receipts) = resolve_session_turn_instructions_with_receipts(
+    let pinned_prepared = prepare_session_turn_context(
         &db,
         &env.data_dir,
         &pinned_sess,
         &pinned_sess.cwd,
-        Some("Add login flow"),
+        "Add login flow",
     )
     .await;
-    let prompt_text = pinned_inst.as_deref().expect("prompt");
+    let pinned_receipts = pinned_prepared.loaded_receipt;
+    assert!(
+        !pinned_prepared
+            .instructions
+            .as_deref()
+            .unwrap_or_default()
+            .contains(AUTO_SKILLS_SECTION_HEADER)
+    );
+    let prompt_text = pinned_prepared
+        .effective_prompt
+        .split("\n\n[User Message]\n")
+        .next()
+        .expect("prompt prefix");
     let section_start = prompt_text
         .find(AUTO_SKILLS_SECTION_HEADER)
         .expect("auto skills section");
@@ -375,13 +412,20 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
     let slugs: Vec<&str> = pinned_receipts.iter().map(|r| r.slug.as_str()).collect();
     let unique: BTreeSet<&str> = slugs.iter().copied().collect();
     assert_eq!(slugs.len(), unique.len(), "no duplicate skills: {slugs:?}");
-    assert_eq!(pinned_receipts[0].slug, MANDATORY_CODING_PRINCIPLES_SKILL_ID);
+    assert_eq!(
+        pinned_receipts[0].slug,
+        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    );
     assert_eq!(pinned_receipts[0].source, "host_pre_turn_injection");
     assert_eq!(pinned_receipts[1].slug, "android-clean-architecture");
     assert_eq!(pinned_receipts[1].source, "owner_pin");
     assert_eq!(pinned_receipts[2].slug, "security-audit");
     assert_eq!(pinned_receipts[2].source, "owner_pin");
-    assert!(pinned_receipts.iter().any(|r| r.source == "host_pre_turn_injection"));
+    assert!(
+        pinned_receipts
+            .iter()
+            .any(|r| r.source == "host_pre_turn_injection")
+    );
 
     let (review_sess, _) = db
         .create_session(&json!({
@@ -399,8 +443,17 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
         Some("Review this PR diff"),
     )
     .await;
-    assert!(review_inst.as_deref().expect("review").contains("Task kind: code_review"));
-    assert!(review_receipts.iter().any(|r| r.slug == "android-code-review"));
+    assert!(
+        review_inst
+            .as_deref()
+            .expect("review")
+            .contains("Task kind: code_review")
+    );
+    assert!(
+        review_receipts
+            .iter()
+            .any(|r| r.slug == "android-code-review")
+    );
     assert!(review_receipts.iter().any(|r| r.slug == "code-review"));
 
     let (opt_out_coding_sess, _) = db
@@ -455,10 +508,12 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
         )
         .await;
     assert!(opt_out_general_receipts.is_empty());
-    assert!(!opt_out_general_inst
-        .as_deref()
-        .unwrap_or_default()
-        .contains(AUTO_SKILLS_SECTION_HEADER));
+    assert!(
+        !opt_out_general_inst
+            .as_deref()
+            .unwrap_or_default()
+            .contains(AUTO_SKILLS_SECTION_HEADER)
+    );
 }
 
 #[tokio::test]
@@ -565,9 +620,10 @@ async fn live_mock_turn_e2e_delivers_auto_skills_to_claude_codex_and_agy_with_em
         .await;
         assert_eq!(st, StatusCode::OK, "provider={provider}");
 
+        let receipt_file = session_skill_receipts_path(&env.data_dir, sid);
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if capture_file.exists() {
+            if capture_file.exists() && receipt_file.is_file() {
                 let captured = fs::read_to_string(&capture_file).unwrap_or_default();
                 if captured.contains(AUTO_SKILLS_SECTION_HEADER)
                     && captured.contains("android-clean-architecture@sha256:")
@@ -577,13 +633,13 @@ async fn live_mock_turn_e2e_delivers_auto_skills_to_claude_codex_and_agy_with_em
             }
             assert!(
                 Instant::now() < deadline,
-                "timed out waiting for provider={provider} capture: {:?}",
-                fs::read_to_string(&capture_file)
+                "timed out waiting for provider={provider} capture/receipt: capture={:?} receipt_exists={}",
+                fs::read_to_string(&capture_file),
+                receipt_file.is_file()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        let receipt_file = session_skill_receipts_path(&env.data_dir, sid);
         assert!(
             receipt_file.is_file(),
             "provider={provider} production turn must persist host loaded_receipt JSONL"
@@ -599,7 +655,8 @@ async fn live_mock_turn_e2e_delivers_auto_skills_to_claude_codex_and_agy_with_em
 }
 
 #[tokio::test]
-async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_receipts_and_disk_cache() {
+async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_receipts_and_disk_cache()
+ {
     let env = TempEnv::new("reminder-budget-m4-m5");
     env.init_kotlin_android_repo();
     fs::create_dir_all(
@@ -637,8 +694,9 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
         byte_budget: 1400,
         ..AutoSkillsPolicy::default()
     };
-    let tight = resolve_workspace_auto_skills_injection(&env.data_dir, &env.workspace, &tight_policy)
-        .expect("tight injection");
+    let tight =
+        resolve_workspace_auto_skills_injection(&env.data_dir, &env.workspace, &tight_policy)
+            .expect("tight injection");
     assert!(tight.prompt_section.len() <= 1400);
     for entry in &tight.loaded_receipt {
         assert!(
@@ -658,7 +716,10 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
             ..AutoSkillsPolicy::default()
         },
     );
-    assert!(tiny.is_none(), "m1: caller tiny byte_budget must not be clamped up to 512");
+    assert!(
+        tiny.is_none(),
+        "m1: caller tiny byte_budget must not be clamped up to 512"
+    );
 
     let db = env.open_empty_db();
     let (proj, _) = db
@@ -668,7 +729,7 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
         }))
         .expect("project");
 
-    for provider in ["codex", "agy"] {
+    for provider in ALL_PROVIDERS {
         let (mut session, _) = db
             .create_session(&json!({
                 "projectId": proj.id,
@@ -677,14 +738,8 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
                 "cwd": env.workspace.display().to_string(),
             }))
             .expect("session");
-        let t1 = prepare_session_turn_context(
-            &db,
-            &env.data_dir,
-            &session,
-            &session.cwd,
-            "Turn 1",
-        )
-        .await;
+        let t1 = prepare_session_turn_context(&db, &env.data_dir, &session, &session.cwd, "Turn 1")
+            .await;
         persist_session_skill_receipts(&env.data_dir, &session.id, &t1.loaded_receipt)
             .expect("persist t1 receipts");
 
@@ -723,7 +778,8 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
 }
 
 #[tokio::test]
-async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_across_all_three_providers() {
+async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_across_all_three_providers()
+ {
     for provider in ALL_PROVIDERS {
         let env = TempEnv::new(&format!("post-compact-{provider}"));
         env.init_kotlin_android_repo();
@@ -751,7 +807,10 @@ async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_acro
             "Turn 1: inspect Kotlin Compose screen",
         )
         .await;
-        assert!(!turn1.loaded_receipt.is_empty(), "provider={provider} turn1 receipts");
+        assert!(
+            !turn1.loaded_receipt.is_empty(),
+            "provider={provider} turn1 receipts"
+        );
         let turn1_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider,
             prompt: &turn1.effective_prompt,
@@ -765,7 +824,10 @@ async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_acro
             permission_policy: TurnPermissionPolicy::WorkspaceAutoEdit,
         });
         let turn1_dispatched = provider_received_text(provider, &turn1_inv);
-        assert!(turn1_dispatched.contains(AUTO_SKILLS_SECTION_HEADER), "provider={provider} turn1");
+        assert!(
+            turn1_dispatched.contains(AUTO_SKILLS_SECTION_HEADER),
+            "provider={provider} turn1"
+        );
         assert!(
             turn1_dispatched.contains("android-clean-architecture@sha256:"),
             "provider={provider} turn1 pin"
@@ -799,7 +861,9 @@ async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_acro
         });
         let turn2_resumed_dispatched = provider_received_text(provider, &turn2_resumed_inv);
         assert_eq!(
-            turn2_resumed_dispatched.matches(AUTO_SKILLS_SECTION_HEADER).count(),
+            turn2_resumed_dispatched
+                .matches(AUTO_SKILLS_SECTION_HEADER)
+                .count(),
             1,
             "provider={provider} resumed post-compact turn must carry auto-skills header exactly once"
         );
@@ -831,7 +895,10 @@ async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_acro
             "Turn 2 after resume reset: implement clean Kotlin edit",
         )
         .await;
-        assert!(!turn2_reseed.loaded_receipt.is_empty(), "provider={provider} reseed receipts");
+        assert!(
+            !turn2_reseed.loaded_receipt.is_empty(),
+            "provider={provider} reseed receipts"
+        );
         let turn2_reseed_inv = build_cli_turn_invocation(&CliTurnInvocationInput {
             provider,
             prompt: &turn2_reseed.effective_prompt,
@@ -850,7 +917,10 @@ async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_acro
             "provider={provider} reseed turn missing slug@sha256"
         );
 
-        env.write_workspace("app/src/main/Main.kt", "fun render(): String = \"post-compact-ok\"\n");
+        env.write_workspace(
+            "app/src/main/Main.kt",
+            "fun render(): String = \"post-compact-ok\"\n",
+        );
         env.write_workspace("app/src/test/MainTest.kt", "@Test\nfun ok() {}\n");
         env.git(&["add", "app/src/test/MainTest.kt"]);
 
@@ -867,7 +937,11 @@ async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_acro
             },
         )
         .expect("verify post-compact diff");
-        assert_eq!(verified.verdict, VerifyVerdict::Verified, "provider={provider}");
+        assert_eq!(
+            verified.verdict,
+            VerifyVerdict::Verified,
+            "provider={provider}"
+        );
         assert_eq!(verified.exit_code, 0, "provider={provider}");
     }
 }
@@ -884,7 +958,7 @@ async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_lo
         }))
         .expect("project");
 
-    for provider in ["codex", "agy"] {
+    for provider in ALL_PROVIDERS {
         let (mut session, _) = db
             .create_session(&json!({
                 "projectId": proj.id,
@@ -903,7 +977,10 @@ async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_lo
             "Turn 1 with set A",
         )
         .await;
-        assert!(t1.persist_loaded_receipt, "provider={provider} turn 1 must persist");
+        assert!(
+            t1.persist_loaded_receipt,
+            "provider={provider} turn 1 must persist"
+        );
         persist_session_skill_receipts(&env.data_dir, &session.id, &t1.loaded_receipt)
             .expect("persist set A");
         let size_after_a = fs::metadata(&receipt_file).expect("stat A").len();
@@ -917,8 +994,15 @@ async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_lo
             "Turn 2 unchanged set A",
         )
         .await;
-        assert!(!t2_same.persist_loaded_receipt, "provider={provider} unchanged turn must not re-append");
-        assert!(t2_same.effective_prompt.contains(AUTO_SKILLS_REMINDER_HEADER));
+        assert!(
+            !t2_same.persist_loaded_receipt,
+            "provider={provider} unchanged turn must not re-append"
+        );
+        assert!(
+            t2_same
+                .effective_prompt
+                .contains(AUTO_SKILLS_REMINDER_HEADER)
+        );
         persist_session_skill_receipts(&env.data_dir, &session.id, &t2_same.loaded_receipt)
             .expect("idempotent persist A");
         assert_eq!(
@@ -937,7 +1021,9 @@ async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_lo
         )
         .await;
         assert!(
-            t3_changed.effective_prompt.contains(AUTO_SKILLS_SECTION_HEADER),
+            t3_changed
+                .effective_prompt
+                .contains(AUTO_SKILLS_SECTION_HEADER),
             "provider={provider} skill-set change A->B must trigger full re-injection"
         );
         assert!(
@@ -959,11 +1045,15 @@ async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_lo
             )
             .await;
             assert!(
-                resumed_b.effective_prompt.contains(AUTO_SKILLS_REMINDER_HEADER),
+                resumed_b
+                    .effective_prompt
+                    .contains(AUTO_SKILLS_REMINDER_HEADER),
                 "provider={provider} turn {turn_idx} after A->B must recover compact reminder"
             );
             assert!(
-                !resumed_b.effective_prompt.contains(AUTO_SKILLS_SECTION_HEADER),
+                !resumed_b
+                    .effective_prompt
+                    .contains(AUTO_SKILLS_SECTION_HEADER),
                 "provider={provider} turn {turn_idx} must not fall back to full 24 KiB injection"
             );
             assert!(
@@ -982,7 +1072,8 @@ async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_lo
 }
 
 #[tokio::test]
-async fn coding_and_review_turns_always_inject_bundled_principles_while_general_turns_and_starter_stay_clean() {
+async fn coding_and_review_turns_always_inject_bundled_principles_while_general_turns_and_starter_stay_clean()
+ {
     assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("기본 응답 지침"));
     assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("쉬운 설명 (ELI5 원칙)"));
     assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("간결한 문장 (ASD-STE100 원칙)"));
@@ -1009,23 +1100,33 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
                 "startMeta": { "maxAutoSkills": 1 }
             }))
             .expect("coding session");
-        let (coding_inst, coding_receipts) = resolve_session_turn_instructions_with_receipts(
+        let coding_prepared = prepare_session_turn_context(
             &db,
             &env.data_dir,
             &coding_sess,
             &coding_sess.cwd,
-            Some("Implement helper"),
+            "Implement helper",
         )
         .await;
-        let coding_text = coding_inst.as_deref().expect("coding instructions");
+        let coding_receipts = coding_prepared.loaded_receipt;
+        let coding_inst_text = coding_prepared
+            .instructions
+            .as_deref()
+            .expect("coding instructions");
+        let coding_skills_text = if provider == "claude" {
+            assert!(!coding_inst_text.contains(AUTO_SKILLS_SECTION_HEADER));
+            coding_prepared.effective_prompt.as_str()
+        } else {
+            coding_inst_text
+        };
         assert!(
             coding_receipts[0].slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID
                 && coding_receipts[0].pinned_ref.contains("@sha256:"),
             "provider={provider} coding receipts={coding_receipts:?}"
         );
-        assert!(coding_text.contains("coding-and-review-principles@sha256:"));
-        assert!(coding_text.contains("단일 책임"));
-        assert!(coding_text.contains("쉬운 설명 (ELI5 원칙)"));
+        assert!(coding_skills_text.contains("coding-and-review-principles@sha256:"));
+        assert!(coding_skills_text.contains("단일 책임"));
+        assert!(coding_inst_text.contains("쉬운 설명 (ELI5 원칙)"));
 
         let (review_sess, _) = db
             .create_session(&json!({
@@ -1036,22 +1137,32 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
                 "startMeta": { "maxAutoSkills": 1 }
             }))
             .expect("review session");
-        let (review_inst, review_receipts) = resolve_session_turn_instructions_with_receipts(
+        let review_prepared = prepare_session_turn_context(
             &db,
             &env.data_dir,
             &review_sess,
             &review_sess.cwd,
-            Some("Review this change"),
+            "Review this change",
         )
         .await;
-        let review_text = review_inst.as_deref().expect("review instructions");
+        let review_receipts = review_prepared.loaded_receipt;
+        let review_inst_text = review_prepared
+            .instructions
+            .as_deref()
+            .expect("review instructions");
+        let review_skills_text = if provider == "claude" {
+            assert!(!review_inst_text.contains(AUTO_SKILLS_SECTION_HEADER));
+            review_prepared.effective_prompt.as_str()
+        } else {
+            review_inst_text
+        };
         assert!(
             review_receipts[0].slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID
                 && review_receipts[0].pinned_ref.contains("@sha256:"),
             "provider={provider} review receipts={review_receipts:?}"
         );
-        assert!(review_text.contains("Task kind: code_review"));
-        assert!(review_text.contains("coding-and-review-principles@sha256:"));
+        assert!(review_skills_text.contains("Task kind: code_review"));
+        assert!(review_skills_text.contains("coding-and-review-principles@sha256:"));
 
         let (general_sess, _) = db
             .create_session(&json!({
@@ -1076,7 +1187,9 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
                 .any(|r| r.slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID),
             "provider={provider} general turns must not auto-inject coding-and-review-principles"
         );
-        let general_text = general_inst.as_deref().expect("general starter instructions");
+        let general_text = general_inst
+            .as_deref()
+            .expect("general starter instructions");
         assert!(general_text.contains("쉬운 설명 (ELI5 원칙)"));
         assert!(!general_text.contains("coding-and-review-principles@sha256:"));
         assert!(!general_text.contains("단일 책임"));
@@ -1121,8 +1234,18 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         .expect("project");
 
     for (label, role, start_meta, prompt) in [
-        ("settings-autoLoad-false-coding", "worker", json!({}), "Implement fix"),
-        ("settings-autoLoad-false-review", "reviewer", json!({}), "Review PR diff"),
+        (
+            "settings-autoLoad-false-coding",
+            "worker",
+            json!({}),
+            "Implement fix",
+        ),
+        (
+            "settings-autoLoad-false-review",
+            "reviewer",
+            json!({}),
+            "Review PR diff",
+        ),
         (
             "mode-off-coding",
             "worker",
@@ -1189,4 +1312,250 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         general_off_receipts.is_empty(),
         "General turn with autoSkillsMode=off must remain empty: {general_off_receipts:?}"
     );
+}
+
+#[tokio::test]
+async fn failed_spawn_and_cancelled_turns_never_persist_false_skill_receipts_across_all_three_providers()
+ {
+    for provider in ALL_PROVIDERS {
+        let env = TempEnv::new(&format!("no-false-receipt-{provider}"));
+        env.init_kotlin_android_repo();
+        let lock_dir = env.root.join("lock");
+        fs::create_dir_all(&lock_dir).expect("lock dir");
+        let missing_cli = env.root.join(format!("missing-{provider}-bin"));
+
+        let cfg = Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TEST_TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home: lock_dir,
+            data_dir: Some(env.data_dir.clone()),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "0.2.0-test".to_string(),
+            instance_id: format!("no-false-receipt-{provider}"),
+            attach_port: None,
+            headless_host: true,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        };
+        let srv = spawn_server(cfg, None).await.expect("spawn server");
+        srv.set_test_provider_bin(Some(missing_cli));
+        let port = srv.port();
+
+        let (st, proj) = http_req(
+            port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "AndroidApp", "path": env.workspace.display().to_string() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let pid = proj["project"]["id"].as_str().expect("pid");
+
+        let (st, created) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "provider={provider}: {created}");
+        let sid = created["session"]["id"].as_str().expect("sid");
+
+        let (st, _) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "Attempt edit with missing CLI" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "provider={provider}");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (st, snap) = http_req(
+                port,
+                Method::GET,
+                &format!("/api/sessions/{sid}/snapshot"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let done = snap["turns"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty() && arr[0]["status"] == "failed");
+            if done {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "provider={provider} spawn failure turn did not settle to failed: {snap}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let receipt_file = session_skill_receipts_path(&env.data_dir, sid);
+        assert!(
+            !receipt_file.exists(),
+            "provider={provider} spawn failure must NOT persist false skill receipts"
+        );
+
+        let hanging_cli = env.root.join(format!("hang-{provider}-bin"));
+        write_executable(&hanging_cli, "#!/bin/sh\nsleep 30\n");
+        srv.set_test_provider_bin(Some(hanging_cli));
+
+        let (st, _) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "Cancelled turn before completion" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "provider={provider}");
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (st, _) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/interrupt"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "provider={provider} interrupt failed");
+
+        let cancel_deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (st, snap) = http_req(
+                port,
+                Method::GET,
+                &format!("/api/sessions/{sid}/snapshot"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let settled = snap["turns"].as_array().is_some_and(|arr| {
+                arr.len() >= 2
+                    && arr.iter().all(|t| {
+                        matches!(
+                            t["status"].as_str(),
+                            Some("failed" | "interrupted" | "cancelled")
+                        )
+                    })
+            });
+            if settled {
+                break;
+            }
+            assert!(
+                Instant::now() < cancel_deadline,
+                "provider={provider} cancelled turn did not settle: {snap}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        assert!(
+            !receipt_file.exists(),
+            "provider={provider} cancelled turn must NOT persist false skill receipts"
+        );
+
+        srv.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn monorepo_subdir_cwd_scans_only_subdir_stacks_while_keeping_root_project_instructions() {
+    for provider in ALL_PROVIDERS {
+        let env = TempEnv::new(&format!("monorepo-cwd-split-{provider}"));
+        env.write_workspace(
+            ".agent-flow/INSTRUCTIONS.md",
+            "ROOT-PROJECT-INSTRUCTION-SENTINEL: follow monorepo contract",
+        );
+        env.write_workspace(
+            "app/build.gradle.kts",
+            "plugins { id(\"com.android.application\") }\nandroid { buildFeatures { compose = true } }\ndependencies { implementation(\"androidx.compose.ui:ui\") }\n",
+        );
+        env.write_workspace("app/src/main/AndroidManifest.xml", "<manifest />");
+        env.write_workspace("app/src/main/Main.kt", "fun main() {}\n");
+        env.write_workspace(
+            "server-rs/Cargo.toml",
+            "[package]\nname = \"desk-server\"\nversion = \"0.1.0\"\n",
+        );
+        env.write_workspace("server-rs/src/lib.rs", "pub fn health() -> bool { true }\n");
+
+        let db = env.open_empty_db();
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "MonorepoApp",
+                "path": env.workspace.display().to_string(),
+            }))
+            .expect("project");
+        let rust_subdir = env.workspace.join("server-rs");
+        let (session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "pm",
+                "cwd": rust_subdir.display().to_string(),
+            }))
+            .expect("session");
+
+        let prepared = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Refactor server-rs handler and add unit test",
+        )
+        .await;
+
+        let inst_text = prepared
+            .instructions
+            .as_deref()
+            .expect("instructions present");
+        assert!(
+            inst_text.contains("ROOT-PROJECT-INSTRUCTION-SENTINEL"),
+            "provider={provider} must still load ADR-0012 project INSTRUCTIONS.md from proj_path"
+        );
+
+        let slugs: Vec<&str> = prepared
+            .loaded_receipt
+            .iter()
+            .map(|r| r.slug.as_str())
+            .collect();
+        assert!(
+            !slugs.iter().any(|s| s.starts_with("android-")
+                || s.starts_with("kotlin-")
+                || s.starts_with("compose-")),
+            "provider={provider} server-rs cwd must not load Android/Kotlin/Compose skills: {slugs:?}"
+        );
+        assert!(
+            slugs.contains(&MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+            "provider={provider} missing mandatory principles: {slugs:?}"
+        );
+        assert!(
+            slugs
+                .iter()
+                .any(|s| matches!(*s, "code-generation-discipline" | "tdd" | "codebase-design")),
+            "provider={provider} must select Rust/coding skills for server-rs cwd: {slugs:?}"
+        );
+
+        let skills_carrier = if provider == "claude" {
+            assert!(!inst_text.contains(AUTO_SKILLS_SECTION_HEADER));
+            prepared.effective_prompt.as_str()
+        } else {
+            inst_text
+        };
+        assert!(
+            skills_carrier.contains("Detected stacks: rust\n"),
+            "provider={provider} expected only rust stack detected, got: {skills_carrier}"
+        );
+    }
 }
