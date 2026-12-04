@@ -1551,6 +1551,49 @@ fn is_bot_archived(bot: &BotListItemView) -> bool {
     bot.state.trim().eq_ignore_ascii_case("archived")
 }
 
+fn is_schedule_only_bot(bot: &BotListItemView) -> bool {
+    let s = bot.slug.trim().to_ascii_lowercase();
+    let r = bot.role.trim().to_ascii_lowercase();
+    let t = bot
+        .origin_template_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(s.as_str(), "scheduler" | "schedule" | "cron")
+        || s.starts_with("schedule-")
+        || s.starts_with("scheduler-")
+        || s.starts_with("routine-")
+        || s.starts_with("cron-")
+        || s.starts_with("daily-watch")
+        || s.starts_with("repo-watch")
+        || s.starts_with("competitor-watch")
+        || t.starts_with("schedule")
+        || t.starts_with("routine")
+        || t.starts_with("daily-watch")
+        || t.starts_with("repo-watch")
+        || matches!(r.as_str(), "schedule_only" | "routine_only")
+        || r.contains("스케줄 전용")
+        || r.contains("예약 실행 전용")
+        || r.contains("자동 감시 전용")
+}
+
+fn is_room_eligible_bot(bot: &BotListItemView) -> bool {
+    !is_bot_archived(bot) && !is_bot_estopped(bot) && !is_schedule_only_bot(bot)
+}
+
+fn is_default_deep_drill_bot(bot: &BotListItemView) -> bool {
+    if bot
+        .execution_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("rewrite_and_execute"))
+    {
+        return true;
+    }
+    let slug = bot.slug.trim();
+    slug == "deep-drill" || slug.starts_with("deep-drill-")
+}
+
 pub fn display_bot_title(bot: &BotListItemView) -> &str {
     resolve_builtin_pack_copy(bot)
         .map(|copy| copy.title)
@@ -2186,6 +2229,10 @@ pub struct BotsPane {
     pub on_computer_stop: Option<Arc<dyn Fn(String) + Send + Sync>>,
     computer_sessions_by_bot: HashMap<String, ActiveComputerSessionDto>,
     computer_action_in_flight: bool,
+    pub on_run_prompt_with_deep_drill:
+        Option<Arc<dyn Fn(String, String, Option<bool>) + Send + Sync>>,
+    bot_deep_drill_overrides: HashMap<String, bool>,
+    room_deep_drill_by_room: HashMap<String, bool>,
     pub on_send_room_message_options: Option<RoomSendOptionsHandler>,
     pub on_halt_room_bot: Option<RoomHaltBotHandler>,
     pub on_commit_room_card: Option<RoomActionProposalClickHandler>,
@@ -2341,6 +2388,9 @@ impl BotsPane {
             on_computer_stop: None,
             computer_sessions_by_bot: HashMap::new(),
             computer_action_in_flight: false,
+            on_run_prompt_with_deep_drill: None,
+            bot_deep_drill_overrides: HashMap::new(),
+            room_deep_drill_by_room: HashMap::new(),
             on_send_room_message_options: None,
             on_halt_room_bot: None,
             on_commit_room_card: None,
@@ -4641,6 +4691,7 @@ impl BotsPane {
                         turn_seq,
                         send_mode: None,
                         resume: None,
+                        deep_drill: None,
                     },
                 );
                 cx.notify();
@@ -4682,6 +4733,42 @@ impl BotsPane {
         }
     }
 
+    fn bot_deep_drill_enabled(&self, bot: &BotListItemView) -> bool {
+        self.bot_deep_drill_overrides
+            .get(&bot.bot_id)
+            .copied()
+            .unwrap_or_else(|| is_default_deep_drill_bot(bot))
+    }
+
+    fn toggle_bot_deep_drill(&mut self, bot: &BotListItemView, cx: &mut Context<Self>) {
+        let next = !self.bot_deep_drill_enabled(bot);
+        self.bot_deep_drill_overrides
+            .insert(bot.bot_id.clone(), next);
+        cx.notify();
+    }
+
+    fn room_deep_drill_enabled(&self, room_id: &str) -> bool {
+        self.room_deep_drill_by_room
+            .get(room_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn toggle_room_deep_drill(&mut self, room_id: &str, cx: &mut Context<Self>) {
+        let next = !self.room_deep_drill_enabled(room_id);
+        self.room_deep_drill_by_room
+            .insert(room_id.to_string(), next);
+        cx.notify();
+    }
+
+    fn dispatch_bot_prompt(&self, bot_id: String, prompt: String, deep_drill: Option<bool>) {
+        if let Some(handler) = self.on_run_prompt_with_deep_drill.as_ref() {
+            handler(bot_id, prompt, deep_drill);
+        } else {
+            (self.callbacks.on_run_prompt)(bot_id, prompt);
+        }
+    }
+
     fn dispatch_room_message(&self, room_id: String, req: SendRoomMessageRequest) {
         if let Some(handler) = self.on_send_room_message_options.as_ref() {
             handler(room_id, req);
@@ -4713,6 +4800,7 @@ impl BotsPane {
                 turn_seq: Some(room.turn_seq),
                 send_mode: None,
                 resume: Some(true),
+                deep_drill: None,
             },
         );
         cx.notify();
@@ -5618,6 +5706,7 @@ impl BotsPane {
             self.error_message = None;
             self.pending_scroll_to_bottom = true;
             self.scroll_chat_to_bottom();
+            let room_deep_drill = self.room_deep_drill_enabled(&room_id);
             self.dispatch_room_message(
                 room_id,
                 SendRoomMessageRequest {
@@ -5626,6 +5715,7 @@ impl BotsPane {
                     turn_seq,
                     send_mode,
                     resume: None,
+                    deep_drill: room_deep_drill.then_some(true),
                 },
             );
             cx.notify();
@@ -5669,7 +5759,12 @@ impl BotsPane {
         self.pending_scroll_to_bottom = true;
         self.follow_submitted_scroll_bot_id = Some(bot_id.clone());
         self.scroll_chat_to_bottom();
-        (self.callbacks.on_run_prompt)(bot_id, outgoing);
+        let bot_deep_drill = self
+            .bots
+            .iter()
+            .find(|b| b.bot_id == bot_id)
+            .map(|b| self.bot_deep_drill_enabled(b));
+        self.dispatch_bot_prompt(bot_id, outgoing, bot_deep_drill);
         cx.notify();
     }
 
@@ -10192,7 +10287,12 @@ impl BotsPane {
                 .items_center()
                 .flex_wrap()
                 .gap(px(6.0));
-            for (ix, bot) in self.bots.iter().enumerate() {
+            for (ix, bot) in self
+                .bots
+                .iter()
+                .filter(|b| is_room_eligible_bot(b))
+                .enumerate()
+            {
                 let bot_id = bot.bot_id.clone();
                 let pos = self
                     .room_members_draft_ids
@@ -10622,6 +10722,62 @@ impl BotsPane {
                             .items_center()
                             .flex_wrap()
                             .gap(px(6.0));
+                        let room_dd_id = room.room_id.clone();
+                        let room_dd_active = self.room_deep_drill_enabled(&room_dd_id);
+                        hint_col = hint_col.child(
+                            div()
+                                .id("room-deep-drill-toggle")
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(radius::PILL))
+                                .bg(if room_dd_active {
+                                    rgb(palette.s3)
+                                } else {
+                                    rgb(palette.s2)
+                                })
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(if room_dd_active {
+                                    palette.active_border()
+                                } else {
+                                    rgba(palette.line2)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(type_scale::XS2))
+                                .line_height(px(type_scale::LH_XS2))
+                                .font_weight(if room_dd_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if room_dd_active {
+                                    rgb(palette.fg)
+                                } else {
+                                    rgb(palette.fg3)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_room_deep_drill(&room_dd_id, cx);
+                                }))
+                                .when(room_dd_active, |d| {
+                                    d.child(
+                                        div()
+                                            .size(px(6.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(palette.ember)),
+                                    )
+                                })
+                                .child(if room_dd_active {
+                                    "딥 드릴 ON"
+                                } else {
+                                    "딥 드릴"
+                                }),
+                        );
                         if is_running {
                             let steer_room = room.clone();
                             let stop_send_room = room.clone();
@@ -10927,6 +11083,65 @@ impl BotsPane {
             .child(crate::ui_components::render_composer_hint_chip(
                 palette, "/ 스킬",
             ))
+            .child({
+                let bot_for_dd = bot.clone();
+                let dd_active = self.bot_deep_drill_enabled(bot);
+                div()
+                    .id("bots-deep-drill-toggle")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(radius::PILL))
+                    .bg(if dd_active {
+                        rgb(palette.s3)
+                    } else {
+                        rgb(palette.s2)
+                    })
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .border_1()
+                    .border_color(if dd_active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line2)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.0))
+                    .font_weight(if dd_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if disabled {
+                        rgb(palette.fg4)
+                    } else if dd_active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !disabled {
+                            this.toggle_bot_deep_drill(&bot_for_dd, cx);
+                        }
+                    }))
+                    .when(dd_active, |d| {
+                        d.child(
+                            div()
+                                .size(px(6.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(palette.ember)),
+                        )
+                    })
+                    .child(if dd_active {
+                        "딥 드릴 ON"
+                    } else {
+                        "딥 드릴"
+                    })
+            })
             .child({
                 let on_open_new_session = self.callbacks.on_open_new_session.clone();
                 div()

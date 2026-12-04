@@ -32,6 +32,7 @@ data class RoomThreadUiState(
     val composerInput: String = "",
     val attachments: ImmutableList<ChatAttachmentDraft> = persistentListOf(),
     val selectedSendMode: RoomSendMode = RoomSendMode.STEER,
+    val deepDrill: Boolean = false,
     val committingCardIds: ImmutableSet<String> = persistentSetOf(),
     val pendingCommitHandoff: RoomCardCommitExecution? = null,
     val errorMessage: String? = null,

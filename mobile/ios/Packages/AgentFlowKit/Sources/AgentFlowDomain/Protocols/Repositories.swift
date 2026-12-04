@@ -73,6 +73,14 @@ public protocol BotRepository: Sendable {
         model: ComposerModel?,
         attachments: [ChatAttachmentDraft]
     ) async throws -> BotChatSendResult
+    func sendBotChatMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String?,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft],
+        deepDrill: Bool?
+    ) async throws -> BotChatSendResult
     /// Submits a bot-drawn form. The server answers with the pending approval it created.
     func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission
     func fetchMcpInstalls() async throws -> [McpInstallSummary]
@@ -138,6 +146,16 @@ public protocol BotRepository: Sendable {
         sendMode: RoomSendMode?,
         resume: Bool
     ) async throws -> RoomSummary
+    func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool,
+        deepDrill: Bool?
+    ) async throws -> RoomSummary
     func stopRoom(roomId: String) async throws -> RoomSummary
     func stopRoom(roomId: String, botId: String?) async throws -> RoomSummary
     func commitRoomCard(
@@ -150,6 +168,44 @@ public protocol BotRepository: Sendable {
 }
 
 public extension BotRepository {
+    func sendBotChatMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String?,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft],
+        deepDrill: Bool?
+    ) async throws -> BotChatSendResult {
+        try await sendBotChatMessage(
+            botId: botId,
+            prompt: prompt,
+            conversationId: conversationId,
+            model: model,
+            attachments: attachments
+        )
+    }
+
+    func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool,
+        deepDrill: Bool?
+    ) async throws -> RoomSummary {
+        try await sendRoomMessage(
+            roomId: roomId,
+            content: content,
+            turnSeq: turnSeq,
+            targetBotId: targetBotId,
+            attachments: attachments,
+            sendMode: sendMode,
+            resume: resume
+        )
+    }
+
     func sendBotPrompt(
         botId: String,
         prompt: String,

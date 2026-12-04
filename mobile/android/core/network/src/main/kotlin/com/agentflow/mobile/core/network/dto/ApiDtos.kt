@@ -590,6 +590,7 @@ data class SendRoomMessageRequestDto(
     val attachments: List<ChatAttachmentUploadDto>? = null,
     val sendMode: String? = null,
     val resume: Boolean? = null,
+    val deepDrill: Boolean? = null,
 )
 
 @Serializable
@@ -909,6 +910,7 @@ data class BotChatSendRequestDto(
     val clientMessageId: String? = null,
     val modelSelection: ChatModelSelectionDto? = null,
     val attachments: List<ChatAttachmentUploadDto>? = null,
+    val deepDrill: Boolean? = null,
 )
 
 @Serializable

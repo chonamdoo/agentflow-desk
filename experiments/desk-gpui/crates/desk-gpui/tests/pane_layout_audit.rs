@@ -2565,6 +2565,7 @@ fn measure_qa_marketplace_media_accounts_banners(
             models: vec![],
         }],
         disabled_providers: vec![],
+        auth_expired_providers: Default::default(),
         accounts: vec![
             ProviderAccountWithStatus {
                 account: ProviderAccount {

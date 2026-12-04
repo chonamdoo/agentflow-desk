@@ -575,10 +575,32 @@ pub fn default_stopped_note() -> WorkingNote {
     }
 }
 
+pub fn is_auth_expired_error_message(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.contains("oauth session expired")
+        || lower.contains("failed to authenticate")
+        || lower.contains("could not be refreshed")
+        || lower.contains("token expired")
+        || lower.contains("invalid_grant")
+        || lower.contains("not logged in")
+        || lower.contains("re-authenticate")
+        || lower.contains("login required")
+}
+
 pub fn default_failed_note(reason: Option<&str>) -> WorkingNote {
-    let detail = reason
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let trimmed = reason.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = trimmed
+        && is_auth_expired_error_message(raw)
+    {
+        return WorkingNote {
+            kind: WorkingNoteKind::Bad,
+            lead: Some("프로바이더 로그인이 만료되었습니다.".to_string()),
+            body: format!(
+                "OAuth 세션이 만료되어 자동 갱신에 실패했습니다. 설정 → 연결에서 다시 로그인한 뒤 다시 시도해 주세요. ({raw})"
+            ),
+        };
+    }
+    let detail = trimmed
         .map(|s| format!("{s} 다시 하기를 누르면 같은 자리에서 이어서 합니다."))
         .unwrap_or_else(|| {
             "무엇이 실패했는지 그대로 남겼습니다. 다시 하기를 누르면 같은 자리에서 이어서 합니다."
@@ -2028,5 +2050,19 @@ mod tests {
             let _dark = render_working_card(&active, &callbacks, &DARK_PALETTE, false);
             let _light = render_working_card(&active, &callbacks, &LIGHT_PALETTE, false);
         }
+    }
+
+    #[test]
+    fn failed_note_detects_oauth_session_expiration_and_guides_relogin() {
+        let note = default_failed_note(Some(
+            "Failed to authenticate: OAuth session expired and could not be refreshed",
+        ));
+        assert_eq!(note.kind, WorkingNoteKind::Bad);
+        assert_eq!(
+            note.lead.as_deref(),
+            Some("프로바이더 로그인이 만료되었습니다.")
+        );
+        assert!(note.body.contains("다시 로그인"));
+        assert!(!note.body.contains("같은 자리에서 이어서 합니다"));
     }
 }

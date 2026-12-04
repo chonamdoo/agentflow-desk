@@ -564,6 +564,7 @@ struct BotChatRequest: Encodable {
     let clientMessageId: String
     let modelSelection: ComposerSelectionDTO?
     let attachments: [ChatAttachmentUploadDTO]?
+    let deepDrill: Bool?
 }
 
 struct BotChatReceipt: Decodable {

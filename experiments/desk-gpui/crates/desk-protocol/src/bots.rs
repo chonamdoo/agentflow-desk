@@ -1210,6 +1210,8 @@ pub struct BotChatSendRequest {
     pub conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_drill: Option<bool>,
 }
 
 /// Response payload for `POST /api/bots/:id/messages`.
@@ -1767,6 +1769,18 @@ impl DeskClient {
         content: &str,
         client_message_id: Option<&str>,
     ) -> Result<BotChatSendResponse, DeskError> {
+        self.send_bot_message_with_options(bot_id, content, client_message_id, None)
+            .await
+    }
+
+    /// Calls `POST /api/bots/:id/messages` with optional per-turn `deepDrill` override.
+    pub async fn send_bot_message_with_options(
+        &self,
+        bot_id: &str,
+        content: &str,
+        client_message_id: Option<&str>,
+        deep_drill: Option<bool>,
+    ) -> Result<BotChatSendResponse, DeskError> {
         let trimmed = content.trim();
         if trimmed.is_empty() {
             return Err(DeskError::InvalidConfig(
@@ -1783,6 +1797,7 @@ impl DeskClient {
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned),
+            deep_drill,
         };
         self.bots_send_json(Method::POST, url, Some(&body)).await
     }

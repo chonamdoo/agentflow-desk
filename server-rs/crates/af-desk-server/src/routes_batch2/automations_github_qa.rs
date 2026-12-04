@@ -1415,7 +1415,26 @@ async fn handle_qa(
             })
             .await;
             return Some(match res {
-                Ok(req) => json_response_opts(StatusCode::OK, &req, ctx.csp_host, ctx.skip_csp),
+                Ok(req) => {
+                    if let Some(server_state) = ctx.server_state.as_ref() {
+                        let first_mobile = req
+                            .get("requiredPlatforms")
+                            .and_then(Value::as_array)
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .find(|p| matches!(*p, "ios" | "android"))
+                            });
+                        if let Some(platform) = first_mobile {
+                            server_state.publish_qa_mobile_activity(
+                                Some(platform),
+                                None,
+                                "qa_request",
+                            );
+                        }
+                    }
+                    json_response_opts(StatusCode::OK, &req, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1503,9 +1522,19 @@ async fn handle_qa(
                 return Some(*r);
             }
             let (rid, plat) = (segs[0].to_string(), segs[2].to_string());
+            let plat_notify = plat.clone();
             let res = run_db(ctx.db, move |db| db.rerun_qa_job(&rid, &plat)).await;
             return Some(match res {
                 Ok(attempt) => {
+                    if matches!(plat_notify.as_str(), "ios" | "android")
+                        && let Some(server_state) = ctx.server_state.as_ref()
+                    {
+                        server_state.publish_qa_mobile_activity(
+                            Some(&plat_notify),
+                            None,
+                            "qa_rerun",
+                        );
+                    }
                     json_response_opts(StatusCode::CREATED, &attempt, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),

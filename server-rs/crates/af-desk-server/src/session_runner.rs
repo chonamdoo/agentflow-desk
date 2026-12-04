@@ -1799,6 +1799,12 @@ pub(crate) fn text_indicates_auth_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("unauthorized")
         || lower.contains("authentication")
+        || lower.contains("failed to authenticate")
+        || lower.contains("oauth session expired")
+        || lower.contains("session expired")
+        || lower.contains("could not be refreshed")
+        || lower.contains("invalid_grant")
+        || lower.contains("re-authenticate")
         || lower.contains("not logged in")
         || lower.contains("please log in")
         || lower.contains("login required")

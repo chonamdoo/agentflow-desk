@@ -533,6 +533,7 @@ public struct SendRoomMessageRequestDTO: Encodable, Sendable {
     public let attachments: [ChatAttachmentUploadDTO]?
     public let sendMode: String?
     public let resume: Bool?
+    public let deepDrill: Bool?
 
     public init(
         content: String,
@@ -540,7 +541,8 @@ public struct SendRoomMessageRequestDTO: Encodable, Sendable {
         toBotId: String? = nil,
         attachments: [ChatAttachmentDraft] = [],
         sendMode: String? = nil,
-        resume: Bool? = nil
+        resume: Bool? = nil,
+        deepDrill: Bool? = nil
     ) {
         self.content = content
         self.turnSeq = turnSeq
@@ -548,6 +550,7 @@ public struct SendRoomMessageRequestDTO: Encodable, Sendable {
         self.attachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
         self.sendMode = sendMode
         self.resume = resume
+        self.deepDrill = deepDrill
     }
 }
 

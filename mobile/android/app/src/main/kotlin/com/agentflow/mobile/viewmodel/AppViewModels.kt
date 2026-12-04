@@ -523,7 +523,13 @@ class BotLiveViewModel @Inject constructor(
             pendingReplyPollJob?.cancel()
             pendingReplyPollJob = null
             mutableState.value = BotLiveUiState(bot = bot, isLoadingHistory = true)
-            mutableComposerState.value = BotChatComposerState(input = stagedPrompt.orEmpty())
+            val initialDeepDrill = bot.slug.trim().lowercase().let { slug ->
+                slug == "deep-drill" || slug.startsWith("deep-drill-")
+            }
+            mutableComposerState.value = BotChatComposerState(
+                input = stagedPrompt.orEmpty(),
+                deepDrill = initialDeepDrill,
+            )
             historyJob?.cancel()
             val generation = botGeneration
             historyJob = viewModelScope.launch {
@@ -997,6 +1003,11 @@ class BotLiveViewModel @Inject constructor(
         mutableComposerState.value = mutableComposerState.value.copy(selectedModel = selection)
     }
 
+    fun toggleDeepDrill() {
+        val current = mutableComposerState.value
+        mutableComposerState.value = current.copy(deepDrill = !current.deepDrill)
+    }
+
     fun editChatInput(text: String) {
         mutableComposerState.value = BotChatComposerReducer.edit(mutableComposerState.value, text)
     }
@@ -1023,7 +1034,14 @@ class BotLiveViewModel @Inject constructor(
         val sentAttachmentIds = composer.attachments.mapTo(mutableSetOf()) { it.id }
         mutableComposerState.value = BotChatComposerReducer.sending(composer)
         viewModelScope.launch {
-            botChat.sendMessage(botId, trimmed, conversationId, composer.selectedModel, composer.attachments)
+            botChat.sendMessage(
+                botId = botId,
+                prompt = trimmed,
+                conversationId = conversationId,
+                selection = composer.selectedModel,
+                attachments = composer.attachments,
+                deepDrill = composer.deepDrill,
+            )
                 .onSuccess { result ->
                     if (generation != botGeneration) return@onSuccess
                     val incomingConvId = result.conversationId?.trim()?.takeIf { it.isNotEmpty() }

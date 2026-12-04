@@ -611,6 +611,20 @@ impl DiffPane {
         cx.notify();
     }
 
+    pub fn open_mobile_device(
+        &mut self,
+        platform: Option<String>,
+        device_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_tab = InspectorTab::Browser;
+        self.sync_browser(cx);
+        self.browser.update(cx, |browser, cx| {
+            browser.focus_mobile_device(platform, device_id, cx);
+        });
+        cx.notify();
+    }
+
     pub fn set_workbench_client(
         &mut self,
         client: Option<desk_protocol::DeskClient>,

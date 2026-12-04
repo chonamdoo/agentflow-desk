@@ -3,7 +3,7 @@
 이 문서는 AgentFlow Desk(`af-desk-server`, Mac GPUI, Android, iOS)의 기능 수정·추가 시 반복 실행하는 **전 플랫폼 실기·에뮬레이터·통합 회귀 테스트 시나리오와 기준 결과**를 정리한 표준 플레이북입니다.
 
 - **최종 검증 일시**: 2026-12-04
-- **기준 버전**: Desk `v0.7.10`, Android `v0.7.10 (22)`, iOS `build 20`, `af` kit `2.0.0-alpha.2`
+- **기준 버전**: Desk `v0.7.10`, Android `v0.7.10 (24)`, iOS `build 20`, `af` kit `2.0.0-alpha.2`
 - **절대 안전 규칙 (`AGENTS.md` §3)**:
   - 모든 자동화/실기 테스트는 격리된 임시 `AFDESK_HOME` 및 임시 포트(`4392`~`4399`)에서만 수행하며 프로덕션 `~/.agentflow-desk/`와 실행 중인 데몬(`4317`)을 건드리지 않습니다.
   - 비밀 파일(토큰·인증서·로그인 파일)을 읽거나 커밋하지 않습니다.
@@ -123,7 +123,20 @@ sh tools/lint-diff.sh --staged
 |---|---|---|---|
 | **H28** | `af install --no-hooks` 저장소에서 커스텀 워크플로우 2종 YAML 검증(`af decl check`) + 저장 + 목록 조회 | `POST /api/af/compositions/check`, `PUT /api/af/compositions/feature-mix-flow`, `PUT /api/af/compositions/enhance-mix-flow`, `GET /api/af/compositions?project={id}` | PASS (`check: ok=true`, `PUT: 200`, `customs` 목록 2종 노출) |
 | **H29** | 워크플로우별·스텝별 서로 다른 모델(`agy`, `codex`, `claude`) 혼합 라우팅 해석 | `PATCH /api/settings` (`af.workflowDefaults`) → `POST /api/af/compositions/resolve-models` (`feature-mix-flow`: `spec=agy, work=codex, review=claude, spec_check=codex`; `enhance-mix-flow`: `plan=claude, work=agy, review=codex, spec_check=claude`) | PASS |
-| **H30** | 실 CLI 혼합 실행으로 Bookmark & Tag CLI 기능 생성 + 단위 테스트·스모크 검증 | 워크플로우 1(`AGY` `SPEC.md` 작성 → `Codex` `bookmarks.py` 구현 → 리뷰/테스트 작성) + 워크플로우 2(`ENHANCE_PLAN.md` → `AGY` `stats`/`export --format markdown` 구현 → `Codex` 리뷰/테스트 확장) → `python3 -m unittest discover -s tests -v` + CLI 6종 실행 | PASS (`18/18` unittest 통과, CLI `add/list/search/stats/export` 전부 `exit 0`; 단 호스트 로컬 `claude` CLI OAuth 만료 상태는 `cli_error`로 정상 감지·보고됨) |
+| **H30** | 실 CLI 혼합 실행으로 Bookmark & Tag CLI 기능 생성 + 단위 테스트·스모크 검증 | 워크플로우 1(`AGY` `SPEC.md` 작성 → `Codex` `bookmarks.py` 구현 → 리뷰/테스트 작성) + 워크플로우 2(`ENHANCE_PLAN.md` → `AGY` `stats`/`export --format markdown` 구현 → `Codex` 리뷰/테스트 확장) → `python3 -m unittest discover -s tests -v` + CLI 6종 실행 | PASS (`18/18` unittest 통과, CLI `add/list/search/stats/export` 전부 `exit 0`; 단 호스트 로컬 `claude` CLI OAuth 만료 상태는 `auth_required`로 정상 분류·안내됨) |
+
+### Group I · 딥 드릴 통합 정책(ADR-0021)·멀티 프로바이더 MVP 파이프라인·OAuth 재로그인·QA 기기 ON/OFF
+
+| ID | 시나리오 | 검증 대상 / API / 화면 | 기준 결과 |
+|---|---|---|---|
+| **I31** | 1:1 봇 통합 `딥 드릴` 토글 (일반 봇 OFF/ON + 전용 `deep-drill` 봇 `deepDrill: false` 1-pass 오버라이드) | `POST /api/bots/{id}/messages`, `af-desk-server --lib deep_drill` (`5/5`), `deep_drill_bot_e2e` (`7/7`), Android `BotThreadScreen`, iOS `ThreadsView` | PASS |
+| **I32** | 그룹 대화 `딥 드릴` 4-Case 정책 (Case 1 일반 OFF / Case 2 딥드릴 봇 2명 초대 시 체인 상한 1회 / Case 3 그룹 ON Hop-0 1회 / Case 4 딥드릴 봇 포함 ON 이중 재작성 차단) | `POST /api/bots/rooms/{id}/messages`, `room_deep_drill_policy` (`1/1`), 격리 서버(`4391`) 4개 케이스 실측 | PASS |
+| **I33** | 스케줄 전용 봇(`roomEligible: false`) 그룹방 초대 UI 제외 + 서버 `400 room_member_not_eligible` 강제 거부 | `af-desk-db --lib rooms::tests` (`6/6`), `POST /api/bots/rooms` (`400`), Mac/Android/iOS 피커 필터 | PASS |
+| **I34** | 1클릭 추천 그룹 `아이템 발굴 → PRD → 심플 앱/웹 빌드` (3프로바이더 혼합: `claude` + `agy` + `codex`) 실행 및 심플 웹 MVP 생성 검증 | `five_team_room_presets`, 격리 서버(`4391`) 4봇 파이프라인 완주 + `FocusNote` 웹 MVP 생성 | PASS |
+| **I35** | 기존 `deepDrill=false` 예약 편집 시 OFF 상태 보존 (Android 빌드 23 회귀 수정) | Android `SchedulesScreen.kt` (`:app:testDebugUnitTest` 94/94), iOS `SchedulesView.swift` (`swift test` 267/267) | PASS |
+| **I36** | OAuth 세션 만료 `auth_required` 분류 + 설정 `설치된 프로바이더` `재로그인 필요` 배지 & `다시 로그인` 버튼 | `session_runner.rs`, `working_card.rs`, `provider_accounts_view.rs` | PASS |
+| **I37** | 모바일 QA 트리거 → Mac GPUI 우측 `QA · 기기` 자동 열기 + 가상 기기 `켜기`/`끄기`(`POST /api/qa/mobile/devices/:platform/:id/shutdown`) + QA UI 간소화 | `af-desk-server qa_browser` (`28/28`), `desk-protocol qa_browser` (`5/5`), `desk-gpui features::qa` (`14/14`), `pane_layout_audit` (ALL PASS) | PASS |
+| **I38** | 전체 18개 퀵 프리셋·34개 봇 템플릿·9개 추천 그룹(19명 봇) 4단계 딥드릴 상세 지침 업그레이드 및 외부 경쟁 제품명 0건 가드 | `desk-gpui add_bot_modal` (`17/17`) | PASS |
 
 ---
 

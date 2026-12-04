@@ -73,6 +73,8 @@ pub struct QaPane {
     pub selected_attempts: HashMap<(String, QaPlatform), u32>,
     pub busy: bool,
     pub error_message: Option<String>,
+    pub remote_pr_expanded: bool,
+    pub manual_checklist_expanded: bool,
     scroll_handle: ScrollHandle,
     callbacks: QaPaneCallbacks,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
@@ -94,6 +96,8 @@ impl QaPane {
             selected_attempts: HashMap::new(),
             busy: false,
             error_message: None,
+            remote_pr_expanded: false,
+            manual_checklist_expanded: false,
             scroll_handle: ScrollHandle::new(),
             callbacks,
             layout_probe: None,
@@ -933,6 +937,7 @@ impl Render for QaPane {
             node_strip_card = node_strip_card.child(sims_row);
         }
 
+        let show_remote_pr_detail = active_req.is_some() || self.remote_pr_expanded;
         let mut content = div()
             .w_full()
             .px(px(18.0))
@@ -940,9 +945,77 @@ impl Render for QaPane {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(self.render_local_qa_track(palette))
-            .child(self.render_remote_pr_track_header(palette))
-            .child(node_strip_card);
+            .child(self.render_local_qa_track(palette));
+
+        if show_remote_pr_detail {
+            content = content
+                .child(self.render_remote_pr_track_header(palette))
+                .child(node_strip_card);
+        } else {
+            let status_summary = if self.available_pr_sha.is_some() {
+                "PR 커밋 준비됨"
+            } else if effective_qa_node_online(self.node_online, active_req.as_ref()) {
+                "PR 생성 후 자동 활성화"
+            } else {
+                "PR 없음 · 원격 노드 대기"
+            };
+            content = content.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .rounded(px(radius::XL))
+                    .bg(rgb(palette.s1))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(render_step_badge(palette, "2", StatusTone::Idle))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(REMOTE_PR_SECTION_TITLE),
+                            )
+                            .child(status_pill(
+                                palette,
+                                "◈",
+                                status_summary,
+                                StatusTone::Idle,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("qa-toggle-remote-pr")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(radius::MD))
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line2))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.remote_pr_expanded = !this.remote_pr_expanded;
+                                cx.notify();
+                            }))
+                            .child("고급 설정 보기"),
+                    ),
+            );
+        }
 
         if let Some(err) = &self.error_message {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -1180,7 +1253,7 @@ impl Render for QaPane {
                     platform_row.child(self.render_platform_card(&req, platform, palette, cx));
             }
             content = content.child(platform_row);
-        } else {
+        } else if show_remote_pr_detail {
             content = content.child(self.render_empty_state(palette));
         }
 
@@ -1188,7 +1261,8 @@ impl Render for QaPane {
             .relative()
             .w_full()
             .flex_shrink_0()
-            .p(px(16.0))
+            .px(px(14.0))
+            .py(px(12.0))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -1200,8 +1274,10 @@ impl Render for QaPane {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
@@ -1220,64 +1296,94 @@ impl Render for QaPane {
                                     .child(REAL_DEVICE_MANUAL_NOTICE),
                             ),
                     )
-                    .child(status_pill(
-                        palette,
-                        "—",
-                        "자동 판정 없음",
-                        StatusTone::Idle,
-                    )),
-            );
-
-        for row in REAL_DEVICE_MANUAL_ROWS {
-            manual_card = manual_card.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.s2))
                     .child(
                         div()
-                            .min_w(px(140.0))
-                            .max_w_full()
-                            .flex_1()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
+                            .child(status_pill(
+                                palette,
+                                "—",
+                                "자동 판정 없음",
+                                StatusTone::Idle,
+                            ))
                             .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(palette.fg))
-                                    .child(row.title),
-                            )
-                            .child(
-                                div()
-                                    .min_w(px(140.0))
-                                    .max_w_full()
-                                    .flex_1()
+                                    .id("qa-toggle-manual-checklist")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
                                     .text_size(px(11.0))
-                                    .text_color(rgb(palette.fg3))
-                                    .child(row.reason),
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.manual_checklist_expanded =
+                                            !this.manual_checklist_expanded;
+                                        cx.notify();
+                                    }))
+                                    .child(if self.manual_checklist_expanded {
+                                        "접기"
+                                    } else {
+                                        "항목 보기"
+                                    }),
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(10.5))
-                            .text_color(rgb(palette.fg3))
-                            .child("실기기 확인 필요"),
                     ),
             );
+
+        if self.manual_checklist_expanded {
+            for row in REAL_DEVICE_MANUAL_ROWS {
+                manual_card = manual_card.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(radius::SM))
+                        .bg(rgb(palette.s2))
+                        .child(
+                            div()
+                                .min_w(px(140.0))
+                                .max_w_full()
+                                .flex_1()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(palette.fg))
+                                        .child(row.title),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(140.0))
+                                        .max_w_full()
+                                        .flex_1()
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(palette.fg3))
+                                        .child(row.reason),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.fg3))
+                                .child("실기기 확인 필요"),
+                        ),
+                );
+            }
         }
 
         content = content.child(manual_card).child(

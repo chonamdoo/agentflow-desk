@@ -121,6 +121,36 @@ internal val CANONICAL_ROOM_MODE_OPTIONS: List<Pair<String, String>> = listOf(
     "standup" to "스탠드업",
 )
 
+private data class RecommendedRoomPreset(
+    val title: String,
+    val mode: String,
+)
+
+private val RECOMMENDED_ROOM_PRESETS: List<RecommendedRoomPreset> = listOf(
+    RecommendedRoomPreset("아이템 발굴 → PRD → 심플 앱/웹 빌드", "pipeline"),
+    RecommendedRoomPreset("아이디어 → PRD → 구현 리뷰 파이프라인", "pipeline"),
+    RecommendedRoomPreset("신사업·기능 검증 파이프라인", "pipeline"),
+    RecommendedRoomPreset("런칭 전 최종 점검실 (Go / No-Go)", "standup"),
+)
+
+internal fun isRoomEligibleBot(bot: BotSummary): Boolean {
+    val slug = bot.slug.trim().lowercase()
+    val role = bot.role.trim().lowercase()
+    val isScheduleOnly = slug in setOf("scheduler", "schedule", "cron") ||
+        slug.startsWith("schedule-") ||
+        slug.startsWith("scheduler-") ||
+        slug.startsWith("routine-") ||
+        slug.startsWith("cron-") ||
+        slug.startsWith("daily-watch") ||
+        slug.startsWith("repo-watch") ||
+        slug.startsWith("competitor-watch") ||
+        role in setOf("schedule_only", "routine_only") ||
+        role.contains("스케줄 전용") ||
+        role.contains("예약 실행 전용") ||
+        role.contains("자동 감시 전용")
+    return !isScheduleOnly
+}
+
 private val MENTION_REGEX = Regex("@[^\\s@]+")
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -139,6 +169,7 @@ fun RoomThreadScreen(
     onInsertMention: (String) -> Unit,
     onSendMessage: () -> Unit,
     onSelectSendMode: (RoomSendMode) -> Unit = {},
+    onToggleDeepDrill: () -> Unit = {},
     onResumeRoom: (String?) -> Unit = {},
     onCommitOwnerCard: (
         card: RoomOwnerCard,
@@ -471,9 +502,11 @@ fun RoomThreadScreen(
                 isCompleted = room.isCompleted,
                 hasPendingAskOwner = hasPendingAskOwner,
                 selectedSendMode = state.selectedSendMode,
+                deepDrillEnabled = state.deepDrill,
                 participants = memberBots,
                 onEdit = onEditInput,
                 onSelectSendMode = onSelectSendMode,
+                onToggleDeepDrill = onToggleDeepDrill,
                 onAddAttachment = onAddAttachment,
                 onRemoveAttachment = onRemoveAttachment,
                 onAttachmentError = onAttachmentError,
@@ -1073,9 +1106,11 @@ private fun RoomComposerBar(
     isCompleted: Boolean,
     hasPendingAskOwner: Boolean,
     selectedSendMode: RoomSendMode,
+    deepDrillEnabled: Boolean = false,
     participants: List<RoomParticipantInfo>,
     onEdit: (String) -> Unit,
     onSelectSendMode: (RoomSendMode) -> Unit,
+    onToggleDeepDrill: () -> Unit = {},
     onAddAttachment: (ChatAttachmentDraft) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onAttachmentError: (String) -> Unit,
@@ -1123,22 +1158,25 @@ private fun RoomComposerBar(
                 }
             }
         }
-        if (mentionCandidates.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                mentionCandidates.forEach { candidate ->
-                    FilterPill(
-                        label = "@${candidate.displayName}",
-                        selected = mentionQuery != null,
-                        onClick = { onInsertMention(candidate.handle) },
-                    )
-                }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilterPill(
+                label = if (deepDrillEnabled) "딥 드릴 ON" else "딥 드릴",
+                selected = deepDrillEnabled,
+                onClick = onToggleDeepDrill,
+            )
+            mentionCandidates.forEach { candidate ->
+                FilterPill(
+                    label = "@${candidate.displayName}",
+                    selected = mentionQuery != null,
+                    onClick = { onInsertMention(candidate.handle) },
+                )
             }
         }
         UnifiedChatComposer(
@@ -1179,10 +1217,13 @@ fun CreateRoomSheet(
     onCreate: (name: String, botIds: List<String>, mode: String) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
+    val eligibleBots = remember(installedBots) {
+        installedBots.filter(::isRoomEligibleBot)
+    }
     var roomName by remember { mutableStateOf("") }
     var selectedMode by remember { mutableStateOf("coordinator") }
-    var selectedBotIds by remember(installedBots) {
-        mutableStateOf(installedBots.take(2).map { it.botId }.toSet())
+    var selectedBotIds by remember(eligibleBots) {
+        mutableStateOf(eligibleBots.take(2).map { it.botId }.toSet())
     }
     val canSubmit = selectedBotIds.size >= 2 && !isCreating
 
@@ -1194,8 +1235,16 @@ fun CreateRoomSheet(
             onRoomNameChange = { roomName = it },
             selectedMode = selectedMode,
             onSelectMode = { selectedMode = it },
-            installedBots = installedBots,
+            installedBots = eligibleBots,
             selectedBotIds = selectedBotIds,
+            showRecommendedPresets = true,
+            onApplyPreset = { preset ->
+                roomName = preset.title
+                selectedMode = preset.mode
+                if (selectedBotIds.size < 2) {
+                    selectedBotIds = eligibleBots.take(4).map { it.botId }.toSet()
+                }
+            },
             onToggleBot = { botId ->
                 selectedBotIds = if (botId in selectedBotIds) {
                     selectedBotIds - botId
@@ -1206,8 +1255,8 @@ fun CreateRoomSheet(
             submitLabel = if (isCreating) "만드는 중…" else "그룹 대화 만들기",
             canSubmit = canSubmit,
             onSubmit = {
-                val ordered = installedBots.map { it.botId }.filter { it in selectedBotIds }
-                val fallbackName = installedBots
+                val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
+                val fallbackName = eligibleBots
                     .filter { it.botId in selectedBotIds }
                     .take(2)
                     .joinToString(" · ") { it.displayName }
@@ -1240,6 +1289,9 @@ private fun RoomMembersEditSheet(
     }
     val canSubmit = selectedBotIds.size >= 2 && !isSaving
 
+    val eligibleBots = remember(installedBots) {
+        installedBots.filter(::isRoomEligibleBot)
+    }
     AgentFlowModalBottomSheet(onDismissRequest = onDismiss) {
         RoomEditorSheetBody(
             title = "그룹 멤버 편집",
@@ -1248,7 +1300,7 @@ private fun RoomMembersEditSheet(
             onRoomNameChange = { roomName = it },
             selectedMode = selectedMode,
             onSelectMode = { selectedMode = it },
-            installedBots = installedBots,
+            installedBots = eligibleBots,
             selectedBotIds = selectedBotIds,
             onToggleBot = { botId ->
                 selectedBotIds = if (botId in selectedBotIds) {
@@ -1260,7 +1312,7 @@ private fun RoomMembersEditSheet(
             submitLabel = if (isSaving) "저장 중…" else "변경 사항 저장",
             canSubmit = canSubmit,
             onSubmit = {
-                val ordered = installedBots.map { it.botId }.filter { it in selectedBotIds }
+                val ordered = eligibleBots.map { it.botId }.filter { it in selectedBotIds }
                 val modeToSend = selectedMode.takeIf { mode ->
                     CANONICAL_ROOM_MODE_OPTIONS.any { it.first == mode }
                 }
@@ -1278,8 +1330,10 @@ private fun RoomEditorSheetBody(
     onRoomNameChange: (String) -> Unit,
     selectedMode: String,
     onSelectMode: (String) -> Unit,
-    installedBots: ImmutableList<BotSummary>,
+    installedBots: List<BotSummary>,
     selectedBotIds: Set<String>,
+    showRecommendedPresets: Boolean = false,
+    onApplyPreset: (RecommendedRoomPreset) -> Unit = {},
     onToggleBot: (String) -> Unit,
     submitLabel: String,
     canSubmit: Boolean,
@@ -1300,6 +1354,23 @@ private fun RoomEditorSheetBody(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         ScreenTitle(title, subtitle = subtitle)
+        if (showRecommendedPresets) {
+            SectionLabel("추천 그룹")
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                RECOMMENDED_ROOM_PRESETS.forEach { preset ->
+                    FilterPill(
+                        label = preset.title,
+                        selected = roomName.trim() == preset.title,
+                        onClick = { onApplyPreset(preset) },
+                    )
+                }
+            }
+        }
         SectionLabel("대화 이름")
         Box(
             modifier = Modifier

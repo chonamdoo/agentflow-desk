@@ -203,6 +203,11 @@ pub enum RealtimeNotice {
         failed_step: Option<String>,
         evidence_path: Option<String>,
     },
+    QaMobileActivity {
+        platform: Option<String>,
+        device_id: Option<String>,
+        action: Option<String>,
+    },
     HostModeChanged {
         mode: HostMode,
         instance_id: Option<String>,
@@ -1316,6 +1321,23 @@ fn parse_qa_or_host_event(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
                     .map(str::to_string),
                 evidence_path: p
                     .get("evidencePath")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+        }
+        "qa.mobile.activity" => {
+            let p = &raw.payload;
+            Some(RealtimeNotice::QaMobileActivity {
+                platform: p
+                    .get("platform")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                device_id: p
+                    .get("deviceId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                action: p
+                    .get("action")
                     .and_then(Value::as_str)
                     .map(str::to_string),
             })

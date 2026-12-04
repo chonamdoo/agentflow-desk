@@ -520,7 +520,7 @@ fun RoutineEditorSheet(
         mutableStateOf(initial.ifEmpty { setOf(1) })
     }
     val preservedDayOfMonth = remember(initialRoutine) { initialRoutine?.dayOfMonth }
-    var deepDrill by remember(initialRoutine) { mutableStateOf(true) }
+    var deepDrill by remember(initialRoutine) { mutableStateOf(initialRoutine?.deepDrill ?: true) }
     var promptMd by remember(initialRoutine) { mutableStateOf(initialRoutine?.promptMd.orEmpty()) }
 
     val modes = listOf(

@@ -856,6 +856,8 @@ pub struct SendRoomMessageRequest {
     pub send_mode: Option<RoomSendMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deep_drill: Option<bool>,
 }
 
 /// Request payload for `POST /bots/rooms/:id/cards/:cardId/commit`.
@@ -1581,11 +1583,13 @@ mod tests {
             turn_seq: Some(3),
             send_mode: Some(RoomSendMode::StopAndSend),
             resume: Some(true),
+            deep_drill: Some(true),
         };
         let full_val = serde_json::to_value(&full).expect("serialize full");
         assert_eq!(full_val["sendMode"], "stop_and_send");
         assert_eq!(full_val["resume"], true);
         assert_eq!(full_val["turnSeq"], 3);
+        assert_eq!(full_val["deepDrill"], true);
 
         let steer = SendRoomMessageRequest {
             content: "이 점도 반영".to_string(),
@@ -1593,7 +1597,9 @@ mod tests {
             turn_seq: None,
             send_mode: Some(RoomSendMode::Steer),
             resume: None,
+            deep_drill: None,
         };
+        assert!(min_val.get("deepDrill").is_none());
         assert_eq!(serde_json::to_value(&steer).expect("steer")["sendMode"], "steer");
     }
 

@@ -66,6 +66,7 @@ pub struct RoomRunRequest {
     pub trigger_message_id: Option<String>,
     pub trigger_content: String,
     pub explicit_target_bot_id: Option<String>,
+    pub deep_drill: bool,
 }
 
 struct ActiveRoomRunGuard {
@@ -1413,6 +1414,7 @@ async fn execute_single_room_bot_cli(
     hop_number: usize,
     effective_max_hops: usize,
     estop_epoch: i64,
+    suppress_bot_deep_drill: bool,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> TurnExecutionResult {
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
@@ -1546,7 +1548,7 @@ async fn execute_single_room_bot_cli(
     let readonly_mcp_budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
     let room_turn_id = format!("room:{}:{}:hop{}", snapshot.room_id, run_id, hop_number);
     let outcome = async {
-        if !is_deep_drill_bot(bot) {
+        if suppress_bot_deep_drill || !is_deep_drill_bot(bot) {
             let role_prompt = build_room_role_prompt(&RoomRolePromptParams {
                 bot,
                 instructions: instructions.as_deref(),
@@ -1927,6 +1929,134 @@ fn persist_chain_checkpoint_from_room(db: &DeskDb, chain_id: &str, room_messages
     }
 }
 
+fn select_room_deep_drill_entry_bot<'a>(
+    active_bots: &'a [Value],
+    fallback_bot_id: &str,
+) -> Option<&'a Value> {
+    active_bots
+        .iter()
+        .find(|bot| is_deep_drill_bot(bot))
+        .or_else(|| {
+            active_bots
+                .iter()
+                .find(|bot| bot["botId"].as_str() == Some(fallback_bot_id))
+        })
+        .or_else(|| active_bots.first())
+}
+
+fn should_run_bot_deep_drill(bot: &Value, chain_deep_drill_used: bool) -> bool {
+    !chain_deep_drill_used && is_deep_drill_bot(bot)
+}
+
+struct RoomDeepDrillEntryParams<'a> {
+    runtime: &'a RoomRunnerRuntime,
+    snapshot: &'a RoomExecutionSnapshot,
+    run_id: &'a str,
+    bot: &'a Value,
+    raw_prompt: &'a str,
+    effective_max_hops: usize,
+    estop_epoch: i64,
+}
+
+async fn run_room_deep_drill_entry_pass1(
+    params: &RoomDeepDrillEntryParams<'_>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Option<String> {
+    let runtime = params.runtime;
+    let snapshot = params.snapshot;
+    let run_id = params.run_id;
+    let bot = params.bot;
+    let raw_prompt = params.raw_prompt;
+    let effective_max_hops = params.effective_max_hops;
+    let estop_epoch = params.estop_epoch;
+    let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
+    let bot_id_for_db = bot_id.clone();
+    let (raw_provider, model, account_id, instructions, project_dir) =
+        run_db(&runtime.db, move |db| {
+            let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
+            let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
+            let project_dir = db.resolve_bot_project_dir(&bot_id_for_db, false)?;
+            Ok((provider, model, account_id, instructions, project_dir))
+        })
+        .await
+        .ok()?;
+    let provider = SupportedProvider::from_id(&raw_provider).ok()?;
+    let cwd = project_dir.as_deref().unwrap_or(runtime.data_dir.as_path());
+    let cli = ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, cwd).ok()?;
+    let agy_env = if provider.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome {
+        let home = resolve_user_home_dir(&runtime.data_dir);
+        Some(
+            resolve_agy_env_for_session(
+                &runtime.db,
+                &runtime.data_dir,
+                &home,
+                account_id.as_deref(),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let display_name = sanitize_display_name(bot, &bot_id);
+    let role = bot["role"].as_str().unwrap_or("assistant");
+    let identity = build_bot_identity_prompt(&display_name, role);
+    let shared_instructions =
+        EffectiveInstructions::load(&runtime.data_dir, project_dir.as_deref());
+    let pass1_instructions = instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let pass1_turn_instructions = TurnInstructions::compose(
+        Some(build_deep_drill_pass1_role_prompt(
+            &identity,
+            pass1_instructions,
+        )),
+        shared_instructions,
+    );
+    let date_ctx = format!("[Turn Context]\n{}", current_utc_date_instruction());
+    let pass1_prompt = format!("{date_ctx}\n\n[User Message]\n{raw_prompt}");
+    let pass1_label = bot_progress_label(&display_name, "pass1");
+    let readonly_mcp_budget = crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget();
+    match run_room_cli_pass(
+        &RoomCliRunParams {
+            runtime,
+            snapshot,
+            run_id,
+            cli: &cli,
+            provider,
+            account_id: account_id.as_deref(),
+            model: model.as_deref(),
+            agy_env: agy_env.as_ref(),
+            bot_id: &bot_id,
+            display_name: &display_name,
+            prompt: &pass1_prompt,
+            instructions: &pass1_turn_instructions,
+            transcript_context: None,
+            tool_profile: ToolProfile::NoTools,
+            routing: None,
+            hop_number: 1,
+            effective_max_hops,
+            phase: "pass1",
+            label: &pass1_label,
+            estop_epoch,
+            readonly_mcp_budget: &readonly_mcp_budget,
+        },
+        cancel_rx,
+    )
+    .await
+    {
+        TurnExecutionResult::Succeeded(out) => {
+            let extracted = strip_rewritten_prompt_tags(&extract_rewritten_prompt(&out.raw_text));
+            if extracted.is_empty() {
+                None
+            } else {
+                Some(redact_room_response(&extracted))
+            }
+        }
+        _ => None,
+    }
+}
+
 async fn execute_room_chain(
     runtime: &RoomRunnerRuntime,
     req: &RoomRunRequest,
@@ -1992,6 +2122,29 @@ async fn execute_room_chain(
     let effective_max_hops = usize::try_from(initial_snapshot.max_hops)
         .unwrap_or(MAX_EXECUTION_HOPS)
         .clamp(1, MAX_EXECUTION_HOPS);
+    let mut chain_deep_drill_used = false;
+    if req.deep_drill
+        && !initial_task_prompt.trim().is_empty()
+        && let Some(entry_bot) = select_room_deep_drill_entry_bot(&active_bots, &current_bot_id)
+    {
+        if let Some(rewritten) = run_room_deep_drill_entry_pass1(
+            &RoomDeepDrillEntryParams {
+                runtime,
+                snapshot: &initial_snapshot,
+                run_id,
+                bot: entry_bot,
+                raw_prompt: &initial_task_prompt,
+                effective_max_hops,
+                estop_epoch,
+            },
+            cancel_rx,
+        )
+        .await
+        {
+            initial_task_prompt = rewritten;
+        }
+        chain_deep_drill_used = true;
+    }
     let mut local_visits: BTreeMap<String, i64> = initial_snapshot.chain_visits.clone();
     let mut turns_executed = 0usize;
 
@@ -2167,6 +2320,11 @@ async fn execute_room_chain(
             (prompt_text, None)
         };
 
+        let suppress_bot_deep_drill = !should_run_bot_deep_drill(bot_record, chain_deep_drill_used);
+        if !suppress_bot_deep_drill {
+            chain_deep_drill_used = true;
+        }
+
         match execute_single_room_bot_cli(
             runtime,
             &snapshot,
@@ -2180,6 +2338,7 @@ async fn execute_room_chain(
             hop_number,
             effective_max_hops,
             estop_epoch,
+            suppress_bot_deep_drill,
             cancel_rx,
         )
         .await
@@ -3213,6 +3372,7 @@ mod tests {
             trigger_message_id: None,
             trigger_content: "전체 논의 시작".to_string(),
             explicit_target_bot_id: None,
+            deep_drill: false,
         };
         assert_eq!(
             pick_initial_bot(&standup_snap, &members, &req).as_deref(),
@@ -3424,5 +3584,39 @@ mod tests {
             ..CliUsageSnapshot::default()
         };
         assert_eq!(usage_total_tokens(&neg), 15);
+    }
+
+    #[test]
+    fn room_deep_drill_policy_prefers_deep_drill_member_for_hop0_and_caps_chain_at_one() {
+        let regular = json!({
+            "botId": "bot-pm",
+            "slug": "pm-bot",
+            "executionMode": "single_pass",
+        });
+        let dd_one = json!({
+            "botId": "bot-dd-1",
+            "slug": "deep-drill",
+            "executionMode": "rewrite_and_execute",
+        });
+        let dd_two = json!({
+            "botId": "bot-dd-2",
+            "slug": "deep-drill-2",
+            "executionMode": "rewrite_and_execute",
+        });
+
+        let case4_bots = [regular.clone(), dd_one.clone(), dd_two.clone()];
+        let entry_case4 = select_room_deep_drill_entry_bot(&case4_bots, "bot-pm")
+            .expect("case 4 entry bot");
+        assert_eq!(entry_case4["botId"], "bot-dd-1");
+
+        let case3_bots = [regular.clone()];
+        let entry_case3 = select_room_deep_drill_entry_bot(&case3_bots, "bot-pm")
+            .expect("case 3 entry bot");
+        assert_eq!(entry_case3["botId"], "bot-pm");
+
+        assert!(!should_run_bot_deep_drill(&regular, false));
+        assert!(should_run_bot_deep_drill(&dd_one, false));
+        assert!(!should_run_bot_deep_drill(&dd_one, true));
+        assert!(!should_run_bot_deep_drill(&dd_two, true));
     }
 }

@@ -293,6 +293,10 @@ pub enum BackendMsg {
     ToggleDiffPane,
     OpenQaBrowser,
     OpenQaBrowserUrl(String),
+    OpenQaMobileDevice {
+        platform: Option<String>,
+        device_id: Option<String>,
+    },
     OpenImagePreview {
         items: Vec<crate::media_preview::ChatImageRef>,
         active_index: usize,
@@ -3791,6 +3795,15 @@ impl BackendController {
     }
 
     pub fn run_bot_prompt(&self, bot_id: String, prompt: String) {
+        self.run_bot_prompt_with_options(bot_id, prompt, None);
+    }
+
+    pub fn run_bot_prompt_with_options(
+        &self,
+        bot_id: String,
+        prompt: String,
+        deep_drill: Option<bool>,
+    ) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Desk server".to_string(),
@@ -3810,7 +3823,7 @@ impl BackendController {
                     .unwrap_or(0)
             );
             let result = match client
-                .send_bot_message(&bot_id, &prompt, Some(&client_msg_id))
+                .send_bot_message_with_options(&bot_id, &prompt, Some(&client_msg_id), deep_drill)
                 .await
             {
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
@@ -6064,6 +6077,7 @@ impl BackendController {
                 turn_seq,
                 send_mode: None,
                 resume: None,
+                deep_drill: None,
             },
         );
     }
@@ -7488,6 +7502,14 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::QaResult {
             project_id, af_run, ..
         } => Some(BackendMsg::QaResultUpdated { project_id, af_run }),
+        RealtimeNotice::QaMobileActivity {
+            platform,
+            device_id,
+            ..
+        } => Some(BackendMsg::OpenQaMobileDevice {
+            platform,
+            device_id,
+        }),
         RealtimeNotice::ConnectionChanged(conn_state) => {
             Some(BackendMsg::RealtimeConnectionChanged(conn_state))
         }

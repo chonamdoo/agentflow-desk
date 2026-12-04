@@ -236,7 +236,7 @@ class BotChatRepositoryImpl @Inject constructor(
         prompt: String,
         conversationId: String?,
         selection: ChatModelOption?,
-    ): Result<BotChatSendResult> = sendMessage(botId, prompt, conversationId, selection, emptyList())
+    ): Result<BotChatSendResult> = sendMessage(botId, prompt, conversationId, selection, emptyList(), null)
 
     override suspend fun sendMessage(
         botId: String,
@@ -244,6 +244,15 @@ class BotChatRepositoryImpl @Inject constructor(
         conversationId: String?,
         selection: ChatModelOption?,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+    ): Result<BotChatSendResult> = sendMessage(botId, prompt, conversationId, selection, attachments, null)
+
+    override suspend fun sendMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String?,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        deepDrill: Boolean?,
     ): Result<BotChatSendResult> = runCatching {
         hostRepository.requireActiveHost()
         val trimmed = prompt.trim()
@@ -267,6 +276,7 @@ class BotChatRepositoryImpl @Inject constructor(
                             dataBase64 = it.dataBase64,
                         )
                     },
+                deepDrill = deepDrill,
             ),
         )
         if (selection == null && attachments.isEmpty() && (response.code() == 404 || response.code() == 405)) {

@@ -696,6 +696,10 @@ async fn handle_rooms_route(
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
                 let auto_run = body.get("autoRun").and_then(Value::as_bool).unwrap_or(true);
+                let create_deep_drill = body
+                    .get("deepDrill")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let res = run_db(ctx.db, move |db| db.create_or_upsert_p4_room(&body)).await;
                 Some(match res {
                     Ok(v) => {
@@ -718,6 +722,7 @@ async fn handle_rooms_route(
                                     trigger_message_id,
                                     trigger_content: prompt_text,
                                     explicit_target_bot_id: None,
+                                    deep_drill: create_deep_drill,
                                 },
                             );
                         }
@@ -888,6 +893,10 @@ async fn handle_rooms_route(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let room_deep_drill = body
+                .get("deepDrill")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let rid_for_db = room_id.clone();
             let res = run_db(ctx.db, move |db| db.send_p4_room_message(&rid_for_db, &body)).await;
             Some(match res {
@@ -919,6 +928,7 @@ async fn handle_rooms_route(
                                 trigger_message_id,
                                 trigger_content,
                                 explicit_target_bot_id: explicit_target,
+                                deep_drill: room_deep_drill,
                             },
                         );
                     } else if should_spawn && is_stop_and_send && !has_members {
@@ -1010,6 +1020,7 @@ async fn handle_rooms_route(
                             trigger_message_id: None,
                             trigger_content: last_user_content,
                             explicit_target_bot_id: explicit_target,
+                            deep_drill: false,
                         },
                     );
                     Some(json_response_opts(

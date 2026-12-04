@@ -1031,6 +1031,17 @@ async fn execute_qa_mobile_screenshot(
     let png = mobile::screenshot(platform, &id)
         .await
         .map_err(qa_error_to_db_error)?;
+    ctx.realtime.publish_event(
+        0,
+        "qa.mobile.activity",
+        None,
+        None,
+        json!({
+            "platform": platform.name(),
+            "deviceId": id,
+            "action": "screenshot",
+        }),
+    );
     Ok(build_qa_mobile_screenshot_output(
         platform.name(),
         &id,
@@ -1159,6 +1170,17 @@ async fn execute_qa_mobile_boot(
     mobile::boot(platform, &id)
         .await
         .map_err(qa_error_to_db_error)?;
+    ctx.realtime.publish_event(
+        0,
+        "qa.mobile.activity",
+        None,
+        None,
+        json!({
+            "platform": platform.name(),
+            "deviceId": id,
+            "action": "boot",
+        }),
+    );
     Ok(json!({
         "status": "executed",
         "ok": true,

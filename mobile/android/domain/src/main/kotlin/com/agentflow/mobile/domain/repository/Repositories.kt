@@ -126,6 +126,14 @@ interface BotChatRepository {
         selection: ChatModelOption? = null,
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
     ): Result<BotChatSendResult> = sendMessage(botId, prompt, conversationId, selection)
+    suspend fun sendMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String? = null,
+        selection: ChatModelOption? = null,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        deepDrill: Boolean?,
+    ): Result<BotChatSendResult> = sendMessage(botId, prompt, conversationId, selection, attachments)
     suspend fun loadMcpInstalls(): Result<List<com.agentflow.mobile.core.model.McpInstallSummary>> = Result.success(emptyList())
     suspend fun toggleBotMcpInstall(
         installId: String,
@@ -371,6 +379,15 @@ interface RoomRepository {
     } else {
         sendMessage(roomId, content, turnSeq, attachments)
     }
+    suspend fun sendMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int? = null,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        sendMode: RoomSendMode? = null,
+        resume: Boolean = false,
+        deepDrill: Boolean?,
+    ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq, attachments, sendMode, resume)
     suspend fun stopRoom(
         roomId: String,
         reason: String? = null,

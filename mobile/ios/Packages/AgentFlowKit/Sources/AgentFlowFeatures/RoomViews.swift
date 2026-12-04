@@ -2,6 +2,37 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+private struct RecommendedRoomPresetItem: Identifiable {
+    let id: String
+    let title: String
+    let mode: RoomMode
+}
+
+private let recommendedRoomPresets: [RecommendedRoomPresetItem] = [
+    RecommendedRoomPresetItem(id: "idea-to-mvp", title: "아이템 발굴 → PRD → 심플 앱/웹 빌드", mode: .pipeline),
+    RecommendedRoomPresetItem(id: "prd-review", title: "아이디어 → PRD → 구현 리뷰 파이프라인", mode: .pipeline),
+    RecommendedRoomPresetItem(id: "new-biz", title: "신사업·기능 검증 파이프라인", mode: .pipeline),
+    RecommendedRoomPresetItem(id: "launch-gonogo", title: "런칭 전 최종 점검실 (Go / No-Go)", mode: .standup),
+]
+
+private func isRoomEligibleBot(_ bot: BotSummary) -> Bool {
+    let slug = bot.slug.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let role = bot.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let isScheduleOnly = ["scheduler", "schedule", "cron"].contains(slug)
+        || slug.hasPrefix("schedule-")
+        || slug.hasPrefix("scheduler-")
+        || slug.hasPrefix("routine-")
+        || slug.hasPrefix("cron-")
+        || slug.hasPrefix("daily-watch")
+        || slug.hasPrefix("repo-watch")
+        || slug.hasPrefix("competitor-watch")
+        || ["schedule_only", "routine_only"].contains(role)
+        || role.contains("스케줄 전용")
+        || role.contains("예약 실행 전용")
+        || role.contains("자동 감시 전용")
+    return !isScheduleOnly
+}
+
 /// Modal sheet for creating a multi-bot group room with at least two selected bots.
 public struct CreateRoomSheetView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -22,7 +53,7 @@ public struct CreateRoomSheetView: View {
         errorMessage: String?,
         onCreate: @escaping (String, String, [String], String?) -> Void
     ) {
-        self.bots = bots
+        self.bots = bots.filter(isRoomEligibleBot)
         self.isCreating = isCreating
         self.errorMessage = errorMessage
         self.onCreate = onCreate
@@ -41,6 +72,24 @@ public struct CreateRoomSheetView: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     if let errorMessage {
                         RefusalNoticeBanner(title: "그룹 대화를 만들지 못했습니다", detail: errorMessage)
+                    }
+
+                    SectionHeading(text: "추천 그룹")
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: AgentFlowSpace.u2) {
+                            ForEach(recommendedRoomPresets) { preset in
+                                FilterChip(
+                                    title: preset.title,
+                                    isSelected: name.trimmingCharacters(in: .whitespacesAndNewlines) == preset.title
+                                ) {
+                                    name = preset.title
+                                    selectedMode = preset.mode
+                                    if selectedBotIds.count < 2 {
+                                        selectedBotIds = Array(bots.prefix(4).map(\.id))
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     SectionHeading(text: "그룹 이름")
@@ -1079,9 +1128,17 @@ public struct RoomDetailView: View {
                 .padding(.top, AgentFlowSpace.u2)
             }
 
-            if !suggestionList.isEmpty && canCompose {
+            if canCompose {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
+                        FilterChip(
+                            title: store.state.deepDrill ? "딥 드릴 ON" : "딥 드릴",
+                            isSelected: store.state.deepDrill
+                        ) {
+                            store.send(.toggleDeepDrill)
+                        }
+                        .accessibilityIdentifier("room-deep-drill-toggle")
+
                         ForEach(suggestionList) { candidate in
                             Button {
                                 store.send(.insertMention(token: candidate.insertToken))

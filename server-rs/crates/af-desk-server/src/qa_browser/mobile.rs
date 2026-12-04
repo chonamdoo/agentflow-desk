@@ -1472,6 +1472,55 @@ async fn boot_android_avd(avd: &str) -> QaResult<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum ShutdownTarget<'a> {
+    AndroidEmulator(&'a str),
+    IosSimulator(&'a str),
+}
+
+pub(crate) async fn shutdown(platform: Platform, id: &str) -> QaResult<()> {
+    match parse_shutdown_target(platform, id)? {
+        ShutdownTarget::AndroidEmulator(serial) => shutdown_android_emulator(serial).await,
+        ShutdownTarget::IosSimulator(udid) => shutdown_ios_simulator(udid).await,
+    }
+}
+
+fn parse_shutdown_target(platform: Platform, id: &str) -> QaResult<ShutdownTarget<'_>> {
+    match platform {
+        Platform::Android => {
+            check_id(Platform::Android, id)?;
+            if !id.starts_with("emulator-") {
+                return Err(QaError::invalid("Only Android emulators can be shut down"));
+            }
+            Ok(ShutdownTarget::AndroidEmulator(id))
+        }
+        Platform::Ios => {
+            check_id(Platform::Ios, id)?;
+            Ok(ShutdownTarget::IosSimulator(id))
+        }
+    }
+}
+
+async fn shutdown_ios_simulator(udid: &str) -> QaResult<()> {
+    let output = tool_output("xcrun", &["simctl", "shutdown", udid]).await?;
+    if output.status.success()
+        || String::from_utf8_lossy(&output.stderr)
+            .contains("Unable to shutdown device in current state: Shutdown")
+    {
+        return Ok(());
+    }
+    Err(QaError::browser("Could not shut down iOS simulator"))
+}
+
+async fn shutdown_android_emulator(serial: &str) -> QaResult<()> {
+    let output = tool_output("adb", &["-s", serial, "emu", "kill"]).await?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() || stderr.contains("not found") || stderr.contains("offline") {
+        return Ok(());
+    }
+    Err(QaError::browser("Could not shut down Android emulator"))
+}
+
 pub(crate) fn check_id(platform: Platform, id: &str) -> QaResult<()> {
     if platform == Platform::Android && id.starts_with("avd:") {
         return Err(QaError::unavailable(

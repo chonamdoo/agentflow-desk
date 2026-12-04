@@ -11,6 +11,7 @@ public struct RoomDetailState: Sendable, Equatable {
     public var isStopping: Bool
     public var isUpdatingMembers: Bool
     public var selectedSendMode: RoomSendMode
+    public var deepDrill: Bool
     public var committingCardIds: Set<String>
     public var pendingBotHandoff: RoomBotHandoff?
     public var pendingCommitHandoff: RoomCardCommitExecution?
@@ -36,6 +37,7 @@ public struct RoomDetailState: Sendable, Equatable {
         isStopping: Bool = false,
         isUpdatingMembers: Bool = false,
         selectedSendMode: RoomSendMode = .steer,
+        deepDrill: Bool = false,
         committingCardIds: Set<String> = [],
         pendingBotHandoff: RoomBotHandoff? = nil,
         pendingCommitHandoff: RoomCardCommitExecution? = nil,
@@ -58,6 +60,7 @@ public struct RoomDetailState: Sendable, Equatable {
         self.isStopping = isStopping
         self.isUpdatingMembers = isUpdatingMembers
         self.selectedSendMode = selectedSendMode
+        self.deepDrill = deepDrill
         self.committingCardIds = committingCardIds
         self.pendingBotHandoff = pendingBotHandoff
         self.pendingCommitHandoff = pendingCommitHandoff
@@ -95,6 +98,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case reportAttachmentError(String)
     case insertMention(token: String)
     case selectSendMode(RoomSendMode)
+    case toggleDeepDrill
     case sendMessage(candidates: [RoomMentionParser.MentionCandidate], now: Date)
     case resumeRoom(prompt: String?, now: Date)
     case messageSent(RoomSummary)
@@ -133,7 +137,8 @@ public enum RoomDetailEffect: Sendable, Equatable {
         targetBotId: String?,
         attachments: [ChatAttachmentDraft] = [],
         sendMode: RoomSendMode? = nil,
-        resume: Bool = false
+        resume: Bool = false,
+        deepDrill: Bool? = nil
     )
     case postStop(roomId: String)
     case postStopBot(roomId: String, botId: String)
@@ -173,12 +178,14 @@ public struct RoomDetailReducer: MviReducer {
                 next.awaitingReplySince = nil
             }
             next.isLoading = true
+            next.deepDrill = false
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
 
         case .refresh:
             guard let roomId = next.roomId else { return ReduceResult(state: next) }
             next.isLoading = true
+            next.deepDrill = false
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
 
@@ -227,6 +234,10 @@ public struct RoomDetailReducer: MviReducer {
             next.selectedSendMode = mode
             return ReduceResult(state: next)
 
+        case .toggleDeepDrill:
+            next.deepDrill.toggle()
+            return ReduceResult(state: next)
+
         case .sendMessage(let candidates, let now):
             guard let roomId = next.roomId, !next.isSending else {
                 return ReduceResult(state: next)
@@ -258,7 +269,8 @@ public struct RoomDetailReducer: MviReducer {
                         targetBotId: targetBotId,
                         attachments: pendingAttachments,
                         sendMode: activeSendMode,
-                        resume: false
+                        resume: false,
+                        deepDrill: next.deepDrill ? true : nil
                     )
                 ]
             )

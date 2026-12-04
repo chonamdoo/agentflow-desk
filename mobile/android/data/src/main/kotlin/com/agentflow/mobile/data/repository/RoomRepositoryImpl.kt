@@ -172,6 +172,16 @@ class RoomRepositoryImpl @Inject constructor(
         attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
         sendMode: RoomSendMode?,
         resume: Boolean,
+    ): Result<RoomSendResult> = sendMessage(roomId, content, turnSeq, attachments, sendMode, resume, null)
+
+    override suspend fun sendMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+        sendMode: RoomSendMode?,
+        resume: Boolean,
+        deepDrill: Boolean?,
     ): Result<RoomSendResult> = runCatching {
         requireMutableScope()
         val cleanContent = content.trim()
@@ -193,6 +203,7 @@ class RoomRepositoryImpl @Inject constructor(
                 attachments = uploadAttachments,
                 sendMode = sendMode?.wire,
                 resume = if (resume) true else null,
+                deepDrill = deepDrill,
             ),
         )
         if (response.code() == 401) throw UnauthorizedSessionException()

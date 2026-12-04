@@ -144,6 +144,7 @@ import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.core.designsystem.components.FilterPill
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.viewmodel.EvidenceViewModel
 import kotlinx.collections.immutable.ImmutableList
@@ -446,6 +447,7 @@ fun BotThreadScreen(
     onRemoveChatAttachment: (String) -> Unit = {},
     onChatAttachmentError: (String) -> Unit = {},
     onSendChatMessage: () -> Unit = {},
+    onToggleDeepDrill: () -> Unit = {},
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
     canToggleMcp: Boolean = false,
@@ -661,6 +663,7 @@ fun BotThreadScreen(
                 onAddAttachment = onAddChatAttachment,
                 onRemoveAttachment = onRemoveChatAttachment,
                 onAttachmentError = onChatAttachmentError,
+                onToggleDeepDrill = onToggleDeepDrill,
                 onSend = onSendChatMessage,
             )
         }
@@ -1765,6 +1768,7 @@ private fun BotChatComposerSlot(
     onAddAttachment: (com.agentflow.mobile.core.model.ChatAttachmentDraft) -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onAttachmentError: (String) -> Unit,
+    onToggleDeepDrill: () -> Unit = {},
     onSend: () -> Unit,
 ) {
     val composer by composerStateFlow.collectAsStateWithLifecycle()
@@ -1774,7 +1778,21 @@ private fun BotChatComposerSlot(
         onAttachmentReady = onAddAttachment,
         onError = onAttachmentError,
     )
-    UnifiedChatComposer(
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FilterPill(
+                label = if (composer.deepDrill) "딥 드릴 ON" else "딥 드릴",
+                selected = composer.deepDrill,
+                onClick = onToggleDeepDrill,
+            )
+        }
+        UnifiedChatComposer(
         value = composer.input,
         placeholder = placeholder,
         canSend = canSend,
@@ -1795,12 +1813,13 @@ private fun BotChatComposerSlot(
         onSelectModel = onSelectModel,
         attachments = composer.attachments,
         onRemoveAttachment = onRemoveAttachment,
-        errorBanner = composer.errorMessage?.let { error ->
-            {
-                NoticeBox("메시지를 보내지 못했습니다", error, tone = NoticeTone.DANGER)
-            }
-        },
-    )
+            errorBanner = composer.errorMessage?.let { error ->
+                {
+                    NoticeBox("메시지를 보내지 못했습니다", error, tone = NoticeTone.DANGER)
+                }
+            },
+        )
+    }
     if (showAttachmentSheet) {
         com.agentflow.mobile.ui.components.ChatAttachmentSheet(
             onDismiss = { showAttachmentSheet = false },

@@ -110,6 +110,25 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    pub(crate) fn publish_qa_mobile_activity(
+        &self,
+        platform: Option<&str>,
+        device_id: Option<&str>,
+        action: &str,
+    ) {
+        self.batch4_state.publish_event(
+            0,
+            "qa.mobile.activity",
+            None,
+            None,
+            serde_json::json!({
+                "platform": platform,
+                "deviceId": device_id,
+                "action": action,
+            }),
+        );
+    }
+
     pub async fn from_config(
         config: Config,
         bound_port: u16,
@@ -2702,6 +2721,17 @@ async fn dispatch_authenticated(
         )
         .await
     {
+        if resp.status().is_success()
+            && parts.method == Method::POST
+            && let Some(rest) = decoded_path.strip_prefix("/api/qa/mobile/devices/")
+        {
+            let segs: Vec<&str> = rest.split('/').collect();
+            if segs.len() >= 3
+                && matches!(segs[2], "boot" | "launch" | "input" | "element-action")
+            {
+                state.publish_qa_mobile_activity(Some(segs[0]), Some(segs[1]), segs[2]);
+            }
+        }
         return Ok(finalize_local_response(
             attach_cookie(resp, set_cookie),
             parts.method == Method::HEAD,

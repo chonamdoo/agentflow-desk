@@ -242,14 +242,15 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("Diff를 불러오지 못했습니다: \(error.localizedDescription)"))
                     }
-                case .dispatchPrompt(let botId, let prompt, let conversationId, let model, let attachments):
+                case .dispatchPrompt(let botId, let prompt, let conversationId, let model, let attachments, let deepDrill):
                     do {
                         let result = try await botRepo.sendBotChatMessage(
                             botId: botId,
                             prompt: prompt,
                             conversationId: conversationId,
                             model: model,
-                            attachments: attachments
+                            attachments: attachments,
+                            deepDrill: deepDrill
                         )
                         dispatch(.promptAccepted(botId: botId, result: result))
                     } catch {
@@ -435,7 +436,7 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error)))
                     }
-                case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume):
+                case .postMessage(let roomId, let content, let turnSeq, let targetBotId, let attachments, let sendMode, let resume, let deepDrill):
                     do {
                         let room = try await botRepo.sendRoomMessage(
                             roomId: roomId,
@@ -444,7 +445,8 @@ public final class AppStores {
                             targetBotId: targetBotId,
                             attachments: attachments,
                             sendMode: sendMode,
-                            resume: resume
+                            resume: resume,
+                            deepDrill: deepDrill
                         )
                         dispatch(.messageSent(room))
                         await MainActor.run { botsStore.send(.roomUpserted(room)) }

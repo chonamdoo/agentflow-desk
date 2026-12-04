@@ -228,6 +228,15 @@ pub struct QaMobileBootResponse {
     pub booting: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QaMobileShutdownResponse {
+    pub ok: bool,
+    pub platform: Option<QaPlatform>,
+    pub device_id: String,
+    pub shutdown: bool,
+}
+
 impl DeskClient {
     pub async fn list_qa_browser_sessions(&self) -> Result<QaBrowserSessionsResponse, DeskError> {
         self.get_json(SESSIONS).await
@@ -332,6 +341,20 @@ impl DeskClient {
         device_id: &str,
     ) -> Result<QaMobileBootResponse, DeskError> {
         let url = self.mobile_url(platform, device_id, "boot")?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn shutdown_mobile_device(
+        &self,
+        platform: QaPlatform,
+        device_id: &str,
+    ) -> Result<QaMobileShutdownResponse, DeskError> {
+        let url = self.mobile_url(platform, device_id, "shutdown")?;
         let response = self
             .authorized_request(Method::POST, url)?
             .send()

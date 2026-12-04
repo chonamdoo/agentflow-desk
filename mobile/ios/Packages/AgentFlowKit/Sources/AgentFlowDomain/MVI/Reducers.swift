@@ -315,7 +315,7 @@ public enum BotsIntent: Sendable, Equatable {
     case botDetailLoaded(botId: String, detail: BotDetailSnapshot)
     case deliverablesLoaded([DeliverableReceipt])
     case diffLoaded([DiffFile])
-    case sendPrompt(botId: String, prompt: String, model: ComposerModel? = nil, attachments: [ChatAttachmentDraft] = [])
+    case sendPrompt(botId: String, prompt: String, model: ComposerModel? = nil, attachments: [ChatAttachmentDraft] = [], deepDrill: Bool? = nil)
     case promptQueued(botId: String, runId: String?)
     case promptAccepted(botId: String, result: BotChatSendResult)
     case promptFailed(botId: String, message: String)
@@ -398,7 +398,8 @@ public enum BotsEffect: Sendable, Equatable {
         prompt: String,
         conversationId: String? = nil,
         model: ComposerModel? = nil,
-        attachments: [ChatAttachmentDraft] = []
+        attachments: [ChatAttachmentDraft] = [],
+        deepDrill: Bool? = nil
     )
     case submitGenUi(botId: String, blockId: String, values: [String: String])
     case fetchMcpInstalls
@@ -498,7 +499,7 @@ public struct BotsReducer: MviReducer {
             next.diffFiles = files
             return ReduceResult(state: next)
 
-        case .sendPrompt(let botId, let prompt, let model, let attachments):
+        case .sendPrompt(let botId, let prompt, let model, let attachments, let deepDrill):
             let cleaned = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard (!cleaned.isEmpty || !attachments.isEmpty), next.sendingPromptBotIds.insert(botId).inserted else { return ReduceResult(state: next) }
             next.promptErrors[botId] = nil
@@ -511,7 +512,8 @@ public struct BotsReducer: MviReducer {
                         prompt: cleaned,
                         conversationId: activeConv,
                         model: model,
-                        attachments: attachments
+                        attachments: attachments,
+                        deepDrill: deepDrill
                     )
                 ]
             )

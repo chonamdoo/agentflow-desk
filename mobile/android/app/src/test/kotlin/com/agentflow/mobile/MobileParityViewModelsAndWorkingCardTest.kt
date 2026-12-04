@@ -369,6 +369,7 @@ class MobileParityViewModelsAndWorkingCardTest {
                 conversationId: String?,
                 selection: ChatModelOption?,
                 attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+                deepDrill: Boolean?,
             ): Result<BotChatSendResult> = Result.success(
                 BotChatSendResult(
                     conversationId = "conv-b",

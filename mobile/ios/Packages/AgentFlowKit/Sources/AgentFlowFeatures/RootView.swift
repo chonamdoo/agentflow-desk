@@ -408,7 +408,7 @@ public struct RootView: View {
                 onRefreshMessages: {
                     stores.bots.send(.loadBotMessages(botId: botId))
                 },
-                onSendPrompt: { stores.bots.send(.sendPrompt(botId: botId, prompt: $0, model: $1, attachments: $2)) },
+                onSendPrompt: { stores.bots.send(.sendPrompt(botId: botId, prompt: $0, model: $1, attachments: $2, deepDrill: $3)) },
                 onSubmitForm: { blockId, values in stores.bots.send(.submitGenUi(botId: botId, blockId: blockId, values: values)) },
                 onOpenApproval: { router.push(.approval(approvalId: $0)) },
                 onOpenApprovals: {

@@ -16,6 +16,77 @@ pub const PIPELINE_MAX_HOPS: i64 = 6;
 /// Maximum visits per bot allowed in a single room execution chain.
 pub const MAX_VISITS_PER_BOT: i64 = 2;
 
+pub fn is_schedule_only_bot_fields(
+    slug: &str,
+    kind: &str,
+    role: &str,
+    origin_template_id: Option<&str>,
+) -> bool {
+    let s = slug.trim().to_ascii_lowercase();
+    let k = kind.trim().to_ascii_lowercase();
+    let r = role.trim().to_ascii_lowercase();
+    let t = origin_template_id
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "schedule" | "scheduler" | "routine" | "automation" | "watch"
+    ) || matches!(s.as_str(), "scheduler" | "schedule" | "cron")
+        || s.starts_with("schedule-")
+        || s.starts_with("scheduler-")
+        || s.starts_with("routine-")
+        || s.starts_with("cron-")
+        || s.starts_with("daily-watch")
+        || s.starts_with("repo-watch")
+        || s.starts_with("competitor-watch")
+        || t.starts_with("schedule")
+        || t.starts_with("routine")
+        || t.starts_with("daily-watch")
+        || t.starts_with("repo-watch")
+        || matches!(r.as_str(), "schedule_only" | "routine_only")
+        || r.contains("스케줄 전용")
+        || r.contains("예약 실행 전용")
+        || r.contains("자동 감시 전용")
+}
+
+pub fn is_room_eligible_bot_fields(
+    slug: &str,
+    kind: &str,
+    role: &str,
+    state: &str,
+    origin_template_id: Option<&str>,
+) -> bool {
+    !matches!(state.trim(), "archived" | "estopped")
+        && !is_schedule_only_bot_fields(slug, kind, role, origin_template_id)
+}
+
+fn validate_room_members_tx(tx: &Connection, members: &[String]) -> Result<(), DbError> {
+    for bot_id in members {
+        let row: Option<(String, String, String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT slug, kind, role, state, origin_template_id FROM bots WHERE bot_id = ?1 LIMIT 1",
+                [bot_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        if let Some((slug, kind, role, state, origin_template_id)) = row
+            && !is_room_eligible_bot_fields(&slug, &kind, &role, &state, origin_template_id.as_deref())
+        {
+            let reason = if matches!(state.trim(), "archived" | "estopped") {
+                format!("Bot {bot_id} ({slug}) cannot join a group room while {state}")
+            } else {
+                format!("Schedule-only bot {bot_id} ({slug}) cannot be invited to a group room")
+            };
+            return Err(DbError::InvalidInput {
+                code: "room_member_not_eligible",
+                message: reason,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Structured metadata persisted alongside a room message row.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1381,6 +1452,7 @@ impl DeskDb {
                     ],
                 )?;
                 if raw_members.is_some() {
+                    validate_room_members_tx(tx, &members)?;
                     tx.execute("DELETE FROM p4_room_members WHERE room_id = ?1", [&room_id])?;
                     for (ordinal, bot_id) in members.iter().enumerate() {
                         tx.execute(
@@ -1497,6 +1569,7 @@ impl DeskDb {
 
                 let mut next_turn_owner = room.turn_owner.clone();
                 if let Some(ref members) = updated_members {
+                    validate_room_members_tx(tx, members)?;
                     tx.execute("DELETE FROM p4_room_members WHERE room_id = ?1", [room_id])?;
                     for (ordinal, bot_id) in members.iter().enumerate() {
                         tx.execute(
@@ -3745,5 +3818,60 @@ mod tests {
             .get_p4_room_owner_card("room-cards-1", &expired_id)
             .expect("reload expired card");
         assert_eq!(reloaded["status"], "expired");
+    }
+
+    #[test]
+    fn schedule_only_and_estopped_bots_are_rejected_from_group_rooms() {
+        let db = test_db();
+        let regular_bot = db
+            .create_bot(&json!({
+                "slug": "pm-bot",
+                "displayName": "PM 봇",
+                "role": "프로덕트 기획",
+            }))
+            .expect("create regular bot");
+        let schedule_bot = db
+            .create_bot(&json!({
+                "slug": "daily-watch-competitors",
+                "displayName": "경쟁 레포 감시",
+                "kind": "schedule",
+                "role": "스케줄 전용",
+            }))
+            .expect("create schedule bot");
+        assert_eq!(regular_bot["roomEligible"], true);
+        assert_eq!(schedule_bot["roomEligible"], false);
+
+        let rejected = db.create_or_upsert_p4_room(&json!({
+            "name": "Invalid Room",
+            "memberBotIds": [regular_bot["botId"], schedule_bot["botId"]],
+        }));
+        assert!(matches!(
+            rejected,
+            Err(DbError::InvalidInput {
+                code: "room_member_not_eligible",
+                ..
+            })
+        ));
+
+        let created = db
+            .create_or_upsert_p4_room(&json!({
+                "name": "Valid Room",
+                "memberBotIds": [regular_bot["botId"]],
+            }))
+            .expect("regular bot room succeeds");
+        let room_id = created["roomId"].as_str().expect("room id");
+        let update_rejected = db.update_p4_room(
+            room_id,
+            &json!({
+                "memberBotIds": [regular_bot["botId"], schedule_bot["botId"]],
+            }),
+        );
+        assert!(matches!(
+            update_rejected,
+            Err(DbError::InvalidInput {
+                code: "room_member_not_eligible",
+                ..
+            })
+        ));
     }
 }

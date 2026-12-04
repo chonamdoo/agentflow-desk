@@ -87,6 +87,8 @@ pub struct ProviderToggleRow {
     pub model_count: usize,
     pub is_disabled: bool,
     pub can_toggle: bool,
+    pub needs_login: bool,
+    pub reauth_account_id: Option<String>,
 }
 
 pub fn is_provider_in_disabled_list(
@@ -151,6 +153,7 @@ pub struct ProviderAccountsViewState {
     pub probing_account_id: Option<String>,
     pub login_command: Option<AccountLoginCommandResponse>,
     pub login_command_notice: Option<String>,
+    pub auth_expired_providers: std::collections::HashSet<String>,
 }
 
 impl Default for ProviderAccountsViewState {
@@ -172,6 +175,7 @@ impl Default for ProviderAccountsViewState {
             probing_account_id: None,
             login_command: None,
             login_command_notice: None,
+            auth_expired_providers: std::collections::HashSet::new(),
         }
     }
 }
@@ -257,6 +261,50 @@ impl ProviderAccountsViewState {
         is_provider_in_disabled_list(&self.registry, provider_id, &self.disabled_providers)
     }
 
+    pub fn mark_provider_auth_expired(&mut self, provider_id: &str) {
+        let norm = self.registry.normalize_or_raw(provider_id);
+        if !norm.is_empty() {
+            self.auth_expired_providers.insert(norm);
+        }
+    }
+
+    pub fn clear_provider_auth_expired(&mut self, provider_id: &str) {
+        let norm = self.registry.normalize_or_raw(provider_id);
+        if !norm.is_empty() {
+            self.auth_expired_providers.remove(&norm);
+        }
+    }
+
+    fn provider_reauth_state(&self, provider_id: &str) -> (bool, Option<String>) {
+        let norm = self.registry.normalize_or_raw(provider_id);
+        let matching: Vec<&ProviderAccountWithStatus> = self
+            .accounts
+            .iter()
+            .filter(|a| self.registry.normalize_or_raw(&a.account.provider_kind) == norm)
+            .collect();
+        let runtime_expired = self.auth_expired_providers.contains(&norm);
+        if matching.is_empty() {
+            return (runtime_expired, None);
+        }
+        let has_ready = !runtime_expired
+            && matching
+                .iter()
+                .any(|a| a.status.auth_state == AccountAuthState::Ready);
+        if has_ready {
+            return (false, None);
+        }
+        let reauth_target = matching
+            .iter()
+            .find(|a| a.status.auth_state == AccountAuthState::NeedsLogin)
+            .or_else(|| matching.first())
+            .map(|a| a.account.id.clone());
+        let needs = runtime_expired
+            || matching
+                .iter()
+                .any(|a| a.status.auth_state == AccountAuthState::NeedsLogin);
+        (needs, reauth_target)
+    }
+
     pub fn provider_toggle_rows(&self) -> Vec<ProviderToggleRow> {
         let mut rows: Vec<ProviderToggleRow> = Vec::new();
         for desc in self.registry.descriptors() {
@@ -271,12 +319,15 @@ impl ProviderAccountsViewState {
             } else {
                 desc.display_name.clone()
             };
+            let (needs_login, reauth_account_id) = self.provider_reauth_state(&desc.id);
             rows.push(ProviderToggleRow {
                 id: desc.id.clone(),
                 display_name,
                 model_count,
                 is_disabled: self.is_provider_disabled(&desc.id),
                 can_toggle: true,
+                needs_login,
+                reauth_account_id,
             });
         }
         for p in &self.installed_providers {
@@ -287,12 +338,15 @@ impl ProviderAccountsViewState {
                 } else {
                     p.display_name.clone()
                 };
+                let (needs_login, reauth_account_id) = self.provider_reauth_state(&norm);
                 rows.push(ProviderToggleRow {
                     id: norm.clone(),
                     display_name,
                     model_count: p.models.len(),
                     is_disabled: self.is_provider_disabled(&norm),
                     can_toggle: self.registry.resolve(&norm).is_some(),
+                    needs_login,
+                    reauth_account_id,
                 });
             }
         }
@@ -305,6 +359,8 @@ impl ProviderAccountsViewState {
                     model_count: 0,
                     is_disabled: true,
                     can_toggle: self.registry.resolve(&norm).is_some(),
+                    needs_login: false,
+                    reauth_account_id: None,
                 });
             }
         }
@@ -1867,10 +1923,28 @@ fn render_provider_accounts_settings_observed_internal(
                     )
                     .child(if item.is_disabled {
                         status_pill(palette, "○", "꺼짐", StatusTone::Idle)
+                    } else if item.needs_login {
+                        status_pill(palette, "●", "재로그인 필요", StatusTone::Needs)
                     } else {
                         status_pill(palette, "●", "사용 가능", StatusTone::Done)
                     }),
             );
+        if !item.is_disabled && item.needs_login {
+            let cb = on_action.clone();
+            let account_id = item.reauth_account_id.clone();
+            row = row.child(small_btn(
+                palette,
+                ("provider-relogin-btn", idx),
+                "다시 로그인",
+                move || {
+                    if let Some(ref acct_id) = account_id {
+                        cb(ProviderSettingsAction::ShowLoginCommand(acct_id.clone()));
+                    } else {
+                        cb(ProviderSettingsAction::OpenSetup);
+                    }
+                },
+            ));
+        }
         if item.can_toggle {
             let cb = on_action.clone();
             let pid = item.id.clone();
@@ -2930,5 +3004,38 @@ mod tests {
             .next()
             .unwrap_or("");
         assert!(!prod_source.contains("AI 제공자"));
+    }
+
+    #[test]
+    fn provider_toggle_rows_surface_needs_login_and_reauth_target_on_oauth_expiry() {
+        let mut state = ProviderAccountsViewState {
+            registry: test_registry(),
+            accounts: vec![
+                mk_acct("a-claude", "claude", "Claude", AccountAuthState::NeedsLogin, true),
+                mk_acct("a-codex", "codex", "Codex", AccountAuthState::Ready, true),
+            ],
+            ..Default::default()
+        };
+        let rows = state.provider_toggle_rows();
+        let claude = rows.iter().find(|r| r.id == "claude").expect("claude row");
+        assert!(claude.needs_login);
+        assert_eq!(claude.reauth_account_id.as_deref(), Some("a-claude"));
+        let codex = rows.iter().find(|r| r.id == "codex").expect("codex row");
+        assert!(!codex.needs_login);
+
+        state.mark_provider_auth_expired("codex");
+        let rows_expired = state.provider_toggle_rows();
+        let codex_expired = rows_expired
+            .iter()
+            .find(|r| r.id == "codex")
+            .expect("codex expired row");
+        assert!(codex_expired.needs_login);
+        state.clear_provider_auth_expired("codex");
+        let rows_recovered = state.provider_toggle_rows();
+        let codex_ok = rows_recovered
+            .iter()
+            .find(|r| r.id == "codex")
+            .expect("codex recovered row");
+        assert!(!codex_ok.needs_login);
     }
 }

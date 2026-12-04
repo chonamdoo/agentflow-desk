@@ -617,6 +617,7 @@ fun AgentFlowAppShell(
                         onInsertMention = roomThreadViewModel::insertMention,
                         onSendMessage = { roomThreadViewModel.sendMessage() },
                         onSelectSendMode = roomThreadViewModel::selectSendMode,
+                        onToggleDeepDrill = roomThreadViewModel::toggleDeepDrill,
                         onResumeRoom = roomThreadViewModel::resumeRoom,
                         onCommitOwnerCard = { card, actionKind, optionId, params ->
                             roomThreadViewModel.commitOwnerCard(card, actionKind, optionId, params)
@@ -894,6 +895,7 @@ fun AgentFlowAppShell(
                         onRemoveChatAttachment = botLiveViewModel::removeChatAttachment,
                         onChatAttachmentError = botLiveViewModel::reportChatAttachmentError,
                         onSendChatMessage = onSendChatMessage,
+                        onToggleDeepDrill = botLiveViewModel::toggleDeepDrill,
                         onLoadModels = botLiveViewModel::loadChatModels,
                         onSelectModel = botLiveViewModel::selectChatModel,
                         canToggleMcp = canToggleMcp,

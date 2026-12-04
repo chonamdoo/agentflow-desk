@@ -146,6 +146,11 @@ class RoomThreadViewModel @Inject constructor(
         }
     }
 
+    fun toggleDeepDrill() {
+        val current = mutableState.value
+        mutableState.value = current.copy(deepDrill = !current.deepDrill)
+    }
+
     fun sendMessage(
         sendModeOverride: RoomSendMode? = null,
         resume: Boolean = false,
@@ -175,6 +180,7 @@ class RoomThreadViewModel @Inject constructor(
                 attachments = sentAttachments,
                 sendMode = effectiveSendMode,
                 resume = resume,
+                deepDrill = current.deepDrill.takeIf { it },
             )
                 .onSuccess { result ->
                     mutableState.value = RoomThreadReducer.sendSucceeded(

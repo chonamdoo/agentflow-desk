@@ -19,18 +19,18 @@ use super::browser_field::{BrowserField, FieldSubmitted};
 use super::browser_frame::{BrowserFrame, map_canvas_point_to_viewport};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, primary_action_style, radius,
-    status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors,
+    primary_action_style, radius, status_pill, type_scale,
 };
 use crate::ui_components::render_block_scroll_viewport;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(700);
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(6);
 const PRESETS: [(QaBrowserPreset, &str); 4] = [
-    (QaBrowserPreset::Desktop, "데스크톱 1280×800"),
-    (QaBrowserPreset::Iphone, "iPhone 393×852"),
-    (QaBrowserPreset::Android, "Android 360×800"),
-    (QaBrowserPreset::Tablet, "태블릿 768×1024"),
+    (QaBrowserPreset::Desktop, "데스크톱"),
+    (QaBrowserPreset::Iphone, "iPhone"),
+    (QaBrowserPreset::Android, "Android"),
+    (QaBrowserPreset::Tablet, "태블릿"),
 ];
 
 pub type BrowserRequestHandler = Arc<dyn Fn(u64, BrowserCommand) + Send + Sync>;
@@ -60,12 +60,14 @@ pub struct QaBrowserPanel {
     last_discovery: Option<Instant>,
     pending_action: Option<(u64, PendingEdit)>,
     pending_open_url: Option<String>,
+    pending_mobile_target: Option<(Option<String>, Option<String>)>,
     pending_frame: Option<(u64, u64)>,
     preview_generation: u64,
     available: Option<bool>,
     pub sessions: Vec<QaBrowserSessionSummary>,
     pub devices: Vec<QaMobileDevice>,
     device: Option<QaMobileDevice>,
+    prefer_web_mode: bool,
     preset: QaBrowserPreset,
     pub session: Option<QaBrowserSessionSummary>,
     frame: Option<BrowserFrame>,
@@ -118,12 +120,14 @@ impl QaBrowserPanel {
             last_discovery: None,
             pending_action: None,
             pending_open_url: None,
+            pending_mobile_target: None,
             pending_frame: None,
             preview_generation: 0,
             available: None,
             sessions: Vec::new(),
             devices: Vec::new(),
             device: None,
+            prefer_web_mode: false,
             preset: QaBrowserPreset::default(),
             session: None,
             frame: None,
@@ -302,6 +306,25 @@ impl QaBrowserPanel {
                         self.select_device(None, cx);
                     }
                 }
+                if let Some((target_platform, target_id)) = self.pending_mobile_target.clone() {
+                    if let Some(matched) = pick_running_mobile_device(
+                        &self.devices,
+                        target_platform.as_deref(),
+                        target_id.as_deref(),
+                    ) {
+                        self.pending_mobile_target = None;
+                        self.select_device(Some(matched), cx);
+                        self.poll_frame();
+                    }
+                } else if !self.prefer_web_mode
+                    && self.device.is_none()
+                    && self.session.is_none()
+                    && self.pending_open_url.is_none()
+                    && let Some(running) = pick_running_mobile_device(&self.devices, None, None)
+                {
+                    self.select_device(Some(running), cx);
+                    self.poll_frame();
+                }
                 self.devices_error = None;
             }
             Err(error) => self.mark_devices_unavailable(error),
@@ -338,6 +361,17 @@ impl QaBrowserPanel {
             Ok(BrowserUpdate::Assertion(assertion)) => self.assertion = Some(assertion),
             Ok(BrowserUpdate::DeviceInputAccepted) => {}
             Ok(BrowserUpdate::DeviceBootRequested) => {
+                self.last_discovery = None;
+                self.pending_discovery = None;
+                self.discover();
+            }
+            Ok(BrowserUpdate::DeviceShutdownRequested(platform, device_id)) => {
+                if self.device.as_ref().is_some_and(|current| {
+                    current.platform == platform && current.device_id == device_id
+                }) {
+                    self.prefer_web_mode = true;
+                    self.select_device(None, cx);
+                }
                 self.last_discovery = None;
                 self.pending_discovery = None;
                 self.discover();
@@ -574,6 +608,7 @@ impl QaBrowserPanel {
         if self.pending_action.is_some() {
             return;
         }
+        self.prefer_web_mode = true;
         self.select_device(None, cx);
         if let Some(action) = change_preset(&mut self.preset, self.session.is_some(), preset) {
             self.send_web(action, PendingEdit::None, cx);
@@ -581,7 +616,31 @@ impl QaBrowserPanel {
         cx.notify();
     }
 
+    pub fn focus_mobile_device(
+        &mut self,
+        platform: Option<String>,
+        device_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.prefer_web_mode = false;
+        self.pending_open_url = None;
+        if let Some(matched) =
+            pick_running_mobile_device(&self.devices, platform.as_deref(), device_id.as_deref())
+        {
+            self.pending_mobile_target = None;
+            self.select_device(Some(matched), cx);
+            self.poll_frame();
+        } else {
+            self.pending_mobile_target = Some((platform, device_id));
+        }
+        self.discover();
+        cx.notify();
+    }
+
     fn select_device(&mut self, device: Option<QaMobileDevice>, cx: &mut App) {
+        if device.is_some() {
+            self.prefer_web_mode = false;
+        }
         if self.device == device {
             return;
         }
@@ -600,6 +659,26 @@ impl QaBrowserPanel {
         }
         self.start_action(
             BrowserCommand::BootDevice(device.platform, device.device_id),
+            PendingEdit::None,
+            cx,
+        );
+    }
+
+    fn shutdown_device(&mut self, device: QaMobileDevice, cx: &mut Context<Self>) {
+        if self.pending_action.is_some()
+            || self.devices_error.is_some()
+            || !is_device_running(&device)
+        {
+            return;
+        }
+        if self.device.as_ref().is_some_and(|current| {
+            current.platform == device.platform && current.device_id == device.device_id
+        }) {
+            self.prefer_web_mode = true;
+            self.select_device(None, cx);
+        }
+        self.start_action(
+            BrowserCommand::ShutdownDevice(device.platform, device.device_id),
             PendingEdit::None,
             cx,
         );
@@ -719,35 +798,79 @@ impl QaBrowserPanel {
     fn render_toolbar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
         let ready = self.pending_action.is_none();
         if let Some(device) = &self.device {
+            let shutdown_device = device.clone();
+            let capability = device_capability_label(device, self.devices_error.is_none());
+            let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
             return div()
                 .w_full()
                 .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_2()
+                .gap_1p5()
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .child(device.name.clone()),
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(device.name.clone()),
+                        )
+                        .child(div().flex_shrink_0().child(status_pill(
+                            palette,
+                            "·",
+                            capability,
+                            StatusTone::Idle,
+                        ))),
                 )
                 .child(
-                    control(
-                        "qa-browser-web-mode",
-                        "브라우저 화면",
-                        ready,
-                        false,
-                        palette,
-                    )
-                    .flex_shrink_0()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.pending_action.is_none() {
-                            this.select_device(None, cx);
-                            cx.notify();
-                        }
-                    })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id("qa-browser-active-device-shutdown")
+                                .px_2()
+                                .py_1()
+                                .rounded(px(radius::SM))
+                                .border_1()
+                                .border_color(danger_border)
+                                .bg(danger_bg)
+                                .text_color(danger_fg)
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(ready, |button| button.cursor_pointer())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.shutdown_device(shutdown_device.clone(), cx);
+                                }))
+                                .child("끄기"),
+                        )
+                        .child(
+                            control(
+                                "qa-browser-web-mode",
+                                "웹 보기",
+                                ready,
+                                false,
+                                palette,
+                            )
+                            .flex_shrink_0()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.pending_action.is_none() {
+                                    this.prefer_web_mode = true;
+                                    this.select_device(None, cx);
+                                    cx.notify();
+                                }
+                            })),
+                        ),
                 );
         }
         let mut toolbar = div().w_full().min_w_0().flex().flex_col().gap_1p5();
@@ -819,66 +942,92 @@ impl QaBrowserPanel {
         )
     }
 
-    fn render_presets(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
+    fn render_presets(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Option<Div> {
+        if self.device.is_some() {
+            return None;
+        }
         let ready = self.pending_action.is_none();
         let presets = PRESETS.map(|(preset, label)| {
             let selected = self.device.is_none() && self.preset == preset;
             control(preset.as_str(), label, ready, selected, palette)
                 .on_click(cx.listener(move |this, _, _, cx| this.select_preset(preset, cx)))
         });
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(section_label("모바일 웹 에뮬레이션", palette))
-            .child(div().flex().flex_wrap().gap_1().children(presets))
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(section_label("화면 크기", palette))
+                .child(div().flex().flex_wrap().gap_1().children(presets)),
+        )
     }
 
     fn render_devices(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
         let ready = self.pending_action.is_none();
         let devices_ok = self.devices_error.is_none();
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let devices = self.devices.iter().enumerate().map(|(index, device)| {
             let running = is_device_running(device);
             let booting = is_device_booting(device);
             let (glyph, state_label, state_tone) = device_state_badge(device);
             let badge = status_pill(palette, glyph, state_label, state_tone);
-            let capability = device_capability_label(device, devices_ok);
             let device = device.clone();
+            let label = format!("{} · {}", device.platform.display_label(), device.name);
             if running {
                 let selected = self.device.as_ref().is_some_and(|current| {
                     current.platform == device.platform && current.device_id == device.device_id
                 });
-                let label = format!(
-                    "{} · {capability} · {}",
-                    device.platform.display_label(),
-                    device.name
-                );
-                return div().max_w_full().child(
-                    control(
-                        ("qa-browser-device", index),
-                        label,
-                        ready && devices_ok,
-                        selected,
-                        palette,
+                let select_target = device.clone();
+                let shutdown_target = device.clone();
+                let can_shutdown = ready && devices_ok && can_shutdown_device(&device);
+                return div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .max_w_full()
+                    .child(
+                        control(
+                            ("qa-browser-device", index),
+                            label,
+                            ready && devices_ok,
+                            selected,
+                            palette,
+                        )
+                        .child(badge)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.pending_action.is_none()
+                                && this.devices_error.is_none()
+                                && is_device_running(&select_target)
+                            {
+                                this.select_device(Some(select_target.clone()), cx);
+                                this.poll_frame();
+                                cx.notify();
+                            }
+                        })),
                     )
-                    .child(badge)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.pending_action.is_none()
-                            && this.devices_error.is_none()
-                            && is_device_running(&device)
-                        {
-                            this.select_device(Some(device.clone()), cx);
-                            this.poll_frame();
-                            cx.notify();
-                        }
-                    })),
-                );
+                    .when(can_shutdown, |row| {
+                        row.child(
+                            div()
+                                .id(("qa-browser-device-shutdown", index))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(radius::SM))
+                                .border_1()
+                                .border_color(danger_border)
+                                .bg(danger_bg)
+                                .text_color(danger_fg)
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.shutdown_device(shutdown_target.clone(), cx);
+                                }))
+                                .child("끄기"),
+                        )
+                    });
             }
-            let label = format!(
-                "{} · {capability} · {}",
-                device.platform.display_label(),
-                device.name
-            );
             let boot_enabled = ready && devices_ok && !booting;
             div()
                 .flex()
@@ -920,7 +1069,7 @@ impl QaBrowserPanel {
                 .child(
                     control(
                         ("qa-browser-device-boot", index),
-                        "부팅",
+                        "켜기",
                         boot_enabled,
                         false,
                         palette,
@@ -933,6 +1082,12 @@ impl QaBrowserPanel {
                 )
         });
         let empty = self.devices.is_empty();
+        let running_count = self.devices.iter().filter(|d| is_device_running(d)).count();
+        let devices_heading = if running_count > 0 {
+            format!("가상 기기 · {running_count}개 실행 중 (안 쓰면 끄기로 메모리 절약)")
+        } else {
+            "가상 기기 (필요할 때만 켜기)".to_string()
+        };
         div()
             .flex()
             .flex_col()
@@ -946,7 +1101,7 @@ impl QaBrowserPanel {
                     }
                 })
             })
-            .child(section_label("헤드리스 기기", palette))
+            .child(section_label(devices_heading, palette))
             .child(
                 div()
                     .when_some(self.layout_probe.clone(), |el, probe| {
@@ -1348,7 +1503,7 @@ impl Render for QaBrowserPanel {
             .gap_2()
             .flex_shrink()
             .child(self.render_toolbar(palette, cx))
-            .child(self.render_presets(palette, cx))
+            .children(self.render_presets(palette, cx))
             .child(self.render_devices(palette, cx))
             .children(self.render_sessions(palette, cx))
             .children(self.render_request_status(palette, cx));
@@ -1447,6 +1602,16 @@ fn is_device_booting(device: &QaMobileDevice) -> bool {
     device.state.trim().eq_ignore_ascii_case("booting")
 }
 
+fn can_shutdown_device(device: &QaMobileDevice) -> bool {
+    if !is_device_running(device) {
+        return false;
+    }
+    match device.platform {
+        desk_protocol::QaPlatform::Ios => true,
+        desk_protocol::QaPlatform::Android => device.device_id.starts_with("emulator-"),
+    }
+}
+
 fn sort_mobile_devices(devices: &mut [QaMobileDevice]) {
     devices.sort_by_key(|device| {
         if is_device_running(device) {
@@ -1457,6 +1622,36 @@ fn sort_mobile_devices(devices: &mut [QaMobileDevice]) {
             2u8
         }
     });
+}
+
+fn pick_running_mobile_device(
+    devices: &[QaMobileDevice],
+    platform: Option<&str>,
+    device_id: Option<&str>,
+) -> Option<QaMobileDevice> {
+    let norm_platform = platform.map(|p| p.trim().to_ascii_lowercase());
+    let norm_id = device_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.starts_with("avd:"));
+    if let Some(id) = norm_id
+        && let Some(exact) = devices.iter().find(|d| {
+            is_device_running(d)
+                && d.device_id == id
+                && norm_platform
+                    .as_deref()
+                    .is_none_or(|p| d.platform.as_str() == p)
+        })
+    {
+        return Some(exact.clone());
+    }
+    if let Some(plat) = norm_platform.as_deref()
+        && let Some(by_plat) = devices
+            .iter()
+            .find(|d| is_device_running(d) && d.platform.as_str() == plat)
+    {
+        return Some(by_plat.clone());
+    }
+    devices.iter().find(|d| is_device_running(d)).cloned()
 }
 
 fn device_state_badge(device: &QaMobileDevice) -> (&'static str, &'static str, StatusTone) {
@@ -1642,6 +1837,32 @@ mod tests {
         assert!(is_device_booting(&devices[2]));
         assert_eq!(device_state_badge(&devices[3]).1, "종료됨");
         assert_eq!(device_state_badge(&devices[4]).1, "종료됨");
+
+        assert_eq!(
+            pick_running_mobile_device(&devices, Some("ios"), None)
+                .map(|d| d.device_id),
+            Some("19AF7BC2-8C14-4D0D-B748-EE4A40D85366".to_string())
+        );
+        assert_eq!(
+            pick_running_mobile_device(&devices, Some("android"), Some("avd:Medium_Phone"))
+                .map(|d| d.device_id),
+            Some("emulator-5554".to_string())
+        );
+        assert_eq!(
+            pick_running_mobile_device(&devices, None, None).map(|d| d.device_id),
+            Some("emulator-5554".to_string())
+        );
+        assert!(can_shutdown_device(&devices[0]));
+        assert!(can_shutdown_device(&devices[1]));
+        assert!(!can_shutdown_device(&devices[2]));
+        assert!(!can_shutdown_device(&devices[3]));
+        assert!(!can_shutdown_device(&QaMobileDevice {
+            platform: QaPlatform::Android,
+            device_id: "R3CW123456".to_string(),
+            name: "Physical Galaxy".to_string(),
+            state: "device".to_string(),
+            can_touch: true,
+        }));
     }
 
     #[test]

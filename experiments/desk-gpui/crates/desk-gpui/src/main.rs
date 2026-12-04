@@ -2394,6 +2394,7 @@ impl DeskApp {
                 },
             );
             let backend_for_room_send_opts = backend.clone();
+            let backend_for_bot_prompt_opts = backend.clone();
             let backend_for_room_halt_bot = backend.clone();
             let backend_for_room_card_commit = backend.clone();
             let backend_for_bot_page = backend.clone();
@@ -2410,6 +2411,9 @@ impl DeskApp {
             }));
             pane.on_computer_stop = Some(Arc::new(move |bot_id| {
                 backend_for_bot_computer_stop.stop_bot_computer(bot_id);
+            }));
+            pane.on_run_prompt_with_deep_drill = Some(Arc::new(move |bot_id, prompt, deep_drill| {
+                backend_for_bot_prompt_opts.run_bot_prompt_with_options(bot_id, prompt, deep_drill);
             }));
             pane.on_send_room_message_options = Some(Arc::new(move |room_id, req| {
                 backend_for_room_send_opts.send_room_message_with_options(room_id, req);
@@ -6191,8 +6195,11 @@ impl DeskApp {
                 }
             },
             BackendMsg::OpenQaBrowser => {
-                self.right_panel
-                    .open_qa_browser(self.center_mode == CenterMode::Bots);
+                let is_non_chat = !matches!(
+                    self.center_mode,
+                    CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
+                );
+                self.right_panel.open_qa_browser(is_non_chat);
                 self.diff_manual_override = Some(true);
                 self.diff_pane
                     .update(cx, |pane, cx| pane.set_tab(InspectorTab::Browser, cx));
@@ -6202,11 +6209,29 @@ impl DeskApp {
                 if !crate::backend::is_allowed_local_browser_url(&url) {
                     return;
                 }
-                self.right_panel
-                    .open_qa_browser(self.center_mode == CenterMode::Bots);
+                let is_non_chat = !matches!(
+                    self.center_mode,
+                    CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
+                );
+                self.right_panel.open_qa_browser(is_non_chat);
                 self.diff_manual_override = Some(true);
                 self.diff_pane
                     .update(cx, |pane, cx| pane.open_browser_url(url, cx));
+                cx.notify();
+            }
+            BackendMsg::OpenQaMobileDevice {
+                platform,
+                device_id,
+            } => {
+                let is_non_chat = !matches!(
+                    self.center_mode,
+                    CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
+                );
+                self.right_panel.open_qa_browser(is_non_chat);
+                self.diff_manual_override = Some(true);
+                self.diff_pane.update(cx, |pane, cx| {
+                    pane.open_mobile_device(platform, device_id, cx);
+                });
                 cx.notify();
             }
             BackendMsg::OpenImagePreview {
@@ -13385,7 +13410,8 @@ impl DeskApp {
             self.center_mode,
             CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
         );
-        let is_bots_view = self.center_mode == CenterMode::Bots;
+        let is_bots_view = self.center_mode == CenterMode::Bots
+            || (!is_chat_workspace && self.right_panel.browser_in_bots);
         let active_right_panel = self
             .right_panel
             .resolve_active_panel(is_chat_workspace, is_bots_view);

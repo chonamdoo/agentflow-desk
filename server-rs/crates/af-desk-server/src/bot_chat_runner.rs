@@ -633,6 +633,9 @@ pub(crate) fn strip_rewritten_prompt_tags(text: &str) -> String {
 }
 
 pub(crate) fn is_deep_drill_bot(bot: &Value) -> bool {
+    if let Some(override_flag) = bot["deepDrillOverride"].as_bool() {
+        return override_flag;
+    }
     if bot["executionMode"].as_str() == Some(REWRITE_AND_EXECUTE) {
         return true;
     }
@@ -908,9 +911,10 @@ pub fn prepare_bot_chat_turn_with_registry(
     {
         let next_mode = if dd { REWRITE_AND_EXECUTE } else { "single_pass" };
         obj.insert("executionMode".to_string(), json!(next_mode));
+        obj.insert("deepDrillOverride".to_string(), json!(dd));
     }
     let (_, _, estop_epoch) = db.get_estop_state()?;
-    let placeholder = if bot["executionMode"] == REWRITE_AND_EXECUTE {
+    let placeholder = if is_deep_drill_bot(&bot) {
         PASS1_PENDING
     } else {
         SINGLE_PASS_PENDING
@@ -6000,6 +6004,12 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         ));
         assert!(!is_deep_drill_bot(
             &json!({"slug": "market-research", "executionMode": "single_pass"})
+        ));
+        assert!(!is_deep_drill_bot(
+            &json!({"slug": "deep-drill", "executionMode": "single_pass", "deepDrillOverride": false})
+        ));
+        assert!(is_deep_drill_bot(
+            &json!({"slug": "market-research", "executionMode": "rewrite_and_execute", "deepDrillOverride": true})
         ));
 
         assert_eq!(

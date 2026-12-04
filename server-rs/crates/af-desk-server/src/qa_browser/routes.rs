@@ -56,6 +56,9 @@ pub(crate) async fn handle(
         (&Method::POST, ["mobile", "devices", platform, id, "boot"]) => {
             mobile_boot(platform, id).await
         }
+        (&Method::POST, ["mobile", "devices", platform, id, "shutdown"]) => {
+            mobile_shutdown(platform, id).await
+        }
         (&Method::GET, ["mobile", "devices", platform, id, "hierarchy"]) => {
             mobile_hierarchy(platform, id).await
         }
@@ -173,6 +176,18 @@ async fn mobile_boot(platform: &str, id: &str) -> QaResult<Reply> {
         "platform": platform.name(),
         "deviceId": id,
         "booting": true,
+        "isAfRunDone": false,
+    })))
+}
+
+async fn mobile_shutdown(platform: &str, id: &str) -> QaResult<Reply> {
+    let platform = Platform::parse(platform)?;
+    mobile::shutdown(platform, id).await?;
+    Ok(Reply::ok(json!({
+        "ok": true,
+        "platform": platform.name(),
+        "deviceId": id,
+        "shutdown": true,
         "isAfRunDone": false,
     })))
 }

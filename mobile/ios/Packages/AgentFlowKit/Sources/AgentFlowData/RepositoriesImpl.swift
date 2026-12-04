@@ -306,6 +306,28 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         sendMode: RoomSendMode?,
         resume: Bool
     ) async throws -> RoomSummary {
+        try await sendRoomMessage(
+            roomId: roomId,
+            content: content,
+            turnSeq: turnSeq,
+            targetBotId: targetBotId,
+            attachments: attachments,
+            sendMode: sendMode,
+            resume: resume,
+            deepDrill: nil
+        )
+    }
+
+    public func sendRoomMessage(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft],
+        sendMode: RoomSendMode?,
+        resume: Bool,
+        deepDrill: Bool?
+    ) async throws -> RoomSummary {
         let (profile, token) = try await activeContext()
         if profile.scope == .readonly {
             throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 그룹 대화에 메시지를 보낼 수 없습니다.")
@@ -320,7 +342,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
                 toBotId: targetBotId,
                 attachments: attachments,
                 sendMode: sendMode?.rawValue,
-                resume: resume ? true : nil
+                resume: resume ? true : nil,
+                deepDrill: deepDrill
             ),
             bearerToken: token
         )
@@ -848,6 +871,24 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         model: ComposerModel? = nil,
         attachments: [ChatAttachmentDraft] = []
     ) async throws -> BotChatSendResult {
+        try await sendBotChatMessage(
+            botId: botId,
+            prompt: prompt,
+            conversationId: conversationId,
+            model: model,
+            attachments: attachments,
+            deepDrill: nil
+        )
+    }
+
+    public func sendBotChatMessage(
+        botId: String,
+        prompt: String,
+        conversationId: String? = nil,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft] = [],
+        deepDrill: Bool? = nil
+    ) async throws -> BotChatSendResult {
         let (profile, token) = try await activeContext()
         guard profile.scope == .standard else {
             throw DomainError.serverRefused(code: "mobile_forbidden", message: "읽기 전용 기기에서는 메시지를 보낼 수 없습니다.")
@@ -863,7 +904,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
                 conversationId: normalizedConversationId,
                 clientMessageId: UUID().uuidString,
                 modelSelection: model.map(ComposerSelectionDTO.init),
-                attachments: encodedAttachments
+                attachments: encodedAttachments,
+                deepDrill: deepDrill
             ),
             bearerToken: token
         )

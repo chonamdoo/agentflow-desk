@@ -286,6 +286,20 @@ fn parse_bot_subagent_config_str(raw: Option<&str>) -> Option<BotSubagentConfig>
 }
 
 fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let bot_id: String = r.get(0)?;
+    let slug: String = r.get(1)?;
+    let display_name: String = r.get(2)?;
+    let kind: String = r.get(3)?;
+    let role: String = r.get(4)?;
+    let state: String = r.get(10)?;
+    let origin_template_id: Option<String> = r.get(16)?;
+    let room_eligible = crate::rooms::is_room_eligible_bot_fields(
+        &slug,
+        &kind,
+        &role,
+        &state,
+        origin_template_id.as_deref(),
+    );
     let subagent_raw: Option<String> = r.get(22)?;
     let subagent_config = parse_bot_subagent_config_str(subagent_raw.as_deref());
     let tool_profile_raw: Option<String> = r.get(23)?;
@@ -294,23 +308,23 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     Ok(json!({
-        "botId": r.get::<_, String>(0)?,
-        "slug": r.get::<_, String>(1)?,
-        "displayName": r.get::<_, String>(2)?,
-        "kind": r.get::<_, String>(3)?,
-        "role": r.get::<_, String>(4)?,
+        "botId": bot_id,
+        "slug": slug,
+        "displayName": display_name,
+        "kind": kind,
+        "role": role,
         "soulSha256": r.get::<_, String>(5)?,
         "autonomyLevel": r.get::<_, i64>(6)?,
         "execTier": r.get::<_, i64>(7)?,
         "bindingId": r.get::<_, Option<String>>(8)?,
         "policyEpoch": r.get::<_, i64>(9)?,
-        "state": r.get::<_, String>(10)?,
+        "state": state,
         "parentBotId": r.get::<_, Option<String>>(11)?,
         "expiresAt": r.get::<_, Option<i64>>(12)?,
         "createdAt": r.get::<_, i64>(13)?,
         "updatedAt": r.get::<_, i64>(14)?,
         "execHostId": r.get::<_, Option<String>>(15)?,
-        "originTemplateId": r.get::<_, Option<String>>(16)?,
+        "originTemplateId": origin_template_id,
         "avatarSeed": r.get::<_, Option<String>>(17)?,
         "bindingGeneration": r.get::<_, i64>(18)?,
         "memoryGeneration": r.get::<_, i64>(19)?,
@@ -318,7 +332,8 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "executionMode": bot_execution_mode(r.get::<_, Option<String>>(21)?.as_deref()),
         "subagentConfig": subagent_config,
         "toolProfile": bot_tool_profile(tool_profile_raw.as_deref()),
-        "projectId": project_id
+        "projectId": project_id,
+        "roomEligible": room_eligible
     }))
 }
 

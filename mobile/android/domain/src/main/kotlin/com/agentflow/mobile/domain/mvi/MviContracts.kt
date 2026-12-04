@@ -226,6 +226,7 @@ data class BotChatComposerState(
     val input: String = "",
     val attachments: ImmutableList<com.agentflow.mobile.core.model.ChatAttachmentDraft> = persistentListOf(),
     val selectedModel: ChatModelOption? = null,
+    val deepDrill: Boolean = false,
     val isSending: Boolean = false,
     val errorMessage: String? = null,
 )

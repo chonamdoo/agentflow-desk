@@ -36,6 +36,7 @@ use crate::theme::{
 };
 use crate::ui_components::render_bot_model_badge;
 
+mod deep_drill_prompts;
 mod templates;
 pub use templates::*;
 
@@ -151,6 +152,7 @@ impl SubagentSlotDraft {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomPresetHarnessProfile {
     ReasoningOrPrimary,
+    AlternateProvider,
     CodingDelegation,
 }
 
@@ -178,22 +180,37 @@ impl RoomPresetBotTemplate {
             .or_else(|| descriptors.iter().find(|d| d.enabled))
             .or_else(|| descriptors.first())
             .map(|d| d.id.clone());
+        let coding = descriptors
+            .iter()
+            .find(|d| {
+                d.enabled
+                    && d.capabilities.af_coding_delegation
+                    && primary.as_deref() != Some(d.id.as_str())
+            })
+            .or_else(|| {
+                descriptors
+                    .iter()
+                    .find(|d| d.enabled && d.capabilities.af_coding_delegation)
+            })
+            .map(|d| d.id.clone())
+            .or_else(|| primary.clone());
         match self.harness_profile {
             RoomPresetHarnessProfile::ReasoningOrPrimary => primary,
-            RoomPresetHarnessProfile::CodingDelegation => descriptors
+            RoomPresetHarnessProfile::AlternateProvider => descriptors
                 .iter()
                 .find(|d| {
                     d.enabled
-                        && d.capabilities.af_coding_delegation
                         && primary.as_deref() != Some(d.id.as_str())
+                        && coding.as_deref() != Some(d.id.as_str())
                 })
                 .or_else(|| {
                     descriptors
                         .iter()
-                        .find(|d| d.enabled && d.capabilities.af_coding_delegation)
+                        .find(|d| d.enabled && primary.as_deref() != Some(d.id.as_str()))
                 })
                 .map(|d| d.id.clone())
                 .or(primary),
+            RoomPresetHarnessProfile::CodingDelegation => coding,
         }
     }
 
@@ -257,7 +274,7 @@ const PRESET_DEEP_DRILL_HELPER: [RoomPresetBotTemplate; 1] = [RoomPresetBotTempl
     display_name: "딥 드릴",
     harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
     role: "심층 리서치 전담",
-    instructions: "시장 규모, 경쟁사, 수치 근거를 출처 URL과 함께 구조화된 보고서로 정리합니다.",
+    instructions: DEEP_DRILL_DEFAULT_INSTRUCTIONS,
     execution_mode: BotExecutionMode::RewriteAndExecute.as_str(),
 }];
 
@@ -275,7 +292,7 @@ const PRESET_NEW_BIZ_MEMBERS: [RoomPresetBotTemplate; 3] = [
         display_name: "레드팀 검증 봇",
         harness_profile: RoomPresetHarnessProfile::CodingDelegation,
         role: "리스크·반론 검증",
-        instructions: "칭찬 금지. 출처 없는 주장은 전부 표시하고 가장 약한 가정 3가지만 공격적으로 반박한 뒤 통과·보류·기각을 판정합니다.",
+        instructions: ROOM_REDTEAM_VERIFIER_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     RoomPresetBotTemplate {
@@ -283,7 +300,7 @@ const PRESET_NEW_BIZ_MEMBERS: [RoomPresetBotTemplate; 3] = [
         display_name: "UI 디자인 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "목업·UX 설계",
-        instructions: "검증을 통과한 핵심 가치 1~2개만 반영해 DESIGN.md 토큰과 데스크톱·모바일 HTML/SVG 인터랙티브 목업을 생성합니다.",
+        instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
 ];
@@ -294,7 +311,7 @@ const PRESET_PRD_REVIEW_MEMBERS: [RoomPresetBotTemplate; 3] = [
         display_name: "스펙 초안 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "1페이지 PRD 작성",
-        instructions: "목표·비목표·수락 기준·엣지 케이스를 1페이지 PRD로 고정합니다.",
+        instructions: ROOM_SPEC_DRAFTER_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     RoomPresetBotTemplate {
@@ -302,7 +319,7 @@ const PRESET_PRD_REVIEW_MEMBERS: [RoomPresetBotTemplate; 3] = [
         display_name: "아키텍처·보안 비평 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "구조·보안·비용 점검",
-        instructions: "데이터 모델·권한 경계·성능 병목·비용 누수를 점검하고 보완점을 제시합니다.",
+        instructions: ROOM_ARCH_SECURITY_CRITIC_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     RoomPresetBotTemplate {
@@ -310,7 +327,7 @@ const PRESET_PRD_REVIEW_MEMBERS: [RoomPresetBotTemplate; 3] = [
         display_name: "구현·태스크 분해 봇",
         harness_profile: RoomPresetHarnessProfile::CodingDelegation,
         role: "파일 단위 작업·테스트 분해",
-        instructions: "앞 단계 합의를 파일 단위 작업 목록과 검증 테스트 케이스로 변환합니다.",
+        instructions: ROOM_IMPL_TASK_SPLITTER_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
 ];
@@ -321,7 +338,7 @@ const PRESET_UI_LOOP_MEMBERS: [RoomPresetBotTemplate; 2] = [
         display_name: "UI 디자인 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "시안·목업 생성",
-        instructions: "요구사항에 맞는 UI 초안 시안과 캡처를 생성하고, 비평 지적 항목만 반영한 수정본을 만듭니다.",
+        instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     RoomPresetBotTemplate {
@@ -329,7 +346,7 @@ const PRESET_UI_LOOP_MEMBERS: [RoomPresetBotTemplate; 2] = [
         display_name: "사용성·접근성 비평 봇",
         harness_profile: RoomPresetHarnessProfile::CodingDelegation,
         role: "접근성·사용성 비평",
-        instructions: "색 대비(4.5:1), 44px 터치 타깃, 정보 위계, 모바일 좁은 폭 깨짐만 구체적으로 지적하고 @UI 디자인 봇에게 수정본을 요청합니다.",
+        instructions: ROOM_USABILITY_A11Y_CRITIC_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
 ];
@@ -340,7 +357,7 @@ const PRESET_VOC_PRIORITY_MEMBERS: [RoomPresetBotTemplate; 3] = [
         display_name: "피드백 요약 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "VOC·이슈 클러스터링",
-        instructions: "고객 피드백과 이슈를 빈도와 심각도별로 묶어 핵심 패턴을 요약합니다.",
+        instructions: ROOM_FEEDBACK_SUMMARY_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     RoomPresetBotTemplate {
@@ -348,7 +365,7 @@ const PRESET_VOC_PRIORITY_MEMBERS: [RoomPresetBotTemplate; 3] = [
         display_name: "지원·버그 분류 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "치명적 결함 분리",
-        instructions: "당장 사용자 이탈을 부르는 치명적 결함과 재현 조건을 최우선으로 분리합니다.",
+        instructions: ROOM_SUPPORT_BUG_TRIAGE_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     RoomPresetBotTemplate {
@@ -356,7 +373,7 @@ const PRESET_VOC_PRIORITY_MEMBERS: [RoomPresetBotTemplate; 3] = [
         display_name: "제품 전략(PM) 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "주간 우선순위 확정",
-        instructions: "요약과 결함 분석을 바탕으로 이번 주 Top 3 우선순위와 보류 목록을 확정합니다.",
+        instructions: ROOM_PRODUCT_STRATEGY_PM_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
 ];
@@ -367,7 +384,7 @@ const PRESET_LAUNCH_GONOGO_MEMBERS: [RoomPresetBotTemplate; 3] = [
         display_name: "QA 검증 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "핵심 플로우·회귀 점검",
-        instructions: "핵심 사용자 흐름, 빌드 상태, 회귀 테스트 결과를 근거로 출시 가능 여부를 점검합니다.",
+        instructions: QA_VERIFIER_DEFAULT_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     RoomPresetBotTemplate {
@@ -375,7 +392,7 @@ const PRESET_LAUNCH_GONOGO_MEMBERS: [RoomPresetBotTemplate; 3] = [
         display_name: "보안·운영 리스크 봇",
         harness_profile: RoomPresetHarnessProfile::CodingDelegation,
         role: "보안·롤백·장애 점검",
-        instructions: "권한·비밀 노출, 오류 복구, 롤백 계획을 점검하고 치명적 차단 요인을 보고합니다.",
+        instructions: ROOM_SEC_OPS_RISK_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
     RoomPresetBotTemplate {
@@ -383,12 +400,47 @@ const PRESET_LAUNCH_GONOGO_MEMBERS: [RoomPresetBotTemplate; 3] = [
         display_name: "출시 판정(PM) 봇",
         harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
         role: "Go / No-Go 최종 판정",
-        instructions: "앞 보고를 종합해 Go / 조건부 Go / No-Go 판정과 남은 필수 조치만 정리합니다.",
+        instructions: ROOM_LAUNCH_DECISION_PM_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
 ];
 
-pub const ROOM_PRESET_STARTERS: [RoomPresetStarter; 8] = [
+const PRESET_IDEA_TO_MVP_MEMBERS: [RoomPresetBotTemplate; 4] = [
+    RoomPresetBotTemplate {
+        slug_base: "idea-scout",
+        display_name: "아이템 발굴 봇",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
+        role: "신규 아이템·시장 빈틈 발굴",
+        instructions: ROOM_IDEA_SCOUT_INSTRUCTIONS,
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "mvp-prd-planner",
+        display_name: "심플 MVP 기획 봇",
+        harness_profile: RoomPresetHarnessProfile::AlternateProvider,
+        role: "1페이지 PRD·화면 스펙",
+        instructions: ROOM_MVP_PRD_PLANNER_INSTRUCTIONS,
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "mvp-app-builder",
+        display_name: "심플 앱/웹 빌더 봇",
+        harness_profile: RoomPresetHarnessProfile::CodingDelegation,
+        role: "심플 웹/앱 구현·자동 테스트",
+        instructions: ROOM_MVP_APP_BUILDER_INSTRUCTIONS,
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+    RoomPresetBotTemplate {
+        slug_base: "mvp-qa-verifier",
+        display_name: "QA·출시 검증 봇",
+        harness_profile: RoomPresetHarnessProfile::ReasoningOrPrimary,
+        role: "실동작 QA·엣지 케이스 검증",
+        instructions: ROOM_MVP_QA_VERIFIER_INSTRUCTIONS,
+        execution_mode: BotExecutionMode::SinglePass.as_str(),
+    },
+];
+
+pub const ROOM_PRESET_STARTERS: [RoomPresetStarter; 9] = [
     RoomPresetStarter {
         title: "신사업·기능 검증 파이프라인",
         mode: RoomMode::Pipeline,
@@ -428,6 +480,14 @@ pub const ROOM_PRESET_STARTERS: [RoomPresetStarter; 8] = [
         starter: "출시 대상 변경 사항에 대해 기능 회귀, 보안·복구 계획, 최종 출시 판정(Go / 조건부 Go / No-Go)을 차례로 보고해 주세요.",
         helper_bots: &[],
         member_bots: &PRESET_LAUNCH_GONOGO_MEMBERS,
+    },
+    RoomPresetStarter {
+        title: "아이템 발굴 → PRD → 심플 앱/웹 빌드",
+        mode: RoomMode::Pipeline,
+        description: "신규 아이템 발굴부터 1페이지 PRD, 멀티 모델 심플 웹·앱 구현과 QA 검증까지 한 번에 진행합니다.",
+        starter: "실용적인 신규 웹/앱 아이템 1개를 발굴하고, 1페이지 MVP PRD 작성 → 심플 웹/앱 구현 및 자동 테스트 → 실동작 QA 검증 순서로 진행해 주세요.",
+        helper_bots: &PRESET_DEEP_DRILL_HELPER,
+        member_bots: &PRESET_IDEA_TO_MVP_MEMBERS,
     },
     RoomPresetStarter {
         title: "버그 조사 → 코딩 → 릴리스",
@@ -1133,6 +1193,27 @@ impl AddBotModalState {
         self.ensure_valid_picker_selection();
     }
 
+fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
+    let state = bot.state.trim().to_ascii_lowercase();
+    if matches!(state.as_str(), "archived" | "estopped") {
+        return false;
+    }
+    let s = bot.slug.trim().to_ascii_lowercase();
+    let r = bot.role.trim().to_ascii_lowercase();
+    !(matches!(s.as_str(), "scheduler" | "schedule" | "cron")
+        || s.starts_with("schedule-")
+        || s.starts_with("scheduler-")
+        || s.starts_with("routine-")
+        || s.starts_with("cron-")
+        || s.starts_with("daily-watch")
+        || s.starts_with("repo-watch")
+        || s.starts_with("competitor-watch")
+        || matches!(r.as_str(), "schedule_only" | "routine_only")
+        || r.contains("스케줄 전용")
+        || r.contains("예약 실행 전용")
+        || r.contains("자동 감시 전용"))
+}
+
     pub fn open_create_room(&mut self) {
         self.mode = AddBotModalMode::CreateRoom;
         self.active_field = AddBotField::RoomName;
@@ -1142,6 +1223,7 @@ impl AddBotModalState {
             self.room_member_ids = self
                 .existing_bots
                 .iter()
+                .filter(|b| Self::is_room_eligible_picker_bot(b))
                 .take(2)
                 .map(|b| b.bot_id.clone())
                 .collect();
@@ -7095,7 +7177,13 @@ impl AddBotModal {
                     .child("등록된 봇이 없습니다. 위의 팀 프리셋 5종 중 하나를 고르면 필요한 봇과 그룹 대화를 한 번에 만들 수 있습니다."),
             );
         } else {
-            for (ix, bot) in self.state.existing_bots.iter().enumerate() {
+            for (ix, bot) in self
+                .state
+                .existing_bots
+                .iter()
+                .filter(|b| AddBotModalState::is_room_eligible_picker_bot(b))
+                .enumerate()
+            {
                 let bot_id = bot.bot_id.clone();
                 let order_pos = self
                     .state
@@ -7623,7 +7711,7 @@ mod tests {
 
     #[test]
     fn quick_presets_populate_korean_fields_and_valid_slugs() {
-        assert_eq!(BOT_QUICK_PRESETS.len(), 11);
+        assert_eq!(BOT_QUICK_PRESETS.len(), 18);
         for (idx, preset) in BOT_QUICK_PRESETS.iter().enumerate() {
             let mut state = AddBotModalState::default();
             state.apply_preset(idx);
@@ -7633,9 +7721,14 @@ mod tests {
             assert_eq!(req.role, preset.role);
             assert_eq!(req.autonomy_level, 1);
             assert_eq!(req.execution_mode.as_deref(), Some(preset.execution_mode));
+            assert!(
+                !preset.default_instructions.trim().is_empty(),
+                "preset {} must define default_instructions",
+                preset.slug_base
+            );
             assert_eq!(
                 req.instructions_md.as_deref(),
-                Some(preset.default_instructions).filter(|text| !text.is_empty())
+                Some(preset.default_instructions)
             );
             assert!(
                 is_valid_server_slug(&req.slug),
@@ -7692,7 +7785,14 @@ mod tests {
         state.apply_preset(1);
         let standard = state.build_request().expect("standard preset request");
         assert_eq!(standard.execution_mode.as_deref(), Some("single_pass"));
-        assert!(standard.instructions_md.is_none());
+        assert_eq!(
+            standard.instructions_md.as_deref(),
+            Some(CODING_LEAD_DEFAULT_INSTRUCTIONS)
+        );
+        state.active_field = AddBotField::Instructions;
+        state.active_composer_mut().clear();
+        let cleared = state.build_request().expect("cleared instructions request");
+        assert!(cleared.instructions_md.is_none());
     }
 
     #[test]
@@ -7918,7 +8018,7 @@ mod tests {
 
     #[test]
     fn five_team_room_presets_build_provision_plans_with_zero_existing_bots() {
-        assert_eq!(ROOM_PRESET_STARTERS.len(), 8);
+        assert_eq!(ROOM_PRESET_STARTERS.len(), 9);
 
         let expected_titles = [
             ("신사업·기능 검증 파이프라인", RoomMode::Pipeline, Some(6), 1usize, 3usize),
@@ -7926,6 +8026,7 @@ mod tests {
             ("UI/UX 시안 교차 고도화 루프", RoomMode::Pipeline, Some(6), 0, 2),
             ("고객 피드백 → 우선순위 → 릴리스 기획 회의", RoomMode::Standup, None, 0, 3),
             ("런칭 전 최종 점검실 (Go / No-Go)", RoomMode::Standup, None, 0, 3),
+            ("아이템 발굴 → PRD → 심플 앱/웹 빌드", RoomMode::Pipeline, Some(6), 1, 4),
         ];
 
         let make_preset_desc = |id: &str, display_name: &str| desk_protocol::ProviderDescriptorDto {
@@ -8081,7 +8182,31 @@ mod tests {
             ]
         );
 
+        let three_provider_registry = ProviderRegistry::new(vec![
+            make_preset_desc("claude", "Claude"),
+            make_preset_desc("codex", "Codex"),
+            make_preset_desc("agy", "AGY"),
+        ]);
+        state.set_registry(three_provider_registry);
         state.apply_room_preset(5);
+        let plan_5 = state
+            .build_room_provision_plan()
+            .expect("idea-to-mvp team preset");
+        assert_eq!(
+            plan_5
+                .member_bots
+                .iter()
+                .map(|b| (b.display_name.as_str(), b.agent_harness.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("아이템 발굴 봇", "claude"),
+                ("심플 MVP 기획 봇", "agy"),
+                ("심플 앱/웹 빌더 봇", "codex"),
+                ("QA·출시 검증 봇", "claude"),
+            ]
+        );
+
+        state.apply_room_preset(6);
         assert!(state.active_team_preset().is_none());
         assert!(state.build_room_provision_plan().is_err());
     }
@@ -8212,9 +8337,9 @@ mod tests {
         use std::collections::HashSet;
 
         assert_eq!(PickerCategory::TEMPLATE_GROUPS.len(), 6);
-        assert_eq!(BOT_TEMPLATES.len(), 27);
+        assert_eq!(BOT_TEMPLATES.len(), 34);
 
-        let expected_curated: [(&str, PickerCategory, Option<bool>); 27] = [
+        let expected_curated: [(&str, PickerCategory, Option<bool>); 34] = [
             ("PR 리뷰", PickerCategory::Coding, None),
             ("버그 조사", PickerCategory::Coding, None),
             ("의존성 업데이트", PickerCategory::Coding, None),
@@ -8242,6 +8367,13 @@ mod tests {
             ("데일리 스탠드업 노트", PickerCategory::Personal, None),
             ("이메일 요약", PickerCategory::Personal, None),
             ("미팅 준비", PickerCategory::Personal, None),
+            ("고객 세그먼트 분석", PickerCategory::PlanningDocs, Some(false)),
+            ("비용·토큰 최적화", PickerCategory::Ops, Some(false)),
+            ("회귀 테스트 수호", PickerCategory::ReleasesCi, Some(false)),
+            ("지식·메모리 큐레이터", PickerCategory::Personal, Some(false)),
+            ("코드 단순화 감사", PickerCategory::Coding, Some(false)),
+            ("기획·의사결정 검증", PickerCategory::PlanningDocs, Some(false)),
+            ("경쟁 레포 감시", PickerCategory::PlanningDocs, Some(false)),
         ];
 
         let mut seen_ids = HashSet::new();
@@ -8323,6 +8455,8 @@ mod tests {
         let forbidden_terms: Vec<String> = [
             ("or", "ca"),
             ("open", "bot"),
+            ("open", "claw"),
+            ("her", "mes"),
             ("code", "den"),
             ("eg", "o"),
             ("open", "design"),
@@ -8363,12 +8497,30 @@ mod tests {
             assert_clean("tpl.title", tpl.title);
             assert_clean("tpl.role", tpl.role);
             assert_clean("tpl.summary", tpl.summary);
+            assert!(
+                !tpl.default_instructions.trim().is_empty(),
+                "template {} must have non-empty default_instructions",
+                tpl.id
+            );
             assert_clean("tpl.default_instructions", tpl.default_instructions);
             assert_clean("tpl.sample_message", tpl.sample_message);
             assert_clean("tpl.sample_note", tpl.sample_note);
             for item in tpl.bundle_items {
                 assert_clean("bundle.title", item.title);
                 assert_clean("bundle.detail", item.detail);
+            }
+        }
+        for starter in &ROOM_PRESET_STARTERS {
+            assert_clean("room_preset.title", starter.title);
+            assert_clean("room_preset.description", starter.description);
+            assert_clean("room_preset.starter", starter.starter);
+            for bot in starter.helper_bots.iter().chain(starter.member_bots.iter()) {
+                assert!(
+                    !bot.instructions.trim().is_empty(),
+                    "room preset bot {} must have non-empty instructions",
+                    bot.slug_base
+                );
+                assert_clean("room_bot.instructions", bot.instructions);
             }
         }
     }

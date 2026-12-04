@@ -374,12 +374,13 @@ public struct BotLiveRunView: View {
     private let sentCount: Int
     private let initialDraft: String?
     private let onConsumeInitialDraft: (() -> Void)?
-    private let onSendPrompt: (String, ComposerModel?, [ChatAttachmentDraft]) -> Void
+    private let onSendPrompt: (String, ComposerModel?, [ChatAttachmentDraft], Bool?) -> Void
     private let onSubmitForm: (String, [String: String]) -> Void
     private let onOpenApproval: (String) -> Void
     private let onOpenApprovals: () -> Void
     @State private var viewModel = BotLiveStreamViewModel()
     @State private var draft = ""
+    @State private var deepDrill: Bool
     @State private var attachments: [ChatAttachmentDraft] = []
     @State private var attachmentError: String?
     @State private var diagnosticsExpanded = false
@@ -466,12 +467,17 @@ public struct BotLiveRunView: View {
         onDismissResumableNotice: (() -> Void)? = nil,
         onLoadPreSendContext: (() -> Void)? = nil,
         onRefreshMessages: (() -> Void)? = nil,
-        onSendPrompt: @escaping (String, ComposerModel?, [ChatAttachmentDraft]) -> Void,
+        onSendPrompt: @escaping (String, ComposerModel?, [ChatAttachmentDraft], Bool?) -> Void,
         onSubmitForm: @escaping (String, [String: String]) -> Void,
         onOpenApproval: @escaping (String) -> Void,
         onOpenApprovals: @escaping () -> Void
     ) {
         self.botId = botId
+        let slugLower = (botSummary?.slug ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let defaultDeepDrill = (botSummary?.executionMode == .rewriteAndExecute)
+            || slugLower == "deep-drill"
+            || slugLower.hasPrefix("deep-drill-")
+        _deepDrill = State(initialValue: defaultDeepDrill)
         self.botName = botName
         self.runId = runId
         self.botSummary = botSummary
@@ -899,6 +905,17 @@ public struct BotLiveRunView: View {
                     RefusalNoticeBanner(title: "첨부할 수 없습니다", detail: attachmentError)
                         .padding(.horizontal, AgentFlowSpace.u4)
                 }
+                HStack(spacing: AgentFlowSpace.u2) {
+                    FilterChip(
+                        title: deepDrill ? "딥 드릴 ON" : "딥 드릴",
+                        isSelected: deepDrill
+                    ) {
+                        deepDrill.toggle()
+                    }
+                    .accessibilityIdentifier("bot-deep-drill-toggle")
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, AgentFlowSpace.u4)
                 UnifiedChatComposer(
                     text: $draft,
                     placeholder: "\(botName)에게 말하기",
@@ -930,7 +947,7 @@ public struct BotLiveRunView: View {
                         runStartedAt = Date()
                         lastEventAt = Date()
                         lastSubmittedModel = selectedModel
-                        onSendPrompt(text, selectedModel, pendingAttachments)
+                        onSendPrompt(text, selectedModel, pendingAttachments, deepDrill)
                         composerFocused = false
                     }
                 )
@@ -1052,7 +1069,7 @@ public struct BotLiveRunView: View {
             runStartedAt = Date()
             lastEventAt = Date()
             if let prompt = lastSubmittedPrompt {
-                onSendPrompt(prompt, lastSubmittedModel, lastSubmittedAttachments)
+                onSendPrompt(prompt, lastSubmittedModel, lastSubmittedAttachments, deepDrill)
             } else {
                 viewModel.reconnect()
             }

@@ -565,7 +565,7 @@ public struct RoutineEditorSheetView: View {
         _selectedWeekdays = State(initialValue: initialDays.isEmpty ? [1] : initialDays)
         _timeOfDay = State(initialValue: initialRoutine?.timeOfDay ?? "22:00")
         _cron = State(initialValue: initialRoutine?.cron ?? "")
-        _deepDrill = State(initialValue: true)
+        _deepDrill = State(initialValue: initialRoutine?.deepDrill ?? true)
         _promptMd = State(initialValue: initialRoutine?.promptMd ?? "")
     }
 
