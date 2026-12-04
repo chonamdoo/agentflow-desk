@@ -782,6 +782,42 @@
       ]
     },
     {
+      "id": "coding-and-review-principles",
+      "tier": "desk",
+      "releases": [
+        {
+          "version": "1.0.0",
+          "source": {
+            "path": "skills/desk/coding-and-review-principles/1.0.0",
+            "baseCommit": "11ca18ff04eb6cf325f7f45f563e93828cc0b7b3"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "2dc3d261308575a5f5a9c2e913172bed2b3f49e704959af1196818746c20ccf2",
+              "bytes": 5141
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "6347d5aec0a24659d1f20d1388cb8128687cfd272d194624fb7215af8fa241fd"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "4d6b43223db9d875086eee7fb3a7776470c5ff2f7516ba39e9f8948ad9cfa5d1",
+            "bytes": 4800
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
+        }
+      ]
+    },
+    {
       "id": "comment-authoring-discipline",
       "tier": "desk",
       "releases": [

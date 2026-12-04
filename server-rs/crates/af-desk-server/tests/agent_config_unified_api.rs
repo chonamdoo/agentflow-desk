@@ -195,8 +195,12 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
         .as_str()
         .expect("default sha256")
         .to_string();
-    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("기본 점검 기준"));
-    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("8가지 설계·작성 원칙"));
+    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("기본 응답 지침"));
+    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("쉬운 설명 (ELI5 원칙)"));
+    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("간결한 문장 (ASD-STE100 원칙)"));
+    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("단일 책임"));
+    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("기본 점검 기준"));
+    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("8가지 설계·작성 원칙"));
 
     let (st, default_diff_same) = http_req(
         port,
@@ -246,8 +250,11 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     assert_eq!(default_sync["ok"], true);
     let default_synced_claude =
         fs::read_to_string(home_dir.join(".claude/CLAUDE.md")).expect("read default synced");
-    assert!(default_synced_claude.contains("기본 점검 기준"));
-    assert!(default_synced_claude.contains("8가지 설계·작성 원칙"));
+    assert!(default_synced_claude.contains("기본 응답 지침"));
+    assert!(default_synced_claude.contains("쉬운 설명 (ELI5 원칙)"));
+    assert!(default_synced_claude.contains("간결한 문장 (ASD-STE100 원칙)"));
+    assert!(!default_synced_claude.contains("단일 책임"));
+    assert!(!default_synced_claude.contains("기본 점검 기준"));
 
     let (st, default_sess) = http_req(
         port,

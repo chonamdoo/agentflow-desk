@@ -609,3 +609,79 @@ fn legacy_search_skills_receipts_skip_cleanly_and_store_mode_emits_canonical_tre
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].sha256.as_deref(), Some(expected_tree_digest.as_str()));
 }
+
+#[test]
+fn mcp_exposes_readonly_coding_and_review_principles_for_coding_and_review_only() {
+    let wire = SkillsWireState::from_embedded(None).expect("wire");
+
+    let fetched = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "skills_get",
+                "arguments": { "id": "coding-and-review-principles" }
+            }
+        }))
+        .expect("skills_get");
+    assert_eq!(fetched["result"]["isError"], false);
+    assert_eq!(
+        fetched["result"]["structuredContent"]["skill"]["id"],
+        "coding-and-review-principles"
+    );
+    let body_text = fetched["result"]["structuredContent"]["skill"]["files"][0]["text"]
+        .as_str()
+        .expect("skill text");
+    assert!(body_text.contains("단일 책임"));
+    assert!(body_text.contains("UI 레이아웃 실측"));
+
+    for task_kind in ["coding", "code_review"] {
+        let search = wire
+            .dispatch_request(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_skills",
+                    "arguments": { "taskKind": task_kind, "limit": 1 }
+                }
+            }))
+            .expect("search");
+        assert_eq!(search["result"]["isError"], false);
+        let skills = search["result"]["structuredContent"]["skills"]
+            .as_array()
+            .expect("skills");
+        assert_eq!(skills.len(), 1, "taskKind={task_kind}");
+        assert_eq!(
+            skills[0]["id"], "coding-and-review-principles",
+            "taskKind={task_kind}"
+        );
+    }
+
+    let general_search = wire
+        .dispatch_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "search_skills",
+                "arguments": {
+                    "taskKind": "general",
+                    "query": "coding-and-review-principles srp checklist",
+                    "limit": 6
+                }
+            }
+        }))
+        .expect("general search");
+    assert_eq!(general_search["result"]["isError"], false);
+    let general_skills = general_search["result"]["structuredContent"]["skills"]
+        .as_array()
+        .expect("general skills");
+    assert!(
+        !general_skills
+            .iter()
+            .any(|s| s["id"] == "coding-and-review-principles"),
+        "General search must not auto-return coding-and-review-principles"
+    );
+}

@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_skill_bundle::auto_resolve::{
-    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, WorkspaceStack, affinity_skill_ids,
-    detect_workspace_stacks, resolve_auto_skills, resolve_auto_skills_with_budget,
+    AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MANDATORY_CODING_PRINCIPLES_SKILL_ID,
+    WorkspaceStack, affinity_skill_ids, detect_workspace_stacks, resolve_auto_skills,
+    resolve_auto_skills_with_budget,
 };
 use af_skill_bundle::registry::reviewed_releases;
 use af_skill_bundle::verify::{
@@ -52,8 +53,12 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 77);
+    assert_eq!(releases.len(), 78);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
+    assert!(
+        embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+        "Bundled coding-and-review-principles skill missing from embedded skills.lock.json"
+    );
     assert!(
         embedded_ids.contains("app-qa"),
         "Bundled app-qa skill missing from embedded skills.lock.json"
@@ -975,5 +980,137 @@ fn cfg_attr_whitespace_kotlin_suppress_disabled_verdict_cap_and_octal_git_paths(
             .compliance_checks
             .iter()
             .any(|c| c.check_id == CHECK_NO_LINT_SUPPRESSION && c.status == CheckStatus::Failed)
+    );
+}
+
+#[test]
+fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_for_general() {
+    let empty_ws = TempWorkspace::new("empty-mandatory");
+    let releases = reviewed_releases().expect("reviewed releases");
+    let embedded = releases
+        .iter()
+        .find(|r| r.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID)
+        .expect("embedded coding-and-review-principles release");
+    let expected_pin = format!(
+        "{MANDATORY_CODING_PRINCIPLES_SKILL_ID}@sha256:{}",
+        embedded.release.tree.sha256
+    );
+    assert!(embedded.parsed.instructions_md.contains("10 Core Checks"));
+    assert!(embedded.parsed.instructions_md.contains("단일 책임"));
+    assert!(embedded.parsed.instructions_md.contains("No-Comments"));
+    assert!(embedded.parsed.instructions_md.contains("UI 레이아웃 실측"));
+
+    let coding_empty = resolve_auto_skills(&empty_ws.root, AutoSkillTaskKind::Coding, None, 1)
+        .expect("resolve coding empty");
+    assert!(coding_empty.detected_stacks.is_empty());
+    assert_eq!(coding_empty.skills.len(), 1);
+    assert_eq!(
+        coding_empty.skills[0].id,
+        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    );
+    assert_eq!(coding_empty.skills[0].pinned_ref(), expected_pin);
+    assert!(
+        coding_empty.skills[0]
+            .reasons
+            .iter()
+            .any(|r| r == "mandatory:coding")
+    );
+
+    let review_empty =
+        resolve_auto_skills(&empty_ws.root, AutoSkillTaskKind::CodeReview, None, 1)
+            .expect("resolve review empty");
+    assert_eq!(review_empty.skills.len(), 1);
+    assert_eq!(
+        review_empty.skills[0].id,
+        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    );
+    assert_eq!(review_empty.skills[0].pinned_ref(), expected_pin);
+    assert!(
+        review_empty.skills[0]
+            .reasons
+            .iter()
+            .any(|r| r == "mandatory:code_review")
+    );
+
+    let receipt =
+        LoadedSkillReceiptEntry::from_resolved(&coding_empty.skills[0], "host_pre_turn_injection");
+    let verified = verify_diff_text(
+        "mandatory-receipt-check",
+        &coding_empty,
+        "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn ok() -> bool { true }\n",
+        &VerifyOptions {
+            require_loaded_receipt: true,
+            loaded_receipt: vec![receipt],
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(verified.exit_code, 0);
+    assert_eq!(verified.verdict, VerifyVerdict::AdvisoryOnly);
+    assert_eq!(verified.loaded_receipt.len(), 1);
+    assert_eq!(verified.loaded_receipt[0].pinned_ref, expected_pin);
+
+    let forged = verify_diff_text(
+        "mandatory-forged-receipt-check",
+        &coding_empty,
+        "+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n+pub fn ok() -> bool { true }\n",
+        &VerifyOptions {
+            require_loaded_receipt: true,
+            loaded_receipt: vec![
+                LoadedSkillReceiptEntry::parse_pin(
+                    "coding-and-review-principles@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "host_pre_turn_injection",
+                )
+                .expect("forged pin"),
+            ],
+            ..VerifyOptions::default()
+        },
+    );
+    assert_eq!(forged.verdict, VerifyVerdict::Blocked);
+    assert_eq!(forged.exit_code, 1);
+
+    let multi_ws = TempWorkspace::new("multi-mandatory");
+    multi_ws.write("Cargo.toml", "[package]\nname = \"demo\"\n");
+    multi_ws.write(
+        "app/build.gradle.kts",
+        "plugins { id(\"com.android.application\") }\nandroidx.compose\n",
+    );
+    let coding_capped = resolve_auto_skills(&multi_ws.root, AutoSkillTaskKind::Coding, None, 1)
+        .expect("resolve coding capped");
+    assert_eq!(
+        coding_capped.skills[0].id,
+        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    );
+    let review_capped =
+        resolve_auto_skills(&multi_ws.root, AutoSkillTaskKind::CodeReview, None, 1)
+            .expect("resolve review capped");
+    assert_eq!(
+        review_capped.skills[0].id,
+        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    );
+
+    let general_plain =
+        resolve_auto_skills(&multi_ws.root, AutoSkillTaskKind::General, None, 6)
+            .expect("resolve general plain");
+    assert!(
+        !general_plain
+            .skills
+            .iter()
+            .any(|s| s.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+        "General turns must never auto-resolve coding-and-review-principles: {:?}",
+        general_plain.skills
+    );
+    let general_with_hint = resolve_auto_skills(
+        &empty_ws.root,
+        AutoSkillTaskKind::General,
+        Some("coding-and-review-principles srp code review checklist"),
+        6,
+    )
+    .expect("resolve general with hint");
+    assert!(
+        !general_with_hint
+            .skills
+            .iter()
+            .any(|s| s.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+        "General turns must not auto-resolve coding-and-review-principles even on matching query hints"
     );
 }

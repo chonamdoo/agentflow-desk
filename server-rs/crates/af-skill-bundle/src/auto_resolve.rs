@@ -15,6 +15,17 @@ pub const DEFAULT_MAX_AUTO_SKILLS: usize = 6;
 pub const MAX_AUTO_SKILLS_LIMIT: usize = 20;
 /// Default byte budget for combined `instructions_md` bodies in auto-resolution.
 pub const DEFAULT_AUTO_SKILLS_BYTE_BUDGET: usize = 64 * 1024;
+/// Embedded read-only baseline skill unconditionally injected for coding and code-review turns.
+pub const MANDATORY_CODING_PRINCIPLES_SKILL_ID: &str = "coding-and-review-principles";
+
+/// Returns true when `skill_id` is mandatory for `task_kind` and must occupy priority slot 0.
+pub fn is_mandatory_skill_for_task(skill_id: &str, task_kind: AutoSkillTaskKind) -> bool {
+    skill_id == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        && matches!(
+            task_kind,
+            AutoSkillTaskKind::Coding | AutoSkillTaskKind::CodeReview
+        )
+}
 
 const MAX_SCAN_DEPTH: usize = 4;
 const MAX_DIRS_VISITED: usize = 256;
@@ -233,6 +244,26 @@ struct SkillAffinity {
 }
 
 const AFFINITIES: &[SkillAffinity] = &[
+    SkillAffinity {
+        id: MANDATORY_CODING_PRINCIPLES_SKILL_ID,
+        stacks: &[],
+        primary_for: &[],
+        coding_core: true,
+        review_core: true,
+        review_boost: true,
+        niche: false,
+        keywords: &[
+            "principles",
+            "checklist",
+            "srp",
+            "dry",
+            "slap",
+            "fail-fast",
+            "guard-clauses",
+            "no-comments",
+            "layout-verification",
+        ],
+    },
     SkillAffinity {
         id: "code-generation-discipline",
         stacks: &[],
@@ -521,7 +552,7 @@ const AFFINITIES: &[SkillAffinity] = &[
     SkillAffinity {
         id: "react-native-feature-architecture",
         stacks: &[WorkspaceStack::ReactNative, WorkspaceStack::Expo],
-        primary_for: &[WorkspaceStack::ReactNative],
+        primary_for: &[],
         coding_core: false,
         review_core: false,
         review_boost: false,
@@ -1335,6 +1366,22 @@ fn score_candidate(
     task_kind: AutoSkillTaskKind,
     query_tokens: &[String],
 ) -> Option<(u32, Vec<String>, Vec<WorkspaceStack>)> {
+    if candidate.id == MANDATORY_CODING_PRINCIPLES_SKILL_ID {
+        return match task_kind {
+            AutoSkillTaskKind::Coding => Some((
+                u32::MAX,
+                vec!["mandatory:coding".to_string()],
+                Vec::new(),
+            )),
+            AutoSkillTaskKind::CodeReview => Some((
+                u32::MAX,
+                vec!["mandatory:code_review".to_string()],
+                Vec::new(),
+            )),
+            AutoSkillTaskKind::General => None,
+        };
+    }
+
     let affinity = find_affinity(candidate.id);
     let mut score = 0u32;
     let mut reasons = Vec::new();
@@ -1399,7 +1446,7 @@ fn score_candidate(
             }
             AutoSkillTaskKind::CodeReview => {
                 if aff.review_core {
-                    score = score.saturating_add(130);
+                    score = score.saturating_add(136);
                     reasons.push("core:code_review".to_string());
                 } else if aff.review_boost && (aff.stacks.is_empty() || !matched_stacks.is_empty()) {
                     let boost = if !matched_stacks.is_empty() { 80 } else { 45 };
@@ -1452,6 +1499,12 @@ fn score_candidate(
         let bounded_bonus = query_bonus.min(cap);
         if query_hits > 0 && bounded_bonus > 0 {
             score = score.saturating_add(bounded_bonus);
+            if explicit_query_hit
+                && affinity.is_some_and(|a| a.niche)
+                && !matched_stacks.is_empty()
+            {
+                score = score.saturating_add(25);
+            }
             reasons.push(format!("query_matches:{query_hits}"));
         }
     }
@@ -1557,7 +1610,7 @@ fn candidates_from_releases(releases: &[ReviewedRelease]) -> Vec<SkillCandidate<
         .collect()
 }
 
-/// Resolves stack-matched skills from the 72 compile-time embedded skills for explicit stacks with a caller-specified byte budget.
+/// Resolves stack-matched skills from the compile-time embedded reviewed skills for explicit stacks with a caller-specified byte budget.
 pub fn resolve_auto_skills_for_stacks(
     stacks: &[WorkspaceStack],
     task_kind: AutoSkillTaskKind,
@@ -1577,7 +1630,7 @@ pub fn resolve_auto_skills_for_stacks(
     ))
 }
 
-/// Detects workspace stacks offline and resolves top-K matching skills from the 72 compile-time embedded skills with an explicit byte budget.
+/// Detects workspace stacks offline and resolves top-K matching skills from the compile-time embedded reviewed skills with an explicit byte budget.
 pub fn resolve_auto_skills_with_budget(
     workspace_root: &Path,
     task_kind: AutoSkillTaskKind,
@@ -1589,7 +1642,7 @@ pub fn resolve_auto_skills_with_budget(
     resolve_auto_skills_for_stacks(&stacks, task_kind, query_hint, max_skills, byte_budget)
 }
 
-/// Detects workspace stacks offline and resolves top-K matching skills from the 72 compile-time embedded skills using the default byte budget.
+/// Detects workspace stacks offline and resolves top-K matching skills from the compile-time embedded reviewed skills using the default byte budget.
 pub fn resolve_auto_skills(
     workspace_root: &Path,
     task_kind: AutoSkillTaskKind,

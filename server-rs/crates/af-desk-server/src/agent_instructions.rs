@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use af_skill_bundle::auto_resolve::{
     AutoSkillResolution, AutoSkillTaskKind, DEFAULT_MAX_AUTO_SKILLS, MAX_AUTO_SKILLS_LIMIT,
-    ResolvedAutoSkill, detect_workspace_stacks, resolve_auto_skills,
+    ResolvedAutoSkill, detect_workspace_stacks, is_mandatory_skill_for_task, resolve_auto_skills,
 };
 use af_skill_bundle::fs_no_follow::{append_line_no_follow, read_utf8_no_follow_ancestors};
 use af_skill_bundle::registry::reviewed_releases;
@@ -21,32 +21,22 @@ use crate::providers::SupportedProvider;
 /// Canonical filename for unified AgentFlow agent instructions.
 pub const AGENTFLOW_INSTRUCTIONS_FILENAME: &str = "INSTRUCTIONS.md";
 
-/// Built-in default unified instructions (10 core review checks and 8 design/coding principles).
-pub const DEFAULT_AGENTFLOW_INSTRUCTIONS_MD: &str = r#"# AgentFlow 기본 공통 지침
+/// Built-in default unified instructions (ELI5 + ASD-STE100 starter shared across Claude, Codex, and Antigravity).
+pub const DEFAULT_AGENTFLOW_INSTRUCTIONS_MD: &str = r#"# 기본 응답 지침 (Claude · Codex · Antigravity 공통)
 
-## 기본 점검 기준 (10항목)
+## 쉬운 설명 (ELI5 원칙)
+- 결론과 이유, 다음 할 일을 먼저 말한다.
+- 전문 용어를 처음 쓸 때는 일상어로 짧게 풀어 설명한다.
+- 억지 비유나 과장 표현은 쓰지 않는다.
 
-1. **코드 일관성**: 기존 프로젝트의 구조, 명명 규칙, 작성 방식을 따른다.
-2. **분량 조절**: 함수·메서드·변경 규모를 이해하고 검증하기 쉬운 크기로 유지한다. 무조건 짧게만 나누지 않는다.
-3. **회귀 방지**: 수정으로 기존 기능이 망가지지 않도록 관련 테스트를 실행한다. 버그 수정 시 재현 테스트를 추가한다.
-4. **보안성**: 입력값, 권한, 민감정보 노출, 비밀키 관리를 확인한다.
-5. **기능 정확도**: 정상 동작뿐 아니라 경계값, 실패 상황, 동시 실행에서도 요구사항을 충족하는지 확인한다.
-6. **작업 범위**: 요청한 변경에 집중하고, 관련 없는 리팩터링은 섞지 않는다.
-7. **코드 품질**: 읽기 쉽고, 테스트하기 쉽고, 의도가 명확한 코드를 작성한다.
-8. **유지보수성**: 변경의 영향 범위를 작게 유지하고 불필요한 의존성과 복잡성을 줄인다.
-9. **중복 코드**: 같은 규칙이나 로직이 반복되는지 확인하되, 겉모양만 비슷한 코드를 억지로 합치지 않는다.
-10. **코드를 더 의심하라**: 기존 코드나 AI가 만든 코드를 정답으로 가정하지 않는다. 가정, 예외, 상태 변화를 테스트와 근거로 검증한다.
+## 간결한 문장 (ASD-STE100 원칙)
+- 한 문장에 한 가지 내용만 담고 짧게 쓴다.
+- 수동형 대신 누가 무엇을 하는지 드러나는 능동형으로 쓴다.
+- 같은 개념에는 같은 용어를 일관되게 쓴다.
 
-## 8가지 설계·작성 원칙 (1~8)
-
-1. **단일 책임 원칙(SRP)**: 함수나 모듈이 하나의 책임에만 집중하도록 구성한다("코드를 변경해야 하는 이유가 하나인가?").
-2. **부수 효과 최소화**: 결과를 반환하는 것 외에 외부 상태를 몰래 바꾸지 않고, 필요한 I/O나 상태 변경은 경계를 명확히 드러낸다.
-3. **중복 배제 원칙(DRY)**: 같은 지식이나 비즈니스 규칙을 여러 곳에 흩어 놓지 않고 한 곳에서 관리한다.
-4. **매개변수 최소화**: 매개변수가 많아지면 책임을 점검하고 의미상 관련 있는 값들을 구조체·객체로 묶는다.
-5. **빠른 실패 원칙(Fail-Fast)**: 잘못된 입력이나 상태를 발견하면 가능한 한 빨리 처리를 중단하고 원인을 명확히 알린다.
-6. **가드 절(Guard Clauses)**: 함수 앞부분에서 예외·처리 불가능 조건을 먼저 걸러내 중첩 조건문을 줄이고 정상 흐름을 읽기 쉽게 만든다.
-7. **단일 추상화 수준 원칙(SLAP)**: 한 함수 안에서는 비슷한 추상화 수준의 작업만 다루고 저수준 세부 구현을 뒤섞지 않는다.
-8. **수신 객체 명시(Explicit Receivers)**: 어떤 객체의 함수·속성을 사용하는지 명확히 드러내 스코프 혼동과 암묵적 참조를 피한다."#;
+## 정확성
+- 코드, 명령어, 파일 경로, 오류 문구는 원문 그대로 유지한다.
+- 확인하지 않은 내용은 추측하지 않고 확인이 필요하다고 밝힌다."#;
 
 const MAX_INSTRUCTIONS_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DIFF_DP_CELLS: usize = 4_000_000;
@@ -159,9 +149,14 @@ fn format_auto_skills_prompt_section(
         }
         let skills_left = skill_count.saturating_sub(idx).max(1);
         let fair_share = remaining.saturating_sub(header.len()) / skills_left;
+        let min_share = if is_mandatory_skill_for_task(&skill.id, resolution.task_kind) {
+            skill.instructions_md.len().min(6_144)
+        } else {
+            512
+        };
         let max_body = remaining
             .saturating_sub(header.len())
-            .min(fair_share.max(512));
+            .min(fair_share.max(min_share));
         let body = if skill.instructions_md.len() <= max_body {
             skill.instructions_md.as_str().to_string()
         } else {
@@ -263,8 +258,9 @@ pub fn resolve_workspace_auto_skills_injection(
             Ok(auto) => {
                 let target_cap = clamped_max.max(candidate_skills.len());
                 for skill in auto.skills {
-                    if candidate_skills.len() >= target_cap {
-                        break;
+                    let is_mandatory = is_mandatory_skill_for_task(&skill.id, policy.task_kind);
+                    if !is_mandatory && candidate_skills.len() >= target_cap {
+                        continue;
                     }
                     if !seen_ids.insert(skill.id.clone()) {
                         continue;
@@ -1567,7 +1563,7 @@ pub fn discover_loaded_session_config(
         } else {
             (
                 "INSTRUCTIONS.md (기본 내장)",
-                "기본 점검 기준 10항목 · 8가지 설계·작성 원칙 (자동 주입)",
+                "기본 응답 지침 · ELI5·ASD-STE100 원칙 (자동 주입)",
             )
         };
         files.push(build_config_file_entry(ConfigFileEntrySpec {
@@ -1684,13 +1680,19 @@ mod tests {
         let default_only = load_effective_instructions(&data_dir, Some(&project_dir))
             .expect("default global instructions");
         assert!(default_only.starts_with("[Global Instructions]\n"));
-        assert!(default_only.contains("기본 점검 기준 (10항목)"));
-        assert!(default_only.contains("8가지 설계·작성 원칙 (1~8)"));
+        assert!(default_only.contains("# 기본 응답 지침 (Claude · Codex · Antigravity 공통)"));
+        assert!(default_only.contains("쉬운 설명 (ELI5 원칙)"));
+        assert!(default_only.contains("간결한 문장 (ASD-STE100 원칙)"));
+        assert!(!default_only.contains("단일 책임"));
+        assert!(!default_only.contains("기본 점검 기준"));
+        assert!(!default_only.contains("8가지 설계·작성 원칙"));
+        assert!(!default_only.contains("AgentFlow 기본 공통 지침"));
 
         fs::write(project_instructions_path(&project_dir), "Run unit tests first.").unwrap();
         let default_plus_project = load_effective_instructions(&data_dir, Some(&project_dir))
             .expect("default global plus project");
-        assert!(default_plus_project.contains("기본 점검 기준 (10항목)"));
+        assert!(default_plus_project.contains("쉬운 설명 (ELI5 원칙)"));
+        assert!(!default_plus_project.contains("단일 책임"));
         assert!(default_plus_project.contains("[Project Instructions]\nRun unit tests first."));
 
         fs::write(global_instructions_path(&data_dir), "  Use concise Korean.  \n").unwrap();
@@ -1933,6 +1935,114 @@ mod tests {
                 .as_deref()
                 .is_some_and(|r| r.contains("exceeds"))
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_workspace_auto_skills_injection_enforces_mandatory_coding_principles_and_excludes_general() {
+        use af_skill_bundle::auto_resolve::MANDATORY_CODING_PRINCIPLES_SKILL_ID;
+
+        let root = temp_dir("mandatory-principles");
+        let data_dir = root.join("data");
+        let empty_ws = root.join("empty-ws");
+        let rust_ws = root.join("rust-ws");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&empty_ws).unwrap();
+        fs::create_dir_all(&rust_ws).unwrap();
+        fs::write(rust_ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        let coding_empty = resolve_workspace_auto_skills_injection(
+            &data_dir,
+            &empty_ws,
+            &AutoSkillsPolicy {
+                task_kind: AutoSkillTaskKind::Coding,
+                max_skills: 1,
+                ..AutoSkillsPolicy::default()
+            },
+        )
+        .expect("coding empty injection");
+        assert_eq!(
+            coding_empty.loaded_receipt[0].slug,
+            MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        );
+        assert!(coding_empty.loaded_receipt[0].pinned_ref.contains("@sha256:"));
+        assert!(coding_empty.prompt_section.contains("단일 책임"));
+        assert!(!coding_empty.prompt_section.contains("[truncated to prompt budget]"));
+
+        let coding_pinned_full = resolve_workspace_auto_skills_injection(
+            &data_dir,
+            &rust_ws,
+            &AutoSkillsPolicy {
+                task_kind: AutoSkillTaskKind::Coding,
+                max_skills: 1,
+                pinned_skill_ids: vec!["security-audit".to_string()],
+                ..AutoSkillsPolicy::default()
+            },
+        )
+        .expect("coding with owner pins");
+        assert!(
+            coding_pinned_full
+                .loaded_receipt
+                .iter()
+                .any(|r| r.slug == "security-audit" && r.source == "owner_pin")
+        );
+        assert!(
+            coding_pinned_full
+                .loaded_receipt
+                .iter()
+                .any(|r| r.slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+                    && r.source == "host_pre_turn_injection"),
+            "Mandatory coding-and-review-principles must not be dropped when owner pins fill max_skills"
+        );
+
+        let review = resolve_workspace_auto_skills_injection(
+            &data_dir,
+            &empty_ws,
+            &AutoSkillsPolicy {
+                task_kind: AutoSkillTaskKind::CodeReview,
+                max_skills: 1,
+                ..AutoSkillsPolicy::default()
+            },
+        )
+        .expect("review empty injection");
+        assert_eq!(
+            review.loaded_receipt[0].slug,
+            MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        );
+
+        let general = resolve_workspace_auto_skills_injection(
+            &data_dir,
+            &empty_ws,
+            &AutoSkillsPolicy {
+                task_kind: AutoSkillTaskKind::General,
+                query_hint: Some("coding-and-review-principles code review srp".to_string()),
+                ..AutoSkillsPolicy::default()
+            },
+        );
+        assert!(
+            general.is_none_or(|inj| !inj
+                .loaded_receipt
+                .iter()
+                .any(|r| r.slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID)),
+            "General turns must not auto-inject coding-and-review-principles"
+        );
+
+        let general_pinned = resolve_workspace_auto_skills_injection(
+            &data_dir,
+            &empty_ws,
+            &AutoSkillsPolicy {
+                task_kind: AutoSkillTaskKind::General,
+                pinned_skill_ids: vec![MANDATORY_CODING_PRINCIPLES_SKILL_ID.to_string()],
+                ..AutoSkillsPolicy::default()
+            },
+        )
+        .expect("general explicit pin");
+        assert_eq!(
+            general_pinned.loaded_receipt[0].slug,
+            MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        );
+        assert_eq!(general_pinned.loaded_receipt[0].source, "owner_pin");
 
         let _ = fs::remove_dir_all(&root);
     }

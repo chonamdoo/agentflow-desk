@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::{
     AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, AutoSkillsPolicy,
-    MAX_AUTO_SKILLS_PROMPT_BYTES, MAX_RESUMED_SKILL_REMINDER_BYTES, persist_session_skill_receipts,
+    DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, MAX_AUTO_SKILLS_PROMPT_BYTES,
+    MAX_RESUMED_SKILL_REMINDER_BYTES, persist_session_skill_receipts,
     resolve_workspace_auto_skills_injection, session_skill_receipts_path,
 };
 use af_desk_server::config::{Config, HostMode};
@@ -21,7 +22,9 @@ use af_desk_server::session_runner::{
     CliTurnInvocationInput, ToolProfile, TurnPermissionPolicy, build_cli_turn_invocation,
     prepare_session_turn_context, resolve_session_turn_instructions_with_receipts,
 };
-use af_skill_bundle::auto_resolve::{AutoSkillTaskKind, resolve_auto_skills};
+use af_skill_bundle::auto_resolve::{
+    AutoSkillTaskKind, MANDATORY_CODING_PRINCIPLES_SKILL_ID, resolve_auto_skills,
+};
 use af_skill_bundle::verify::{
     CHECK_KOTLIN_CONCURRENCY, CheckStatus, VerifyOptions, VerifyVerdict, verify_diff_text,
     verify_workspace_diff,
@@ -939,5 +942,133 @@ async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_lo
             size_after_b,
             "provider={provider} 20 unchanged resumed turns must add 0 bytes to receipt log"
         );
+    }
+}
+
+#[tokio::test]
+async fn coding_and_review_turns_always_inject_bundled_principles_while_general_turns_and_starter_stay_clean() {
+    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("기본 응답 지침"));
+    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("쉬운 설명 (ELI5 원칙)"));
+    assert!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("간결한 문장 (ASD-STE100 원칙)"));
+    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("단일 책임"));
+    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("기본 점검 기준"));
+    assert!(!DEFAULT_AGENTFLOW_INSTRUCTIONS_MD.contains("8가지 설계·작성 원칙"));
+
+    for provider in ALL_PROVIDERS {
+        let env = TempEnv::new(&format!("mandatory-principles-{provider}"));
+        let db = env.open_empty_db();
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "EmptyStackProj",
+                "path": env.workspace.display().to_string(),
+            }))
+            .expect("project");
+
+        let (coding_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+                "startMeta": { "maxAutoSkills": 1 }
+            }))
+            .expect("coding session");
+        let (coding_inst, coding_receipts) = resolve_session_turn_instructions_with_receipts(
+            &db,
+            &env.data_dir,
+            &coding_sess,
+            &coding_sess.cwd,
+            Some("Implement helper"),
+        )
+        .await;
+        let coding_text = coding_inst.as_deref().expect("coding instructions");
+        assert!(
+            coding_receipts[0].slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+                && coding_receipts[0].pinned_ref.contains("@sha256:"),
+            "provider={provider} coding receipts={coding_receipts:?}"
+        );
+        assert!(coding_text.contains("coding-and-review-principles@sha256:"));
+        assert!(coding_text.contains("단일 책임"));
+        assert!(coding_text.contains("쉬운 설명 (ELI5 원칙)"));
+
+        let (review_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "reviewer",
+                "cwd": env.workspace.display().to_string(),
+                "startMeta": { "maxAutoSkills": 1 }
+            }))
+            .expect("review session");
+        let (review_inst, review_receipts) = resolve_session_turn_instructions_with_receipts(
+            &db,
+            &env.data_dir,
+            &review_sess,
+            &review_sess.cwd,
+            Some("Review this change"),
+        )
+        .await;
+        let review_text = review_inst.as_deref().expect("review instructions");
+        assert!(
+            review_receipts[0].slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+                && review_receipts[0].pinned_ref.contains("@sha256:"),
+            "provider={provider} review receipts={review_receipts:?}"
+        );
+        assert!(review_text.contains("Task kind: code_review"));
+        assert!(review_text.contains("coding-and-review-principles@sha256:"));
+
+        let (general_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+                "startMeta": { "taskKind": "general" }
+            }))
+            .expect("general session");
+        let (general_inst, general_receipts) = resolve_session_turn_instructions_with_receipts(
+            &db,
+            &env.data_dir,
+            &general_sess,
+            &general_sess.cwd,
+            Some("Summarize meeting notes"),
+        )
+        .await;
+        assert!(
+            !general_receipts
+                .iter()
+                .any(|r| r.slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+            "provider={provider} general turns must not auto-inject coding-and-review-principles"
+        );
+        let general_text = general_inst.as_deref().expect("general starter instructions");
+        assert!(general_text.contains("쉬운 설명 (ELI5 원칙)"));
+        assert!(!general_text.contains("coding-and-review-principles@sha256:"));
+        assert!(!general_text.contains("단일 책임"));
+
+        let (general_pinned_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": provider,
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+                "startMeta": {
+                    "taskKind": "general",
+                    "pinnedSkills": [MANDATORY_CODING_PRINCIPLES_SKILL_ID]
+                }
+            }))
+            .expect("general pinned session");
+        let (_, general_pinned_receipts) = resolve_session_turn_instructions_with_receipts(
+            &db,
+            &env.data_dir,
+            &general_pinned_sess,
+            &general_pinned_sess.cwd,
+            Some("Explain SRP"),
+        )
+        .await;
+        assert_eq!(
+            general_pinned_receipts[0].slug,
+            MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        );
+        assert_eq!(general_pinned_receipts[0].source, "owner_pin");
     }
 }

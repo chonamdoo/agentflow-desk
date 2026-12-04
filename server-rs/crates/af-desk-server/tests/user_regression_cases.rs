@@ -1742,7 +1742,10 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
         .position(|a| a == "--append-system-prompt")
         .expect("claude worker receives default unified instructions");
     assert!(worker_args[wsys_idx + 1].contains("[Global Instructions]"));
-    assert!(worker_args[wsys_idx + 1].contains("기본 점검 기준 (10항목)"));
+    assert!(worker_args[wsys_idx + 1].contains("기본 응답 지침"));
+    assert!(worker_args[wsys_idx + 1].contains("쉬운 설명 (ELI5 원칙)"));
+    assert!(worker_args[wsys_idx + 1].contains("coding-and-review-principles@sha256:"));
+    assert!(worker_args[wsys_idx + 1].contains("기본 점검 기준"));
     let worker_joined = worker_args.join("\n");
     assert!(!worker_joined.contains("AgentFlow Project Manager"));
     assert!(!worker_joined.contains("AgentFlow Home Orchestrator"));
