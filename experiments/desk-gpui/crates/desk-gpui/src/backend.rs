@@ -39,7 +39,8 @@ use desk_protocol::{
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, SendRoomMessageRequest, ServerTranscriptSearchQuery,
-    ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SetNetworkPasswordRequest,
+    ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SessionWorkItem,
+    SetNetworkPasswordRequest,
     SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse,
     SetupStatusResponse, StartSessionOutcome, StartSessionRequest, TailscalePairRequest,
     TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields,
@@ -232,7 +233,11 @@ pub enum BackendMsg {
     ThreadLoaded {
         session_id: String,
         generation: u64,
-        result: Result<(String, String, Vec<ThreadItemView>, usize), String>,
+        result: Result<(String, String, Vec<ThreadItemView>, usize, Vec<SessionWorkItem>), String>,
+    },
+    WorkItemsUpdated {
+        session_id: String,
+        result: Result<Vec<SessionWorkItem>, String>,
     },
     ChatSendFinished {
         request: u64,
@@ -1535,12 +1540,43 @@ impl BackendController {
                     let status = format!("{:?}", snap.session.status).to_lowercase();
                     let raw_item_count = snap.items.len();
                     let views = build_thread_items(&snap);
-                    Ok((title, status, views, raw_item_count))
+                    let work_items = snap.work_items;
+                    Ok((title, status, views, raw_item_count, work_items))
                 });
             let _ = tx
                 .send(BackendMsg::ThreadLoaded {
                     session_id,
                     generation,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn transition_work_item(
+        &self,
+        session_id: String,
+        item_id: String,
+        status: String,
+        evidence_ref: Option<String>,
+    ) {
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let res = client
+                .transition_session_work_item(
+                    &session_id,
+                    &item_id,
+                    &status,
+                    evidence_ref.as_deref(),
+                )
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::WorkItemsUpdated {
+                    session_id,
                     result: res,
                 })
                 .await;
@@ -9559,6 +9595,7 @@ mod tests {
                 wrong_thread,
                 failed,
             ],
+            work_items: vec![],
             earlier_turns: 0,
             has_more_turns: None,
             focused: None,
@@ -9694,6 +9731,7 @@ Idle: 2
             threads: vec![],
             turns: vec![],
             items: vec![],
+            work_items: vec![],
             earlier_turns: 0,
             has_more_turns: None,
             focused: None,
@@ -9897,6 +9935,7 @@ Idle: 2
                     }),
                 ),
             ],
+            work_items: Vec::new(),
             earlier_turns: 0,
             has_more_turns: None,
             focused: None,

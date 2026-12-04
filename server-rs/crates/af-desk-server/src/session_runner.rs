@@ -313,6 +313,7 @@ pub struct CliCacheMetrics {
     pub peak_context_tokens: Option<i64>,
     pub cache_write_5m_tokens: Option<i64>,
     pub cache_write_1h_tokens: Option<i64>,
+    pub compact_boundary_seen: bool,
     pub(crate) seen_message_ids: HashSet<String>,
 }
 
@@ -367,6 +368,12 @@ impl CliUsageSnapshot {
         self.cache_metrics
             .as_deref()
             .and_then(|m| m.cache_write_1h_tokens)
+    }
+
+    pub fn compact_boundary_seen(&self) -> bool {
+        self.cache_metrics
+            .as_deref()
+            .is_some_and(|m| m.compact_boundary_seen)
     }
 
     pub fn has_tokens(&self) -> bool {
@@ -3147,7 +3154,7 @@ async fn resolve_session_resume_decision(
     db: &Arc<DeskDb>,
     session: &SessionRecord,
     turn_id: &str,
-) -> Result<SessionResumeDecision, DbError> {
+) -> Result<(SessionResumeDecision, Option<i64>), DbError> {
     let sid = session.id.clone();
     let tid = turn_id.to_string();
     let role = session.role.clone();
@@ -3156,18 +3163,23 @@ async fn resolve_session_resume_decision(
     let incoming_token = session.resume_token.clone();
     run_db(db, move |d| {
         let latest_usage = d.latest_session_usage_metrics(&sid, Some(&tid))?;
+        let prev_last_context_tokens = latest_usage
+            .as_ref()
+            .map(|u| u.last_context_tokens)
+            .filter(|&tokens| tokens > 0);
         let prior_outcome = d.latest_prior_session_turn_outcome(&sid, &tid)?;
         let prior_ref = prior_outcome
             .as_ref()
             .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
-        Ok(evaluate_session_resume_policy(
+        let decision = evaluate_session_resume_policy(
             &role,
             &provider,
             model.as_deref(),
             incoming_token.as_deref(),
             latest_usage.as_ref(),
             prior_ref,
-        ))
+        );
+        Ok((decision, prev_last_context_tokens))
     })
     .await
 }
@@ -4310,9 +4322,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
             };
 
-        let resume_decision =
+        let (resume_decision, prev_last_context_tokens) =
             match resolve_session_resume_decision(&db, &session, &turn_id).await {
-                Ok(decision) => decision,
+                Ok(pair) => pair,
                 Err(err) => {
                     let session_lock = state.session_lock(&session.id);
                     let _session_guard = session_lock.lock().await;
@@ -4391,8 +4403,18 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         }
         let instructions = prepared_turn.instructions;
         let prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
-        let effective_prompt = prepared_turn.effective_prompt;
         let turn_context_delivery = prepared_turn.turn_context_delivery;
+        let work_items_block = crate::work_items::build_open_work_items_block(
+            &db,
+            &session,
+            is_compacted_turn(&session, &prompt),
+            resume_decision.reseed_reason.is_some() || resume_decision.use_structured_handoff,
+        )
+        .await;
+        let effective_prompt = crate::work_items::prepend_open_work_items_block(
+            &prepared_turn.effective_prompt,
+            work_items_block.as_deref(),
+        );
         let handoff_context = match resolve_handoff_context_for_session(
             &db,
             &session,
@@ -4639,6 +4661,22 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     output.usage.as_ref(),
                 )
                 .await;
+                let sid_compact = session.id.clone();
+                let usage_for_compact = output.usage.clone();
+                let auto_compacted = run_db(&db, move |d| {
+                    Ok(crate::work_items::observe_turn_compaction_signals(
+                        d,
+                        &sid_compact,
+                        prev_last_context_tokens,
+                        usage_for_compact.as_ref(),
+                    ))
+                })
+                .await
+                .ok()
+                .flatten();
+                if auto_compacted.is_some() {
+                    turn_context_dedup::invalidate_session_turn_context(&session.id);
+                }
                 complete_turn_and_notify(
                     &db,
                     &realtime,

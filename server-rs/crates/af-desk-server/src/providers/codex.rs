@@ -736,6 +736,15 @@ pub(crate) fn ingest_codex_value(
                 .and_then(|info| non_empty_trimmed(info.get("model")))
         });
     }
+    let ev_type = val.get("type").and_then(Value::as_str);
+    let payload_type = val.pointer("/payload/type").and_then(Value::as_str);
+    if matches!(
+        ev_type,
+        Some("compact_boundary" | "context_compacted" | "turn.compacted")
+    ) || matches!(payload_type, Some("compact_boundary" | "context_compacted"))
+    {
+        snapshot.cache_metrics_mut().compact_boundary_seen = true;
+    }
     if val.get("type").and_then(Value::as_str) == Some("turn.completed")
         && let Some(usage) = val.get("usage").filter(|u| u.is_object())
     {

@@ -204,6 +204,12 @@ async fn dispatch_session_turn_action(
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if action == "compact" {
             crate::session_runner::invalidate_session_turn_context(&sid);
+            let sid_compact = sid.clone();
+            let _ = run_db(ctx.db, move |db| {
+                crate::work_items::mark_session_compacted(db, &sid_compact, "manual_compact");
+                Ok(())
+            })
+            .await;
         }
         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     }
@@ -420,6 +426,12 @@ pub async fn handle(
         }
 
         if let Some(action) = sub {
+            if let Some(resp) =
+                crate::work_items::handle_session_work_items_route(method, sid.clone(), action, ctx)
+                    .await
+            {
+                return Some(resp);
+            }
             if action == "resume-recovery" && *method == Method::POST {
                 let lock = ctx.state.session_lock(&sid);
                 let _guard = lock.lock().await;

@@ -298,7 +298,8 @@ pub use tool_search::{
 };
 pub use transcript::{
     AssistantMessageFields, ErrorItemFields, Item, ItemRecord, ItemStatus, NoticeItemFields,
-    ReasoningItemFields, SendMessageResponse, SendMessageStatus, SessionSnapshot, TextItemFields,
+    ReasoningItemFields, SendMessageResponse, SendMessageStatus, SessionSnapshot, SessionWorkItem,
+    TextItemFields,
     Thread, ToolCallItemFields, ToolKind, ToolOutput, TranscriptUserInput, Turn, TurnStatus,
     UserMessageFields, WhenBusy,
 };

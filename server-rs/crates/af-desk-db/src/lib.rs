@@ -25,6 +25,7 @@ pub mod storage_maintenance;
 pub mod tool_schema;
 pub mod types;
 pub mod validation;
+pub mod work_items;
 pub mod write;
 pub mod write_bots;
 pub mod write_realtime;
@@ -65,6 +66,12 @@ pub use validation::{
     validate_strict_datetime,
 };
 pub use write::CreateQaRequestOutcome;
+pub use work_items::{
+    ERR_EVIDENCE_REQUIRED_FOR_COMPLETION, SessionWorkItemRecord,
+    TransitionSessionWorkItemInput, UpsertSessionWorkItemInput, UpsertSessionWorkItemOutcome,
+    WORK_ITEM_STATUS_BLOCKED, WORK_ITEM_STATUS_DROPPED_BY_USER, WORK_ITEM_STATUS_IN_PROGRESS,
+    WORK_ITEM_STATUS_OPEN, WORK_ITEM_STATUS_VERIFIED_DONE, WORK_ITEM_USER_CONFIRMED_EVIDENCE,
+};
 pub use write_sessions::{
     is_placeholder_session_cwd, is_resume_poisoning_failure_code,
     resolve_session_cwd_from_project,

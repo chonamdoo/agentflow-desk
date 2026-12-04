@@ -762,7 +762,8 @@ fn transcript_session_id(raw: &RawEventEnvelope) -> Option<&str> {
         || ty.starts_with("agent.thread.")
         || ty.starts_with("agent.session.")
         || ty == "session.updated"
-        || ty == "session.created";
+        || ty == "session.created"
+        || ty == "session.work_items.updated";
     if !is_transcript_event {
         return None;
     }

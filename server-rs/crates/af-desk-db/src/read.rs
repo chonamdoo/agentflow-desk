@@ -736,6 +736,7 @@ impl DeskDb {
             let threads = list_threads_on_conn(conn, session_id)?;
             let all_turns = list_turns_on_conn(conn, session_id)?;
             let all_items = list_items_on_conn(conn, session_id)?;
+            let work_items = crate::work_items::list_session_work_items_on_conn(conn, session_id)?;
 
             let Some(limit) = turns_limit else {
                 return Ok(SessionSnapshotResponse {
@@ -744,6 +745,7 @@ impl DeskDb {
                     threads,
                     turns: all_turns,
                     items: all_items,
+                    work_items,
                     earlier_turns: 0,
                     has_more_turns: None,
                 });
@@ -762,6 +764,7 @@ impl DeskDb {
                     threads: Vec::new(),
                     turns: Vec::new(),
                     items: Vec::new(),
+                    work_items,
                     earlier_turns: 0,
                     has_more_turns: Some(false),
                 });
@@ -854,6 +857,7 @@ impl DeskDb {
                 threads: out_threads,
                 turns: out_turns,
                 items: included_items,
+                work_items,
                 earlier_turns,
                 has_more_turns: Some(has_more),
             })

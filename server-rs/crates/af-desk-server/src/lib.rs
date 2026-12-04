@@ -47,3 +47,4 @@ pub mod static_web;
 pub mod storage_maintenance_task;
 pub mod tailscale_serve;
 mod turn_files;
+pub mod work_items;

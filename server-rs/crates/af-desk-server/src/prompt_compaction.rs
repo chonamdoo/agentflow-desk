@@ -84,6 +84,13 @@ pub enum LiveOpenItemRef {
         run_id: String,
         state: String,
     },
+    WorkItem {
+        id: String,
+        origin_turn_seq: i64,
+        status: String,
+        title: String,
+        verbatim_constraint: Option<String>,
+    },
 }
 
 impl LiveOpenItemRef {
@@ -120,6 +127,22 @@ impl LiveOpenItemRef {
             Self::BotRun { seq, run_id, state } => {
                 format!("- bot_run {run_id} (msg #{seq}): state={state}")
             }
+            Self::WorkItem {
+                id,
+                origin_turn_seq,
+                status,
+                title,
+                verbatim_constraint,
+            } => match verbatim_constraint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(constraint) => {
+                    format!("- [{status}] #{origin_turn_seq} ({id}) {title} | constraint: {constraint}")
+                }
+                None => format!("- [{status}] #{origin_turn_seq} ({id}) {title}"),
+            },
         }
     }
 }

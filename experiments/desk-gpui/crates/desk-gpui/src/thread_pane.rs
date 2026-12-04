@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, McpPreviewServer,
-    ResumableSessionEntry, StartSessionRequest,
+    ResumableSessionEntry, SessionWorkItem, StartSessionRequest,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId,
@@ -1266,6 +1266,76 @@ fn is_workflow_lookup(text: &str) -> bool {
     text.split_whitespace().next() == Some("/btw")
 }
 
+/// Callback invoked when the user confirms or drops a session work item from the thread checklist bar.
+pub type WorkItemTransitionHandler =
+    Arc<dyn Fn(String, String, String, Option<String>) + Send + Sync>;
+
+/// Returns the plain-Korean SSOT status badge specification for a work-item status.
+pub fn work_item_status_badge_spec(status: &str) -> StatusBadgeSpec {
+    match status {
+        "in_progress" => StatusBadgeSpec {
+            glyph: "●",
+            label: "진행 중",
+            tone: StatusTone::Running,
+        },
+        "blocked" => StatusBadgeSpec {
+            glyph: "!",
+            label: "막힘",
+            tone: StatusTone::Needs,
+        },
+        "verified_done" => StatusBadgeSpec {
+            glyph: "✓",
+            label: "완료",
+            tone: StatusTone::Done,
+        },
+        "dropped_by_user" => StatusBadgeSpec {
+            glyph: "–",
+            label: "제외됨",
+            tone: StatusTone::Idle,
+        },
+        _ => StatusBadgeSpec {
+            glyph: "○",
+            label: "대기",
+            tone: StatusTone::Idle,
+        },
+    }
+}
+
+/// Counts unfinished work items (`open`, `in_progress`, or `blocked`).
+pub fn count_open_work_items(items: &[SessionWorkItem]) -> usize {
+    items.iter().filter(|item| item.is_open()).count()
+}
+
+/// Formats a plain-Korean continuation prompt containing only unfinished work items and their verbatim constraints.
+pub fn build_unfinished_work_items_resume_prompt(items: &[SessionWorkItem]) -> Option<String> {
+    let open: Vec<&SessionWorkItem> = items.iter().filter(|item| item.is_open()).collect();
+    if open.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(open.len() + 2);
+    lines.push("남은 작업 항목을 이어서 진행해 주세요. 각 항목의 조건을 그대로 지켜 주세요.".to_string());
+    lines.push(String::new());
+    for item in open {
+        let status_label = work_item_status_badge_spec(&item.status).label;
+        match item
+            .verbatim_constraint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(constraint) => lines.push(format!(
+                "- [{status_label}] #{} {} (조건: {})",
+                item.origin_turn_seq, item.title, constraint
+            )),
+            None => lines.push(format!(
+                "- [{status_label}] #{} {}",
+                item.origin_turn_seq, item.title
+            )),
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 struct SavedComposer {
     composer: ComposerBuffer,
     files: Vec<ComposerAttachment>,
@@ -1353,6 +1423,10 @@ pub struct ThreadPane {
     pub workspace_root: Option<PathBuf>,
     pub session_context_tokens: Option<u64>,
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
+    pub work_items: Vec<SessionWorkItem>,
+    work_items_session_id: Option<String>,
+    pub work_items_expanded: bool,
+    on_transition_work_item: Option<WorkItemTransitionHandler>,
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
@@ -1475,9 +1549,374 @@ impl ThreadPane {
             workspace_root: None,
             session_context_tokens: None,
             compact_suggestion_dismissed_sessions: std::collections::VecDeque::new(),
+            work_items: Vec::new(),
+            work_items_session_id: None,
+            work_items_expanded: false,
+            on_transition_work_item: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
         }
+    }
+
+    pub fn set_on_transition_work_item(&mut self, handler: WorkItemTransitionHandler) {
+        self.on_transition_work_item = Some(handler);
+    }
+
+    pub fn set_work_items(&mut self, session_id: String, items: Vec<SessionWorkItem>) {
+        if self.work_items_session_id.as_deref() != Some(session_id.as_str()) {
+            self.work_items_session_id = Some(session_id);
+            self.work_items_expanded = false;
+        }
+        self.work_items = items;
+    }
+
+    pub fn visible_work_items(&self) -> &[SessionWorkItem] {
+        if self.new_task_draft {
+            return &[];
+        }
+        let Some(active_sid) = self.session_id.as_deref() else {
+            return &[];
+        };
+        if self.work_items_session_id.as_deref() != Some(active_sid) {
+            return &[];
+        }
+        &self.work_items
+    }
+
+    fn insert_unfinished_work_items_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = build_unfinished_work_items_resume_prompt(self.visible_work_items())
+        else {
+            return;
+        };
+        self.search_focused = false;
+        self.composer.clear();
+        self.composer.replace_text_in_range(None, &prompt);
+        self.focus_handle.focus(window);
+        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+        cx.notify();
+    }
+
+    fn trigger_work_item_transition(
+        &self,
+        item_id: String,
+        status: &str,
+        evidence_ref: Option<&str>,
+    ) {
+        let Some(sid) = self.session_id.clone() else {
+            return;
+        };
+        if let Some(cb) = &self.on_transition_work_item {
+            cb(
+                sid,
+                item_id,
+                status.to_string(),
+                evidence_ref.map(ToString::to_string),
+            );
+        }
+    }
+
+    fn render_work_items_checklist_bar(
+        &self,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let items = self.visible_work_items();
+        if items.is_empty() {
+            return None;
+        }
+        let total = items.len();
+        let open_count = count_open_work_items(items);
+        let done_count = items
+            .iter()
+            .filter(|item| item.status == "verified_done")
+            .count();
+        let summary_spec = if open_count > 0 {
+            StatusBadgeSpec {
+                glyph: "●",
+                label: "진행 필요",
+                tone: StatusTone::Running,
+            }
+        } else {
+            StatusBadgeSpec {
+                glyph: "✓",
+                label: "모두 완료",
+                tone: StatusTone::Done,
+            }
+        };
+        let (resume_bg, resume_fg) = primary_action_style(palette, true);
+        let probe = self.layout_probe.clone();
+        let toggle_label = if self.work_items_expanded {
+            "접기"
+        } else {
+            "펼치기"
+        };
+
+        let mut header_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .when_some(probe.clone(), |el, p| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = p.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("work-items-header-left", b);
+                        }
+                        if let Some(b) = children.get(1).copied() {
+                            map.insert("work-items-header-actions", b);
+                        }
+                    }
+                })
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("작업 목록"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .child(status_badge(palette, summary_spec)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(radius::PILL))
+                            .bg(rgb(palette.s2))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg2))
+                            .child(if open_count > 0 {
+                                format!("남은 작업 {open_count}건 · {done_count}/{total}")
+                            } else {
+                                format!("완료 {done_count}/{total}")
+                            }),
+                    ),
+            );
+
+        let mut actions_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0();
+        if open_count > 0 {
+            actions_row = actions_row.child(
+                div()
+                    .id("work-items-resume-unfinished")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(radius::SM))
+                    .bg(resume_bg)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(resume_fg)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.insert_unfinished_work_items_prompt(window, cx);
+                    }))
+                    .child("미완료 이어서 실행"),
+            );
+        }
+        actions_row = actions_row.child(
+            div()
+                .id("work-items-toggle")
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(radius::SM))
+                .bg(rgb(palette.s2))
+                .hover(|s| s.bg(rgb(palette.s3)))
+                .border_1()
+                .border_color(rgba(palette.line2))
+                .text_size(px(11.5))
+                .text_color(rgb(palette.fg2))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.work_items_expanded = !this.work_items_expanded;
+                    cx.notify();
+                }))
+                .child(toggle_label),
+        );
+        header_row = header_row.child(actions_row);
+
+        let mut card = div()
+            .id("thread-work-items-bar")
+            .w_full()
+            .mt(px(8.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(header_row);
+
+        if self.work_items_expanded {
+            let mut list_col = div().flex().flex_col().gap(px(6.0));
+            for (idx, item) in items.iter().enumerate() {
+                let badge = work_item_status_badge_spec(&item.status);
+                let item_id_confirm = item.id.clone();
+                let item_id_drop = item.id.clone();
+                let is_open = item.is_open();
+
+                let mut text_col = div()
+                    .min_w(px(120.0))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_open {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .child(item.title.clone()),
+                    );
+                if let Some(constraint) = item
+                    .verbatim_constraint
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    text_col = text_col.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(palette.fg3))
+                            .child(format!("조건: {constraint}")),
+                    );
+                }
+
+                let mut row = div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "work-item-row-{idx}"
+                    ))))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(radius::SM))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(rgba(palette.line))
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_start()
+                            .gap(px(8.0))
+                            .min_w(px(160.0))
+                            .flex_1()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .child(status_badge(palette, badge)),
+                            )
+                            .child(text_col),
+                    );
+
+                if is_open {
+                    row = row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "work-item-confirm-{idx}"
+                                    ))))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s1))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.trigger_work_item_transition(
+                                            item_id_confirm.clone(),
+                                            "verified_done",
+                                            Some("user_confirmed"),
+                                        );
+                                    }))
+                                    .child("완료 확인"),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "work-item-drop-{idx}"
+                                    ))))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s1))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg3))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.trigger_work_item_transition(
+                                            item_id_drop.clone(),
+                                            "dropped_by_user",
+                                            None,
+                                        );
+                                    }))
+                                    .child("제외"),
+                            ),
+                    );
+                }
+                list_col = list_col.child(row);
+            }
+            card = card.child(list_col);
+        }
+
+        Some(centered_reading_row(card).flex_shrink_0())
     }
 
     pub fn set_session_context_tokens(
@@ -4045,6 +4484,10 @@ impl Render for ThreadPane {
                 )
                 .flex_shrink_0(),
             );
+        }
+
+        if let Some(work_items_bar) = self.render_work_items_checklist_bar(palette, cx) {
+            root = root.child(work_items_bar);
         }
 
         let now_ms = thread_now_epoch_ms();
@@ -8219,5 +8662,59 @@ mod tests {
             record_dismissed_compact_session(&mut dismissed, format!("sess-{i}"));
         }
         assert!(dismissed.len() <= MAX_DISMISSED_COMPACT_SESSIONS);
+    }
+
+    #[test]
+    fn work_items_checklist_helpers_cover_counts_badges_prompt_and_ssot_themes() {
+        let make_item = |id: &str, seq: i64, status: &str, title: &str, constraint: Option<&str>| {
+            SessionWorkItem {
+                id: id.to_string(),
+                session_id: "sess-1".to_string(),
+                project_id: None,
+                origin_turn_seq: seq,
+                title: title.to_string(),
+                verbatim_constraint: constraint.map(ToString::to_string),
+                status: status.to_string(),
+                evidence_ref: None,
+                created_at: "2026-12-04T00:00:00Z".to_string(),
+                updated_at: "2026-12-04T00:00:00Z".to_string(),
+            }
+        };
+
+        assert_eq!(count_open_work_items(&[]), 0);
+        assert!(build_unfinished_work_items_resume_prompt(&[]).is_none());
+
+        let items = vec![
+            make_item("wi-1", 1, "open", "결제 웹훅 검증", Some("재시도는 최대 5회")),
+            make_item("wi-2", 2, "in_progress", "체크리스트 바 추가", Some("raw hex 0건")),
+            make_item("wi-3", 3, "blocked", "실기기 캡처 확인", None),
+            make_item("wi-4", 4, "verified_done", "마이그레이션 완료", Some("완료된 항목")),
+            make_item("wi-5", 5, "dropped_by_user", "불필요한 옵션 제거", Some("제외된 항목")),
+        ];
+
+        assert_eq!(count_open_work_items(&items), 3);
+        let prompt = build_unfinished_work_items_resume_prompt(&items).expect("resume prompt");
+        assert!(prompt.contains("결제 웹훅 검증"));
+        assert!(prompt.contains("재시도는 최대 5회"));
+        assert!(prompt.contains("체크리스트 바 추가"));
+        assert!(prompt.contains("raw hex 0건"));
+        assert!(prompt.contains("실기기 캡처 확인"));
+        assert!(!prompt.contains("마이그레이션 완료"));
+        assert!(!prompt.contains("불필요한 옵션 제거"));
+
+        for (status, expected_label) in [
+            ("open", "대기"),
+            ("in_progress", "진행 중"),
+            ("blocked", "막힘"),
+            ("verified_done", "완료"),
+            ("dropped_by_user", "제외됨"),
+        ] {
+            let spec = work_item_status_badge_spec(status);
+            assert_eq!(spec.label, expected_label);
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let palette = ThemePalette::for_mode(mode);
+                let _ = status_badge(palette, spec);
+            }
+        }
     }
 }

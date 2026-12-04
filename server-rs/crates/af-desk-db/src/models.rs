@@ -141,6 +141,8 @@ pub struct SessionSnapshotResponse {
     pub threads: Vec<ThreadRecord>,
     pub turns: Vec<TurnRecord>,
     pub items: Vec<ItemRecord>,
+    #[serde(default)]
+    pub work_items: Vec<crate::work_items::SessionWorkItemRecord>,
     pub earlier_turns: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub has_more_turns: Option<bool>,

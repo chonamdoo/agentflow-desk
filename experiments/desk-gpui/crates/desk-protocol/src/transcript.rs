@@ -325,6 +325,34 @@ pub struct ItemRecord {
     pub updated_at: String,
 }
 
+/// Persistent work-item ledger entry attached to a session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionWorkItem {
+    pub id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub origin_turn_seq: i64,
+    pub title: String,
+    #[serde(default)]
+    pub verbatim_constraint: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub evidence_ref: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl SessionWorkItem {
+    /// Returns true while the work item remains unfinished (`open`, `in_progress`, or `blocked`).
+    pub fn is_open(&self) -> bool {
+        matches!(self.status.as_str(), "open" | "in_progress" | "blocked")
+    }
+}
+
 /// Response payload from `GET /api/sessions/:id/snapshot`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -337,6 +365,8 @@ pub struct SessionSnapshot {
     pub turns: Vec<Turn>,
     #[serde(default)]
     pub items: Vec<ItemRecord>,
+    #[serde(default)]
+    pub work_items: Vec<SessionWorkItem>,
     #[serde(default)]
     pub earlier_turns: u64,
     #[serde(default)]

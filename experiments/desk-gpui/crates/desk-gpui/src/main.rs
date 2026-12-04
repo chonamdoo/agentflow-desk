@@ -1889,6 +1889,7 @@ impl DeskApp {
         let backend_for_interrupt = backend.clone();
         let sid_for_interrupt = session_slot.clone();
         let backend_for_stop = backend.clone();
+        let backend_for_work_items = backend.clone();
         let sid_for_stop = session_slot.clone();
         let backend_for_model = backend.clone();
         let provider_accounts_for_model = provider_accounts_slot.clone();
@@ -1955,6 +1956,11 @@ impl DeskApp {
                 }),
                 Arc::new(|_| {}),
             );
+            pane.set_on_transition_work_item(Arc::new(
+                move |sid, item_id, status, evidence_ref| {
+                    backend_for_work_items.transition_work_item(sid, item_id, status, evidence_ref);
+                },
+            ));
             pane.set_on_change_model(Arc::new(move |session_id, selection| {
                 if let Some(sid) = session_id {
                     let patch_gen = model_patch_gen_for_change.fetch_add(1, Ordering::Relaxed) + 1;
@@ -5932,7 +5938,7 @@ impl DeskApp {
                     return;
                 }
                 match result {
-                    Ok((title, status, items, raw_count)) => {
+                    Ok((title, status, items, raw_count, work_items)) => {
                         let clean_title = normalize_session_title(&title);
                         let prev_running = self.last_active_session_was_running;
                         let now_running = is_active_turn_status(&status);
@@ -5942,6 +5948,7 @@ impl DeskApp {
                             pane.session_title = clean_title;
                             pane.session_status = status;
                             pane.set_items(session_id.clone(), items);
+                            pane.set_work_items(session_id.clone(), work_items);
                             pane.sync_working_timer(cx);
                             pane.error_message = None;
                             cx.notify();
@@ -5960,6 +5967,26 @@ impl DeskApp {
                     Err(err) => {
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.loading = false;
+                            pane.error_message = Some(err);
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+            BackendMsg::WorkItemsUpdated { session_id, result } => {
+                if self.active_session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(work_items) => {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            pane.set_work_items(session_id, work_items);
+                            pane.error_message = None;
+                            cx.notify();
+                        });
+                    }
+                    Err(err) => {
+                        self.thread_pane.update(cx, |pane, cx| {
                             pane.error_message = Some(err);
                             cx.notify();
                         });

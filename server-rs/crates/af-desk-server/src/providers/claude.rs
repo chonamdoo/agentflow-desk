@@ -1385,6 +1385,13 @@ pub(crate) fn ingest_claude_value(
     if val.get("type").and_then(Value::as_str) == Some("system") && snapshot.model.is_none() {
         snapshot.model = non_empty_trimmed(val.get("model"));
     }
+    let ev_type = val.get("type").and_then(Value::as_str);
+    let ev_subtype = val.get("subtype").and_then(Value::as_str);
+    if ev_type == Some("compact_boundary")
+        || (ev_type == Some("system") && ev_subtype == Some("compact_boundary"))
+    {
+        snapshot.cache_metrics_mut().compact_boundary_seen = true;
+    }
     apply_claude_assistant_usage(val, snapshot);
     let is_result = val.get("type").and_then(Value::as_str) == Some("result");
     let has_usage_fields = val.get("usage").is_some()

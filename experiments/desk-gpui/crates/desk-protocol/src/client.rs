@@ -878,6 +878,42 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    /// Calls `PATCH /api/sessions/:id/work-items/:item_id` to transition status and optional completion evidence.
+    pub async fn transition_session_work_item(
+        &self,
+        session_id: &str,
+        item_id: &str,
+        status: &str,
+        evidence_ref: Option<&str>,
+    ) -> Result<Vec<crate::transcript::SessionWorkItem>, DeskError> {
+        let mut url = self.session_url(session_id, "work-items")?;
+        url.path_segments_mut()
+            .map_err(|()| DeskError::InvalidConfig("base URL cannot be a base".to_string()))?
+            .push(item_id);
+        let body = match evidence_ref {
+            Some(evidence) => serde_json::json!({
+                "status": status,
+                "evidenceRef": evidence,
+            }),
+            None => serde_json::json!({
+                "status": status,
+            }),
+        };
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(&body)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+
+        let value: serde_json::Value = decode_json_response(response).await?;
+        let items_val = value
+            .get("workItems")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        serde_json::from_value(items_val).map_err(DeskError::Decode)
+    }
+
     /// Calls `POST /api/sessions/:id/messages` to send, queue, or steer a user message.
     pub async fn send_session_message(
         &self,

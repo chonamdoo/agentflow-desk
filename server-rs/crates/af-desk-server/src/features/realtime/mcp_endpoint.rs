@@ -34,14 +34,16 @@ const MCP_VERSION_2026: &str = "2026-07-28";
 
 /// Returns the canonical `tools/list` payload exposed by `agentflow-desk-mcp`.
 pub fn mcp_tools_list_payload() -> Value {
-    json!({
-        "tools": [
-            { "name": "desk.snapshot", "description": "Read desk head seq and summary" },
-            { "name": "desk.projects.list", "description": "List active projects" },
-            { "name": "desk.sessions.list", "description": "List active sessions" },
-            { "name": "desk.bots.list", "description": "List bots" },
-            { "name": "desk.bots.estop", "description": "Get or toggle emergency stop" },
-            { "name": "desk.inbox.list", "description": "List inbox items" },
+    let mut tools = vec![
+        json!({ "name": "desk.snapshot", "description": "Read desk head seq and summary" }),
+        json!({ "name": "desk.projects.list", "description": "List active projects" }),
+        json!({ "name": "desk.sessions.list", "description": "List active sessions" }),
+        json!({ "name": "desk.bots.list", "description": "List bots" }),
+        json!({ "name": "desk.bots.estop", "description": "Get or toggle emergency stop" }),
+        json!({ "name": "desk.inbox.list", "description": "List inbox items" }),
+    ];
+    tools.extend(crate::work_items::mcp_work_item_tool_descriptors());
+    let extra = json!([
             {
                 "name": "desk.bots.memory.pack",
                 "description": "Build deterministic active memory pack for a bot",
@@ -244,8 +246,11 @@ pub fn mcp_tools_list_payload() -> Value {
                     "required": ["platform", "id"]
                 }
             }
-        ]
-    })
+        ]);
+    if let Value::Array(rest) = extra {
+        tools.extend(rest);
+    }
+    json!({ "tools": tools })
 }
 
 fn jsonrpc_err(
@@ -1352,7 +1357,19 @@ async fn handle_tool_call(
             .await
             .map(McpToolOutput::structured),
         _ => {
-            if let Some(computer_method) = map_computer_mcp_tool(tool) {
+            if let Some(work_item_res) =
+                crate::work_items::execute_mcp_work_items_tool(tool, &args, ctx.db).await
+            {
+                match work_item_res {
+                    Ok((val, did_mutate)) => {
+                        if did_mutate {
+                            mutated = true;
+                        }
+                        Ok(McpToolOutput::structured(val))
+                    }
+                    Err(err) => Err(err),
+                }
+            } else if let Some(computer_method) = map_computer_mcp_tool(tool) {
                 execute_computer_mcp_tool(computer_method, &args, caller, ctx)
                     .await
                     .map(McpToolOutput::structured)
