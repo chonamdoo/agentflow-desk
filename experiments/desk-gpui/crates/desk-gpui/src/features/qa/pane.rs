@@ -7,7 +7,7 @@ use desk_protocol::{
 };
 use gpui::{
     Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
-    SharedString, Styled, Window, div, prelude::*, px, rgb, rgba,
+    SharedString, Stateful, Styled, Window, div, prelude::*, px, rgb, rgba,
 };
 
 use super::state::{
@@ -111,6 +111,9 @@ impl QaPane {
         pr_sha: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.project_id != project_id || self.active_af_run != af_run {
+            self.remote_pr_expanded = false;
+        }
         self.project_id = project_id;
         self.active_af_run = af_run;
         self.available_pr_sha = pr_sha;
@@ -176,6 +179,37 @@ impl QaPane {
             && self.project_id.is_some()
             && self.active_af_run.is_some()
             && self.available_pr_sha.is_some()
+    }
+
+    pub fn can_collapse_remote_pr(&self) -> bool {
+        self.active_request().is_none() && self.remote_pr_expanded
+    }
+
+    fn render_remote_pr_toggle(
+        &self,
+        label: &'static str,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id("qa-toggle-remote-pr")
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(palette.fg2))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.remote_pr_expanded = !this.remote_pr_expanded;
+                cx.notify();
+            }))
+            .child(label)
     }
 
     fn render_local_qa_track(&self, palette: &'static ThemePalette) -> Div {
@@ -281,7 +315,12 @@ impl QaPane {
             )
     }
 
-    fn render_remote_pr_track_header(&self, palette: &'static ThemePalette) -> Div {
+    fn render_remote_pr_track_header(
+        &self,
+        palette: &'static ThemePalette,
+        can_collapse: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
             .w_full()
             .flex_shrink_0()
@@ -295,23 +334,34 @@ impl QaPane {
                     .flex()
                     .flex_wrap()
                     .items_center()
+                    .justify_between()
                     .gap(px(8.0))
-                    .child(render_step_badge(palette, "2", StatusTone::Idle))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child(REMOTE_PR_SECTION_TITLE),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(render_step_badge(palette, "2", StatusTone::Idle))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(REMOTE_PR_SECTION_TITLE),
+                            )
+                            .child(div().flex_shrink_0().child(status_pill(
+                                palette,
+                                "◈",
+                                REMOTE_PR_SECTION_BADGE,
+                                StatusTone::Idle,
+                            ))),
                     )
-                    .child(div().flex_shrink_0().child(status_pill(
-                        palette,
-                        "◈",
-                        REMOTE_PR_SECTION_BADGE,
-                        StatusTone::Idle,
-                    ))),
+                    .when(can_collapse, |row| {
+                        row.child(self.render_remote_pr_toggle("접기", palette, cx))
+                    }),
             )
             .child(
                 div()
@@ -949,7 +999,11 @@ impl Render for QaPane {
 
         if show_remote_pr_detail {
             content = content
-                .child(self.render_remote_pr_track_header(palette))
+                .child(self.render_remote_pr_track_header(
+                    palette,
+                    active_req.is_none() && self.remote_pr_expanded,
+                    cx,
+                ))
                 .child(node_strip_card);
         } else {
             let status_summary = if self.available_pr_sha.is_some() {
@@ -995,25 +1049,7 @@ impl Render for QaPane {
                                 StatusTone::Idle,
                             )),
                     )
-                    .child(
-                        div()
-                            .id("qa-toggle-remote-pr")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.s2))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg2))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.remote_pr_expanded = !this.remote_pr_expanded;
-                                cx.notify();
-                            }))
-                            .child("고급 설정 보기"),
-                    ),
+                    .child(self.render_remote_pr_toggle("고급 설정 보기", palette, cx)),
             );
         }
 
@@ -1653,5 +1689,38 @@ mod tests {
         pane.busy = false;
         pane.connected = false;
         assert!(!pane.can_create_remote_pr_request());
+    }
+
+    #[test]
+    fn qa_pane_empty_remote_pr_section_is_collapsible_when_expanded() {
+        let mut pane = QaPane::new(noop_callbacks());
+        assert!(!pane.can_collapse_remote_pr());
+
+        pane.remote_pr_expanded = true;
+        assert!(pane.can_collapse_remote_pr());
+
+        pane.requests.push(QaRequest {
+            request_id: "req-1".to_string(),
+            project_id: "proj-1".to_string(),
+            af_run: "run-1".to_string(),
+            card_key: None,
+            af_request_id: None,
+            commit_sha: "abcdef123456".to_string(),
+            suite_id: "af-mobile-smoke".to_string(),
+            suite_version: "v4".to_string(),
+            required_platforms: vec![QaPlatform::Android],
+            payload_sha256: String::new(),
+            state: QaRequestState::Draft,
+            approved_by: None,
+            approved_at: None,
+            participants: Vec::new(),
+            requested_by_bot_id: None,
+            bot_note: None,
+            discarded_at: None,
+            node_online: false,
+            attempts: Vec::new(),
+            is_af_run_done: false,
+        });
+        assert!(!pane.can_collapse_remote_pr());
     }
 }

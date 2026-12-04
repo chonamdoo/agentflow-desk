@@ -1972,4 +1972,30 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
         assert_eq!(json["status"], "no_frames_recorded");
         assert_eq!(json["totalFrames"], 0);
     }
+
+    #[test]
+    fn parse_shutdown_target_allows_virtual_devices_and_blocks_physical_android() {
+        assert_eq!(
+            parse_shutdown_target(Platform::Android, "emulator-5554").unwrap(),
+            ShutdownTarget::AndroidEmulator("emulator-5554")
+        );
+        let ios_id = "8010C576-41B5-4C64-BA6C-8D3CE304109B";
+        assert_eq!(
+            parse_shutdown_target(Platform::Ios, ios_id).unwrap(),
+            ShutdownTarget::IosSimulator(ios_id)
+        );
+
+        let physical = parse_shutdown_target(Platform::Android, "R3CW123456").unwrap_err();
+        assert_eq!(physical.status, hyper::StatusCode::BAD_REQUEST);
+        assert!(physical.message.contains("Only Android emulators can be shut down"));
+
+        let stopped_avd = parse_shutdown_target(Platform::Android, "avd:Medium_Phone").unwrap_err();
+        assert_eq!(stopped_avd.status, hyper::StatusCode::NOT_IMPLEMENTED);
+
+        let bad_android = parse_shutdown_target(Platform::Android, "../emulator-5554").unwrap_err();
+        assert_eq!(bad_android.status, hyper::StatusCode::BAD_REQUEST);
+
+        let bad_ios = parse_shutdown_target(Platform::Ios, "not-a-uuid").unwrap_err();
+        assert_eq!(bad_ios.status, hyper::StatusCode::BAD_REQUEST);
+    }
 }

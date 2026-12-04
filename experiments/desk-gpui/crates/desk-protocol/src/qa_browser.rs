@@ -721,6 +721,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mobile_shutdown_route_matches_wire_contract() {
+        let android_reply = json!({
+            "ok": true,
+            "platform": "android",
+            "deviceId": "emulator-5554",
+            "shutdown": true,
+        });
+        let ios_reply = json!({
+            "ok": true,
+            "platform": "ios",
+            "deviceId": "8010C576-41B5-4C64-BA6C-8D3CE304109B",
+            "shutdown": true,
+        });
+        let (client, server) = client_for(vec![
+            Exchange::json(
+                "POST /api/qa/mobile/devices/android/emulator-5554/shutdown",
+                None,
+                android_reply.clone(),
+            ),
+            Exchange::json(
+                "POST /api/qa/mobile/devices/ios/8010C576-41B5-4C64-BA6C-8D3CE304109B/shutdown",
+                None,
+                ios_reply.clone(),
+            ),
+        ])
+        .await;
+
+        let android = client
+            .shutdown_mobile_device(QaPlatform::Android, "emulator-5554")
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(android).unwrap(), android_reply);
+        let ios = client
+            .shutdown_mobile_device(QaPlatform::Ios, "8010C576-41B5-4C64-BA6C-8D3CE304109B")
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(ios).unwrap(), ios_reply);
+        assert!(matches!(
+            client
+                .shutdown_mobile_device(QaPlatform::Android, "../escape")
+                .await,
+            Err(DeskError::InvalidConfig(_))
+        ));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn screenshot_preserves_http_error_and_gate() {
         let mut error = Exchange::json(
             "GET /api/qa/browser/sessions/expired/screenshot",

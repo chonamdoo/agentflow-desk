@@ -621,4 +621,77 @@ mod tests {
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn mobile_shutdown_route_validates_platform_and_blocks_physical_android() {
+        let dir = std::env::temp_dir().join(format!("qa-routes-shutdown-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let manager = QaBrowserManager::start(&dir, rx).unwrap();
+
+        let bad_platform = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/web/emulator-5554/shutdown",
+            &manager,
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(bad_platform.status, StatusCode::BAD_REQUEST);
+
+        let physical_android = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/android/R3CW123456/shutdown",
+            &manager,
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(physical_android.status, StatusCode::BAD_REQUEST);
+        assert!(
+            physical_android
+                .message
+                .contains("Only Android emulators can be shut down")
+        );
+
+        let stopped_avd = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/android/avd:Medium_Phone/shutdown",
+            &manager,
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(stopped_avd.status, StatusCode::NOT_IMPLEMENTED);
+
+        let bad_ios = handle(
+            &Method::POST,
+            "/api/qa/mobile/devices/ios/not-a-uuid/shutdown",
+            &manager,
+            b"",
+        )
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(bad_ios.status, StatusCode::BAD_REQUEST);
+
+        let wrong_method = handle(
+            &Method::GET,
+            "/api/qa/mobile/devices/android/emulator-5554/shutdown",
+            &manager,
+            b"",
+        )
+        .await;
+        assert!(wrong_method.is_none());
+
+        manager.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
