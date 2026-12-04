@@ -5,7 +5,6 @@ use serde_json::json;
 
 use crate::migrate::{DbError, DeskDb};
 use crate::read::get_session_on_conn;
-use crate::validation::truncate_utf8_chars;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
 /// Open work-item status indicating pending work not yet started.
@@ -20,8 +19,28 @@ pub const WORK_ITEM_STATUS_VERIFIED_DONE: &str = "verified_done";
 pub const WORK_ITEM_STATUS_DROPPED_BY_USER: &str = "dropped_by_user";
 /// Canonical `evidence_ref` recorded when a user confirms completion from the UI.
 pub const WORK_ITEM_USER_CONFIRMED_EVIDENCE: &str = "user_confirmed";
+/// Maximum number of work items allowed per session to prevent unbounded ledger growth.
+pub const MAX_WORK_ITEMS_PER_SESSION: usize = 200;
 /// Deterministic error code returned when attempting `verified_done` without evidence.
 pub const ERR_EVIDENCE_REQUIRED_FOR_COMPLETION: &str = "evidence_required_for_completion";
+/// Deterministic error code returned when creating a work item past the per-session cap.
+pub const ERR_WORK_ITEM_LIMIT_EXCEEDED: &str = "work_item_limit_exceeded";
+/// Deterministic error code returned when a work item title exceeds the character limit.
+pub const ERR_WORK_ITEM_TITLE_TOO_LONG: &str = "invalid_work_item_title_too_long";
+/// Deterministic error code returned when a verbatim constraint exceeds the character limit.
+pub const ERR_WORK_ITEM_CONSTRAINT_TOO_LONG: &str = "invalid_work_item_constraint_too_long";
+/// Deterministic error code returned when an evidence reference exceeds the character limit.
+pub const ERR_WORK_ITEM_EVIDENCE_TOO_LONG: &str = "invalid_work_item_evidence_too_long";
+/// Deterministic error code returned when an agent MCP caller spoofs `user_confirmed` evidence.
+pub const ERR_MCP_USER_CONFIRMED_FORBIDDEN: &str = "mcp_user_confirmed_forbidden";
+/// Deterministic error code returned when an agent MCP caller attempts a user-only status such as `dropped_by_user`.
+pub const ERR_MCP_USER_ONLY_STATUS: &str = "mcp_user_only_status";
+/// Deterministic error code returned when an agent MCP caller attempts to mutate an existing item's `verbatim_constraint`.
+pub const ERR_MCP_CONSTRAINT_IMMUTABLE: &str = "mcp_constraint_immutable";
+/// Deterministic error code returned when an agent MCP caller attempts to reopen or mutate a terminal work item.
+pub const ERR_MCP_TERMINAL_STATUS_LOCKED: &str = "mcp_terminal_status_locked";
+/// Deterministic error code returned when writing work items to an archived session or archived project.
+pub const ERR_SESSION_ARCHIVED: &str = "session_archived";
 
 const ALLOWED_STATUSES: [&str; 5] = [
     WORK_ITEM_STATUS_OPEN,
@@ -34,6 +53,14 @@ const MAX_TITLE_CHARS: usize = 400;
 const MAX_VERBATIM_CONSTRAINT_CHARS: usize = 2_000;
 const MAX_EVIDENCE_REF_CHARS: usize = 1_000;
 const MAX_WORK_ITEM_ID_CHARS: usize = 128;
+
+/// Caller authority governing work-item policy enforcement between human REST/UI calls and agent MCP calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkItemActor {
+    #[default]
+    UserHost,
+    AgentMcp,
+}
 
 /// Persistent Class A work-item ledger entry anchored to a session and origin turn sequence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +86,11 @@ impl SessionWorkItemRecord {
             WORK_ITEM_STATUS_OPEN | WORK_ITEM_STATUS_IN_PROGRESS | WORK_ITEM_STATUS_BLOCKED
         )
     }
+
+    /// Returns true when the work item is in a terminal state (`verified_done` or `dropped_by_user`).
+    pub fn is_terminal(&self) -> bool {
+        is_terminal_status(&self.status)
+    }
 }
 
 /// Input payload for creating or updating a session work item.
@@ -71,6 +103,7 @@ pub struct UpsertSessionWorkItemInput {
     pub verbatim_constraint: Option<String>,
     pub status: Option<String>,
     pub evidence_ref: Option<String>,
+    pub actor: WorkItemActor,
 }
 
 /// Input payload for transitioning a session work item's status and recording completion evidence.
@@ -80,6 +113,7 @@ pub struct TransitionSessionWorkItemInput {
     pub evidence_ref: Option<Option<String>>,
     pub title: Option<String>,
     pub verbatim_constraint: Option<Option<String>>,
+    pub actor: WorkItemActor,
 }
 
 /// Result of upserting a session work item, distinguishing creation from update.
@@ -90,10 +124,26 @@ pub struct UpsertSessionWorkItemOutcome {
     pub seq: i64,
 }
 
+fn table_has_legacy_single_id_pk(conn: &Connection) -> Result<bool, DbError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(session_work_items)")?;
+    let cols: Vec<(String, i64)> = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if cols.is_empty() {
+        return Ok(false);
+    }
+    let pk_cols: Vec<&str> = cols
+        .iter()
+        .filter(|(_, pk)| *pk > 0)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    Ok(pk_cols == ["id"])
+}
+
 pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS session_work_items (
-            id TEXT PRIMARY KEY,
+            id TEXT NOT NULL,
             session_id TEXT NOT NULL,
             project_id TEXT,
             origin_turn_seq INTEGER NOT NULL,
@@ -103,15 +153,53 @@ pub(crate) fn ensure_work_items_schema(conn: &Connection) -> Result<(), DbError>
             evidence_ref TEXT,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
+            PRIMARY KEY (session_id, id),
             CHECK (status IN ('open', 'in_progress', 'blocked', 'verified_done', 'dropped_by_user')),
             CHECK (status != 'verified_done' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0))
-        );
-        CREATE INDEX IF NOT EXISTS idx_session_work_items_session_order
+        );",
+    )?;
+    if table_has_legacy_single_id_pk(conn)? {
+        with_write_tx(conn, |tx| {
+            tx.execute_batch(
+                "CREATE TABLE session_work_items_v2 (
+                    id TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    project_id TEXT,
+                    origin_turn_seq INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    verbatim_constraint TEXT,
+                    status TEXT NOT NULL,
+                    evidence_ref TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (session_id, id),
+                    CHECK (status IN ('open', 'in_progress', 'blocked', 'verified_done', 'dropped_by_user')),
+                    CHECK (status != 'verified_done' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0))
+                );
+                INSERT INTO session_work_items_v2
+                    (id, session_id, project_id, origin_turn_seq, title, verbatim_constraint, status, evidence_ref, created_at, updated_at)
+                SELECT id, session_id, project_id, origin_turn_seq, title, verbatim_constraint, status, evidence_ref, created_at, updated_at
+                FROM session_work_items;
+                DROP TABLE session_work_items;
+                ALTER TABLE session_work_items_v2 RENAME TO session_work_items;",
+            )?;
+            Ok(())
+        })?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_session_work_items_session_order
             ON session_work_items (session_id, origin_turn_seq ASC, created_at ASC, id ASC);
         CREATE INDEX IF NOT EXISTS idx_session_work_items_session_status
             ON session_work_items (session_id, status);",
     )?;
     Ok(())
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    matches!(
+        status,
+        WORK_ITEM_STATUS_VERIFIED_DONE | WORK_ITEM_STATUS_DROPPED_BY_USER
+    )
 }
 
 fn validate_status(raw: &str) -> Result<&'static str, DbError> {
@@ -138,18 +226,36 @@ fn normalize_required_title(raw: &str) -> Result<String, DbError> {
             message: "Work item title must be a non-empty string".to_string(),
         });
     }
-    Ok(truncate_utf8_chars(trimmed, MAX_TITLE_CHARS).to_string())
+    if trimmed.chars().count() > MAX_TITLE_CHARS {
+        return Err(DbError::InvalidInput {
+            code: ERR_WORK_ITEM_TITLE_TOO_LONG,
+            message: format!("Work item title must be at most {MAX_TITLE_CHARS} characters"),
+        });
+    }
+    Ok(trimmed.to_string())
 }
 
-fn normalize_optional_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
-    let val = raw.map(str::trim).filter(|s| !s.is_empty())?;
+fn normalize_optional_text(
+    raw: Option<&str>,
+    max_chars: usize,
+    too_long_code: &'static str,
+    field_label: &str,
+) -> Result<Option<String>, DbError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
     let redacted = redact_sensitive_text_untruncated(val);
     let trimmed = redacted.trim();
     if trimmed.is_empty() {
-        None
-    } else {
-        Some(truncate_utf8_chars(trimmed, max_chars).to_string())
+        return Ok(None);
     }
+    if trimmed.chars().count() > max_chars {
+        return Err(DbError::InvalidInput {
+            code: too_long_code,
+            message: format!("{field_label} must be at most {max_chars} characters"),
+        });
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn normalize_optional_id(raw: Option<&str>) -> Result<Option<String>, DbError> {
@@ -174,17 +280,54 @@ fn normalize_optional_id(raw: Option<&str>) -> Result<Option<String>, DbError> {
     Ok(Some(trimmed.to_string()))
 }
 
-fn enforce_completion_evidence(status: &str, evidence_ref: Option<&str>) -> Result<(), DbError> {
-    if status == WORK_ITEM_STATUS_VERIFIED_DONE
-        && evidence_ref.map(str::trim).is_none_or(str::is_empty)
-    {
+fn enforce_actor_status_and_evidence_policy(
+    actor: WorkItemActor,
+    next_status: &str,
+    evidence_ref: Option<&str>,
+) -> Result<(), DbError> {
+    if actor == WorkItemActor::AgentMcp {
+        if next_status == WORK_ITEM_STATUS_DROPPED_BY_USER {
+            return Err(DbError::Forbidden {
+                code: ERR_MCP_USER_ONLY_STATUS,
+                message: "Only the user may transition a work item to dropped_by_user".to_string(),
+            });
+        }
+        if evidence_ref
+            .map(str::trim)
+            .is_some_and(|ev| ev.eq_ignore_ascii_case(WORK_ITEM_USER_CONFIRMED_EVIDENCE))
+        {
+            return Err(DbError::Forbidden {
+                code: ERR_MCP_USER_CONFIRMED_FORBIDDEN,
+                message: "Agent MCP calls cannot spoof user_confirmed completion evidence; supply verifiable command, test, commit, or run.done evidence."
+                    .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn resolve_next_evidence(
+    existing: Option<&SessionWorkItemRecord>,
+    next_status: &str,
+    provided_evidence: Option<Option<String>>,
+) -> Result<Option<String>, DbError> {
+    if next_status != WORK_ITEM_STATUS_VERIFIED_DONE {
+        return Ok(None);
+    }
+    let already_verified = existing.is_some_and(|row| row.status == WORK_ITEM_STATUS_VERIFIED_DONE);
+    let candidate = match provided_evidence {
+        Some(explicit) => explicit,
+        None if already_verified => existing.and_then(|row| row.evidence_ref.clone()),
+        None => None,
+    };
+    if candidate.as_deref().map(str::trim).is_none_or(str::is_empty) {
         return Err(DbError::InvalidInput {
             code: ERR_EVIDENCE_REQUIRED_FOR_COMPLETION,
-            message: "Transitioning a work item to verified_done requires a non-empty evidenceRef (command, test, commit, file reference, or user_confirmed)."
+            message: "Transitioning a work item to verified_done requires a fresh, non-empty evidenceRef (command, test, commit, file reference, or user_confirmed)."
                 .to_string(),
         });
     }
-    Ok(())
+    Ok(candidate)
 }
 
 fn row_to_work_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionWorkItemRecord> {
@@ -218,20 +361,67 @@ pub(crate) fn list_session_work_items_on_conn(
     Ok(rows)
 }
 
-fn get_work_item_by_id_on_conn(
+fn get_work_item_by_session_and_id_on_conn(
     conn: &Connection,
+    session_id: &str,
     item_id: &str,
 ) -> Result<Option<SessionWorkItemRecord>, DbError> {
     conn.query_row(
         "SELECT id, session_id, project_id, origin_turn_seq, title, verbatim_constraint, status, evidence_ref, created_at, updated_at
          FROM session_work_items
-         WHERE id = ?1
+         WHERE session_id = ?1 AND id = ?2
          LIMIT 1",
-        [item_id],
+        params![session_id, item_id],
         row_to_work_item,
     )
     .optional()
     .map_err(DbError::from)
+}
+
+fn count_session_work_items_on_conn(conn: &Connection, session_id: &str) -> Result<i64, DbError> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM session_work_items WHERE session_id = ?1",
+        [session_id],
+        |r| r.get(0),
+    )
+    .map_err(DbError::from)
+}
+
+fn ensure_session_writable_for_work_items(
+    conn: &Connection,
+    session: &crate::models::SessionRecord,
+) -> Result<(), DbError> {
+    if session.archived_at.is_some() || session.status.eq_ignore_ascii_case("archived") {
+        return Err(DbError::Conflict {
+            code: ERR_SESSION_ARCHIVED,
+            message: format!("Session '{}' is archived and read-only", session.id),
+        });
+    }
+    if let Some(project_id) = session
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let project_archived: Option<String> = conn
+            .query_row(
+                "SELECT archived_at FROM projects WHERE id = ?1 LIMIT 1",
+                [project_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if project_archived.is_some() {
+            return Err(DbError::Conflict {
+                code: ERR_SESSION_ARCHIVED,
+                message: format!(
+                    "Project '{project_id}' for session '{}' is archived and read-only",
+                    session.id
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn default_origin_turn_seq_on_conn(conn: &Connection, session_id: &str) -> Result<i64, DbError> {
@@ -275,7 +465,7 @@ impl DeskDb {
         })
     }
 
-    /// Creates or updates a session work item while blocking self-reported `verified_done` without evidence.
+    /// Creates or updates a session work item while enforcing completion evidence, per-session limits, and caller boundaries.
     pub fn upsert_session_work_item(
         &self,
         session_id: &str,
@@ -287,10 +477,18 @@ impl DeskDb {
             Some(s) => Some(validate_status(s)?),
             None => None,
         };
-        let requested_constraint =
-            normalize_optional_text(input.verbatim_constraint.as_deref(), MAX_VERBATIM_CONSTRAINT_CHARS);
-        let requested_evidence =
-            normalize_optional_text(input.evidence_ref.as_deref(), MAX_EVIDENCE_REF_CHARS);
+        let requested_constraint = normalize_optional_text(
+            input.verbatim_constraint.as_deref(),
+            MAX_VERBATIM_CONSTRAINT_CHARS,
+            ERR_WORK_ITEM_CONSTRAINT_TOO_LONG,
+            "verbatimConstraint",
+        )?;
+        let requested_evidence = normalize_optional_text(
+            input.evidence_ref.as_deref(),
+            MAX_EVIDENCE_REF_CHARS,
+            ERR_WORK_ITEM_EVIDENCE_TOO_LONG,
+            "evidenceRef",
+        )?;
         if let Some(seq) = input.origin_turn_seq
             && seq < 0
         {
@@ -303,27 +501,46 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let session = get_session_on_conn(tx, session_id)?;
+                ensure_session_writable_for_work_items(tx, &session)?;
                 let now = now_iso();
 
                 if let Some(ref item_id) = requested_id
-                    && let Some(existing) = get_work_item_by_id_on_conn(tx, item_id)?
+                    && let Some(existing) =
+                        get_work_item_by_session_and_id_on_conn(tx, session_id, item_id)?
                 {
-                    if existing.session_id != session_id {
-                        return Err(DbError::Conflict {
-                            code: "work_item_id_conflict",
-                            message: format!(
-                                "Work item '{item_id}' belongs to a different session"
-                            ),
+                    let next_status = requested_status.unwrap_or(existing.status.as_str());
+                    if input.actor == WorkItemActor::AgentMcp
+                        && existing.is_terminal()
+                        && next_status != existing.status.as_str()
+                    {
+                        return Err(DbError::Forbidden {
+                            code: ERR_MCP_TERMINAL_STATUS_LOCKED,
+                            message: "Agent MCP calls cannot reopen or transition a terminal work item"
+                                .to_string(),
                         });
                     }
-                    let next_status = requested_status.unwrap_or(existing.status.as_str());
-                    let next_evidence = if input.evidence_ref.is_some() {
-                        requested_evidence.clone()
-                    } else {
-                        existing.evidence_ref.clone()
-                    };
-                    enforce_completion_evidence(next_status, next_evidence.as_deref())?;
+                    enforce_actor_status_and_evidence_policy(
+                        input.actor,
+                        next_status,
+                        requested_evidence.as_deref(),
+                    )?;
+                    let provided_evidence = input
+                        .evidence_ref
+                        .as_ref()
+                        .map(|_| requested_evidence.clone());
+                    let next_evidence =
+                        resolve_next_evidence(Some(&existing), next_status, provided_evidence)?;
+
                     let next_constraint = if input.verbatim_constraint.is_some() {
+                        if input.actor == WorkItemActor::AgentMcp
+                            && requested_constraint != existing.verbatim_constraint
+                        {
+                            return Err(DbError::Forbidden {
+                                code: ERR_MCP_CONSTRAINT_IMMUTABLE,
+                                message: "Agent MCP calls cannot modify an existing work item's verbatimConstraint"
+                                    .to_string(),
+                            });
+                        }
                         requested_constraint.clone()
                     } else {
                         existing.verbatim_constraint.clone()
@@ -347,7 +564,7 @@ impl DeskDb {
                              status = ?6,
                              evidence_ref = ?7,
                              updated_at = ?8
-                         WHERE id = ?1 AND session_id = ?9",
+                         WHERE session_id = ?9 AND id = ?1",
                         params![
                             item_id,
                             next_project_id,
@@ -360,12 +577,12 @@ impl DeskDb {
                             session_id,
                         ],
                     )?;
-                    let updated = get_work_item_by_id_on_conn(tx, item_id)?.ok_or_else(|| {
-                        DbError::NotFound {
-                            code: "work_item_not_found",
-                            message: format!("Work item '{item_id}' not found"),
-                        }
-                    })?;
+                    let updated =
+                        get_work_item_by_session_and_id_on_conn(tx, session_id, item_id)?
+                            .ok_or_else(|| DbError::NotFound {
+                                code: "work_item_not_found",
+                                message: format!("Work item '{item_id}' not found"),
+                            })?;
                     let seq = append_event_on_conn(
                         tx,
                         Some(session_id),
@@ -383,8 +600,27 @@ impl DeskDb {
                     });
                 }
 
+                let existing_count = count_session_work_items_on_conn(tx, session_id)?;
+                if existing_count >= MAX_WORK_ITEMS_PER_SESSION as i64 {
+                    return Err(DbError::InvalidInput {
+                        code: ERR_WORK_ITEM_LIMIT_EXCEEDED,
+                        message: format!(
+                            "Session work item limit ({MAX_WORK_ITEMS_PER_SESSION}) exceeded"
+                        ),
+                    });
+                }
+
                 let status = requested_status.unwrap_or(WORK_ITEM_STATUS_OPEN);
-                enforce_completion_evidence(status, requested_evidence.as_deref())?;
+                enforce_actor_status_and_evidence_policy(
+                    input.actor,
+                    status,
+                    requested_evidence.as_deref(),
+                )?;
+                let stored_evidence = resolve_next_evidence(
+                    None,
+                    status,
+                    input.evidence_ref.as_ref().map(|_| requested_evidence.clone()),
+                )?;
                 let id = requested_id.unwrap_or_else(|| format!("wi-{}", new_uuid()));
                 let origin_turn_seq = match input.origin_turn_seq {
                     Some(seq) => seq,
@@ -410,17 +646,18 @@ impl DeskDb {
                         title,
                         requested_constraint,
                         status,
-                        requested_evidence,
+                        stored_evidence,
                         now,
                         now,
                     ],
                 )?;
-                let created_item = get_work_item_by_id_on_conn(tx, &id)?.ok_or_else(|| {
-                    DbError::NotFound {
-                        code: "work_item_not_found",
-                        message: format!("Work item '{id}' not found"),
-                    }
-                })?;
+                let created_item =
+                    get_work_item_by_session_and_id_on_conn(tx, session_id, &id)?.ok_or_else(
+                        || DbError::NotFound {
+                            code: "work_item_not_found",
+                            message: format!("Work item '{id}' not found"),
+                        },
+                    )?;
                 let seq = append_event_on_conn(
                     tx,
                     Some(session_id),
@@ -440,7 +677,7 @@ impl DeskDb {
         })
     }
 
-    /// Transitions an existing session work item's status and optional evidence/fields while enforcing completion evidence.
+    /// Transitions an existing session work item's status and optional evidence/fields while enforcing completion evidence and caller boundaries.
     pub fn transition_session_work_item(
         &self,
         session_id: &str,
@@ -455,34 +692,75 @@ impl DeskDb {
             Some(t) => Some(normalize_required_title(t)?),
             None => None,
         };
+        let provided_evidence = match &input.evidence_ref {
+            Some(explicit) => Some(normalize_optional_text(
+                explicit.as_deref(),
+                MAX_EVIDENCE_REF_CHARS,
+                ERR_WORK_ITEM_EVIDENCE_TOO_LONG,
+                "evidenceRef",
+            )?),
+            None => None,
+        };
+        let provided_constraint = match &input.verbatim_constraint {
+            Some(explicit) => Some(normalize_optional_text(
+                explicit.as_deref(),
+                MAX_VERBATIM_CONSTRAINT_CHARS,
+                ERR_WORK_ITEM_CONSTRAINT_TOO_LONG,
+                "verbatimConstraint",
+            )?),
+            None => None,
+        };
 
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _ = get_session_on_conn(tx, session_id)?;
-                let existing = get_work_item_by_id_on_conn(tx, item_id)?
-                    .filter(|row| row.session_id == session_id)
-                    .ok_or_else(|| DbError::NotFound {
-                        code: "work_item_not_found",
-                        message: format!(
-                            "Work item '{item_id}' not found in session '{session_id}'"
-                        ),
-                    })?;
+                let session = get_session_on_conn(tx, session_id)?;
+                ensure_session_writable_for_work_items(tx, &session)?;
+                let existing =
+                    get_work_item_by_session_and_id_on_conn(tx, session_id, item_id)?.ok_or_else(
+                        || DbError::NotFound {
+                            code: "work_item_not_found",
+                            message: format!(
+                                "Work item '{item_id}' not found in session '{session_id}'"
+                            ),
+                        },
+                    )?;
 
                 let next_status = requested_status.unwrap_or(existing.status.as_str());
-                let next_evidence = match &input.evidence_ref {
-                    Some(explicit) => {
-                        normalize_optional_text(explicit.as_deref(), MAX_EVIDENCE_REF_CHARS)
-                    }
-                    None => existing.evidence_ref.clone(),
-                };
-                enforce_completion_evidence(next_status, next_evidence.as_deref())?;
+                if input.actor == WorkItemActor::AgentMcp
+                    && existing.is_terminal()
+                    && next_status != existing.status.as_str()
+                {
+                    return Err(DbError::Forbidden {
+                        code: ERR_MCP_TERMINAL_STATUS_LOCKED,
+                        message: "Agent MCP calls cannot reopen or transition a terminal work item"
+                            .to_string(),
+                    });
+                }
+                let raw_provided_evidence = provided_evidence
+                    .as_ref()
+                    .and_then(|opt| opt.as_deref());
+                enforce_actor_status_and_evidence_policy(
+                    input.actor,
+                    next_status,
+                    raw_provided_evidence,
+                )?;
+                let next_evidence =
+                    resolve_next_evidence(Some(&existing), next_status, provided_evidence.clone())?;
 
                 let next_title = requested_title.unwrap_or(existing.title);
-                let next_constraint = match &input.verbatim_constraint {
-                    Some(explicit) => normalize_optional_text(
-                        explicit.as_deref(),
-                        MAX_VERBATIM_CONSTRAINT_CHARS,
-                    ),
+                let next_constraint = match &provided_constraint {
+                    Some(explicit) => {
+                        if input.actor == WorkItemActor::AgentMcp
+                            && *explicit != existing.verbatim_constraint
+                        {
+                            return Err(DbError::Forbidden {
+                                code: ERR_MCP_CONSTRAINT_IMMUTABLE,
+                                message: "Agent MCP calls cannot modify an existing work item's verbatimConstraint"
+                                    .to_string(),
+                            });
+                        }
+                        explicit.clone()
+                    }
                     None => existing.verbatim_constraint,
                 };
                 let now = now_iso();
@@ -494,7 +772,7 @@ impl DeskDb {
                          status = ?4,
                          evidence_ref = ?5,
                          updated_at = ?6
-                     WHERE id = ?1 AND session_id = ?7",
+                     WHERE session_id = ?7 AND id = ?1",
                     params![
                         item_id,
                         next_title,
@@ -505,12 +783,13 @@ impl DeskDb {
                         session_id,
                     ],
                 )?;
-                let updated = get_work_item_by_id_on_conn(tx, item_id)?.ok_or_else(|| {
-                    DbError::NotFound {
-                        code: "work_item_not_found",
-                        message: format!("Work item '{item_id}' not found"),
-                    }
-                })?;
+                let updated =
+                    get_work_item_by_session_and_id_on_conn(tx, session_id, item_id)?.ok_or_else(
+                        || DbError::NotFound {
+                            code: "work_item_not_found",
+                            message: format!("Work item '{item_id}' not found"),
+                        },
+                    )?;
                 let seq = append_event_on_conn(
                     tx,
                     Some(session_id),
@@ -721,5 +1000,486 @@ mod tests {
             )
             .expect("allow dropped_by_user without new evidence");
         assert_eq!(dropped.status, WORK_ITEM_STATUS_DROPPED_BY_USER);
+        assert_eq!(dropped.evidence_ref, None);
+    }
+
+    #[test]
+    fn non_terminal_status_clears_evidence_and_blocks_stale_or_preseeded_verified_done_bypass() {
+        let db = open_test_db();
+        let (session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "worker",
+                "cwd": "/tmp"
+            }))
+            .expect("create session");
+
+        let seeded = db
+            .upsert_session_work_item(
+                &session.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-preseed".to_string()),
+                    title: "Preseeded open item".to_string(),
+                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
+                    evidence_ref: Some("pending".to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("create open item with preseeded evidence");
+        assert_eq!(seeded.item.evidence_ref, None);
+
+        let bypass_err = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-preseed",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                    evidence_ref: None,
+                    ..Default::default()
+                },
+            )
+            .expect_err("must reject verified_done without fresh evidence");
+        assert!(matches!(
+            bypass_err,
+            DbError::InvalidInput { code, .. } if code == ERR_EVIDENCE_REQUIRED_FOR_COMPLETION
+        ));
+
+        let upsert_bypass_err = db
+            .upsert_session_work_item(
+                &session.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-preseed".to_string()),
+                    title: "Preseeded open item".to_string(),
+                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                    evidence_ref: None,
+                    ..Default::default()
+                },
+            )
+            .expect_err("must reject upsert to verified_done without fresh evidence");
+        assert!(matches!(
+            upsert_bypass_err,
+            DbError::InvalidInput { code, .. } if code == ERR_EVIDENCE_REQUIRED_FOR_COMPLETION
+        ));
+
+        let (done, _) = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-preseed",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                    evidence_ref: Some(Some("cargo test PASS".to_string())),
+                    ..Default::default()
+                },
+            )
+            .expect("verify with fresh evidence");
+        assert_eq!(done.evidence_ref.as_deref(), Some("cargo test PASS"));
+
+        let (reopened, _) = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-preseed",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("user reopens verified item");
+        assert_eq!(reopened.status, WORK_ITEM_STATUS_OPEN);
+        assert_eq!(reopened.evidence_ref, None);
+
+        let reverify_err = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-preseed",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                    evidence_ref: None,
+                    ..Default::default()
+                },
+            )
+            .expect_err("reopened item must require fresh evidence to re-verify");
+        assert!(matches!(
+            reverify_err,
+            DbError::InvalidInput { code, .. } if code == ERR_EVIDENCE_REQUIRED_FOR_COMPLETION
+        ));
+    }
+
+    #[test]
+    fn agent_mcp_actor_enforces_user_only_guards_while_user_host_keeps_control() {
+        use super::{
+            ERR_MCP_CONSTRAINT_IMMUTABLE, ERR_MCP_TERMINAL_STATUS_LOCKED,
+            ERR_MCP_USER_CONFIRMED_FORBIDDEN, ERR_MCP_USER_ONLY_STATUS, WorkItemActor,
+        };
+
+        let db = open_test_db();
+        let (session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "worker",
+                "cwd": "/tmp"
+            }))
+            .expect("create session");
+
+        db.upsert_session_work_item(
+            &session.id,
+            UpsertSessionWorkItemInput {
+                id: Some("wi-guard".to_string()),
+                title: "Strict task".to_string(),
+                verbatim_constraint: Some("Never skip tests".to_string()),
+                actor: WorkItemActor::UserHost,
+                ..Default::default()
+            },
+        )
+        .expect("create item");
+
+        let spoof_err = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-guard",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                    evidence_ref: Some(Some(WORK_ITEM_USER_CONFIRMED_EVIDENCE.to_string())),
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect_err("agent must not spoof user_confirmed");
+        assert!(matches!(
+            spoof_err,
+            DbError::Forbidden { code, .. } if code == ERR_MCP_USER_CONFIRMED_FORBIDDEN
+        ));
+
+        let drop_err = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-guard",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_DROPPED_BY_USER.to_string()),
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect_err("agent must not transition to dropped_by_user");
+        assert!(matches!(
+            drop_err,
+            DbError::Forbidden { code, .. } if code == ERR_MCP_USER_ONLY_STATUS
+        ));
+
+        let mutate_constraint_err = db
+            .upsert_session_work_item(
+                &session.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-guard".to_string()),
+                    title: "Strict task".to_string(),
+                    verbatim_constraint: Some("Relaxed constraint".to_string()),
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect_err("agent must not overwrite existing verbatim_constraint");
+        assert!(matches!(
+            mutate_constraint_err,
+            DbError::Forbidden { code, .. } if code == ERR_MCP_CONSTRAINT_IMMUTABLE
+        ));
+
+        let (done, _) = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-guard",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                    evidence_ref: Some(Some("run.done:sha256:abc123".to_string())),
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect("agent can complete with verifiable non-user evidence");
+        assert_eq!(done.status, WORK_ITEM_STATUS_VERIFIED_DONE);
+
+        let reopen_err = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-guard",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect_err("agent must not reopen verified_done item");
+        assert!(matches!(
+            reopen_err,
+            DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
+        ));
+
+        let (reopened_by_user, _) = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-guard",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_OPEN.to_string()),
+                    verbatim_constraint: Some(Some("Updated by user".to_string())),
+                    actor: WorkItemActor::UserHost,
+                    ..Default::default()
+                },
+            )
+            .expect("user host can reopen and edit constraint");
+        assert_eq!(reopened_by_user.status, WORK_ITEM_STATUS_OPEN);
+        assert_eq!(
+            reopened_by_user.verbatim_constraint.as_deref(),
+            Some("Updated by user")
+        );
+    }
+
+    #[test]
+    fn composite_pk_isolates_same_id_across_sessions_and_enforces_limits() {
+        use super::{
+            ERR_WORK_ITEM_CONSTRAINT_TOO_LONG, ERR_WORK_ITEM_LIMIT_EXCEEDED,
+            MAX_WORK_ITEMS_PER_SESSION,
+        };
+
+        let db = open_test_db();
+        let (sess_a, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create sess a");
+        let (sess_b, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create sess b");
+
+        let a_out = db
+            .upsert_session_work_item(
+                &sess_a.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-1".to_string()),
+                    title: "Session A item".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect("insert wi-1 in sess a");
+        let b_out = db
+            .upsert_session_work_item(
+                &sess_b.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-1".to_string()),
+                    title: "Session B item".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect("insert wi-1 in sess b without cross-session conflict");
+        assert!(a_out.created && b_out.created);
+        assert_eq!(a_out.item.title, "Session A item");
+        assert_eq!(b_out.item.title, "Session B item");
+
+        let too_long_err = db
+            .upsert_session_work_item(
+                &sess_a.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-long".to_string()),
+                    title: "Long constraint".to_string(),
+                    verbatim_constraint: Some("x".repeat(2_001)),
+                    ..Default::default()
+                },
+            )
+            .expect_err("must reject verbatim_constraint exceeding max chars");
+        assert!(matches!(
+            too_long_err,
+            DbError::InvalidInput { code, .. } if code == ERR_WORK_ITEM_CONSTRAINT_TOO_LONG
+        ));
+
+        for idx in 1..MAX_WORK_ITEMS_PER_SESSION {
+            db.upsert_session_work_item(
+                &sess_a.id,
+                UpsertSessionWorkItemInput {
+                    id: Some(format!("wi-cap-{idx}")),
+                    title: format!("Item {idx}"),
+                    ..Default::default()
+                },
+            )
+            .expect("insert within cap");
+        }
+        let cap_err = db
+            .upsert_session_work_item(
+                &sess_a.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-cap-overflow".to_string()),
+                    title: "Overflow item".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect_err("must enforce per-session cap");
+        assert!(matches!(
+            cap_err,
+            DbError::InvalidInput { code, .. } if code == ERR_WORK_ITEM_LIMIT_EXCEEDED
+        ));
+    }
+
+    #[test]
+    fn legacy_single_pk_work_items_table_migrates_to_composite_pk() {
+        let db = open_test_db();
+        let (sess_a, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create sess a");
+        let (sess_b, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create sess b");
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TABLE session_work_items;
+                 CREATE TABLE session_work_items (
+                     id TEXT PRIMARY KEY,
+                     session_id TEXT NOT NULL,
+                     project_id TEXT,
+                     origin_turn_seq INTEGER NOT NULL,
+                     title TEXT NOT NULL,
+                     verbatim_constraint TEXT,
+                     status TEXT NOT NULL,
+                     evidence_ref TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     CHECK (status IN ('open', 'in_progress', 'blocked', 'verified_done', 'dropped_by_user')),
+                     CHECK (status != 'verified_done' OR (evidence_ref IS NOT NULL AND length(trim(evidence_ref)) > 0))
+                 );",
+            )?;
+            conn.execute(
+                "INSERT INTO session_work_items
+                 (id, session_id, project_id, origin_turn_seq, title, verbatim_constraint, status, evidence_ref, created_at, updated_at)
+                 VALUES ('wi-1', ?1, NULL, 1, 'Legacy A', 'Keep me', 'open', NULL, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                [&sess_a.id],
+            )?;
+            super::ensure_work_items_schema(conn)
+        })
+        .expect("migrate legacy table");
+
+        let b_out = db
+            .upsert_session_work_item(
+                &sess_b.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-1".to_string()),
+                    title: "New B".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect("insert same id in sess b after migration");
+        assert!(b_out.created);
+        let a_items = db.list_session_work_items(&sess_a.id).expect("list a");
+        assert_eq!(a_items.len(), 1);
+        assert_eq!(a_items[0].title, "Legacy A");
+    }
+
+    #[test]
+    fn archived_session_and_archived_project_reject_writes_while_preserving_reads() {
+        use super::ERR_SESSION_ARCHIVED;
+
+        let db = open_test_db();
+        let (sess_direct, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create direct session");
+        db.upsert_session_work_item(
+            &sess_direct.id,
+            UpsertSessionWorkItemInput {
+                id: Some("wi-arch-1".to_string()),
+                title: "Before archive".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("insert before archive");
+        db.set_session_archived(&sess_direct.id, true)
+            .expect("archive session");
+
+        let archived_items = db
+            .list_session_work_items(&sess_direct.id)
+            .expect("reads on archived session must remain allowed");
+        assert_eq!(archived_items.len(), 1);
+
+        let upsert_err = db
+            .upsert_session_work_item(
+                &sess_direct.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-arch-2".to_string()),
+                    title: "Blocked insert".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect_err("upsert on archived session must fail");
+        assert!(matches!(
+            upsert_err,
+            DbError::Conflict { code, .. } if code == ERR_SESSION_ARCHIVED
+        ));
+
+        let trans_err = db
+            .transition_session_work_item(
+                &sess_direct.id,
+                "wi-arch-1",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("transition on archived session must fail");
+        assert!(matches!(
+            trans_err,
+            DbError::Conflict { code, .. } if code == ERR_SESSION_ARCHIVED
+        ));
+
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "Archived Project",
+                "path": "/tmp/af-archived-proj-work-items"
+            }))
+            .expect("create project");
+        let (sess_proj, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "worker",
+                "cwd": "/tmp/af-archived-proj-work-items",
+                "projectId": project.id
+            }))
+            .expect("create project session");
+        db.upsert_session_work_item(
+            &sess_proj.id,
+            UpsertSessionWorkItemInput {
+                id: Some("wi-proj-1".to_string()),
+                title: "Before project archive".to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("insert before project archive");
+        db.archive_project(&project.id).expect("archive project");
+
+        let proj_read = db
+            .list_session_work_items(&sess_proj.id)
+            .expect("reads on archived project session must remain allowed");
+        assert_eq!(proj_read.len(), 1);
+
+        let proj_upsert_err = db
+            .upsert_session_work_item(
+                &sess_proj.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-proj-2".to_string()),
+                    title: "Blocked project insert".to_string(),
+                    ..Default::default()
+                },
+            )
+            .expect_err("upsert on archived project session must fail");
+        assert!(matches!(
+            proj_upsert_err,
+            DbError::Conflict { code, .. } if code == ERR_SESSION_ARCHIVED
+        ));
+
+        let proj_trans_err = db
+            .transition_session_work_item(
+                &sess_proj.id,
+                "wi-proj-1",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_BLOCKED.to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect_err("transition on archived project session must fail");
+        assert!(matches!(
+            proj_trans_err,
+            DbError::Conflict { code, .. } if code == ERR_SESSION_ARCHIVED
+        ));
     }
 }

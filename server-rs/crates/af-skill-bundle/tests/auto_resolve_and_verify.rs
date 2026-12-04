@@ -1173,6 +1173,8 @@ fn resolves_multi_platform_ui_design_on_ui_queries_and_pin_without_backend_pollu
         "컴포즈 화면 설계 및 Material 3 토큰",
         "스위프트UI 다크 모드 목업",
         "design system W3C DTCG tokens WCAG",
+        "jetpack compose UI design layout",
+        "화면 디자인 Apple HIG",
         "multi-platform-ui-design",
     ] {
         let general = resolve_auto_skills(
@@ -1205,6 +1207,15 @@ fn resolves_multi_platform_ui_design_on_ui_queries_and_pin_without_backend_pollu
         (AutoSkillTaskKind::Coding, Some("postgresql migration index sql query")),
         (AutoSkillTaskKind::General, Some("postgresql migration index sql backend")),
         (AutoSkillTaskKind::General, Some("auth token expiry jwt refresh backend")),
+        (AutoSkillTaskKind::General, Some("database schema design")),
+        (AutoSkillTaskKind::Coding, Some("database schema design")),
+        (AutoSkillTaskKind::General, Some("docker compose postgres")),
+        (AutoSkillTaskKind::Coding, Some("docker compose postgres")),
+        (AutoSkillTaskKind::General, Some("multi-tenant backend")),
+        (AutoSkillTaskKind::General, Some("cross-platform build")),
+        (AutoSkillTaskKind::General, Some("API design")),
+        (AutoSkillTaskKind::General, Some("API 디자인")),
+        (AutoSkillTaskKind::General, Some("DB 스키마 디자인")),
     ] {
         let resolved = resolve_auto_skills(
             &backend_ws.root,

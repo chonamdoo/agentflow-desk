@@ -770,31 +770,42 @@ fn mcp_exposes_readonly_multi_platform_ui_design_with_receipts_and_no_backend_po
             .is_some_and(|p| p.starts_with("multi-platform-ui-design@sha256:"))
     );
 
-    let backend_search = wire
-        .dispatch_request(&json!({
-            "jsonrpc": "2.0",
-            "id": 4,
-            "method": "tools/call",
-            "params": {
-                "name": "search_skills",
-                "arguments": {
-                    "taskKind": "general",
-                    "query": "postgresql index migration sql backend api",
-                    "limit": 6
+    for (req_id, bad_query) in [
+        (4, "postgresql index migration sql backend api"),
+        (5, "database schema design"),
+        (6, "docker compose postgres"),
+        (7, "multi-tenant backend"),
+        (8, "cross-platform build"),
+        (9, "API design"),
+        (10, "API 디자인"),
+        (11, "DB 스키마 디자인"),
+    ] {
+        let backend_search = wire
+            .dispatch_request(&json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_skills",
+                    "arguments": {
+                        "taskKind": "general",
+                        "query": bad_query,
+                        "limit": 6
+                    }
                 }
-            }
-        }))
-        .expect("backend search");
-    assert_eq!(backend_search["result"]["isError"], false);
-    let backend_skills = backend_search["result"]["structuredContent"]["skills"]
-        .as_array()
-        .expect("backend skills");
-    assert!(
-        !backend_skills
-            .iter()
-            .any(|s| s["id"] == "multi-platform-ui-design"),
-        "Backend/DB search must not return multi-platform-ui-design"
-    );
+            }))
+            .expect("backend search");
+        assert_eq!(backend_search["result"]["isError"], false);
+        let backend_skills = backend_search["result"]["structuredContent"]["skills"]
+            .as_array()
+            .expect("backend skills");
+        assert!(
+            !backend_skills
+                .iter()
+                .any(|s| s["id"] == "multi-platform-ui-design"),
+            "Non-UI search '{bad_query}' must not return multi-platform-ui-design"
+        );
+    }
 
     let receipts = wire.invocation_receipts();
     assert!(

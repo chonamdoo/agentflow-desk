@@ -23,8 +23,8 @@
 
 | 계층 | 정의 및 수명 원칙 | 본 ADR 적용 항목 |
 |---|---|---|
-| **Class A 영구 코어 (Permanent Core)** | 모델·CLI 역량이 아무리 높아져도 유지해야 하는 진실한 관측, 상태 기계 정확성, 예산 강제, fail-closed 안전·격리 불변식 | `R1-A + R3-1`(텔레메트리 정상화·Codex 분리 추출), `R2-1 단계 0`의 부모 쓰기 주입 금지 불변식, `S6+`(`/compact` `'interrupted'` 기록), `G8`(그룹방 예산 정산·차단), `R3-6(b)`(원장 의미 버전 정합, 보류) |
-| **Class B 삭제 가능한 하네스 (Deletable Harness)** | 현재 업스트림 CLI 제약이나 프롬프트 비용을 보완하는 임시 어댑터·캐시·중복 제거·전환 스텁. 코어 상태 기계와 비결합된 단일 응집 경계 뒤에 격리하고, 업스트림·본체 충족 시 단일 diff로 제거(Unship) | `R3-6(a)`(Claude `auto` 거절 단기 TTL 캐시), `R3-4`(`[Turn Context]` 동일 UTC 일자 중복 생략), `R2-1 단계 0`의 임시 `501` 스텁 분기, `R1-C` 호스트 측 reseed·압축 스캐폴딩(보류) |
+| **Class A 영구 코어 (Permanent Core)** | 모델·CLI 역량이 아무리 높아져도 유지해야 하는 진실한 관측, 상태 기계 정확성, 예산 강제, fail-closed 안전·격리 불변식 | `R1-A + R3-1`(텔레메트리 정상화·Codex 분리 추출), `R2-1 단계 0`의 부모 쓰기 주입 금지 불변식, `S6+`(`/compact` `'interrupted'` 기록), `G8`(그룹방 예산 정산·차단), `Session Work-Item Ledger` 영속 원장·복합키·권한/증거 경계·REST/MCP/UI, `R3-6(b)`(원장 의미 버전 정합, 보류) |
+| **Class B 삭제 가능한 하네스 (Deletable Harness)** | 현재 업스트림 CLI 제약이나 프롬프트 비용을 보완하는 임시 어댑터·캐시·중복 제거·전환 스텁. 코어 상태 기계와 비결합된 단일 응집 경계 뒤에 격리하고, 업스트림·본체 충족 시 단일 diff로 제거(Unship) | `R3-6(a)`(Claude `auto` 거절 단기 TTL 캐시), `R3-4`(`[Turn Context]` 동일 UTC 일자 중복 생략), `Session Work-Item Ledger` 컴팩션 감지·다이제스트 게이트 `[Open Work Items]` 재주입(`AFDESK_B_OFF=1`), `R2-1 단계 0`의 임시 `501` 스텁 분기, `R1-C` 호스트 측 reseed·압축 스캐폴딩(보류) |
 
 ---
 
@@ -98,6 +98,26 @@
   - 세션별 `[Turn Context]` 해시·프로바이더·재개 토큰·UTC 일자 비교, `AFDESK_B_OFF=1` 게이트, 성공 후 커밋 핸들(`PendingTurnContextDelivery`)은 `session_runner.rs` 내 `turn_context_dedup` 단일 독립 모듈에 격리해 `ADR-0015`의 정적 층/턴 층 계약과 프롬프트 프레임 조립 코어를 오염시키지 않는다.
   - **삭제/Unship 트리거**: 업스트림 프로바이더 CLI가 구조화된 턴 메타데이터 델타 API를 기본 제공하거나, 중복 생략으로 절감되는 턴 층 바이트가 실측상 무시 가능 수준으로 수렴할 때 모듈과 커밋/무효화 호출을 단일 diff로 제거한다.
 
+### 1.7 `Session Work-Item Ledger`: 영속 작업 원장 및 컴팩션 복원 재주입 `[Class A 영구 코어 + Class B 삭제 가능한 하네스]`
+
+- **대상 경로**: `server-rs/crates/af-desk-db/src/work_items.rs`, `server-rs/crates/af-desk-server/src/work_items.rs`, `server-rs/crates/af-desk-server/src/features/realtime/mcp_endpoint.rs`, `server-rs/crates/af-desk-server/src/session_runner.rs`, `server-rs/crates/af-desk-server/src/providers/codex.rs`
+- **배경 및 문제**: 장기 코딩 세션이 수동 `/compact` 또는 프로바이더 CLI 오토 컴팩션을 거치면 사용자가 초기에 지시한 미완료 작업 항목과 원문 제약(`verbatim_constraint`)이 유실되거나, 에이전트가 근거 없이 완료를 자기 신고할 위험이 존재한다.
+- **확정 결정 — Class A 영구 코어 (영구 유지)**:
+  1. SQLite `session_work_items` 테이블을 복합 기본키 `PRIMARY KEY (session_id, id)`와 상태/증거 `CHECK` 제약(`verified_done` 시 비어 있지 않은 `evidence_ref` 필수)으로 영속화하며, 세션당 최대 200건 상한(`work_item_limit_exceeded`)과 필드 길이 초과 fail-fast 거부를 강제한다.
+  2. 비완료 상태(`open`/`in_progress`/`blocked`/`dropped_by_user`) 저장·전이 시 `evidence_ref`는 항상 `NULL`로 정규화하고, 비완료 상태에서 `verified_done`으로 진입할 때는 이번 요청 입력에 비어 있지 않은 새 `evidence_ref`를 필수로 요구해 선행·잔존 `evidence_ref` 우회를 차단한다.
+  3. 호출자 권한 경계를 엄격히 분리한다: REST UI/호스트 경로(`WorkItemActor::UserHost`)는 사용자 제어(`user_confirmed`, `dropped_by_user`, 원문 제약 수정, 종결 항목 재개방)를 유지하는 반면, 에이전트 MCP 경로(`WorkItemActor::AgentMcp`)는 ① `McpCaller::ScopedToken` 교차 세션 차단(`mcp_session_scope_mismatch`), ② `user_confirmed` 사칭 금지, ③ `dropped_by_user` 전이 금지, ④ 기존 `verbatim_constraint` 덮어쓰기 금지, ⑤ 종결 상태(`verified_done`/`dropped_by_user`) 무단 재개방 금지를 강제한다.
+  4. REST `GET/POST/PATCH /api/sessions/:id/work-items*`, MCP `desk.session.work_items.{list,upsert,transition}`, 세션 스냅샷(`workItems`) 및 실시간 이벤트 동기화, GPUI 스레드 체크리스트 UI는 영구 코어로 유지한다.
+- **수명주기 및 아카이브 정책 (안 1 채택)**:
+  1. 종결 상태인 완료(`verified_done`, 비어 있지 않은 `evidence_ref` 필수)와 제외(`dropped_by_user`) 행은 감사 이력 보존을 위해 SQLite `session_work_items`에 유지하되, 프롬프트 재주입 대상에서는 완전히 제외(0바이트)한다.
+  2. 세션·프로젝트 삭제는 기존 소프트 아카이브(`write.rs:492` `archive_project`, `write_sessions.rs:854` `set_session_archived`)와 일관되게 `session_work_items` 행을 보존하여 복원 시 일관성을 유지한다. 단, 아카이브된 세션(`archived_at IS NOT NULL` 또는 `status = 'archived'`) 및 아카이브된 프로젝트(`projects.archived_at IS NOT NULL`) 소속 세션의 `work-items` 쓰기(REST `POST`/`PATCH`, MCP `upsert`/`transition`)는 `DbError::Conflict` (`session_archived`, HTTP `409`)로 차단하고, 조회(`GET`/MCP `list`)만 감사 이력 열람을 위해 허용한다.
+  3. 추후 `storage_maintenance.rs`에 영구 삭제(purge)가 도입될 때는 세션 하드 삭제 트랜잭션에 `DELETE FROM session_work_items WHERE session_id = ?1`을 반드시 연결해 고아 행이 남지 않도록 고정한다.
+- **확정 결정 — Class B 삭제 가능한 하네스 (`AFDESK_B_OFF=1` 완전 격리)**:
+  1. `server-rs/crates/af-desk-server/src/work_items.rs` 단일 응집 경계에 컴팩션 감지(`compact_boundary`/토큰 35%+ 급감/`/compact` 마커), 다이제스트 기반 전달 캐시(`PendingWorkItemsDelivery`), `[Open Work Items]`(<= 1,536B UTF-8, 개행 정규화 및 생략 안내 예약) 프롬프트 재주입을 격리한다.
+  2. 풀 `[Open Work Items]` 블록은 ① `/compact`·호스트 reseed 직후, ② CLI 오토 컴팩션 감지(`compact_boundary`/토큰 35%+ 급감, 실패·중단 턴의 `compact_boundary` 포함), ③ 미완료 작업 다이제스트 또는 `resume_token` 변경·최초 전달 시에만 주입하며, 일반 비컴팩션 재개 턴에서 미완료 목록이 직전 전달과 동일하면 0바이트로 생략한다.
+  3. `AFDESK_B_OFF=1` 설정 시 `build_open_work_items_block`, `mark_session_compacted`, `observe_turn_compaction_signals`, `observe_non_success_turn_compaction` 전부가 입구에서 즉시 패스스루되어 프롬프트 주입 0바이트 및 `desk_flags` 읽기/쓰기/삭제 I/O 0건을 보장한다(Class A 원장·REST·MCP·UI는 그대로 동작).
+- **삭제/Unship 트리거 (`ADR-0002 §2.3`)**:
+  - 업스트림 프로바이더 CLI가 컨텍스트 압축 경계를 넘겨도 세션별 미완료 작업 목록과 원문 제약을 구조화 슬롯으로 무손실 보존함을 오프라인 적대적 컴팩션 회귀 시험에서 100% 입증하면, `af-desk-server/src/work_items.rs`의 Class B 감지·`desk_flags` 마커·다이제스트 캐시·재주입 경로만 단일 diff로 삭제하고 Class A 원장·API·MCP·UI는 그대로 유지한다.
+
 ---
 
 ## 2. 보류 (`Deferred`) 항목 및 재개 조건 (게이트 G1–G9 매핑)
@@ -161,6 +181,7 @@
    - **`G8`**: 그룹방 체인 실행 시 실제 토큰이 `p4_room_chains.tokens_used`에 정산되고 `token_budget` 초과 시(`entry_pass1` 정산 직후 포함) 메인 루프(`set_p4_room_turn_owner`) 진입 없이 `HALTED_BUDGET`으로 즉시 중단됨을 회귀 시험으로 검증.
    - **`R3-6(a)`**: 명시적 `--permission-mode auto` 거절 오류(명시 거절 문구와 함께 나오는 `"api key"`/`"authentication"` 포함)만 `(account_id, cli_version, model)` 단기 TTL 캐시에 기록되고, 멀티라인 OAuth 만료·네트워크 오류·일반 `"auto"` 포함 stderr는 오판 캐시 0건이며, `AFDESK_B_OFF=1` 시 완전히 패스스루됨을 검증.
    - **`R3-4` & `S5`**: `prepare_session_turn_context`가 전역 캐시를 선변경하지 않고 CLI 성공 후 커밋된 `(provider, resume_token, utc_date, sha256)` 일치 턴에서만 `[Turn Context]`를 축약하며, 조기 실패·유휴 `/compact`·`resume_token` 변경·UTC 날짜 변경·`AFDESK_B_OFF=1` 시 풀 블록이 방출되고 Coding·CodeReview 번들과 `resume_token` 부재 시 조기 반환 경계(S5)가 유지됨을 검증.
+   - **`Session Work-Item Ledger`**: 복합키 `(session_id, id)` 세션 격리, `ScopedToken` 교차 세션 차단(`mcp_session_scope_mismatch`), 에이전트 MCP 4대 제한 및 선행/잔존 `evidence_ref` 우회 차단, 일반 무변경 재개 턴 0바이트 vs 컴팩션/변경 후 100% 재주입(<= 1,536B), `AFDESK_B_OFF=1` 시 `desk_flags` I/O 0건을 오프라인 단위·E2E 시험으로 검증.
 2. **정량 전후 관측 지표**
    - `last_context_tokens > 0` 행의 단일 턴 컨텍스트 표시 오차 **0%** 및 미계측·레거시 행의 `2.0M` 오탐 배너 **0건**.
    - `last_token_usage`를 포함한 신규 Codex 턴의 `last_context_tokens > 0` 기록률 **100%**(기존 `0/19`).
@@ -172,4 +193,4 @@
    - `sh tools/lint-diff.sh --staged`: 종료 코드 `0`, 위반 `0건`(인라인 서술 주석 `0건`, `#[allow(...)]` `0건`, 스킵 테스트 `0건`).
    - `sh tools/check-adr-ci.sh`: 종료 코드 `0`.
    - `ADR-0008` 외부 제품명 흔적 검사: 변경 diff 및 본 ADR 전체에서 금지 제품명 매칭 **0건**.
-   - `ADR-0002 §2.3` 삭제 가능성 점검: 각 Class B 하네스(`R3-6(a)`, `R3-4`, `R2-1 단계 0` 임시 `501` 스텁)가 단일 응집 경계에 격리되어 본 ADR에 명시된 Unship 트리거 도달 시 코어 상태 기계 수정 없이 제거 가능함을 확인.
+   - `ADR-0002 §2.3` 삭제 가능성 점검: 각 Class B 하네스(`R3-6(a)`, `R3-4`, `Session Work-Item Ledger` 컴팩션 재주입, `R2-1 단계 0` 임시 `501` 스텁)가 단일 응집 경계에 격리되어 본 ADR에 명시된 Unship 트리거 도달 시 코어 상태 기계 수정 없이 제거 가능함을 확인.

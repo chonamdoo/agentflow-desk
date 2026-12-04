@@ -738,11 +738,17 @@ pub(crate) fn ingest_codex_value(
     }
     let ev_type = val.get("type").and_then(Value::as_str);
     let payload_type = val.pointer("/payload/type").and_then(Value::as_str);
+    let msg_type = val.pointer("/msg/type").and_then(Value::as_str);
     if matches!(
         ev_type,
         Some("compact_boundary" | "context_compacted" | "turn.compacted")
-    ) || matches!(payload_type, Some("compact_boundary" | "context_compacted"))
-    {
+    ) || matches!(
+        payload_type,
+        Some("compact_boundary" | "context_compacted" | "turn.compacted")
+    ) || matches!(
+        msg_type,
+        Some("compact_boundary" | "context_compacted" | "turn.compacted")
+    ) {
         snapshot.cache_metrics_mut().compact_boundary_seen = true;
     }
     if val.get("type").and_then(Value::as_str) == Some("turn.completed")
@@ -1098,5 +1104,71 @@ mod tests {
         assert_eq!(last_only_snap.cache_read_tokens, 30_000);
         assert_eq!(last_only_snap.last_context_tokens(), Some(42_000));
         assert_eq!(last_only_snap.peak_context_tokens(), Some(42_000));
+    }
+
+    #[test]
+    fn ingest_codex_detects_compaction_events_across_top_level_payload_and_msg_envelopes() {
+        for sample in [
+            json!({ "type": "compact_boundary" }),
+            json!({ "type": "context_compacted" }),
+            json!({ "type": "turn.compacted" }),
+            json!({ "payload": { "type": "compact_boundary" } }),
+            json!({ "payload": { "type": "context_compacted" } }),
+            json!({ "payload": { "type": "turn.compacted" } }),
+            json!({ "msg": { "type": "compact_boundary" } }),
+            json!({ "msg": { "type": "context_compacted" } }),
+            json!({ "msg": { "type": "turn.compacted" } }),
+        ] {
+            let mut snap = CliUsageSnapshot::default();
+            let mut saw_completed = false;
+            ingest_codex_value(&sample, &mut snap, &mut saw_completed);
+            assert!(
+                snap.compact_boundary_seen(),
+                "expected compact_boundary_seen for sample {sample}"
+            );
+        }
+
+        let mut normal_snap = CliUsageSnapshot::default();
+        let mut saw_completed = false;
+        ingest_codex_value(
+            &json!({
+                "msg": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {
+                            "input_tokens": 180_000,
+                            "cached_input_tokens": 120_000,
+                            "output_tokens": 500
+                        }
+                    }
+                }
+            }),
+            &mut normal_snap,
+            &mut saw_completed,
+        );
+        assert!(!normal_snap.compact_boundary_seen());
+        ingest_codex_value(
+            &json!({
+                "msg": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {
+                            "input_tokens": 45_000,
+                            "cached_input_tokens": 20_000,
+                            "output_tokens": 300
+                        }
+                    }
+                }
+            }),
+            &mut normal_snap,
+            &mut saw_completed,
+        );
+        assert!(!normal_snap.compact_boundary_seen());
+        assert_eq!(normal_snap.peak_context_tokens(), Some(180_000));
+        assert_eq!(normal_snap.last_context_tokens(), Some(45_000));
+        assert!(crate::work_items::detect_context_token_drop(
+            normal_snap.peak_context_tokens().unwrap(),
+            normal_snap.last_context_tokens().unwrap()
+        ));
     }
 }

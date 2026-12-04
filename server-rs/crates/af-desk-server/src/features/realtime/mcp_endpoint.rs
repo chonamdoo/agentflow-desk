@@ -403,8 +403,9 @@ fn bearer_token(headers: &http::HeaderMap) -> Option<String> {
     (!tok.is_empty()).then(|| tok.to_string())
 }
 
+/// Authenticated caller identity resolved from the `/mcp` HTTP `Authorization` header.
 #[derive(Debug, Clone)]
-enum McpCaller {
+pub enum McpCaller {
     HostInstallToken,
     ScopedToken { role: String, session_id: String },
 }
@@ -1358,7 +1359,7 @@ async fn handle_tool_call(
             .map(McpToolOutput::structured),
         _ => {
             if let Some(work_item_res) =
-                crate::work_items::execute_mcp_work_items_tool(tool, &args, ctx.db).await
+                crate::work_items::execute_mcp_work_items_tool(tool, &args, caller, ctx.db).await
             {
                 match work_item_res {
                     Ok((val, did_mutate)) => {
@@ -1863,6 +1864,356 @@ mod tests {
             own_bot_boot["result"]["structuredContent"]["status"],
             "approval_required"
         );
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test]
+    async fn mcp_work_items_enforces_session_scope_and_agent_privileges() {
+        let temp = unique_temp_dir("work-items-scope");
+        let db = Arc::new(
+            DeskDb::open(&temp.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+        );
+        let realtime = Arc::new(Batch4State::default());
+        let computer_use = Arc::new(ComputerUseManager::new());
+
+        let (sess_a, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create sess a");
+        let (sess_b, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create sess b");
+
+        db.upsert_session_work_item(
+            &sess_b.id,
+            af_desk_db::UpsertSessionWorkItemInput {
+                id: Some("wi-secret".to_string()),
+                title: "Session B private task".to_string(),
+                verbatim_constraint: Some("Keep private".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("seed sess b item");
+
+        db.issue_mcp_token("scoped-sess-a-token", "session", &sess_a.id, None)
+            .expect("issue sess a token");
+        db.issue_mcp_token("empty-scope-token", "session", "", None)
+            .expect("issue empty scope token");
+
+        for (req_id, tool_name, arguments) in [
+            (
+                101,
+                "desk.session.work_items.list",
+                json!({ "sessionId": sess_b.id }),
+            ),
+            (
+                102,
+                "desk.session.work_items.upsert",
+                json!({
+                    "sessionId": sess_b.id,
+                    "id": "wi-injected",
+                    "title": "Injected cross-session task"
+                }),
+            ),
+            (
+                103,
+                "desk.session.work_items.transition",
+                json!({
+                    "sessionId": sess_b.id,
+                    "itemId": "wi-secret",
+                    "status": "in_progress"
+                }),
+            ),
+        ] {
+            let (st, resp) = call_mcp_with_token(
+                &db,
+                &realtime,
+                &computer_use,
+                "scoped-sess-a-token",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": arguments
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "tool={tool_name} resp={resp}");
+            assert_eq!(
+                resp["error"]["data"]["code"],
+                "mcp_session_scope_mismatch",
+                "tool={tool_name} resp={resp}"
+            );
+        }
+
+        let (st_empty, empty_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "empty-scope-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.list",
+                    "arguments": { "sessionId": sess_a.id }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_empty, StatusCode::FORBIDDEN);
+        assert_eq!(
+            empty_resp["error"]["data"]["code"],
+            "mcp_session_scope_mismatch"
+        );
+
+        let (st_own_upsert, own_upsert) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.upsert",
+                    "arguments": {
+                        "sessionId": sess_a.id,
+                        "id": "wi-own",
+                        "title": "Own session task",
+                        "verbatimConstraint": "Original constraint"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_own_upsert, StatusCode::OK, "resp={own_upsert}");
+
+        let (st_own_list, own_list) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 106,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.list",
+                    "arguments": { "sessionId": sess_a.id }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_own_list, StatusCode::OK);
+        assert_eq!(
+            own_list["result"]["structuredContent"]["workItems"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+
+        let (st_spoof, spoof_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 107,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.transition",
+                    "arguments": {
+                        "sessionId": sess_a.id,
+                        "itemId": "wi-own",
+                        "status": "verified_done",
+                        "evidenceRef": "user_confirmed"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_spoof, StatusCode::FORBIDDEN);
+        assert_eq!(
+            spoof_resp["error"]["data"]["code"],
+            "mcp_user_confirmed_forbidden"
+        );
+
+        let (st_drop, drop_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 108,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.transition",
+                    "arguments": {
+                        "sessionId": sess_a.id,
+                        "itemId": "wi-own",
+                        "status": "dropped_by_user"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_drop, StatusCode::FORBIDDEN);
+        assert_eq!(drop_resp["error"]["data"]["code"], "mcp_user_only_status");
+
+        let (st_mut_c, mut_c_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 109,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.upsert",
+                    "arguments": {
+                        "sessionId": sess_a.id,
+                        "id": "wi-own",
+                        "title": "Own session task",
+                        "verbatimConstraint": "Tampered constraint"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_mut_c, StatusCode::FORBIDDEN);
+        assert_eq!(
+            mut_c_resp["error"]["data"]["code"],
+            "mcp_constraint_immutable"
+        );
+
+        let (st_verify, _) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 110,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.transition",
+                    "arguments": {
+                        "sessionId": sess_a.id,
+                        "itemId": "wi-own",
+                        "status": "verified_done",
+                        "evidenceRef": "cargo test -p af-desk-db PASS"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_verify, StatusCode::OK);
+
+        let (st_reopen, reopen_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 111,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.transition",
+                    "arguments": {
+                        "sessionId": sess_a.id,
+                        "itemId": "wi-own",
+                        "status": "open"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_reopen, StatusCode::FORBIDDEN);
+        assert_eq!(
+            reopen_resp["error"]["data"]["code"],
+            "mcp_terminal_status_locked"
+        );
+
+        let b_items = db.list_session_work_items(&sess_b.id).expect("list b");
+        assert_eq!(b_items.len(), 1);
+        assert_eq!(b_items[0].id, "wi-secret");
+        assert_eq!(b_items[0].status, "open");
+
+        db.set_session_archived(&sess_a.id, true)
+            .expect("archive sess a");
+        let (st_arch_list, arch_list) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 112,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.list",
+                    "arguments": { "sessionId": sess_a.id }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_arch_list, StatusCode::OK, "resp={arch_list}");
+
+        let (st_arch_upsert, arch_upsert) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 113,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.upsert",
+                    "arguments": {
+                        "sessionId": sess_a.id,
+                        "id": "wi-after-archive",
+                        "title": "Should be blocked"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_arch_upsert, StatusCode::CONFLICT, "resp={arch_upsert}");
+        assert_eq!(arch_upsert["error"]["data"]["code"], "session_archived");
+
+        let (st_arch_trans, arch_trans) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 114,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.transition",
+                    "arguments": {
+                        "sessionId": sess_a.id,
+                        "itemId": "wi-own",
+                        "status": "in_progress"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_arch_trans, StatusCode::CONFLICT, "resp={arch_trans}");
+        assert_eq!(arch_trans["error"]["data"]["code"], "session_archived");
 
         let _ = fs::remove_dir_all(&temp);
     }

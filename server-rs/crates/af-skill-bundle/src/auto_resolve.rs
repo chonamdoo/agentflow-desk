@@ -1054,22 +1054,20 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_boost: false,
         niche: true,
         keywords: &[
-            "ui",
-            "ux",
             "ui-design",
             "design-system",
             "design-tokens",
+            "jetpack-compose",
+            "swiftui",
+            "material3",
             "dtcg",
             "mockup",
             "wireframe",
             "wcag",
             "a11y",
             "hig",
-            "material3",
             "dark-mode",
             "typography",
-            "compose",
-            "swiftui",
         ],
     },
 ];
@@ -1376,7 +1374,9 @@ fn tokenize_query(query: &str) -> Vec<String> {
         ("러스트", "rust"),
         ("디자인 시스템", "design-system"),
         ("디자인 토큰", "design-tokens"),
-        ("디자인", "ui-design"),
+        ("ui 디자인", "ui-design"),
+        ("ux 디자인", "ui-design"),
+        ("화면 디자인", "ui-design"),
         ("화면 설계", "ui-design"),
         ("목업", "mockup"),
         ("시안", "mockup"),
@@ -1388,6 +1388,10 @@ fn tokenize_query(query: &str) -> Vec<String> {
         ("design system", "design-system"),
         ("design token", "design-tokens"),
         ("ui design", "ui-design"),
+        ("ux design", "ui-design"),
+        ("jetpack compose", "jetpack-compose"),
+        ("material 3", "material3"),
+        ("material3", "material3"),
     ] {
         if lowered_full.contains(needle) {
             tokens.insert(mapped.to_string());
@@ -1503,6 +1507,7 @@ fn score_candidate(
     if !query_tokens.is_empty() {
         let id_lower = candidate.id.to_ascii_lowercase();
         let id_segments: Vec<&str> = id_lower.split('-').collect();
+        let skip_id_segment_match = candidate.id == "multi-platform-ui-design";
         let desc_lower = candidate.description.to_ascii_lowercase();
         let mut query_hits = 0u32;
         let mut query_bonus = 0u32;
@@ -1517,7 +1522,7 @@ fn score_candidate(
                 query_hits += 1;
                 explicit_query_hit = true;
                 exact_id_match = true;
-            } else if id_segments.contains(&token.as_str()) {
+            } else if !skip_id_segment_match && id_segments.contains(&token.as_str()) {
                 query_bonus = query_bonus.saturating_add(45);
                 query_hits += 1;
                 explicit_query_hit = true;

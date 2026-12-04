@@ -133,18 +133,40 @@ impl LiveOpenItemRef {
                 status,
                 title,
                 verbatim_constraint,
-            } => match verbatim_constraint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(constraint) => {
-                    format!("- [{status}] #{origin_turn_seq} ({id}) {title} | constraint: {constraint}")
+            } => {
+                let single_title = sanitize_single_line_text(title);
+                let single_constraint = verbatim_constraint
+                    .as_deref()
+                    .map(sanitize_single_line_text)
+                    .filter(|s| !s.is_empty());
+                match single_constraint {
+                    Some(constraint) => {
+                        format!(
+                            "- [{status}] #{origin_turn_seq} ({id}) {single_title} | constraint: {constraint}"
+                        )
+                    }
+                    None => format!("- [{status}] #{origin_turn_seq} ({id}) {single_title}"),
                 }
-                None => format!("- [{status}] #{origin_turn_seq} ({id}) {title}"),
-            },
+            }
         }
     }
+}
+
+fn sanitize_single_line_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        if matches!(ch, '\r' | '\n') {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            prev_space = ch == ' ';
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
 }
 
 /// Parameters for persisting a structured conversation checkpoint through the single DB compaction seam.

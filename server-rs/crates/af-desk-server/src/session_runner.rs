@@ -4404,7 +4404,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let instructions = prepared_turn.instructions;
         let prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let turn_context_delivery = prepared_turn.turn_context_delivery;
-        let work_items_block = crate::work_items::build_open_work_items_block(
+        let (work_items_block, work_items_delivery) = crate::work_items::build_open_work_items_block(
             &db,
             &session,
             is_compacted_turn(&session, &prompt),
@@ -4609,6 +4609,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 last_usage.as_ref(),
             )
             .await;
+            handle_non_success_compaction_boundary(&db, &session.id, last_usage.as_ref()).await;
             return;
         };
         let session_lock = state.session_lock(&session.id);
@@ -4634,18 +4635,21 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 fallback.as_ref(),
             )
             .await;
+            handle_non_success_compaction_boundary(&db, &session.id, fallback.as_ref()).await;
             return;
         }
         match outcome {
             Ok(output) => {
+                let delivered_resume_token = output
+                    .parsed
+                    .resume_token
+                    .as_deref()
+                    .or(session.resume_token.as_deref());
                 if let Some(delivery) = turn_context_delivery {
-                    delivery.commit_delivered(
-                        output
-                            .parsed
-                            .resume_token
-                            .as_deref()
-                            .or(session.resume_token.as_deref()),
-                    );
+                    delivery.commit_delivered(delivered_resume_token);
+                }
+                if let Some(delivery) = work_items_delivery {
+                    delivery.commit_delivered(delivered_resume_token);
                 }
                 persist_session_turn_usage(
                     &db,
@@ -4661,21 +4665,23 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     output.usage.as_ref(),
                 )
                 .await;
-                let sid_compact = session.id.clone();
-                let usage_for_compact = output.usage.clone();
-                let auto_compacted = run_db(&db, move |d| {
-                    Ok(crate::work_items::observe_turn_compaction_signals(
-                        d,
-                        &sid_compact,
-                        prev_last_context_tokens,
-                        usage_for_compact.as_ref(),
-                    ))
-                })
-                .await
-                .ok()
-                .flatten();
-                if auto_compacted.is_some() {
-                    turn_context_dedup::invalidate_session_turn_context(&session.id);
+                if !crate::work_items::is_class_b_work_items_disabled() {
+                    let sid_compact = session.id.clone();
+                    let usage_for_compact = output.usage.clone();
+                    let auto_compacted = run_db(&db, move |d| {
+                        Ok(crate::work_items::observe_turn_compaction_signals(
+                            d,
+                            &sid_compact,
+                            prev_last_context_tokens,
+                            usage_for_compact.as_ref(),
+                        ))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if auto_compacted.is_some() {
+                        turn_context_dedup::invalidate_session_turn_context(&session.id);
+                    }
                 }
                 complete_turn_and_notify(
                     &db,
@@ -4707,6 +4713,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     fallback.as_ref(),
                 )
                 .await;
+                handle_non_success_compaction_boundary(&db, &session.id, fallback.as_ref()).await;
                 fail_turn_and_notify(
                     &db,
                     &realtime,
@@ -4721,6 +4728,31 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         }
         drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
     });
+}
+
+async fn handle_non_success_compaction_boundary(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    usage: Option<&CliUsageSnapshot>,
+) {
+    if !usage.is_some_and(CliUsageSnapshot::compact_boundary_seen) {
+        return;
+    }
+    turn_context_dedup::invalidate_session_turn_context(session_id);
+    if crate::work_items::is_class_b_work_items_disabled() {
+        return;
+    }
+    let sid = session_id.to_string();
+    let usage_owned = usage.cloned();
+    let _ = run_db(db, move |d| {
+        let _ = crate::work_items::observe_non_success_turn_compaction(
+            d,
+            &sid,
+            usage_owned.as_ref(),
+        );
+        Ok(())
+    })
+    .await;
 }
 
 #[cfg(test)]

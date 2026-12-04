@@ -211,6 +211,10 @@ elif [ "$MODE" = "auto_compact_boundary_no_resume" ]; then
   printf '{{"type":"system","subtype":"compact_boundary","compact_metadata":{{"trigger":"auto","pre_tokens":118000}}}}\n'
   printf '{{"type":"assistant","message":{{"id":"msg-bound-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":34000,"output_tokens":250,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
   printf '{{"type":"result","subtype":"success","result":"ok-bound-%s","usage":{{"input_tokens":34000,"output_tokens":250}}}}\n' "$SEQ"
+elif [ "$MODE" = "failed_after_compact_boundary" ]; then
+  printf '{{"type":"system","subtype":"compact_boundary","compact_metadata":{{"trigger":"auto","pre_tokens":120000}}}}\n'
+  printf '{{"type":"assistant","message":{{"id":"msg-fail-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":32000,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
+  exit 1
 elif [ "$MODE" = "normal_no_resume" ]; then
   printf '{{"type":"assistant","message":{{"id":"msg-norm-nr-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":120000,"output_tokens":400,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
   printf '{{"type":"result","subtype":"success","result":"ok-norm-nr-%s","usage":{{"input_tokens":120000,"output_tokens":400}}}}\n' "$SEQ"
@@ -254,7 +258,10 @@ async fn wait_for_session_idle(port: u16, session_id: &str) -> Value {
         .await
         .expect("fetch snapshot");
         assert_eq!(status, StatusCode::OK);
-        if snap["session"]["status"].as_str() == Some("idle") {
+        if matches!(
+            snap["session"]["status"].as_str(),
+            Some("idle" | "error" | "failed")
+        ) {
             return snap;
         }
         assert!(
@@ -405,6 +412,19 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     assert_eq!(st_list, StatusCode::OK);
     assert_eq!(listed["workItems"].as_array().unwrap().len(), 5);
 
+    let (st_bad_json, bad_json) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "title": "Bad status type",
+            "status": 123
+        })),
+    )
+    .await
+    .expect("send non-string status");
+    assert_eq!(st_bad_json, StatusCode::BAD_REQUEST, "resp={bad_json}");
+
     let (st_fake_rest, fake_rest) = http_req(
         srv.port,
         Method::PATCH,
@@ -446,6 +466,86 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
         Some("evidence_required_for_completion")
     );
 
+    let (st_spoof_mcp, spoof_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 111,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": "wi-1",
+                    "status": "verified_done",
+                    "evidenceRef": "user_confirmed"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt user_confirmed spoof via MCP");
+    assert_eq!(st_spoof_mcp, StatusCode::FORBIDDEN, "resp={spoof_mcp}");
+    assert_eq!(
+        spoof_mcp["error"]["data"]["code"].as_str(),
+        Some("mcp_user_confirmed_forbidden")
+    );
+
+    let (st_drop_mcp, drop_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 112,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": sid,
+                    "itemId": "wi-2",
+                    "status": "dropped_by_user"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt dropped_by_user via MCP");
+    assert_eq!(st_drop_mcp, StatusCode::FORBIDDEN, "resp={drop_mcp}");
+    assert_eq!(
+        drop_mcp["error"]["data"]["code"].as_str(),
+        Some("mcp_user_only_status")
+    );
+
+    let (st_mut_c_mcp, mut_c_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 113,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "sessionId": sid,
+                    "id": "wi-5",
+                    "title": "스레드 체크리스트 바",
+                    "verbatimConstraint": "완화된 제약"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt verbatimConstraint overwrite via MCP");
+    assert_eq!(st_mut_c_mcp, StatusCode::FORBIDDEN, "resp={mut_c_mcp}");
+    assert_eq!(
+        mut_c_mcp["error"]["data"]["code"].as_str(),
+        Some("mcp_constraint_immutable")
+    );
+
     let (st_done, _) = http_req(
         srv.port,
         Method::PATCH,
@@ -459,26 +559,42 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("verify wi-1 with evidence");
     assert_eq!(st_done, StatusCode::OK);
 
-    let (st_drop, _) = http_req(
+    let (st_reopen_mcp, reopen_mcp) = http_req(
         srv.port,
         Method::POST,
         "/mcp",
         Some(json!({
             "jsonrpc": "2.0",
-            "id": 12,
+            "id": 114,
             "method": "tools/call",
             "params": {
                 "name": "desk.session.work_items.transition",
                 "arguments": {
                     "sessionId": sid,
-                    "itemId": "wi-2",
-                    "status": "dropped_by_user"
+                    "itemId": "wi-1",
+                    "status": "open"
                 }
             }
         })),
     )
     .await
-    .expect("drop wi-2 via MCP");
+    .expect("attempt terminal reopen via MCP");
+    assert_eq!(st_reopen_mcp, StatusCode::FORBIDDEN, "resp={reopen_mcp}");
+    assert_eq!(
+        reopen_mcp["error"]["data"]["code"].as_str(),
+        Some("mcp_terminal_status_locked")
+    );
+
+    let (st_drop, _) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-2"),
+        Some(json!({
+            "status": "dropped_by_user"
+        })),
+    )
+    .await
+    .expect("drop wi-2 via REST user route");
     assert_eq!(st_drop, StatusCode::OK);
 
     let (st_prog, _) = http_req(
@@ -639,13 +755,29 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     assert_eq!(
         final_snap["session"]["resumeToken"].as_str(),
         Some("fake-resume-1"),
-        "Turn 4 establishes resumeToken so Turn 5 proves resumed-turn reinjection"
+        "Turn 4 establishes resumeToken so Turn 5 proves unchanged resumed turns inject 0 bytes"
     );
 
     assert_eq!(
         final_snap["workItems"].as_array().map(Vec::len),
         Some(7),
         "snapshot must include all 7 work items"
+    );
+
+    let (st_t5_unchanged, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Unchanged resumed turn should skip redundant block" })),
+    )
+    .await
+    .expect("send unchanged resumed turn 5");
+    assert_eq!(st_t5_unchanged, StatusCode::OK);
+    let turn5_unchanged_prompt = wait_for_prompt_file(&calls_dir, 7).await;
+    wait_for_session_idle(srv.port, &sid).await;
+    assert!(
+        !turn5_unchanged_prompt.contains("[Open Work Items]"),
+        "ordinary unchanged resumed turn must inject 0 bytes of [Open Work Items]: {turn5_unchanged_prompt}"
     );
 
     let (st_confirm, _) = http_req(
@@ -661,20 +793,248 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("user confirm wi-3");
     assert_eq!(st_confirm, StatusCode::OK);
 
-    let (st_t5, _) = http_req(
+    let (st_t6_changed, _) = http_req(
         srv.port,
         Method::POST,
         &format!("/api/sessions/{sid}/messages"),
-        Some(json!({ "text": "Finish remaining four items" })),
+        Some(json!({ "text": "Finish remaining four items after digest change" })),
     )
     .await
-    .expect("send turn 5");
-    assert_eq!(st_t5, StatusCode::OK);
-    let turn5_prompt = wait_for_prompt_file(&calls_dir, 7).await;
+    .expect("send turn 6 after work item change");
+    assert_eq!(st_t6_changed, StatusCode::OK);
+    let turn6_prompt = wait_for_prompt_file(&calls_dir, 8).await;
     wait_for_session_idle(srv.port, &sid).await;
-    assert!(!turn5_prompt.contains("wi-3"));
-    assert!(turn5_prompt.contains("wi-4"));
-    assert!(turn5_prompt.contains("wi-7"));
+    let turn6_block = extract_open_work_items_block(&turn6_prompt);
+    assert!(!turn6_block.contains("wi-3"));
+    assert!(turn6_block.contains("wi-4"));
+    assert!(turn6_block.contains("wi-7"));
+
+    let (st_t7_unchanged, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Another unchanged resumed turn" })),
+    )
+    .await
+    .expect("send unchanged turn 7");
+    assert_eq!(st_t7_unchanged, StatusCode::OK);
+    let turn7_prompt = wait_for_prompt_file(&calls_dir, 9).await;
+    wait_for_session_idle(srv.port, &sid).await;
+    assert!(
+        !turn7_prompt.contains("[Open Work Items]"),
+        "second unchanged resumed turn must also inject 0 bytes: {turn7_prompt}"
+    );
+
+    fs::write(&mode_file, "failed_after_compact_boundary").expect("set failed boundary mode");
+    let (st_t8_fail, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Turn that fails after compact_boundary" })),
+    )
+    .await
+    .expect("send failing boundary turn 8");
+    assert_eq!(st_t8_fail, StatusCode::OK);
+    let _ = wait_for_prompt_file(&calls_dir, 10).await;
+    wait_for_session_idle(srv.port, &sid).await;
+
+    fs::write(&mode_file, "normal").expect("restore normal mode");
+    let (st_t9_recover, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Recover after failed compact_boundary turn" })),
+    )
+    .await
+    .expect("send recovery turn 9");
+    assert_eq!(st_t9_recover, StatusCode::OK);
+    let turn9_prompt = wait_for_prompt_file(&calls_dir, 11).await;
+    wait_for_session_idle(srv.port, &sid).await;
+    let turn9_block = extract_open_work_items_block(&turn9_prompt);
+    assert!(turn9_block.contains("wi-4"));
+    assert!(turn9_block.contains("wi-7"));
+
+    let (st_arch_sess, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/archive"),
+        Some(json!({})),
+    )
+    .await
+    .expect("archive session");
+    assert_eq!(st_arch_sess, StatusCode::OK);
+
+    let (st_arch_get, arch_get) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/work-items"),
+        None,
+    )
+    .await
+    .expect("list archived session work items");
+    assert_eq!(st_arch_get, StatusCode::OK);
+    assert_eq!(arch_get["workItems"].as_array().map(Vec::len), Some(7));
+
+    let (st_arch_post, arch_post) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({ "id": "wi-blocked-post", "title": "Cannot write archived" })),
+    )
+    .await
+    .expect("post to archived session");
+    assert_eq!(st_arch_post, StatusCode::CONFLICT, "resp={arch_post}");
+    assert_eq!(
+        arch_post["error"]["code"].as_str(),
+        Some("session_archived")
+    );
+
+    let (st_arch_patch, arch_patch) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-4"),
+        Some(json!({ "status": "open" })),
+    )
+    .await
+    .expect("patch archived session");
+    assert_eq!(st_arch_patch, StatusCode::CONFLICT, "resp={arch_patch}");
+    assert_eq!(
+        arch_patch["error"]["code"].as_str(),
+        Some("session_archived")
+    );
+
+    let (st_arch_mcp_upsert, arch_mcp_upsert) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "sessionId": sid,
+                    "id": "wi-mcp-archived",
+                    "title": "Cannot write archived via MCP"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("mcp upsert on archived session");
+    assert_eq!(
+        st_arch_mcp_upsert,
+        StatusCode::CONFLICT,
+        "resp={arch_mcp_upsert}"
+    );
+    assert_eq!(
+        arch_mcp_upsert["error"]["data"]["code"].as_str(),
+        Some("session_archived")
+    );
+
+    let proj_dir = root.join("archived-project-ws");
+    fs::create_dir_all(&proj_dir).expect("create project dir");
+    let (st_proj, proj_created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Archived Project E2E",
+            "path": proj_dir.to_str().unwrap()
+        })),
+    )
+    .await
+    .expect("create project");
+    assert_eq!(st_proj, StatusCode::CREATED, "resp={proj_created}");
+    let proj_id = proj_created["project"]["id"]
+        .as_str()
+        .or_else(|| proj_created["projectId"].as_str())
+        .or_else(|| proj_created["id"].as_str())
+        .unwrap_or_else(|| panic!("missing project id in {proj_created}"))
+        .to_string();
+
+    let (st_psess, psess_created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": proj_dir.to_str().unwrap(),
+            "projectId": proj_id,
+            "title": "Project session"
+        })),
+    )
+    .await
+    .expect("create project session");
+    assert_eq!(st_psess, StatusCode::CREATED, "resp={psess_created}");
+    let psid = psess_created["sessionId"].as_str().unwrap().to_string();
+
+    let (st_pwi, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{psid}/work-items"),
+        Some(json!({ "id": "wi-p1", "title": "Project item" })),
+    )
+    .await
+    .expect("create project work item");
+    assert_eq!(st_pwi, StatusCode::CREATED);
+
+    let (st_del_proj, _) = http_req(
+        srv.port,
+        Method::DELETE,
+        &format!("/api/projects/{proj_id}"),
+        None,
+    )
+    .await
+    .expect("archive project");
+    assert_eq!(st_del_proj, StatusCode::OK);
+
+    let (st_pget, pget) = http_req(
+        srv.port,
+        Method::GET,
+        &format!("/api/sessions/{psid}/work-items"),
+        None,
+    )
+    .await
+    .expect("read archived project work items");
+    assert_eq!(st_pget, StatusCode::OK);
+    assert_eq!(pget["workItems"].as_array().map(Vec::len), Some(1));
+
+    let (st_ppatch, ppatch) = http_req(
+        srv.port,
+        Method::PATCH,
+        &format!("/api/sessions/{psid}/work-items/wi-p1"),
+        Some(json!({ "status": "in_progress" })),
+    )
+    .await
+    .expect("patch archived project work item");
+    assert_eq!(st_ppatch, StatusCode::CONFLICT, "resp={ppatch}");
+    assert_eq!(ppatch["error"]["code"].as_str(), Some("session_archived"));
+
+    let (st_pmcp, pmcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 202,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.transition",
+                "arguments": {
+                    "sessionId": psid,
+                    "itemId": "wi-p1",
+                    "status": "in_progress"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("mcp transition on archived project");
+    assert_eq!(st_pmcp, StatusCode::CONFLICT, "resp={pmcp}");
+    assert_eq!(pmcp["error"]["data"]["code"].as_str(), Some("session_archived"));
 }
 
 #[tokio::test]
@@ -682,7 +1042,7 @@ async fn class_b_off_suppresses_work_item_reinjection_while_preserving_class_a_a
     let root = unique_temp_dir("class-b-off");
     let cwd = root.join("workspace");
     fs::create_dir_all(&cwd).expect("workspace dir");
-    let (fake_claude, calls_dir, _) = write_recording_fake_claude(&root);
+    let (fake_claude, calls_dir, mode_file) = write_recording_fake_claude(&root);
     let srv = spawn_server_subprocess(&root, &fake_claude, true).await;
 
     let (st_sess, created) = http_req(
@@ -751,6 +1111,7 @@ async fn class_b_off_suppresses_work_item_reinjection_while_preserving_class_a_a
     .expect("compact under AFDESK_B_OFF=1");
     assert_eq!(st_compact, StatusCode::OK);
 
+    fs::write(&mode_file, "auto_compact_boundary_no_resume").expect("set boundary mode");
     let (st_m1, _) = http_req(
         srv.port,
         Method::POST,
@@ -771,5 +1132,23 @@ async fn class_b_off_suppresses_work_item_reinjection_while_preserving_class_a_a
     assert!(
         !p1.contains("CLASS_B_OFF_SENTINEL_CONSTRAINT"),
         "AFDESK_B_OFF=1 must not inject work item constraints: {p1}"
+    );
+
+    drop(srv);
+    let db = af_desk_db::DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
+        .expect("reopen sqlite db");
+    let pending_flag_count: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM desk_flags WHERE key LIKE 'work_items_compact_pending:%'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(af_desk_db::DbError::from)
+        })
+        .expect("count pending compaction flags");
+    assert_eq!(
+        pending_flag_count, 0,
+        "AFDESK_B_OFF=1 must perform zero desk_flags writes for work_items_compact_pending"
     );
 }
