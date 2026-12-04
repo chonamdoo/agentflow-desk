@@ -12,7 +12,7 @@ use thiserror::Error;
 
 pub const DEFAULT_HOST: &str = "127.0.0.1";
 pub const DEFAULT_ATTACH_PORT: u16 = 4327;
-pub const DEFAULT_VERSION: &str = "0.7.12";
+pub const DEFAULT_VERSION: &str = "0.7.13";
 pub const TOKEN_ENV_VAR: &str = "AFDESK_TOKEN";
 pub const ATTACH_PORT_ENV_VAR: &str = "AFDESK_ATTACH_PORT";
 pub const SSH_ATTACH_PORT_ENV_VAR: &str = "AFDESK_SSH_ATTACH_PORT";
