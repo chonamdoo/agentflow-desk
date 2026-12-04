@@ -170,7 +170,7 @@ shasum -a 256 -c AgentFlow-0.7.12-apple-silicon.dmg.sha256
 
 ```sh
 shasum -a 256 AgentFlow-0.7.12-apple-silicon.dmg
-# b1a52683b35fe7850cffac0e66b30ad54079a30d41059bf5170c379bbceefbd7  AgentFlow-0.7.12-apple-silicon.dmg
+# 8addcbd90979d1db8e4b6b2aadcf023f2e0e91b9b6ccf115f302bf7d63821a92  AgentFlow-0.7.12-apple-silicon.dmg
 ```
 
 업데이트할 때는 새 DMG의 `AgentFlow.app`으로 `응용 프로그램` 폴더의 앱을 덮어쓰면 됩니다. 로컬 데이터와 설정(`~/.agentflow-desk`)은 그대로 유지됩니다.
