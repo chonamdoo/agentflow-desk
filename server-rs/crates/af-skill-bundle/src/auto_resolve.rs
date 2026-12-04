@@ -240,6 +240,7 @@ struct SkillAffinity {
     review_core: bool,
     review_boost: bool,
     niche: bool,
+    skip_slug_segment_matching: bool,
     keywords: &'static [&'static str],
 }
 
@@ -252,6 +253,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: true,
         review_boost: true,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &[
             "principles",
             "checklist",
@@ -272,6 +274,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["coding", "implement", "refactor", "discipline", "rust", "tdd"],
     },
     SkillAffinity {
@@ -282,6 +285,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: true,
         review_boost: true,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["comment", "doc", "lint", "suppress", "no-comments"],
     },
     SkillAffinity {
@@ -292,6 +296,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: true,
         review_boost: true,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["review", "pr", "diff", "audit", "branch", "standards"],
     },
     SkillAffinity {
@@ -302,6 +307,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: true,
         review_boost: true,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["solid", "review", "architecture", "srp", "dip", "ocp"],
     },
     SkillAffinity {
@@ -312,6 +318,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: true,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["clean", "architecture", "layer", "usecase", "repository", "di"],
     },
     SkillAffinity {
@@ -322,6 +329,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: true,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["design", "module", "interface", "boundary", "seam", "rust"],
     },
     SkillAffinity {
@@ -332,6 +340,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["tdd", "test", "testing", "unit", "regression"],
     },
     SkillAffinity {
@@ -342,6 +351,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: true,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &[
             "security",
             "vulnerability",
@@ -369,6 +379,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: true,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["api", "http", "rest", "backend", "contract", "endpoint", "server"],
     },
     SkillAffinity {
@@ -379,6 +390,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["bug", "debug", "crash", "hang", "flaky", "regression", "performance"],
     },
     SkillAffinity {
@@ -394,6 +406,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["android", "kotlin", "gradle", "hilt", "retrofit", "compose"],
     },
     SkillAffinity {
@@ -409,6 +422,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: true,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["android", "kotlin", "compose", "review", "mvi", "state"],
     },
     SkillAffinity {
@@ -424,6 +438,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["android", "compose", "gradle", "coroutine", "flow", "mvi", "hilt"],
     },
     SkillAffinity {
@@ -438,6 +453,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["android", "appshell", "error", "session", "compose"],
     },
     SkillAffinity {
@@ -448,6 +464,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["android", "compose", "viewmodel", "mvi", "presentation", "ui"],
     },
     SkillAffinity {
@@ -458,6 +475,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["android", "crash", "anr", "debug", "flow", "coroutine"],
     },
     SkillAffinity {
@@ -468,6 +486,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["android", "module", "gradle", "scaffold", "feature"],
     },
     SkillAffinity {
@@ -478,6 +497,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["sdui", "server-driven", "uinode", "android"],
     },
     SkillAffinity {
@@ -493,6 +513,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["kotlin", "jvm", "backend", "coroutine", "server", "gradle"],
     },
     SkillAffinity {
@@ -507,6 +528,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["kotlin", "hexagonal", "ports", "adapters", "spring", "ktor"],
     },
     SkillAffinity {
@@ -517,6 +539,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["spring", "springboot", "webflux", "mvc", "jpa", "kotlin"],
     },
     SkillAffinity {
@@ -527,6 +550,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["ktor", "kotlin", "routing", "plugin", "server"],
     },
     SkillAffinity {
@@ -537,6 +561,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["react-native", "expo", "mobile", "navigation", "tsx", "native"],
     },
     SkillAffinity {
@@ -547,6 +572,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["react-native", "expo", "clean", "architecture"],
     },
     SkillAffinity {
@@ -557,6 +583,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["react-native", "expo", "feature", "route", "state"],
     },
     SkillAffinity {
@@ -567,6 +594,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["react-native", "presentation", "context", "di", "viewmodel"],
     },
     SkillAffinity {
@@ -577,6 +605,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["react-native", "expo", "appshell", "error"],
     },
     SkillAffinity {
@@ -587,6 +616,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["hermes", "new-architecture", "fabric", "turbomodule", "upgrade", "rn"],
     },
     SkillAffinity {
@@ -597,6 +627,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["react", "nextjs", "tsx", "hooks", "component", "web"],
     },
     SkillAffinity {
@@ -612,6 +643,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["typescript", "ts", "tsx", "strict", "types", "narrowing"],
     },
     SkillAffinity {
@@ -622,6 +654,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["react", "nextjs", "clean", "architecture", "monorepo"],
     },
     SkillAffinity {
@@ -632,6 +665,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["react", "presentation", "hooks", "context"],
     },
     SkillAffinity {
@@ -642,6 +676,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["fsd", "feature-sliced", "widget", "entity", "react"],
     },
     SkillAffinity {
@@ -652,6 +687,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["react", "appshell", "error", "boundary"],
     },
     SkillAffinity {
@@ -662,6 +698,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["nextjs", "api", "bff", "proxy", "rsc", "route"],
     },
     SkillAffinity {
@@ -672,6 +709,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["nextjs", "auth", "session", "cookie", "login"],
     },
     SkillAffinity {
@@ -682,6 +720,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["tailwind", "css", "theme", "styling", "tokens"],
     },
     SkillAffinity {
@@ -692,6 +731,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["tanstack", "react-query", "queryclient", "cache", "mutation"],
     },
     SkillAffinity {
@@ -702,6 +742,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["zod", "schema", "validation", "form"],
     },
     SkillAffinity {
@@ -712,6 +753,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["react-hook-form", "rhf", "form", "zod"],
     },
     SkillAffinity {
@@ -722,6 +764,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["tanstack-form", "form", "validation"],
     },
     SkillAffinity {
@@ -732,6 +775,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["storybook", "stories", "visual"],
     },
     SkillAffinity {
@@ -742,6 +786,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["i18n", "translation", "locale", "intl"],
     },
     SkillAffinity {
@@ -752,6 +797,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["scroll", "virtualized", "infinite", "history"],
     },
     SkillAffinity {
@@ -762,6 +808,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["seo", "metadata", "canonical", "json-ld", "sitemap"],
     },
     SkillAffinity {
@@ -772,6 +819,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["datadog", "rum", "sourcemap", "telemetry"],
     },
     SkillAffinity {
@@ -782,6 +830,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["ga4", "gtag", "gtm", "analytics", "ecommerce"],
     },
     SkillAffinity {
@@ -792,6 +841,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["ios", "swift", "swiftui", "uikit", "swinject", "xcode"],
     },
     SkillAffinity {
@@ -802,6 +852,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["ios", "swift", "swiftui", "uikit", "viewmodel", "observable"],
     },
     SkillAffinity {
@@ -812,6 +863,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["ios", "swift", "appshell", "error", "session"],
     },
     SkillAffinity {
@@ -822,6 +874,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["python", "py", "asyncio", "pyproject", "typing"],
     },
     SkillAffinity {
@@ -832,6 +885,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["python", "fastapi", "django", "flask", "api", "clean"],
     },
     SkillAffinity {
@@ -842,6 +896,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["flutter", "widget", "layout", "dart", "routing"],
     },
     SkillAffinity {
@@ -852,6 +907,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["dart", "pubspec", "null-safety", "stream", "async"],
     },
     SkillAffinity {
@@ -862,6 +918,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["flutter", "riverpod", "clean", "architecture"],
     },
     SkillAffinity {
@@ -872,6 +929,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: false,
+        skip_slug_segment_matching: false,
         keywords: &["flutter", "presentation", "riverpod", "bloc", "state"],
     },
     SkillAffinity {
@@ -888,6 +946,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["appshell", "error", "contract", "maintenance", "session"],
     },
     SkillAffinity {
@@ -903,6 +962,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["webview", "json-rpc", "bridge", "hybrid"],
     },
     SkillAffinity {
@@ -913,6 +973,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["ddd", "aggregate", "entity", "bounded-context", "domain"],
     },
     SkillAffinity {
@@ -923,6 +984,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["glossary", "ubiquitous", "domain", "terminology"],
     },
     SkillAffinity {
@@ -933,6 +995,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["llm", "mcp", "tool", "schema", "dispatcher"],
     },
     SkillAffinity {
@@ -943,6 +1006,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["qa", "e2e", "smoke", "bug-bash"],
     },
     SkillAffinity {
@@ -953,6 +1017,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["qa-summary", "verdict", "qa_request"],
     },
     SkillAffinity {
@@ -963,6 +1028,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["plan", "spec", "milestone", "review"],
     },
     SkillAffinity {
@@ -973,6 +1039,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["grill", "interview", "stress-test", "design-tree"],
     },
     SkillAffinity {
@@ -983,6 +1050,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["prd", "requirements", "product"],
     },
     SkillAffinity {
@@ -993,6 +1061,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["brief", "product", "pitch"],
     },
     SkillAffinity {
@@ -1003,6 +1072,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["push", "pr", "ci", "merge", "watch"],
     },
     SkillAffinity {
@@ -1013,6 +1083,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["merge", "rebase", "conflict", "git"],
     },
     SkillAffinity {
@@ -1023,6 +1094,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["agents.md", "memory", "instructions"],
     },
     SkillAffinity {
@@ -1033,6 +1105,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["concise", "summary", "commit", "korean"],
     },
     SkillAffinity {
@@ -1043,6 +1116,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: false,
         keywords: &["prose", "writing", "docs", "memo", "copy"],
     },
     SkillAffinity {
@@ -1053,6 +1127,7 @@ const AFFINITIES: &[SkillAffinity] = &[
         review_core: false,
         review_boost: false,
         niche: true,
+        skip_slug_segment_matching: true,
         keywords: &[
             "ui-design",
             "design-system",
@@ -1507,7 +1582,7 @@ fn score_candidate(
     if !query_tokens.is_empty() {
         let id_lower = candidate.id.to_ascii_lowercase();
         let id_segments: Vec<&str> = id_lower.split('-').collect();
-        let skip_id_segment_match = candidate.id == "multi-platform-ui-design";
+        let skip_id_segment_match = affinity.is_some_and(|a| a.skip_slug_segment_matching);
         let desc_lower = candidate.description.to_ascii_lowercase();
         let mut query_hits = 0u32;
         let mut query_bonus = 0u32;

@@ -114,6 +114,18 @@ pub struct NetworkStateBundle {
     pub vpn_probe: Option<TailscaleVpnProbe>,
 }
 
+#[derive(Debug)]
+pub struct ThreadLoadedPayload {
+    pub title: String,
+    pub status: String,
+    pub items: Vec<ThreadItemView>,
+    pub raw_item_count: usize,
+    pub work_items: Vec<SessionWorkItem>,
+    pub seq: u64,
+    pub archived: bool,
+    pub project_id: Option<String>,
+}
+
 pub enum BackendMsg {
     ServerReady {
         generation: u64,
@@ -233,18 +245,7 @@ pub enum BackendMsg {
     ThreadLoaded {
         session_id: String,
         generation: u64,
-        result: Result<
-            (
-                String,
-                String,
-                Vec<ThreadItemView>,
-                usize,
-                Vec<SessionWorkItem>,
-                u64,
-                bool,
-            ),
-            String,
-        >,
+        result: Result<ThreadLoadedPayload, String>,
     },
     WorkItemsUpdated {
         session_id: String,
@@ -1561,7 +1562,17 @@ impl BackendController {
                         .archived_at
                         .as_deref()
                         .is_some_and(|v| !v.trim().is_empty());
-                    Ok((title, status, views, raw_item_count, work_items, seq, archived))
+                    let project_id = snap.session.project_id.clone();
+                    Ok(ThreadLoadedPayload {
+                        title,
+                        status,
+                        items: views,
+                        raw_item_count,
+                        work_items,
+                        seq,
+                        archived,
+                        project_id,
+                    })
                 });
             let _ = tx
                 .send(BackendMsg::ThreadLoaded {
@@ -7213,10 +7224,15 @@ pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
                 return "작업 항목을 찾을 수 없습니다. 목록을 새로 불러온 뒤 다시 시도해 주세요."
                     .to_string();
             }
-            if lower.contains("work_item_evidence_required") || lower.contains("evidence_ref") {
+            if lower.contains("evidence_required_for_completion")
+                || lower.contains("evidenceref")
+                || lower.contains("evidence_ref")
+            {
                 return "완료 확인에는 완료 근거가 필요합니다.".to_string();
             }
-            if lower.contains("invalid_work_item_status") || lower.contains("work_item_transition")
+            if lower.contains("invalid_work_item_status")
+                || lower.contains("mcp_user_only_status")
+                || lower.contains("mcp_terminal_status_locked")
             {
                 return "요청한 작업 상태로 변경할 수 없습니다.".to_string();
             }
@@ -11040,9 +11056,23 @@ Idle: 2
             (
                 DeskError::HttpStatus {
                     status: 400,
-                    message: "work_item_evidence_required".to_string(),
+                    message: r#"{"code":"evidence_required_for_completion","message":"Transitioning a work item to verified_done requires a fresh, non-empty evidenceRef."}"#.to_string(),
                 },
                 "완료 근거가 필요합니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 400,
+                    message: "missing evidenceRef".to_string(),
+                },
+                "완료 근거가 필요합니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 400,
+                    message: r#"{"code":"invalid_work_item_status"}"#.to_string(),
+                },
+                "요청한 작업 상태로 변경할 수 없습니다",
             ),
             (
                 DeskError::HttpStatus {

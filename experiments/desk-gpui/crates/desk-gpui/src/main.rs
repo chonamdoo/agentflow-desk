@@ -1651,6 +1651,7 @@ struct DeskApp {
     last_workspace_mode: CenterMode,
     project_tab: ProjectTab,
     projects: Vec<ProjectOverview>,
+    archived_project_ids: HashSet<String>,
     active_project_id: Option<String>,
     orchestrator_session_id: Option<String>,
     ensured_orchestrator: bool,
@@ -3355,6 +3356,7 @@ impl DeskApp {
             last_workspace_mode: center_mode,
             project_tab: ProjectTab::Chat,
             projects: Vec::new(),
+            archived_project_ids: HashSet::new(),
             active_project_id: None,
             orchestrator_session_id: None,
             ensured_orchestrator: false,
@@ -5938,22 +5940,28 @@ impl DeskApp {
                     return;
                 }
                 match result {
-                    Ok((title, status, items, raw_count, work_items, snap_seq, archived)) => {
-                        let clean_title = normalize_session_title(&title);
+                    Ok(payload) => {
+                        let clean_title = normalize_session_title(&payload.title);
                         let prev_running = self.last_active_session_was_running;
-                        let now_running = is_active_turn_status(&status);
+                        let now_running = is_active_turn_status(&payload.status);
                         self.last_active_session_was_running = now_running;
+                        let effective_archived = is_session_or_project_archived(
+                            payload.archived,
+                            &payload.status,
+                            payload.project_id.as_deref(),
+                            &self.archived_project_ids,
+                        );
                         self.thread_pane.update(cx, |pane, cx| {
                             pane.session_id = Some(session_id.clone());
                             pane.session_title = clean_title;
-                            pane.session_status = status;
-                            pane.session_archived = archived;
-                            pane.set_items(session_id.clone(), items);
+                            pane.session_status = payload.status;
+                            pane.session_archived = effective_archived;
+                            pane.set_items(session_id.clone(), payload.items);
                             pane.apply_ordered_work_items(
                                 session_id.clone(),
-                                Some(snap_seq),
+                                Some(payload.seq),
                                 None,
-                                work_items,
+                                payload.work_items,
                             );
                             pane.sync_working_timer(cx);
                             pane.error_message = None;
@@ -5968,7 +5976,7 @@ impl DeskApp {
                         self.bench
                             .lock()
                             .expect("bench")
-                            .mark_thread_loaded(raw_count);
+                            .mark_thread_loaded(payload.raw_item_count);
                     }
                     Err(err) => {
                         self.thread_pane.update(cx, |pane, cx| {
@@ -9351,6 +9359,38 @@ impl DeskApp {
                     title,
                     status: format!("{:?}", s.status).to_lowercase(),
                     project_id: s.project_id.clone(),
+                });
+            }
+
+            self.archived_project_ids = snap
+                .projects
+                .iter()
+                .filter(|p| {
+                    p.archived_at
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty())
+                })
+                .map(|p| p.id.clone())
+                .collect();
+            if let Some(active_sid) = self.active_session_id.as_deref()
+                && let Some(active_session) = snap.sessions.iter().find(|s| s.id == active_sid)
+            {
+                let session_archived = active_session
+                    .archived_at
+                    .as_deref()
+                    .is_some_and(|v| !v.trim().is_empty());
+                let status = format!("{:?}", active_session.status).to_lowercase();
+                let effective_archived = is_session_or_project_archived(
+                    session_archived,
+                    &status,
+                    active_session.project_id.as_deref(),
+                    &self.archived_project_ids,
+                );
+                self.thread_pane.update(cx, |pane, cx| {
+                    if pane.session_archived != effective_archived {
+                        pane.session_archived = effective_archived;
+                        cx.notify();
+                    }
                 });
             }
 
@@ -17718,4 +17758,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn archived_project_marks_child_session_read_only_even_without_session_archived_at() {
+        let mut archived_projects = HashSet::new();
+        archived_projects.insert("proj-archived".to_string());
+
+        assert!(is_session_or_project_archived(
+            false,
+            "idle",
+            Some("proj-archived"),
+            &archived_projects,
+        ));
+        assert!(!is_session_or_project_archived(
+            false,
+            "idle",
+            Some("proj-active"),
+            &archived_projects,
+        ));
+        assert!(is_session_or_project_archived(
+            true,
+            "idle",
+            Some("proj-active"),
+            &archived_projects,
+        ));
+        assert!(is_session_or_project_archived(
+            false,
+            "archived",
+            None,
+            &archived_projects,
+        ));
+    }
+}
+
+fn is_session_or_project_archived(
+    session_archived: bool,
+    session_status: &str,
+    project_id: Option<&str>,
+    archived_project_ids: &HashSet<String>,
+) -> bool {
+    session_archived
+        || session_status.eq_ignore_ascii_case("archived")
+        || project_id
+            .map(str::trim)
+            .filter(|pid| !pid.is_empty())
+            .is_some_and(|pid| archived_project_ids.contains(pid))
 }

@@ -56,7 +56,7 @@ pub struct WorkItemReinjectionContext {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeliveredWorkItemsEntry {
-    resume_token: Option<String>,
+    resume_token: String,
     block_sha256: String,
     last_used_seq: u64,
 }
@@ -74,10 +74,12 @@ impl WorkItemsDeliveryCache {
         resume_token: Option<&str>,
         block_sha256: &str,
     ) -> bool {
+        let Some(norm_resume) = normalize_resume_token(resume_token) else {
+            return true;
+        };
         let Some(entry) = self.entries.get(session_id) else {
             return true;
         };
-        let norm_resume = normalize_resume_token(resume_token);
         entry.resume_token != norm_resume || entry.block_sha256 != block_sha256
     }
 
@@ -87,7 +89,9 @@ impl WorkItemsDeliveryCache {
         resume_token: Option<&str>,
         block_sha256: Option<&str>,
     ) {
-        let Some(digest) = block_sha256 else {
+        let (Some(norm_resume), Some(digest)) =
+            (normalize_resume_token(resume_token), block_sha256)
+        else {
             self.entries.remove(session_id);
             return;
         };
@@ -105,7 +109,7 @@ impl WorkItemsDeliveryCache {
         self.entries.insert(
             session_id.to_string(),
             DeliveredWorkItemsEntry {
-                resume_token: normalize_resume_token(resume_token),
+                resume_token: norm_resume,
                 block_sha256: digest.to_string(),
                 last_used_seq: seq,
             },
@@ -476,7 +480,7 @@ pub async fn build_open_work_items_block(
     };
 
     let block_sha256 = sha256_hex(block.as_bytes());
-    let digest_changed_or_unseen = delivery_cache().lock().ok().map_or(true, |guard| {
+    let digest_changed_or_unseen = delivery_cache().lock().ok().is_none_or(|guard| {
         guard.is_digest_changed_or_unseen(
             &session.id,
             session.resume_token.as_deref(),
@@ -770,7 +774,7 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
         }),
         json!({
             "name": MCP_TOOL_WORK_ITEMS_UPSERT,
-            "description": "Create or update a persistent session work item",
+            "description": "Create or update a persistent session work item (open, in_progress, or blocked)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -781,16 +785,15 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                     "verbatimConstraint": { "type": "string" },
                     "status": {
                         "type": "string",
-                        "enum": ["open", "in_progress", "blocked", "verified_done"]
-                    },
-                    "evidenceRef": { "type": "string" }
+                        "enum": ["open", "in_progress", "blocked"]
+                    }
                 },
                 "required": ["sessionId", "title"]
             }
         }),
         json!({
             "name": MCP_TOOL_WORK_ITEMS_TRANSITION,
-            "description": "Transition a session work item status; verified_done requires verifiable non-user evidenceRef",
+            "description": "Transition a session work item among open, in_progress, and blocked (completion confirmation is user/host-only)",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -798,9 +801,8 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                     "itemId": { "type": "string" },
                     "status": {
                         "type": "string",
-                        "enum": ["open", "in_progress", "blocked", "verified_done"]
+                        "enum": ["open", "in_progress", "blocked"]
                     },
-                    "evidenceRef": { "type": "string" },
                     "title": { "type": "string" }
                 },
                 "required": ["sessionId", "itemId", "status"]
@@ -1074,12 +1076,70 @@ mod tests {
 
         let mut cache = WorkItemsDeliveryCache::default();
         assert!(cache.is_digest_changed_or_unseen("s1", None, "sha-a"));
+        cache.record_delivered("s1", None, Some("sha-a"));
+        assert!(cache.is_digest_changed_or_unseen("s1", None, "sha-a"));
+        cache.record_delivered("s1", Some("   "), Some("sha-a"));
+        assert!(cache.is_digest_changed_or_unseen("s1", Some("   "), "sha-a"));
         cache.record_delivered("s1", Some("res-1"), Some("sha-a"));
         assert!(!cache.is_digest_changed_or_unseen("s1", Some("res-1"), "sha-a"));
         assert!(cache.is_digest_changed_or_unseen("s1", Some("res-1"), "sha-b"));
         assert!(cache.is_digest_changed_or_unseen("s1", Some("res-2"), "sha-a"));
+        assert!(cache.is_digest_changed_or_unseen("s1", None, "sha-a"));
+        cache.record_delivered("s1", None, Some("sha-a"));
+        assert!(cache.is_digest_changed_or_unseen("s1", Some("res-1"), "sha-a"));
+        cache.record_delivered("s1", Some("res-1"), Some("sha-a"));
         cache.invalidate("s1");
         assert!(cache.is_digest_changed_or_unseen("s1", Some("res-1"), "sha-a"));
+    }
+
+    #[test]
+    fn cold_turns_without_resume_token_never_suppress_open_work_items() {
+        let mut cache = WorkItemsDeliveryCache::default();
+        for token in [None, Some(""), Some("   ")] {
+            let turn1_unseen = cache.is_digest_changed_or_unseen("s-cold", token, "sha-same");
+            assert!(turn1_unseen);
+            assert!(should_reinject_open_work_items_with_flag(
+                false,
+                2,
+                WorkItemReinjectionContext {
+                    digest_changed_or_unseen: turn1_unseen,
+                    ..Default::default()
+                },
+            ));
+            cache.record_delivered("s-cold", token, Some("sha-same"));
+
+            let turn2_unseen = cache.is_digest_changed_or_unseen("s-cold", token, "sha-same");
+            assert!(turn2_unseen);
+            assert!(should_reinject_open_work_items_with_flag(
+                false,
+                2,
+                WorkItemReinjectionContext {
+                    digest_changed_or_unseen: turn2_unseen,
+                    ..Default::default()
+                },
+            ));
+        }
+
+        cache.record_delivered("s-cold", Some("res-live"), Some("sha-same"));
+        assert!(!cache.is_digest_changed_or_unseen("s-cold", Some("res-live"), "sha-same"));
+        cache.record_delivered("s-cold", None, Some("sha-same"));
+        assert!(cache.is_digest_changed_or_unseen("s-cold", Some("res-live"), "sha-same"));
+    }
+
+    #[test]
+    fn mcp_work_item_tool_descriptors_restrict_status_to_non_terminal_values() {
+        let descriptors = super::mcp_work_item_tool_descriptors();
+        let expected = json!(["open", "in_progress", "blocked"]);
+        for name in [
+            super::MCP_TOOL_WORK_ITEMS_UPSERT,
+            super::MCP_TOOL_WORK_ITEMS_TRANSITION,
+        ] {
+            let desc = descriptors
+                .iter()
+                .find(|d| d["name"] == name)
+                .unwrap_or_else(|| panic!("missing descriptor for {name}"));
+            assert_eq!(desc["inputSchema"]["properties"]["status"]["enum"], expected);
+        }
     }
 
     #[test]

@@ -246,7 +246,7 @@ async fn wait_for_prompt_file(calls_dir: &Path, seq: usize) -> String {
     }
 }
 
-async fn wait_for_session_idle(port: u16, session_id: &str) -> Value {
+async fn wait_for_session_idle(port: u16, session_id: &str, allow_error: bool) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let (status, snap) = http_req(
@@ -258,11 +258,13 @@ async fn wait_for_session_idle(port: u16, session_id: &str) -> Value {
         .await
         .expect("fetch snapshot");
         assert_eq!(status, StatusCode::OK);
-        if matches!(
-            snap["session"]["status"].as_str(),
-            Some("idle" | "error" | "failed")
-        ) {
-            return snap;
+        match snap["session"]["status"].as_str() {
+            Some("idle") => return snap,
+            Some("error" | "failed") if allow_error => return snap,
+            Some(st @ ("error" | "failed")) => {
+                panic!("session {session_id} entered unexpected terminal status '{st}': {snap}");
+            }
+            _ => {}
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -317,7 +319,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send plain turn 1");
     assert_eq!(st_p1, StatusCode::OK);
     let p1 = wait_for_prompt_file(&calls_dir, 1).await;
-    wait_for_session_idle(srv.port, &plain_sid).await;
+    wait_for_session_idle(srv.port, &plain_sid, false).await;
     assert!(p1.contains("Plain turn one"));
     assert!(!p1.contains("[Open Work Items]"));
 
@@ -331,7 +333,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send plain turn 2");
     assert_eq!(st_p2, StatusCode::OK);
     let p2 = wait_for_prompt_file(&calls_dir, 2).await;
-    wait_for_session_idle(srv.port, &plain_sid).await;
+    wait_for_session_idle(srv.port, &plain_sid, false).await;
     assert!(p2.contains("Plain turn two"));
     assert!(
         !p2.contains("[Open Work Items]"),
@@ -453,17 +455,17 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
                     "sessionId": sid,
                     "itemId": "wi-1",
                     "status": "verified_done",
-                    "evidenceRef": "   "
+                    "evidenceRef": "cargo test -p af-desk-db PASS"
                 }
             }
         })),
     )
     .await
-    .expect("attempt false completion via MCP");
-    assert_eq!(st_fake_mcp, StatusCode::BAD_REQUEST, "resp={fake_mcp}");
+    .expect("attempt self-reported completion via MCP");
+    assert_eq!(st_fake_mcp, StatusCode::FORBIDDEN, "resp={fake_mcp}");
     assert_eq!(
         fake_mcp["error"]["data"]["code"].as_str(),
-        Some("evidence_required_for_completion")
+        Some("mcp_user_only_status")
     );
 
     let (st_spoof_mcp, spoof_mcp) = http_req(
@@ -585,6 +587,38 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
         Some("mcp_terminal_status_locked")
     );
 
+    let (st_mutate_term_mcp, mutate_term_mcp) = http_req(
+        srv.port,
+        Method::POST,
+        "/mcp",
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 115,
+            "method": "tools/call",
+            "params": {
+                "name": "desk.session.work_items.upsert",
+                "arguments": {
+                    "sessionId": sid,
+                    "id": "wi-1",
+                    "title": "Overwritten terminal title",
+                    "status": "verified_done",
+                    "evidenceRef": "tampered"
+                }
+            }
+        })),
+    )
+    .await
+    .expect("attempt terminal field overwrite via MCP");
+    assert_eq!(
+        st_mutate_term_mcp,
+        StatusCode::FORBIDDEN,
+        "resp={mutate_term_mcp}"
+    );
+    assert_eq!(
+        mutate_term_mcp["error"]["data"]["code"].as_str(),
+        Some("mcp_terminal_status_locked")
+    );
+
     let (st_drop, _) = http_req(
         srv.port,
         Method::PATCH,
@@ -628,7 +662,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send turn 1");
     assert_eq!(st_t1, StatusCode::OK);
     let _ = wait_for_prompt_file(&calls_dir, 3).await;
-    wait_for_session_idle(srv.port, &sid).await;
+    wait_for_session_idle(srv.port, &sid, false).await;
 
     for (id, title, constraint) in [
         ("wi-6", "오토 컴팩션 토큰 급감 감지", "35% 이상 급감 시 재주입"),
@@ -671,7 +705,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send post-compact turn 2");
     assert_eq!(st_t2, StatusCode::OK);
     let post_compact_prompt = wait_for_prompt_file(&calls_dir, 4).await;
-    wait_for_session_idle(srv.port, &sid).await;
+    wait_for_session_idle(srv.port, &sid, false).await;
 
     let expected_open = [
         ("wi-3", "REST 엔드포인트 구현", "허위 완료는 반드시 HTTP 400"),
@@ -732,7 +766,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send turn 3 after token drop");
     assert_eq!(st_t3, StatusCode::OK);
     let post_token_drop_prompt = wait_for_prompt_file(&calls_dir, 5).await;
-    let snap_after_t3 = wait_for_session_idle(srv.port, &sid).await;
+    let snap_after_t3 = wait_for_session_idle(srv.port, &sid, false).await;
     assert!(
         snap_after_t3["session"]["resumeToken"].is_null(),
         "resumeToken must stay null so Turn 3 proves token-drop detection alone triggered reinjection"
@@ -750,7 +784,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send turn 4 after compact_boundary");
     assert_eq!(st_t4, StatusCode::OK);
     let post_boundary_prompt = wait_for_prompt_file(&calls_dir, 6).await;
-    let final_snap = wait_for_session_idle(srv.port, &sid).await;
+    let final_snap = wait_for_session_idle(srv.port, &sid, false).await;
     assert_prompt_matches_open_ledger("post-compact-boundary", &post_boundary_prompt);
     assert_eq!(
         final_snap["session"]["resumeToken"].as_str(),
@@ -774,7 +808,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send unchanged resumed turn 5");
     assert_eq!(st_t5_unchanged, StatusCode::OK);
     let turn5_unchanged_prompt = wait_for_prompt_file(&calls_dir, 7).await;
-    wait_for_session_idle(srv.port, &sid).await;
+    wait_for_session_idle(srv.port, &sid, false).await;
     assert!(
         !turn5_unchanged_prompt.contains("[Open Work Items]"),
         "ordinary unchanged resumed turn must inject 0 bytes of [Open Work Items]: {turn5_unchanged_prompt}"
@@ -803,7 +837,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send turn 6 after work item change");
     assert_eq!(st_t6_changed, StatusCode::OK);
     let turn6_prompt = wait_for_prompt_file(&calls_dir, 8).await;
-    wait_for_session_idle(srv.port, &sid).await;
+    wait_for_session_idle(srv.port, &sid, false).await;
     let turn6_block = extract_open_work_items_block(&turn6_prompt);
     assert!(!turn6_block.contains("wi-3"));
     assert!(turn6_block.contains("wi-4"));
@@ -819,7 +853,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send unchanged turn 7");
     assert_eq!(st_t7_unchanged, StatusCode::OK);
     let turn7_prompt = wait_for_prompt_file(&calls_dir, 9).await;
-    wait_for_session_idle(srv.port, &sid).await;
+    wait_for_session_idle(srv.port, &sid, false).await;
     assert!(
         !turn7_prompt.contains("[Open Work Items]"),
         "second unchanged resumed turn must also inject 0 bytes: {turn7_prompt}"
@@ -836,7 +870,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send failing boundary turn 8");
     assert_eq!(st_t8_fail, StatusCode::OK);
     let _ = wait_for_prompt_file(&calls_dir, 10).await;
-    wait_for_session_idle(srv.port, &sid).await;
+    wait_for_session_idle(srv.port, &sid, true).await;
 
     fs::write(&mode_file, "normal").expect("restore normal mode");
     let (st_t9_recover, _) = http_req(
@@ -849,7 +883,7 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .expect("send recovery turn 9");
     assert_eq!(st_t9_recover, StatusCode::OK);
     let turn9_prompt = wait_for_prompt_file(&calls_dir, 11).await;
-    wait_for_session_idle(srv.port, &sid).await;
+    wait_for_session_idle(srv.port, &sid, false).await;
     let turn9_block = extract_open_work_items_block(&turn9_prompt);
     assert!(turn9_block.contains("wi-4"));
     assert!(turn9_block.contains("wi-7"));
@@ -1122,7 +1156,7 @@ async fn class_b_off_suppresses_work_item_reinjection_while_preserving_class_a_a
     .expect("send turn 1");
     assert_eq!(st_m1, StatusCode::OK);
     let p1 = wait_for_prompt_file(&calls_dir, 1).await;
-    wait_for_session_idle(srv.port, &sid).await;
+    wait_for_session_idle(srv.port, &sid, false).await;
 
     assert!(p1.contains("Proceed after compact with Class B off"));
     assert!(

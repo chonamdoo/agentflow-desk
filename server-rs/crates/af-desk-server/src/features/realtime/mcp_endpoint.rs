@@ -2095,7 +2095,7 @@ mod tests {
             "mcp_constraint_immutable"
         );
 
-        let (st_verify, _) = call_mcp_with_token(
+        let (st_self_done, self_done_resp) = call_mcp_with_token(
             &db,
             &realtime,
             &computer_use,
@@ -2116,7 +2116,57 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_verify, StatusCode::OK);
+        assert_eq!(st_self_done, StatusCode::FORBIDDEN, "resp={self_done_resp}");
+        assert_eq!(
+            self_done_resp["error"]["data"]["code"],
+            "mcp_user_only_status"
+        );
+
+        let (st_create_done, create_done_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1101,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.upsert",
+                    "arguments": {
+                        "sessionId": sess_a.id,
+                        "id": "wi-self-done",
+                        "title": "Self completed via MCP",
+                        "status": "verified_done",
+                        "evidenceRef": "cargo test -p af-desk-db PASS"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            st_create_done,
+            StatusCode::FORBIDDEN,
+            "resp={create_done_resp}"
+        );
+        assert_eq!(
+            create_done_resp["error"]["data"]["code"],
+            "mcp_user_only_status"
+        );
+
+        let (done_by_host, _) = db
+            .transition_session_work_item(
+                &sess_a.id,
+                "wi-own",
+                af_desk_db::TransitionSessionWorkItemInput {
+                    status: Some(af_desk_db::WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                    evidence_ref: Some(Some("user_confirmed".to_string())),
+                    actor: af_desk_db::WorkItemActor::UserHost,
+                    ..Default::default()
+                },
+            )
+            .expect("user host confirms verified_done");
+        assert_eq!(done_by_host.status, af_desk_db::WORK_ITEM_STATUS_VERIFIED_DONE);
 
         let (st_reopen, reopen_resp) = call_mcp_with_token(
             &db,
@@ -2143,6 +2193,70 @@ mod tests {
             reopen_resp["error"]["data"]["code"],
             "mcp_terminal_status_locked"
         );
+
+        let (st_same_trans, same_trans_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1111,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.transition",
+                    "arguments": {
+                        "sessionId": sess_a.id,
+                        "itemId": "wi-own",
+                        "status": "verified_done",
+                        "title": "Tampered title",
+                        "evidenceRef": "tampered"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_same_trans, StatusCode::FORBIDDEN, "resp={same_trans_resp}");
+        assert_eq!(
+            same_trans_resp["error"]["data"]["code"],
+            "mcp_terminal_status_locked"
+        );
+
+        let (st_same_upsert, same_upsert_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1112,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.upsert",
+                    "arguments": {
+                        "sessionId": sess_a.id,
+                        "id": "wi-own",
+                        "title": "Tampered upsert title",
+                        "evidenceRef": "tampered"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            st_same_upsert,
+            StatusCode::FORBIDDEN,
+            "resp={same_upsert_resp}"
+        );
+        assert_eq!(
+            same_upsert_resp["error"]["data"]["code"],
+            "mcp_terminal_status_locked"
+        );
+
+        let a_items = db.list_session_work_items(&sess_a.id).expect("list a");
+        assert_eq!(a_items.len(), 1);
+        assert_eq!(a_items[0].title, "Own session task");
+        assert_eq!(a_items[0].evidence_ref.as_deref(), Some("user_confirmed"));
 
         let b_items = db.list_session_work_items(&sess_b.id).expect("list b");
         assert_eq!(b_items.len(), 1);

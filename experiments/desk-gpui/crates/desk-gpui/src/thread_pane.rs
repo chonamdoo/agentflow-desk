@@ -1322,6 +1322,7 @@ fn should_apply_work_items_update(
         (Some(prev_seq), Some(next_seq)) => next_seq >= prev_seq,
         (Some(_), None) => match (prev.request_seq, incoming.request_seq) {
             (Some(prev_req), Some(next_req)) => next_req >= prev_req,
+            (None, Some(_)) => true,
             _ => false,
         },
         (None, Some(_)) => true,
@@ -1355,10 +1356,10 @@ pub fn count_open_work_items(items: &[SessionWorkItem]) -> usize {
 }
 
 /// Returns the work items to display in the expanded checklist bar, showing only unfinished items unless `show_closed` is enabled.
-pub fn filter_displayed_work_items<'a>(
-    items: &'a [SessionWorkItem],
+pub fn filter_displayed_work_items(
+    items: &[SessionWorkItem],
     show_closed: bool,
-) -> Vec<&'a SessionWorkItem> {
+) -> Vec<&SessionWorkItem> {
     if show_closed {
         items.iter().collect()
     } else {
@@ -9059,6 +9060,53 @@ mod tests {
                 request_seq: Some(2),
             }
         );
+
+        let after_thread_load = WorkItemsOrderMarker {
+            ledger_seq: Some(20),
+            request_seq: None,
+        };
+        assert!(should_apply_work_items_update(
+            Some(after_thread_load),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(1),
+            }
+        ));
+        assert!(!should_apply_work_items_update(
+            Some(after_thread_load),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: None,
+            }
+        ));
+        let merged_fallback = merge_work_items_order(
+            Some(after_thread_load),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(1),
+            },
+        );
+        assert_eq!(
+            merged_fallback,
+            WorkItemsOrderMarker {
+                ledger_seq: Some(20),
+                request_seq: Some(1),
+            }
+        );
+        assert!(should_apply_work_items_update(
+            Some(merged_fallback),
+            WorkItemsOrderMarker {
+                ledger_seq: None,
+                request_seq: Some(2),
+            }
+        ));
+        assert!(!should_apply_work_items_update(
+            Some(merged_fallback),
+            WorkItemsOrderMarker {
+                ledger_seq: Some(19),
+                request_seq: None,
+            }
+        ));
     }
 
     #[test]

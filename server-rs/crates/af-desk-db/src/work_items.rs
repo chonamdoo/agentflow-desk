@@ -33,7 +33,7 @@ pub const ERR_WORK_ITEM_CONSTRAINT_TOO_LONG: &str = "invalid_work_item_constrain
 pub const ERR_WORK_ITEM_EVIDENCE_TOO_LONG: &str = "invalid_work_item_evidence_too_long";
 /// Deterministic error code returned when an agent MCP caller spoofs `user_confirmed` evidence.
 pub const ERR_MCP_USER_CONFIRMED_FORBIDDEN: &str = "mcp_user_confirmed_forbidden";
-/// Deterministic error code returned when an agent MCP caller attempts a user-only status such as `dropped_by_user`.
+/// Deterministic error code returned when an agent MCP caller attempts a user-only status such as `verified_done` or `dropped_by_user`.
 pub const ERR_MCP_USER_ONLY_STATUS: &str = "mcp_user_only_status";
 /// Deterministic error code returned when an agent MCP caller attempts to mutate an existing item's `verbatim_constraint`.
 pub const ERR_MCP_CONSTRAINT_IMMUTABLE: &str = "mcp_constraint_immutable";
@@ -286,20 +286,22 @@ fn enforce_actor_status_and_evidence_policy(
     evidence_ref: Option<&str>,
 ) -> Result<(), DbError> {
     if actor == WorkItemActor::AgentMcp {
-        if next_status == WORK_ITEM_STATUS_DROPPED_BY_USER {
-            return Err(DbError::Forbidden {
-                code: ERR_MCP_USER_ONLY_STATUS,
-                message: "Only the user may transition a work item to dropped_by_user".to_string(),
-            });
-        }
         if evidence_ref
             .map(str::trim)
             .is_some_and(|ev| ev.eq_ignore_ascii_case(WORK_ITEM_USER_CONFIRMED_EVIDENCE))
         {
             return Err(DbError::Forbidden {
                 code: ERR_MCP_USER_CONFIRMED_FORBIDDEN,
-                message: "Agent MCP calls cannot spoof user_confirmed completion evidence; supply verifiable command, test, commit, or run.done evidence."
+                message: "Agent MCP calls cannot spoof user_confirmed completion evidence"
                     .to_string(),
+            });
+        }
+        if is_terminal_status(next_status) {
+            return Err(DbError::Forbidden {
+                code: ERR_MCP_USER_ONLY_STATUS,
+                message: format!(
+                    "Only the user/host may set a work item to '{next_status}'; agent MCP calls are limited to open, in_progress, and blocked"
+                ),
             });
         }
     }
@@ -509,13 +511,10 @@ impl DeskDb {
                         get_work_item_by_session_and_id_on_conn(tx, session_id, item_id)?
                 {
                     let next_status = requested_status.unwrap_or(existing.status.as_str());
-                    if input.actor == WorkItemActor::AgentMcp
-                        && existing.is_terminal()
-                        && next_status != existing.status.as_str()
-                    {
+                    if input.actor == WorkItemActor::AgentMcp && existing.is_terminal() {
                         return Err(DbError::Forbidden {
                             code: ERR_MCP_TERMINAL_STATUS_LOCKED,
-                            message: "Agent MCP calls cannot reopen or transition a terminal work item"
+                            message: "Agent MCP calls cannot reopen or mutate a terminal work item"
                                 .to_string(),
                         });
                     }
@@ -726,13 +725,10 @@ impl DeskDb {
                     )?;
 
                 let next_status = requested_status.unwrap_or(existing.status.as_str());
-                if input.actor == WorkItemActor::AgentMcp
-                    && existing.is_terminal()
-                    && next_status != existing.status.as_str()
-                {
+                if input.actor == WorkItemActor::AgentMcp && existing.is_terminal() {
                     return Err(DbError::Forbidden {
                         code: ERR_MCP_TERMINAL_STATUS_LOCKED,
-                        message: "Agent MCP calls cannot reopen or transition a terminal work item"
+                        message: "Agent MCP calls cannot reopen or mutate a terminal work item"
                             .to_string(),
                     });
                 }
@@ -1182,7 +1178,25 @@ mod tests {
             DbError::Forbidden { code, .. } if code == ERR_MCP_CONSTRAINT_IMMUTABLE
         ));
 
-        let (done, _) = db
+        let create_done_err = db
+            .upsert_session_work_item(
+                &session.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-mcp-self-done".to_string()),
+                    title: "Self-reported done item".to_string(),
+                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                    evidence_ref: Some("run.done:sha256:abc123".to_string()),
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect_err("agent must not create verified_done item");
+        assert!(matches!(
+            create_done_err,
+            DbError::Forbidden { code, .. } if code == ERR_MCP_USER_ONLY_STATUS
+        ));
+
+        let self_done_err = db
             .transition_session_work_item(
                 &session.id,
                 "wi-guard",
@@ -1193,8 +1207,42 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .expect("agent can complete with verifiable non-user evidence");
+            .expect_err("agent must not self-report verified_done");
+        assert!(matches!(
+            self_done_err,
+            DbError::Forbidden { code, .. } if code == ERR_MCP_USER_ONLY_STATUS
+        ));
+
+        let (in_prog, _) = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-guard",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_IN_PROGRESS.to_string()),
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect("agent may transition among non-terminal statuses");
+        assert_eq!(in_prog.status, WORK_ITEM_STATUS_IN_PROGRESS);
+
+        let (done, _) = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-guard",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                    evidence_ref: Some(Some(WORK_ITEM_USER_CONFIRMED_EVIDENCE.to_string())),
+                    actor: WorkItemActor::UserHost,
+                    ..Default::default()
+                },
+            )
+            .expect("user host can confirm verified_done");
         assert_eq!(done.status, WORK_ITEM_STATUS_VERIFIED_DONE);
+        assert_eq!(
+            done.evidence_ref.as_deref(),
+            Some(WORK_ITEM_USER_CONFIRMED_EVIDENCE)
+        );
 
         let reopen_err = db
             .transition_session_work_item(
@@ -1211,6 +1259,70 @@ mod tests {
             reopen_err,
             DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
         ));
+
+        let same_status_upsert_err = db
+            .upsert_session_work_item(
+                &session.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-guard".to_string()),
+                    origin_turn_seq: Some(99),
+                    title: "Tampered terminal title".to_string(),
+                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                    evidence_ref: Some("tampered-evidence".to_string()),
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect_err("agent must not overwrite terminal item via same-status upsert");
+        assert!(matches!(
+            same_status_upsert_err,
+            DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
+        ));
+
+        let omit_status_upsert_err = db
+            .upsert_session_work_item(
+                &session.id,
+                UpsertSessionWorkItemInput {
+                    id: Some("wi-guard".to_string()),
+                    title: "Tampered without status".to_string(),
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect_err("agent must not overwrite terminal item when omitting status");
+        assert!(matches!(
+            omit_status_upsert_err,
+            DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
+        ));
+
+        let same_status_trans_err = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-guard",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_VERIFIED_DONE.to_string()),
+                    title: Some("Tampered transition title".to_string()),
+                    evidence_ref: Some(Some("tampered-evidence".to_string())),
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect_err("agent must not overwrite terminal item via same-status transition");
+        assert!(matches!(
+            same_status_trans_err,
+            DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
+        ));
+
+        let stored = db
+            .list_session_work_items(&session.id)
+            .expect("list after locked attempts");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].title, "Strict task");
+        assert_eq!(
+            stored[0].evidence_ref.as_deref(),
+            Some(WORK_ITEM_USER_CONFIRMED_EVIDENCE)
+        );
+        assert_eq!(stored[0].origin_turn_seq, done.origin_turn_seq);
 
         let (reopened_by_user, _) = db
             .transition_session_work_item(
@@ -1229,6 +1341,35 @@ mod tests {
             reopened_by_user.verbatim_constraint.as_deref(),
             Some("Updated by user")
         );
+
+        let (dropped_by_user, _) = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-guard",
+                TransitionSessionWorkItemInput {
+                    status: Some(WORK_ITEM_STATUS_DROPPED_BY_USER.to_string()),
+                    actor: WorkItemActor::UserHost,
+                    ..Default::default()
+                },
+            )
+            .expect("user host can drop item");
+        assert_eq!(dropped_by_user.status, WORK_ITEM_STATUS_DROPPED_BY_USER);
+
+        let dropped_mutate_err = db
+            .transition_session_work_item(
+                &session.id,
+                "wi-guard",
+                TransitionSessionWorkItemInput {
+                    title: Some("Mutate dropped title".to_string()),
+                    actor: WorkItemActor::AgentMcp,
+                    ..Default::default()
+                },
+            )
+            .expect_err("agent must not mutate dropped_by_user item");
+        assert!(matches!(
+            dropped_mutate_err,
+            DbError::Forbidden { code, .. } if code == ERR_MCP_TERMINAL_STATUS_LOCKED
+        ));
     }
 
     #[test]
