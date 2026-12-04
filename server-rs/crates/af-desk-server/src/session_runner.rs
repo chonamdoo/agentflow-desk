@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,8 +23,8 @@ use tokio::sync::oneshot;
 use crate::agent_instructions::{
     AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, format_resumed_turn_skill_reminder,
     persist_session_skill_receipts, project_instructions_path,
-    read_persisted_session_skill_fingerprint, resolve_workspace_auto_skills_injection,
-    skill_receipt_set_fingerprint,
+    read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
+    resolve_workspace_auto_skills_injection, skill_receipt_set_fingerprint,
 };
 use crate::agy_account::{resolve_agy_account_env, resolve_user_home_dir};
 use crate::agy_acp::AcpTurnPlan;
@@ -2454,23 +2454,124 @@ struct SessionProjectMetadata {
     skill_scan_dir: Option<PathBuf>,
 }
 
+fn is_macos_root_alias(path: &Path) -> bool {
+    cfg!(target_os = "macos") && matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+}
+
+fn normalize_non_traversing_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut normalized = PathBuf::new();
+    let mut has_any = false;
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::ParentDir => return None,
+            Component::CurDir => {}
+            other => {
+                normalized.push(other.as_os_str());
+                has_any = true;
+            }
+        }
+    }
+    has_any.then_some(normalized)
+}
+
+fn verify_dir_no_symlinks_from_root(path: &Path) -> bool {
+    let components: Vec<Component<'_>> = path.components().collect();
+    if components.is_empty() {
+        return false;
+    }
+    let mut cur = PathBuf::new();
+    for (idx, comp) in components.iter().enumerate() {
+        match comp {
+            Component::ParentDir => return false,
+            Component::CurDir => continue,
+            Component::RootDir | Component::Prefix(_) => {
+                cur.push(comp.as_os_str());
+                continue;
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+            }
+        }
+        let is_last = idx + 1 == components.len();
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() {
+            if !is_last && is_macos_root_alias(&cur) {
+                continue;
+            }
+            return false;
+        }
+        if !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    std::fs::symlink_metadata(&cur)
+        .map(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+        .unwrap_or(false)
+}
+
+fn verify_dir_within_allowed_root(candidate: &Path, allowed_root: &Path) -> bool {
+    let Ok(canon_root) = std::fs::canonicalize(allowed_root) else {
+        return false;
+    };
+    let Ok(canon_candidate) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    if !canon_candidate.starts_with(&canon_root) {
+        return false;
+    }
+    if let Ok(rel) = candidate.strip_prefix(allowed_root) {
+        let mut cur = allowed_root.to_path_buf();
+        let Ok(root_meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            return false;
+        }
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                        return false;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return false;
+                    }
+                }
+                Component::CurDir => {}
+                _ => return false,
+            }
+        }
+        return true;
+    }
+    verify_dir_no_symlinks_from_root(candidate)
+}
+
 async fn resolve_session_project_metadata(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     project_id: Option<&str>,
+    worktree_path: Option<&str>,
     cwd: &str,
 ) -> SessionProjectMetadata {
     let trimmed_cwd = cwd.trim();
     let cwd_fallback = (!is_placeholder_session_cwd(trimmed_cwd)
         && Path::new(trimmed_cwd) != data_dir)
         .then(|| PathBuf::from(trimmed_cwd));
-    let explicit_cwd_dir = cwd_fallback
+    let normalized_cwd = cwd_fallback
+        .as_deref()
+        .and_then(|p| p.to_str())
+        .and_then(normalize_non_traversing_path)
+        .filter(|dir| dir != data_dir);
+    let explicit_cwd_dir = normalized_cwd
         .as_ref()
-        .filter(|dir| {
-            std::fs::symlink_metadata(dir)
-                .map(|meta| !meta.file_type().is_symlink() && meta.is_dir())
-                .unwrap_or(false)
-        })
+        .filter(|dir| verify_dir_no_symlinks_from_root(dir))
         .cloned();
     let Some(pid) = project_id
         .map(str::trim)
@@ -2479,28 +2580,40 @@ async fn resolve_session_project_metadata(
     else {
         return SessionProjectMetadata {
             project_name: None,
-            instructions_dir: cwd_fallback.clone(),
-            skill_scan_dir: explicit_cwd_dir.or(cwd_fallback),
+            instructions_dir: cwd_fallback,
+            skill_scan_dir: explicit_cwd_dir,
         };
     };
     let Ok(project) = run_db(db, move |d| d.get_project(&pid)).await else {
         return SessionProjectMetadata {
             project_name: None,
-            instructions_dir: cwd_fallback.clone(),
-            skill_scan_dir: explicit_cwd_dir.or(cwd_fallback),
+            instructions_dir: cwd_fallback,
+            skill_scan_dir: explicit_cwd_dir,
         };
     };
     let proj_path = PathBuf::from(&project.path);
+    let clean_proj_root = normalize_non_traversing_path(&project.path);
+    let clean_worktree_root = worktree_path
+        .and_then(normalize_non_traversing_path)
+        .filter(|wt| verify_dir_no_symlinks_from_root(wt));
+    let bounded_cwd_dir = normalized_cwd.filter(|dir| {
+        clean_proj_root
+            .as_deref()
+            .is_some_and(|root| verify_dir_within_allowed_root(dir, root))
+            || clean_worktree_root
+                .as_deref()
+                .is_some_and(|root| verify_dir_within_allowed_root(dir, root))
+    });
     let instructions_dir = if project_instructions_path(&proj_path).is_file() {
         Some(proj_path.clone())
-    } else if let Some(ref cwd_dir) = cwd_fallback
+    } else if let Some(ref cwd_dir) = bounded_cwd_dir
         && project_instructions_path(cwd_dir).is_file()
     {
         Some(cwd_dir.clone())
     } else {
         Some(proj_path.clone())
     };
-    let skill_scan_dir = explicit_cwd_dir.or(Some(proj_path));
+    let skill_scan_dir = bounded_cwd_dir.or(Some(proj_path));
     SessionProjectMetadata {
         project_name: Some(project.name),
         instructions_dir,
@@ -2989,7 +3102,14 @@ async fn prepare_session_turn_context_inner(
     let project_meta = if role_lower == "orchestrator" {
         SessionProjectMetadata::default()
     } else {
-        resolve_session_project_metadata(db, data_dir, session.project_id.as_deref(), cwd).await
+        resolve_session_project_metadata(
+            db,
+            data_dir,
+            session.project_id.as_deref(),
+            session.worktree_path.as_deref(),
+            cwd,
+        )
+        .await
     };
 
     let auto_injection = if let Some(dir) = project_meta.skill_scan_dir.clone() {
@@ -3134,7 +3254,7 @@ async fn prepare_session_turn_context_inner(
     }
 }
 
-/// Resolves role prompt, shared `INSTRUCTIONS.md`, and automatic stack-aware bundled skills along with host-pinned `slug@sha256` receipts without mutating the DB.
+/// Resolves per-turn instructions (role prompt and shared `INSTRUCTIONS.md`, plus Turn 1 auto-skills for non-Claude providers; Claude receives auto-skills in the user turn prompt layer via `prepare_session_turn_context`) alongside host-pinned `slug@sha256` skill receipts without mutating the DB.
 pub async fn resolve_session_turn_instructions_with_receipts(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -4646,7 +4766,13 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 last_usage.as_ref(),
             )
             .await;
-            handle_non_success_compaction_boundary(&db, &session.id, last_usage.as_ref()).await;
+            handle_non_success_compaction_boundary(
+                &db,
+                &data_dir,
+                &session.id,
+                last_usage.as_ref(),
+            )
+            .await;
             return;
         };
         let session_lock = state.session_lock(&session.id);
@@ -4672,7 +4798,8 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 fallback.as_ref(),
             )
             .await;
-            handle_non_success_compaction_boundary(&db, &session.id, fallback.as_ref()).await;
+            handle_non_success_compaction_boundary(&db, &data_dir, &session.id, fallback.as_ref())
+                .await;
             return;
         }
         match outcome {
@@ -4704,11 +4831,20 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         )
                     })
                     .await;
-                    if let Ok(Err(err)) = persist_res {
-                        eprintln!(
-                            "session skill receipt persistence failed for {}: {err}",
-                            session.id
-                        );
+                    match persist_res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => {
+                            eprintln!(
+                                "session skill receipt persistence failed for {}: {err}",
+                                session.id
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "session skill receipt persistence task failed for {}: {err}",
+                                session.id
+                            );
+                        }
                     }
                 }
                 persist_session_turn_usage(
@@ -4725,10 +4861,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     output.usage.as_ref(),
                 )
                 .await;
-                if !crate::work_items::is_class_b_work_items_disabled() {
+                let compact_boundary = output
+                    .usage
+                    .as_ref()
+                    .is_some_and(CliUsageSnapshot::compact_boundary_seen);
+                let auto_compacted = if !crate::work_items::is_class_b_work_items_disabled() {
                     let sid_compact = session.id.clone();
                     let usage_for_compact = output.usage.clone();
-                    let auto_compacted = run_db(&db, move |d| {
+                    run_db(&db, move |d| {
                         Ok(crate::work_items::observe_turn_compaction_signals(
                             d,
                             &sid_compact,
@@ -4738,10 +4878,15 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     })
                     .await
                     .ok()
-                    .flatten();
-                    if auto_compacted.is_some() {
-                        turn_context_dedup::invalidate_session_turn_context(&session.id);
-                    }
+                    .flatten()
+                } else {
+                    None
+                };
+                if let Some(reason) =
+                    auto_compacted.or_else(|| compact_boundary.then_some("compact_boundary"))
+                {
+                    turn_context_dedup::invalidate_session_turn_context(&session.id);
+                    reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
                 complete_turn_and_notify(
                     &db,
@@ -4773,7 +4918,13 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     fallback.as_ref(),
                 )
                 .await;
-                handle_non_success_compaction_boundary(&db, &session.id, fallback.as_ref()).await;
+                handle_non_success_compaction_boundary(
+                    &db,
+                    &data_dir,
+                    &session.id,
+                    fallback.as_ref(),
+                )
+                .await;
                 fail_turn_and_notify(
                     &db,
                     &realtime,
@@ -4790,8 +4941,31 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
     });
 }
 
+async fn reset_session_skill_receipts_async(
+    data_dir: &Path,
+    session_id: &str,
+    reason: &'static str,
+) {
+    let receipt_dir = data_dir.to_path_buf();
+    let receipt_sid = session_id.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        reset_session_skill_receipts(&receipt_dir, &receipt_sid, reason)
+    })
+    .await;
+    match res {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            eprintln!("session skill receipt reset failed for {session_id}: {err}");
+        }
+        Err(err) => {
+            eprintln!("session skill receipt reset task failed for {session_id}: {err}");
+        }
+    }
+}
+
 async fn handle_non_success_compaction_boundary(
     db: &Arc<DeskDb>,
+    data_dir: &Path,
     session_id: &str,
     usage: Option<&CliUsageSnapshot>,
 ) {
@@ -4799,6 +4973,7 @@ async fn handle_non_success_compaction_boundary(
         return;
     }
     turn_context_dedup::invalidate_session_turn_context(session_id);
+    reset_session_skill_receipts_async(data_dir, session_id, "compact_boundary").await;
     if crate::work_items::is_class_b_work_items_disabled() {
         return;
     }

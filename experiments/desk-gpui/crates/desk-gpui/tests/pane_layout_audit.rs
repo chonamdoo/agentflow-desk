@@ -209,20 +209,17 @@ use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks, ScheduleViewMode
 use crate::settings_pane::{SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab};
 use crate::setup_view::{SetupViewState, render_setup_body_observed};
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane, StudiosThinkTab};
-use crate::workbench_git_pane::{WorkbenchGitCallbacks, WorkbenchGitPane, WorkbenchSectionTab};
 use crate::surface_state::{PinnedAbortEntry, RequestBanner};
 use crate::task_pane::{
     BotSidebarItem, RoomSidebarItem, SidebarCallbacks, TaskListPane, TaskSessionItem,
 };
 use crate::theme::{ThemeMode, ThemePalette};
-use crate::thread_pane::{
-    ThreadItemView, ThreadPane, ThreadRoleKind, WORK_ITEMS_LIST_MAX_H_PX,
-};
+use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind, WORK_ITEMS_LIST_MAX_H_PX};
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
-    ChildLayoutProbe, probe_div_children, render_connections_channel_chips,
-    render_custom_flow_chip,
+    ChildLayoutProbe, probe_div_children, render_connections_channel_chips, render_custom_flow_chip,
 };
+use crate::workbench_git_pane::{WorkbenchGitCallbacks, WorkbenchGitPane, WorkbenchSectionTab};
 use crate::working_card::{
     WorkingBotIdentity, WorkingCardData, WorkingDetails, WorkingHeaderKind, WorkingNote,
     WorkingNoteKind, WorkingRoomData, WorkingRoomEntry, WorkingStage, WorkingStep, WorkingStepKind,
@@ -304,7 +301,9 @@ fn require_probed_tag(
     match probed.iter().find(|(t, _)| t == tag).map(|(_, b)| *b) {
         Some(b) => Some(b),
         None => {
-            failures.push(format!("{scope}: missing required layout probe tag '{tag}'"));
+            failures.push(format!(
+                "{scope}: missing required layout probe tag '{tag}'"
+            ));
             None
         }
     }
@@ -1809,10 +1808,28 @@ fn measure_thread_work_items_bar(
         ("collapsed_open", false, false, false, &sample_items),
         ("collapsed_all_done", false, false, false, &all_closed_items),
         ("expanded_open_only", true, false, false, &sample_items),
-        ("expanded_with_completed_toggle", true, true, false, &sample_items),
+        (
+            "expanded_with_completed_toggle",
+            true,
+            true,
+            false,
+            &sample_items,
+        ),
         ("expanded_bulk15", true, true, false, &bulk_items),
-        ("all_done_expanded_default", true, false, false, &all_closed_items),
-        ("all_done_expanded_history", true, true, false, &all_closed_items),
+        (
+            "all_done_expanded_default",
+            true,
+            false,
+            false,
+            &all_closed_items,
+        ),
+        (
+            "all_done_expanded_history",
+            true,
+            true,
+            false,
+            &all_closed_items,
+        ),
         ("archived_readonly", true, false, true, &sample_items),
     ];
 
@@ -2881,7 +2898,11 @@ fn measure_schedule_pane(
         pane
     });
 
-    for mode in [ScheduleViewMode::Day, ScheduleViewMode::Week, ScheduleViewMode::Month] {
+    for mode in [
+        ScheduleViewMode::Day,
+        ScheduleViewMode::Week,
+        ScheduleViewMode::Month,
+    ] {
         schedule_pane.update(cx, |p, cx| {
             p.set_view_mode(mode, cx);
         });
@@ -3865,8 +3886,13 @@ fn measure_agent_config_pane(
         let _ = require_probed_tag(&scope, &probed, "body-header-actions[0]", failures);
         let scope_chip = require_probed_tag(&scope, &probed, "body-header-actions[1]", failures);
         let _ = require_probed_tag(&scope, &probed, "tab-strip[0]", failures);
-        if let (Some(hdr_root), Some(tab_root), Some(body_tab), Some(hdr_title), Some(hdr_actions)) =
-            (hdr_root, tab_root, body_tab, hdr_title, hdr_actions)
+        if let (
+            Some(hdr_root),
+            Some(tab_root),
+            Some(body_tab),
+            Some(hdr_title),
+            Some(hdr_actions),
+        ) = (hdr_root, tab_root, body_tab, hdr_title, hdr_actions)
         {
             let scope_w = scope_chip.map(|b| px_f(b.size.width)).unwrap_or(0.0);
             let scope_h = scope_chip.map(|b| px_f(b.size.height)).unwrap_or(0.0);
@@ -4163,6 +4189,153 @@ fn measure_agent_config_pane(
             "{legacy_scope}: legacy CLI file preview exposed extra write/delete toolbar buttons"
         ));
     }
+
+    let confirm_probe: AgentConfigLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+    pane.update(cx, |p, cx| {
+        p.theme_mode = theme;
+        p.active_tab = AgentConfigTab::Files;
+        p.pending_cli_sync_confirm = true;
+        p.layout_probe = Some(Rc::clone(&confirm_probe));
+        cx.notify();
+    });
+    let (confirm_outer, confirm_probed) =
+        prepaint_entity_with_probe(pane.clone(), &confirm_probe, pane_w, pane_h, window, cx);
+    pane.update(cx, |p, _| {
+        p.pending_cli_sync_confirm = false;
+        p.layout_probe = None;
+    });
+    let confirm_scope = format!("agent_config[Files:cli_sync_confirm] {win_w}x{win_h} ({theme:?})");
+    audit_probed_children(
+        &confirm_scope,
+        confirm_outer,
+        &confirm_probed,
+        &[
+            "body-root[0]",
+            "body-root[1]",
+            "body-root[2]",
+            "body-root[3]",
+            "cli-sync-confirm-banner[0]",
+            "cli-sync-confirm-banner[1]",
+            "cli-sync-confirm-copy[0]",
+            "cli-sync-confirm-copy[1]",
+            "cli-sync-confirm-actions[0]",
+            "cli-sync-confirm-actions[1]",
+        ],
+        &["body-header-actions[", "cli-sync-confirm-actions["],
+        &[],
+        failures,
+    );
+    let tab_strip_box =
+        require_probed_tag(&confirm_scope, &confirm_probed, "body-root[1]", failures);
+    let confirm_banner =
+        require_probed_tag(&confirm_scope, &confirm_probed, "body-root[2]", failures);
+    let confirm_body =
+        require_probed_tag(&confirm_scope, &confirm_probed, "body-root[3]", failures);
+    let copy_col = require_probed_tag(
+        &confirm_scope,
+        &confirm_probed,
+        "cli-sync-confirm-banner[0]",
+        failures,
+    );
+    let actions_row = require_probed_tag(
+        &confirm_scope,
+        &confirm_probed,
+        "cli-sync-confirm-banner[1]",
+        failures,
+    );
+    let line1 = require_probed_tag(
+        &confirm_scope,
+        &confirm_probed,
+        "cli-sync-confirm-copy[0]",
+        failures,
+    );
+    let line2 = require_probed_tag(
+        &confirm_scope,
+        &confirm_probed,
+        "cli-sync-confirm-copy[1]",
+        failures,
+    );
+    if let (
+        Some(tab_strip_box),
+        Some(banner),
+        Some(body_box),
+        Some(copy_col),
+        Some(actions_row),
+        Some(line1),
+        Some(line2),
+    ) = (
+        tab_strip_box,
+        confirm_banner,
+        confirm_body,
+        copy_col,
+        actions_row,
+        line1,
+        line2,
+    ) {
+        let content_top = px_f(copy_col.origin.y).min(px_f(actions_row.origin.y));
+        let content_bottom = bottom_of(copy_col).max(bottom_of(actions_row));
+        let top_pad = content_top - px_f(banner.origin.y);
+        let bottom_pad = bottom_of(banner) - content_bottom;
+        println!(
+            "  [{confirm_scope} confirm-banner] banner=({:.1},{:.1} {:.1}x{:.1}) copy=({:.1}x{:.1}) line1=({:.1}x{:.1}) line2=({:.1}x{:.1}) actions=({:.1}x{:.1}) pad=({:.1}/{:.1}) tabs_b={:.1} body_y={:.1}",
+            px_f(banner.origin.x),
+            px_f(banner.origin.y),
+            px_f(banner.size.width),
+            px_f(banner.size.height),
+            px_f(copy_col.size.width),
+            px_f(copy_col.size.height),
+            px_f(line1.size.width),
+            px_f(line1.size.height),
+            px_f(line2.size.width),
+            px_f(line2.size.height),
+            px_f(actions_row.size.width),
+            px_f(actions_row.size.height),
+            top_pad,
+            bottom_pad,
+            bottom_of(tab_strip_box),
+            px_f(body_box.origin.y),
+        );
+        if px_f(banner.size.width) < 300.0 || px_f(banner.size.height) < 40.0 {
+            failures.push(format!(
+                "{confirm_scope}: cli-sync-confirm-banner collapsed ({:.1}x{:.1})",
+                px_f(banner.size.width),
+                px_f(banner.size.height),
+            ));
+        }
+        if px_f(line1.size.width) < 200.0 || px_f(line2.size.width) < 200.0 {
+            failures.push(format!(
+                "{confirm_scope}: cli-sync-confirm-banner copy squeezed (line1={:.1}, line2={:.1})",
+                px_f(line1.size.width),
+                px_f(line2.size.width),
+            ));
+        }
+        if bottom_of(line1) > px_f(line2.origin.y) + EPS {
+            failures.push(format!(
+                "{confirm_scope}: cli-sync-confirm-banner line1 bottom {:.1} overlaps line2 top {:.1}",
+                bottom_of(line1),
+                px_f(line2.origin.y),
+            ));
+        }
+        if (top_pad - bottom_pad).abs() > EPS {
+            failures.push(format!(
+                "{confirm_scope}: cli-sync-confirm-banner asymmetric vertical padding top={top_pad:.1} bottom={bottom_pad:.1}"
+            ));
+        }
+        if bottom_of(tab_strip_box) > px_f(banner.origin.y) + EPS {
+            failures.push(format!(
+                "{confirm_scope}: tab-strip bottom {:.1} overlaps cli-sync-confirm-banner top {:.1}",
+                bottom_of(tab_strip_box),
+                px_f(banner.origin.y),
+            ));
+        }
+        if bottom_of(banner) > px_f(body_box.origin.y) + EPS {
+            failures.push(format!(
+                "{confirm_scope}: cli-sync-confirm-banner bottom {:.1} overlaps tab body top {:.1}",
+                bottom_of(banner),
+                px_f(body_box.origin.y),
+            ));
+        }
+    }
 }
 
 fn measure_connections_pane(
@@ -4282,8 +4455,10 @@ fn measure_connections_pane(
             failures.push(format!("{scope}: layout probe recorded zero children"));
             continue;
         }
-        let conn_hdr_box = require_probed_tag(&scope, &probed, "connections-body-root[0]", failures);
-        let conn_tabs_box = require_probed_tag(&scope, &probed, "connections-body-root[1]", failures);
+        let conn_hdr_box =
+            require_probed_tag(&scope, &probed, "connections-body-root[0]", failures);
+        let conn_tabs_box =
+            require_probed_tag(&scope, &probed, "connections-body-root[1]", failures);
         let conn_hdr0 = require_probed_tag(&scope, &probed, "connections-header[0]", failures);
         let conn_hdr1 = require_probed_tag(&scope, &probed, "connections-header[1]", failures);
         let _ = require_probed_tag(&scope, &probed, "connections-header-actions[0]", failures);
@@ -4462,14 +4637,13 @@ fn measure_all_secondary_screens(
         AutomationRecord, AutomationRunRecord, BotHealthEntryDto, BotHealthStatusDto,
         BotSkillHealthSummaryDto, BotSkillHealthTotalsDto, FactoryItemRecord, FactoryLessonRecord,
         FactoryLoopRecord, FactoryProjectState, FactoryScorecard, GithubIssueRecord,
-        GithubPrRecord, HillClimbRoundSummaryDto, HillClimbRunSummaryDto,
-        HillClimbRunsResponseDto, IncidentRecordEntry, IncidentSeverityDto,
-        IncidentsStoreResponse, NetworkListeningMode, NetworkStatus, OncallReproPlanDto,
-        OncallReproRunsResponseDto, ParsedIncidentSignalsDto, ProjectAutomationSettings,
-        ProviderRegistry, ReproApprovalStatusDto, ReproEvidenceReceiptDto, ReproSurfaceDto,
-        ScorecardParticipantRow, SetupCheck, SetupCheckState, SetupStatusResponse,
-        StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, TailscaleStatus,
-        TokenCountsSummary, UsageBucket, UsageReportResponse,
+        GithubPrRecord, HillClimbRoundSummaryDto, HillClimbRunSummaryDto, HillClimbRunsResponseDto,
+        IncidentRecordEntry, IncidentSeverityDto, IncidentsStoreResponse, NetworkListeningMode,
+        NetworkStatus, OncallReproPlanDto, OncallReproRunsResponseDto, ParsedIncidentSignalsDto,
+        ProjectAutomationSettings, ProviderRegistry, ReproApprovalStatusDto,
+        ReproEvidenceReceiptDto, ReproSurfaceDto, ScorecardParticipantRow, SetupCheck,
+        SetupCheckState, SetupStatusResponse, StudioDeliverableRecord, StudioRecipeRecord,
+        StudioRecord, TailscaleStatus, TokenCountsSummary, UsageBucket, UsageReportResponse,
     };
     use serde_json::json;
 
@@ -4793,12 +4967,8 @@ fn measure_all_secondary_screens(
             failures,
         );
         if tab == HealthStudioTab::OncallRepro
-            && let Some(cta_b) = require_probed_tag(
-                &scope,
-                &probed,
-                "health-repro-create-actions[1]",
-                failures,
-            )
+            && let Some(cta_b) =
+                require_probed_tag(&scope, &probed, "health-repro-create-actions[1]", failures)
         {
             check_single_line_control_not_wrapped(
                 &format!("{scope}:health-repro-create-actions[1]"),
@@ -5209,7 +5379,11 @@ fn measure_all_secondary_screens(
     );
     prepaint_sized(setup_el.into_any_element(), pane_w, pane_h, window, cx);
     let smap = setup_probe.lock().expect("sprobe").clone();
-    check_probe_no_vertical_crush(&format!("setup_view {win_w}x{win_h} ({theme:?})"), &smap, failures);
+    check_probe_no_vertical_crush(
+        &format!("setup_view {win_w}x{win_h} ({theme:?})"),
+        &smap,
+        failures,
+    );
 
     let pairing_view = cx.new(|cx| {
         let mut v = MobilePairingView::new(

@@ -435,6 +435,9 @@ pub fn skill_receipt_set_fingerprint(receipts: &[LoadedSkillReceiptEntry]) -> St
     pins.join("|")
 }
 
+/// Delivery channel recorded on skill receipt rows written under ADR-0015 PR-5.
+pub const SESSION_SKILL_RECEIPT_CHANNEL_USER_MESSAGE: &str = "user_message";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedSessionSkillReceiptLine {
@@ -442,6 +445,21 @@ struct PersistedSessionSkillReceiptLine {
     receipt: LoadedSkillReceiptEntry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     batch_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedSessionSkillResetLine {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    reset: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    reason: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    at: String,
 }
 
 /// Persists host-pinned `LoadedSkillReceiptEntry` rows for a Desk session turn via `O_NOFOLLOW` JSONL append (skipping duplicate writes when the latest persisted batch fingerprint already matches).
@@ -464,6 +482,7 @@ pub fn persist_session_skill_receipts(
         let record = PersistedSessionSkillReceiptLine {
             receipt: entry.clone(),
             batch_fingerprint: Some(batch_fp.clone()),
+            channel: Some(SESSION_SKILL_RECEIPT_CHANNEL_USER_MESSAGE.to_string()),
         };
         let line = serde_json::to_string(&record).map_err(|err| err.to_string())?;
         append_line_no_follow(&path, line.as_bytes()).map_err(|err| err.to_string())?;
@@ -471,30 +490,64 @@ pub fn persist_session_skill_receipts(
     Ok(path)
 }
 
-/// Reads the skill-set fingerprint of the latest persisted host receipt batch for `session_id`, returning `None` when no receipts exist yet.
+/// Appends a reset marker to `session_id`'s skill receipt log so the next turn treats skills as unsent and re-injects full bodies.
+pub fn reset_session_skill_receipts(
+    data_dir: &Path,
+    session_id: &str,
+    reason: &str,
+) -> Result<PathBuf, String> {
+    let path = session_skill_receipts_path(data_dir, session_id);
+    let record = PersistedSessionSkillResetLine {
+        kind: "reset".to_string(),
+        reset: true,
+        reason: reason.trim().to_string(),
+        at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    };
+    let line = serde_json::to_string(&record).map_err(|err| err.to_string())?;
+    append_line_no_follow(&path, line.as_bytes()).map_err(|err| err.to_string())?;
+    Ok(path)
+}
+
+/// Reads the skill-set fingerprint of the latest persisted `user_message` receipt batch for `session_id`, returning `None` when absent, reset, or pre-upgrade.
 pub fn read_persisted_session_skill_fingerprint(
     data_dir: &Path,
     session_id: &str,
 ) -> Option<String> {
     let path = session_skill_receipts_path(data_dir, session_id);
     let raw = read_utf8_no_follow_ancestors(&path, MAX_SESSION_RECEIPT_LOG_READ_BYTES).ok()?;
-    let mut legacy_entries = Vec::new();
+    let mut unbatched_entries = Vec::new();
     for line in raw.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        if let Ok(reset_line) = serde_json::from_str::<PersistedSessionSkillResetLine>(trimmed)
+            && (reset_line.reset || reset_line.kind == "reset")
+        {
+            return if unbatched_entries.is_empty() {
+                None
+            } else {
+                Some(skill_receipt_set_fingerprint(&unbatched_entries))
+            };
+        }
         if let Ok(parsed) = serde_json::from_str::<PersistedSessionSkillReceiptLine>(trimmed) {
+            if parsed.channel.as_deref() != Some(SESSION_SKILL_RECEIPT_CHANNEL_USER_MESSAGE) {
+                return if unbatched_entries.is_empty() {
+                    None
+                } else {
+                    Some(skill_receipt_set_fingerprint(&unbatched_entries))
+                };
+            }
             if let Some(fp) = parsed.batch_fingerprint.filter(|v| !v.is_empty()) {
                 return Some(fp);
             }
-            legacy_entries.push(parsed.receipt);
+            unbatched_entries.push(parsed.receipt);
         }
     }
-    if legacy_entries.is_empty() {
+    if unbatched_entries.is_empty() {
         None
     } else {
-        Some(skill_receipt_set_fingerprint(&legacy_entries))
+        Some(skill_receipt_set_fingerprint(&unbatched_entries))
     }
 }
 
@@ -2312,6 +2365,84 @@ mod tests {
         assert!(
             !single_untruncated.resolution.truncated_by_budget,
             "untruncated single skill must report truncated_by_budget = false"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skill_receipts_reset_marker_and_pre_upgrade_channel_compatibility() {
+        let root =
+            std::env::temp_dir().join(format!("af-skill-receipt-reset-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).expect("data dir");
+
+        let receipt = LoadedSkillReceiptEntry {
+            slug: MANDATORY_CODING_PRINCIPLES_SKILL_ID.to_string(),
+            version: "1.0.0".to_string(),
+            sha256: "deadbeef".to_string(),
+            pinned_ref: format!("{MANDATORY_CODING_PRINCIPLES_SKILL_ID}@sha256:deadbeef"),
+            source: "mandatory".to_string(),
+        };
+        let expected_fp = skill_receipt_set_fingerprint(std::slice::from_ref(&receipt));
+
+        let sid_legacy = "sess-pre-upgrade";
+        let legacy_path = session_skill_receipts_path(&data_dir, sid_legacy);
+        fs::create_dir_all(legacy_path.parent().expect("parent")).expect("receipt dir");
+        let legacy_json = serde_json::json!({
+            "slug": receipt.slug,
+            "version": receipt.version,
+            "sha256": receipt.sha256,
+            "pinnedRef": receipt.pinned_ref,
+            "source": receipt.source,
+            "batchFingerprint": expected_fp,
+        });
+        fs::write(&legacy_path, format!("{legacy_json}\n")).expect("write legacy receipt");
+        assert_eq!(
+            read_persisted_session_skill_fingerprint(&data_dir, sid_legacy),
+            None,
+            "pre-upgrade receipt without channel=user_message must be treated as unsent"
+        );
+
+        let legacy_system_json = serde_json::json!({
+            "slug": receipt.slug,
+            "version": receipt.version,
+            "sha256": receipt.sha256,
+            "pinnedRef": receipt.pinned_ref,
+            "source": receipt.source,
+            "batchFingerprint": expected_fp,
+            "channel": "system_prompt",
+        });
+        fs::write(&legacy_path, format!("{legacy_system_json}\n"))
+            .expect("write non-user-message receipt");
+        assert_eq!(
+            read_persisted_session_skill_fingerprint(&data_dir, sid_legacy),
+            None,
+            "receipt with non-user_message channel must be treated as unsent"
+        );
+
+        persist_session_skill_receipts(&data_dir, sid_legacy, std::slice::from_ref(&receipt))
+            .expect("persist user_message receipt");
+        assert_eq!(
+            read_persisted_session_skill_fingerprint(&data_dir, sid_legacy).as_deref(),
+            Some(expected_fp.as_str()),
+            "newly persisted user_message receipt must restore fingerprint"
+        );
+
+        reset_session_skill_receipts(&data_dir, sid_legacy, "compact_boundary")
+            .expect("append reset marker");
+        assert_eq!(
+            read_persisted_session_skill_fingerprint(&data_dir, sid_legacy),
+            None,
+            "reset marker at tail must invalidate prior fingerprint"
+        );
+
+        persist_session_skill_receipts(&data_dir, sid_legacy, std::slice::from_ref(&receipt))
+            .expect("re-persist after reset");
+        assert_eq!(
+            read_persisted_session_skill_fingerprint(&data_dir, sid_legacy).as_deref(),
+            Some(expected_fp.as_str()),
+            "receipt persisted after reset marker must take effect again"
         );
 
         let _ = fs::remove_dir_all(&root);

@@ -15,6 +15,7 @@ use af_desk_server::agent_instructions::{
     DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, MAX_AUTO_SKILLS_PROMPT_BYTES,
     MAX_RESUMED_SKILL_REMINDER_BYTES, persist_session_skill_receipts,
     resolve_workspace_auto_skills_injection, session_skill_receipts_path,
+    skill_receipt_set_fingerprint,
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::spawn_server;
@@ -1558,4 +1559,699 @@ async fn monorepo_subdir_cwd_scans_only_subdir_stacks_while_keeping_root_project
             "provider={provider} expected only rust stack detected, got: {skills_carrier}"
         );
     }
+}
+
+async fn wait_for_turn_status(port: u16, sid: &str, expected_count: usize, expected_status: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (st, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if let Some(arr) = snap["turns"].as_array()
+            && arr.len() >= expected_count
+            && arr[expected_count - 1]["status"].as_str() == Some(expected_status)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for turn #{expected_count} status={expected_status}, snap={snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn claude_compact_boundary_and_manual_compact_reinject_full_skills_t_r3() {
+    let env = TempEnv::new("claude-compact-reinject-tr3");
+    env.write_workspace(
+        "Cargo.toml",
+        "[package]\nname = \"tr3-compact\"\nversion = \"0.1.0\"\n",
+    );
+    env.write_workspace("src/lib.rs", "pub fn health() -> bool { true }\n");
+
+    let lock_dir = env.root.join("lock");
+    let calls_dir = env.root.join("calls");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+    fs::create_dir_all(&calls_dir).expect("calls dir");
+    let mode_file = env.root.join("cli-mode.txt");
+    fs::write(&mode_file, "normal").expect("init mode");
+
+    let fake_claude = env.root.join("fake-claude-tr3");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+CALLS_DIR="{calls_dir}"
+MODE_FILE="{mode_file}"
+COUNT_FILE="$CALLS_DIR/count"
+SEQ=1
+if [ -f "$COUNT_FILE" ]; then
+  SEQ=$(( $(cat "$COUNT_FILE") + 1 ))
+fi
+echo "$SEQ" > "$COUNT_FILE"
+PROMPT=""
+CAPTURE_NEXT=0
+for arg in "$@"; do
+  if [ "$CAPTURE_NEXT" -eq 1 ]; then
+    PROMPT="$arg"
+    CAPTURE_NEXT=0
+  elif [ "$arg" = "-p" ] || [ "$arg" = "--print" ]; then
+    CAPTURE_NEXT=1
+  fi
+done
+printf '%s' "$PROMPT" > "$CALLS_DIR/call-$SEQ.prompt"
+MODE="normal"
+if [ -f "$MODE_FILE" ]; then
+  MODE=$(cat "$MODE_FILE")
+fi
+if [ "$MODE" = "auto_compact_boundary" ]; then
+  printf '{{"type":"system","subtype":"compact_boundary","compact_metadata":{{"trigger":"auto","pre_tokens":120000}}}}\n'
+  printf '{{"type":"assistant","message":{{"id":"msg-cb-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":30000,"output_tokens":200,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
+  printf '{{"type":"result","subtype":"success","session_id":"cl-tr3-1","result":"ok-cb-%s","usage":{{"input_tokens":30000,"output_tokens":200}}}}\n' "$SEQ"
+elif [ "$MODE" = "failed_after_compact_boundary" ]; then
+  printf '{{"type":"system","subtype":"compact_boundary","compact_metadata":{{"trigger":"auto","pre_tokens":120000}}}}\n'
+  printf '{{"type":"assistant","message":{{"id":"msg-fail-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":28000,"output_tokens":50,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
+  exit 1
+else
+  printf '{{"type":"assistant","message":{{"id":"msg-ok-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":90000,"output_tokens":250,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
+  printf '{{"type":"result","subtype":"success","session_id":"cl-tr3-1","result":"ok-%s","usage":{{"input_tokens":90000,"output_tokens":250}}}}\n' "$SEQ"
+fi
+"#,
+        calls_dir = calls_dir.display(),
+        mode_file = mode_file.display()
+    );
+    write_executable(&fake_claude, &script);
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(env.data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "auto-skills-tr3".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_claude));
+    let port = srv.port();
+
+    let (st, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "RustTr3", "path": env.workspace.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = proj["project"]["id"].as_str().expect("pid");
+
+    let (st, created) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": pid,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": env.workspace.display().to_string(),
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create session: {created}");
+    let sid = created["session"]["id"].as_str().expect("sid");
+
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Implement health endpoint handler in src/lib.rs" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_for_turn_status(port, sid, 1, "completed").await;
+    let prompt1 = fs::read_to_string(calls_dir.join("call-1.prompt")).expect("call-1");
+    assert!(
+        prompt1.contains(AUTO_SKILLS_SECTION_HEADER),
+        "T1: {prompt1}"
+    );
+    assert!(
+        prompt1.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+        "T1 mandatory skill missing: {prompt1}"
+    );
+    assert!(
+        !prompt1.contains(AUTO_SKILLS_REMINDER_HEADER),
+        "T1 must not emit reminder: {prompt1}"
+    );
+
+    fs::write(&mode_file, "auto_compact_boundary").expect("set compact mode");
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Add input validation to the handler" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_for_turn_status(port, sid, 2, "completed").await;
+    let prompt2 = fs::read_to_string(calls_dir.join("call-2.prompt")).expect("call-2");
+    assert!(
+        prompt2.contains(AUTO_SKILLS_REMINDER_HEADER),
+        "T2 before compact should emit compact reminder: {prompt2}"
+    );
+    assert!(
+        !prompt2.contains(AUTO_SKILLS_SECTION_HEADER),
+        "T2 before compact must not resend full section: {prompt2}"
+    );
+    let receipt_path = session_skill_receipts_path(&env.data_dir, sid);
+    let receipt_log = fs::read_to_string(&receipt_path).expect("receipt log after T2");
+    assert!(
+        receipt_log.contains("\"kind\":\"reset\"") && receipt_log.contains("\"reset\":true"),
+        "compact_boundary must append reset marker to receipt log: {receipt_log}"
+    );
+
+    fs::write(&mode_file, "normal").expect("restore normal mode");
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Refactor response serialization cleanly" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_for_turn_status(port, sid, 3, "completed").await;
+    let prompt3 = fs::read_to_string(calls_dir.join("call-3.prompt")).expect("call-3");
+    assert!(
+        prompt3.contains(AUTO_SKILLS_SECTION_HEADER),
+        "T3 after compact_boundary must reinject full [Auto-Loaded Stack Skills] body: {prompt3}"
+    );
+    assert!(
+        prompt3.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+        "T3 after compact_boundary must reinject coding-and-review-principles: {prompt3}"
+    );
+    assert!(
+        !prompt3.contains(AUTO_SKILLS_REMINDER_HEADER),
+        "T3 after compact_boundary must NOT emit compact reminder: {prompt3}"
+    );
+
+    fs::write(&mode_file, "failed_after_compact_boundary").expect("set fail-after-compact mode");
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Update error mapping logic" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_for_turn_status(port, sid, 4, "failed").await;
+    let prompt4 = fs::read_to_string(calls_dir.join("call-4.prompt")).expect("call-4");
+    assert!(
+        prompt4.contains(AUTO_SKILLS_REMINDER_HEADER),
+        "T4 after T3 re-persisted receipts should emit reminder: {prompt4}"
+    );
+
+    fs::write(&mode_file, "normal").expect("restore normal mode");
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Retry error mapping cleanly" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_for_turn_status(port, sid, 5, "completed").await;
+    let prompt5 = fs::read_to_string(calls_dir.join("call-5.prompt")).expect("call-5");
+    assert!(
+        prompt5.contains(AUTO_SKILLS_SECTION_HEADER),
+        "T5 after failed compact_boundary turn must reinject full skills body: {prompt5}"
+    );
+    assert!(
+        prompt5.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+        "T5 missing coding-and-review-principles: {prompt5}"
+    );
+    assert!(
+        !prompt5.contains(AUTO_SKILLS_REMINDER_HEADER),
+        "T5 must NOT emit compact reminder: {prompt5}"
+    );
+
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/compact"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Add unit tests for health handler" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_for_turn_status(port, sid, 6, "completed").await;
+    let prompt6 = fs::read_to_string(calls_dir.join("call-6.prompt")).expect("call-6");
+    assert!(
+        prompt6.contains(AUTO_SKILLS_SECTION_HEADER),
+        "T6 after manual /compact must reinject full skills body: {prompt6}"
+    );
+    assert!(
+        prompt6.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+        "T6 missing coding-and-review-principles: {prompt6}"
+    );
+    assert!(
+        !prompt6.contains(AUTO_SKILLS_REMINDER_HEADER),
+        "T6 must NOT emit compact reminder: {prompt6}"
+    );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn pre_upgrade_receipt_without_channel_triggers_one_time_full_skill_reinjection_for_claude() {
+    let env = TempEnv::new("pre-upgrade-receipt-compat");
+    env.write_workspace(
+        "Cargo.toml",
+        "[package]\nname = \"upgrade-compat\"\nversion = \"0.1.0\"\n",
+    );
+    env.write_workspace("src/lib.rs", "pub fn ok() -> bool { true }\n");
+
+    let db = env.open_empty_db();
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "UpgradeCompat",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+    let (mut session, _) = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": env.workspace.display().to_string(),
+        }))
+        .expect("session");
+    session.resume_token = Some("cl-pre-upgrade-1".to_string());
+
+    let probe = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &session,
+        &session.cwd,
+        "Implement feature handler",
+    )
+    .await;
+    assert!(!probe.loaded_receipt.is_empty());
+    let fp = skill_receipt_set_fingerprint(&probe.loaded_receipt);
+
+    let receipt_path = session_skill_receipts_path(&env.data_dir, &session.id);
+    fs::create_dir_all(receipt_path.parent().expect("receipt parent")).expect("mkdir");
+    let mut legacy_lines = String::new();
+    for entry in &probe.loaded_receipt {
+        let legacy_row = json!({
+            "slug": entry.slug,
+            "version": entry.version,
+            "sha256": entry.sha256,
+            "pinnedRef": entry.pinned_ref,
+            "source": entry.source,
+            "batchFingerprint": fp,
+        });
+        legacy_lines.push_str(&legacy_row.to_string());
+        legacy_lines.push('\n');
+    }
+    fs::write(&receipt_path, legacy_lines).expect("write pre-upgrade receipt");
+
+    let first_after_upgrade = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &session,
+        &session.cwd,
+        "Continue implementing feature handler",
+    )
+    .await;
+    assert!(
+        first_after_upgrade
+            .effective_prompt
+            .contains(AUTO_SKILLS_SECTION_HEADER),
+        "first resumed Claude turn after upgrade must inject full skills body: {}",
+        first_after_upgrade.effective_prompt
+    );
+    assert!(
+        first_after_upgrade
+            .effective_prompt
+            .contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+        "first resumed Claude turn after upgrade missing mandatory principles"
+    );
+    assert!(
+        !first_after_upgrade
+            .effective_prompt
+            .contains(AUTO_SKILLS_REMINDER_HEADER),
+        "first resumed Claude turn after upgrade must not emit reminder"
+    );
+    assert!(first_after_upgrade.persist_loaded_receipt);
+
+    persist_session_skill_receipts(
+        &env.data_dir,
+        &session.id,
+        &first_after_upgrade.loaded_receipt,
+    )
+    .expect("persist user_message receipt");
+
+    let second_after_upgrade = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &session,
+        &session.cwd,
+        "Add unit tests for feature handler",
+    )
+    .await;
+    assert!(
+        second_after_upgrade
+            .effective_prompt
+            .contains(AUTO_SKILLS_REMINDER_HEADER),
+        "subsequent resumed turn with user_message receipt must emit compact reminder: {}",
+        second_after_upgrade.effective_prompt
+    );
+    assert!(
+        !second_after_upgrade
+            .effective_prompt
+            .contains(AUTO_SKILLS_SECTION_HEADER),
+        "subsequent resumed turn must not re-send full section"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_escapes() {
+    use std::os::unix::fs::symlink;
+
+    let env = TempEnv::new("skill-scan-dir-negative");
+    env.write_workspace(
+        "Cargo.toml",
+        "[package]\nname = \"proj-rust\"\nversion = \"0.1.0\"\n",
+    );
+    env.write_workspace("src/lib.rs", "pub fn ok() -> bool { true }\n");
+
+    let write_android_markers = |dir: &Path| {
+        fs::create_dir_all(dir.join("src/main")).expect("android src");
+        fs::write(
+            dir.join("build.gradle.kts"),
+            "plugins { id(\"com.android.application\") }\nandroid { buildFeatures { compose = true } }\ndependencies { implementation(\"androidx.compose.ui:ui\") }\n",
+        )
+        .expect("gradle");
+        fs::write(dir.join("src/main/AndroidManifest.xml"), "<manifest />").expect("manifest");
+        fs::write(dir.join("src/main/Main.kt"), "fun main() {}\n").expect("kt");
+    };
+
+    let outside = env.root.join("outside");
+    let outside_sub = outside.join("sub");
+    write_android_markers(&outside);
+    write_android_markers(&outside_sub);
+
+    let link_direct = env.workspace.join("link_direct");
+    symlink(&outside, &link_direct).expect("symlink direct");
+    let link_mid = env.workspace.join("link_mid");
+    symlink(&outside, &link_mid).expect("symlink mid");
+
+    let worktree = env.root.join("approved-worktree");
+    let worktree_py = worktree.join("py-service");
+    fs::create_dir_all(&worktree_py).expect("worktree py");
+    fs::write(
+        worktree_py.join("pyproject.toml"),
+        "[project]\nname = \"wt-py\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("pyproject");
+    fs::write(worktree_py.join("app.py"), "def run():\n    return True\n").expect("app.py");
+    let worktree_link = worktree.join("link_escape");
+    symlink(&outside, &worktree_link).expect("worktree symlink");
+
+    let db = env.open_empty_db();
+    let (proj, _) = db
+        .create_project(&json!({
+            "name": "RustRootOnly",
+            "path": env.workspace.display().to_string(),
+        }))
+        .expect("project");
+
+    let rejected_project_cwds = [
+        ("direct_symlink", link_direct.display().to_string()),
+        (
+            "trailing_slash_symlink",
+            format!("{}/", link_direct.display()),
+        ),
+        (
+            "intermediate_symlink_outside",
+            link_mid.join("sub").display().to_string(),
+        ),
+        (
+            "parent_dir_escape",
+            format!("{}/../outside", env.workspace.display()),
+        ),
+        ("outside_sibling_dir", outside.display().to_string()),
+    ];
+
+    for (label, bad_cwd) in rejected_project_cwds {
+        let (session, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": bad_cwd,
+            }))
+            .expect("session");
+        let prepared = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Implement handler and add tests",
+        )
+        .await;
+        let slugs: Vec<&str> = prepared
+            .loaded_receipt
+            .iter()
+            .map(|r| r.slug.as_str())
+            .collect();
+        assert!(
+            !slugs.iter().any(|s| s.starts_with("android-")
+                || s.starts_with("kotlin-")
+                || s.starts_with("compose-")),
+            "case={label} must reject bad cwd and fall back to proj_path without loading Android skills: {slugs:?}"
+        );
+        assert!(
+            prepared
+                .effective_prompt
+                .contains("Detected stacks: rust\n"),
+            "case={label} expected fallback scan of rust proj_path, got: {}",
+            prepared.effective_prompt
+        );
+    }
+
+    let rejected_projectless_cwds = [
+        (
+            "projectless_direct_symlink",
+            link_direct.display().to_string(),
+        ),
+        (
+            "projectless_trailing_slash_symlink",
+            format!("{}/", link_direct.display()),
+        ),
+        (
+            "projectless_intermediate_symlink",
+            link_mid.join("sub").display().to_string(),
+        ),
+        (
+            "projectless_parent_traversal",
+            format!("{}/../outside", env.workspace.display()),
+        ),
+    ];
+
+    for (label, bad_cwd) in rejected_projectless_cwds {
+        let (session, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "worker",
+                "cwd": bad_cwd,
+            }))
+            .expect("projectless session");
+        let prepared = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &session,
+            &session.cwd,
+            "Implement handler and add tests",
+        )
+        .await;
+        assert!(
+            prepared.loaded_receipt.is_empty(),
+            "case={label} projectless rejected cwd must NOT fall back to symlink cwd_fallback: {:?}",
+            prepared.loaded_receipt
+        );
+        assert!(
+            !prepared
+                .effective_prompt
+                .contains(AUTO_SKILLS_SECTION_HEADER),
+            "case={label} projectless rejected cwd must not inject skills: {}",
+            prepared.effective_prompt
+        );
+    }
+
+    let (projectless_real, _) = db
+        .create_session(&json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": outside.display().to_string(),
+        }))
+        .expect("projectless real session");
+    let real_prepared = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &projectless_real,
+        &projectless_real.cwd,
+        "Build Compose screen",
+    )
+    .await;
+    assert!(
+        real_prepared
+            .loaded_receipt
+            .iter()
+            .any(|r| r.slug.starts_with("android-") || r.slug.starts_with("kotlin-")),
+        "projectless real non-symlink dir must still scan normally: {:?}",
+        real_prepared.loaded_receipt
+    );
+
+    let (mut wt_session, _) = db
+        .create_session(&json!({
+            "projectId": proj.id,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": worktree_py.display().to_string(),
+        }))
+        .expect("worktree session");
+    wt_session.worktree_path = Some(worktree.display().to_string());
+    let wt_ok = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &wt_session,
+        &wt_session.cwd,
+        "Implement Python API handler",
+    )
+    .await;
+    assert!(
+        wt_ok.effective_prompt.contains("Detected stacks: python\n"),
+        "approved worktree subdir must be allowed for skill scan: {}",
+        wt_ok.effective_prompt
+    );
+
+    wt_session.cwd = worktree_link.display().to_string();
+    let wt_symlink = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &wt_session,
+        &wt_session.cwd,
+        "Build Compose screen",
+    )
+    .await;
+    assert!(
+        wt_symlink
+            .effective_prompt
+            .contains("Detected stacks: rust\n"),
+        "symlink inside approved worktree must fall back to proj_path: {}",
+        wt_symlink.effective_prompt
+    );
+
+    let inside_proj_root = env.root.join("inside-proj");
+    let inside_py_pkg = inside_proj_root.join("py-pkg");
+    let inside_py_nested = inside_py_pkg.join("nested");
+    fs::create_dir_all(inside_proj_root.join("src")).expect("inside rust src");
+    fs::create_dir_all(&inside_py_nested).expect("inside py nested");
+    fs::write(
+        inside_proj_root.join("Cargo.toml"),
+        "[package]\nname = \"inside-rust\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("inside cargo");
+    fs::write(
+        inside_proj_root.join("src/lib.rs"),
+        "pub fn ok() -> bool { true }\n",
+    )
+    .expect("inside lib");
+    fs::write(
+        inside_py_nested.join("pyproject.toml"),
+        "[project]\nname = \"inside-py\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("inside py");
+    fs::write(
+        inside_py_nested.join("app.py"),
+        "def run():\n    return True\n",
+    )
+    .expect("app");
+    let inside_link = inside_proj_root.join("link_inside");
+    symlink(&inside_py_pkg, &inside_link).expect("inside symlink");
+
+    let (inside_proj, _) = db
+        .create_project(&json!({
+            "name": "InsideSymlinkProj",
+            "path": inside_proj_root.display().to_string(),
+        }))
+        .expect("inside project");
+    let (real_nested_sess, _) = db
+        .create_session(&json!({
+            "projectId": inside_proj.id,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": inside_py_nested.display().to_string(),
+        }))
+        .expect("real nested session");
+    let real_nested = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &real_nested_sess,
+        &real_nested_sess.cwd,
+        "Implement Python helper",
+    )
+    .await;
+    assert!(
+        real_nested
+            .effective_prompt
+            .contains("Detected stacks: python\n"),
+        "real nested subdir must scan only python: {}",
+        real_nested.effective_prompt
+    );
+
+    let (sym_nested_sess, _) = db
+        .create_session(&json!({
+            "projectId": inside_proj.id,
+            "provider": "claude",
+            "role": "worker",
+            "cwd": inside_link.join("nested").display().to_string(),
+        }))
+        .expect("symlink nested session");
+    let sym_nested = prepare_session_turn_context(
+        &db,
+        &env.data_dir,
+        &sym_nested_sess,
+        &sym_nested_sess.cwd,
+        "Implement Python helper",
+    )
+    .await;
+    assert!(
+        sym_nested.effective_prompt.contains("rust"),
+        "intermediate symlink pointing inside proj must still be rejected and fall back to proj_path: {}",
+        sym_nested.effective_prompt
+    );
 }

@@ -36,10 +36,11 @@ const EDITOR_TOP_PAD_PX: f32 = 10.0;
 const EDITOR_LINE_HEIGHT_PX: f32 = 19.0;
 
 /// User-facing policy notice explaining session MCP isolation in the MCP configuration tab.
-pub const MCP_SESSION_ISOLATION_NOTICE: &str = "보안 격리 정책에 따라 일반 대화 세션에는 내장 작업 목록(할 일) 도구만 자동 연결됩니다. 여기에 등록한 외부 MCP 서버는 참고·봇 연결 설정으로 저장되며 격리된 코딩 세션에 자동 전달되지 않습니다.";
+pub const MCP_SESSION_ISOLATION_NOTICE: &str = "보안 격리 정책에 따라 일반 대화 세션에는 내장 작업 목록(할 일) 도구만 자동 연결됩니다. 여기에 등록한 외부 MCP 서버는 참고 설정으로 저장되며 격리된 세션과 봇 실행에는 자동 전달되지 않습니다.";
 
 /// User-facing notice warning about duplicate instructions when syncing to external CLIs on a default profile.
-pub const CLI_SYNC_DEFAULT_PROFILE_NOTICE: &str = "기본 프로필 계정에서 외부 CLI에 동기화하면 Desk 세션과 지침이 중복 적용될 수 있습니다.";
+pub const CLI_SYNC_DEFAULT_PROFILE_NOTICE: &str =
+    "기본 프로필 계정에서 외부 CLI에 동기화하면 Desk 세션과 지침이 중복 적용될 수 있습니다.";
 
 /// Callback triggered when returning from `AgentConfigPane` to Settings.
 pub type BackToSettingsCallback = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
@@ -400,7 +401,10 @@ fn format_scope_label_ko(raw: &str) -> String {
 }
 
 /// Parses `LoadedSessionAgentConfig.files` into Korean summary items with role and scope badges.
-pub fn parse_loaded_file_items(registry: &ProviderRegistry, items: &[Value]) -> Vec<LoadedDetailItem> {
+pub fn parse_loaded_file_items(
+    registry: &ProviderRegistry,
+    items: &[Value],
+) -> Vec<LoadedDetailItem> {
     items
         .iter()
         .enumerate()
@@ -445,7 +449,10 @@ pub fn parse_loaded_file_items(registry: &ProviderRegistry, items: &[Value]) -> 
 }
 
 /// Parses `LoadedSessionAgentConfig.hooks` into Korean summary items.
-pub fn parse_loaded_hook_items(registry: &ProviderRegistry, items: &[Value]) -> Vec<LoadedDetailItem> {
+pub fn parse_loaded_hook_items(
+    registry: &ProviderRegistry,
+    items: &[Value],
+) -> Vec<LoadedDetailItem> {
     items
         .iter()
         .enumerate()
@@ -483,7 +490,10 @@ pub fn parse_loaded_hook_items(registry: &ProviderRegistry, items: &[Value]) -> 
 }
 
 /// Parses `LoadedSessionAgentConfig.skills` into Korean summary items.
-pub fn parse_loaded_skill_items(registry: &ProviderRegistry, items: &[Value]) -> Vec<LoadedDetailItem> {
+pub fn parse_loaded_skill_items(
+    registry: &ProviderRegistry,
+    items: &[Value],
+) -> Vec<LoadedDetailItem> {
     items
         .iter()
         .enumerate()
@@ -665,7 +675,10 @@ fn format_file_header_label(
     if let Some(desc) = files
         .iter()
         .find(|f| f.root == sel_root && f.path == sel_path)
-        && let Some(abs) = desc.absolute_path.as_deref().filter(|s| !s.trim().is_empty())
+        && let Some(abs) = desc
+            .absolute_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
     {
         return abs.to_string();
     }
@@ -750,7 +763,8 @@ pub fn move_cursor_vertical(text: &str, offset: usize, delta: isize) -> usize {
         return 0;
     }
     let (row, col_bytes) = line_col_for_offset(text, offset);
-    let target_row = (row as isize + delta).clamp(0, lines.len().saturating_sub(1) as isize) as usize;
+    let target_row =
+        (row as isize + delta).clamp(0, lines.len().saturating_sub(1) as isize) as usize;
     let mut start = 0usize;
     for line in &lines[..target_row] {
         start += line.len() + 1;
@@ -967,19 +981,17 @@ impl AgentConfigPane {
             .client_slot
             .as_ref()
             .ok_or_else(|| "서버 연결이 아직 초기화되지 않았습니다.".to_string())?;
-        let guard = slot.lock().map_err(|_| "클라이언트 잠금 오류".to_string())?;
+        let guard = slot
+            .lock()
+            .map_err(|_| "클라이언트 잠금 오류".to_string())?;
         guard
             .as_ref()
             .cloned()
             .ok_or_else(|| "실행 중인 AgentFlow 서버에 연결되어 있지 않습니다.".to_string())
     }
 
-    fn spawn_backend_task<T, F, A>(
-        &mut self,
-        cx: &mut Context<Self>,
-        work: F,
-        apply: A,
-    ) where
+    fn spawn_backend_task<T, F, A>(&mut self, cx: &mut Context<Self>, work: F, apply: A)
+    where
         T: Send + 'static,
         F: std::future::Future<Output = Result<T, String>> + Send + 'static,
         A: FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
@@ -1038,7 +1050,10 @@ impl AgentConfigPane {
                 let loaded_session = if session_id.is_empty() {
                     None
                 } else {
-                    client.get_session_loaded_agent_config(&session_id).await.ok()
+                    client
+                        .get_session_loaded_agent_config(&session_id)
+                        .await
+                        .ok()
                 };
                 Ok((files, mcp, hooks, skills, loaded_session))
             },
@@ -1179,8 +1194,10 @@ impl AgentConfigPane {
                 match result {
                     Ok(resp) => {
                         view.file_diff = None;
-                        view.status_banner =
-                            Some(format!("{path} 저장 완료 (sha256: {})", &resp.sha256.chars().take(8).collect::<String>()));
+                        view.status_banner = Some(format!(
+                            "{path} 저장 완료 (sha256: {})",
+                            &resp.sha256.chars().take(8).collect::<String>()
+                        ));
                         view.open_file(root, path, cx);
                         view.reload_all(cx);
                     }
@@ -1279,8 +1296,9 @@ impl AgentConfigPane {
             return;
         }
         if root == "project" && self.selected_project_id.is_none() {
-            self.error_message =
-                Some("project 루트에 파일을 만들려면 상단에서 프로젝트를 선택해 주세요.".to_string());
+            self.error_message = Some(
+                "project 루트에 파일을 만들려면 상단에서 프로젝트를 선택해 주세요.".to_string(),
+            );
             cx.notify();
             return;
         }
@@ -1749,12 +1767,7 @@ impl AgentConfigPane {
         }
     }
 
-    fn focus_field(
-        &mut self,
-        key: AgentFieldKey,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn focus_field(&mut self, key: AgentFieldKey, window: &mut Window, cx: &mut Context<Self>) {
         self.active_field = Some(key);
         self.focus_handle.focus(window);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -1790,17 +1803,11 @@ impl AgentConfigPane {
         self.reveal_editor_cursor(row, shaped_x, content_w, content_h);
     }
 
-    fn reveal_editor_cursor(
-        &mut self,
-        row: usize,
-        shaped_x: f32,
-        content_w: f32,
-        content_h: f32,
-    ) {
+    fn reveal_editor_cursor(&mut self, row: usize, shaped_x: f32, content_w: f32, content_h: f32) {
         let vp_size = self.editor_scroll.bounds().size;
         let line_count = self.file_draft.text().split('\n').count().max(1);
-        let default_vp_h =
-            (line_count as f32 * EDITOR_LINE_HEIGHT_PX + EDITOR_TOP_PAD_PX * 2.0).clamp(240.0, 420.0);
+        let default_vp_h = (line_count as f32 * EDITOR_LINE_HEIGHT_PX + EDITOR_TOP_PAD_PX * 2.0)
+            .clamp(240.0, 420.0);
         let vp_h = if f32::from(vp_size.height) > 0.0 {
             f32::from(vp_size.height)
         } else {
@@ -1916,19 +1923,11 @@ impl AgentConfigPane {
         let line = &self.editor_lines[rel_y];
         let rel_x = (point.x - bounds.left() - px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX))
             .max(px(0.0));
-        let col = line
-            .shaped
-            .closest_index_for_x(rel_x)
-            .min(line.clean_len);
+        let col = line.shaped.closest_index_for_x(rel_x).min(line.clean_len);
         Some(floor_char_boundary(text, line.byte_start + col))
     }
 
-    fn on_paste(
-        &mut self,
-        _: &AgentConfigPaste,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_paste(&mut self, _: &AgentConfigPaste, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
             return;
         };
@@ -1949,12 +1948,7 @@ impl AgentConfigPane {
         }
     }
 
-    fn on_copy(
-        &mut self,
-        _: &AgentConfigCopy,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_copy(&mut self, _: &AgentConfigCopy, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(buf) = self.active_composer() else {
             return;
         };
@@ -1969,12 +1963,7 @@ impl AgentConfigPane {
         }
     }
 
-    fn on_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(active) = self.active_field else {
             return;
         };
@@ -2129,7 +2118,9 @@ impl AgentConfigPane {
             _ => false,
         };
         if handled {
-            if active == AgentFieldKey::FileEditor && self.active_field == Some(AgentFieldKey::FileEditor) {
+            if active == AgentFieldKey::FileEditor
+                && self.active_field == Some(AgentFieldKey::FileEditor)
+            {
                 self.editor_reveal_cursor = true;
                 self.sync_editor_scroll_to_cursor();
             }
@@ -2275,7 +2266,12 @@ impl AgentConfigPane {
         let new_root = new_file_roots[self.new_file_root_idx % new_file_roots.len()].clone();
         let new_root_count = new_file_roots.len();
 
-        let mut root = div().w_full().flex_shrink_0().flex().flex_col().gap(px(12.0));
+        let mut root = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
         root = root.child(self.render_policy_notice_banner(
             "files-cli-sync-notice",
             IconName::Alert,
@@ -2378,34 +2374,36 @@ impl AgentConfigPane {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(self.probe_children(
-                "files-list-hdr",
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(80.0))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg2))
-                            .child("공통 지침"),
-                    )
-                    .child(render_action_chip(
-                        "agent-open-new-file",
-                        "+ 새 파일",
-                        !self.busy,
-                        palette,
-                        cx.listener(|this, _, _, cx| {
-                            this.new_file_open = !this.new_file_open;
-                            cx.notify();
-                        }),
-                    )),
-            ));
+            .child(
+                self.probe_children(
+                    "files-list-hdr",
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(80.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg2))
+                                .child("공통 지침"),
+                        )
+                        .child(render_action_chip(
+                            "agent-open-new-file",
+                            "+ 새 파일",
+                            !self.busy,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                this.new_file_open = !this.new_file_open;
+                                cx.notify();
+                            }),
+                        )),
+                ),
+            );
 
         if self.files.is_empty() {
             list_col = list_col.child(
@@ -2430,12 +2428,8 @@ impl AgentConfigPane {
                 }
             }
             for ix in primary_indices.into_iter().chain(other_indices) {
-                list_col = list_col.child(self.render_file_list_card(
-                    ix,
-                    &self.files[ix],
-                    palette,
-                    cx,
-                ));
+                list_col =
+                    list_col.child(self.render_file_list_card(ix, &self.files[ix], palette, cx));
             }
             if !legacy_indices.is_empty() {
                 let mut legacy_box = well_surface(palette)
@@ -2444,15 +2438,17 @@ impl AgentConfigPane {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(self.probe_children(
-                        "files-legacy-hdr",
-                        div()
-                            .w_full()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg3))
-                            .child("기존 CLI 지침 가져오기"),
-                    ));
+                    .child(
+                        self.probe_children(
+                            "files-legacy-hdr",
+                            div()
+                                .w_full()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg3))
+                                .child("기존 CLI 지침 가져오기"),
+                        ),
+                    );
                 for ix in legacy_indices {
                     legacy_box = legacy_box.child(self.render_legacy_import_row(
                         ix,
@@ -2504,149 +2500,163 @@ impl AgentConfigPane {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .child(self.probe_children(
-                        "files-toolbar-left",
-                        div()
-                            .flex_1()
-                            .min_w(px(160.0))
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child(truncate_utf8_preview(&header_label, 42, "…")),
-                            )
-                            .when(sel_is_primary, |row| {
-                                row.child(wrapping_neutral_chip(
-                                    palette,
-                                    format_common_instructions_subtitle(&self.registry),
-                                ))
-                            })
-                            .when(sel_is_legacy, |row| {
-                                row.child(wrapping_neutral_chip(
-                                    palette,
-                                    "읽기 전용 · 기존 CLI 참고 파일",
-                                ))
-                            })
-                            .when(is_default, |row| {
-                                row.child(status_pill(palette, "✓", "기본 내장", StatusTone::Done))
-                            })
-                            .when(!sel_is_legacy && !exists && !is_default, |row| {
-                                row.child(neutral_chip(palette, "새 파일"))
-                            })
-                            .when(!sel_is_legacy && dirty, |row| {
-                                row.child(status_pill(palette, "●", "수정됨", StatusTone::Needs))
-                            }),
-                    ))
-                    .child(self.probe_children(
-                        "files-toolbar-actions",
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0))
-                            .when(sel_is_legacy && exists, |row| {
-                                row.child(render_action_chip(
-                                    "agent-file-import-primary",
-                                    "공통 지침으로 가져오기",
-                                    !self.busy,
-                                    palette,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.import_legacy_to_primary(
-                                            import_root.clone(),
-                                            import_path.clone(),
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                            })
-                            .when(!sel_is_legacy, |row| {
-                                row.child(render_action_chip(
-                                    "agent-file-revert",
-                                    "되돌리기",
-                                    dirty && !self.busy,
-                                    palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(loaded) = &this.loaded_file {
-                                            this.file_draft = seeded_buf(&loaded.content);
-                                            this.file_diff = None;
-                                            cx.notify();
-                                        }
-                                    }),
-                                ))
-                                .child(render_action_chip(
-                                    "agent-file-diff",
-                                    "변경 비교",
-                                    !self.busy,
-                                    palette,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.preview_current_file_diff(cx);
-                                    }),
-                                ))
-                                .when(exists, |row| {
-                                    row.child(
+                    .child(
+                        self.probe_children(
+                            "files-toolbar-left",
+                            div()
+                                .flex_1()
+                                .min_w(px(160.0))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child(truncate_utf8_preview(&header_label, 42, "…")),
+                                )
+                                .when(sel_is_primary, |row| {
+                                    row.child(wrapping_neutral_chip(
+                                        palette,
+                                        format_common_instructions_subtitle(&self.registry),
+                                    ))
+                                })
+                                .when(sel_is_legacy, |row| {
+                                    row.child(wrapping_neutral_chip(
+                                        palette,
+                                        "읽기 전용 · 기존 CLI 참고 파일",
+                                    ))
+                                })
+                                .when(is_default, |row| {
+                                    row.child(status_pill(
+                                        palette,
+                                        "✓",
+                                        "기본 내장",
+                                        StatusTone::Done,
+                                    ))
+                                })
+                                .when(!sel_is_legacy && !exists && !is_default, |row| {
+                                    row.child(neutral_chip(palette, "새 파일"))
+                                })
+                                .when(!sel_is_legacy && dirty, |row| {
+                                    row.child(status_pill(
+                                        palette,
+                                        "●",
+                                        "수정됨",
+                                        StatusTone::Needs,
+                                    ))
+                                }),
+                        ),
+                    )
+                    .child(
+                        self.probe_children(
+                            "files-toolbar-actions",
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when(sel_is_legacy && exists, |row| {
+                                    row.child(render_action_chip(
+                                        "agent-file-import-primary",
+                                        "공통 지침으로 가져오기",
+                                        !self.busy,
+                                        palette,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.import_legacy_to_primary(
+                                                import_root.clone(),
+                                                import_path.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                })
+                                .when(!sel_is_legacy, |row| {
+                                    row.child(render_action_chip(
+                                        "agent-file-revert",
+                                        "되돌리기",
+                                        dirty && !self.busy,
+                                        palette,
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(loaded) = &this.loaded_file {
+                                                this.file_draft = seeded_buf(&loaded.content);
+                                                this.file_diff = None;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
+                                    .child(render_action_chip(
+                                        "agent-file-diff",
+                                        "변경 비교",
+                                        !self.busy,
+                                        palette,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.preview_current_file_diff(cx);
+                                        }),
+                                    ))
+                                    .when(exists, |row| {
+                                        row.child(
+                                            div()
+                                                .id("agent-file-delete")
+                                                .px(px(9.0))
+                                                .py(px(5.0))
+                                                .rounded(px(radius::MD))
+                                                .bg(danger_bg)
+                                                .border_1()
+                                                .border_color(danger_border)
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(danger_fg)
+                                                .whitespace_nowrap()
+                                                .flex_shrink_0()
+                                                .when(!self.busy, |d| {
+                                                    d.cursor_pointer().on_click(cx.listener(
+                                                        |this, _, _, cx| {
+                                                            if this.confirm_delete_file {
+                                                                this.delete_current_file(cx);
+                                                            } else {
+                                                                this.confirm_delete_file = true;
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                })
+                                                .child(if self.confirm_delete_file {
+                                                    "삭제 확인"
+                                                } else {
+                                                    "삭제"
+                                                }),
+                                        )
+                                    })
+                                    .child(
                                         div()
-                                            .id("agent-file-delete")
-                                            .px(px(9.0))
-                                            .py(px(5.0))
+                                            .id("agent-file-save")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
                                             .rounded(px(radius::MD))
-                                            .bg(danger_bg)
-                                            .border_1()
-                                            .border_color(danger_border)
+                                            .bg(action_bg)
                                             .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(danger_fg)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(action_fg)
                                             .whitespace_nowrap()
                                             .flex_shrink_0()
                                             .when(!self.busy, |d| {
                                                 d.cursor_pointer().on_click(cx.listener(
                                                     |this, _, _, cx| {
-                                                        if this.confirm_delete_file {
-                                                            this.delete_current_file(cx);
-                                                        } else {
-                                                            this.confirm_delete_file = true;
-                                                            cx.notify();
-                                                        }
+                                                        this.save_current_file(cx);
                                                     },
                                                 ))
                                             })
-                                            .child(if self.confirm_delete_file {
-                                                "삭제 확인"
-                                            } else {
-                                                "삭제"
-                                            }),
+                                            .child("저장"),
                                     )
-                                })
-                                .child(
-                                    div()
-                                        .id("agent-file-save")
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(radius::MD))
-                                        .bg(action_bg)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(action_fg)
-                                        .whitespace_nowrap()
-                                        .flex_shrink_0()
-                                        .when(!self.busy, |d| {
-                                            d.cursor_pointer().on_click(cx.listener(
-                                                |this, _, _, cx| {
-                                                    this.save_current_file(cx);
-                                                },
-                                            ))
-                                        })
-                                        .child("저장"),
-                                )
-                            }),
-                    )),
+                                }),
+                        ),
+                    ),
             );
             if !sel_is_legacy && self.confirm_delete_file {
                 toolbar = toolbar.child(render_action_chip(
@@ -2666,9 +2676,9 @@ impl AgentConfigPane {
                 !sel_is_legacy && self.active_field == Some(AgentFieldKey::FileEditor);
             let editor_focused = self.focus_handle.is_focused(window);
             let line_count = self.file_draft.text().split('\n').count().max(1);
-            let viewport_height =
-                (line_count as f32 * EDITOR_LINE_HEIGHT_PX + EDITOR_TOP_PAD_PX * 2.0)
-                    .clamp(240.0, 420.0);
+            let viewport_height = (line_count as f32 * EDITOR_LINE_HEIGHT_PX
+                + EDITOR_TOP_PAD_PX * 2.0)
+                .clamp(240.0, 420.0);
 
             if sel_is_legacy {
                 let preview_text = self.file_draft.text().to_string();
@@ -2704,7 +2714,8 @@ impl AgentConfigPane {
                                     rgb(palette.fg2)
                                 })
                                 .child(if empty_preview {
-                                    "아직 생성되지 않았거나 내용이 비어 있는 기존 CLI 파일입니다.".to_string()
+                                    "아직 생성되지 않았거나 내용이 비어 있는 기존 CLI 파일입니다."
+                                        .to_string()
                                 } else {
                                     preview_text
                                 }),
@@ -2739,9 +2750,15 @@ impl AgentConfigPane {
                                 }))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                                        this.focus_editor_at_point(Some(event.position), window, cx);
-                                    }),
+                                    cx.listener(
+                                        |this, event: &gpui::MouseDownEvent, window, cx| {
+                                            this.focus_editor_at_point(
+                                                Some(event.position),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ),
                                 )
                                 .child(AgentMultilineEditorHook {
                                     view: cx.entity(),
@@ -2788,17 +2805,19 @@ impl AgentConfigPane {
 
         self.probe_children(
             "files-tab",
-            root.child(self.probe_children(
-                "files-split",
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_start()
-                    .gap(px(14.0))
-                    .child(self.probe_children("files-list-col", list_col))
-                    .child(editor_col),
-            )),
+            root.child(
+                self.probe_children(
+                    "files-split",
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_start()
+                        .gap(px(14.0))
+                        .child(self.probe_children("files-list-col", list_col))
+                        .child(editor_col),
+                ),
+            ),
         )
     }
 
@@ -2852,48 +2871,50 @@ impl AgentConfigPane {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .child(self.probe_children(
-                        "files-row-hdr",
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(100.0))
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if file.exists || is_primary {
-                                        rgb(palette.fg)
+                    .child(
+                        self.probe_children(
+                            "files-row-hdr",
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(100.0))
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if file.exists || is_primary {
+                                            rgb(palette.fg)
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .child(title_text),
+                                )
+                                .child(status_pill(
+                                    palette,
+                                    if file.exists || file.is_default == Some(true) {
+                                        "✓"
                                     } else {
-                                        rgb(palette.fg3)
-                                    })
-                                    .child(title_text),
-                            )
-                            .child(status_pill(
-                                palette,
-                                if file.exists || file.is_default == Some(true) {
-                                    "✓"
-                                } else {
-                                    "+"
-                                },
-                                if file.exists {
-                                    "있음"
-                                } else if file.is_default == Some(true) {
-                                    "기본 내장"
-                                } else {
-                                    "미생성"
-                                },
-                                if file.exists || file.is_default == Some(true) {
-                                    StatusTone::Done
-                                } else {
-                                    StatusTone::Idle
-                                },
-                            )),
-                    ))
+                                        "+"
+                                    },
+                                    if file.exists {
+                                        "있음"
+                                    } else if file.is_default == Some(true) {
+                                        "기본 내장"
+                                    } else {
+                                        "미생성"
+                                    },
+                                    if file.exists || file.is_default == Some(true) {
+                                        StatusTone::Done
+                                    } else {
+                                        StatusTone::Idle
+                                    },
+                                )),
+                        ),
+                    )
                     .when(is_primary, |col| {
                         col.child(
                             div()
@@ -2962,61 +2983,65 @@ impl AgentConfigPane {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_file(r_open.clone(), p_open.clone(), cx);
                     }))
-                    .child(self.probe_children(
-                        "files-row-hdr",
+                    .child(
+                        self.probe_children(
+                            "files-row-hdr",
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(90.0))
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if file.exists {
+                                            rgb(palette.fg)
+                                        } else {
+                                            rgb(palette.fg3)
+                                        })
+                                        .child(title_text),
+                                )
+                                .child(status_pill(
+                                    palette,
+                                    if file.exists { "✓" } else { "○" },
+                                    if file.exists { "있음" } else { "없음" },
+                                    if file.exists {
+                                        StatusTone::Done
+                                    } else {
+                                        StatusTone::Idle
+                                    },
+                                )),
+                        ),
+                    ),
+            )
+            .when(file.exists, |row| {
+                row.child(
+                    self.probe_children(
+                        "files-legacy-actions",
                         div()
                             .w_full()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(90.0))
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if file.exists {
-                                        rgb(palette.fg)
-                                    } else {
-                                        rgb(palette.fg3)
-                                    })
-                                    .child(title_text),
-                            )
-                            .child(status_pill(
+                            .justify_end()
+                            .child(render_action_chip(
+                                ("agent-import-legacy", ix),
+                                "공통 지침으로 가져오기",
+                                !self.busy,
                                 palette,
-                                if file.exists { "✓" } else { "○" },
-                                if file.exists { "있음" } else { "없음" },
-                                if file.exists {
-                                    StatusTone::Done
-                                } else {
-                                    StatusTone::Idle
-                                },
+                                cx.listener(move |this, _, _, cx| {
+                                    this.import_legacy_to_primary(
+                                        r_import.clone(),
+                                        p_import.clone(),
+                                        cx,
+                                    );
+                                }),
                             )),
-                    )),
-            )
-            .when(file.exists, |row| {
-                row.child(self.probe_children(
-                    "files-legacy-actions",
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_end()
-                        .child(render_action_chip(
-                            ("agent-import-legacy", ix),
-                            "공통 지침으로 가져오기",
-                            !self.busy,
-                            palette,
-                            cx.listener(move |this, _, _, cx| {
-                                this.import_legacy_to_primary(
-                                    r_import.clone(),
-                                    p_import.clone(),
-                                    cx,
-                                );
-                            }),
-                        )),
-                ))
+                    ),
+                )
             })
     }
 
@@ -3026,77 +3051,86 @@ impl AgentConfigPane {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut root = div().w_full().flex_shrink_0().flex().flex_col().gap(px(12.0));
+        let mut root = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
-        root = root.child(self.probe_children(
-            "mcp-hdr",
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(200.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(palette.fg))
-                                .child("MCP 서버 구성 (.mcp.json / agent-config-mcp.json)"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(rgb(palette.fg3))
-                                .child("에이전트가 사용할 MCP 서버를 직접 추가·수정·제거합니다."),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(render_action_chip(
-                            "agent-mcp-reset",
-                            "전체 초기화",
-                            !self.busy,
-                            palette,
-                            cx.listener(|this, _, _, cx| {
-                                this.reset_all_mcp(cx);
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .id("agent-mcp-add-toggle")
-                                .px(px(12.0))
-                                .py(px(6.0))
-                                .rounded(px(radius::MD))
-                                .bg(action_bg)
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(action_fg)
-                                .whitespace_nowrap()
-                                .flex_shrink_0()
-                                .when(!self.busy, |d| {
-                                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                        this.mcp_form_open = !this.mcp_form_open;
-                                        cx.notify();
-                                    }))
-                                })
-                                .child("+ MCP 서버 추가"),
-                        ),
-                ),
-        ));
+        root = root.child(
+            self.probe_children(
+                "mcp-hdr",
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("MCP 서버 구성 (.mcp.json / agent-config-mcp.json)"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("외부 MCP 서버 참고 구성을 추가·수정·제거합니다."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(render_action_chip(
+                                "agent-mcp-reset",
+                                "전체 초기화",
+                                !self.busy,
+                                palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.reset_all_mcp(cx);
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .id("agent-mcp-add-toggle")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(radius::MD))
+                                    .bg(action_bg)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(action_fg)
+                                    .whitespace_nowrap()
+                                    .flex_shrink_0()
+                                    .when(!self.busy, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.mcp_form_open = !this.mcp_form_open;
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })
+                                    .child("+ MCP 서버 추가"),
+                            ),
+                    ),
+            ),
+        );
 
         root = root.child(self.render_policy_notice_banner(
             "mcp-isolation-banner",
@@ -3275,128 +3309,149 @@ impl AgentConfigPane {
                 };
                 let srv_edit = srv.clone();
                 let srv_del_name = srv.name.clone();
-                root = root.child(self.probe_children(
-                    "mcp-card",
-                    card_surface(palette)
-                        .w_full()
-                        .min_w_0()
-                        .p(px(14.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
-                                .child(self.probe_children(
-                                    "mcp-card-hdr",
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(200.0))
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
+                root = root.child(
+                    self.probe_children(
+                        "mcp-card",
+                        card_surface(palette)
+                            .w_full()
+                            .min_w_0()
+                            .p(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        self.probe_children(
+                                            "mcp-card-hdr",
                                             div()
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(palette.fg))
-                                                .child(truncate_utf8_preview(&srv.name, 42, "…")),
-                                        )
-                                        .child(wrapping_neutral_chip(palette, srv.transport.clone()))
-                                        .child(wrapping_neutral_chip(palette, srv.scope.clone()))
-                                        .child(status_pill(
-                                            palette,
-                                            if srv.enabled { "✓" } else { "⏸" },
-                                            if srv.enabled { "활성" } else { "비활성" },
-                                            if srv.enabled {
-                                                StatusTone::Done
-                                            } else {
-                                                StatusTone::Idle
-                                            },
-                                        )),
-                                ))
-                                .child(self.probe_children(
-                                    "mcp-card-actions",
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .flex_shrink_0()
-                                        .child(render_action_chip(
-                                            ("mcp-edit", ix),
-                                            "수정",
-                                            !self.busy,
-                                            palette,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.mcp_form_open = true;
-                                                this.mcp_name = seeded_buf(&srv_edit.name);
-                                                this.mcp_transport_http =
-                                                    srv_edit.transport == "http";
-                                                this.mcp_target =
-                                                    seeded_buf(if this.mcp_transport_http {
-                                                        &srv_edit.url
+                                                .flex_1()
+                                                .min_w(px(200.0))
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(palette.fg))
+                                                        .child(truncate_utf8_preview(
+                                                            &srv.name, 42, "…",
+                                                        )),
+                                                )
+                                                .child(wrapping_neutral_chip(
+                                                    palette,
+                                                    srv.transport.clone(),
+                                                ))
+                                                .child(wrapping_neutral_chip(
+                                                    palette,
+                                                    srv.scope.clone(),
+                                                ))
+                                                .child(status_pill(
+                                                    palette,
+                                                    if srv.enabled { "✓" } else { "⏸" },
+                                                    if srv.enabled {
+                                                        "활성"
                                                     } else {
-                                                        &srv_edit.command
-                                                    });
-                                                this.mcp_args =
-                                                    seeded_buf(&srv_edit.args.join(" "));
-                                                this.mcp_enabled = srv_edit.enabled;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(
-                                            div()
-                                                .id(("mcp-del-btn", ix))
-                                                .px(px(9.0))
-                                                .py(px(5.0))
-                                                .rounded(px(radius::MD))
-                                                .bg(danger_bg)
-                                                .border_1()
-                                                .border_color(danger_border)
-                                                .text_size(px(11.5))
-                                                .text_color(danger_fg)
-                                                .whitespace_nowrap()
-                                                .flex_shrink_0()
-                                                .when(!self.busy, |d| {
-                                                    d.cursor_pointer().on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.delete_mcp_server(
-                                                                srv_del_name.clone(),
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                })
-                                                .child("삭제"),
+                                                        "비활성"
+                                                    },
+                                                    if srv.enabled {
+                                                        StatusTone::Done
+                                                    } else {
+                                                        StatusTone::Idle
+                                                    },
+                                                )),
                                         ),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(11.0))
-                                .text_color(rgb(palette.fg2))
-                                .child(summary),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(px(10.5))
-                                .text_color(rgb(palette.fg4))
-                                .child(format!("출처: {} · {}", srv.provider, srv.file)),
-                        ),
-                ));
+                                    )
+                                    .child(
+                                        self.probe_children(
+                                            "mcp-card-actions",
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .flex_shrink_0()
+                                                .child(render_action_chip(
+                                                    ("mcp-edit", ix),
+                                                    "수정",
+                                                    !self.busy,
+                                                    palette,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.mcp_form_open = true;
+                                                        this.mcp_name = seeded_buf(&srv_edit.name);
+                                                        this.mcp_transport_http =
+                                                            srv_edit.transport == "http";
+                                                        this.mcp_target = seeded_buf(
+                                                            if this.mcp_transport_http {
+                                                                &srv_edit.url
+                                                            } else {
+                                                                &srv_edit.command
+                                                            },
+                                                        );
+                                                        this.mcp_args =
+                                                            seeded_buf(&srv_edit.args.join(" "));
+                                                        this.mcp_enabled = srv_edit.enabled;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .id(("mcp-del-btn", ix))
+                                                        .px(px(9.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(radius::MD))
+                                                        .bg(danger_bg)
+                                                        .border_1()
+                                                        .border_color(danger_border)
+                                                        .text_size(px(11.5))
+                                                        .text_color(danger_fg)
+                                                        .whitespace_nowrap()
+                                                        .flex_shrink_0()
+                                                        .when(!self.busy, |d| {
+                                                            d.cursor_pointer().on_click(
+                                                                cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.delete_mcp_server(
+                                                                            srv_del_name.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                        })
+                                                        .child("삭제"),
+                                                ),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(120.0))
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(summary),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(120.0))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(palette.fg4))
+                                    .child(format!("출처: {} · {}", srv.provider, srv.file)),
+                            ),
+                    ),
+                );
             }
         }
         self.probe_children("mcp-tab", root)
@@ -3408,10 +3463,16 @@ impl AgentConfigPane {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut root = div().w_full().flex_shrink_0().flex().flex_col().gap(px(12.0));
+        let mut root = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
 
-        let displayed_sessions: Vec<&AgentConfigSessionRef> = self.sessions.iter().take(6).collect();
+        let displayed_sessions: Vec<&AgentConfigSessionRef> =
+            self.sessions.iter().take(6).collect();
         let pill_labels = format_session_pill_labels(&self.sessions);
         let mut session_pills = div()
             .w_full()
@@ -3546,36 +3607,38 @@ impl AgentConfigPane {
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
-                .child(self.probe_children(
-                    "loaded-summary-hdr",
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(palette.fg))
-                                .child(truncate_utf8_preview(&session_heading, 46, "…")),
-                        )
-                        .child(wrapping_neutral_chip(palette, provider_chip))
-                        .child(wrapping_neutral_chip(
-                            palette,
-                            format!(
-                                "MCP {} · 파일 {} · 훅 {} · 스킬 {}",
-                                mcp_entries.len(),
-                                loaded.files.len(),
-                                loaded.hooks.len(),
-                                loaded.skills.len()
-                            ),
-                        )),
-                ));
+                .child(
+                    self.probe_children(
+                        "loaded-summary-hdr",
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(truncate_utf8_preview(&session_heading, 46, "…")),
+                            )
+                            .child(wrapping_neutral_chip(palette, provider_chip))
+                            .child(wrapping_neutral_chip(
+                                palette,
+                                format!(
+                                    "MCP {} · 파일 {} · 훅 {} · 스킬 {}",
+                                    mcp_entries.len(),
+                                    loaded.files.len(),
+                                    loaded.hooks.len(),
+                                    loaded.skills.len()
+                                ),
+                            )),
+                    ),
+                );
 
             if all_empty {
                 card = card.child(
@@ -3584,7 +3647,9 @@ impl AgentConfigPane {
                         .p(px(12.0))
                         .text_size(px(12.0))
                         .text_color(rgb(palette.fg3))
-                        .child("이 세션에 연결된 MCP 서버, 구성 파일, 훅, 스킬 설정이 아직 없습니다."),
+                        .child(
+                            "이 세션에 연결된 MCP 서버, 구성 파일, 훅, 스킬 설정이 아직 없습니다.",
+                        ),
                 );
             } else {
                 let mut mcp_box = well_surface(palette)
@@ -3621,37 +3686,46 @@ impl AgentConfigPane {
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
-                                .child(self.probe_children(
-                                    "loaded-mcp-hdr",
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(palette.fg))
-                                                .child(truncate_utf8_preview(&entry.name, 42, "…")),
-                                        )
-                                        .child(wrapping_neutral_chip(palette, entry.transport.clone()))
-                                        .when_some(entry.enabled, |row, enabled| {
-                                            row.child(status_pill(
+                                .child(
+                                    self.probe_children(
+                                        "loaded-mcp-hdr",
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette.fg))
+                                                    .child(truncate_utf8_preview(
+                                                        &entry.name,
+                                                        42,
+                                                        "…",
+                                                    )),
+                                            )
+                                            .child(wrapping_neutral_chip(
                                                 palette,
-                                                if enabled { "✓" } else { "⏸" },
-                                                if enabled { "활성" } else { "비활성" },
-                                                if enabled {
-                                                    StatusTone::Done
-                                                } else {
-                                                    StatusTone::Idle
-                                                },
+                                                entry.transport.clone(),
                                             ))
-                                        }),
-                                ))
+                                            .when_some(entry.enabled, |row, enabled| {
+                                                row.child(status_pill(
+                                                    palette,
+                                                    if enabled { "✓" } else { "⏸" },
+                                                    if enabled { "활성" } else { "비활성" },
+                                                    if enabled {
+                                                        StatusTone::Done
+                                                    } else {
+                                                        StatusTone::Idle
+                                                    },
+                                                ))
+                                            }),
+                                    ),
+                                )
                                 .child(
                                     div()
                                         .w_full()
@@ -3741,11 +3815,7 @@ impl AgentConfigPane {
             );
         }
         for item in items {
-            let mut badge_row = div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0));
+            let mut badge_row = div().flex().flex_wrap().items_center().gap(px(6.0));
             for badge in &item.badges {
                 badge_row = badge_row.child(wrapping_neutral_chip(palette, badge.clone()));
             }
@@ -3762,28 +3832,33 @@ impl AgentConfigPane {
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(self.probe_children(
-                    hdr_probe_tag,
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(160.0))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .child(truncate_utf8_preview(&item.title, 56, "…")),
-                        )
-                        .when(!item.badges.is_empty() || item.status_pill.is_some(), |row| {
-                            row.child(self.probe_children("loaded-extra-chips", badge_row))
-                        }),
-                ))
+                .child(
+                    self.probe_children(
+                        hdr_probe_tag,
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(160.0))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child(truncate_utf8_preview(&item.title, 56, "…")),
+                            )
+                            .when(
+                                !item.badges.is_empty() || item.status_pill.is_some(),
+                                |row| {
+                                    row.child(self.probe_children("loaded-extra-chips", badge_row))
+                                },
+                            ),
+                    ),
+                )
                 .when_some(item.subtitle.clone(), |card, sub| {
                     card.child(
                         div()
@@ -3801,7 +3876,12 @@ impl AgentConfigPane {
     }
 
     fn render_hooks_tab(&self, palette: &'static ThemePalette) -> gpui::Div {
-        let mut root = div().w_full().flex_shrink_0().flex().flex_col().gap(px(12.0));
+        let mut root = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
         root = root.child(
             div()
                 .text_size(px(14.0))
@@ -3821,79 +3901,92 @@ impl AgentConfigPane {
         } else {
             for hook in &self.hooks {
                 let enabled = hook.enabled.unwrap_or(true);
-                root = root.child(self.probe_children(
-                    "hooks-card",
-                    card_surface(palette)
-                        .w_full()
-                        .min_w_0()
-                        .p(px(14.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(self.probe_children(
-                                    "hooks-card-hdr",
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(200.0))
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(palette.fg))
-                                                .child(truncate_utf8_preview(&hook.event, 42, "…")),
-                                        )
-                                        .when_some(hook.matcher.clone(), |row, m| {
-                                            row.child(wrapping_neutral_chip(palette, m))
-                                        })
-                                        .child(wrapping_neutral_chip(
-                                            palette,
-                                            hook.provider.clone(),
-                                        )),
-                                ))
-                                .child(status_pill(
-                                    palette,
-                                    if enabled { "✓" } else { "⏸" },
-                                    if enabled { "활성" } else { "비활성" },
-                                    if enabled {
-                                        StatusTone::Done
-                                    } else {
-                                        StatusTone::Idle
-                                    },
-                                )),
-                        )
-                        .when_some(hook.command.clone(), |col, cmd| {
-                            col.child(
+                root = root.child(
+                    self.probe_children(
+                        "hooks-card",
+                        card_surface(palette)
+                            .w_full()
+                            .min_w_0()
+                            .p(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
                                 div()
                                     .w_full()
-                                    .min_w_0()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(palette.fg2))
-                                    .child(cmd),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        self.probe_children(
+                                            "hooks-card-hdr",
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(200.0))
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(palette.fg))
+                                                        .child(truncate_utf8_preview(
+                                                            &hook.event,
+                                                            42,
+                                                            "…",
+                                                        )),
+                                                )
+                                                .when_some(hook.matcher.clone(), |row, m| {
+                                                    row.child(wrapping_neutral_chip(palette, m))
+                                                })
+                                                .child(wrapping_neutral_chip(
+                                                    palette,
+                                                    hook.provider.clone(),
+                                                )),
+                                        ),
+                                    )
+                                    .child(status_pill(
+                                        palette,
+                                        if enabled { "✓" } else { "⏸" },
+                                        if enabled { "활성" } else { "비활성" },
+                                        if enabled {
+                                            StatusTone::Done
+                                        } else {
+                                            StatusTone::Idle
+                                        },
+                                    )),
                             )
-                        }),
-                ));
+                            .when_some(hook.command.clone(), |col, cmd| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(120.0))
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(11.0))
+                                        .text_color(rgb(palette.fg2))
+                                        .child(cmd),
+                                )
+                            }),
+                    ),
+                );
             }
         }
         root
     }
 
     fn render_skills_tab(&self, palette: &'static ThemePalette) -> gpui::Div {
-        let mut root = div().w_full().flex_shrink_0().flex().flex_col().gap(px(12.0));
+        let mut root = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
         root = root.child(
             div()
                 .text_size(px(14.0))
@@ -3913,98 +4006,108 @@ impl AgentConfigPane {
         } else {
             for skill in &self.skills {
                 let enabled = skill.enabled.unwrap_or(true);
-                root = root.child(self.probe_children(
-                    "skills-card",
-                    card_surface(palette)
-                        .w_full()
-                        .min_w_0()
-                        .p(px(14.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .child(self.probe_children(
-                                    "skills-card-hdr",
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(200.0))
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(palette.fg))
-                                                .child(truncate_utf8_preview(&skill.name, 42, "…")),
-                                        )
-                                        .child(wrapping_neutral_chip(
-                                            palette,
-                                            skill.provider.clone(),
-                                        ))
-                                        .when_some(skill.visibility.clone(), |row, vis| {
-                                            row.child(wrapping_neutral_chip(palette, vis))
-                                        }),
-                                ))
-                                .child(status_pill(
-                                    palette,
-                                    if enabled { "✓" } else { "○" },
-                                    if enabled { "켜짐" } else { "꺼짐" },
-                                    if enabled {
-                                        StatusTone::Done
-                                    } else {
-                                        StatusTone::Idle
-                                    },
-                                )),
-                        )
-                        .when_some(skill.path.clone(), |col, p| {
-                            col.child(
+                root = root.child(
+                    self.probe_children(
+                        "skills-card",
+                        card_surface(palette)
+                            .w_full()
+                            .min_w_0()
+                            .p(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
                                 div()
                                     .w_full()
-                                    .min_w_0()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(palette.fg4))
-                                    .child(p),
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        self.probe_children(
+                                            "skills-card-hdr",
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(200.0))
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .whitespace_nowrap()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(palette.fg))
+                                                        .child(truncate_utf8_preview(
+                                                            &skill.name,
+                                                            42,
+                                                            "…",
+                                                        )),
+                                                )
+                                                .child(wrapping_neutral_chip(
+                                                    palette,
+                                                    skill.provider.clone(),
+                                                ))
+                                                .when_some(skill.visibility.clone(), |row, vis| {
+                                                    row.child(wrapping_neutral_chip(palette, vis))
+                                                }),
+                                        ),
+                                    )
+                                    .child(status_pill(
+                                        palette,
+                                        if enabled { "✓" } else { "○" },
+                                        if enabled { "켜짐" } else { "꺼짐" },
+                                        if enabled {
+                                            StatusTone::Done
+                                        } else {
+                                            StatusTone::Idle
+                                        },
+                                    )),
                             )
-                        }),
-                ));
+                            .when_some(skill.path.clone(), |col, p| {
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(120.0))
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(palette.fg4))
+                                        .child(p),
+                                )
+                            }),
+                    ),
+                );
             }
         }
 
-        root.child(self.probe_children(
-            "skills-legend",
-            well_surface(palette)
-                .w_full()
-                .p(px(12.0))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child("스킬 공개 단계:"),
-                )
-                .child(wrapping_neutral_chip(palette, "끔 · 에이전트/메뉴 숨김"))
-                .child(wrapping_neutral_chip(palette, "이름만 · 설명 생략"))
-                .child(wrapping_neutral_chip(palette, "사용자 전용 · /명령만 허용"))
-                .child(wrapping_neutral_chip(palette, "켜짐 · 에이전트 전체 노출")),
-        ))
+        root.child(
+            self.probe_children(
+                "skills-legend",
+                well_surface(palette)
+                    .w_full()
+                    .p(px(12.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("스킬 공개 단계:"),
+                    )
+                    .child(wrapping_neutral_chip(palette, "끔 · 에이전트/메뉴 숨김"))
+                    .child(wrapping_neutral_chip(palette, "이름만 · 설명 생략"))
+                    .child(wrapping_neutral_chip(palette, "사용자 전용 · /명령만 허용"))
+                    .child(wrapping_neutral_chip(palette, "켜짐 · 에이전트 전체 노출")),
+            ),
+        )
     }
 
     /// Renders the complete pane tree inside an arbitrary window/test width without requiring live HTTP.
@@ -4214,7 +4317,8 @@ impl AgentConfigPane {
                         .items_center()
                         .justify_between()
                         .gap(px(10.0))
-                        .child(
+                        .child(self.probe_children(
+                            "cli-sync-confirm-copy",
                             div()
                                 .flex_1()
                                 .min_w(px(200.0))
@@ -4233,8 +4337,9 @@ impl AgentConfigPane {
                                         .text_color(rgb(palette.fg2))
                                         .child(CLI_SYNC_DEFAULT_PROFILE_NOTICE),
                                 ),
-                        )
-                        .child(
+                        ))
+                        .child(self.probe_children(
+                            "cli-sync-confirm-actions",
                             div()
                                 .flex()
                                 .flex_wrap()
@@ -4271,7 +4376,7 @@ impl AgentConfigPane {
                                         })
                                         .child("확인 · 동기화 실행"),
                                 ),
-                        ),
+                        )),
                 ),
             );
         }
@@ -4434,22 +4539,22 @@ impl EntityInputHandler for AgentConfigPane {
             if let Some(bounds) = self.effective_editor_bounds() {
                 let text = self.file_draft.text();
                 let byte_range = self.file_draft.range_from_utf16(&range_utf16);
-                let (row, clean_line, clean_col) = live_editor_line_for_offset(text, byte_range.start);
+                let (row, clean_line, clean_col) =
+                    live_editor_line_for_offset(text, byte_range.start);
                 let palette = ThemePalette::for_mode(self.theme_mode);
                 let cached = (self.editor_lines_text == text)
                     .then(|| self.editor_lines.get(row))
                     .flatten();
                 let x_offset = if let Some(line) = cached {
-                    line.shaped
-                        .x_for_index(clean_col.min(line.clean_len))
+                    line.shaped.x_for_index(clean_col.min(line.clean_len))
                 } else {
                     let shaped = shape_editor_line_text(&clean_line, palette, window);
                     shaped.x_for_index(clean_col)
                 };
-                let x = bounds.left() + px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX) + x_offset;
-                let y = bounds.top()
-                    + px(EDITOR_TOP_PAD_PX)
-                    + px(row as f32 * EDITOR_LINE_HEIGHT_PX);
+                let x =
+                    bounds.left() + px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX) + x_offset;
+                let y =
+                    bounds.top() + px(EDITOR_TOP_PAD_PX) + px(row as f32 * EDITOR_LINE_HEIGHT_PX);
                 return Some(Bounds::new(gpui::point(x, y), size(px(10.0), px(18.0))));
             }
             let delta = self.editor_scroll.offset() - self.editor_prepaint_scroll_offset;
@@ -4562,7 +4667,10 @@ fn shape_editor_line_text(
         .shape_line(display, px(11.5), &runs, None)
 }
 
-fn wrapping_neutral_chip(palette: &'static ThemePalette, label: impl Into<SharedString>) -> gpui::Div {
+fn wrapping_neutral_chip(
+    palette: &'static ThemePalette,
+    label: impl Into<SharedString>,
+) -> gpui::Div {
     let raw: SharedString = label.into();
     neutral_chip(palette, truncate_utf8_preview(raw.as_ref(), 42, "…"))
 }
@@ -4761,10 +4869,8 @@ impl gpui::Element for AgentSingleLineInputHook {
         }
         if let Some(SingleLinePrepaint { line, scroll_x }) = prepaint.take() {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                let origin = gpui::point(
-                    bounds.left() + px(10.0) - scroll_x,
-                    bounds.top() + px(8.0),
-                );
+                let origin =
+                    gpui::point(bounds.left() + px(10.0) - scroll_x, bounds.top() + px(8.0));
                 let _ = line.paint(origin, px(18.0), window, cx);
                 if self.is_active && self.focused {
                     let cursor_utf8 = if self.text.is_empty() {
@@ -4940,20 +5046,13 @@ impl gpui::Element for AgentMultilineEditorHook {
         }
 
         let line_count = shaped_lines.len().max(1);
-        let content_width =
-            max_line_width + EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX * 2.0;
-        let content_height =
-            (line_count as f32 * EDITOR_LINE_HEIGHT_PX + EDITOR_TOP_PAD_PX * 2.0)
-                .max(self.viewport_height_px);
+        let content_width = max_line_width + EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX * 2.0;
+        let content_height = (line_count as f32 * EDITOR_LINE_HEIGHT_PX + EDITOR_TOP_PAD_PX * 2.0)
+            .max(self.viewport_height_px);
 
         if self.reveal_cursor {
             self.view.update(cx, |v, _| {
-                v.reveal_editor_cursor(
-                    cursor_row,
-                    cursor_shaped_x,
-                    content_width,
-                    content_height,
-                );
+                v.reveal_editor_cursor(cursor_row, cursor_shaped_x, content_width, content_height);
                 v.editor_reveal_cursor = false;
             });
         }
@@ -5047,7 +5146,10 @@ impl gpui::Element for AgentMultilineEditorHook {
         };
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             window.paint_quad(gpui::fill(
-                Bounds::new(bounds.origin, size(px(EDITOR_GUTTER_WIDTH_PX), bounds.size.height)),
+                Bounds::new(
+                    bounds.origin,
+                    size(px(EDITOR_GUTTER_WIDTH_PX), bounds.size.height),
+                ),
                 rgb(self.palette.s1),
             ));
             for (idx, (line, num)) in prepaint
@@ -5056,9 +5158,8 @@ impl gpui::Element for AgentMultilineEditorHook {
                 .zip(prepaint.line_numbers.iter())
                 .enumerate()
             {
-                let y = bounds.top()
-                    + px(EDITOR_TOP_PAD_PX)
-                    + px(idx as f32 * EDITOR_LINE_HEIGHT_PX);
+                let y =
+                    bounds.top() + px(EDITOR_TOP_PAD_PX) + px(idx as f32 * EDITOR_LINE_HEIGHT_PX);
                 if y + px(EDITOR_LINE_HEIGHT_PX) < visible_top || y > visible_bottom {
                     continue;
                 }
@@ -5311,7 +5412,11 @@ mod tests {
             ],
         };
         let banner = format_cli_sync_banner(&registry, &ok_resp).unwrap();
-        assert!(banner.contains("Claude(CLAUDE.md) 동기화됨 · 백업: /Users/test/.claude/CLAUDE.md.bak-123"));
+        assert!(
+            banner.contains(
+                "Claude(CLAUDE.md) 동기화됨 · 백업: /Users/test/.claude/CLAUDE.md.bak-123"
+            )
+        );
         assert!(banner.contains("Codex 건너뜀(미설치)"));
         assert!(banner.contains("Antigravity(GEMINI.md) 변경 없음"));
 
@@ -5481,7 +5586,12 @@ mod tests {
     fn policy_honesty_notices_match_expected_plain_korean_copy() {
         assert!(MCP_SESSION_ISOLATION_NOTICE.contains("보안 격리 정책"));
         assert!(MCP_SESSION_ISOLATION_NOTICE.contains("내장 작업 목록(할 일) 도구"));
-        assert!(MCP_SESSION_ISOLATION_NOTICE.contains("자동 전달되지 않습니다"));
+        assert!(MCP_SESSION_ISOLATION_NOTICE.contains("참고 설정"));
+        assert!(
+            MCP_SESSION_ISOLATION_NOTICE
+                .contains("격리된 세션과 봇 실행에는 자동 전달되지 않습니다")
+        );
+        assert!(!MCP_SESSION_ISOLATION_NOTICE.contains("봇 연결 설정"));
         assert!(CLI_SYNC_DEFAULT_PROFILE_NOTICE.contains("기본 프로필 계정"));
         assert!(CLI_SYNC_DEFAULT_PROFILE_NOTICE.contains("중복 적용될 수 있습니다"));
     }

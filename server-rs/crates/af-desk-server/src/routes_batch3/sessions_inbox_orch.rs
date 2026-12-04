@@ -145,10 +145,7 @@ async fn dispatch_session_turn_action(
     };
     let effort_patch = if !is_control && selection.is_none() {
         let has_effort = body.get("effort").is_some()
-            || body
-                .get("input")
-                .and_then(|v| v.get("effort"))
-                .is_some();
+            || body.get("input").and_then(|v| v.get("effort")).is_some();
         if has_effort {
             let sid_lookup = sid.clone();
             let current = run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await?;
@@ -204,6 +201,27 @@ async fn dispatch_session_turn_action(
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if action == "compact" {
             crate::session_runner::invalidate_session_turn_context(&sid);
+            let receipt_dir = ctx.data_dir.to_path_buf();
+            let receipt_sid = sid.clone();
+            let reset_res = tokio::task::spawn_blocking(move || {
+                crate::agent_instructions::reset_session_skill_receipts(
+                    &receipt_dir,
+                    &receipt_sid,
+                    "manual_compact",
+                )
+            })
+            .await;
+            match reset_res {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    eprintln!("session skill receipt reset failed on /compact for {sid}: {err}");
+                }
+                Err(err) => {
+                    eprintln!(
+                        "session skill receipt reset task failed on /compact for {sid}: {err}"
+                    );
+                }
+            }
             if !crate::work_items::is_class_b_work_items_disabled() {
                 let sid_compact = sid.clone();
                 let _ = run_db(ctx.db, move |db| {
@@ -288,11 +306,7 @@ pub async fn handle(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let default_role = if project_id.is_some() {
-                "pm"
-            } else {
-                "worker"
-            };
+            let default_role = if project_id.is_some() { "pm" } else { "worker" };
             let role = body_create
                 .get("role")
                 .and_then(Value::as_str)
@@ -846,10 +860,8 @@ async fn handle_orchestration(
         };
         let force_new = sub == "/orchestrator/start-fresh";
         if force_new
-            && let Ok(Some(active_id)) = run_db(ctx.db, |db| {
-                db.active_role_session_id("orchestrator", None)
-            })
-            .await
+            && let Ok(Some(active_id)) =
+                run_db(ctx.db, |db| db.active_role_session_id("orchestrator", None)).await
         {
             cancel_active_turn(ctx.state, &active_id);
         }
@@ -903,7 +915,8 @@ async fn handle_orchestration(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         return Some(
-            match dispatch_session_turn_action(ctx, session.id, "messages".to_string(), body).await {
+            match dispatch_session_turn_action(ctx, session.id, "messages".to_string(), body).await
+            {
                 Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
                 Err(err) => session_turn_error_response(ctx, err, &b1),
             },
@@ -1171,20 +1184,29 @@ pub(crate) async fn remove_session_worktree_safely(
     let Some(repo_root) = approved_repo_root.filter(|p| p.is_dir()) else {
         return WorktreeRemovalOutcome {
             status: "skipped_external",
-            message: Some("Skipped teardown for worktree without an approved project repository".to_string()),
+            message: Some(
+                "Skipped teardown for worktree without an approved project repository".to_string(),
+            ),
         };
     };
-    let (Ok(canon_repo), Ok(canon_wt)) = (fs::canonicalize(repo_root), fs::canonicalize(worktree_path))
+    let (Ok(canon_repo), Ok(canon_wt)) =
+        (fs::canonicalize(repo_root), fs::canonicalize(worktree_path))
     else {
         return WorktreeRemovalOutcome {
             status: "skipped_external",
-            message: Some("Skipped teardown because repository or worktree path could not be resolved".to_string()),
+            message: Some(
+                "Skipped teardown because repository or worktree path could not be resolved"
+                    .to_string(),
+            ),
         };
     };
     if canon_wt == canon_repo {
         return WorktreeRemovalOutcome {
             status: "skipped_external",
-            message: Some("Skipped teardown because worktree path points to the main repository root".to_string()),
+            message: Some(
+                "Skipped teardown because worktree path points to the main repository root"
+                    .to_string(),
+            ),
         };
     }
     let git_entry = canon_wt.join(".git");
@@ -1194,7 +1216,9 @@ pub(crate) async fn remove_session_worktree_safely(
     if !is_linked_gitfile {
         return WorktreeRemovalOutcome {
             status: "skipped_external",
-            message: Some("Skipped teardown because target is not a linked git worktree".to_string()),
+            message: Some(
+                "Skipped teardown because target is not a linked git worktree".to_string(),
+            ),
         };
     }
     let (Some(repo_common), Some(wt_common), Some(wt_toplevel)) = (
@@ -1204,13 +1228,18 @@ pub(crate) async fn remove_session_worktree_safely(
     ) else {
         return WorktreeRemovalOutcome {
             status: "skipped_external",
-            message: Some("Skipped teardown because git common directory could not be verified".to_string()),
+            message: Some(
+                "Skipped teardown because git common directory could not be verified".to_string(),
+            ),
         };
     };
     if repo_common != wt_common || wt_toplevel != canon_wt {
         return WorktreeRemovalOutcome {
             status: "skipped_external",
-            message: Some("Skipped teardown because worktree belongs to an unapproved external repository".to_string()),
+            message: Some(
+                "Skipped teardown because worktree belongs to an unapproved external repository"
+                    .to_string(),
+            ),
         };
     }
 
@@ -1225,14 +1254,20 @@ pub(crate) async fn remove_session_worktree_safely(
             if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
                 return WorktreeRemovalOutcome {
                     status: "kept_changes",
-                    message: Some("The worktree has uncommitted or untracked changes, so it was kept".to_string()),
+                    message: Some(
+                        "The worktree has uncommitted or untracked changes, so it was kept"
+                            .to_string(),
+                    ),
                 };
             }
         }
         _ => {
             return WorktreeRemovalOutcome {
                 status: "kept_changes",
-                message: Some("Could not confirm clean git status before removal, so the worktree was kept".to_string()),
+                message: Some(
+                    "Could not confirm clean git status before removal, so the worktree was kept"
+                        .to_string(),
+                ),
             };
         }
     }
@@ -1317,7 +1352,13 @@ mod tests {
         let wt_dirty = root.join("wt-dirty");
         run_git_sync(
             &approved,
-            &["worktree", "add", "-b", "branch-dirty", wt_dirty.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "branch-dirty",
+                wt_dirty.to_str().unwrap(),
+            ],
         );
         fs::write(wt_dirty.join("README.md"), "modified uncommitted\n").expect("modify tracked");
         let dirty_outcome = remove_session_worktree_safely(Some(&approved), &wt_dirty).await;
@@ -1375,7 +1416,13 @@ mod tests {
         let wt_staged = root.join("wt-staged");
         run_git_sync(
             &approved,
-            &["worktree", "add", "-b", "branch-staged", wt_staged.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "branch-staged",
+                wt_staged.to_str().unwrap(),
+            ],
         );
         fs::write(wt_staged.join("staged.txt"), "staged work\n").expect("write staged");
         run_git_sync(&wt_staged, &["add", "staged.txt"]);
@@ -1386,7 +1433,13 @@ mod tests {
         let wt_clean = root.join("wt-clean");
         run_git_sync(
             &approved,
-            &["worktree", "add", "-b", "branch-clean", wt_clean.to_str().unwrap()],
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "branch-clean",
+                wt_clean.to_str().unwrap(),
+            ],
         );
         let clean_outcome = remove_session_worktree_safely(Some(&approved), &wt_clean).await;
         assert_eq!(clean_outcome.status, "removed");

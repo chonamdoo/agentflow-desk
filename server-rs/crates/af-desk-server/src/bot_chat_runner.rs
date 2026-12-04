@@ -197,12 +197,6 @@ impl LegacySubagentHarness {
         }
     }
 
-    const fn subscription_env_removals(self) -> &'static [&'static str] {
-        match self {
-            Self::Cursor => &[],
-        }
-    }
-
     fn isolated_profile_env(
         self,
         data_dir: &Path,
@@ -227,13 +221,7 @@ impl LegacySubagentHarness {
         env
     }
 
-    fn bind_api_key_env(
-        self,
-        env: &mut BTreeMap<String, String>,
-        _env_remove: &mut Vec<String>,
-        api_key: &str,
-        _endpoint_url: Option<&str>,
-    ) {
+    fn bind_api_key_env(self, env: &mut BTreeMap<String, String>, api_key: &str) {
         match self {
             Self::Cursor => {
                 env.insert("CURSOR_API_KEY".to_string(), api_key.to_string());
@@ -1781,13 +1769,6 @@ fn provider_subscription_env_removals(norm_provider: &str, isolated: bool) -> Ve
             .account_env
             .subscription_removals(isolated);
     }
-    if let Some(legacy) = LegacySubagentHarness::from_id(norm_provider) {
-        return legacy
-            .subscription_env_removals()
-            .iter()
-            .map(|key| (*key).to_string())
-            .collect();
-    }
     Vec::new()
 }
 
@@ -1832,7 +1813,7 @@ fn bind_api_key_env(
         return Ok(());
     }
     if let Some(legacy) = LegacySubagentHarness::from_id(norm_provider) {
-        legacy.bind_api_key_env(env, env_remove, api_key, endpoint_url);
+        legacy.bind_api_key_env(env, api_key);
         return Ok(());
     }
     Err(CliTurnError::new(
