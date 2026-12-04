@@ -62,11 +62,12 @@ use crate::theme::{
     status_badge,
 };
 use crate::ui_components::{
-    BotMentionCandidate, HoverPausableTimer, MentionSegment, UserMessageBubbleStyle,
-    apply_at_mention, explain_inbox_approval_reason_ko, extract_at_mention_query,
-    filter_mention_candidates, parse_mention_segments, render_approval_reason_callout,
-    render_bot_mention_popup, render_mcp_preview_tray, render_restart_recovery_card,
-    render_user_message_bubble, render_user_message_with_mentions,
+    BotMentionCandidate, ChildLayoutProbe, HoverPausableTimer, MentionSegment,
+    UserMessageBubbleStyle, apply_at_mention, explain_inbox_approval_reason_ko,
+    extract_at_mention_query, filter_mention_candidates, parse_mention_segments,
+    probe_div_children, render_approval_reason_callout, render_bot_mention_popup,
+    render_mcp_preview_tray, render_restart_recovery_card, render_user_message_bubble,
+    render_user_message_with_mentions,
 };
 use crate::working_card::{
     WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData, WorkingDetails,
@@ -1429,6 +1430,7 @@ pub struct ThreadPane {
     on_transition_work_item: Option<WorkItemTransitionHandler>,
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
+    pub work_items_layout_probe: Option<ChildLayoutProbe>,
 }
 
 impl ThreadPane {
@@ -1555,6 +1557,7 @@ impl ThreadPane {
             on_transition_work_item: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
+            work_items_layout_probe: None,
         }
     }
 
@@ -1649,70 +1652,79 @@ impl ThreadPane {
         };
         let (resume_bg, resume_fg) = primary_action_style(palette, true);
         let probe = self.layout_probe.clone();
+        let child_probe = self.work_items_layout_probe.as_ref();
         let toggle_label = if self.work_items_expanded {
             "접기"
         } else {
             "펼치기"
         };
 
-        let mut header_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .when_some(probe.clone(), |el, p| {
-                el.on_children_prepainted(move |children, _, _| {
-                    if let Ok(mut map) = p.lock() {
-                        if let Some(b) = children.first().copied() {
-                            map.insert("work-items-header-left", b);
+        let header_left = probe_div_children(
+            child_probe,
+            "work-items-header-left",
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("작업 목록"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .child(status_badge(palette, summary_spec)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(radius::PILL))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .text_size(px(11.0))
+                        .text_color(rgb(palette.fg2))
+                        .child(if open_count > 0 {
+                            format!("남은 작업 {open_count}건 · {done_count}/{total}")
+                        } else {
+                            format!("완료 {done_count}/{total}")
+                        }),
+                ),
+        );
+
+        let mut header_row = probe_div_children(
+            child_probe,
+            "work-items-header",
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .when_some(probe.clone(), |el, p| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = p.lock() {
+                            if let Some(b) = children.first().copied() {
+                                map.insert("work-items-header-left", b);
+                            }
+                            if let Some(b) = children.get(1).copied() {
+                                map.insert("work-items-header-actions", b);
+                            }
                         }
-                        if let Some(b) = children.get(1).copied() {
-                            map.insert("work-items-header-actions", b);
-                        }
-                    }
+                    })
                 })
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("작업 목록"),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .child(status_badge(palette, summary_spec)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(radius::PILL))
-                            .bg(rgb(palette.s2))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(11.0))
-                            .text_color(rgb(palette.fg2))
-                            .child(if open_count > 0 {
-                                format!("남은 작업 {open_count}건 · {done_count}/{total}")
-                            } else {
-                                format!("완료 {done_count}/{total}")
-                            }),
-                    ),
-            );
+                .child(header_left),
+        );
 
         let mut actions_row = div()
             .flex()
@@ -1761,7 +1773,11 @@ impl ThreadPane {
                 }))
                 .child(toggle_label),
         );
-        header_row = header_row.child(actions_row);
+        header_row = header_row.child(probe_div_children(
+            child_probe,
+            "work-items-header-actions",
+            actions_row,
+        ));
 
         let mut card = div()
             .id("thread-work-items-bar")
@@ -1817,10 +1833,30 @@ impl ThreadPane {
                     );
                 }
 
+                let row_left = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_start()
+                    .gap(px(8.0))
+                    .min_w(px(120.0))
+                    .flex_1()
+                    .when_some(child_probe.cloned(), |el, p| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            let mut sink = p.borrow_mut();
+                            for (ix, child) in children.iter().enumerate() {
+                                sink.push((format!("work-items-row-left-{idx}[{ix}]"), *child));
+                            }
+                        })
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .child(status_badge(palette, badge)),
+                    )
+                    .child(text_col);
+
                 let mut row = div()
-                    .id(ElementId::Name(SharedString::from(format!(
-                        "work-item-row-{idx}"
-                    ))))
                     .w_full()
                     .px(px(10.0))
                     .py(px(6.0))
@@ -1833,87 +1869,94 @@ impl ThreadPane {
                     .items_start()
                     .justify_between()
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_start()
-                            .gap(px(8.0))
-                            .min_w(px(160.0))
-                            .flex_1()
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .child(status_badge(palette, badge)),
-                            )
-                            .child(text_col),
-                    );
+                    .when_some(child_probe.cloned(), |el, p| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            let mut sink = p.borrow_mut();
+                            for (ix, child) in children.iter().enumerate() {
+                                sink.push((format!("work-items-row-{idx}[{ix}]"), *child));
+                            }
+                        })
+                    })
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "work-item-row-{idx}"
+                    ))))
+                    .child(row_left);
 
                 if is_open {
-                    row = row.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .id(ElementId::Name(SharedString::from(format!(
-                                        "work-item-confirm-{idx}"
-                                    ))))
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(radius::SM))
-                                    .bg(rgb(palette.s1))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(palette.fg))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.trigger_work_item_transition(
-                                            item_id_confirm.clone(),
-                                            "verified_done",
-                                            Some("user_confirmed"),
-                                        );
-                                    }))
-                                    .child("완료 확인"),
-                            )
-                            .child(
-                                div()
-                                    .id(ElementId::Name(SharedString::from(format!(
-                                        "work-item-drop-{idx}"
-                                    ))))
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(radius::SM))
-                                    .bg(rgb(palette.s1))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
-                                    .border_1()
-                                    .border_color(rgba(palette.line))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb(palette.fg3))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, _| {
-                                        this.trigger_work_item_transition(
-                                            item_id_drop.clone(),
-                                            "dropped_by_user",
-                                            None,
-                                        );
-                                    }))
-                                    .child("제외"),
-                            ),
-                    );
+                    let row_actions = div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .when_some(child_probe.cloned(), |el, p| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                let mut sink = p.borrow_mut();
+                                for (ix, child) in children.iter().enumerate() {
+                                    sink.push((
+                                        format!("work-items-row-actions-{idx}[{ix}]"),
+                                        *child,
+                                    ));
+                                }
+                            })
+                        })
+                        .child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "work-item-confirm-{idx}"
+                                ))))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s1))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.trigger_work_item_transition(
+                                        item_id_confirm.clone(),
+                                        "verified_done",
+                                        Some("user_confirmed"),
+                                    );
+                                }))
+                                .child("완료 확인"),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "work-item-drop-{idx}"
+                                ))))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(radius::SM))
+                                .bg(rgb(palette.s1))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(11.0))
+                                .text_color(rgb(palette.fg3))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    this.trigger_work_item_transition(
+                                        item_id_drop.clone(),
+                                        "dropped_by_user",
+                                        None,
+                                    );
+                                }))
+                                .child("제외"),
+                        );
+                    row = row.child(row_actions);
                 }
                 list_col = list_col.child(row);
             }
-            card = card.child(list_col);
+            card = card.child(probe_div_children(child_probe, "work-items-rows", list_col));
         }
 
         Some(centered_reading_row(card).flex_shrink_0())

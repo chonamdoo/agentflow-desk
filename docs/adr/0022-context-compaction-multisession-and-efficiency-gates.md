@@ -53,7 +53,7 @@
   - G5 확인 결과 `design/SPEC/CONTRACTS.md`에 해당 파생 HTTP 라우트 계약이 없으며, `experiments/desk-gpui/`와 `mobile/`(Android·iOS)의 실호출자는 0건이다. 반면 레거시 웹 UI(`app/apps/web`)에는 4곳의 호출 진입점(`app/apps/web/src/components/thread/review-dialog.tsx:85`, `app/apps/web/src/components/thread/promote-everyday.tsx:32`, `app/apps/web/src/components/shell/command-palette.tsx:144,168`, `app/apps/web/src/components/composer/composer.tsx:328`)이 존재하므로, 이들 경로는 `501` 에러를 수신하도록 fail-closed로 전환됨을 명시적으로 기록한다.
 - **확정 결정**:
   1. `POST /api/sessions/:id/side-chat`, `POST /api/sessions/:id/review`, `POST /api/sessions/:id/handoff`, `POST /api/sessions/:id/promote`는 대기 턴을 중단하거나 부모 세션 쓰기 턴을 spawn하지 않고 즉시 fail-closed(HTTP `501`)로 거부하며 각 라우트별 에러 코드를 반환한다(`side_chat_not_implemented`, `review_session_not_implemented`, `handoff_session_not_implemented`, `promote_session_not_implemented`).
-  2. `write_sessions.rs`에서도 허용 목록(`messages`, `steer`, `interrupt`, `compact`, `respond`, `stop`) 외 파생 액션이 유입되면 `invalid_turn_action`으로 거부하고 `interrupt_queued = true`가 절대 설정되지 않도록 방어한다.
+  2. `write_sessions.rs`에서도 허용 목록(`messages`, `message`, `send`, `steer`, `respond`, `interrupt`, `stop`, `compact`) 외 파생 액션이 유입되면 `unsupported_turn_action`으로 거부하고 `interrupt_queued = true`가 절대 설정되지 않도록 방어한다.
 - **격리 경계 및 삭제/Unship 트리거 (`ADR-0002 §2.3`)**:
   - 임시 `501` 차단 스텁은 라우트 진입점 단일 함수(`unimplemented_derived_session_action`)에 격리한다.
   - **삭제/교체 트리거**: §2.3의 **R2-1 본체**(격리 read-only child 세션 + spawn 시점 canonical worktree 1-writer 제한 + 프로바이더별 read-only 부정 시험 통과)가 출하되면 임시 `501` 스텁 분기만 단일 diff로 제거·교체한다. 부모 쓰기 세션에 비격리 턴을 주입하거나 대기 턴을 중단하지 않는 불변식 자체는 Class A 영구 코어로 유지한다.

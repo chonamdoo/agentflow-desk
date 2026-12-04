@@ -166,6 +166,7 @@ use desk_protocol::{
     ProviderAccountWithStatus, ProviderInfo, QaAttempt, QaJobState, QaPlatform, QaRequest,
     QaRequestState, RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary,
     ScheduleCalendarResponse, ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem,
+    SessionWorkItem,
 };
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity, IntoElement,
@@ -1664,7 +1665,162 @@ fn measure_thread_pane(
         ));
     }
 
+    measure_thread_work_items_bar(window, cx, win_w, win_h, theme, failures);
     measure_thread_continuity(window, cx, &thread_pane, center_w, pane_h, &probe);
+}
+
+fn sample_audit_work_items() -> Vec<SessionWorkItem> {
+    let make =
+        |id: &str, seq: i64, status: &str, title: &str, constraint: Option<&str>| SessionWorkItem {
+            id: id.to_string(),
+            session_id: "audit-work-items-sess".to_string(),
+            project_id: Some("p1".to_string()),
+            origin_turn_seq: seq,
+            title: title.to_string(),
+            verbatim_constraint: constraint.map(ToString::to_string),
+            status: status.to_string(),
+            evidence_ref: (status == "verified_done").then(|| "test:passed".to_string()),
+            created_at: "2026-12-04T00:00:00Z".to_string(),
+            updated_at: "2026-12-04T00:00:00Z".to_string(),
+        };
+    vec![
+        make(
+            "wi-1",
+            1,
+            "open",
+            "결제 웹훅 서명 검증 및 재시도 상한 적용",
+            Some("최대 5회 지수 백오프, 멱등성 키 필수"),
+        ),
+        make(
+            "wi-2",
+            2,
+            "in_progress",
+            "세션 작업 목록 접이식 체크리스트 바 실측 검증",
+            Some("5개 해상도 x 다크/라이트 0 겹침 · 칩 높이 <= 32px"),
+        ),
+        make(
+            "wi-3",
+            3,
+            "blocked",
+            "모바일 페어링 QR 재발급 오류 경로 확인",
+            Some("만료 토큰 거부 시 재시도 안내 노출"),
+        ),
+        make(
+            "wi-4",
+            4,
+            "verified_done",
+            "SQLite session_work_items 스키마 마이그레이션",
+            Some("기존 세션 데이터 무손실"),
+        ),
+    ]
+}
+
+fn measure_thread_work_items_bar(
+    window: &mut Window,
+    cx: &mut App,
+    win_w: f32,
+    win_h: f32,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    let center_w = win_w - SIDEBAR_W - DIFF_W;
+    let pane_h = win_h - CHROME_H;
+    let work_items = sample_audit_work_items();
+
+    let pane = cx.new(|cx| {
+        let mut p = ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+        p.theme_mode = theme;
+        p.show_header = true;
+        p.session_title = "작업 목록 바 레이아웃 실측".to_string();
+        p.session_status = "running".to_string();
+        p.begin_session_load("audit-work-items-sess");
+        p.set_work_items("audit-work-items-sess".to_string(), work_items.clone());
+        p
+    });
+
+    for expanded in [false, true] {
+        let state_label = if expanded { "expanded" } else { "collapsed" };
+        let child_probe: ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+        let map_probe = new_probe();
+        pane.update(cx, |p, cx| {
+            p.work_items_expanded = expanded;
+            p.layout_probe = Some(Arc::clone(&map_probe));
+            p.work_items_layout_probe = Some(Rc::clone(&child_probe));
+            cx.notify();
+        });
+        let (outer, probed) =
+            prepaint_entity_with_probe(pane.clone(), &child_probe, center_w, pane_h, window, cx);
+        pane.update(cx, |p, _| {
+            p.layout_probe = None;
+            p.work_items_layout_probe = None;
+        });
+        let scope = format!("thread_work_items[{state_label}] {win_w}x{win_h} ({theme:?})");
+        if px_f(outer.size.width) < center_w - EPS || px_f(outer.size.height) < pane_h - EPS {
+            failures.push(format!(
+                "{scope}: collapsed outer ({:.1}x{:.1})",
+                px_f(outer.size.width),
+                px_f(outer.size.height)
+            ));
+        }
+        let mut required_tags = vec![
+            "work-items-header[0]",
+            "work-items-header[1]",
+            "work-items-header-left[0]",
+            "work-items-header-left[1]",
+            "work-items-header-left[2]",
+            "work-items-header-actions[0]",
+            "work-items-header-actions[1]",
+        ];
+        let mut chip_exact = Vec::new();
+        if expanded {
+            required_tags.extend([
+                "work-items-rows[0]",
+                "work-items-rows[1]",
+                "work-items-rows[2]",
+                "work-items-rows[3]",
+                "work-items-row-0[0]",
+                "work-items-row-0[1]",
+                "work-items-row-1[0]",
+                "work-items-row-1[1]",
+                "work-items-row-2[0]",
+                "work-items-row-2[1]",
+                "work-items-row-3[0]",
+                "work-items-row-left-0[0]",
+                "work-items-row-left-0[1]",
+                "work-items-row-left-1[0]",
+                "work-items-row-left-1[1]",
+                "work-items-row-left-2[0]",
+                "work-items-row-left-2[1]",
+                "work-items-row-left-3[0]",
+                "work-items-row-left-3[1]",
+                "work-items-row-actions-0[0]",
+                "work-items-row-actions-0[1]",
+                "work-items-row-actions-1[0]",
+                "work-items-row-actions-1[1]",
+                "work-items-row-actions-2[0]",
+                "work-items-row-actions-2[1]",
+            ]);
+            chip_exact.extend([
+                "work-items-row-left-0[0]",
+                "work-items-row-left-1[0]",
+                "work-items-row-left-2[0]",
+                "work-items-row-left-3[0]",
+            ]);
+        }
+        audit_probed_children(
+            &scope,
+            outer,
+            &probed,
+            &required_tags,
+            &[
+                "work-items-header-left[",
+                "work-items-header-actions[",
+                "work-items-row-actions-",
+            ],
+            &chip_exact,
+            failures,
+        );
+    }
 }
 
 fn measure_thread_continuity(
