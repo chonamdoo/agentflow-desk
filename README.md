@@ -27,25 +27,23 @@ Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-des
 
 ## 화면 미리보기
 
-> 다크 모드 캡처 반영 예정 경로입니다. 아래 5개 경로(`./docs/assets/*-dark.png`)에 다크 모드 화면 캡처를 배치하면 바로 표시됩니다.
-
 <table>
   <tr>
     <td align="center">
-      <img src="./docs/assets/01-desktop-home-dark.png" alt="macOS 다크 모드 홈과 프로젝트 작업 공간" />
-      <br /><sub><b>1. 홈과 프로젝트 작업 공간</b><br />왼쪽 탐색 막대에서 홈, 확인, 연결·채널, 작업 흐름, 스케줄, 프로젝트와 봇을 오가고 가운데에서 작업을 지시합니다.</sub>
+      <img src="./docs/assets/01-desktop-home.jpg" alt="다크 모드 홈과 프로젝트 작업 공간" />
+      <br /><sub><b>1. 홈과 작업 공간 (다크 모드)</b><br />왼쪽 탐색 막대에서 홈, 확인, 작업 흐름, 건강 스튜디오, 프로젝트, 1:1 봇과 그룹 대화를 오가고 가운데에서 작업을 지시합니다.</sub>
     </td>
   </tr>
   <tr>
     <td align="center">
-      <img src="./docs/assets/02-desktop-group-rooms-dark.png" alt="다크 모드 멀티 봇 그룹 대화와 딥 드릴 토글" />
-      <br /><sub><b>2. 멀티 봇 그룹 대화와 딥 드릴</b><br />기본 팀 파이프라인 5종과 진행 방식(파이프라인, 스탠드업, 코디네이터)을 고르고 턴 단위 딥 드릴 토글을 제어합니다.</sub>
+      <img src="./docs/assets/02-desktop-group-rooms.jpg" alt="다크 모드 멀티 봇 그룹 대화와 체인 보안 원장" />
+      <br /><sub><b>2. 멀티 봇 그룹 대화와 보안 원장 (다크 모드)</b><br />여러 봇이 이어받아 협업하는 그룹 대화 상태, 6대 무한 반복 방지 조건, 체인 보안 원장을 한 화면에서 확인합니다.</sub>
     </td>
   </tr>
   <tr>
     <td align="center">
-      <img src="./docs/assets/03-desktop-workflow-dag-dark.png" alt="다크 모드 작업 흐름 DAG 편집기" />
-      <br /><sub><b>3. 작업 흐름(DAG) 편집기</b><br />내장 흐름을 확인·복제하고 단계 그래프와 YAML 원문에서 분기 조건과 단계별 AI 모델을 지정합니다.</sub>
+      <img src="./docs/assets/03-desktop-workflow-dag.jpg" alt="다크 모드 딥 드릴 1:1 봇과 승인 · 예약 제어" />
+      <br /><sub><b>3. 딥 드릴 1:1 봇과 승인 · 예약 제어 (다크 모드)</b><br />Pass 1 질문 정제 후 Pass 2 검증으로 답하는 딥 드릴 대화, 확인 기준 전환, 예약 스케줄 확인을 바로 조작합니다.</sub>
     </td>
   </tr>
 </table>
@@ -53,12 +51,12 @@ Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-des
 <table align="center">
   <tr>
     <td align="center" width="320">
-      <img src="./docs/assets/04-mobile-home-dark.png" width="280" alt="다크 모드 모바일 동반 앱 홈 화면" />
-      <br /><sub><b>4. 모바일 동반 앱 홈</b><br />Android·iOS 네이티브 앱에서 프로젝트 대화, 봇, 전역 스케줄, 승인 요청을 확인합니다.</sub>
+      <img src="./docs/assets/04-mobile-home.jpg" width="280" alt="다크 모드 모바일 동반 앱 홈 화면" />
+      <br /><sub><b>4. 모바일 동반 앱 홈 (다크 모드)</b><br />Android·iOS 네이티브 앱에서 연결된 Mac의 작업 입력, 확인, 프로젝트, 봇 탭을 바로 오갑니다.</sub>
     </td>
     <td align="center" width="320">
-      <img src="./docs/assets/05-mobile-quick-nav-dark.png" width="280" alt="다크 모드 모바일 빠른 이동과 QR 기기 연결" />
-      <br /><sub><b>5. 모바일 빠른 이동과 QR 연결</b><br />Tailscale HTTPS QR 스캔으로 Mac과 연결하고 전체 긴급 정지와 QA 현황을 조작합니다.</sub>
+      <img src="./docs/assets/05-mobile-quick-nav.jpg" width="280" alt="다크 모드 모바일 빠른 이동과 QR 기기 연결" />
+      <br /><sub><b>5. 모바일 빠른 이동과 QR 연결 (다크 모드)</b><br />프로젝트, 모바일 QA, 알림, 전체 봇 멈춤, 설정, QR 스캔 기기 연결을 한 시트에서 엽니다.</sub>
     </td>
   </tr>
 </table>
@@ -172,6 +170,7 @@ shasum -a 256 -c AgentFlow-0.7.11-apple-silicon.dmg.sha256
 
 ```sh
 shasum -a 256 AgentFlow-0.7.11-apple-silicon.dmg
+# 88b9148c7accb7953c7d6ab150b24520a2aa1754622d02aca79efc17007d6b53  AgentFlow-0.7.11-apple-silicon.dmg
 ```
 
 업데이트할 때는 새 DMG의 `AgentFlow.app`으로 `응용 프로그램` 폴더의 앱을 덮어쓰면 됩니다. 로컬 데이터와 설정(`~/.agentflow-desk`)은 그대로 유지됩니다.
