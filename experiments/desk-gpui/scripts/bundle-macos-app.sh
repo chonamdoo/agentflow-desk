@@ -298,4 +298,30 @@ HELPER_PLIST
   fi
 fi
 
-echo "Built unsigned local bundle: $APP_DIR"
+xattr -cr "$APP_DIR" 2>/dev/null || true
+
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+sign_target() {
+  target_path="$1"
+  if [ "$CODESIGN_IDENTITY" = "-" ]; then
+    codesign --force --sign - "$target_path"
+  else
+    codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$target_path"
+  fi
+}
+
+if command -v codesign >/dev/null 2>&1; then
+  for bundled_bin in "$RESOURCES_DIR/bin/"*; do
+    if [ -f "$bundled_bin" ] && [ ! -L "$bundled_bin" ]; then
+      sign_target "$bundled_bin"
+    fi
+  done
+  if [ -d "$CONTENTS_DIR/Helpers/AgentFlowComputerUse.app" ]; then
+    sign_target "$CONTENTS_DIR/Helpers/AgentFlowComputerUse.app"
+  fi
+  sign_target "$APP_DIR"
+  codesign --verify --deep --strict --verbose=2 "$APP_DIR"
+  echo "Built and signed bundle ($CODESIGN_IDENTITY): $APP_DIR"
+else
+  echo "Built unsigned local bundle: $APP_DIR"
+fi
