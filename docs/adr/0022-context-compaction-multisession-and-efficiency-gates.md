@@ -198,3 +198,31 @@
    - `sh tools/check-adr-ci.sh`: 종료 코드 `0`.
    - `ADR-0008` 외부 제품명 흔적 검사: 변경 diff 및 본 ADR 전체에서 금지 제품명 매칭 **0건**.
    - `ADR-0002 §2.3` 삭제 가능성 점검: 각 Class B 하네스(`R3-6(a)`, `R3-4`, `Session Work-Item Ledger` 컴팩션 재주입, `R2-1 단계 0` 임시 `501` 스텁)가 단일 응집 경계에 격리되어 본 ADR에 명시된 Unship 트리거 도달 시 코어 상태 기계 수정 없이 제거 가능함을 확인.
+
+---
+
+## 5. 대규모 코드베이스 운영 모범 사례 대조 및 하네스 경계 정책 (Anthropic 2026-05-14 기준)
+
+- **비교 원전**: Anthropic, *How Claude Code works in large codebases: best practices and where to start* (`2026-05-14`)
+- **실측 전제 (`main@3624cb49a` 감사 + `claude-opus-5-5` 65턴 읽기 전용 교차 검토)**: 로컬 프로바이더 CLI 3종 실측(`claude 2.1.336`, `codex-cli 0.173.0`, `agy 1.5.23`)과 오프라인 바이트 실측(유료 호출 0회)을 대조해, 원전의 **7개 확장 계층**(`CLAUDE.md` 계층화·Hooks·Skills·Plugins·MCP·LSP·Subagents)과 **3대 패턴**(컨텍스트 스코핑 · 모델 진화별 하네스 적극 정리 · DRI/거버넌스)을 아래 4범주로 고정한다. 직접 실행 검증하지 못한 CLI 내부 동작(예: Claude `-p` 하위 폴더 가산 로드, `--system-prompt-snapshot=on` 라이브 재개, Codex/Agy `.ignore`·`permissions.deny` 동등성, Agy ACP `~/.gemini/GEMINI.md` 자동 로드, 다수 프로젝트 Orchestrator `turn_context_dedup` 절감량)은 `[미확인]`으로 분리한다.
+
+### 5.1 10축 4분류 경계 확정표
+
+| 분류 | 정책 원칙 | 적용 대상 (근거) |
+|---|---|---|
+| **(a) 이미 일치 · Class A 유지** | 원전 권고 수준을 충족하거나 더 강한 보안·격리 불변식으로 영구 유지 | 10단계 결정론적 CI(`tools/check-adr-ci.sh`, `af-arch-lint`), 3라운드 리뷰 수렴 상한(`REVIEW.md`), Ed25519 서명 불변 스킬 배포(`ADR-0010`), 권한·세션 격리 결속 인자(`providers/mod.rs:898-921`, `ADR-0012`·`ADR-0016`), `Session Work-Item Ledger` 액터 분리(`§1.7`), `AFDESK_B_OFF=1` Class A/B 경계(`ADR-0002 §2.3`) |
+| **(b) CLI 네이티브 · 저장소 설정 위임 (호스트 미구현)** | 프로바이더 CLI 또는 대상 저장소가 담당할 영역을 Desk 호스트가 중복 구현하지 않음 | 하위 디렉터리 `CLAUDE.md`/`AGENTS.md` 계층 탐색, 런타임 훅 실행기, 범용 독자 플러그인 마켓플레이스, 다국어 LSP 데몬 내장(`ADR-0014 §1.2`), `.ignore`·`.claude/settings.json` `permissions.deny`·루트 코드베이스 맵, 세션 내부 탐색 서브에이전트, 다인 엔터프라이즈 정책 게이트웨이 |
+| **(c) 채택·즉시 반영 (`dd4b7fbbf`, `0519dae3a` 및 R1 보강)** | 오프라인 실측으로 입증된 이중 주입·예산 불일치·루트 오염·UI 정직성·은퇴 하네스를 즉시 해소 | ① `ADR-0015 §2.2` PR-5 완수(Claude 정적 `StaticSystemPrompt` 유지 + system 층 중복 auto-skills 제거, `prompt_dispatched` 후 영수증 기록, `compact_boundary_seen`/`/compact` 시 영수증 reset 및 `channel: "user_message"` 구형 호환)<br>② Desk 프롬프트 24 KiB 선택·포맷 예산 정합(`agent_instructions.rs`, `af-skill-bundle` 64 KiB `verify.rs` 보존) 및 본문 절단 시 `truncated_by_budget = true` 정직 보고<br>③ 스킬 스캔 루트(`skill_scan_dir`)와 프로젝트 지침 루트(`instructions_dir`) 분리(Claude·Codex·AGY 3종 공통, 심볼릭·경계 이탈 차단)<br>④ `에이전트 구성` UI 정직성 배너(`MCP 서버` 보안 격리 안내 + `/sync-cli` 기본 프로필 중복 안내, SSOT·5해상도 실측)<br>⑤ 은퇴 확정 `LegacySubagentHarness::Gemini` Unship(`bot_chat_runner.rs`, 활성 `Cursor`·1급 `SupportedProvider::Agy` 유지) |
+| **(d) 보류 및 3~6개월 주기 Unship 재평가** | 원전 패턴 2(모델·CLI 진화에 맞춘 설정 리뷰) 및 `ADR-0002 §2.3`에 따라 측정 근거로 축소·삭제 또는 소유자 게이트로 관리 | ① 호스트 24 KiB 선제 스킬 덤프·75개 정적 `AFFINITIES` 축소(`auto_resolve.rs`)<br>② 기본 프로필 중복 유발 `/sync-cli` 쓰기 경로(`agent_instructions.rs`, `ADR-0012 §1 결정 3항` 개정 필요)<br>③ `turn_context_dedup`(PM 턴당 `20 B` 실측, 다수 프로젝트 Orchestrator 실측 후 판정) 및 `auto_mode_fallback`(3~6개월 뒤 Unship 평가)<br>④ GPUI/워크트리 하위 `cwd`(`StartSessionRequest` 상대 `subdir`) 확장(보류)<br>⑤ 외부 MCP 허용목록 패스스루(`ADR-0010`·`ADR-0016`·`session_runner.rs` 부정 시험 개정 및 소유자 사전 승인 필수) |
+
+### 5.2 오프라인 바이트 실측 근거 (유료 LLM 0회)
+
+- **모노레포 루트 스캔 오염**: 본 저장소 루트 스캔 시 **12개 스택**이 동시 감지되어 순수 Rust(`server-rs/`) 작업에도 Android 스킬 2종(`원본 6,279 B / 포맷 6,377 B`, 출력 `23,949 B`의 **26.6%**)이 주입되고 Rust 스킬(`codebase-design`, `backend-api-contract`)이 밀려났다. `skill_scan_dir`를 하위 `cwd`(`server-rs/`)로 분리한 라이브 E2E에서는 Claude·Codex·AGY 3종 모두 `Detected stacks: rust` 단일 감지, Android 스킬 **0건**으로 해소됐다.
+- **이중 예산 불일치**: 기존 `auto_resolve`(64 KiB)와 포맷터(24 KiB) 불일치로 6개 중 3개 스킬 본문이 절단(`code-generation-discipline` `16,250 B → 4,145 B`, 74.5% 손실)되면서도 `truncated_by_budget = false`로 보고됐다. `af-skill-bundle` 64 KiB(`verify.rs` `CHECK_NO_LINT_SUPPRESSION` 보호)는 유지하되 Desk 프롬프트 경로만 24 KiB로 일치시키고 본문 절단 시 `truncated_by_budget = true`를 반환하도록 고정했다.
+- **Claude `T3` 리뷰 전환 이중 주입**: `ADR-0015 §2.2.1` 미이행 상태에서 `T3` 호스트 주입이 `49,899 B`(기본 지침) ~ `55,234 B`(6,047 B 지침)였으나, PR-5 반영 후 라이브 E2E에서 정적 `--append-system-prompt`는 T1~T3 `831 B` 동일 SHA-256을 유지하고 유저 단일 채널(`T1 18,585 B → T2 217 B 리마인더 → T3 20,900 B`)로 절감됐으며 spawn 실패 턴의 허위 영수증은 3프로바이더 모두 **0건**으로 확인됐다.
+- **기본 프로필 `/sync-cli` 중복**: 격리 프로필(`CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`AGY_HOME`)을 쓰지 않는 기본 프로필 계정에서만 `$HOME` CLI 파일과 호스트 `INSTRUCTIONS.md`가 100% 중복되므로, 새 Class B 해시 분기를 늘리는 대신 UI 안내로 정직하게 고지한다.
+
+### 5.3 주기적 하네스 정리 규율 (원전 패턴 2 ↔ `ADR-0002 §2.3`)
+
+1. **정기 리뷰 주기**: 메이저 프로바이더 모델·CLI 출시 시 또는 최소 **3~6개월 주기**로 `ADR-0002`/`ADR-0022`에 등록된 모든 Class B 하네스(`auto_mode_fallback`, `turn_context_dedup`, `work_items` 컴팩션 재주입, 선제 스킬 덤프 정책)의 실측 발동률과 절감 바이트를 재평가한다.
+2. **삭제 우선 원칙**: 업스트림 CLI·모델이 네이티브로 해결해 실익이 없거나 신모델 성능을 제약하는 규칙·하네스는 유지하지 않고 단일 diff로 삭제(Unship)하며, Class A 불변식(권한·격리·예산·증거 기반 원장·결정론적 CI)만 영구 코어로 남긴다.
