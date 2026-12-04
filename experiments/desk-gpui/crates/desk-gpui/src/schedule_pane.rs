@@ -517,7 +517,7 @@ impl SchedulePane {
         cx.notify();
     }
 
-    fn set_view_mode(&mut self, mode: ScheduleViewMode, cx: &mut Context<Self>) {
+    pub(crate) fn set_view_mode(&mut self, mode: ScheduleViewMode, cx: &mut Context<Self>) {
         if self.view_mode != mode {
             self.view_mode = mode;
             self.reload_current_range(cx);
@@ -990,6 +990,7 @@ impl SchedulePane {
                                 .child(
                                     div()
                                         .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .px(px(5.0))
                                         .py(px(1.0))
                                         .rounded(px(radius::PILL))
@@ -1489,6 +1490,8 @@ impl SchedulePane {
                             .justify_between()
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px(px(5.0))
                                     .py(px(1.0))
                                     .rounded(px(radius::PILL))

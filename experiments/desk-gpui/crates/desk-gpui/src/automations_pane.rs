@@ -20,7 +20,7 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
     primary_action_style, radius, status_pill, type_scale,
 };
-use crate::ui_components::render_block_scroll_viewport;
+use crate::ui_components::render_centered_block_scroll_viewport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AutomationsTab {
@@ -244,7 +244,7 @@ pub struct AutomationsPane {
     client: Option<DeskClient>,
     active_project_id: Option<String>,
     active_project_name: Option<String>,
-    active_tab: AutomationsTab,
+    pub(crate) active_tab: AutomationsTab,
     trigger_filter: TriggerKindFilter,
     run_filter: RunStatusFilter,
     automations: Vec<AutomationRecord>,
@@ -2184,8 +2184,6 @@ impl Render for AutomationsPane {
         let padded_body = div()
             .w_full()
             .max_w(px(960.0))
-            .mx_auto()
-            .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -2242,9 +2240,12 @@ impl Render for AutomationsPane {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(render_block_scroll_viewport(
+                .child(render_centered_block_scroll_viewport(
                     "automations-main-scroll",
                     &self.main_scroll,
+                    16.0,
+                    16.0,
+                    16.0,
                     padded_body,
                 )),
         )

@@ -1325,6 +1325,7 @@ impl ChannelsOpsView {
             scope_chips = scope_chips.child(
                 div()
                     .id(("pair-scope", ix))
+                    .flex_shrink_0()
                     .px(px(9.0))
                     .py(px(4.0))
                     .rounded(px(radius::PILL))
@@ -2484,9 +2485,9 @@ impl ChannelsOpsView {
     ) -> gpui::Div {
         let mut col = div()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .items_center()
             .gap(px(14.0));
 
         if let Some(err) = self.error_message.as_deref() {

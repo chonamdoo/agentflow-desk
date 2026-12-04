@@ -594,6 +594,7 @@ pub fn render_bot_call_row(
                 row = row.child(
                     div()
                         .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(6.0))
                         .py(px(1.5))
                         .rounded(px(radius::PILL))
@@ -997,6 +998,7 @@ pub fn render_user_message_with_mentions_observed(
                     line_row = line_row.child(
                         div()
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .px(px(7.0))
                             .py(px(1.0))
                             .rounded(px(radius::PILL))
@@ -1051,6 +1053,7 @@ pub fn render_modal_scrim(palette: &'static ThemePalette, child: impl IntoElemen
 
 pub fn render_composer_hint_chip(palette: &'static ThemePalette, label: &'static str) -> Div {
     div()
+        .flex_shrink_0()
         .px(px(space::S2U))
         .py(px(3.0))
         .rounded(px(radius::SM))

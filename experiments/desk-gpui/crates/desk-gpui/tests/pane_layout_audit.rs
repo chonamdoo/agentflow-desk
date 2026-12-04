@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_imports)]
 
+#[path = "../src/agent_config_pane.rs"]
+mod agent_config_pane;
+#[path = "../src/automations_pane.rs"]
+mod automations_pane;
 #[path = "../src/banners.rs"]
 mod banners;
 #[path = "../src/bot_avatars.rs"]
@@ -17,8 +21,12 @@ mod composer;
 mod connections_pane;
 #[path = "../src/diff_pane.rs"]
 mod diff_pane;
+#[path = "../src/factory_incidents_pane.rs"]
+mod factory_incidents_pane;
 #[path = "../src/genui_view.rs"]
 mod genui_view;
+#[path = "../src/health_studio.rs"]
+mod health_studio;
 #[path = "../src/icons.rs"]
 mod icons;
 #[path = "../src/ime.rs"]
@@ -29,6 +37,8 @@ mod inbox_pane;
 mod mcp_marketplace_pane;
 #[path = "../src/media_preview.rs"]
 mod media_preview;
+#[path = "../src/mobile_pairing_view.rs"]
+mod mobile_pairing_view;
 #[path = "../src/model_picker.rs"]
 mod model_picker;
 #[path = "../src/provider_accounts_view.rs"]
@@ -42,6 +52,8 @@ mod features {
 }
 #[path = "../src/remote_attach.rs"]
 mod remote_attach;
+#[path = "../src/reports_pane.rs"]
+mod reports_pane;
 #[path = "../src/schedule_pane.rs"]
 mod schedule_pane;
 #[path = "../src/selectable_text.rs"]
@@ -50,6 +62,10 @@ mod selectable_text;
 mod send_recovery_layout;
 #[path = "../src/settings_pane.rs"]
 mod settings_pane;
+#[path = "../src/setup_view.rs"]
+mod setup_view;
+#[path = "../src/studios_think_pane.rs"]
+mod studios_think_pane;
 #[path = "../src/surface_state.rs"]
 mod surface_state;
 #[path = "../src/task_pane.rs"]
@@ -158,25 +174,41 @@ use gpui::{
 };
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
+use crate::agent_config_pane::{
+    AgentConfigLayoutProbe, AgentConfigPane, AgentConfigProjectRef, AgentConfigSessionRef,
+    AgentConfigSnapshotData, AgentConfigTab,
+};
+use crate::automations_pane::{AutomationsPane, AutomationsPaneCallbacks, AutomationsTab};
 use crate::banners::render_abort_request_banner;
 use crate::bot_avatars::resolve_bot_avatar;
 use crate::bots_pane::{BotListItemView, BotsPane, BotsPaneCallbacks};
+use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks, ConnectionsTab};
 use crate::diff_pane::{DiffPane, DiffPaneCallbacks, DiffScopeChoice, InspectorTab};
+use crate::factory_incidents_pane::{FactoryIncidentsPane, FactoryIncidentsTab};
 use crate::features::qa::browser_backend::BrowserUpdate;
 use crate::features::qa::browser_panel::DiagnosticsTab;
 use crate::features::qa::pane::{QaPane, QaPaneCallbacks};
+use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_marketplace_pane::{McpMarketplaceCallbacks, McpMarketplacePane};
 use crate::media_preview::{
     ChatImageRef, IMAGE_PREVIEW_PANE_WIDTH_PX, ImagePreviewGallery, ImagePreviewPanelCallbacks,
     render_image_preview_panel_observed,
 };
+use crate::mobile_pairing_view::{MobilePairingCallbacks, MobilePairingView};
 use crate::model_picker::{PickerModelOption, PickerProvider};
 use crate::provider_accounts_view::{
     ProviderAccountsViewState, render_provider_accounts_settings_observed,
 };
-use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks};
+use crate::reports_pane::{
+    ReportChartMetric, ReportProjectOption, ReportRangePreset, ReportsRenderSnapshot,
+    render_reports_surface,
+};
+use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks, ScheduleViewMode};
 use crate::settings_pane::{SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab};
+use crate::setup_view::{SetupViewState, render_setup_body_observed};
+use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane, StudiosThinkTab};
+use crate::workbench_git_pane::{WorkbenchGitCallbacks, WorkbenchGitPane, WorkbenchSectionTab};
 use crate::surface_state::{PinnedAbortEntry, RequestBanner};
 use crate::task_pane::{
     BotSidebarItem, RoomSidebarItem, SidebarCallbacks, TaskListPane, TaskSessionItem,
@@ -220,6 +252,46 @@ fn check_no_vertical_crush(label: &str, b: Bounds<Pixels>, failures: &mut Vec<St
         failures.push(format!(
             "{label}: vertical text crush detected w={w:.1} (<28.0) h={h:.1} (>44.0)"
         ));
+    }
+}
+
+fn check_chip_or_pill_not_crushed(label: &str, b: Bounds<Pixels>, failures: &mut Vec<String>) {
+    let w = px_f(b.size.width);
+    let h = px_f(b.size.height);
+    if w <= 0.0 || h <= 0.0 {
+        failures.push(format!("{label}: zero-size chip/pill ({w:.1}x{h:.1})"));
+        return;
+    }
+    if (w < 48.0 && h > 40.0) || (h > 44.0 && h > w * 1.15) {
+        failures.push(format!(
+            "{label}: vertical noodle crush detected w={w:.1} h={h:.1}"
+        ));
+    }
+}
+
+fn check_siblings_no_overlap(
+    scope: &str,
+    items: &[(String, Bounds<Pixels>)],
+    failures: &mut Vec<String>,
+) {
+    for i in 0..items.len() {
+        for j in (i + 1)..items.len() {
+            if rects_overlap(items[i].1, items[j].1) {
+                failures.push(format!(
+                    "{scope}: overlap between {} ({:.1},{:.1} {:.1}x{:.1}) and {} ({:.1},{:.1} {:.1}x{:.1})",
+                    items[i].0,
+                    px_f(items[i].1.origin.x),
+                    px_f(items[i].1.origin.y),
+                    px_f(items[i].1.size.width),
+                    px_f(items[i].1.size.height),
+                    items[j].0,
+                    px_f(items[j].1.origin.x),
+                    px_f(items[j].1.origin.y),
+                    px_f(items[j].1.size.width),
+                    px_f(items[j].1.size.height),
+                ));
+            }
+        }
     }
 }
 
@@ -2332,34 +2404,60 @@ fn measure_schedule_pane(
         pane
     });
 
-    let outer = prepaint_entity_in_window(schedule_pane, pane_w, pane_h, window, cx);
-    let map = probe.lock().expect("probe").clone();
-    let cal_col = map
-        .get("schedule-calendar-col")
-        .copied()
-        .unwrap_or_default();
-    let up_col = map
-        .get("schedule-upcoming-sidebar")
-        .copied()
-        .unwrap_or_default();
-    let week_col0 = map.get("schedule-week-col-0").copied().unwrap_or_default();
-
-    println!(
-        "[schedule_pane] {win_w}x{win_h} ({theme:?}): pane={:.1}x{:.1} cal_col={:.1}x{:.1} up_col={:.1}x{:.1} week_col0_w={:.1}",
-        px_f(outer.size.width),
-        px_f(outer.size.height),
-        px_f(cal_col.size.width),
-        px_f(cal_col.size.height),
-        px_f(up_col.size.width),
-        px_f(up_col.size.height),
-        px_f(week_col0.size.width),
-    );
-
-    if px_f(week_col0.size.width) < 60.0 {
-        failures.push(format!(
-            "schedule_pane {win_w}x{win_h}: week column starved to {:.1}px (< 60px)",
-            px_f(week_col0.size.width)
-        ));
+    for mode in [ScheduleViewMode::Day, ScheduleViewMode::Week, ScheduleViewMode::Month] {
+        schedule_pane.update(cx, |p, cx| {
+            p.set_view_mode(mode, cx);
+        });
+        let outer = prepaint_entity_in_window(schedule_pane.clone(), pane_w, pane_h, window, cx);
+        let map = probe.lock().expect("probe").clone();
+        let cal_col = map
+            .get("schedule-calendar-col")
+            .copied()
+            .unwrap_or_default();
+        let up_col = map
+            .get("schedule-upcoming-sidebar")
+            .copied()
+            .unwrap_or_default();
+        if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
+            failures.push(format!(
+                "schedule_pane[{mode:?}] {win_w}x{win_h}: outer collapsed to {:.1}x{:.1}",
+                px_f(outer.size.width),
+                px_f(outer.size.height)
+            ));
+        }
+        if px_f(cal_col.size.width) <= 0.0 || px_f(cal_col.size.height) <= 0.0 {
+            failures.push(format!(
+                "schedule_pane[{mode:?}] {win_w}x{win_h}: calendar col zero-sized ({:.1}x{:.1})",
+                px_f(cal_col.size.width),
+                px_f(cal_col.size.height)
+            ));
+        }
+        if px_f(up_col.size.width) <= 0.0 || px_f(up_col.size.height) <= 0.0 {
+            failures.push(format!(
+                "schedule_pane[{mode:?}] {win_w}x{win_h}: upcoming sidebar zero-sized ({:.1}x{:.1})",
+                px_f(up_col.size.width),
+                px_f(up_col.size.height)
+            ));
+        }
+        if mode == ScheduleViewMode::Week {
+            let week_col0 = map.get("schedule-week-col-0").copied().unwrap_or_default();
+            println!(
+                "[schedule_pane] {win_w}x{win_h} ({theme:?}): pane={:.1}x{:.1} cal_col={:.1}x{:.1} up_col={:.1}x{:.1} week_col0_w={:.1}",
+                px_f(outer.size.width),
+                px_f(outer.size.height),
+                px_f(cal_col.size.width),
+                px_f(cal_col.size.height),
+                px_f(up_col.size.width),
+                px_f(up_col.size.height),
+                px_f(week_col0.size.width),
+            );
+            if px_f(week_col0.size.width) < 60.0 {
+                failures.push(format!(
+                    "schedule_pane {win_w}x{win_h}: week column starved to {:.1}px (< 60px)",
+                    px_f(week_col0.size.width)
+                ));
+            }
+        }
     }
 }
 
@@ -3039,6 +3137,1161 @@ fn measure_settings_computer_control(
     }
 }
 
+fn measure_agent_config_pane(
+    window: &mut Window,
+    cx: &mut App,
+    win_w: f32,
+    win_h: f32,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    use desk_protocol::{
+        AgentConfigFileContent, AgentConfigFileDescriptor, AgentHookItem, AgentMcpServerItem,
+        AgentSkillItem, LoadedSessionAgentConfig,
+    };
+    let pane_w = win_w - SIDEBAR_W;
+    let pane_h = win_h - CHROME_H;
+
+    let pane = cx.new(|cx| {
+        let mut p = AgentConfigPane::new(cx);
+        p.theme_mode = theme;
+        p.set_on_back_to_settings(Arc::new(|_, _| {}));
+        p.sync_workspace_context(
+            vec![
+                AgentConfigProjectRef {
+                    id: "proj-1".to_string(),
+                    name: "agentflow-desk".to_string(),
+                },
+                AgentConfigProjectRef {
+                    id: "proj-2".to_string(),
+                    name: "agentflow-core".to_string(),
+                },
+            ],
+            vec![
+                AgentConfigSessionRef {
+                    id: "sess-aabb0cd4cc".to_string(),
+                    title: "하잉".to_string(),
+                    provider: "claude".to_string(),
+                },
+                AgentConfigSessionRef {
+                    id: "sess-ddeeff1122".to_string(),
+                    title: "하잉".to_string(),
+                    provider: "claude".to_string(),
+                },
+                AgentConfigSessionRef {
+                    id: "sess-3344556677".to_string(),
+                    title: "레이아웃 실측 점검 세션".to_string(),
+                    provider: "codex".to_string(),
+                },
+            ],
+            None,
+            cx,
+        );
+        p.set_snapshot_data(
+            AgentConfigSnapshotData {
+                files: vec![
+                    AgentConfigFileDescriptor {
+                        root: "agentflow".to_string(),
+                        path: "INSTRUCTIONS.md".to_string(),
+                        exists: true,
+                        role: Some("primary".to_string()),
+                        provider: Some("all".to_string()),
+                        scope: Some("user".to_string()),
+                        kind: Some("instructions".to_string()),
+                        name: Some("INSTRUCTIONS.md".to_string()),
+                        ..Default::default()
+                    },
+                    AgentConfigFileDescriptor {
+                        root: "claude".to_string(),
+                        path: "CLAUDE.md".to_string(),
+                        exists: true,
+                        role: Some("legacy".to_string()),
+                        provider: Some("claude".to_string()),
+                        scope: Some("user".to_string()),
+                        kind: Some("memory".to_string()),
+                        name: Some("CLAUDE.md".to_string()),
+                        ..Default::default()
+                    },
+                    AgentConfigFileDescriptor {
+                        root: "codex".to_string(),
+                        path: "AGENTS.md".to_string(),
+                        exists: true,
+                        role: Some("legacy".to_string()),
+                        provider: Some("codex".to_string()),
+                        scope: Some("user".to_string()),
+                        kind: Some("memory".to_string()),
+                        name: Some("AGENTS.md".to_string()),
+                        ..Default::default()
+                    },
+                ],
+                loaded_file: Some(AgentConfigFileContent {
+                    root: "agentflow".to_string(),
+                    path: "INSTRUCTIONS.md".to_string(),
+                    exists: true,
+                    content: "# 공통 지침\n\n- 긴 규칙 설명 텍스트가 에디터 우측에서 잘리거나 가로 스크롤이 망가지지 않는지 확인합니다: agent_config_layout_audit_long_line_verification_0123456789\n- 두 번째 규칙\n- 세 번째 규칙".to_string(),
+                    sha256: "abc12345".to_string(),
+                    ..Default::default()
+                }),
+                mcp_servers: vec![
+                    AgentMcpServerItem {
+                        name: "filesystem-local".to_string(),
+                        provider: "claude".to_string(),
+                        scope: "user".to_string(),
+                        transport: "stdio".to_string(),
+                        command: "npx".to_string(),
+                        args: vec![
+                            "-y".to_string(),
+                            "@modelcontextprotocol/server-filesystem".to_string(),
+                            "/tmp".to_string(),
+                        ],
+                        url: String::new(),
+                        enabled: true,
+                        file: ".mcp.json".to_string(),
+                        raw: serde_json::json!({}),
+                    },
+                    AgentMcpServerItem {
+                        name: "docs-remote".to_string(),
+                        provider: "codex".to_string(),
+                        scope: "project".to_string(),
+                        transport: "http".to_string(),
+                        command: String::new(),
+                        args: Vec::new(),
+                        url: "https://mcp.localhost/docs/sse".to_string(),
+                        enabled: false,
+                        file: "agent-config-mcp.json".to_string(),
+                        raw: serde_json::json!({}),
+                    },
+                ],
+                hooks: vec![AgentHookItem {
+                    provider: "claude".to_string(),
+                    scope: "project".to_string(),
+                    event: "PreToolUse".to_string(),
+                    matcher: Some("Bash|Edit|Write".to_string()),
+                    command: Some("sh tools/lint-diff.sh --staged".to_string()),
+                    file: Some(".claude/settings.json".to_string()),
+                    enabled: Some(true),
+                }],
+                skills: vec![AgentSkillItem {
+                    name: "write-for-work".to_string(),
+                    provider: "claude".to_string(),
+                    enabled: Some(true),
+                    visibility: Some("켜짐".to_string()),
+                    path: Some("skills/write-for-work/SKILL.md".to_string()),
+                }],
+                loaded_session: Some(LoadedSessionAgentConfig {
+                    session_id: "sess-aabb0cd4cc".to_string(),
+                    provider: "claude".to_string(),
+                    mcp_servers: serde_json::json!([
+                        {
+                            "name": "filesystem-local",
+                            "transport": "stdio",
+                            "command": "npx",
+                            "args": ["-y", "@modelcontextprotocol/server-filesystem"],
+                            "enabled": true
+                        }
+                    ]),
+                    files: vec![
+                        serde_json::json!({
+                            "root": "agentflow",
+                            "path": "INSTRUCTIONS.md",
+                            "role": "primary",
+                            "scope": "user",
+                            "provider": "all",
+                            "exists": true
+                        }),
+                        serde_json::json!({
+                            "root": "claude",
+                            "path": "CLAUDE.md",
+                            "role": "legacy",
+                            "scope": "user",
+                            "provider": "claude",
+                            "exists": true
+                        }),
+                    ],
+                    hooks: vec![serde_json::json!({
+                        "event": "PreToolUse",
+                        "matcher": "Bash|Edit",
+                        "provider": "claude",
+                        "scope": "project",
+                        "command": "sh tools/lint-diff.sh --staged",
+                        "enabled": true
+                    })],
+                    skills: vec![serde_json::json!({
+                        "name": "write-for-work",
+                        "provider": "claude",
+                        "visibility": "켜짐",
+                        "scope": "project",
+                        "path": "skills/write-for-work/SKILL.md",
+                        "enabled": true
+                    })],
+                }),
+            },
+            cx,
+        );
+        p
+    });
+
+    for tab in AgentConfigTab::ALL {
+        let probe: AgentConfigLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+        pane.update(cx, |p, cx| {
+            p.theme_mode = theme;
+            p.active_tab = tab;
+            p.layout_probe = Some(Rc::clone(&probe));
+            cx.notify();
+        });
+
+        let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+        let outer_cap = Rc::clone(&outer_slot);
+        window.resize(size(px(win_w), px(win_h)));
+        for _ in 0..2 {
+            probe.borrow_mut().clear();
+            let cap = Rc::clone(&outer_cap);
+            let main_mount = div()
+                .w(px(pane_w))
+                .h(px(pane_h))
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .on_children_prepainted(move |children, _, _| {
+                            if let Some(first) = children.first().copied() {
+                                *cap.borrow_mut() = Some(first);
+                            }
+                        })
+                        .child(pane.clone()),
+                );
+            prepaint_sized(main_mount.into_any_element(), pane_w, pane_h, window, cx);
+        }
+
+        let outer = outer_slot.borrow().unwrap_or_default();
+        let probed = probe.borrow().clone();
+        pane.update(cx, |p, _| {
+            p.layout_probe = None;
+        });
+
+        let scope = format!("agent_config[{tab:?}] {win_w}x{win_h} ({theme:?})");
+        let find_tag = |name: &str| {
+            probed
+                .iter()
+                .find(|(t, _)| t == name)
+                .map(|(_, b)| *b)
+        };
+        let hdr_root = find_tag("body-root[0]").unwrap_or_default();
+        let tab_root = find_tag("body-root[1]").unwrap_or_default();
+        let body_tab = find_tag("body-root[2]").unwrap_or_default();
+        let hdr_title = find_tag("body-header[0]").unwrap_or_default();
+        let hdr_actions = find_tag("body-header[1]").unwrap_or_default();
+        let scope_chip = find_tag("body-header-actions[1]").unwrap_or_default();
+        println!(
+            "[{scope}] outer=({:.1}x{:.1}) hdr_box=({:.1}x{:.1} b={:.1}) hdr_title_b={:.1} hdr_acts_b={:.1} scope=({:.1}x{:.1}) tabs_y={:.1} tab_body_y={:.1}",
+            px_f(outer.size.width),
+            px_f(outer.size.height),
+            px_f(hdr_root.size.width),
+            px_f(hdr_root.size.height),
+            bottom_of(hdr_root),
+            bottom_of(hdr_title),
+            bottom_of(hdr_actions),
+            px_f(scope_chip.size.width),
+            px_f(scope_chip.size.height),
+            px_f(tab_root.origin.y),
+            px_f(body_tab.origin.y),
+        );
+        if bottom_of(hdr_title) > px_f(tab_root.origin.y) + EPS
+            || bottom_of(hdr_actions) > px_f(tab_root.origin.y) + EPS
+        {
+            failures.push(format!(
+                "{scope}: header content overflows into tab_strip (title_b={:.1}, acts_b={:.1} > tabs_top={:.1})",
+                bottom_of(hdr_title),
+                bottom_of(hdr_actions),
+                px_f(tab_root.origin.y)
+            ));
+        }
+        if bottom_of(tab_root) > px_f(body_tab.origin.y) + EPS {
+            failures.push(format!(
+                "{scope}: tab_strip bottom {:.1} overlaps tab_body top {:.1}",
+                bottom_of(tab_root),
+                px_f(body_tab.origin.y)
+            ));
+        }
+        if tab == AgentConfigTab::Loaded {
+            let p0 = find_tag("loaded-pills[0]").unwrap_or_default();
+            let s1 = find_tag("loaded-summary-hdr[1]").unwrap_or_default();
+            let s2 = find_tag("loaded-summary-hdr[2]").unwrap_or_default();
+            let m0 = find_tag("loaded-mcp-hdr[0]").unwrap_or_default();
+            println!(
+                "  [{scope} chips] pill0=({:.1}x{:.1}) provider=({:.1}x{:.1}) counts=({:.1}x{:.1}) mcp0=({:.1}x{:.1})",
+                px_f(p0.size.width),
+                px_f(p0.size.height),
+                px_f(s1.size.width),
+                px_f(s1.size.height),
+                px_f(s2.size.width),
+                px_f(s2.size.height),
+                px_f(m0.size.width),
+                px_f(m0.size.height),
+            );
+        }
+
+        if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
+            failures.push(format!(
+                "{scope}: outer pane collapsed to {:.1}x{:.1} (expected {pane_w:.1}x{pane_h:.1})",
+                px_f(outer.size.width),
+                px_f(outer.size.height)
+            ));
+        }
+
+        let mut grouped: BTreeMap<String, Vec<(String, Bounds<Pixels>)>> = BTreeMap::new();
+        for (tag, b) in &probed {
+            let w = px_f(b.size.width);
+            let h = px_f(b.size.height);
+            if w <= 0.0 || h <= 0.0 {
+                failures.push(format!("{scope}: zero-size {tag} ({w:.1}x{h:.1})"));
+            }
+            check_no_vertical_crush(&format!("{scope}:{tag}"), *b, failures);
+            if tag.starts_with("loaded-pills[")
+                || tag.starts_with("loaded-extra-chips[")
+                || tag.starts_with("body-header-actions[")
+                || tag.starts_with("tab-strip[")
+                || tag.starts_with("skills-legend[")
+                || (tag.starts_with("loaded-summary-hdr[") && !tag.ends_with("[0]"))
+                || (tag.starts_with("mcp-card-hdr[") && !tag.ends_with("[0]"))
+                || (tag.starts_with("hooks-card-hdr[") && !tag.ends_with("[0]"))
+                || (tag.starts_with("skills-card-hdr[") && !tag.ends_with("[0]"))
+            {
+                check_chip_or_pill_not_crushed(&format!("{scope}:{tag}"), *b, failures);
+            }
+            if right_of(*b) > right_of(outer) + EPS || px_f(b.origin.x) < px_f(outer.origin.x) - EPS
+            {
+                failures.push(format!(
+                    "{scope}: {tag} horizontal overflow [{:.1}..{:.1}] outside [{:.1}..{:.1}]",
+                    px_f(b.origin.x),
+                    right_of(*b),
+                    px_f(outer.origin.x),
+                    right_of(outer)
+                ));
+            }
+            if let Some(prefix) = tag.split('[').next() {
+                grouped
+                    .entry(prefix.to_string())
+                    .or_default()
+                    .push((tag.clone(), *b));
+            }
+        }
+
+        for (group, items) in &grouped {
+            if matches!(
+                group.as_str(),
+                "body-root"
+                    | "body-header"
+                    | "body-header-actions"
+                    | "tab-strip"
+                    | "files-list-col"
+                    | "files-list-hdr"
+                    | "files-split"
+                    | "files-toolbar"
+                    | "files-toolbar-left"
+                    | "files-toolbar-actions"
+                    | "loaded-pills"
+                    | "loaded-summary-hdr"
+            ) {
+                check_siblings_no_overlap(&format!("{scope}:{group}"), items, failures);
+            }
+        }
+    }
+}
+
+fn measure_connections_pane(
+    window: &mut Window,
+    cx: &mut App,
+    win_w: f32,
+    win_h: f32,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    use desk_protocol::{
+        ConnectorGateState, ConnectorTransportMode, ExternalConnectorKind, ExternalConnectorState,
+        ExternalConnectorStatus, McpConnectorSummary, UnifiedConnectorsResponse,
+    };
+
+    let pane_w = win_w - SIDEBAR_W;
+    let pane_h = win_h - CHROME_H;
+
+    let pane = cx.new(|cx| {
+        let mut p = ConnectionsPane::new(
+            cx,
+            ConnectionsPaneCallbacks {
+                on_refresh: Arc::new(|| {}),
+                on_open_wizard: Arc::new(|_| {}),
+                on_open_mobile_pairing: Arc::new(|| {}),
+                on_test_connector: Arc::new(|_| {}),
+                on_sync_connector: Arc::new(|_| {}),
+                on_delete_connector: Arc::new(|_| {}),
+            },
+        );
+        p.theme_mode = theme;
+        p.apply_response(
+            UnifiedConnectorsResponse {
+                connectors: vec![
+                    ExternalConnectorStatus {
+                        id: "conn-slack-1".to_string(),
+                        kind: ExternalConnectorKind::Slack,
+                        label: "엔지니어링 알림 워크스페이스 슬랙 채널".to_string(),
+                        transport_mode: ConnectorTransportMode::Socket,
+                        state: ExternalConnectorState::Connected,
+                        has_credentials: true,
+                        credential_fingerprint: Some("abcd1234".to_string()),
+                        account_label: Some("workspace-ops".to_string()),
+                        scopes: vec!["chat:write".to_string()],
+                        allowlist: Default::default(),
+                        bound_bot_count: 1,
+                        last_inbound_at: None,
+                        last_outbound_at: None,
+                        last_error: None,
+                        updated_at: String::new(),
+                    },
+                    ExternalConnectorStatus {
+                        id: "conn-gmail-1".to_string(),
+                        kind: ExternalConnectorKind::Gmail,
+                        label: "팀 리포트 발송용 Gmail 계정".to_string(),
+                        transport_mode: ConnectorTransportMode::Socket,
+                        state: ExternalConnectorState::Error,
+                        has_credentials: false,
+                        credential_fingerprint: None,
+                        account_label: Some("ops@example.com".to_string()),
+                        scopes: Vec::new(),
+                        allowlist: Default::default(),
+                        bound_bot_count: 0,
+                        last_inbound_at: None,
+                        last_outbound_at: None,
+                        last_error: Some("토큰 만료로 재연결이 필요합니다.".to_string()),
+                        updated_at: String::new(),
+                    },
+                ],
+                mcp_connectors: vec![McpConnectorSummary {
+                    bot_id: "bot-deep-drill".to_string(),
+                    connector_id: "github-readonly".to_string(),
+                    has_vault_ref: true,
+                    verified_read_only: true,
+                }],
+                gate: ConnectorGateState::default(),
+                oauth_configured_providers: vec!["gmail".to_string()],
+            },
+            cx,
+        );
+        p
+    });
+
+    for tab in ConnectionsTab::ALL {
+        let probe: AgentConfigLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+        pane.update(cx, |p, cx| {
+            p.theme_mode = theme;
+            p.active_tab = tab;
+            p.layout_probe = Some(Rc::clone(&probe));
+            cx.notify();
+        });
+
+        let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+        window.resize(size(px(win_w), px(win_h)));
+        for _ in 0..2 {
+            probe.borrow_mut().clear();
+            let cap = Rc::clone(&outer_slot);
+            let wrapper = div()
+                .w(px(pane_w))
+                .h(px(pane_h))
+                .on_children_prepainted(move |children, _, _| {
+                    if let Some(first) = children.first().copied() {
+                        *cap.borrow_mut() = Some(first);
+                    }
+                })
+                .child(pane.clone());
+            prepaint_sized(wrapper.into_any_element(), pane_w, pane_h, window, cx);
+        }
+        let outer = outer_slot.borrow().unwrap_or_default();
+        let probed = probe.borrow().clone();
+        pane.update(cx, |p, _| {
+            p.layout_probe = None;
+        });
+
+        let scope = format!("connections[{tab:?}] {win_w}x{win_h} ({theme:?})");
+        let find_conn = |name: &str| probed.iter().find(|(t, _)| t == name).map(|(_, b)| *b);
+        let conn_hdr_box = find_conn("connections-body-root[0]").unwrap_or_default();
+        let conn_tabs_box = find_conn("connections-body-root[1]").unwrap_or_default();
+        let conn_hdr0 = find_conn("connections-header[0]").unwrap_or_default();
+        let conn_hdr1 = find_conn("connections-header[1]").unwrap_or_default();
+        if bottom_of(conn_hdr0) > px_f(conn_tabs_box.origin.y) + EPS
+            || bottom_of(conn_hdr1) > px_f(conn_tabs_box.origin.y) + EPS
+        {
+            failures.push(format!(
+                "{scope}: header content overflows into tabs (hdr0_b={:.1}, hdr1_b={:.1} > tabs_y={:.1}, hdr_box_b={:.1})",
+                bottom_of(conn_hdr0),
+                bottom_of(conn_hdr1),
+                px_f(conn_tabs_box.origin.y),
+                bottom_of(conn_hdr_box),
+            ));
+        }
+        println!(
+            "[{scope}] outer=({:.1}x{:.1}) hdr_box=({:.1}x{:.1} b={:.1}) hdr0_b={:.1} tabs_y={:.1}",
+            px_f(outer.size.width),
+            px_f(outer.size.height),
+            px_f(conn_hdr_box.size.width),
+            px_f(conn_hdr_box.size.height),
+            bottom_of(conn_hdr_box),
+            bottom_of(conn_hdr0),
+            px_f(conn_tabs_box.origin.y),
+        );
+        if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
+            failures.push(format!(
+                "{scope}: outer collapsed to {:.1}x{:.1}",
+                px_f(outer.size.width),
+                px_f(outer.size.height)
+            ));
+        }
+        let mut grouped: BTreeMap<String, Vec<(String, Bounds<Pixels>)>> = BTreeMap::new();
+        for (tag, b) in &probed {
+            let w = px_f(b.size.width);
+            let h = px_f(b.size.height);
+            if w <= 0.0 || h <= 0.0 {
+                failures.push(format!("{scope}: zero-size {tag} ({w:.1}x{h:.1})"));
+            }
+            check_no_vertical_crush(&format!("{scope}:{tag}"), *b, failures);
+            if tag.starts_with("connections-header-actions[")
+                || tag.starts_with("connections-tabs[")
+            {
+                check_chip_or_pill_not_crushed(&format!("{scope}:{tag}"), *b, failures);
+            }
+            if right_of(*b) > right_of(outer) + EPS || px_f(b.origin.x) < px_f(outer.origin.x) - EPS
+            {
+                failures.push(format!(
+                    "{scope}: {tag} overflow [{:.1}..{:.1}] outside [{:.1}..{:.1}]",
+                    px_f(b.origin.x),
+                    right_of(*b),
+                    px_f(outer.origin.x),
+                    right_of(outer)
+                ));
+            }
+            if let Some(prefix) = tag.split('[').next() {
+                grouped
+                    .entry(prefix.to_string())
+                    .or_default()
+                    .push((tag.clone(), *b));
+            }
+        }
+        for (group, items) in &grouped {
+            check_siblings_no_overlap(&format!("{scope}:{group}"), items, failures);
+        }
+    }
+}
+
+fn measure_settings_all_tabs(
+    window: &mut Window,
+    cx: &mut App,
+    win_w: f32,
+    win_h: f32,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    let container_w = (win_w - SIDEBAR_W).max(360.0);
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(cx, factory_stop.clone(), SettingsPaneCallbacks::default());
+        p.theme_mode = theme;
+        p
+    });
+
+    for tab in SettingsTab::ALL {
+        let probe_slot: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+        let root_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+        let root_cap = Rc::clone(&root_slot);
+
+        pane.update(cx, |p, cx| {
+            p.theme_mode = theme;
+            p.active_tab = tab;
+            p.layout_probe = Some(Rc::clone(&probe_slot));
+            cx.notify();
+        });
+
+        let content = pane.update(cx, |p, cx| {
+            p.render_pane_content(ThemePalette::for_mode(theme), true, true, cx)
+        });
+        let measured = div().w_full().max_w(px(760.0)).child(content);
+        let wrapper = div()
+            .w(px(container_w))
+            .px(px(24.0))
+            .py(px(24.0))
+            .flex()
+            .justify_center()
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(first) = children.first().copied() {
+                    *root_cap.borrow_mut() = Some(first);
+                }
+            })
+            .child(measured);
+
+        prepaint_sized(wrapper.into_any_element(), container_w, win_h, window, cx);
+        pane.update(cx, |p, _| {
+            p.layout_probe = None;
+        });
+
+        let root_bounds = root_slot.borrow().unwrap_or_default();
+        let scope = format!("settings[{tab:?}] {win_w}x{win_h} ({theme:?})");
+        if px_f(root_bounds.size.width) <= 0.0 || px_f(root_bounds.size.height) <= 0.0 {
+            failures.push(format!(
+                "{scope}: zero-sized root ({:.1}x{:.1})",
+                px_f(root_bounds.size.width),
+                px_f(root_bounds.size.height)
+            ));
+        }
+        let root_left = px_f(root_bounds.origin.x);
+        let root_right = right_of(root_bounds);
+        for (tag, b) in probe_slot.borrow().iter() {
+            let w = px_f(b.size.width);
+            let h = px_f(b.size.height);
+            if w <= 0.0 || h <= 0.0 {
+                failures.push(format!("{scope}: zero-size {tag} ({w:.1}x{h:.1})"));
+            }
+            check_no_vertical_crush(&format!("{scope}:{tag}"), *b, failures);
+            if px_f(b.origin.x) < root_left - EPS || right_of(*b) > root_right + EPS {
+                failures.push(format!(
+                    "{scope}: {tag} overflow [{:.1}..{:.1}] outside [{root_left:.1}..{root_right:.1}]",
+                    px_f(b.origin.x),
+                    right_of(*b)
+                ));
+            }
+        }
+    }
+}
+
+fn measure_all_secondary_screens(
+    window: &mut Window,
+    cx: &mut App,
+    win_w: f32,
+    win_h: f32,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    use desk_protocol::types::{SessionGitStatusFile, SessionGitStatusResponse};
+    use desk_protocol::{
+        AutomationRecord, AutomationRunRecord, BotHealthEntryDto, BotHealthStatusDto,
+        BotSkillHealthSummaryDto, BotSkillHealthTotalsDto, FactoryItemRecord, FactoryLessonRecord,
+        FactoryLoopRecord, FactoryProjectState, FactoryScorecard, GithubIssueRecord,
+        GithubPrRecord, IncidentRecordEntry, IncidentsStoreResponse, NetworkListeningMode,
+        NetworkStatus, ProjectAutomationSettings, ProviderRegistry, ScorecardParticipantRow,
+        SetupCheck, SetupCheckState, SetupStatusResponse, StudioDeliverableRecord,
+        StudioRecipeRecord, StudioRecord, TailscaleStatus, TokenCountsSummary, UsageBucket,
+        UsageReportResponse,
+    };
+    use serde_json::json;
+
+    let pane_w = win_w - SIDEBAR_W;
+    let pane_h = win_h - CHROME_H;
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt"),
+    );
+
+    let auto_pane = cx.new(|cx| {
+        let mut p = AutomationsPane::new(
+            cx,
+            Arc::clone(&rt),
+            AutomationsPaneCallbacks {
+                on_open_schedule: Arc::new(|| {}),
+                on_open_session: Arc::new(|_| {}),
+            },
+        );
+        p.set_theme(theme, cx);
+        p.seed_fixtures(
+            vec![AutomationRecord {
+                id: "auto-1".to_string(),
+                name: "야간 회귀 점검 및 자동화 파이프라인".to_string(),
+                description: Some("매일 밤 저장소와 테스트를 확인합니다.".to_string()),
+                enabled: true,
+                source: "user".to_string(),
+                template_id: None,
+                trigger: json!({ "type": "cron", "cron": "0 2 * * *" }),
+                action: json!({ "type": "prompt", "prompt": "check" }),
+                target: json!({ "projectId": "p1" }),
+                guards: json!({}),
+                work_key: None,
+                created_by: None,
+                approved_autonomy: None,
+                created_at: "2026-12-01T00:00:00Z".to_string(),
+                updated_at: "2026-12-01T00:00:00Z".to_string(),
+            }],
+            vec![AutomationRunRecord {
+                id: "run-1".to_string(),
+                automation_id: "auto-1".to_string(),
+                project_id: Some("p1".to_string()),
+                status: "queued".to_string(),
+                triggered_by: "manual".to_string(),
+                started_by: json!({}),
+                purpose: "야간 회귀 테스트".to_string(),
+                work_key: "auto-1".to_string(),
+                scope: json!({}),
+                progress: None,
+                skip_reason: None,
+                session_id: Some("sess-1".to_string()),
+                issue_number: None,
+                started_at: "2026-12-01T00:00:00Z".to_string(),
+                finished_at: None,
+                error: None,
+            }],
+            Some(ProjectAutomationSettings {
+                project_id: "p1".to_string(),
+                enabled: true,
+            }),
+        );
+        p
+    });
+    for tab in AutomationsTab::ALL {
+        auto_pane.update(cx, |p, cx| {
+            p.active_tab = tab;
+            cx.notify();
+        });
+        let outer = prepaint_entity_in_window(auto_pane.clone(), pane_w, pane_h, window, cx);
+        if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
+            failures.push(format!(
+                "automations[{tab:?}] {win_w}x{win_h} ({theme:?}): collapsed ({:.1}x{:.1})",
+                px_f(outer.size.width),
+                px_f(outer.size.height)
+            ));
+        }
+    }
+
+    let health_pane = cx.new(|cx| {
+        let mut p = HealthStudioPane::new(
+            theme,
+            HealthStudioCallbacks {
+                on_refresh: Arc::new(|_, _| {}),
+                on_create_repro_plan: Arc::new(|_| {}),
+                on_decide_repro_plan: Arc::new(|_, _| {}),
+            },
+            cx,
+        );
+        let req_gen = p.begin_loading(cx);
+        p.apply_snapshot(
+            req_gen,
+            desk_protocol::HealthStudioSnapshot {
+                health_summary: Some(BotSkillHealthSummaryDto {
+                    schema_version: "bot-skill-health/1".to_string(),
+                    generated_at: "2026-12-04T00:00:00Z".to_string(),
+                    window_days: 7,
+                    bundled_skill_count: 76,
+                    summary: BotSkillHealthTotalsDto {
+                        window_days: 7,
+                        total_bots: 1,
+                        healthy_bots: 1,
+                        degraded_bots: 0,
+                        failing_bots: 0,
+                        idle_bots: 0,
+                        total_pinned_skills: 2,
+                        open_orphaned_messages: 0,
+                        overall_cache_hit_ratio: Some(0.62),
+                    },
+                    bots: vec![BotHealthEntryDto {
+                        bot_id: "bot-1".to_string(),
+                        slug: "deep-drill".to_string(),
+                        display_name: "딥 드릴 전략 리서치 봇".to_string(),
+                        state: "active".to_string(),
+                        pinned_skill_count: 2,
+                        total_assistant_messages: 12,
+                        done_count: 11,
+                        failed_count: 1,
+                        open_count: 0,
+                        success_rate: Some(0.916),
+                        usage_turns: 12,
+                        input_tokens: 15_000,
+                        cache_read_tokens: 30_000,
+                        cache_write_tokens: 0,
+                        cache_hit_ratio: Some(0.62),
+                        estimated_cost_usd: 0.42,
+                        health_status: BotHealthStatusDto::Healthy,
+                    }],
+                    skills: Vec::new(),
+                }),
+                ..Default::default()
+            },
+            cx,
+        );
+        p
+    });
+    let health_outer = prepaint_entity_in_window(health_pane, pane_w, pane_h, window, cx);
+    if px_f(health_outer.size.width) < pane_w - EPS || px_f(health_outer.size.height) < pane_h - EPS
+    {
+        failures.push(format!(
+            "health_studio {win_w}x{win_h} ({theme:?}): collapsed ({:.1}x{:.1})",
+            px_f(health_outer.size.width),
+            px_f(health_outer.size.height)
+        ));
+    }
+
+    let palette = ThemePalette::for_mode(theme);
+    let report = UsageReportResponse {
+        from: "2026-11-20".to_string(),
+        to: "2026-12-04".to_string(),
+        totals: TokenCountsSummary {
+            input_tokens: 120_000,
+            output_tokens: 45_000,
+            cache_read_tokens: 80_000,
+            cache_write_tokens: 10_000,
+            reasoning_tokens: 5_000,
+            total_tokens: 260_000,
+            cost_usd: 8.42,
+            turns: 24,
+        },
+        by_day: vec![UsageBucket {
+            key: "2026-12-04".to_string(),
+            label: "2026-12-04".to_string(),
+            totals: TokenCountsSummary {
+                total_tokens: 260_000,
+                cost_usd: 8.42,
+                turns: 24,
+                ..Default::default()
+            },
+        }],
+        ..Default::default()
+    };
+    let registry = ProviderRegistry::default();
+    let report_projects = vec![ReportProjectOption {
+        id: "p-1".to_string(),
+        name: "agentflow-desk".to_string(),
+    }];
+    let report_scroll = gpui::ScrollHandle::new();
+    let report_snap = ReportsRenderSnapshot {
+        registry: &registry,
+        preset: ReportRangePreset::ThirtyDays,
+        from_date: "2026-11-20",
+        to_date: "2026-12-04",
+        dimension: desk_protocol::UsageBreakdownDimension::Provider,
+        metric: ReportChartMetric::Cost,
+        selected_project_id: None,
+        projects: &report_projects,
+        report: &report,
+        buckets: &report.by_provider,
+        limits: &[],
+        quota_accounts: &[],
+        budgets: &[],
+        bundled_prices: &[],
+        rate_limit_warn_percent: 80,
+    };
+    let reports_el = render_reports_surface(&report_snap, &report_scroll, None, palette);
+    let rep_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+    let rep_cap = Rc::clone(&rep_slot);
+    prepaint_sized(
+        div()
+            .w(px(pane_w))
+            .h(px(pane_h))
+            .flex()
+            .flex_col()
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(first) = children.first().copied() {
+                    *rep_cap.borrow_mut() = Some(first);
+                }
+            })
+            .child(reports_el)
+            .into_any_element(),
+        pane_w,
+        pane_h,
+        window,
+        cx,
+    );
+    let rep_outer = rep_slot.borrow().unwrap_or_default();
+    if px_f(rep_outer.size.width) < pane_w - EPS || px_f(rep_outer.size.height) < pane_h - EPS {
+        failures.push(format!(
+            "reports_pane {win_w}x{win_h} ({theme:?}): collapsed ({:.1}x{:.1})",
+            px_f(rep_outer.size.width),
+            px_f(rep_outer.size.height)
+        ));
+    }
+
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let fi_pane = cx.new(|cx| {
+        let mut p = FactoryIncidentsPane::new(cx, Arc::clone(&rt), factory_stop);
+        p.set_theme(theme, cx);
+        let mut drafts = BTreeMap::new();
+        drafts.insert(
+            "inc-1".to_string(),
+            IncidentRecordEntry {
+                id: "inc-1".to_string(),
+                action: "report".to_string(),
+                updated_at: "2026-12-04T00:00:00Z".to_string(),
+                data: json!({ "summary": "레이아웃 점검 장애 기록" }),
+            },
+        );
+        p.seed_fixtures(
+            Some(FactoryProjectState {
+                project_id: "p1".to_string(),
+                loop_state: Some(FactoryLoopRecord {
+                    project_id: "p1".to_string(),
+                    state: "running".to_string(),
+                    loop_data: json!({ "mode": "software_factory" }),
+                    updated_at: "2026-12-04T00:00:00Z".to_string(),
+                }),
+                items: vec![FactoryItemRecord {
+                    id: "item-1".to_string(),
+                    stage: "building".to_string(),
+                    work_key: "issue:42".to_string(),
+                    item: json!({ "title": "GPUI 전수 레이아웃 검증 항목" }),
+                    created_at: "2026-12-04T00:00:00Z".to_string(),
+                    updated_at: "2026-12-04T00:00:00Z".to_string(),
+                }],
+                held: Vec::new(),
+                digests: Vec::new(),
+                lessons: vec![FactoryLessonRecord {
+                    id: "l1".to_string(),
+                    key: "layout-check".to_string(),
+                    lesson: json!({ "summary": "실측 검증 우선" }),
+                    last_seen_at: "2026-12-04T00:00:00Z".to_string(),
+                }],
+            }),
+            Some(FactoryScorecard {
+                project_id: "p1".to_string(),
+                days: 30,
+                since: "2026-11-04T00:00:00Z".to_string(),
+                finished: 5,
+                merged: 4,
+                failed: 1,
+                first_pass: 3,
+                revise_rounds: 1,
+                reverted: 0,
+                spot_checked: 2,
+                spot_problems: 0,
+                cost_usd: 1.2,
+                builders: vec![ScorecardParticipantRow {
+                    key: "claude".to_string(),
+                    finished: 5,
+                    merged: 4,
+                    failed: 1,
+                }],
+                reviewers: Vec::new(),
+            }),
+            "# Goals\n- Keep GPUI layouts crisp",
+            Some(IncidentsStoreResponse {
+                incidents: Vec::new(),
+                drafts,
+            }),
+        );
+        p
+    });
+    for tab in FactoryIncidentsTab::ALL {
+        fi_pane.update(cx, |p, cx| p.set_tab(tab, cx));
+        let outer = prepaint_entity_in_window(fi_pane.clone(), pane_w, pane_h, window, cx);
+        if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
+            failures.push(format!(
+                "factory_incidents[{tab:?}] {win_w}x{win_h} ({theme:?}): collapsed ({:.1}x{:.1})",
+                px_f(outer.size.width),
+                px_f(outer.size.height)
+            ));
+        }
+    }
+
+    let st_pane = cx.new(|cx| {
+        let mut p = StudiosThinkPane::new(
+            cx,
+            Arc::clone(&rt),
+            StudiosThinkCallbacks {
+                on_open_session: Arc::new(|_| {}),
+            },
+        );
+        p.set_theme(theme, cx);
+        p.seed_fixtures(
+            vec![StudioRecord {
+                id: "s1".to_string(),
+                name: "제품 리서치 스튜디오".to_string(),
+                category: Some("research_ops".to_string()),
+                description: None,
+                tags: Vec::new(),
+                sessions: Vec::new(),
+                deliverables: Vec::new(),
+                created_at: "2026-12-04T00:00:00Z".to_string(),
+                updated_at: "2026-12-04T00:00:00Z".to_string(),
+            }],
+            vec![StudioDeliverableRecord {
+                artifact_id: "a1".to_string(),
+                id: "a1".to_string(),
+                studio_id: "s1".to_string(),
+                title: Some("리서치 요약.md".to_string()),
+                filename: Some("summary.md".to_string()),
+                kind: Some("deliverable".to_string()),
+                sha256: None,
+                verification_status: "pending".to_string(),
+                sign_off: None,
+                created_at: "2026-12-04T00:00:00Z".to_string(),
+                updated_at: "2026-12-04T00:00:00Z".to_string(),
+            }],
+            vec![StudioRecipeRecord {
+                recipe_id: "r1".to_string(),
+                name: Some("주간 시장 브리프".to_string()),
+                title: Some("주간 시장 브리프 레시피".to_string()),
+                category: Some("research_ops".to_string()),
+                description: None,
+                cloned_from: None,
+                created_at: "2026-12-04T00:00:00Z".to_string(),
+                updated_at: "2026-12-04T00:00:00Z".to_string(),
+            }],
+            Vec::new(),
+        );
+        p
+    });
+    for tab in StudiosThinkTab::ALL {
+        st_pane.update(cx, |p, cx| p.set_tab(tab, cx));
+        let outer = prepaint_entity_in_window(st_pane.clone(), pane_w, pane_h, window, cx);
+        if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
+            failures.push(format!(
+                "studios_think[{tab:?}] {win_w}x{win_h} ({theme:?}): collapsed ({:.1}x{:.1})",
+                px_f(outer.size.width),
+                px_f(outer.size.height)
+            ));
+        }
+    }
+
+    let wb_pane = cx.new(|cx| {
+        let mut p = WorkbenchGitPane::new(cx, Arc::clone(&rt), WorkbenchGitCallbacks::default());
+        p.set_theme(theme, cx);
+        p.seed_fixtures(
+            Some(SessionGitStatusResponse {
+                branch: Some("main".to_string()),
+                base_branch: Some("main".to_string()),
+                ahead: 1,
+                behind: 0,
+                files: vec![SessionGitStatusFile {
+                    path: "crates/desk-gpui/src/agent_config_pane.rs".to_string(),
+                    status: "M".to_string(),
+                }],
+            }),
+            vec![GithubIssueRecord {
+                project_id: "p1".to_string(),
+                number: 101,
+                title: "GPUI 전수 레이아웃 검증".to_string(),
+                state: "open".to_string(),
+                url: "https://github.com/local/p1/issues/101".to_string(),
+                labels: json!([]),
+                author: Some("namdoo".to_string()),
+                body: None,
+                comments: 0,
+                updated_at: "2026-12-04T00:00:00Z".to_string(),
+            }],
+            vec![GithubPrRecord {
+                project_id: "p1".to_string(),
+                number: 42,
+                title: "Fix GPUI layouts".to_string(),
+                state: "open".to_string(),
+                url: "https://github.com/local/p1/pull/42".to_string(),
+                head_branch: "fix/gpui-layouts".to_string(),
+                base_branch: "main".to_string(),
+                checks: None,
+                session_id: Some("sess-1".to_string()),
+                author: Some("namdoo".to_string()),
+                review_decision: "APPROVED".to_string(),
+                mergeable: "MERGEABLE".to_string(),
+                updated_at: "2026-12-04T00:00:00Z".to_string(),
+            }],
+            &["$ cargo test", "ok"],
+        );
+        p
+    });
+    for tab in WorkbenchSectionTab::ALL {
+        wb_pane.update(cx, |p, cx| p.set_tab(tab, cx));
+        let outer = prepaint_entity_in_window(wb_pane.clone(), DIFF_W, pane_h, window, cx);
+        if px_f(outer.size.width) < DIFF_W - EPS || px_f(outer.size.height) < pane_h - EPS {
+            failures.push(format!(
+                "workbench_git[{tab:?}] {win_w}x{win_h} ({theme:?}): collapsed ({:.1}x{:.1})",
+                px_f(outer.size.width),
+                px_f(outer.size.height)
+            ));
+        }
+    }
+
+    let setup_probe = new_probe();
+    let setup_scroll = gpui::ScrollHandle::new();
+    let setup_state = SetupViewState {
+        status: Some(SetupStatusResponse {
+            checked_at: Some("2026-12-04T02:00:00Z".to_string()),
+            setup_completed: false,
+            setup: None,
+            ready: true,
+            checks: vec![SetupCheck {
+                id: "claude".to_string(),
+                label: "Claude Code".to_string(),
+                state: SetupCheckState::Ok,
+                installed: true,
+                version: Some("2.0.0".to_string()),
+                executable_path: Some("/usr/local/bin/claude".to_string()),
+                logged_in: Some(true),
+                auth_method: Some("subscription".to_string()),
+                account: Some("owner@example.com".to_string()),
+                login_expires_at: None,
+                login_deferred_to_session: false,
+                message: "준비됨".to_string(),
+                detail: None,
+                broken: Vec::new(),
+                fix: None,
+                duration_ms: 18,
+            }],
+            warnings: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    let setup_el = render_setup_body_observed(
+        &setup_state,
+        &setup_scroll,
+        palette,
+        |_| {},
+        Some(Arc::clone(&setup_probe)),
+    );
+    prepaint_sized(setup_el.into_any_element(), pane_w, pane_h, window, cx);
+    let smap = setup_probe.lock().expect("sprobe").clone();
+    check_probe_no_vertical_crush(&format!("setup_view {win_w}x{win_h} ({theme:?})"), &smap, failures);
+
+    let pairing_view = cx.new(|cx| {
+        let mut v = MobilePairingView::new(
+            cx,
+            MobilePairingCallbacks {
+                on_refresh: Arc::new(|| {}),
+                on_issue_mobile_pair: Arc::new(|_| {}),
+                on_toggle_tailscale: Arc::new(|_| {}),
+                on_issue_tailscale_pair: Arc::new(|_| {}),
+                on_revoke_device: Arc::new(|_| {}),
+                on_revoke_all_devices: Arc::new(|| {}),
+                on_close: Arc::new(|| {}),
+            },
+        );
+        v.theme_mode = theme;
+        v.apply_network_state(
+            NetworkStatus {
+                enabled: true,
+                password_set: false,
+                password_set_at: None,
+                listening: NetworkListeningMode::Loopback,
+                port: 4317,
+                addresses: Vec::new(),
+                candidates: Vec::new(),
+                devices: Vec::new(),
+                remote: false,
+            },
+            Some(TailscaleStatus::default()),
+            None,
+            None,
+            cx,
+        );
+        v
+    });
+    let pairing_outer = prepaint_entity_in_window(pairing_view, pane_w, pane_h, window, cx);
+    if px_f(pairing_outer.size.width) <= 0.0 || px_f(pairing_outer.size.height) <= 0.0 {
+        failures.push(format!(
+            "mobile_pairing {win_w}x{win_h} ({theme:?}): zero-sized ({:.1}x{:.1})",
+            px_f(pairing_outer.size.width),
+            px_f(pairing_outer.size.height)
+        ));
+    }
+}
+
 fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
     if std::env::args().skip(1).any(|arg| arg == "send_recovery") {
@@ -3052,7 +4305,9 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     let viewports = [
         (900.0f32, 640.0f32),
         (1024.0f32, 700.0f32),
-        (1280.0f32, 800.0f32),
+        (1100.0f32, 760.0f32),
+        (1280.0f32, 820.0f32),
+        (1440.0f32, 900.0f32),
     ];
     let themes = [ThemeMode::Dark, ThemeMode::Light];
     let thread_only = std::env::args().any(|arg| arg == "--thread-continuity");
@@ -3071,7 +4326,11 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
             }
             measure_qa_browser_and_diff(window, cx, win_w, win_h, theme, &mut failures);
             measure_bots_pane(window, cx, win_w, win_h, theme, &mut failures);
+            measure_agent_config_pane(window, cx, win_w, win_h, theme, &mut failures);
+            measure_connections_pane(window, cx, win_w, win_h, theme, &mut failures);
             measure_settings_computer_control(window, cx, win_w, win_h, theme, &mut failures);
+            measure_settings_all_tabs(window, cx, win_w, win_h, theme, &mut failures);
+            measure_all_secondary_screens(window, cx, win_w, win_h, theme, &mut failures);
             measure_thread_pane(window, cx, win_w, win_h, theme, &mut failures);
             measure_task_pane(window, cx, win_h, theme, &mut failures);
             measure_working_card(

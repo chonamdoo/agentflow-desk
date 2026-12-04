@@ -1,4 +1,8 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+
+use gpui::{Bounds, Pixels};
 
 use desk_protocol::{
     ConnectorGateState, ConnectorTransportMode, DeskClient, ExternalConnectorKind,
@@ -73,6 +77,7 @@ pub struct ConnectionsPane {
     pub status_banner: Option<String>,
     scroll: ScrollHandle,
     callbacks: ConnectionsPaneCallbacks,
+    pub(crate) layout_probe: Option<Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>>,
 }
 
 impl Focusable for ConnectionsPane {
@@ -179,6 +184,21 @@ impl ConnectionsPane {
             status_banner: None,
             scroll: ScrollHandle::new(),
             callbacks,
+            layout_probe: None,
+        }
+    }
+
+    fn probe_children(&self, tag: &'static str, el: gpui::Div) -> gpui::Div {
+        if let Some(probe) = &self.layout_probe {
+            let cap = Rc::clone(probe);
+            el.on_children_prepainted(move |children, _, _| {
+                let mut sink = cap.borrow_mut();
+                for (ix, child) in children.iter().enumerate() {
+                    sink.push((format!("{tag}[{ix}]"), *child));
+                }
+            })
+        } else {
+            el
         }
     }
 
@@ -431,19 +451,22 @@ impl ConnectionsPane {
         let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked && !self.busy);
         let mut section = div()
             .w_full()
-            .max_w(px(860.0))
             .flex_shrink_0()
             .flex()
             .flex_col()
             .gap(px(10.0))
             .child(
                 div()
+                    .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(200.0))
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -464,6 +487,7 @@ impl ConnectionsPane {
                     .child(
                         div()
                             .id(SharedString::from(format!("conn-add-{title}")))
+                            .flex_shrink_0()
                             .px(px(11.0))
                             .py(px(6.0))
                             .rounded(px(radius::MD))
@@ -513,6 +537,8 @@ fn render_action_pill(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(10.0))
         .py(px(5.0))
         .rounded(px(radius::MD))
@@ -559,97 +585,99 @@ impl Render for ConnectionsPane {
             .filter(|c| connector_kind_group(c.kind) == ConnectorSectionGroup::EmailSocial)
             .collect();
 
-        let header = div()
-            .w_full()
-            .max_w(px(860.0))
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(220.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_size(px(18.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("연결 · 채널"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(rgb(palette.fg3))
-                            .child("메신저·이메일·소셜 계정을 아웃바운드 전용 연결로 안전하게 관리합니다. 외부 발송은 항상 소유자 미리보기 승인 후에만 실행됩니다."),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
-                    .child(render_action_pill(
-                        SharedString::from("connections-mobile-pairing"),
-                        "모바일 기기 연결",
-                        true,
-                        palette,
-                        move || on_open_mobile_pairing(),
-                    ))
-                    .child(
-                        div()
-                            .id("connections-refresh")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(palette.fg2))
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .when(!self.loading, |d| {
-                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                    on_refresh();
-                                    this.reload_ops(cx);
-                                }))
-                            })
-                            .when(self.loading, |d| d.opacity(0.45))
-                            .child("새로고침"),
-                    )
-                    .child(
-                        div()
-                            .id("connections-new-wizard")
-                            .px(px(13.0))
-                            .py(px(7.0))
-                            .rounded(px(radius::MD))
-                            .bg(action_bg)
-                            .shadow(palette.lift_1())
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(action_fg)
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .when(!gate_blocked && !self.busy, |d| {
-                                d.cursor_pointer().on_click(move |_, _, _| on_open_wizard(None))
-                            })
-                            .child("새 채널 연결"),
-                    ),
-            );
+        let header = self.probe_children(
+            "connections-header",
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_start()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg))
+                                .child("연결 · 채널"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(palette.fg3))
+                                .child("메신저·이메일·소셜 계정을 아웃바운드 전용 연결로 안전하게 관리합니다. 외부 발송은 항상 소유자 미리보기 승인 후에만 실행됩니다."),
+                        ),
+                )
+                .child(self.probe_children(
+                    "connections-header-actions",
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .child(render_action_pill(
+                            SharedString::from("connections-mobile-pairing"),
+                            "모바일 기기 연결",
+                            true,
+                            palette,
+                            move || on_open_mobile_pairing(),
+                        ))
+                        .child(
+                            div()
+                                .id("connections-refresh")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line2))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.fg2))
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .when(!self.loading, |d| {
+                                    d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                        on_refresh();
+                                        this.reload_ops(cx);
+                                    }))
+                                })
+                                .when(self.loading, |d| d.opacity(0.45))
+                                .child("새로고침"),
+                        )
+                        .child(
+                            div()
+                                .id("connections-new-wizard")
+                                .px(px(13.0))
+                                .py(px(7.0))
+                                .rounded(px(radius::MD))
+                                .bg(action_bg)
+                                .shadow(palette.lift_1())
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(action_fg)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .when(!gate_blocked && !self.busy, |d| {
+                                    d.cursor_pointer().on_click(move |_, _, _| on_open_wizard(None))
+                                })
+                                .child("새 채널 연결"),
+                        ),
+                )),
+        );
 
         let mut tab_strip = div()
             .w_full()
-            .max_w(px(860.0))
             .flex_shrink_0()
             .flex()
             .flex_wrap()
@@ -663,6 +691,7 @@ impl Render for ConnectionsPane {
             tab_strip = tab_strip.child(
                 div()
                     .id(("connections-tab", ix))
+                    .flex_shrink_0()
                     .px(px(12.0))
                     .py(px(8.0))
                     .border_b_2()
@@ -715,14 +744,14 @@ impl Render for ConnectionsPane {
 
         let mut body_col = div()
             .w_full()
+            .max_w(px(960.0))
             .px(px(24.0))
             .py(px(22.0))
             .flex()
             .flex_col()
-            .items_center()
             .gap(px(18.0))
             .child(header)
-            .child(tab_strip);
+            .child(self.probe_children("connections-tabs", tab_strip));
 
         if let Some(banner) = self.render_gate_banner(palette) {
             body_col = body_col.child(banner);
@@ -730,10 +759,13 @@ impl Render for ConnectionsPane {
 
         if active_tab != ConnectionsTab::Connectors {
             body_col = body_col.child(self.ops_view.clone());
-            let scroll = crate::ui_components::render_block_scroll_viewport(
+            let scroll = crate::ui_components::render_centered_block_scroll_viewport(
                 "connections-pane-scroll",
                 &self.scroll,
-                body_col,
+                0.0,
+                0.0,
+                0.0,
+                self.probe_children("connections-body-root", body_col),
             );
             return div()
                 .id("connections-pane-root")
@@ -804,7 +836,6 @@ impl Render for ConnectionsPane {
 
         let mut mcp_box = div()
             .w_full()
-            .max_w(px(860.0))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -877,7 +908,6 @@ impl Render for ConnectionsPane {
         }
         let mobile_pair_card = div()
             .w_full()
-            .max_w(px(860.0))
             .flex_shrink_0()
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
@@ -922,10 +952,13 @@ impl Render for ConnectionsPane {
 
         body_col = body_col.child(mobile_pair_card).child(mcp_box);
 
-        let scroll = crate::ui_components::render_block_scroll_viewport(
+        let scroll = crate::ui_components::render_centered_block_scroll_viewport(
             "connections-pane-scroll",
             &self.scroll,
-            body_col,
+            0.0,
+            0.0,
+            0.0,
+            self.probe_children("connections-body-root", body_col),
         );
 
         div()

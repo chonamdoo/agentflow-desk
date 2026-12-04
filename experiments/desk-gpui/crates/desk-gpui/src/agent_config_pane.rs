@@ -24,9 +24,9 @@ use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, card_surface, danger_pill_colors,
     is_primary_shortcut_modifier, neutral_chip, primary_action_style, radius, status_pill,
-    type_scale, well_surface,
+    well_surface,
 };
-use crate::ui_components::render_block_scroll_viewport;
+use crate::ui_components::{render_centered_block_scroll_viewport, truncate_utf8_preview};
 
 actions!(desk_agent_config, [AgentConfigPaste, AgentConfigCopy]);
 
@@ -378,9 +378,9 @@ fn format_common_instructions_subtitle(registry: &ProviderRegistry) -> String {
         .map(|id| registry.display_name(id))
         .collect();
     if names.is_empty() {
-        "공통 지침 · 자동 적용".to_string()
+        "Claude · Codex · Antigravity 공통 적용".to_string()
     } else {
-        format!("공통 지침 · {} 자동 적용", names.join(" / "))
+        format!("{} 공통 적용", names.join(" · "))
     }
 }
 
@@ -2184,7 +2184,7 @@ impl AgentConfigPane {
         let new_root = new_file_roots[self.new_file_root_idx % new_file_roots.len()].clone();
         let new_root_count = new_file_roots.len();
 
-        let mut root = div().w_full().max_w(px(920.0)).flex().flex_col().gap(px(12.0));
+        let mut root = div().w_full().flex_shrink_0().flex().flex_col().gap(px(12.0));
 
         if self.new_file_open {
             root = root.child(
@@ -2274,18 +2274,16 @@ impl AgentConfigPane {
         }
 
         let mut list_col = div()
-            .w(px(230.0))
-            .min_w(px(210.0))
-            .max_w_full()
+            .w(px(250.0))
+            .min_w(px(220.0))
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .child(self.probe_children(
                 "files-list-hdr",
                 div()
                     .w_full()
-                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2293,12 +2291,11 @@ impl AgentConfigPane {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
-                            .max_w_full()
+                            .min_w(px(80.0))
                             .text_size(px(12.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg2))
-                            .child(format!("구성 파일 ({})", self.files.len())),
+                            .child("공통 지침"),
                     )
                     .child(render_action_chip(
                         "agent-open-new-file",
@@ -2338,39 +2335,35 @@ impl AgentConfigPane {
                 list_col = list_col.child(self.render_file_list_card(
                     ix,
                     &self.files[ix],
-                    false,
                     palette,
                     cx,
                 ));
             }
             if !legacy_indices.is_empty() {
-                list_col = list_col.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .pt(px(6.0))
-                        .border_t_1()
-                        .border_color(rgba(palette.line))
-                        .child(self.probe_children(
-                            "files-legacy-hdr",
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(palette.fg3))
-                                .child("기존 CLI 파일 (참고 · 가져오기)"),
-                        )),
-                );
+                let mut legacy_box = well_surface(palette)
+                    .w_full()
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(self.probe_children(
+                        "files-legacy-hdr",
+                        div()
+                            .w_full()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg3))
+                            .child("기존 CLI 지침 가져오기"),
+                    ));
                 for ix in legacy_indices {
-                    list_col = list_col.child(self.render_file_list_card(
+                    legacy_box = legacy_box.child(self.render_legacy_import_row(
                         ix,
                         &self.files[ix],
-                        true,
                         palette,
                         cx,
                     ));
                 }
+                list_col = list_col.child(legacy_box);
             }
         }
 
@@ -2378,7 +2371,6 @@ impl AgentConfigPane {
             list_col = list_col.child(
                 div()
                     .w_full()
-                    .min_w_0()
                     .font_family(MONO_FONT_FAMILY)
                     .text_size(px(10.5))
                     .text_color(rgb(palette.fg4))
@@ -2389,7 +2381,6 @@ impl AgentConfigPane {
         let mut editor_col = card_surface(palette)
             .flex_1()
             .min_w(px(280.0))
-            .max_w_full()
             .p(px(14.0))
             .flex()
             .flex_col()
@@ -2420,7 +2411,6 @@ impl AgentConfigPane {
                 "files-toolbar",
                 div()
                     .w_full()
-                    .min_w_0()
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -2430,26 +2420,25 @@ impl AgentConfigPane {
                         "files-toolbar-left",
                         div()
                             .flex_1()
-                            .min_w(px(140.0))
-                            .max_w_full()
+                            .min_w(px(160.0))
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .min_w_0()
-                                    .max_w_full()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .font_family(MONO_FONT_FAMILY)
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
-                                    .child(header_label),
+                                    .child(truncate_utf8_preview(&header_label, 42, "…")),
                             )
                             .when(sel_is_primary, |row| {
                                 row.child(wrapping_neutral_chip(
                                     palette,
-                                    "공통 지침 · Claude / Codex / AGY 자동 적용",
+                                    format_common_instructions_subtitle(&self.registry),
                                 ))
                             })
                             .when(sel_is_legacy, |row| {
@@ -2468,7 +2457,6 @@ impl AgentConfigPane {
                     .child(self.probe_children(
                         "files-toolbar-actions",
                         div()
-                            .max_w_full()
                             .flex()
                             .flex_wrap()
                             .items_center()
@@ -2664,12 +2652,11 @@ impl AgentConfigPane {
             "files-split",
             div()
                 .w_full()
-                .min_w_0()
                 .flex()
                 .flex_wrap()
                 .items_start()
-                .gap(px(12.0))
-                .child(list_col)
+                .gap(px(14.0))
+                .child(self.probe_children("files-list-col", list_col))
                 .child(editor_col),
         ))
     }
@@ -2678,7 +2665,6 @@ impl AgentConfigPane {
         &self,
         ix: usize,
         file: &AgentConfigFileDescriptor,
-        is_legacy: bool,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -2688,20 +2674,17 @@ impl AgentConfigPane {
             .is_some_and(|(r, p)| r == &file.root && p == &file.path);
         let r = file.root.clone();
         let p = file.path.clone();
-        let r_import = file.root.clone();
-        let p_import = file.path.clone();
         let is_primary = file.is_primary();
         let title_text = if is_primary {
             "공통 지침 (INSTRUCTIONS.md)".to_string()
         } else {
-            file.display_title().to_string()
+            truncate_utf8_preview(file.display_title(), 28, "…")
         };
 
         div()
             .w_full()
-            .min_w_0()
             .px(px(10.0))
-            .py(px(8.0))
+            .py(px(9.0))
             .rounded(px(radius::MD))
             .bg(if selected {
                 rgb(palette.s2)
@@ -2721,19 +2704,17 @@ impl AgentConfigPane {
                 div()
                     .id(("agent-file-row", ix))
                     .w_full()
-                    .min_w_0()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_file(r.clone(), p.clone(), cx);
                     }))
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(4.0))
                     .child(self.probe_children(
                         "files-row-hdr",
                         div()
                             .w_full()
-                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_between()
@@ -2741,7 +2722,7 @@ impl AgentConfigPane {
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(100.0))
                                     .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if file.exists || is_primary {
@@ -2776,7 +2757,6 @@ impl AgentConfigPane {
                         col.child(
                             div()
                                 .w_full()
-                                .min_w_0()
                                 .text_size(px(10.5))
                                 .text_color(rgb(palette.fg2))
                                 .child(format_common_instructions_subtitle(&self.registry)),
@@ -2785,7 +2765,6 @@ impl AgentConfigPane {
                     .child(
                         div()
                             .w_full()
-                            .min_w_0()
                             .font_family(MONO_FONT_FAMILY)
                             .text_size(px(10.5))
                             .text_color(rgb(palette.fg4))
@@ -2796,14 +2775,69 @@ impl AgentConfigPane {
                             )),
                     ),
             )
-            .when(is_legacy && file.exists, |card| {
-                card.child(self.probe_children(
+    }
+
+    fn render_legacy_import_row(
+        &self,
+        ix: usize,
+        file: &AgentConfigFileDescriptor,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let r_import = file.root.clone();
+        let p_import = file.path.clone();
+        let title_text = truncate_utf8_preview(file.display_title(), 26, "…");
+
+        div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(7.0))
+            .rounded(px(radius::MD))
+            .bg(rgb(palette.s1))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(self.probe_children(
+                "files-row-hdr",
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(90.0))
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if file.exists {
+                                rgb(palette.fg)
+                            } else {
+                                rgb(palette.fg3)
+                            })
+                            .child(title_text),
+                    )
+                    .child(status_pill(
+                        palette,
+                        if file.exists { "✓" } else { "○" },
+                        if file.exists { "있음" } else { "없음" },
+                        if file.exists {
+                            StatusTone::Done
+                        } else {
+                            StatusTone::Idle
+                        },
+                    )),
+            ))
+            .when(file.exists, |row| {
+                row.child(self.probe_children(
                     "files-legacy-actions",
                     div()
                         .w_full()
-                        .min_w_0()
                         .flex()
-                        .flex_wrap()
                         .justify_end()
                         .child(render_action_chip(
                             ("agent-import-legacy", ix),
@@ -2828,7 +2862,7 @@ impl AgentConfigPane {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut root = div().w_full().max_w(px(920.0)).flex().flex_col().gap(px(12.0));
+        let mut root = div().w_full().flex_shrink_0().flex().flex_col().gap(px(12.0));
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
@@ -2836,7 +2870,6 @@ impl AgentConfigPane {
             "mcp-hdr",
             div()
                 .w_full()
-                .min_w_0()
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -2846,14 +2879,11 @@ impl AgentConfigPane {
                     div()
                         .flex_1()
                         .min_w(px(200.0))
-                        .max_w_full()
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
                         .child(
                             div()
-                                .min_w_0()
-                                .max_w_full()
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
@@ -2861,8 +2891,6 @@ impl AgentConfigPane {
                         )
                         .child(
                             div()
-                                .min_w_0()
-                                .max_w_full()
                                 .text_size(px(11.5))
                                 .text_color(rgb(palette.fg3))
                                 .child("에이전트가 사용할 MCP 서버를 직접 추가·수정·제거합니다."),
@@ -3087,7 +3115,6 @@ impl AgentConfigPane {
                         .child(
                             div()
                                 .w_full()
-                                .min_w_0()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
@@ -3096,7 +3123,8 @@ impl AgentConfigPane {
                                 .child(self.probe_children(
                                     "mcp-card-hdr",
                                     div()
-                                        .max_w_full()
+                                        .flex_1()
+                                        .min_w(px(200.0))
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
@@ -3104,11 +3132,11 @@ impl AgentConfigPane {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .max_w_full()
+                                                .whitespace_nowrap()
                                                 .text_size(px(13.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(palette.fg))
-                                                .child(srv.name.clone()),
+                                                .child(truncate_utf8_preview(&srv.name, 42, "…")),
                                         )
                                         .child(wrapping_neutral_chip(palette, srv.transport.clone()))
                                         .child(wrapping_neutral_chip(palette, srv.scope.clone()))
@@ -3208,14 +3236,13 @@ impl AgentConfigPane {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut root = div().w_full().max_w(px(920.0)).flex().flex_col().gap(px(12.0));
+        let mut root = div().w_full().flex_shrink_0().flex().flex_col().gap(px(12.0));
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
 
         let displayed_sessions: Vec<&AgentConfigSessionRef> = self.sessions.iter().take(6).collect();
         let pill_labels = format_session_pill_labels(&self.sessions);
         let mut session_pills = div()
             .w_full()
-            .min_w_0()
             .flex()
             .flex_wrap()
             .items_center()
@@ -3231,8 +3258,8 @@ impl AgentConfigPane {
                 div()
                     .id(("loaded-sess-pill", ix))
                     .flex_shrink_0()
-                    .max_w_full()
-                    .px(px(9.0))
+                    .whitespace_nowrap()
+                    .px(px(10.0))
                     .py(px(4.5))
                     .rounded(px(radius::PILL))
                     .bg(if active {
@@ -3256,7 +3283,7 @@ impl AgentConfigPane {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.load_session_config(sid.clone(), cx);
                     }))
-                    .child(pill_label),
+                    .child(truncate_utf8_preview(&pill_label, 38, "…")),
             );
         }
 
@@ -3351,7 +3378,6 @@ impl AgentConfigPane {
                     "loaded-summary-hdr",
                     div()
                         .w_full()
-                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -3359,12 +3385,12 @@ impl AgentConfigPane {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .max_w_full()
+                                .whitespace_nowrap()
                                 .font_family(MONO_FONT_FAMILY)
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
-                                .child(session_heading),
+                                .child(truncate_utf8_preview(&session_heading, 46, "…")),
                         )
                         .child(wrapping_neutral_chip(palette, provider_chip))
                         .child(wrapping_neutral_chip(
@@ -3427,7 +3453,6 @@ impl AgentConfigPane {
                                     "loaded-mcp-hdr",
                                     div()
                                         .w_full()
-                                        .min_w_0()
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
@@ -3435,11 +3460,11 @@ impl AgentConfigPane {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .max_w_full()
+                                                .whitespace_nowrap()
                                                 .text_size(px(12.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(palette.fg))
-                                                .child(entry.name.clone()),
+                                                .child(truncate_utf8_preview(&entry.name, 42, "…")),
                                         )
                                         .child(wrapping_neutral_chip(palette, entry.transport.clone()))
                                         .when_some(entry.enabled, |row, enabled| {
@@ -3545,7 +3570,6 @@ impl AgentConfigPane {
         }
         for item in items {
             let mut badge_row = div()
-                .max_w_full()
                 .flex()
                 .flex_wrap()
                 .items_center()
@@ -3558,7 +3582,6 @@ impl AgentConfigPane {
             }
             let item_card = div()
                 .w_full()
-                .min_w_0()
                 .p(px(8.0))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s1))
@@ -3571,7 +3594,6 @@ impl AgentConfigPane {
                     hdr_probe_tag,
                     div()
                         .w_full()
-                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -3579,12 +3601,12 @@ impl AgentConfigPane {
                         .gap(px(6.0))
                         .child(
                             div()
-                                .flex_shrink_0()
-                                .max_w_full()
+                                .flex_1()
+                                .min_w(px(160.0))
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
-                                .child(item.title.clone()),
+                                .child(truncate_utf8_preview(&item.title, 56, "…")),
                         )
                         .when(!item.badges.is_empty() || item.status_pill.is_some(), |row| {
                             row.child(self.probe_children("loaded-extra-chips", badge_row))
@@ -3607,7 +3629,7 @@ impl AgentConfigPane {
     }
 
     fn render_hooks_tab(&self, palette: &'static ThemePalette) -> gpui::Div {
-        let mut root = div().w_full().max_w(px(920.0)).flex().flex_col().gap(px(12.0));
+        let mut root = div().w_full().flex_shrink_0().flex().flex_col().gap(px(12.0));
         root = root.child(
             div()
                 .text_size(px(14.0))
@@ -3639,7 +3661,6 @@ impl AgentConfigPane {
                         .child(
                             div()
                                 .w_full()
-                                .min_w_0()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
@@ -3648,7 +3669,8 @@ impl AgentConfigPane {
                                 .child(self.probe_children(
                                     "hooks-card-hdr",
                                     div()
-                                        .max_w_full()
+                                        .flex_1()
+                                        .min_w(px(200.0))
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
@@ -3656,11 +3678,11 @@ impl AgentConfigPane {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .max_w_full()
+                                                .whitespace_nowrap()
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(palette.fg))
-                                                .child(hook.event.clone()),
+                                                .child(truncate_utf8_preview(&hook.event, 42, "…")),
                                         )
                                         .when_some(hook.matcher.clone(), |row, m| {
                                             row.child(wrapping_neutral_chip(palette, m))
@@ -3699,7 +3721,7 @@ impl AgentConfigPane {
     }
 
     fn render_skills_tab(&self, palette: &'static ThemePalette) -> gpui::Div {
-        let mut root = div().w_full().max_w(px(920.0)).flex().flex_col().gap(px(12.0));
+        let mut root = div().w_full().flex_shrink_0().flex().flex_col().gap(px(12.0));
         root = root.child(
             div()
                 .text_size(px(14.0))
@@ -3731,7 +3753,6 @@ impl AgentConfigPane {
                         .child(
                             div()
                                 .w_full()
-                                .min_w_0()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
@@ -3740,7 +3761,8 @@ impl AgentConfigPane {
                                 .child(self.probe_children(
                                     "skills-card-hdr",
                                     div()
-                                        .max_w_full()
+                                        .flex_1()
+                                        .min_w(px(200.0))
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
@@ -3748,11 +3770,11 @@ impl AgentConfigPane {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .max_w_full()
+                                                .whitespace_nowrap()
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(palette.fg))
-                                                .child(skill.name.clone()),
+                                                .child(truncate_utf8_preview(&skill.name, 42, "…")),
                                         )
                                         .child(wrapping_neutral_chip(
                                             palette,
@@ -3792,7 +3814,6 @@ impl AgentConfigPane {
             "skills-legend",
             well_surface(palette)
                 .w_full()
-                .min_w_0()
                 .p(px(12.0))
                 .flex()
                 .flex_wrap()
@@ -3800,6 +3821,8 @@ impl AgentConfigPane {
                 .gap(px(10.0))
                 .child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg))
@@ -3825,33 +3848,28 @@ impl AgentConfigPane {
             .selected_project_id
             .as_deref()
             .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
-            .map(|p| format!("프로젝트: {}", p.name))
+            .map(|p| format!("프로젝트: {}", truncate_utf8_preview(&p.name, 22, "…")))
             .unwrap_or_else(|| "범위: 전체 (글로벌)".to_string());
 
         let header = self.probe_children(
             "body-header",
             div()
                 .w_full()
-                .max_w(px(920.0))
-                .min_w_0()
                 .flex_shrink_0()
                 .flex()
                 .flex_wrap()
-                .items_center()
+                .items_start()
                 .justify_between()
                 .gap(px(12.0))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(240.0))
-                        .max_w_full()
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
                         .child(
                             div()
-                                .min_w_0()
-                                .max_w_full()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
@@ -3863,8 +3881,7 @@ impl AgentConfigPane {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w_0()
-                                        .max_w_full()
+                                        .min_w(px(120.0))
                                         .text_size(px(18.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(palette.fg))
@@ -3873,21 +3890,18 @@ impl AgentConfigPane {
                         )
                         .child(
                             div()
-                                .min_w_0()
-                                .max_w_full()
                                 .text_size(px(12.0))
                                 .text_color(rgb(palette.fg3))
                                 .child("공통 지침(INSTRUCTIONS.md) · MCP 서버 · 적용된 설정 · 훅 · 스킬을 한곳에서 관리합니다."),
                         ),
                 )
-                .child(
+                .child(self.probe_children(
+                    "body-header-actions",
                     div()
-                        .max_w_full()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .flex_shrink_0()
                         .when_some(on_back, |row, cb| {
                             row.child(render_action_chip(
                                 "agent-cfg-back",
@@ -3897,43 +3911,38 @@ impl AgentConfigPane {
                                 move |_, window, cx| cb(window, cx),
                             ))
                         })
-                        .child(
-                            render_action_chip(
-                                "agent-cfg-scope",
-                                &scope_label,
-                                !self.busy,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    if this.projects.is_empty() {
-                                        this.selected_project_id = None;
-                                    } else {
-                                        this.selected_project_id =
-                                            match this.selected_project_id.as_deref() {
-                                                None => Some(this.projects[0].id.clone()),
-                                                Some(cur) => {
-                                                    let idx = this
-                                                        .projects
-                                                        .iter()
-                                                        .position(|p| p.id == cur)
-                                                        .unwrap_or(0);
-                                                    if idx + 1 < this.projects.len() {
-                                                        Some(this.projects[idx + 1].id.clone())
-                                                    } else {
-                                                        None
-                                                    }
+                        .child(render_action_chip(
+                            "agent-cfg-scope",
+                            &scope_label,
+                            !self.busy,
+                            palette,
+                            cx.listener(|this, _, _, cx| {
+                                if this.projects.is_empty() {
+                                    this.selected_project_id = None;
+                                } else {
+                                    this.selected_project_id =
+                                        match this.selected_project_id.as_deref() {
+                                            None => Some(this.projects[0].id.clone()),
+                                            Some(cur) => {
+                                                let idx = this
+                                                    .projects
+                                                    .iter()
+                                                    .position(|p| p.id == cur)
+                                                    .unwrap_or(0);
+                                                if idx + 1 < this.projects.len() {
+                                                    Some(this.projects[idx + 1].id.clone())
+                                                } else {
+                                                    None
                                                 }
-                                            };
-                                    }
-                                    this.selected_file = None;
-                                    this.loaded_file = None;
-                                    this.reset_editor_scroll();
-                                    this.reload_all(cx);
-                                }),
-                            )
-                            .min_w_0()
-                            .max_w_full()
-                            .whitespace_normal(),
-                        )
+                                            }
+                                        };
+                                }
+                                this.selected_file = None;
+                                this.loaded_file = None;
+                                this.reset_editor_scroll();
+                                this.reload_all(cx);
+                            }),
+                        ))
                         .child(render_action_chip(
                             "agent-cfg-sync-cli",
                             "설치된 CLI에 수동 동기화",
@@ -3954,12 +3963,11 @@ impl AgentConfigPane {
                                 this.reload_all(cx);
                             }),
                         )),
-                ),
+                )),
         );
 
         let mut tab_strip = div()
             .w_full()
-            .max_w(px(920.0))
             .flex_shrink_0()
             .flex()
             .flex_wrap()
@@ -3973,6 +3981,7 @@ impl AgentConfigPane {
             tab_strip = tab_strip.child(
                 div()
                     .id(("agent-cfg-tab", ix))
+                    .flex_shrink_0()
                     .px(px(12.0))
                     .py(px(8.0))
                     .border_b_2()
@@ -4005,14 +4014,14 @@ impl AgentConfigPane {
 
         let mut body_col = div()
             .w_full()
+            .max_w(px(1120.0))
             .px(px(24.0))
             .py(px(22.0))
             .flex()
             .flex_col()
-            .items_center()
             .gap(px(16.0))
             .child(header)
-            .child(tab_strip);
+            .child(self.probe_children("tab-strip", tab_strip));
 
         if self.pending_cli_sync_confirm {
             let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
@@ -4021,8 +4030,7 @@ impl AgentConfigPane {
                     "cli-sync-confirm-banner",
                     div()
                         .w_full()
-                        .min_w_0()
-                        .max_w(px(920.0))
+                        .flex_shrink_0()
                         .px(px(14.0))
                         .py(px(10.0))
                         .rounded(px(radius::LG))
@@ -4038,19 +4046,16 @@ impl AgentConfigPane {
                             div()
                                 .flex_1()
                                 .min_w(px(200.0))
-                                .max_w_full()
                                 .text_size(px(12.0))
                                 .text_color(rgb(palette.fg))
                                 .child("전역 INSTRUCTIONS.md만 설치된 CLI(~/.claude, ~/.codex, ~/.gemini)로 복사합니다. 기존 파일이 있으면 .bak 백업 후 교체합니다."),
                         )
                         .child(
                             div()
-                                .max_w_full()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(6.0))
-                                .flex_shrink_0()
                                 .child(render_action_chip(
                                     "agent-cli-sync-cancel",
                                     "취소",
@@ -4094,8 +4099,7 @@ impl AgentConfigPane {
                     "err-banner",
                     div()
                         .w_full()
-                        .min_w_0()
-                        .max_w(px(920.0))
+                        .flex_shrink_0()
                         .px(px(14.0))
                         .py(px(10.0))
                         .rounded(px(radius::LG))
@@ -4104,7 +4108,7 @@ impl AgentConfigPane {
                         .border_color(danger_border)
                         .text_size(px(12.0))
                         .text_color(danger_fg)
-                        .child(div().min_w_0().max_w_full().child(err.to_string())),
+                        .child(div().w_full().child(err.to_string())),
                 ),
             );
         }
@@ -4115,8 +4119,7 @@ impl AgentConfigPane {
                     "status-banner",
                     div()
                         .w_full()
-                        .min_w_0()
-                        .max_w(px(920.0))
+                        .flex_shrink_0()
                         .px(px(14.0))
                         .py(px(9.0))
                         .rounded(px(radius::LG))
@@ -4125,7 +4128,7 @@ impl AgentConfigPane {
                         .border_color(palette.active_border())
                         .text_size(px(12.0))
                         .text_color(rgb(palette.fg))
-                        .child(div().min_w_0().max_w_full().child(msg.to_string())),
+                        .child(div().w_full().child(msg.to_string())),
                 ),
             );
         }
@@ -4138,7 +4141,7 @@ impl AgentConfigPane {
             AgentConfigTab::Skills => self.render_skills_tab(palette),
         };
         body_col = body_col.child(tab_body);
-        body_col
+        self.probe_children("body-root", body_col)
     }
 }
 
@@ -4309,7 +4312,14 @@ impl Render for AgentConfigPane {
         self.caret_visible = CursorBlink::sync(self, |v| &mut v.cursor_blink, should_blink, cx);
 
         let body_col = self.render_body_for_palette(palette, window, cx);
-        let scroll = render_block_scroll_viewport("agent-config-scroll", &self.scroll, body_col);
+        let scroll = render_centered_block_scroll_viewport(
+            "agent-config-scroll",
+            &self.scroll,
+            0.0,
+            0.0,
+            0.0,
+            body_col,
+        );
 
         div()
             .id("agent-config-pane-root")
@@ -4369,21 +4379,8 @@ fn shape_editor_line_text(
 }
 
 fn wrapping_neutral_chip(palette: &'static ThemePalette, label: impl Into<SharedString>) -> gpui::Div {
-    let (fg, bg, border) = palette.chip_colors();
-    div()
-        .flex_shrink_0()
-        .max_w_full()
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(radius::PILL))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .text_color(fg)
-        .text_size(px(type_scale::XS2))
-        .line_height(px(type_scale::LH_XS2))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(label.into())
+    let raw: SharedString = label.into();
+    neutral_chip(palette, truncate_utf8_preview(raw.as_ref(), 42, "…"))
 }
 
 fn render_action_chip(

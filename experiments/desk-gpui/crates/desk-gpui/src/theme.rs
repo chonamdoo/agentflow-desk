@@ -800,6 +800,7 @@ pub fn popover_surface(palette: &ThemePalette) -> Div {
 pub fn neutral_chip(palette: &ThemePalette, label: impl Into<SharedString>) -> Div {
     let (fg, bg, border) = palette.chip_colors();
     div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap(px(5.0))

@@ -20,7 +20,7 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
     primary_action_style, radius, status_pill, type_scale,
 };
-use crate::ui_components::render_block_scroll_viewport;
+use crate::ui_components::render_centered_block_scroll_viewport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StudiosThinkTab {
@@ -863,6 +863,7 @@ impl StudiosThinkPane {
             mode_bar = mode_bar.child(
                 div()
                     .id(("st-think-mode", ix))
+                    .flex_shrink_0()
                     .px(px(12.0))
                     .py(px(4.5))
                     .rounded(px(radius::PILL))
@@ -894,6 +895,8 @@ impl StudiosThinkPane {
             lens_row = lens_row.child(
                 div()
                     .id(("st-think-lens", ix))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .px(px(11.0))
                     .py(px(5.0))
                     .rounded(px(radius::PILL))
@@ -1671,8 +1674,6 @@ impl Render for StudiosThinkPane {
         let padded = div()
             .w_full()
             .max_w(px(960.0))
-            .mx_auto()
-            .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
@@ -1729,9 +1730,12 @@ impl Render for StudiosThinkPane {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(render_block_scroll_viewport(
+                .child(render_centered_block_scroll_viewport(
                     "studios-think-scroll",
                     &self.main_scroll,
+                    16.0,
+                    16.0,
+                    16.0,
                     padded,
                 )),
         )
