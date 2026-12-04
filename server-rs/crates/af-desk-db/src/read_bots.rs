@@ -259,7 +259,8 @@ const BOT_SELECT: &str = "SELECT bot_id, slug, display_name, kind, role, soul_sh
     (SELECT value FROM desk_flags WHERE key = 'bot_exec_mode:' || bot_id),
     (SELECT value FROM desk_flags WHERE key = 'bot_subagent_config:' || bot_id),
     (SELECT value FROM desk_flags WHERE key = 'bot_tool_profile:' || bot_id),
-    (SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || bot_id) FROM bots";
+    (SELECT value FROM desk_flags WHERE key = 'bot_project_id:' || bot_id),
+    (SELECT value FROM desk_flags WHERE key = 'bot_soul:' || bot_id) FROM bots";
 
 fn bot_execution_mode(raw: Option<&str>) -> &'static str {
     match raw {
@@ -307,6 +308,7 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         .get::<_, Option<String>>(24)?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let instructions_md: Option<String> = r.get(25)?;
     Ok(json!({
         "botId": bot_id,
         "slug": slug,
@@ -333,6 +335,7 @@ fn bot_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "subagentConfig": subagent_config,
         "toolProfile": bot_tool_profile(tool_profile_raw.as_deref()),
         "projectId": project_id,
+        "instructionsMd": instructions_md,
         "roomEligible": room_eligible
     }))
 }

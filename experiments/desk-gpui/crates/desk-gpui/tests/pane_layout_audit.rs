@@ -116,6 +116,18 @@ mod add_bot_modal {
         pub active_runs: Vec<PickerBotRunEntry>,
         pub last_message: Option<PickerBotMessageEntry>,
     }
+
+    pub fn resolve_latest_template_instructions(
+        _slug: &str,
+        _origin_template_id: Option<&str>,
+        _display_name: &str,
+    ) -> Option<&'static str> {
+        None
+    }
+
+    pub fn is_legacy_or_empty_bot_instructions(_current: Option<&str>) -> bool {
+        false
+    }
 }
 
 use std::cell::RefCell;
@@ -770,6 +782,7 @@ fn measure_bots_pane(
             exec_tier: 2,
             policy_epoch: 1,
             soul_sha256: Some("abcdef1234567890".to_string()),
+            instructions_md: None,
             is_primary: true,
         };
         let bot2 = BotListItemView {
@@ -787,6 +800,7 @@ fn measure_bots_pane(
             exec_tier: 1,
             policy_epoch: 1,
             soul_sha256: None,
+            instructions_md: None,
             is_primary: false,
         };
         pane.set_bots(vec![bot, bot2], None, cx);

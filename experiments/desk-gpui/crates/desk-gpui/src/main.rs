@@ -1732,6 +1732,7 @@ struct DeskApp {
     active_bot_id: Option<String>,
     bots_count: usize,
     bot_roster_snapshot_at: Option<Instant>,
+    startup_legacy_bot_sync_checked: HashSet<String>,
     bots_estop: bool,
     initial_session_loaded: bool,
     server_error: Option<String>,
@@ -2400,6 +2401,7 @@ impl DeskApp {
             let backend_for_bot_page = backend.clone();
             let backend_for_room_page = backend.clone();
             let backend_for_tool_blob = backend.clone();
+            let backend_for_bot_instructions_upgrade = backend.clone();
             pane.on_refresh_models = Some(Arc::new(move |pid| {
                 backend_for_bots_refresh_models.refresh_provider_models(pid);
             }));
@@ -2447,6 +2449,17 @@ impl DeskApp {
             }));
             pane.on_load_tool_output_blob = Some(Arc::new(move |blob_id| {
                 backend_for_tool_blob.load_tool_output_blob(blob_id);
+            }));
+            pane.on_upgrade_bot_instructions = Some(Arc::new(move |upgrades| {
+                for (bot_id, instructions) in upgrades {
+                    backend_for_bot_instructions_upgrade.patch_bot_settings(
+                        bot_id,
+                        desk_protocol::BotPatchRequest {
+                            instructions_md: Some(instructions),
+                            ..Default::default()
+                        },
+                    );
+                }
             }));
             pane
         });
@@ -3417,6 +3430,7 @@ impl DeskApp {
             active_bot_id: None,
             bots_count: 0,
             bot_roster_snapshot_at: None,
+            startup_legacy_bot_sync_checked: HashSet::new(),
             bots_estop: false,
             initial_session_loaded: args.session_id.is_some(),
             server_error: initial_server_error.clone(),
@@ -3736,6 +3750,36 @@ impl DeskApp {
         });
         self.pending_delete_confirm_focus = true;
         cx.notify();
+    }
+
+    fn auto_upgrade_legacy_template_bots(
+        &mut self,
+        verified_bot_ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if verified_bot_ids.is_empty() {
+            return;
+        }
+        let verified_set: HashSet<&str> = verified_bot_ids.iter().map(String::as_str).collect();
+        let bots_snapshot = self.bots_pane.read(cx).bots().to_vec();
+        let candidates: Vec<BotListItemView> = bots_snapshot
+            .into_iter()
+            .filter(|bot| {
+                verified_set.contains(bot.bot_id.as_str())
+                    && self
+                        .startup_legacy_bot_sync_checked
+                        .insert(bot.bot_id.clone())
+            })
+            .collect();
+        for (bot_id, latest) in crate::bots_pane::legacy_upgradeable_bots(&candidates) {
+            self.backend.patch_bot_settings(
+                bot_id,
+                desk_protocol::BotPatchRequest {
+                    instructions_md: Some(latest.to_string()),
+                    ..Default::default()
+                },
+            );
+        }
     }
 
     fn open_bot_delete_confirm(&mut self, bot_id: &str, cx: &mut Context<Self>) {
@@ -6079,10 +6123,30 @@ impl DeskApp {
                 bot_id,
                 instructions,
             } => {
+                let bot_identity = self
+                    .bots_pane
+                    .read(cx)
+                    .bots()
+                    .iter()
+                    .find(|bot| bot.bot_id == bot_id)
+                    .map(|bot| {
+                        (
+                            bot.slug.clone(),
+                            bot.origin_template_id.clone(),
+                            bot.name.clone(),
+                        )
+                    });
                 self.show_add_bot_modal = true;
                 self.pending_add_bot_focus = true;
                 self.add_bot_modal.update(cx, |modal, cx| {
                     modal.open_instructions_editor(bot_id, &instructions);
+                    if let Some((slug, origin_template_id, name)) = bot_identity {
+                        modal.state.set_editing_bot_identity(
+                            Some(slug),
+                            origin_template_id,
+                            Some(&name),
+                        );
+                    }
                     cx.notify();
                 });
                 cx.notify();
@@ -6904,6 +6968,30 @@ impl DeskApp {
                 });
                 cx.notify();
             }
+            BackendMsg::BotInstructionsSnapshotsLoaded {
+                snapshots,
+                requested_at,
+            } => {
+                let fresh_snapshots: Vec<_> = snapshots
+                    .into_iter()
+                    .filter(|(bot_id, _, _)| {
+                        self.backend
+                            .should_apply_bot_metadata_snapshot(bot_id, requested_at)
+                    })
+                    .collect();
+                if fresh_snapshots.is_empty() {
+                    return;
+                }
+                let verified_bot_ids: Vec<String> = fresh_snapshots
+                    .iter()
+                    .map(|(bot_id, _, _)| bot_id.clone())
+                    .collect();
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.apply_bot_instructions_snapshots(fresh_snapshots, requested_at, cx);
+                });
+                self.auto_upgrade_legacy_template_bots(&verified_bot_ids, cx);
+                cx.notify();
+            }
             BackendMsg::BotsLoaded {
                 estop,
                 bots,
@@ -6955,6 +7043,11 @@ impl DeskApp {
                     .iter()
                     .map(|b| (b.bot_id.clone(), b.subagent_config.clone()))
                     .collect();
+                let verified_instruction_bot_ids: Vec<String> = bots
+                    .iter()
+                    .filter(|b| b.instructions_md.is_some())
+                    .map(|b| b.bot_id.clone())
+                    .collect();
                 let incoming_views: Vec<BotListItemView> =
                     bots.into_iter().map(bot_summary_to_view).collect();
                 let existing_views = self.bots_pane.read(cx).bots().to_vec();
@@ -7003,6 +7096,7 @@ impl DeskApp {
                 });
                 self.sync_safety_gates(cx);
                 self.sync_sidebar_selection(cx);
+                self.auto_upgrade_legacy_template_bots(&verified_instruction_bot_ids, cx);
                 cx.notify();
             }
             BackendMsg::RequestDeleteBot(bot_id) => {
@@ -7094,6 +7188,7 @@ impl DeskApp {
                 let allow_model_snapshot = self
                     .backend
                     .should_apply_bot_model_snapshot(&bot_id, requested_at);
+                let has_verified_settings = allow_metadata_snapshot && detail_loaded && settings.is_some();
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_runs(&bot_id, run_views, cx);
                     if allow_metadata_snapshot {
@@ -7124,6 +7219,9 @@ impl DeskApp {
                         );
                     }
                 });
+                if has_verified_settings {
+                    self.auto_upgrade_legacy_template_bots(&[bot_id], cx);
+                }
                 cx.notify();
             }
             BackendMsg::BotModelPatchFailed { bot_id, message } => {
@@ -9871,6 +9969,7 @@ fn bot_summary_to_view(bot: BotSummary) -> BotListItemView {
         exec_tier: bot.exec_tier,
         policy_epoch: bot.policy_epoch,
         soul_sha256: bot.soul_sha256,
+        instructions_md: bot.instructions_md.filter(|s| !s.trim().is_empty()),
         is_primary,
     }
 }
@@ -9885,11 +9984,14 @@ where
 {
     incoming
         .into_iter()
-        .map(|view| {
-            if !should_apply(&view.bot_id)
-                && let Some(local) = existing.iter().find(|b| b.bot_id == view.bot_id)
-            {
-                return local.clone();
+        .map(|mut view| {
+            if let Some(local) = existing.iter().find(|b| b.bot_id == view.bot_id) {
+                if !should_apply(&view.bot_id) {
+                    return local.clone();
+                }
+                if view.instructions_md.is_none() && local.instructions_md.is_some() {
+                    view.instructions_md = local.instructions_md.clone();
+                }
             }
             view
         })
@@ -17328,6 +17430,7 @@ mod tests {
                 exec_tier: 1,
                 policy_epoch: 1,
                 soul_sha256: None,
+                instructions_md: None,
                 is_primary: id == "bot-1",
             };
 
@@ -17425,6 +17528,7 @@ mod tests {
                 exec_tier: 1,
                 policy_epoch: 1,
                 soul_sha256: None,
+                instructions_md: None,
                 is_primary: id == "bot-1",
             }
         };

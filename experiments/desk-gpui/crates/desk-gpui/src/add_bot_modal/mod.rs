@@ -750,6 +750,8 @@ pub struct AddBotModalState {
     pub instructions_composer: ComposerBuffer,
     pub execution_mode: BotExecutionMode,
     pub editing_bot_id: Option<String>,
+    pub editing_bot_slug: Option<String>,
+    pub editing_bot_origin_template_id: Option<String>,
     pub link_url_composer: ComposerBuffer,
     pub active_field: AddBotField,
     pub selected_category: PickerCategory,
@@ -799,6 +801,8 @@ impl Default for AddBotModalState {
             instructions_composer: ComposerBuffer::default(),
             execution_mode: BotExecutionMode::default(),
             editing_bot_id: None,
+            editing_bot_slug: None,
+            editing_bot_origin_template_id: None,
             link_url_composer: ComposerBuffer::default(),
             active_field: AddBotField::Search,
             selected_category: PickerCategory::All,
@@ -988,6 +992,8 @@ impl AddBotModalState {
         self.mode = AddBotModalMode::CreateForm;
         self.active_field = AddBotField::Name;
         self.editing_bot_id = None;
+        self.editing_bot_slug = None;
+        self.editing_bot_origin_template_id = None;
         self.selected_preset = None;
         self.selected_template_id = None;
         self.selected_template_badge_chips.clear();
@@ -1154,6 +1160,8 @@ impl AddBotModalState {
         self.active_tab = AddBotTab::Gallery;
         self.import_state.reset();
         self.editing_bot_id = None;
+        self.editing_bot_slug = None;
+        self.editing_bot_origin_template_id = None;
         self.search_composer.clear();
         self.name_composer.clear();
         self.instructions_composer.clear();
@@ -1626,6 +1634,68 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
             .collect();
     }
 
+    pub fn set_editing_bot_identity(
+        &mut self,
+        slug: Option<String>,
+        origin_template_id: Option<String>,
+        display_name: Option<&str>,
+    ) {
+        self.editing_bot_slug = slug
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.editing_bot_origin_template_id = origin_template_id
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if let Some(name) = display_name.map(str::trim).filter(|value| !value.is_empty()) {
+            self.name_composer.clear();
+            self.name_composer.replace_text_in_range(None, name);
+        }
+    }
+
+    pub fn latest_template_instructions_for_editing_bot(&self) -> Option<&'static str> {
+        let matched_existing = self
+            .editing_bot_id
+            .as_deref()
+            .and_then(|id| self.existing_bots.iter().find(|bot| bot.bot_id == id));
+        let slug = self
+            .editing_bot_slug
+            .as_deref()
+            .or_else(|| matched_existing.map(|bot| bot.slug.as_str()))
+            .unwrap_or_default();
+        let origin_template_id = self
+            .editing_bot_origin_template_id
+            .as_deref()
+            .or_else(|| matched_existing.and_then(|bot| bot.origin_template_id.as_deref()));
+        let composer_name = self.name_composer.text().trim();
+        let display_name = if !composer_name.is_empty() {
+            composer_name
+        } else {
+            matched_existing
+                .map(|bot| bot.name.as_str())
+                .unwrap_or_default()
+        };
+        resolve_latest_template_instructions(slug, origin_template_id, display_name)
+    }
+
+    pub fn pending_latest_template_instructions(&self) -> Option<&'static str> {
+        let latest = self.latest_template_instructions_for_editing_bot()?;
+        let current = self.instructions_composer.text().trim();
+        (current != latest.trim()).then_some(latest)
+    }
+
+    pub fn apply_latest_template_instructions(&mut self) -> bool {
+        let Some(latest) = self.pending_latest_template_instructions() else {
+            return false;
+        };
+        self.instructions_composer.unmark_text();
+        self.instructions_composer.clear();
+        self.instructions_composer
+            .replace_text_in_range(None, latest);
+        self.instructions_composer.set_cursor_utf8(0);
+        self.error_message = None;
+        true
+    }
+
     #[allow(dead_code)]
     pub fn hydrate_for_edit(
         &mut self,
@@ -1639,7 +1709,15 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
         self.reset();
         self.mode = AddBotModalMode::CreateForm;
         self.active_field = AddBotField::Name;
+        let existing_identity = self
+            .existing_bots
+            .iter()
+            .find(|bot| bot.bot_id == bot_id)
+            .map(|bot| (bot.slug.clone(), bot.origin_template_id.clone()));
         self.editing_bot_id = Some(bot_id);
+        if let Some((slug, origin_template_id)) = existing_identity {
+            self.set_editing_bot_identity(Some(slug), origin_template_id, None);
+        }
         self.name_composer
             .replace_text_in_range(None, display_name.trim());
         self.role_composer.replace_text_in_range(None, role.trim());
@@ -2157,13 +2235,41 @@ impl AddBotModal {
         self.state.reset();
         self.state.mode = AddBotModalMode::EditInstructions;
         self.state.active_field = AddBotField::Instructions;
+        let existing_identity = self
+            .state
+            .existing_bots
+            .iter()
+            .find(|bot| bot.bot_id == bot_id)
+            .map(|bot| {
+                (
+                    bot.slug.clone(),
+                    bot.origin_template_id.clone(),
+                    bot.name.clone(),
+                )
+            });
         self.state.editing_bot_id = Some(bot_id);
+        if let Some((slug, origin_template_id, name)) = existing_identity {
+            self.state
+                .set_editing_bot_identity(Some(slug), origin_template_id, Some(&name));
+        }
         self.state
             .instructions_composer
             .replace_text_in_range(None, instructions);
         self.state.instructions_composer.set_cursor_utf8(0);
         self.instructions_scroll = None;
         self.instructions_layout = None;
+    }
+
+    fn apply_latest_template_instructions(&mut self, cx: &mut Context<Self>) {
+        if self.state.submitting {
+            return;
+        }
+        if self.state.apply_latest_template_instructions() {
+            self.instructions_scroll = None;
+            self.instructions_layout = None;
+            CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+            cx.notify();
+        }
     }
 
     fn save_instructions(&mut self, cx: &mut Context<Self>) {
@@ -3472,6 +3578,10 @@ impl AddBotModal {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let submitting = self.state.submitting;
+        let has_latest_template_prompt = self
+            .state
+            .pending_latest_template_instructions()
+            .is_some();
         let (action_bg, action_fg) = primary_action_style(palette, !submitting);
         let on_close = self.on_close.clone();
         div()
@@ -3495,10 +3605,44 @@ impl AddBotModal {
             .gap_3()
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.fg))
-                    .child("상세 지침 · 프롬프트"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("상세 지침 · 프롬프트"),
+                    )
+                    .when(has_latest_template_prompt, |row| {
+                        row.child(
+                            div()
+                                .id("load-latest-template-instructions")
+                                .flex_shrink_0()
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(radius::MD))
+                                .bg(palette.tint_bg(palette.ember))
+                                .hover(|style| style.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(palette.tint_border(palette.ember))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.ember))
+                                .whitespace_nowrap()
+                                .when(!submitting, |button| {
+                                    button.cursor_pointer().on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.apply_latest_template_instructions(cx);
+                                        },
+                                    ))
+                                })
+                                .child("최신 기본 지침 불러오기"),
+                        )
+                    }),
             )
             .child(self.render_instructions_input(caret_visible, palette, cx))
             .when_some(self.state.error_message.clone(), |dialog, error| {
@@ -8541,6 +8685,7 @@ mod tests {
             .as_deref()
             .expect("ui design default instructions");
         for required_phrase in [
+            "시니어 프로덕트·UI 디자인 전문가로서",
             "DESIGN.md",
             "8차원 디자인 브리프",
             "Anti-AI-Slop",
@@ -8549,7 +8694,7 @@ mod tests {
             "48dp",
             "Dark",
             "Light",
-            "AgentFlow",
+            "네이티브 미리보기 산출물",
             "brief-preview.html",
         ] {
             assert!(
@@ -8557,6 +8702,7 @@ mod tests {
                 "UI design instructions missing '{required_phrase}'"
             );
         }
+        assert!(!instructions.contains("AgentFlow"));
 
         state.set_existing_bots(vec![picker_bot("b-ui-1", "ui-design", "UI 디자인", "active")]);
         state.apply_preset(UI_DESIGN_PRESET_INDEX);
@@ -8869,5 +9015,144 @@ mod tests {
             PRESET_NEW_BIZ_MEMBERS[0].instructions,
             MARKET_RESEARCH_DEFAULT_INSTRUCTIONS
         );
+    }
+
+    #[test]
+    fn resolve_latest_template_instructions_matches_origin_slug_room_and_display_name() {
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", Some("pr_review"), "커스텀"),
+            Some(PR_REVIEW_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", Some("coding_coordinator"), "커스텀"),
+            Some(PR_REVIEW_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("custom-slug", Some("coding-lead"), "커스텀"),
+            Some(CODING_LEAD_DEFAULT_INSTRUCTIONS)
+        );
+
+        assert_eq!(
+            resolve_latest_template_instructions("coding-lead-2", None, "내 봇"),
+            Some(CODING_LEAD_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("pr_review_3", None, "내 봇"),
+            Some(PR_REVIEW_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("daily-watch-competitors", None, "감시"),
+            Some(COMPETITOR_REPO_WATCH_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("daily-watch-competitors-2", None, "감시"),
+            Some(COMPETITOR_REPO_WATCH_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("redteam-verifier-4", None, "커스텀"),
+            Some(ROOM_REDTEAM_VERIFIER_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("ui-design-bot-2", None, "커스텀"),
+            Some(UI_DESIGN_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("qa-verifier", None, "커스텀"),
+            Some(QA_VERIFIER_DEFAULT_INSTRUCTIONS)
+        );
+
+        assert_eq!(
+            resolve_latest_template_instructions("unknown-slug", None, "  경쟁 레포 일일 감시 2 "),
+            Some(COMPETITOR_REPO_WATCH_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("unknown-slug", None, "신기능 리서처 봇"),
+            Some(RESEARCH_BRIEF_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("unknown-slug", None, "에이전트플로우 개선 설계"),
+            Some(DECISION_BRIEF_GRILL_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("unknown-slug", None, "시장조사 봇 2"),
+            Some(MARKET_RESEARCH_DEFAULT_INSTRUCTIONS)
+        );
+        assert_eq!(
+            resolve_latest_template_instructions("unknown-slug", None, "완전 커스텀 개인 비서"),
+            None
+        );
+
+        for starter in &ROOM_PRESET_STARTERS {
+            for bot in starter.helper_bots.iter().chain(starter.member_bots.iter()) {
+                assert_eq!(
+                    resolve_latest_template_instructions(bot.slug_base, None, ""),
+                    Some(bot.instructions),
+                    "room preset bot {} must resolve by slug_base",
+                    bot.slug_base
+                );
+                assert!(
+                    resolve_latest_template_instructions("unmatched-slug", None, bot.display_name)
+                        .is_some(),
+                    "room preset bot {} must resolve by display_name",
+                    bot.display_name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn is_legacy_or_empty_bot_instructions_detects_empty_and_pre_deep_drill_defaults() {
+        assert!(is_legacy_or_empty_bot_instructions(None));
+        assert!(is_legacy_or_empty_bot_instructions(Some("")));
+        assert!(is_legacy_or_empty_bot_instructions(Some("   \n\t  ")));
+        assert!(is_legacy_or_empty_bot_instructions(Some(
+            "칭찬 금지. 출처 없는 주장은 전부 표시하고 가장 약한 가정 3가지만 공격적으로 반박한 뒤 통과·보류·기각을 판정합니다."
+        )));
+        assert!(is_legacy_or_empty_bot_instructions(Some(
+            "  시장 규모, 경쟁사, 수치 근거를 출처 URL과 함께 구조화된 보고서로 정리합니다.  "
+        )));
+        assert!(is_legacy_or_empty_bot_instructions(Some(
+            "검증을 통과한 핵심 가치 1~2개만 반영해 DESIGN.md 토큰과 데스크톱·모바일 HTML/SVG 인터랙티브 목업을 생성합니다."
+        )));
+        assert!(is_legacy_or_empty_bot_instructions(Some(
+            "AgentFlow의 UI 디자인 전담 전문가로서, 픽셀이나 코드를 배치하기 전에 아래 설계 워크플로를 반드시 순서대로 따르세요."
+        )));
+        assert!(!is_legacy_or_empty_bot_instructions(Some(
+            UI_DESIGN_DEFAULT_INSTRUCTIONS
+        )));
+        assert!(!is_legacy_or_empty_bot_instructions(Some(
+            "우리 팀 전용 커스텀 프롬프트입니다. 절대 자동으로 덮어쓰지 마세요."
+        )));
+        assert!(!is_legacy_or_empty_bot_instructions(Some(
+            ROOM_REDTEAM_VERIFIER_INSTRUCTIONS
+        )));
+    }
+
+    #[test]
+    fn edit_instructions_state_applies_latest_template_prompt_when_outdated() {
+        let mut state = AddBotModalState::default();
+        state.mode = AddBotModalMode::EditInstructions;
+        state.editing_bot_id = Some("bot-redteam".to_string());
+        state.set_editing_bot_identity(
+            Some("redteam-verifier-2".to_string()),
+            None,
+            Some("레드팀 검증 봇"),
+        );
+        state.instructions_composer.replace_text_in_range(
+            None,
+            "칭찬 금지. 출처 없는 주장은 전부 표시하고 가장 약한 가정 3가지만 공격적으로 반박한 뒤 통과·보류·기각을 판정합니다.",
+        );
+
+        assert_eq!(
+            state.pending_latest_template_instructions(),
+            Some(ROOM_REDTEAM_VERIFIER_INSTRUCTIONS)
+        );
+        assert!(state.apply_latest_template_instructions());
+        assert_eq!(
+            state.instructions_composer.text(),
+            ROOM_REDTEAM_VERIFIER_INSTRUCTIONS
+        );
+        assert_eq!(state.pending_latest_template_instructions(), None);
+        assert!(!state.apply_latest_template_instructions());
     }
 }

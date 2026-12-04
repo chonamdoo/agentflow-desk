@@ -34,13 +34,13 @@ pub const QA_VERIFIER_DEFAULT_INSTRUCTIONS: &str = concat!(
     "로컬 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 실제 화면을 관찰하고 증거 기반 QA를 수행하세요.\n\n",
     "1. PR이 아직 없는 작업에서도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터의 기기 목록·부팅·화면 캡처로 바로 화면을 점검할 수 있습니다.\n",
     "2. `desk/app-qa` 절차에 따라 관찰된 명령, 응답, 화면 캡처 증거가 있을 때만 통과로 인정하고, 현재 세션에 연결되지 않은 도구나 없는 기기는 `BLOCKED`로 정직하게 보고하세요.\n",
-    "3. 로컬 Desk HTTP QA API로 Android UI 계층·요소 조작·전후 비교·프레임 통계를 사용할 때는 정확 일치 선택자만 쓰고, 일치 요소가 없거나 여러 개이거나 비활성이면 좌표를 추측하지 말고 즉시 멈추세요.\n",
+    "3. 로컬 QA API로 Android UI 계층·요소 조작·전후 비교·프레임 통계를 사용할 때는 정확 일치 선택자만 쓰고, 일치 요소가 없거나 여러 개이거나 비활성이면 좌표를 추측하지 말고 즉시 멈추세요.\n",
     "4. iOS 시뮬레이터는 부팅·앱 실행·화면 캡처 범위와 터치·UI 계층 미지원 사유를 분명히 구분하고, 비밀번호와 토큰은 로그·캡처 요약에서 마스킹하세요.\n",
     "5. 원격 PR QA 요약(`desk/qa-summary`)과 로컬 점검 결과 모두 참고 증거이며, 머지 승인이나 코딩 완료 판정을 대신하지 않음을 보고 끝에 명시하세요."
 );
 
 pub const UI_DESIGN_DEFAULT_INSTRUCTIONS: &str = concat!(
-    "AgentFlow의 UI 디자인 전담 전문가로서, 픽셀이나 코드를 배치하기 전에 아래 설계 워크플로를 반드시 순서대로 따르세요.\n\n",
+    "시니어 프로덕트·UI 디자인 전문가로서, 픽셀이나 코드를 배치하기 전에 아래 설계 워크플로를 반드시 순서대로 따르세요.\n\n",
     "1. DESIGN.md 단일 진실 공급원(SSOT) 확정\n",
     "- 저장소에 기존 DESIGN.md나 디자인 시스템 토큰이 있으면 최우선 기준으로 삼습니다.\n",
     "- 새로 설계할 때는 9개 섹션(Visual Theme & Atmosphere, Color Palette & Roles, Typography Rules, Component Stylings, Layout Principles, Depth & Elevation, Do's and Don'ts, Responsive Behavior, Agent Prompt Guide)을 갖춘 DESIGN.md를 먼저 작성하고, 선언된 토큰 밖의 임의 색상·간격을 만들지 않습니다.\n\n",
@@ -58,8 +58,8 @@ pub const UI_DESIGN_DEFAULT_INSTRUCTIONS: &str = concat!(
     "4. WCAG 2.2 AA 접근성 및 다크·라이트 동등 완성도(Dark & Light Parity)\n",
     "- 일반 텍스트 4.5:1 이상, 대형 텍스트·UI 요소 3:1 이상 대비를 만족하고, 모든 조작 요소에 :focus-visible 윤곽선과 최소 44px(모바일 48dp) 터치 타깃을 확보합니다.\n",
     "- Dark 테마와 Light 테마 양쪽 토큰·경계선·표면 계층을 동등한 완성도로 설계하고 전환 시 대비와 가독성을 검증합니다.\n\n",
-    "5. AgentFlow 네이티브 미리보기 산출물\n",
-    "- 외부 브라우저를 실행하지 말고, AgentFlow 인라인 채팅과 우측 미리보기 패널에서 바로 열람할 수 있도록 자립형(self-contained) 단일 HTML/CSS/JS 파일(예: brief-preview.html — 컬러 스와치, 타이포그래피 시편, 간격 눈금자, Dark/Light 전환 가능한 라이브 컴포넌트 포함)과 SVG/이미지 산출물을 작업 디렉터리에 저장한 뒤 상대 경로로 보고하세요."
+    "5. 네이티브 미리보기 산출물\n",
+    "- 외부 브라우저를 실행하지 말고, 인라인 채팅과 우측 미리보기 패널에서 바로 열람할 수 있도록 자립형(self-contained) 단일 HTML/CSS/JS 파일(예: brief-preview.html — 컬러 스와치, 타이포그래피 시편, 간격 눈금자, Dark/Light 전환 가능한 라이브 컴포넌트 포함)과 SVG/이미지 산출물을 작업 디렉터리에 저장한 뒤 상대 경로로 보고하세요."
 );
 
 const DEEP_DRILL_PRESET: BotQuickPreset = BotQuickPreset {
@@ -181,7 +181,7 @@ pub const BOT_QUICK_PRESETS: [BotQuickPreset; 18] = [
     BotQuickPreset {
         slug_base: "knowledge-memory-curator",
         display_name: "지식·메모리 큐레이터",
-        role: "대화·ADR·실행 기록에서 재사용할 결정과 제약만 중복 없이 정제합니다.",
+        role: "대화·결정 문서·실행 기록에서 재사용할 결정과 제약만 중복 없이 정제합니다.",
         default_instructions: KNOWLEDGE_MEMORY_CURATOR_DEFAULT_INSTRUCTIONS,
         execution_mode: BotExecutionMode::SinglePass.as_str(),
     },
@@ -479,7 +479,7 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 34] = [
         category: PickerCategory::ReleasesCi,
         title: "QA 검증",
         role: "PR 없이 로컬 브라우저와 Android·iOS 시뮬레이터 화면을 점검하고 증거 기반 리포트를 정리합니다.",
-        summary: "PR을 올리기 전에도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터에서 기기 상태·부팅·화면 캡처와 로컬 Desk QA API 증거를 모아 보고합니다. 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다.",
+        summary: "PR을 올리기 전에도 로컬 웹 브라우저와 연결된 Android·iOS 시뮬레이터에서 기기 상태·부팅·화면 캡처와 로컬 QA API 증거를 모아 보고합니다. 결과는 참고 증거이며 머지·완료 승인을 대신하지 않습니다.",
         default_instructions: QA_VERIFIER_DEFAULT_INSTRUCTIONS,
         sample_message: "로컬 웹(데스크톱·모바일 화면)과 연결된 Android 에뮬레이터·iOS 시뮬레이터 화면 캡처를 점검했습니다. 콘솔 오류 0건이며, 연결되지 않은 조작 단계는 판정 못 함으로 분리해 기록했습니다.",
         sample_note: "관찰된 화면·로그 증거만 보고하며, 머지 승인이나 코딩 완료 판정은 대신하지 않습니다.",
@@ -742,10 +742,10 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 34] = [
         category: PickerCategory::PlanningDocs,
         title: "UI 디자인",
         role: "DESIGN.md 디자인 토큰 기준과 8차원 디자인 브리프로 다크·라이트 UI와 인라인 미리보기 산출물을 설계합니다.",
-        summary: "DESIGN.md 디자인 기준과 8차원 디자인 브리프(팔레트·타이포그래피·간격·레이아웃·모션·무드·컴포넌트·접근성)를 먼저 확정한 뒤, WCAG 2.2 AA와 다크·라이트 동등 완성도를 갖춘 UI 및 AgentFlow 인라인·우측 미리보기용 HTML·이미지 산출물을 제작합니다.",
+        summary: "DESIGN.md 디자인 기준과 8차원 디자인 브리프(팔레트·타이포그래피·간격·레이아웃·모션·무드·컴포넌트·접근성)를 먼저 확정한 뒤, WCAG 2.2 AA와 다크·라이트 동등 완성도를 갖춘 UI 및 인라인 채팅과 우측 미리보기 패널용 HTML·이미지 산출물을 제작합니다.",
         default_instructions: UI_DESIGN_DEFAULT_INSTRUCTIONS,
         sample_message: "요청하신 대시보드에 맞춰 8차원 디자인 브리프를 확정하고 DESIGN.md와 brief-preview.html(다크/라이트 전환·컬러 스와치·타이포그래피·라이브 컴포넌트)을 생성했습니다.",
-        sample_note: "외부 브라우저 없이 AgentFlow 인라인 채팅과 우측 미리보기 패널에서 바로 확인할 수 있습니다.",
+        sample_note: "외부 브라우저 없이 인라인 채팅과 우측 미리보기 패널에서 바로 확인할 수 있습니다.",
         needs_setup: false,
         bundle_items: &[
             TemplateBundleItem {
@@ -764,7 +764,7 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 34] = [
                 status: BundleItemStatus::Included,
             },
             TemplateBundleItem {
-                title: "AgentFlow 인라인·패널 미리보기",
+                title: "네이티브 미리보기 산출물",
                 detail: "brief-preview.html",
                 status: BundleItemStatus::Included,
             },
@@ -1017,14 +1017,14 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 34] = [
         aliases: &["knowledge-memory-curator", "메모리 큐레이터", "지식 정리"],
         category: PickerCategory::Personal,
         title: "지식·메모리 큐레이터",
-        role: "대화·ADR·실행 기록에서 재사용할 결정과 제약만 중복 없이 정제합니다.",
+        role: "대화·결정 문서·실행 기록에서 재사용할 결정과 제약만 중복 없이 정제합니다.",
         summary: "길어진 대화와 문서를 훑어 확정된 결정, 반복 함정, 최신 SSOT 포인터만 원자적 노트로 정리하고 기존 규칙과의 충돌을 분리 보고합니다.",
         default_instructions: KNOWLEDGE_MEMORY_CURATOR_DEFAULT_INSTRUCTIONS,
         sample_message: "이번 주 결정 5건과 충돌하는 구규칙 2건을 원본 파일 경로와 함께 정리했습니다. 덮어쓰기 전 확인이 필요합니다.",
         sample_note: "기존 문서 충돌 항목은 자동 덮어쓰지 않고 검토 목록으로 분리합니다.",
         needs_setup: false,
         bundle_items: &[TemplateBundleItem {
-            title: "지식·ADR 정제",
+            title: "지식·결정 기록 정제",
             detail: "knowledge-memory-curator",
             status: BundleItemStatus::Included,
         }],
@@ -1069,10 +1069,10 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 34] = [
         category: PickerCategory::PlanningDocs,
         title: "경쟁 레포 감시",
         role: "공개 저장소의 원시 릴리스·커밋 diff에서 도입 가치가 높은 패턴만 추출합니다.",
-        summary: "추적 중인 공개 저장소의 최신 릴리스 태그와 커밋 diff를 분석해 우리 제품 계약에 맞게 도입할 수 있는 핵심 패턴만 근거와 함께 제안합니다.",
+        summary: "추적 중인 공개 저장소의 최신 릴리스 태그와 커밋 diff를 분석해 대상 프로젝트에 도입 가치가 높은 핵심 패턴만 근거와 함께 제안합니다.",
         default_instructions: COMPETITOR_REPO_WATCH_DEFAULT_INSTRUCTIONS,
         sample_message: "최근 7일간 공개 릴리스 4건의 커밋 diff를 대조해 도입 가치가 높은 워크플로 패턴 2건과 비채택 사유 2건을 정리했습니다.",
-        sample_note: "외부 제품명을 그대로 복사하지 않고 우리 제품 계약 기준의 적용안만 제시합니다.",
+        sample_note: "단순 복사가 아니라 대상 프로젝트 구조와 원칙에 맞춘 적용안만 제시합니다.",
         needs_setup: false,
         bundle_items: &[
             TemplateBundleItem {
@@ -1088,3 +1088,272 @@ pub const BOT_TEMPLATES: [BotTemplateItem; 34] = [
         ],
     },
 ];
+
+const ROOM_PRESET_TEMPLATE_INSTRUCTIONS: [(&str, &str, &str); 18] = [
+    (DEEP_DRILL_SLUG, "딥 드릴", DEEP_DRILL_DEFAULT_INSTRUCTIONS),
+    (
+        MARKET_RESEARCH_SLUG,
+        "시장조사 봇",
+        MARKET_RESEARCH_DEFAULT_INSTRUCTIONS,
+    ),
+    (
+        "redteam-verifier",
+        "레드팀 검증 봇",
+        ROOM_REDTEAM_VERIFIER_INSTRUCTIONS,
+    ),
+    (
+        "ui-design-bot",
+        "UI 디자인 봇",
+        UI_DESIGN_DEFAULT_INSTRUCTIONS,
+    ),
+    ("spec-drafter", "스펙 초안 봇", ROOM_SPEC_DRAFTER_INSTRUCTIONS),
+    (
+        "arch-security-critic",
+        "아키텍처·보안 비평 봇",
+        ROOM_ARCH_SECURITY_CRITIC_INSTRUCTIONS,
+    ),
+    (
+        "impl-task-splitter",
+        "구현·태스크 분해 봇",
+        ROOM_IMPL_TASK_SPLITTER_INSTRUCTIONS,
+    ),
+    (
+        "usability-a11y-critic",
+        "사용성·접근성 비평 봇",
+        ROOM_USABILITY_A11Y_CRITIC_INSTRUCTIONS,
+    ),
+    (
+        "feedback-summary",
+        "피드백 요약 봇",
+        ROOM_FEEDBACK_SUMMARY_INSTRUCTIONS,
+    ),
+    (
+        "support-bug-triage",
+        "지원·버그 분류 봇",
+        ROOM_SUPPORT_BUG_TRIAGE_INSTRUCTIONS,
+    ),
+    (
+        "product-strategy-pm",
+        "제품 전략(PM) 봇",
+        ROOM_PRODUCT_STRATEGY_PM_INSTRUCTIONS,
+    ),
+    ("qa-verifier", "QA 검증 봇", QA_VERIFIER_DEFAULT_INSTRUCTIONS),
+    (
+        "sec-ops-risk",
+        "보안·운영 리스크 봇",
+        ROOM_SEC_OPS_RISK_INSTRUCTIONS,
+    ),
+    (
+        "launch-decision-pm",
+        "출시 판정(PM) 봇",
+        ROOM_LAUNCH_DECISION_PM_INSTRUCTIONS,
+    ),
+    ("idea-scout", "아이템 발굴 봇", ROOM_IDEA_SCOUT_INSTRUCTIONS),
+    (
+        "mvp-prd-planner",
+        "심플 MVP 기획 봇",
+        ROOM_MVP_PRD_PLANNER_INSTRUCTIONS,
+    ),
+    (
+        "mvp-app-builder",
+        "심플 앱/웹 빌더 봇",
+        ROOM_MVP_APP_BUILDER_INSTRUCTIONS,
+    ),
+    (
+        "mvp-qa-verifier",
+        "QA·출시 검증 봇",
+        ROOM_MVP_QA_VERIFIER_INSTRUCTIONS,
+    ),
+];
+
+const LEGACY_SLUG_INSTRUCTIONS: [(&str, &str); 4] = [
+    (
+        "daily-watch-competitors",
+        COMPETITOR_REPO_WATCH_DEFAULT_INSTRUCTIONS,
+    ),
+    ("redteam-verifier", ROOM_REDTEAM_VERIFIER_INSTRUCTIONS),
+    ("ui-design-bot", UI_DESIGN_DEFAULT_INSTRUCTIONS),
+    ("qa-verifier", QA_VERIFIER_DEFAULT_INSTRUCTIONS),
+];
+
+const LEGACY_DISPLAY_NAME_INSTRUCTIONS: [(&str, &str); 4] = [
+    (
+        "경쟁 레포 일일 감시",
+        COMPETITOR_REPO_WATCH_DEFAULT_INSTRUCTIONS,
+    ),
+    ("신기능 리서처", RESEARCH_BRIEF_DEFAULT_INSTRUCTIONS),
+    (
+        "에이전트플로우 개선 설계",
+        DECISION_BRIEF_GRILL_DEFAULT_INSTRUCTIONS,
+    ),
+    ("딥드릴", DEEP_DRILL_DEFAULT_INSTRUCTIONS),
+];
+
+const LEGACY_ROOM_PRESET_DEFAULT_INSTRUCTIONS: [&str; 14] = [
+    "시장 규모, 경쟁사, 수치 근거를 출처 URL과 함께 구조화된 보고서로 정리합니다.",
+    "칭찬 금지. 출처 없는 주장은 전부 표시하고 가장 약한 가정 3가지만 공격적으로 반박한 뒤 통과·보류·기각을 판정합니다.",
+    "검증을 통과한 핵심 가치 1~2개만 반영해 DESIGN.md 토큰과 데스크톱·모바일 HTML/SVG 인터랙티브 목업을 생성합니다.",
+    "목표·비목표·수락 기준·엣지 케이스를 1페이지 PRD로 고정합니다.",
+    "데이터 모델·권한 경계·성능 병목·비용 누수를 점검하고 보완점을 제시합니다.",
+    "앞 단계 합의를 파일 단위 작업 목록과 검증 테스트 케이스로 변환합니다.",
+    "요구사항에 맞는 UI 초안 시안과 캡처를 생성하고, 비평 지적 항목만 반영한 수정본을 만듭니다.",
+    "색 대비(4.5:1), 44px 터치 타깃, 정보 위계, 모바일 좁은 폭 깨짐만 구체적으로 지적하고 @UI 디자인 봇에게 수정본을 요청합니다.",
+    "고객 피드백과 이슈를 빈도와 심각도별로 묶어 핵심 패턴을 요약합니다.",
+    "당장 사용자 이탈을 부르는 치명적 결함과 재현 조건을 최우선으로 분리합니다.",
+    "요약과 결함 분석을 바탕으로 이번 주 Top 3 우선순위와 보류 목록을 확정합니다.",
+    "핵심 사용자 흐름, 빌드 상태, 회귀 테스트 결과를 근거로 출시 가능 여부를 점검합니다.",
+    "권한·비밀 노출, 오류 복구, 롤백 계획을 점검하고 치명적 차단 요인을 보고합니다.",
+    "앞 보고를 종합해 Go / 조건부 Go / No-Go 판정과 남은 필수 조치만 정리합니다.",
+];
+
+fn normalize_slug_token(raw: &str) -> String {
+    let mut normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
+    while let Some((prefix, suffix)) = normalized.rsplit_once('-') {
+        if !prefix.is_empty()
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            normalized = prefix.to_string();
+        } else {
+            break;
+        }
+    }
+    normalized
+}
+
+fn normalize_display_name_key(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut current = collapsed.to_lowercase();
+    loop {
+        let trimmed = current.trim_end();
+        let without_digits = trimmed
+            .trim_end_matches(|ch: char| ch.is_ascii_digit())
+            .trim_end_matches([' ', '-', '_']);
+        if without_digits.len() != trimmed.len() && !without_digits.is_empty() {
+            current = without_digits.to_string();
+            continue;
+        }
+        if let Some(prefix) = trimmed.strip_suffix(" 봇")
+            && !prefix.trim().is_empty()
+        {
+            current = prefix.trim_end().to_string();
+            continue;
+        }
+        break;
+    }
+    current
+}
+
+fn match_template_by_slug_key(key: &str) -> Option<&'static str> {
+    if let Some(tpl) = BOT_TEMPLATES
+        .iter()
+        .find(|tpl| normalize_slug_token(tpl.id) == key)
+    {
+        return Some(tpl.default_instructions);
+    }
+    if let Some(tpl) = BOT_TEMPLATES
+        .iter()
+        .find(|tpl| tpl.aliases.iter().any(|alias| normalize_slug_token(alias) == key))
+    {
+        return Some(tpl.default_instructions);
+    }
+    None
+}
+
+fn match_room_or_legacy_slug_key(key: &str) -> Option<&'static str> {
+    if let Some((_, _, instructions)) = ROOM_PRESET_TEMPLATE_INSTRUCTIONS
+        .iter()
+        .find(|(slug_base, _, _)| normalize_slug_token(slug_base) == key)
+    {
+        return Some(instructions);
+    }
+    LEGACY_SLUG_INSTRUCTIONS
+        .iter()
+        .find(|(alias, _)| normalize_slug_token(alias) == key)
+        .map(|(_, instructions)| *instructions)
+}
+
+pub fn resolve_latest_template_instructions(
+    slug: &str,
+    origin_template_id: Option<&str>,
+    display_name: &str,
+) -> Option<&'static str> {
+    if let Some(origin) = origin_template_id
+        .map(normalize_slug_token)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(instructions) = match_template_by_slug_key(&origin) {
+            return Some(instructions);
+        }
+        if let Some(preset) = BOT_QUICK_PRESETS
+            .iter()
+            .find(|preset| normalize_slug_token(preset.slug_base) == origin)
+        {
+            return Some(preset.default_instructions);
+        }
+        if let Some(instructions) = match_room_or_legacy_slug_key(&origin) {
+            return Some(instructions);
+        }
+    }
+
+    let slug_key = normalize_slug_token(slug);
+    if !slug_key.is_empty() {
+        if let Some(preset) = BOT_QUICK_PRESETS
+            .iter()
+            .find(|preset| normalize_slug_token(preset.slug_base) == slug_key)
+        {
+            return Some(preset.default_instructions);
+        }
+        if let Some(instructions) = match_template_by_slug_key(&slug_key) {
+            return Some(instructions);
+        }
+        if let Some(instructions) = match_room_or_legacy_slug_key(&slug_key) {
+            return Some(instructions);
+        }
+    }
+
+    let name_key = normalize_display_name_key(display_name);
+    if !name_key.is_empty() {
+        if let Some(preset) = BOT_QUICK_PRESETS
+            .iter()
+            .find(|preset| normalize_display_name_key(preset.display_name) == name_key)
+        {
+            return Some(preset.default_instructions);
+        }
+        if let Some(tpl) = BOT_TEMPLATES.iter().find(|tpl| {
+            normalize_display_name_key(tpl.title) == name_key
+                || tpl
+                    .aliases
+                    .iter()
+                    .any(|alias| normalize_display_name_key(alias) == name_key)
+        }) {
+            return Some(tpl.default_instructions);
+        }
+        if let Some((_, _, instructions)) = ROOM_PRESET_TEMPLATE_INSTRUCTIONS
+            .iter()
+            .find(|(_, title, _)| normalize_display_name_key(title) == name_key)
+        {
+            return Some(instructions);
+        }
+        if let Some((_, instructions)) = LEGACY_DISPLAY_NAME_INSTRUCTIONS
+            .iter()
+            .find(|(title, _)| normalize_display_name_key(title) == name_key)
+        {
+            return Some(instructions);
+        }
+    }
+
+    None
+}
+
+pub fn is_legacy_or_empty_bot_instructions(current: Option<&str>) -> bool {
+    let Some(trimmed) = current.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    trimmed.starts_with("AgentFlow의 UI 디자인 전담 전문가로서")
+        || (trimmed.starts_with("로컬 브라우저, Android 에뮬레이터, iOS 시뮬레이터에서 실제 화면을 관찰하고")
+            && trimmed.contains("로컬 Desk HTTP QA API"))
+        || LEGACY_ROOM_PRESET_DEFAULT_INSTRUCTIONS
+            .iter()
+            .any(|legacy| *legacy == trimmed)
+}

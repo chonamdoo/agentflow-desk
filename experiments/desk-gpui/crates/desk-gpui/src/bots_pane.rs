@@ -1043,6 +1043,7 @@ pub struct BotListItemView {
     pub exec_tier: u8,
     pub policy_epoch: u64,
     pub soul_sha256: Option<String>,
+    pub instructions_md: Option<String>,
     pub is_primary: bool,
 }
 
@@ -1580,6 +1581,49 @@ fn is_schedule_only_bot(bot: &BotListItemView) -> bool {
 
 fn is_room_eligible_bot(bot: &BotListItemView) -> bool {
     !is_bot_archived(bot) && !is_bot_estopped(bot) && !is_schedule_only_bot(bot)
+}
+
+pub fn outdated_template_bots(bots: &[BotListItemView]) -> Vec<(String, &'static str)> {
+    bots.iter()
+        .filter(|bot| !is_bot_archived(bot) && !is_bot_estopped(bot))
+        .filter_map(|bot| {
+            let latest = crate::add_bot_modal::resolve_latest_template_instructions(
+                &bot.slug,
+                bot.origin_template_id.as_deref(),
+                &bot.name,
+            )?;
+            let current = bot
+                .instructions_md
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            (current != Some(latest.trim())).then(|| (bot.bot_id.clone(), latest))
+        })
+        .collect()
+}
+
+pub fn legacy_upgradeable_bots(bots: &[BotListItemView]) -> Vec<(String, &'static str)> {
+    bots.iter()
+        .filter(|bot| !is_bot_archived(bot) && !is_bot_estopped(bot))
+        .filter_map(|bot| {
+            if !crate::add_bot_modal::is_legacy_or_empty_bot_instructions(
+                bot.instructions_md.as_deref(),
+            ) {
+                return None;
+            }
+            let latest = crate::add_bot_modal::resolve_latest_template_instructions(
+                &bot.slug,
+                bot.origin_template_id.as_deref(),
+                &bot.name,
+            )?;
+            let current = bot
+                .instructions_md
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            (current != Some(latest.trim())).then(|| (bot.bot_id.clone(), latest))
+        })
+        .collect()
 }
 
 fn is_default_deep_drill_bot(bot: &BotListItemView) -> bool {
@@ -2120,6 +2164,7 @@ pub struct BotsPane {
     finished_chat_messages_by_bot: HashMap<String, HashSet<String>>,
     settings_by_bot: HashMap<String, (Instant, BotChatSettings)>,
     updating_execution_modes: HashSet<String>,
+    upgrading_template_bot_ids: HashSet<String>,
     walkthrough_by_bot: HashMap<String, BotWalkthroughView>,
     genui_blocks_by_bot: HashMap<String, Vec<GenUiBlock>>,
     browser_state_by_bot: HashMap<String, BotBrowserViewState>,
@@ -2239,6 +2284,7 @@ pub struct BotsPane {
     pub on_load_bot_messages_page: Option<LoadBotMessagesPageHandler>,
     pub on_load_room_messages_page: Option<LoadRoomMessagesPageHandler>,
     pub on_load_tool_output_blob: Option<LoadToolOutputBlobHandler>,
+    pub on_upgrade_bot_instructions: Option<Arc<dyn Fn(Vec<(String, String)>) + Send + Sync>>,
     pub workspace_root: Option<PathBuf>,
     streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<LayoutProbe>,
@@ -2279,6 +2325,7 @@ impl BotsPane {
             finished_chat_messages_by_bot: HashMap::new(),
             settings_by_bot: HashMap::new(),
             updating_execution_modes: HashSet::new(),
+            upgrading_template_bot_ids: HashSet::new(),
             walkthrough_by_bot: HashMap::new(),
             genui_blocks_by_bot: HashMap::new(),
             browser_state_by_bot: HashMap::new(),
@@ -2397,6 +2444,7 @@ impl BotsPane {
             on_load_bot_messages_page: None,
             on_load_room_messages_page: None,
             on_load_tool_output_blob: None,
+            on_upgrade_bot_instructions: None,
             workspace_root: None,
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
@@ -2615,6 +2663,7 @@ impl BotsPane {
         self.finished_chat_messages_by_bot.remove(bot_id);
         self.settings_by_bot.remove(bot_id);
         self.updating_execution_modes.remove(bot_id);
+        self.upgrading_template_bot_ids.remove(bot_id);
         self.walkthrough_by_bot.remove(bot_id);
         self.genui_blocks_by_bot.remove(bot_id);
         self.browser_state_by_bot.remove(bot_id);
@@ -3231,8 +3280,76 @@ impl BotsPane {
         {
             return;
         }
+        let normalized_instructions = settings
+            .instructions_md
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+        if let Some(bot) = self.bots.iter_mut().find(|b| b.bot_id == bot_id) {
+            bot.instructions_md = normalized_instructions;
+        }
         self.settings_by_bot
             .insert(bot_id.to_string(), (requested_at, settings));
+        cx.notify();
+    }
+
+    pub fn apply_bot_instructions_snapshots(
+        &mut self,
+        snapshots: Vec<(String, Option<String>, Option<String>)>,
+        requested_at: Instant,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for (bot_id, instructions_md, execution_mode) in snapshots {
+            if self
+                .settings_by_bot
+                .get(&bot_id)
+                .is_some_and(|(last, _)| *last > requested_at)
+            {
+                continue;
+            }
+            let normalized = instructions_md.filter(|s| !s.trim().is_empty());
+            if let Some(bot) = self.bots.iter_mut().find(|b| b.bot_id == bot_id)
+                && bot.instructions_md != normalized
+            {
+                bot.instructions_md = normalized.clone();
+                changed = true;
+            }
+            let entry = self
+                .settings_by_bot
+                .entry(bot_id)
+                .or_insert_with(|| (requested_at, BotChatSettings::default()));
+            entry.0 = requested_at;
+            if entry.1.instructions_md != normalized {
+                entry.1.instructions_md = normalized;
+                changed = true;
+            }
+            if let Some(mode) = execution_mode {
+                entry.1.execution_mode = Some(mode);
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn trigger_upgrade_outdated_template_bots(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !self.upgrading_template_bot_ids.is_empty() {
+            return;
+        }
+        let Some(handler) = self.on_upgrade_bot_instructions.clone() else {
+            return;
+        };
+        let upgrades: Vec<(String, String)> = outdated_template_bots(&self.bots)
+            .into_iter()
+            .map(|(bot_id, latest)| (bot_id, latest.to_string()))
+            .collect();
+        if upgrades.is_empty() {
+            return;
+        }
+        for (bot_id, _) in &upgrades {
+            self.upgrading_template_bot_ids.insert(bot_id.clone());
+        }
+        handler(upgrades);
         cx.notify();
     }
 
@@ -3243,6 +3360,7 @@ impl BotsPane {
         cx: &mut Context<Self>,
     ) {
         self.updating_execution_modes.remove(bot_id);
+        self.upgrading_template_bot_ids.remove(bot_id);
         match result {
             Ok(update) => {
                 let (timestamp, settings) = self
@@ -3252,8 +3370,11 @@ impl BotsPane {
                 *timestamp = Instant::now();
                 settings.execution_mode = update.execution_mode.or(settings.execution_mode.take());
                 if let Some(instructions) = update.instructions_md {
-                    settings.instructions_md =
-                        (!instructions.trim().is_empty()).then_some(instructions);
+                    let normalized = (!instructions.trim().is_empty()).then_some(instructions);
+                    settings.instructions_md = normalized.clone();
+                    if let Some(bot) = self.bots.iter_mut().find(|b| b.bot_id == bot_id) {
+                        bot.instructions_md = normalized;
+                    }
                 }
             }
             Err(message) if self.selected_bot_id.as_deref() == Some(bot_id) => {
@@ -7229,6 +7350,8 @@ impl BotsPane {
         let Some(bot) = active_bot else {
             let on_open_web = self.callbacks.on_open_web_bots.clone();
             let on_refresh = self.callbacks.on_refresh.clone();
+            let outdated_count = outdated_template_bots(&self.bots).len();
+            let upgrading_templates = !self.upgrading_template_bot_ids.is_empty();
             return div()
                 .flex_1()
                 .min_w_0()
@@ -7258,6 +7381,7 @@ impl BotsPane {
                         .mt_2()
                         .flex()
                         .items_center()
+                        .flex_wrap()
                         .gap(px(8.0))
                         .child(
                             div()
@@ -7290,7 +7414,36 @@ impl BotsPane {
                                 .cursor_pointer()
                                 .on_click(move |_, _, _| on_open_web())
                                 .child("새 봇 추가"),
-                        ),
+                        )
+                        .when(outdated_count > 0, |row| {
+                            row.child(
+                                div()
+                                    .id("bots-empty-upgrade-template-instructions-btn")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(8.0))
+                                    .bg(palette.tint_bg(palette.ember))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(palette.tint_border(palette.ember))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(palette.ember))
+                                    .whitespace_nowrap()
+                                    .when(!upgrading_templates, |btn| {
+                                        btn.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.trigger_upgrade_outdated_template_bots(cx);
+                                            },
+                                        ))
+                                    })
+                                    .child(if upgrading_templates {
+                                        "지침 최신화 중…".to_string()
+                                    } else {
+                                        format!("기존 봇 지침 최신화 ({outdated_count})")
+                                    }),
+                            )
+                        }),
                 );
         };
 
@@ -7490,6 +7643,8 @@ impl BotsPane {
             .get(&bot.bot_id)
             .and_then(format_bot_subagent_badge);
         let subagent_bot_id = bot.bot_id.clone();
+        let outdated_template_count = outdated_template_bots(&self.bots).len();
+        let upgrading_templates = !self.upgrading_template_bot_ids.is_empty();
 
         let actions_bar = div()
             .flex()
@@ -7499,6 +7654,37 @@ impl BotsPane {
             .max_w_full()
             .gap(px(8.0))
             .flex_shrink_0()
+            .when(outdated_template_count > 0, |bar| {
+                bar.child(
+                    div()
+                        .id("bots-upgrade-template-instructions-btn")
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(palette.tint_bg(palette.ember))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(palette.tint_border(palette.ember))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if busy || upgrading_templates {
+                            rgb(palette.fg4)
+                        } else {
+                            rgb(palette.ember)
+                        })
+                        .whitespace_nowrap()
+                        .when(!busy && !upgrading_templates, |btn| {
+                            btn.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_upgrade_outdated_template_bots(cx);
+                            }))
+                        })
+                        .child(if upgrading_templates {
+                            "지침 최신화 중…".to_string()
+                        } else {
+                            format!("기존 봇 지침 최신화 ({outdated_template_count})")
+                        }),
+                )
+            })
             .when_some(subagent_badge, |bar, (label, tone)| {
                 let bid = subagent_bot_id.clone();
                 bar.child(
@@ -18493,6 +18679,7 @@ mod tests {
             exec_tier: 1,
             policy_epoch: 1,
             soul_sha256: None,
+            instructions_md: None,
             is_primary: false,
         }
     }
@@ -19906,6 +20093,7 @@ mod tests {
             exec_tier: 1,
             policy_epoch: 1,
             soul_sha256: None,
+            instructions_md: None,
             is_primary: primary,
         };
 
@@ -22050,6 +22238,81 @@ mod tests {
                 &mut turns,
             ),
             BotChatProgressOutcome::Finished(WorkingVisualState::Done)
+        );
+    }
+
+    #[test]
+    fn outdated_and_legacy_upgradeable_bots_filter_active_templates_safely() {
+        let mut outdated_empty = sample_bot("b-coding", "코딩", "개발", None, "active");
+        outdated_empty.slug = "coding-lead-2".to_string();
+        outdated_empty.instructions_md = None;
+
+        let mut outdated_legacy = sample_bot("b-redteam", "레드팀 검증 봇", "검증", None, "idle");
+        outdated_legacy.slug = "redteam-verifier".to_string();
+        outdated_legacy.instructions_md = Some(
+            "칭찬 금지. 출처 없는 주장은 전부 표시하고 가장 약한 가정 3가지만 공격적으로 반박한 뒤 통과·보류·기각을 판정합니다."
+                .to_string(),
+        );
+
+        let mut outdated_custom =
+            sample_bot("b-custom-watch", "경쟁 레포 일일 감시", "감시", None, "active");
+        outdated_custom.slug = "daily-watch-competitors".to_string();
+        outdated_custom.instructions_md = Some("사용자 지정 감시 지침".to_string());
+
+        let mut already_latest = sample_bot("b-latest", "시장조사", "조사", Some("market-research"), "active");
+        already_latest.slug = "market-research".to_string();
+        already_latest.instructions_md =
+            Some(crate::add_bot_modal::MARKET_RESEARCH_DEFAULT_INSTRUCTIONS.to_string());
+
+        let mut archived_outdated = sample_bot("b-archived", "코딩", "개발", None, "archived");
+        archived_outdated.slug = "coding-lead".to_string();
+        archived_outdated.instructions_md = None;
+
+        let mut unmatched_custom = sample_bot("b-unmatched", "개인 메모 도우미", "메모", None, "active");
+        unmatched_custom.slug = "personal-memo-bot".to_string();
+        unmatched_custom.instructions_md = None;
+
+        let roster = vec![
+            outdated_empty,
+            outdated_legacy,
+            outdated_custom,
+            already_latest,
+            archived_outdated,
+            unmatched_custom,
+        ];
+
+        let outdated = outdated_template_bots(&roster);
+        assert_eq!(
+            outdated,
+            vec![
+                (
+                    "b-coding".to_string(),
+                    crate::add_bot_modal::CODING_LEAD_DEFAULT_INSTRUCTIONS
+                ),
+                (
+                    "b-redteam".to_string(),
+                    crate::add_bot_modal::ROOM_REDTEAM_VERIFIER_INSTRUCTIONS
+                ),
+                (
+                    "b-custom-watch".to_string(),
+                    crate::add_bot_modal::COMPETITOR_REPO_WATCH_DEFAULT_INSTRUCTIONS
+                ),
+            ]
+        );
+
+        let legacy_auto = legacy_upgradeable_bots(&roster);
+        assert_eq!(
+            legacy_auto,
+            vec![
+                (
+                    "b-coding".to_string(),
+                    crate::add_bot_modal::CODING_LEAD_DEFAULT_INSTRUCTIONS
+                ),
+                (
+                    "b-redteam".to_string(),
+                    crate::add_bot_modal::ROOM_REDTEAM_VERIFIER_INSTRUCTIONS
+                ),
+            ]
         );
     }
 }

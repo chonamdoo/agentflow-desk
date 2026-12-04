@@ -114,6 +114,18 @@ mod add_bot_modal {
         pub active_runs: Vec<PickerBotRunEntry>,
         pub last_message: Option<PickerBotMessageEntry>,
     }
+
+    pub fn resolve_latest_template_instructions(
+        _slug: &str,
+        _origin_template_id: Option<&str>,
+        _display_name: &str,
+    ) -> Option<&'static str> {
+        None
+    }
+
+    pub fn is_legacy_or_empty_bot_instructions(_current: Option<&str>) -> bool {
+        false
+    }
 }
 
 use std::cell::RefCell;
@@ -536,6 +548,7 @@ fn measure_approval_reason_callouts(window: &mut Window, cx: &mut App, failures:
             exec_tier: 1,
             policy_epoch: 1,
             soul_sha256: None,
+            instructions_md: None,
             is_primary: true,
         };
         p.set_bots(vec![bot], None, cx);
@@ -1894,6 +1907,7 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             exec_tier: 1,
             policy_epoch: 1,
             soul_sha256: None,
+            instructions_md: None,
             is_primary: true,
         };
         p.set_bots(vec![bot], Some("bot-10k".to_string()), cx);
@@ -2197,6 +2211,7 @@ fn measure_wave2_virtualized_transcript_prepend_anchor_and_compact_card(
             exec_tier: 1,
             policy_epoch: 1,
             soul_sha256: None,
+            instructions_md: None,
             is_primary: true,
         };
         p.set_bots(vec![switched_bot], Some("bot-10k".to_string()), cx);

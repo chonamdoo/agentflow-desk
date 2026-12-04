@@ -104,6 +104,8 @@ pub struct BotSummary {
     pub provider_binding: Option<BotProviderBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_config: Option<BotSubagentConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions_md: Option<String>,
 }
 
 fn default_subagent_mode() -> String {

@@ -375,6 +375,10 @@ pub enum BackendMsg {
         )>,
         requested_at: Instant,
     },
+    BotInstructionsSnapshotsLoaded {
+        snapshots: Vec<(String, Option<String>, Option<String>)>,
+        requested_at: Instant,
+    },
     BotsLoaded {
         estop: bool,
         bots: Vec<BotSummary>,
@@ -6666,8 +6670,8 @@ async fn fetch_and_emit_bots(
         .iter()
         .filter(|b| {
             Some(b.bot_id.as_str()) != target_bot_id.as_deref()
-                && b.provider_preference.is_none()
-                && b.provider_binding.is_none()
+                && ((b.provider_preference.is_none() && b.provider_binding.is_none())
+                    || b.instructions_md.is_none())
         })
         .map(|b| b.bot_id.clone())
         .collect();
@@ -6680,34 +6684,7 @@ async fn fetch_and_emit_bots(
         })
         .await;
 
-    if !extra_bot_ids.is_empty() {
-        let client_prefs = client.clone();
-        let tx_prefs = tx.clone();
-        tokio::spawn(async move {
-            let mut join_set = tokio::task::JoinSet::new();
-            for bid in extra_bot_ids {
-                let c = client_prefs.clone();
-                join_set.spawn(async move {
-                    let detail = c.get_bot_detail(&bid).await.ok()?;
-                    Some((bid, detail.provider_preference, detail.provider_binding))
-                });
-            }
-            let mut prefs = Vec::new();
-            while let Some(res) = join_set.join_next().await {
-                if let Ok(Some(entry)) = res {
-                    prefs.push(entry);
-                }
-            }
-            if !prefs.is_empty() {
-                let _ = tx_prefs
-                    .send(BackendMsg::BotModelPreferencesLoaded {
-                        prefs,
-                        requested_at,
-                    })
-                    .await;
-            }
-        });
-    }
+    spawn_missing_bot_detail_fetch(client, tx, extra_bot_ids, requested_at);
 
     if let Ok(cards) = client.list_bot_approvals().await {
         let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
@@ -6728,6 +6705,11 @@ async fn fetch_and_emit_bots_summary(
     let (status_res, bots_res) = tokio::join!(client.get_bots_status(), client.list_bots());
     let status = status_res.map_err(|e| e.to_string())?;
     let bots = bots_res.map_err(|e| e.to_string())?;
+    let missing_detail_ids: Vec<String> = bots
+        .iter()
+        .filter(|b| b.instructions_md.is_none())
+        .map(|b| b.bot_id.clone())
+        .collect();
     let _ = tx
         .send(BackendMsg::BotsLoaded {
             estop: status.estop,
@@ -6735,10 +6717,64 @@ async fn fetch_and_emit_bots_summary(
             requested_at,
         })
         .await;
+    spawn_missing_bot_detail_fetch(client, tx, missing_detail_ids, requested_at);
     if let Ok(cards) = client.list_bot_approvals().await {
         let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
     }
     Ok(())
+}
+
+fn spawn_missing_bot_detail_fetch(
+    client: &DeskClient,
+    tx: &async_channel::Sender<BackendMsg>,
+    bot_ids: Vec<String>,
+    requested_at: Instant,
+) {
+    if bot_ids.is_empty() {
+        return;
+    }
+    let client_details = client.clone();
+    let tx_details = tx.clone();
+    tokio::spawn(async move {
+        let mut join_set = tokio::task::JoinSet::new();
+        for bid in bot_ids {
+            let c = client_details.clone();
+            join_set.spawn(async move {
+                let detail = c.get_bot_detail(&bid).await.ok()?;
+                Some((
+                    bid,
+                    detail.provider_preference,
+                    detail.provider_binding,
+                    detail.instructions_md,
+                    detail.execution_mode.or(detail.bot.execution_mode),
+                ))
+            });
+        }
+        let mut prefs = Vec::new();
+        let mut snapshots = Vec::new();
+        while let Some(res) = join_set.join_next().await {
+            if let Ok(Some((bid, pref, binding, instructions_md, execution_mode))) = res {
+                prefs.push((bid.clone(), pref, binding));
+                snapshots.push((bid, instructions_md, execution_mode));
+            }
+        }
+        if !prefs.is_empty() {
+            let _ = tx_details
+                .send(BackendMsg::BotModelPreferencesLoaded {
+                    prefs,
+                    requested_at,
+                })
+                .await;
+        }
+        if !snapshots.is_empty() {
+            let _ = tx_details
+                .send(BackendMsg::BotInstructionsSnapshotsLoaded {
+                    snapshots,
+                    requested_at,
+                })
+                .await;
+        }
+    });
 }
 
 async fn fetch_network_bundle(
