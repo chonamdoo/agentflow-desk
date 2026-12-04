@@ -11792,6 +11792,8 @@ impl DeskApp {
                             flow_list = flow_list.child(
                                 div()
                                     .id(("project-tasks-custom-flow", cidx))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .px(px(7.0))
                                     .py(px(2.5))
                                     .rounded(px(radius::PILL))
@@ -12594,6 +12596,8 @@ impl DeskApp {
             for name in ["Slack", "Discord", "Telegram", "Gmail", "소셜"] {
                 channel_chips = channel_chips.child(
                     div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
                         .px(px(8.0))
                         .py(px(2.5))
                         .rounded(px(radius::PILL))
