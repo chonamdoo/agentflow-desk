@@ -3,7 +3,7 @@
   <h1>AgentFlow Desk</h1>
   <p>코딩 에이전트 세션, 1:1·멀티 봇 협업, 작업 흐름(DAG), 코드 변경(diff) 검토, 모바일 연결을 한 창에서 다루는 macOS 네이티브 앱</p>
   <p>
-    <a href="https://github.com/chonamdoo/agentflow-desk-releases/releases"><img src="https://img.shields.io/badge/Release-v0.7.11-3B82F6" alt="Release v0.7.11" /></a>
+    <a href="https://github.com/chonamdoo/agentflow/releases"><img src="https://img.shields.io/badge/Release-v0.7.11-3B82F6" alt="Release v0.7.11" /></a>
     <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-0B0D12?logo=apple&logoColor=white" alt="macOS 14+ Apple Silicon" />
     <img src="https://img.shields.io/badge/UI-Rust%20GPUI%20(Metal%20%2B%20CoreText)-F5A93C" alt="Rust GPUI" />
     <img src="https://img.shields.io/badge/Server-Standalone%20Rust-1F2937" alt="Standalone Rust Server" />
@@ -76,7 +76,7 @@ Metal과 CoreText 기반 Rust GPUI 클라이언트에 단독 Rust 서버(`af-des
 
 > **지원 환경**: macOS 14.0 (Sonoma) 이상, Apple Silicon Mac (M1 이상). Intel Mac은 지원하지 않습니다.
 
-1. [Releases](https://github.com/chonamdoo/agentflow-desk-releases/releases)에서 `AgentFlow-0.7.11-apple-silicon.dmg`를 내려받아 `AgentFlow.app`을 `응용 프로그램(Applications)` 폴더로 복사합니다.
+1. [Releases](https://github.com/chonamdoo/agentflow/releases)에서 `AgentFlow-0.7.11-apple-silicon.dmg`를 내려받아 `AgentFlow.app`을 `응용 프로그램(Applications)` 폴더로 복사합니다.
 2. Ad-hoc 서명 프리뷰 빌드이므로 처음 실행할 때 Gatekeeper 경고가 나타나면 아래 명령을 터미널에서 한 번 실행한 뒤 앱을 엽니다.
    ```sh
    xattr -dr com.apple.quarantine /Applications/AgentFlow.app
@@ -160,7 +160,7 @@ sh tools/lint-diff.sh --staged
 
 최신 macOS Apple Silicon DMG와 체크섬 파일은 공개 배포 저장소에서 내려받습니다.
 
-- 배포 페이지: [chonamdoo/agentflow-desk-releases](https://github.com/chonamdoo/agentflow-desk-releases/releases)
+- 배포 페이지: [chonamdoo/agentflow](https://github.com/chonamdoo/agentflow/releases)
 
 내려받은 파일의 SHA-256 해시를 검증하려면 아래 명령을 실행합니다.
 
