@@ -72,6 +72,43 @@ function applySession(
   };
 }
 
+function clearArchivedRoleSession(
+  roleSessions: Snapshot["roleSessions"],
+  session: Session,
+): Snapshot["roleSessions"] {
+  if (!roleSessions || !session.archivedAt) return roleSessions;
+  if (session.role === "orchestrator" && roleSessions.orchestrator === session.id) {
+    return { ...roleSessions, orchestrator: null };
+  }
+  if (
+    session.role === "pm" &&
+    session.projectId &&
+    roleSessions.pms[session.projectId] === session.id
+  ) {
+    const { [session.projectId]: _removed, ...restPms } = roleSessions.pms;
+    return { ...roleSessions, pms: restPms };
+  }
+  return roleSessions;
+}
+
+export function withArchivedSession(
+  snap: Snapshot,
+  sessionId: string,
+  patch: Partial<Session> & { archivedAt: string },
+): Snapshot {
+  const prev = snap.sessions.find((s) => s.id === sessionId);
+  if (!prev) return snap;
+  const nextSession: Session = { ...prev, ...patch };
+  const applied = applySession(snap, nextSession, false);
+  const roleSessions = clearArchivedRoleSession(snap.roleSessions, nextSession);
+  return {
+    ...snap,
+    sessions: applied.sessions,
+    archivedSessionCounts: applied.archivedSessionCounts,
+    ...(roleSessions !== snap.roleSessions ? { roleSessions } : {}),
+  };
+}
+
 /**
  * Add a project the UI just created, unless its `project.created` event got there first (that
  * copy is the server's latest). The event still applies when it arrives: the seq is unchanged.
@@ -158,9 +195,17 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
       );
       break;
     }
-    case "project.archived":
-      if (!snap.af) next.projects = snap.projects.filter((p) => p.id !== env.payload.projectId);
+    case "project.archived": {
+      const archivedId = env.payload.projectId;
+      next.projects = snap.projects.filter((p) => p.id !== archivedId);
+      if (snap.af) {
+        next.af = {
+          ...snap.af,
+          projects: snap.af.projects.filter((p) => p.id !== archivedId),
+        };
+      }
       break;
+    }
     case "projects.reordered": {
       const isAfMode = snap.af !== undefined;
       if (!isAfMode) {
@@ -170,14 +215,33 @@ export function applyDomainEvent(snap: Snapshot, env: EventEnvelope): Snapshot {
     }
     case "session.created":
     case "session.updated": {
+      const session = env.payload.session;
       const applied = applySession(
         snap,
-        env.payload.session,
+        session,
         env.type === "session.created",
         env.type === "session.updated" ? env.payload.originalProjectId : undefined,
       );
       next.sessions = applied.sessions;
       next.archivedSessionCounts = applied.archivedSessionCounts;
+      if (env.type === "session.created" && !session.archivedAt) {
+        if (session.role === "orchestrator") {
+          next.roleSessions = {
+            orchestrator: session.id,
+            pms: snap.roleSessions?.pms ?? {},
+          };
+        } else if (session.role === "pm" && session.projectId) {
+          next.roleSessions = {
+            orchestrator: snap.roleSessions?.orchestrator ?? null,
+            pms: {
+              ...(snap.roleSessions?.pms ?? {}),
+              [session.projectId]: session.id,
+            },
+          };
+        }
+      } else if (env.type === "session.updated" && session.archivedAt) {
+        next.roleSessions = clearArchivedRoleSession(snap.roleSessions, session);
+      }
       break;
     }
     case "inbox.created":

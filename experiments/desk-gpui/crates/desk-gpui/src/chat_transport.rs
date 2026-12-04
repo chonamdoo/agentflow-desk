@@ -51,8 +51,37 @@ impl BackendController {
                 }.ok_or(SendFailure::ConnectionChanged)?;
                 match &intent.origin.chat {
                     Chat::Existing(sid) => {
-                        let response = client.send_session_message_with_attachments(sid, &intent.content.text, &files, WhenBusy::Queue)
-                            .await.map_err(classify_send_error)?;
+                        let response = match client
+                            .send_session_message_with_options(
+                                sid,
+                                &intent.content.text,
+                                &files,
+                                WhenBusy::Queue,
+                                intent.content.model_selection.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok(response) => response,
+                            Err(DeskError::HttpStatus { status: 400, ref message })
+                                if intent.content.model_selection.is_some()
+                                    && (message.contains("model_unavailable")
+                                        || message.contains("invalid_model_selection")
+                                        || message.contains("invalid_effort")
+                                        || message.contains("subscription model")) =>
+                            {
+                                client
+                                    .send_session_message_with_options(
+                                        sid,
+                                        &intent.content.text,
+                                        &files,
+                                        WhenBusy::Queue,
+                                        None,
+                                    )
+                                    .await
+                                    .map_err(classify_send_error)?
+                            }
+                            Err(err) => return Err(classify_send_error(err)),
+                        };
                         match response.status {
                             SendMessageStatus::Sent | SendMessageStatus::Steered | SendMessageStatus::Queued => Ok(None),
                             SendMessageStatus::Unknown => Err(SendFailure::Unknown),

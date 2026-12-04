@@ -346,8 +346,9 @@ async fn ws_retention_gap_emits_explicit_resync_required_frame() {
         .expect("frame")
         .expect("ok");
     let resync_json: Value = serde_json::from_str(first.to_text().expect("txt")).expect("json");
-    assert_eq!(resync_json["type"], "resync_required");
-    assert_eq!(resync_json["reason"], "retention_gap");
+    assert_eq!(resync_json["type"], "resync");
+    assert_eq!(resync_json["reason"], "gap");
+    assert_eq!(resync_json["seq"], 20);
     assert_eq!(resync_json["requestedFromSeq"], 3);
     assert_eq!(resync_json["minAvailableSeq"], 11);
     assert_eq!(resync_json["headSeq"], 20);

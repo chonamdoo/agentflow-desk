@@ -72,7 +72,7 @@ export const StartFreshRoleResponse = z.object({
   /** The role's new session: empty apart from CodeDen's system prompt; its first turn gets the digest. */
   session: Session,
   /** The archived session, still reachable by its link (and, for a PM, the project's archived list). */
-  archivedSessionId: Id,
+  archivedSessionId: Id.nullish(),
 });
 export type StartFreshRoleResponse = z.infer<typeof StartFreshRoleResponse>;
 
@@ -179,7 +179,7 @@ export const WorktreeCleanupOutcome = z.object({
    * kept or deleted the container (`kept_changes`, or `removed` when forced). Absent when it
    * wasn't checked.
    */
-  unpushed: UnpushedWork.optional(),
+  unpushed: UnpushedWork.nullish(),
 });
 export type WorktreeCleanupOutcome = z.infer<typeof WorktreeCleanupOutcome>;
 

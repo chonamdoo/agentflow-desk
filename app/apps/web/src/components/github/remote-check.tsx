@@ -1,9 +1,10 @@
 import type { Project, RefreshProjectResponse } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { snapshotKey } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
 const connected = (r: RefreshProjectResponse) =>
@@ -76,9 +77,13 @@ export function CheckRemoteButton({
  */
 export function RemoteWarningBanner({ project }: { project: Project }) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const disconnect = useMutation({
     mutationFn: () => client.disconnectGithub(project.id),
-    onSuccess: () => toast.success(`${project.name} is now a local-only project`),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      toast.success(`${project.name} is now a local-only project`);
+    },
     onError: (e) => toast.error("Couldn't disconnect GitHub", { description: e.message }),
   });
   if (project.kind !== "github" || !project.remoteWarning) return null;

@@ -419,6 +419,18 @@ pub(crate) fn with_autonomy_explicit_meta(start_meta: Option<&Value>, explicit: 
     Value::Object(map)
 }
 
+pub(crate) fn with_model_selection_explicit_meta(
+    start_meta: Option<&Value>,
+    explicit: bool,
+) -> Value {
+    let mut map = start_meta
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    map.insert("modelSelectionExplicit".to_string(), Value::Bool(explicit));
+    Value::Object(map)
+}
+
 /// Resolves an enabled provider into `body["provider"]` using explicit override, preference, project, role, default, and known fallbacks.
 pub fn resolve_session_body_with_enabled_provider(
     db: &crate::DeskDb,

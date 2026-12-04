@@ -57,6 +57,7 @@ pub struct Batch3State {
     pub test_provider_bin: Mutex<Option<PathBuf>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
+    pub model_discovery: Mutex<Option<Arc<crate::model_discovery::ModelDiscoveryCache>>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
 }
@@ -108,6 +109,22 @@ impl Batch3State {
     /// Returns the local loopback `/mcp` endpoint URL when this host instance is actively listening.
     pub fn local_mcp_endpoint(&self) -> Option<String> {
         self.local_mcp_endpoint
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub fn set_model_discovery(
+        &self,
+        cache: Option<Arc<crate::model_discovery::ModelDiscoveryCache>>,
+    ) {
+        if let Ok(mut guard) = self.model_discovery.lock() {
+            *guard = cache;
+        }
+    }
+
+    pub fn model_discovery(&self) -> Option<Arc<crate::model_discovery::ModelDiscoveryCache>> {
+        self.model_discovery
             .lock()
             .ok()
             .and_then(|guard| guard.clone())
@@ -226,46 +243,162 @@ impl<'a> Batch3Context<'a> {
         let Some(request) = body.get("modelSelection").filter(|v| !v.is_null()) else {
             return Ok(None);
         };
-        let (Some(account), Some(model)) =
-            (request["accountId"].as_str(), request["model"].as_str())
-        else {
+        let explicit_account = request
+            .get("accountId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_provider = request
+            .get("provider")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let requested_model = request
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_effort = request
+            .get("effort")
+            .or_else(|| body.get("effort"))
+            .or_else(|| body.get("input").and_then(|v| v.get("effort")));
+
+        if let Some(account) = explicit_account {
+            let Some(model) = requested_model else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_model_selection",
+                    message: "accountId and model are required".into(),
+                });
+            };
+            let expected_provider = match explicit_provider {
+                Some(raw) => match crate::providers::SupportedProvider::from_id(raw) {
+                    Ok(p) => Some(p.id()),
+                    Err(_) => {
+                        return Err(DbError::InvalidInput {
+                            code: "unknown_provider",
+                            message: format!("Unknown provider: {raw}"),
+                        });
+                    }
+                },
+                None => None,
+            };
+            let accounts = run_db(self.db, |db| db.list_provider_accounts()).await?;
+            let options = if expected_provider.is_some() {
+                self.model_discovery
+                    .subscription_models_cached(self.data_dir, &accounts, Some(account))
+                    .await
+            } else {
+                self.model_discovery
+                    .subscription_models(self.data_dir, &accounts, Some(account))
+                    .await
+            };
+            let provider_options: Vec<_> = options
+                .into_iter()
+                .filter(|option| expected_provider.is_none_or(|p| option.provider == p))
+                .collect();
+            let matched = if model.eq_ignore_ascii_case("default") && expected_provider.is_some() {
+                provider_options
+                    .iter()
+                    .find(|option| option.is_default)
+                    .cloned()
+                    .or_else(|| provider_options.into_iter().next())
+            } else {
+                provider_options.into_iter().find(|option| {
+                    option.model == model || option.model_alias.as_deref() == Some(model)
+                })
+            };
+            let Some(selected) = matched else {
+                return Err(DbError::InvalidInput {
+                    code: "model_unavailable",
+                    message: "This subscription model is unavailable".into(),
+                });
+            };
+            let policy = if selected.efforts.is_empty() {
+                EffortValidationPolicy::Unsupported
+            } else {
+                EffortValidationPolicy::AllowedList(&selected.efforts)
+            };
+            let effort_patch = parse_turn_effort_patch(raw_effort, policy)?;
+            let (effort, clear_effort) = match effort_patch {
+                TurnEffortPatch::Set(val) => (Some(val), false),
+                TurnEffortPatch::Clear => (None, true),
+                TurnEffortPatch::Unchanged => (None, false),
+            };
+            return Ok(Some(ChatTurnModel {
+                account_id: (!selected.host_default).then_some(selected.account_id),
+                provider: selected.provider,
+                model: selected.model,
+                effort,
+                clear_effort,
+                subscription_only: true,
+                preserve_account_if_same_provider: false,
+            }));
+        }
+
+        let Some(raw_provider) = explicit_provider else {
             return Err(DbError::InvalidInput {
                 code: "invalid_model_selection",
                 message: "accountId and model are required".into(),
             });
         };
-        let raw_effort = request
-            .get("effort")
-            .or_else(|| body.get("effort"))
-            .or_else(|| body.get("input").and_then(|v| v.get("effort")));
-        let accounts = run_db(self.db, |db| db.list_provider_accounts()).await?;
-        let options = self
-            .model_discovery
-            .subscription_models(self.data_dir, &accounts, Some(account))
-            .await;
-        let Some(selected) = options.into_iter().find(|option| option.model == model) else {
+        let Ok(provider) = crate::providers::SupportedProvider::from_id(raw_provider) else {
             return Err(DbError::InvalidInput {
-                code: "model_unavailable",
-                message: "This subscription model is unavailable".into(),
+                code: "unknown_provider",
+                message: format!("Unknown provider: {raw_provider}"),
             });
         };
-        let policy = if selected.efforts.is_empty() {
-            EffortValidationPolicy::Unsupported
+        let provider_id = provider.id();
+        let disabled = af_desk_db::settings::read_disabled_providers(self.data_dir);
+        if af_desk_db::settings::is_provider_disabled(provider_id, &disabled) {
+            return Err(DbError::InvalidInput {
+                code: "model_unavailable",
+                message: format!("Provider '{provider_id}' is disabled"),
+            });
+        }
+        let model_str = requested_model.unwrap_or("default");
+        let sanitized_model = crate::model_discovery::sanitize_stale_pinned_model(
+            Some(self.model_discovery),
+            self.data_dir,
+            provider_id,
+            None,
+            Some(model_str.to_string()),
+        )
+        .unwrap_or_else(|| "default".to_string());
+        let effort_patch = if raw_effort.is_none() {
+            TurnEffortPatch::Unchanged
+        } else if matches!(raw_effort, Some(Value::Null)) {
+            TurnEffortPatch::Clear
+        } else if !provider.descriptor().models.reasoning_effort {
+            parse_turn_effort_patch(raw_effort, EffortValidationPolicy::Unsupported)?
         } else {
-            EffortValidationPolicy::AllowedList(&selected.efforts)
+            let lookup_model = (!sanitized_model.eq_ignore_ascii_case("default"))
+                .then_some(sanitized_model.as_str());
+            match self
+                .model_discovery
+                .cached_model_efforts(provider, lookup_model)
+            {
+                Some(efforts) if efforts.is_empty() => {
+                    parse_turn_effort_patch(raw_effort, EffortValidationPolicy::Unsupported)?
+                }
+                Some(efforts) => {
+                    parse_turn_effort_patch(raw_effort, EffortValidationPolicy::AllowedList(&efforts))?
+                }
+                None => parse_turn_effort_patch(raw_effort, EffortValidationPolicy::SafeTokenOnly)?,
+            }
         };
-        let effort_patch = parse_turn_effort_patch(raw_effort, policy)?;
         let (effort, clear_effort) = match effort_patch {
             TurnEffortPatch::Set(val) => (Some(val), false),
             TurnEffortPatch::Clear => (None, true),
             TurnEffortPatch::Unchanged => (None, false),
         };
         Ok(Some(ChatTurnModel {
-            account_id: (!selected.host_default).then_some(selected.account_id),
-            provider: selected.provider,
-            model: selected.model,
+            account_id: None,
+            provider: provider_id.to_string(),
+            model: sanitized_model,
             effort,
             clear_effort,
+            subscription_only: false,
+            preserve_account_if_same_provider: true,
         }))
     }
 

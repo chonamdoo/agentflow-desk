@@ -138,8 +138,9 @@ async fn drain_ws_events_to_head(
         && min_available > *cursor_seq + 1
     {
         let resync = json!({
-            "type": "resync_required",
-            "reason": "retention_gap",
+            "type": "resync",
+            "reason": "gap",
+            "seq": target,
             "requestedFromSeq": *cursor_seq,
             "minAvailableSeq": min_available,
             "headSeq": target
@@ -219,7 +220,10 @@ async fn run_main_ws(
 
     let mut cursor_seq = head_seq;
     let mut progress_gate = TerminalProgressGate::default();
-    let mut reconcile_ticker = tokio::time::interval(WS_RECONCILE_INTERVAL);
+    let reconcile_interval = realtime
+        .ws_reconcile_interval()
+        .unwrap_or(WS_RECONCILE_INTERVAL);
+    let mut reconcile_ticker = tokio::time::interval(reconcile_interval);
     reconcile_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     reconcile_ticker.tick().await;
 

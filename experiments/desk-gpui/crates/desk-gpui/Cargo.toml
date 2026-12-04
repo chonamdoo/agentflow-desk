@@ -78,3 +78,7 @@ harness = false
 [[test]]
 name = "factory_incidents_layout"
 harness = false
+
+[[test]]
+name = "project_header_layout"
+harness = false

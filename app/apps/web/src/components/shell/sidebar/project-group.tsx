@@ -20,6 +20,7 @@ import { ApiRequestError, useClient } from "@/lib/api";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { ArchiveProjectDialog } from "./archive-project-dialog";
@@ -181,29 +182,24 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
       try {
         if (role === "pm") {
           const fresh = await client.orchestration.startFresh("pm", projectId, sessionId);
+          const archivedId = fresh.archivedSessionId ?? sessionId;
           const archivedAt = new Date().toISOString();
-          queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-            s
-              ? {
-                  ...s,
-                  sessions: [
-                    ...s.sessions.map((item) =>
-                      item.id === fresh.archivedSessionId ? { ...item, archivedAt } : item,
-                    ),
-                    ...(s.sessions.some((item) => item.id === fresh.session.id)
-                      ? []
-                      : [fresh.session]),
-                  ],
-                  roleSessions: s.roleSessions
-                    ? {
-                        ...s.roleSessions,
-                        pms: { ...s.roleSessions.pms, [projectId]: fresh.session.id },
-                      }
-                    : s.roleSessions,
-                }
-              : s,
-          );
-          await queryClient.invalidateQueries({ queryKey: snapshotKey });
+          queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
+            if (!s) return s;
+            const archivedSnap = withArchivedSession(s, archivedId, { archivedAt });
+            const sessions = archivedSnap.sessions.some((item) => item.id === fresh.session.id)
+              ? archivedSnap.sessions
+              : [...archivedSnap.sessions, fresh.session];
+            return {
+              ...archivedSnap,
+              sessions,
+              roleSessions: {
+                orchestrator: archivedSnap.roleSessions?.orchestrator ?? null,
+                pms: { ...(archivedSnap.roleSessions?.pms ?? {}), [projectId]: fresh.session.id },
+              },
+            };
+          });
+          void queryClient.invalidateQueries({ queryKey: snapshotKey });
           setConfirming(false);
           toast.success("새 대화가 시작되었습니다");
           if (active) {
@@ -214,16 +210,9 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
         await client.archiveSession(sessionId, { force: false });
         const archivedAt = new Date().toISOString();
         queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-          s
-            ? {
-                ...s,
-                sessions: s.sessions.map((item) =>
-                  item.id === sessionId ? { ...item, archivedAt } : item,
-                ),
-              }
-            : s,
+          s ? withArchivedSession(s, sessionId, { archivedAt }) : s,
         );
-        await queryClient.invalidateQueries({ queryKey: snapshotKey });
+        void queryClient.invalidateQueries({ queryKey: snapshotKey });
         setConfirming(false);
         toast.success("대화가 삭제되었습니다");
         if (active) {

@@ -251,6 +251,17 @@ describe("orchestration contracts (§8)", () => {
       archivedSessionId: "pm-old",
     };
     expect(StartFreshRoleResponse.parse(JSON.parse(JSON.stringify(res)))).toEqual(res);
+    const liveRustShape = StartFreshRoleResponse.parse({
+      session: { ...sampleSession, id: "pm-new-2", role: "pm" as const },
+      seq: 42,
+    });
+    expect(liveRustShape.session.id).toBe("pm-new-2");
+    expect(liveRustShape.archivedSessionId).toBeUndefined();
+    const nullableShape = StartFreshRoleResponse.parse({
+      session: { ...sampleSession, id: "pm-new-3", role: "pm" as const },
+      archivedSessionId: null,
+    });
+    expect(nullableShape.archivedSessionId).toBeNull();
   });
 
   it("carries readOnly and session.configure for role sessions", () => {
@@ -350,6 +361,42 @@ describe("session archive and worktree cleanup (§9)", () => {
     expect(ProviderSwitchData.parse(stuck)).toEqual(stuck);
     expect(PROVIDER_SWITCH_CODE).toBe("provider_switch");
     expect(() => ProviderSwitchData.parse({ ...moved, reason: "other" })).toThrow();
+  });
+
+  it("accepts Rust archived session status and null unpushed in ArchiveSessionResponse and Snapshot", () => {
+    const rustArchivedSession = {
+      ...sampleSession,
+      status: "archived",
+      archivedAt: "2026-12-04T12:10:20.309998+00:00",
+    };
+    const archiveRes = ArchiveSessionResponse.parse({
+      session: rustArchivedSession,
+      worktree: { status: "none", message: null, unpushed: null },
+      seq: 5,
+    });
+    expect(archiveRes.session.status).toBe("stopped");
+    expect(archiveRes.session.archivedAt).toBe("2026-12-04T12:10:20.309998+00:00");
+    expect(archiveRes.worktree.unpushed).toBeNull();
+
+    const snap = Snapshot.parse({
+      seq: 5,
+      serverVersion: "0.7.13",
+      generatedAt: ts,
+      settings: Settings.parse({}),
+      projects: [],
+      sessions: [rustArchivedSession],
+      inbox: [],
+      automations: [],
+      runner: {
+        state: "connected",
+        runnerId: "home",
+        version: "0.7.13",
+        providers: [],
+        lastError: null,
+      },
+    });
+    expect(snap.sessions[0]?.status).toBe("stopped");
+    expect(snap.sessions[0]?.archivedAt).toBe("2026-12-04T12:10:20.309998+00:00");
   });
 
   it("defaults worktree cleanup on, after a week", () => {

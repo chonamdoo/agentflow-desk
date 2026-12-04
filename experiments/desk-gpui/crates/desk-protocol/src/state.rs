@@ -85,7 +85,9 @@ pub fn apply_domain_event(snapshot: &mut Snapshot, raw: &RawEventEnvelope) -> Ap
         }
         "session.archived" => apply_session_archived(snapshot, raw),
         "inbox.created" | "inbox.updated" => apply_inbox_upsert(snapshot, &raw.payload),
-        "automation.saved" => apply_value_upsert(&mut snapshot.automations, &raw.payload, "automation"),
+        "automation.saved" | "automation.created" | "automation.updated" => {
+            apply_value_upsert(&mut snapshot.automations, &raw.payload, "automation")
+        }
         "automation.deleted" => apply_automation_deleted(snapshot, &raw.payload),
         "settings.updated" => apply_settings_updated(snapshot, &raw.payload),
         "host.mode_changed" => apply_host_mode_changed(snapshot, &raw.payload),

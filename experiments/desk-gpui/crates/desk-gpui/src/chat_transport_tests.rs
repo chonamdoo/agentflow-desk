@@ -89,7 +89,7 @@ impl Harness {
     fn select(&mut self, chat: Chat) { self.outbox.active.as_mut().unwrap().chat = chat; }
 
     fn input(&self, text: &str, file: bool, start: Option<StartSessionRequest>) -> Arc<SendContent> {
-        Arc::new(SendContent { text: gpui::SharedString::new(text), files: if file { self.selection() } else { vec![] }, start })
+        Arc::new(SendContent { text: gpui::SharedString::new(text), files: if file { self.selection() } else { vec![] }, start, model_selection: None })
     }
 
     fn selection(&self) -> Vec<ComposerAttachment> {
@@ -338,5 +338,65 @@ fn in_flight_start_ack_cannot_refresh_or_redirect_replacement_server() {
         assert!(h.outbox.sending());
         x.no_more();
         y.no_more();
+    });
+}
+
+#[test]
+fn sends_composer_model_selection_with_attachments_and_falls_back_on_model_unavailable() {
+    run(async |h| {
+        use desk_protocol::SendMessageModelSelection;
+        let x = Server::new().await;
+        h.install(&x, existing("A"));
+        let model_selection = SendMessageModelSelection {
+            provider: Some("claude".to_string()),
+            model: "claude-opus-5-5".to_string(),
+            effort: Some("medium".to_string()),
+            account_id: "host:claude".to_string(),
+        };
+        let intent = h
+            .outbox
+            .capture(Arc::new(SendContent {
+                text: gpui::SharedString::new("@UI 디자인 검토해줘"),
+                files: h.selection(),
+                start: None,
+                model_selection: Some(model_selection.clone()),
+            }))
+            .unwrap();
+        h.backend.send_chat(intent.clone());
+        let (socket, body) = x.post("/api/sessions/A/messages").await;
+        assert_eq!(body["input"]["text"], "@UI 디자인 검토해줘");
+        assert_eq!(body["input"]["attachments"].as_array().unwrap().len(), 1);
+        assert_eq!(body["modelSelection"]["provider"], "claude");
+        assert_eq!(body["modelSelection"]["model"], "claude-opus-5-5");
+        assert_eq!(body["modelSelection"]["effort"], "medium");
+        assert_eq!(body["modelSelection"]["accountId"], "host:claude");
+        respond(socket, "200 OK", r#"{"status":"sent"}"#).await;
+        assert_eq!(h.receipt(intent.id).await.unwrap(), None);
+        h.outbox.finish(intent.id, None);
+
+        let fallback_intent = h
+            .outbox
+            .capture(Arc::new(SendContent {
+                text: gpui::SharedString::new("retry fallback"),
+                files: vec![],
+                start: None,
+                model_selection: Some(model_selection),
+            }))
+            .unwrap();
+        h.backend.send_chat(fallback_intent.clone());
+        let (socket1, body1) = x.post("/api/sessions/A/messages").await;
+        assert_eq!(body1["modelSelection"]["model"], "claude-opus-5-5");
+        respond(
+            socket1,
+            "400 Bad Request",
+            r#"{"error":{"code":"model_unavailable","message":"This subscription model is unavailable"}}"#,
+        )
+        .await;
+        let (socket2, body2) = x.post("/api/sessions/A/messages").await;
+        assert!(body2.get("modelSelection").is_none());
+        assert_eq!(body2["input"]["text"], "retry fallback");
+        respond(socket2, "200 OK", r#"{"status":"sent"}"#).await;
+        assert_eq!(h.receipt(fallback_intent.id).await.unwrap(), None);
+        x.no_more();
     });
 }

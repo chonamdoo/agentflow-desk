@@ -35,6 +35,13 @@ export const locatorOf = (f: AgentConfigFileLocator): AgentConfigFileLocator => 
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+const DYNAMIC_CONFIG_KINDS = new Set<AgentConfigFile["kind"]>([
+  "skill",
+  "subagent",
+  "rule",
+  "auto_memory",
+]);
+
 /**
  * Edit one native agent-config file in place (§12.4): CodeMirror, a server-side diff preview
  * before every write, optimistic concurrency on the file's hash, and delete with a backup.
@@ -44,6 +51,7 @@ export function ConfigFileEditor({
   file,
   placeholder,
   onChanged,
+  onDeleted,
   hidden,
   onBack,
 }: {
@@ -51,6 +59,7 @@ export function ConfigFileEditor({
   placeholder?: string;
   /** Called after a save or delete so lists can refresh. */
   onChanged: () => void;
+  onDeleted?: (file: AgentConfigFile) => void;
   /** Kept mounted but not shown (a phone showing the file list), so the draft survives. */
   hidden?: boolean;
   /** Adds a Back button that returns to the file list (phones). */
@@ -61,7 +70,13 @@ export function ConfigFileEditor({
   const { t } = useI18n();
   const locator = locatorOf(file);
   const key = ["agent-config-file", locator.root, locator.projectId ?? "", locator.path];
-  const content = useQuery({ queryKey: key, queryFn: () => client.agentConfig.read(locator) });
+  const isDynamicPath = DYNAMIC_CONFIG_KINDS.has(file.kind);
+  const [deleted, setDeleted] = useState(false);
+  const content = useQuery({
+    queryKey: key,
+    queryFn: () => client.agentConfig.read(locator),
+    enabled: !(isDynamicPath && deleted),
+  });
   const [draft, setDraft] = useState("");
   const [review, setReview] = useState(false);
   const [diff, setDiff] = useState<AgentConfigDiff | undefined>();
@@ -117,7 +132,14 @@ export function ConfigFileEditor({
   const remove = useMutation({
     mutationFn: () => client.agentConfig.remove(locator, { folder: file.kind === "skill" }),
     onSuccess: (res) => {
-      void content.refetch();
+      setConfirmDelete(false);
+      if (isDynamicPath) {
+        setDeleted(true);
+        void queryClient.cancelQueries({ queryKey: key, exact: true });
+        onDeleted?.(file);
+      } else {
+        void content.refetch();
+      }
       onChanged();
       toast.success(`Deleted ${file.name}`, {
         description: res.backupPath ? `Backup: ${res.backupPath}` : undefined,

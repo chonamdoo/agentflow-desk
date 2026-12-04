@@ -118,6 +118,24 @@ async fn dispatch_session_turn_action(
     raw_body: Value,
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
+    let selection = if action == "messages" {
+        ctx.chat_model_selection(&raw_body).await?
+    } else {
+        None
+    };
+    let effort_patch = if !is_control && selection.is_none() {
+        let has_effort = raw_body.get("effort").is_some()
+            || raw_body.get("input").and_then(|v| v.get("effort")).is_some();
+        if has_effort {
+            let sid_lookup = sid.clone();
+            let current = run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await?;
+            ctx.validate_default_turn_effort(&raw_body, &current.provider, current.model.as_deref())?
+        } else {
+            af_desk_db::write_sessions::TurnEffortPatch::Unchanged
+        }
+    } else {
+        af_desk_db::write_sessions::TurnEffortPatch::Unchanged
+    };
     let (body, saved_attachments) = if action == "messages" {
         let data_dir = ctx.data_dir.to_path_buf();
         let sid_att = sid.clone();
@@ -138,24 +156,6 @@ async fn dispatch_session_turn_action(
         (raw_body, Vec::new())
     };
     let attachment_prompt_block = format_attachments_prompt_block(&saved_attachments);
-    let selection = if action == "messages" {
-        ctx.chat_model_selection(&body).await?
-    } else {
-        None
-    };
-    let effort_patch = if !is_control && selection.is_none() {
-        let has_effort = body.get("effort").is_some()
-            || body.get("input").and_then(|v| v.get("effort")).is_some();
-        if has_effort {
-            let sid_lookup = sid.clone();
-            let current = run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await?;
-            ctx.validate_default_turn_effort(&body, &current.provider, current.model.as_deref())?
-        } else {
-            af_desk_db::write_sessions::TurnEffortPatch::Unchanged
-        }
-    } else {
-        af_desk_db::write_sessions::TurnEffortPatch::Unchanged
-    };
     let lock = ctx.state.session_lock(&sid);
     let _guard = lock.lock().await;
 
@@ -275,13 +275,13 @@ fn ensure_role_session_with_enabled_provider(
     project_id: Option<&str>,
     force_new: bool,
     body: &Value,
-) -> Result<(SessionRecord, i64), DbError> {
+) -> Result<(SessionRecord, i64, Option<String>), DbError> {
     if !force_new && db.active_role_session_id(role, project_id)?.is_some() {
-        return db.ensure_role_session(role, project_id, false, body);
+        return db.ensure_role_session_with_archived(role, project_id, false, body);
     }
     let resolved =
         resolve_session_body_with_enabled_provider(db, data_dir, role, project_id, None, body)?;
-    db.ensure_role_session(role, project_id, force_new, &resolved)
+    db.ensure_role_session_with_archived(role, project_id, force_new, &resolved)
 }
 
 pub async fn handle(
@@ -594,6 +594,7 @@ pub async fn handle(
                     Ok(tuple) => tuple,
                     Err(err) => return Some(db_error_response(err, &b1)),
                 };
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                 let worktree_result = if archive
                     && session.worktree_removed_at.is_none()
                     && let Some(wt_path) = session
@@ -877,18 +878,19 @@ async fn handle_orchestration(
             )
         })
         .await;
-        if let Ok((_, seq)) = &res
+        if let Ok((_, seq, _)) = &res
             && *seq > 0
         {
             sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {
-            Ok((session, seq)) => json_response_opts(
-                StatusCode::OK,
-                &json!({ "session": session, "seq": seq }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
+            Ok((session, seq, archived_session_id)) => {
+                let mut payload = json!({ "session": session, "seq": seq });
+                if let Some(archived_id) = archived_session_id {
+                    payload["archivedSessionId"] = Value::String(archived_id);
+                }
+                json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+            }
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -911,7 +913,7 @@ async fn handle_orchestration(
         })
         .await;
         let session = match ensured {
-            Ok((session, _)) => session,
+            Ok((session, _, _)) => session,
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         return Some(
@@ -972,18 +974,19 @@ async fn handle_orchestration(
                 )
             })
             .await;
-            if let Ok((_, seq)) = &res
+            if let Ok((_, seq, _)) = &res
                 && *seq > 0
             {
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }
             return Some(match res {
-                Ok((session, seq)) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "session": session, "seq": seq }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok((session, seq, archived_session_id)) => {
+                    let mut payload = json!({ "session": session, "seq": seq });
+                    if let Some(archived_id) = archived_session_id {
+                        payload["archivedSessionId"] = Value::String(archived_id);
+                    }
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1005,7 +1008,7 @@ async fn handle_orchestration(
             })
             .await;
             let session = match ensured {
-                Ok((session, _)) => session,
+                Ok((session, _, _)) => session,
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
             return Some(
@@ -1138,7 +1141,6 @@ impl WorktreeRemovalOutcome {
         json!({
             "status": self.status,
             "message": self.message,
-            "unpushed": Value::Null,
         })
     }
 }

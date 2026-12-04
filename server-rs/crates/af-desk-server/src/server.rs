@@ -380,6 +380,7 @@ impl ServerState {
             ),
             None => ModelDiscoveryCache::new(data_dir.as_deref()),
         });
+        batch3_state.set_model_discovery(Some(Arc::clone(&model_discovery)));
         let tailscale_serve = Arc::new(TailscaleServeManager::with_data_dir(
             if config.legacy_upstream.is_none() {
                 data_dir.clone()
@@ -781,6 +782,12 @@ impl RunningServer {
             .batch3_state
             .disk_guard
             .set_override_free_bytes(bytes);
+    }
+
+    pub fn set_ws_reconcile_interval(&self, interval: Option<Duration>) {
+        self.state
+            .batch4_state
+            .set_ws_reconcile_interval(interval);
     }
 
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {

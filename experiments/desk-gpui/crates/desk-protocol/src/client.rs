@@ -23,8 +23,8 @@ use crate::provider_accounts::ProviderAccountsListResponse;
 use crate::search::{TranscriptSearchQuery, TranscriptSearchResponse};
 use crate::sessions::{
     ArchiveSessionRequest, ArchiveSessionResponse, MessageAttachment, ResumableSessionEntry,
-    ResumableSessionsResponse, ResumeRecoveryResponse, StartSessionOutcome, StartSessionRequest,
-    UpdateSessionRequest,
+    ResumableSessionsResponse, ResumeRecoveryResponse, SendMessageModelSelection,
+    StartSessionOutcome, StartSessionRequest, UpdateSessionRequest,
 };
 use crate::transcript::{SendMessageResponse, SessionSnapshot, WhenBusy};
 use crate::types::{
@@ -43,6 +43,8 @@ struct SendMessageInput<'a> {
 struct SendMessageBody<'a> {
     input: SendMessageInput<'a>,
     when_busy: WhenBusy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_selection: Option<&'a SendMessageModelSelection>,
 }
 
 #[derive(Serialize)]
@@ -945,10 +947,23 @@ impl DeskClient {
         attachments: &[MessageAttachment],
         when_busy: WhenBusy,
     ) -> Result<SendMessageResponse, DeskError> {
+        self.send_session_message_with_options(session_id, text, attachments, when_busy, None)
+            .await
+    }
+
+    pub async fn send_session_message_with_options(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[MessageAttachment],
+        when_busy: WhenBusy,
+        model_selection: Option<&SendMessageModelSelection>,
+    ) -> Result<SendMessageResponse, DeskError> {
         let url = self.session_url(session_id, "messages")?;
         let body = SendMessageBody {
             input: SendMessageInput { text, attachments },
             when_busy,
+            model_selection,
         };
         let response = self
             .authorized_request(Method::POST, url)?

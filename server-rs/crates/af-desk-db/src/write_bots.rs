@@ -1939,11 +1939,16 @@ impl DeskDb {
                 {
                     ensure_bot_channel_bindings_allow_auth_on_conn(tx, self.data_dir(), &bid)?;
                 }
+                let action = if state == "archived" {
+                    "archived"
+                } else {
+                    "updated"
+                };
                 append_event_on_conn(
                     tx,
                     None,
                     "bot.updated",
-                    &json!({ "botId": bid, "state": state }),
+                    &json!({ "botId": bid, "state": state, "action": action }),
                 )?;
                 if state == "archived" {
                     append_schedule_updated_on_conn(

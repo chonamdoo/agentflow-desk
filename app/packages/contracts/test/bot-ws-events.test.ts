@@ -423,4 +423,115 @@ describe("Bot Platform realtime WS event contracts", () => {
     expect(page.messages[0]?.phase).toBe("done");
     expect(page.messages[1]?.phase).toBeUndefined();
   });
+
+  it("normalizes server-emitted bot event aliases in EventEnvelope while still rejecting unknown fields", () => {
+    const created = EventEnvelope.parse({
+      seq: 101,
+      sessionId: null,
+      type: "bot.created",
+      payload: { botId: "bot-new", slug: "new-bot" },
+      ts: NOW_ISO,
+    });
+    expect(created.type).toBe("bot.updated");
+    if (created.type === "bot.updated") {
+      expect(created.payload.botId).toBe("bot-new");
+      expect(created.payload.slug).toBe("new-bot");
+      expect(created.payload.action).toBe("created");
+    }
+    expect(isBotEnvelope(created)).toBe(true);
+
+    const estop = EventEnvelope.parse({
+      seq: 102,
+      sessionId: null,
+      type: "bots.estop.updated",
+      payload: { estop: true, active: true, estopEpoch: 4 },
+      ts: NOW_ISO,
+    });
+    expect(estop.type).toBe("bot.estop_changed");
+    if (estop.type === "bot.estop_changed") {
+      expect(estop.payload.active).toBe(true);
+      expect(estop.payload.estopEpoch).toBe(4);
+    }
+
+    const estopFlagOnly = EventEnvelope.parse({
+      seq: 103,
+      sessionId: null,
+      type: "bots.estop.updated",
+      payload: { estop: false, estopEpoch: 5 },
+      ts: NOW_ISO,
+    });
+    expect(estopFlagOnly.type).toBe("bot.estop_changed");
+    if (estopFlagOnly.type === "bot.estop_changed") {
+      expect(estopFlagOnly.payload.active).toBe(false);
+    }
+
+    const approved = EventEnvelope.parse({
+      seq: 104,
+      sessionId: null,
+      type: "bot.approval.approved",
+      payload: {
+        approvalId: "appr-9",
+        botId: "bot-new",
+        runId: "run-9",
+        actionId: "act-9",
+        approvedBy: "owner",
+      },
+      ts: NOW_ISO,
+    });
+    expect(approved.type).toBe("bot.approval_resolved");
+    if (approved.type === "bot.approval_resolved") {
+      expect(approved.payload).toEqual({
+        approvalId: "appr-9",
+        botId: "bot-new",
+        runId: "run-9",
+        status: "approved",
+        resolvedBy: "owner",
+      });
+    }
+
+    const denied = EventEnvelope.parse({
+      seq: 105,
+      sessionId: null,
+      type: "bot.approval.denied",
+      payload: { approvalId: "appr-10", botId: "bot-new", runId: "run-10" },
+      ts: NOW_ISO,
+    });
+    expect(denied.type).toBe("bot.approval_resolved");
+    if (denied.type === "bot.approval_resolved") {
+      expect(denied.payload.status).toBe("denied");
+    }
+
+    const consumed = EventEnvelope.parse({
+      seq: 106,
+      sessionId: null,
+      type: "bot.approval.consumed",
+      payload: {
+        approvalId: "appr-11",
+        botId: "bot-new",
+        runId: "run-11",
+        actionId: "act-11",
+        callId: "call-11",
+      },
+      ts: NOW_ISO,
+    });
+    expect(consumed.type).toBe("bot.approval_resolved");
+    if (consumed.type === "bot.approval_resolved") {
+      expect(consumed.payload.status).toBe("consumed");
+    }
+
+    expect(
+      EventEnvelope.safeParse({
+        seq: 107,
+        sessionId: null,
+        type: "bot.approval.approved",
+        payload: {
+          approvalId: "appr-leak",
+          botId: "bot-new",
+          runId: "run-12",
+          secretToken: "sk-must-reject",
+        },
+        ts: NOW_ISO,
+      }).success,
+    ).toBe(false);
+  });
 });

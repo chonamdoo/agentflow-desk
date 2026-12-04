@@ -1168,6 +1168,37 @@ impl FactoryIncidentsPane {
         self.reload(cx);
     }
 
+    pub fn sync_project_context(
+        &mut self,
+        project_id: Option<String>,
+        project_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let project_changed = self.active_project_id != project_id;
+        let name_changed = self.active_project_name != project_name;
+        if !project_changed && !name_changed {
+            return;
+        }
+        if project_changed {
+            self.vision_raw.clear();
+            self.vision_editor.clear();
+            self.vision_saving = false;
+            self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
+            self.active_field = None;
+            self.error_message = None;
+            self.status_message = None;
+            self.factory_state = None;
+            self.scorecard = None;
+        }
+        self.active_project_id = project_id;
+        self.active_project_name = project_name;
+        if project_changed {
+            self.reload(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     /// Seeds fixture state for deterministic layout and unit tests.
     #[allow(dead_code)]
     pub fn seed_fixtures(

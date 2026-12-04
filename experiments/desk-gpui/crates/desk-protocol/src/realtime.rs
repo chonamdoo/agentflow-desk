@@ -245,6 +245,20 @@ pub enum RealtimeNotice {
         bot_id: Option<String>,
         event_type: String,
     },
+    AutomationsUpdated {
+        automation_id: Option<String>,
+        event_type: String,
+    },
+    ConnectorsUpdated {
+        connector_id: Option<String>,
+        event_type: String,
+    },
+    WorkflowUpdated {
+        bot_id: Option<String>,
+        workflow_id: Option<String>,
+        run_id: Option<String>,
+        event_type: String,
+    },
     RoomMessage {
         room_id: String,
         chain_id: Option<String>,
@@ -1056,7 +1070,10 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                 event_type: ty.to_string(),
             });
         }
-        "bot.approval.created" | "bot.approval.consumed" | "bot.approval.denied" => {
+        "bot.approval.created"
+        | "bot.approval.approved"
+        | "bot.approval.consumed"
+        | "bot.approval.denied" => {
             notices.push(RealtimeNotice::BotApprovalsUpdated {
                 bot_id,
                 event_type: ty.to_string(),
@@ -1089,6 +1106,7 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
             || ty.starts_with("bot.page.")
             || ty.starts_with("bot.tool.")
             || ty.starts_with("bot.binding.")
+            || ty.starts_with("bot.channel_binding.")
             || ty.starts_with("bot.capability.")
             || ty.starts_with("bot.watch.")
             || ty.starts_with("bot.skill.") =>
@@ -1167,6 +1185,36 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
                 .into_iter()
                 .collect()
         }
+        ty if ty.starts_with("automation.") => {
+            let automation_id = extract_non_empty_str(payload, &["automationId", "automation_id", "id"])
+                .or_else(|| {
+                    payload
+                        .get("automation")
+                        .and_then(|a| extract_non_empty_str(a, &["id"]))
+                });
+            vec![RealtimeNotice::AutomationsUpdated {
+                automation_id,
+                event_type: ty.to_string(),
+            }]
+        }
+        ty if ty.starts_with("workflow.") => vec![RealtimeNotice::WorkflowUpdated {
+            bot_id: extract_bot_id(payload),
+            workflow_id: extract_non_empty_str(payload, &["workflowId", "workflow_id"]),
+            run_id: extract_non_empty_str(payload, &["runId", "run_id", "workflowRunId"]),
+            event_type: ty.to_string(),
+        }],
+        ty if ty.starts_with("connector.") => {
+            let connector_id = extract_non_empty_str(payload, &["connectorId", "connector_id", "id"])
+                .or_else(|| {
+                    payload
+                        .get("connector")
+                        .and_then(|c| extract_non_empty_str(c, &["id"]))
+                });
+            vec![RealtimeNotice::ConnectorsUpdated {
+                connector_id,
+                event_type: ty.to_string(),
+            }]
+        }
         ty if ty.starts_with("room.") => parse_room_event(ty, payload).into_iter().collect(),
         _ => classify_bot_envelope_notices(raw),
     }
@@ -1216,12 +1264,13 @@ fn parse_room_event(event_type: &str, payload: &Value) -> Option<RealtimeNotice>
             })
         }
         "room.updated" | "room.completed" | "room.halted" | "room.halted_loop"
-        | "room.created" | "room.archived" => {
+        | "room.halted_budget" | "room.created" | "room.archived" | "room.card_created"
+        | "room.card_settled" => {
             let room_id = extract_non_empty_str(payload, &["roomId", "room_id"])?;
             let state = extract_non_empty_str(payload, &["state"]).or_else(|| match event_type {
                 "room.completed" => Some("COMPLETED".to_string()),
                 "room.halted_loop" => Some("HALTED_LOOP".to_string()),
-                "room.halted" => Some("HALTED".to_string()),
+                "room.halted" | "room.halted_budget" => Some("HALTED".to_string()),
                 "room.archived" => Some("ARCHIVED".to_string()),
                 _ => None,
             });
@@ -1750,6 +1799,109 @@ mod tests {
                     && ev.bot_id == "bot-codex"
                     && ev.provider.as_deref() == Some("codex")
                     && ev.heartbeat
+        ));
+    }
+
+    #[test]
+    fn classifies_bot_approval_approved_room_cards_and_automation_workflow_connector_events() {
+        let approval_env = RawEventEnvelope {
+            seq: 301,
+            session_id: None,
+            event_type: "bot.approval.approved".into(),
+            payload: serde_json::json!({ "botId": "bot-1", "approvalId": "ap-1" }),
+            ts: String::new(),
+        };
+        assert!(matches!(
+            classify_realtime_event_notices(&approval_env).as_slice(),
+            [RealtimeNotice::BotApprovalsUpdated { bot_id: Some(b), event_type }]
+                if b == "bot-1" && event_type == "bot.approval.approved"
+        ));
+
+        for ev_type in ["room.card_created", "room.card_settled", "room.halted_budget"] {
+            let room_env = RawEventEnvelope {
+                seq: 302,
+                session_id: None,
+                event_type: ev_type.into(),
+                payload: serde_json::json!({ "roomId": "room-9" }),
+                ts: String::new(),
+            };
+            assert!(matches!(
+                classify_realtime_event_notices(&room_env).as_slice(),
+                [RealtimeNotice::RoomUpdated { room_id, event_type, .. }]
+                    if room_id == "room-9" && event_type == ev_type
+            ));
+        }
+
+        for ev_type in [
+            "automation.created",
+            "automation.updated",
+            "automation.run.started",
+            "automation.run.cancelled",
+        ] {
+            let auto_env = RawEventEnvelope {
+                seq: 303,
+                session_id: None,
+                event_type: ev_type.into(),
+                payload: serde_json::json!({ "automationId": "auto-1" }),
+                ts: String::new(),
+            };
+            assert!(matches!(
+                classify_realtime_event_notices(&auto_env).as_slice(),
+                [RealtimeNotice::AutomationsUpdated { automation_id: Some(id), event_type }]
+                    if id == "auto-1" && event_type == ev_type
+            ));
+        }
+
+        let wf_env = RawEventEnvelope {
+            seq: 304,
+            session_id: None,
+            event_type: "workflow.handoff.completed".into(),
+            payload: serde_json::json!({ "botId": "bot-2", "workflowId": "wf-1", "runId": "run-7" }),
+            ts: String::new(),
+        };
+        assert!(matches!(
+            classify_realtime_event_notices(&wf_env).as_slice(),
+            [RealtimeNotice::WorkflowUpdated { bot_id: Some(b), workflow_id: Some(w), run_id: Some(r), event_type }]
+                if b == "bot-2" && w == "wf-1" && r == "run-7" && event_type == "workflow.handoff.completed"
+        ));
+
+        let conn_env = RawEventEnvelope {
+            seq: 305,
+            session_id: None,
+            event_type: "connector.upserted".into(),
+            payload: serde_json::json!({ "connectorId": "conn-1" }),
+            ts: String::new(),
+        };
+        assert!(matches!(
+            classify_realtime_event_notices(&conn_env).as_slice(),
+            [RealtimeNotice::ConnectorsUpdated { connector_id: Some(id), event_type }]
+                if id == "conn-1" && event_type == "connector.upserted"
+        ));
+
+        let bind_env = RawEventEnvelope {
+            seq: 306,
+            session_id: None,
+            event_type: "bot.channel_binding.deleted".into(),
+            payload: serde_json::json!({ "botId": "bot-3" }),
+            ts: String::new(),
+        };
+        assert!(matches!(
+            classify_realtime_event_notices(&bind_env).as_slice(),
+            [RealtimeNotice::BotChatUpdated { bot_id, event_type, .. }]
+                if bot_id == "bot-3" && event_type == "bot.channel_binding.deleted"
+        ));
+
+        let del_conv_env = RawEventEnvelope {
+            seq: 307,
+            session_id: None,
+            event_type: "bot.chat.conversation_deleted".into(),
+            payload: serde_json::json!({ "botId": "bot-3", "conversationId": "conv-old" }),
+            ts: String::new(),
+        };
+        assert!(matches!(
+            classify_realtime_event_notices(&del_conv_env).as_slice(),
+            [RealtimeNotice::BotChatUpdated { bot_id, conversation_id: Some(cid), event_type, .. }]
+                if bot_id == "bot-3" && cid == "conv-old" && event_type == "bot.chat.conversation_deleted"
         ));
     }
 }

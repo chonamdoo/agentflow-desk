@@ -240,6 +240,12 @@ pub async fn handle(
                 }
                 (&Method::POST, Some("disconnect-github")) => {
                     let res = run_db(ctx.db, move |db| db.disconnect_project_github(&id)).await;
+                    if res.is_ok()
+                        && let Some(ref srv) = ctx.server_state
+                    {
+                        crate::routes_batch4::sync_db_events_and_notify(ctx.db, &srv.batch4_state)
+                            .await;
+                    }
                     return Some(match res {
                         Ok(proj) => {
                             json_response_opts(StatusCode::OK, &proj, ctx.csp_host, ctx.skip_csp)

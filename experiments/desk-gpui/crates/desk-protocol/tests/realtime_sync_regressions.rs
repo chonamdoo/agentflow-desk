@@ -56,6 +56,7 @@ fn sample_session(id: &str, project_id: Option<&str>, role: &str, provider: &str
         provider: provider.to_string(),
         model: None,
         effort: None,
+        account_id: None,
         autonomy: Some("auto".to_string()),
         status: SessionStatus::Idle,
         cwd: "/tmp/proj-a".to_string(),

@@ -5,6 +5,27 @@ export type ConnectionState = "connecting" | "open" | "closed";
 
 const WS_CLOSE_SESSION_REVOKED = 4001;
 
+function normalizeServerMessage(raw: unknown): unknown {
+  if (typeof raw !== "object" || raw === null) return raw;
+  const frame = raw as Record<string, unknown>;
+  if (frame.type !== "resync_required") return raw;
+  const rawReason = frame.reason;
+  const reason =
+    rawReason === "gap" ||
+    rawReason === "too_far_behind" ||
+    rawReason === "server_restarted" ||
+    rawReason === "projection_updated"
+      ? rawReason
+      : "gap";
+  const seq =
+    typeof frame.seq === "number" && Number.isInteger(frame.seq) && frame.seq >= 0
+      ? frame.seq
+      : typeof frame.headSeq === "number" && Number.isInteger(frame.headSeq) && frame.headSeq >= 0
+        ? frame.headSeq
+        : 0;
+  return { type: "resync", reason, seq };
+}
+
 export interface RealtimeSocketOptions {
   readonly onAuthRevoked?: (reason: string) => void;
 }
@@ -129,7 +150,7 @@ export class RealtimeSocket {
     } catch {
       return;
     }
-    const parsed = UiServerMessage.safeParse(raw);
+    const parsed = UiServerMessage.safeParse(normalizeServerMessage(raw));
     if (!parsed.success) return;
     const msg = parsed.data;
     switch (msg.type) {

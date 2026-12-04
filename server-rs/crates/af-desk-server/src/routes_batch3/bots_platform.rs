@@ -2626,6 +2626,7 @@ async fn handle_bot_subroute(
         .await;
         if res.is_ok() {
             crate::bot_chat_runner::cancel_active_bot_conversation_turns(&cid_cancel);
+            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
         }
         return Some(match res {
             Ok(()) => json_response_opts(

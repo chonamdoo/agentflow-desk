@@ -5,6 +5,7 @@ import {
   CalendarClock,
   FileText,
   FolderGit2,
+  FolderX,
   GitBranch,
   MessageSquarePlus,
   PanelRightClose,
@@ -18,7 +19,7 @@ import { AfKitInstallButton } from "@/components/af/af-kit-install-button";
 import { AfRunPanel } from "@/components/af/af-run-panel";
 import { AfScopeHeaderBadge, resolveAfScopeHeader } from "@/components/af/af-scope-badge";
 import { AutomationsPanel } from "@/components/automations/automations-panel";
-import { SectionLabel } from "@/components/common/bits";
+import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { AutonomyModeButton } from "@/components/factory/autonomy-dialog";
 import { OpenFactoryViewButton } from "@/components/factory/factory-actions";
 import { FactoryPanel } from "@/components/factory/factory-panel";
@@ -84,7 +85,25 @@ export function ProjectPage({
       const afProj = data.af?.projects?.find((af) => af.id === projectId);
       return Boolean(afProj && normPath(p.path) === normPath(afProj.path));
     });
-  if (!data || !project) return null;
+  if (!data) return null;
+  if (!project) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col" data-testid="project-not-found">
+        <EmptyState
+          icon={<FolderX />}
+          title={t("newSession.notFoundTitle")}
+          className="flex-1"
+          action={
+            <Button size="sm" variant="outline" asChild>
+              <Link to="/">{t("nav.home")}</Link>
+            </Button>
+          }
+        >
+          {t("newSession.notFoundBody")}
+        </EmptyState>
+      </div>
+    );
+  }
 
   const counts = sessionCounts(data, projectId);
   const active = activeSessions(data.sessions, projectId);

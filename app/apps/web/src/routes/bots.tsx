@@ -15,6 +15,7 @@ import type {
   WalkthroughGraph,
   WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
+import { useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
 import {
@@ -247,9 +248,14 @@ export function BotsPage({
     }
   }, [initialOpenCreate]);
 
+  const router = useRouter({ warn: false });
+  const routerRef = useRef(router);
+  routerRef.current = router;
   const pageScrollRef = useRef<HTMLDivElement>(null);
   const frameBlobLru = useMemo(() => new PreviewBlobLru({ maxEntries: 4 }), []);
   const mountedRef = useRef(true);
+  const selectedRoomIdRef = useRef<string | null>(selectedRoomId);
+  selectedRoomIdRef.current = selectedRoomId;
   const needsYouCardsRef = useRef(needsYouCards);
   needsYouCardsRef.current = needsYouCards;
   const activeBundleRef = useRef(activeBundle);
@@ -283,6 +289,7 @@ export function BotsPage({
   const loadHydration = useCallback(
     async (signal?: AbortSignal) => {
       const seq = ++hydrationSeqRef.current;
+      const roomIdAtStart = selectedRoomIdRef.current;
       hydrationAbortRef.current?.abort();
       const localController = new AbortController();
       hydrationAbortRef.current = localController;
@@ -344,8 +351,19 @@ export function BotsPage({
         if (hydrated.packs && hydrated.packs.length > 0) {
           setPacks(hydrated.packs);
         }
-        if (hydrated.rooms !== null && (hydrated.rooms.length > 0 || initialRooms.length === 0)) {
-          setRooms(hydrated.rooms);
+        if (hydrated.rooms !== null) {
+          const nextRooms = hydrated.rooms;
+          setRooms(nextRooms);
+          const activeRoomId = selectedRoomIdRef.current;
+          if (
+            activeRoomId &&
+            activeRoomId === roomIdAtStart &&
+            !nextRooms.some((room) => room.roomId === activeRoomId)
+          ) {
+            setSelectedRoomId(null);
+            selectedRoomIdRef.current = null;
+            void routerRef.current?.navigate({ to: "/bots", replace: true });
+          }
         }
         if (hydrated.studios && hydrated.studios.length > 0) {
           setStudios(hydrated.studios);
@@ -366,7 +384,7 @@ export function BotsPage({
         }
       }
     },
-    [initialBots.length, initialLibrary.length, initialNeedsYouCards.length, initialRooms.length],
+    [initialBots.length, initialLibrary.length, initialNeedsYouCards.length],
   );
 
   const loadLatestBotMessages = useCallback(
@@ -550,7 +568,11 @@ export function BotsPage({
           }));
           break;
         case "bot.updated":
-          if (event.payload.action === "archived" || event.payload.action === "deleted") {
+          if (
+            event.payload.action === "archived" ||
+            event.payload.action === "deleted" ||
+            event.payload.state === "archived"
+          ) {
             setBots((prev) => prev.filter((item) => item.botId !== event.payload.botId));
           } else if (event.payload.displayName || event.payload.state) {
             setBots((prev) =>

@@ -1042,13 +1042,29 @@ impl AgentConfigPane {
     ) {
         self.projects = projects;
         self.sessions = sessions;
+        let mut needs_reload = false;
+        if let Some(pid) = self.selected_project_id.as_deref()
+            && !self.projects.iter().any(|p| p.id == pid)
+        {
+            self.selected_project_id = None;
+            needs_reload = true;
+        }
+        let current_sid = self.loaded_session_id.text().trim().to_string();
+        if !current_sid.is_empty() && !self.sessions.iter().any(|s| s.id == current_sid) {
+            self.loaded_session_id.clear();
+            self.loaded_session_config = None;
+        }
         if self.loaded_session_id.text().trim().is_empty()
             && let Some(sid) = active_session_id
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && self.sessions.iter().any(|sess| sess.id == *s))
                 .or_else(|| self.sessions.first().map(|s| s.id.as_str()))
         {
             self.loaded_session_id.replace_text_in_range(None, sid);
+        }
+        if needs_reload {
+            self.reload_all(cx);
+            return;
         }
         cx.notify();
     }
@@ -1461,6 +1477,7 @@ impl AgentConfigPane {
                         view.status_banner = Some(format!("{path} 파일을 삭제했습니다."));
                         view.selected_file = None;
                         view.loaded_file = None;
+                        view.file_diff = None;
                         view.file_draft.clear();
                         view.reset_editor_scroll();
                         view.reload_all(cx);

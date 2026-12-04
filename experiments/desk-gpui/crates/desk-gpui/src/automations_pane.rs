@@ -255,6 +255,7 @@ pub struct AutomationsPane {
     export_json: String,
     loading: bool,
     busy: bool,
+    request_gen: u64,
     error_message: Option<String>,
     status_message: Option<String>,
     editor_open: bool,
@@ -300,6 +301,7 @@ impl AutomationsPane {
             export_json: String::new(),
             loading: false,
             busy: false,
+            request_gen: 0,
             error_message: None,
             status_message: None,
             editor_open: false,
@@ -358,11 +360,36 @@ impl AutomationsPane {
         self.project_settings = project_settings;
     }
 
+    pub fn sync_project_context(
+        &mut self,
+        project_id: Option<String>,
+        project_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let project_changed = self.active_project_id != project_id;
+        let name_changed = self.active_project_name != project_name;
+        if !project_changed && !name_changed {
+            return;
+        }
+        self.active_project_id = project_id;
+        self.active_project_name = project_name;
+        if self.active_project_id.is_none() {
+            self.project_settings = None;
+        }
+        if project_changed {
+            self.reload(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
         let project_id = self.active_project_id.clone();
+        self.request_gen = self.request_gen.wrapping_add(1);
+        let req_gen = self.request_gen;
         self.loading = true;
         self.error_message = None;
         let (tx, rx) = async_channel::bounded(1);
@@ -378,16 +405,29 @@ impl AutomationsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((autos, runs, settings)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
+                    if pane.request_gen != req_gen {
+                        return;
+                    }
                     pane.loading = false;
                     match autos {
-                        Ok(list) => pane.automations = list,
+                        Ok(list) => {
+                            if let Some(ref editing) = pane.editing_id
+                                && !list.iter().any(|item| &item.id == editing)
+                            {
+                                pane.editor_open = false;
+                                pane.editing_id = None;
+                            }
+                            pane.automations = list;
+                        }
                         Err(err) => pane.error_message = Some(err.to_string()),
                     }
                     if let Ok(run_list) = runs {
                         pane.runs = run_list;
                     }
-                    if let Some(Ok(ps)) = settings {
-                        pane.project_settings = Some(ps);
+                    match settings {
+                        Some(Ok(ps)) => pane.project_settings = Some(ps),
+                        None => pane.project_settings = None,
+                        _ => {}
                     }
                     cx.notify();
                 });
@@ -679,6 +719,7 @@ impl AutomationsPane {
             return;
         };
         self.busy = true;
+        let deleted_id = id.clone();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
@@ -693,6 +734,11 @@ impl AutomationsPane {
                     pane.busy = false;
                     match res {
                         Ok(_) => {
+                            if pane.editing_id.as_deref() == Some(deleted_id.as_str()) {
+                                pane.editor_open = false;
+                                pane.editing_id = None;
+                            }
+                            pane.automations.retain(|item| item.id != deleted_id);
                             pane.status_message = Some("자동화를 삭제했습니다.".to_string());
                             pane.reload(cx);
                         }

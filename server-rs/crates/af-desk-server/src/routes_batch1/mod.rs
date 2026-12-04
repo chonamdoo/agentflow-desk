@@ -43,7 +43,7 @@ pub async fn try_handle_batch1(
         return None;
     }
 
-    let trimmed = decoded_path.strip_prefix("/api").unwrap_or(decoded_path);
+    let trimmed = decoded_path.strip_prefix("/api")?;
     if trimmed == "/snapshot"
         || trimmed == "/activity"
         || trimmed == "/af/state"

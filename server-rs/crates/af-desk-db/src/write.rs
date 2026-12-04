@@ -541,11 +541,18 @@ impl DeskDb {
                     "UPDATE projects SET kind = 'local', github = NULL, updated_at = ?1 WHERE id = ?2",
                     params![now, pid],
                 )?;
+                let updated = get_project_on_conn(tx, &pid)?;
                 let _ = append_event_on_conn(
                     tx,
                     None,
                     "project.github_disconnected",
                     &json!({ "projectId": pid }),
+                )?;
+                let _ = append_event_on_conn(
+                    tx,
+                    None,
+                    "project.updated",
+                    &json!({ "project": updated }),
                 )?;
                 Ok(())
             })

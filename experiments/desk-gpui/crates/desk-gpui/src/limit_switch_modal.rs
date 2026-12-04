@@ -882,6 +882,7 @@ mod tests {
             provider: "alternative",
             model: Some("default".into()),
             effort: Some("high".into()),
+            account_id: None,
         }
     }
 

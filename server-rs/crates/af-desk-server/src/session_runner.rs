@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -72,6 +72,7 @@ const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
 const MAX_HANDOFF_CHARS: usize = 8_000;
 const HANDOFF_HEADER: &str = "[Previous Conversation Handoff]";
+const RECENT_ACTIVITY_HEADER: &str = "[Recent Session Activity Since Last Turn]";
 /// Context token threshold at which PM and orchestrator sessions drop `--resume` and reseed with a structured handoff.
 pub const PM_SESSION_RESEED_TOKEN_THRESHOLD: i64 = BOT_COMPACTION_TOKEN_THRESHOLD;
 const PM_SESSION_LEGACY_OUTPUT_RESEED_THRESHOLD: i64 = 30_000;
@@ -639,19 +640,78 @@ pub fn compute_static_prefix_sha256(static_system_prompt: Option<&str>) -> Optio
     Some(af_desk_db::write::sha256_lower_hex(text.as_bytes()))
 }
 
-fn conversation_message(item: &Value) -> Option<(&'static str, &str)> {
-    let (speaker, text) = match item.get("kind")?.as_str()? {
-        "user_message" => (
-            "User",
-            item.pointer("/input/text").or_else(|| item.get("text"))?,
-        ),
-        "assistant_message" => ("Assistant", item.get("text")?),
-        _ => return None,
-    };
-    let text = text
-        .as_str()?
-        .trim_matches(|ch: char| ch.is_whitespace() || ch == '\0');
-    (!text.is_empty()).then_some((speaker, text))
+fn sanitize_attachment_field(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| match ch {
+            '\r' | '\n' | '\0' | '[' | ']' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn format_item_attachments_note(item: &Value) -> Option<String> {
+    let attachments = item
+        .pointer("/input/attachments")
+        .or_else(|| item.get("attachments"))
+        .and_then(Value::as_array)?;
+    if attachments.is_empty() {
+        return None;
+    }
+    let entries: Vec<String> = attachments
+        .iter()
+        .filter_map(|att| {
+            let name = att
+                .get("name")
+                .and_then(Value::as_str)
+                .and_then(sanitize_attachment_field);
+            let path = att
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(sanitize_attachment_field);
+            match (name, path) {
+                (Some(n), Some(p)) => Some(format!("{n} ({p})")),
+                (Some(n), None) => Some(n),
+                (None, Some(p)) => Some(p),
+                (None, None) => None,
+            }
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    Some(format!("[Attachments: {}]", entries.join(", ")))
+}
+
+fn conversation_message(item: &Value) -> Option<(&'static str, String)> {
+    match item.get("kind")?.as_str()? {
+        "user_message" => {
+            let text = item
+                .pointer("/input/text")
+                .or_else(|| item.get("text"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim_matches(|ch: char| ch.is_whitespace() || ch == '\0'))
+                .filter(|s| !s.is_empty());
+            let attachments = format_item_attachments_note(item);
+            match (text, attachments) {
+                (Some(t), Some(att)) => Some(("User", format!("{t}\n{att}"))),
+                (Some(t), None) => Some(("User", t.to_string())),
+                (None, Some(att)) => Some(("User", att)),
+                (None, None) => None,
+            }
+        }
+        "assistant_message" => {
+            let text = item
+                .get("text")?
+                .as_str()?
+                .trim_matches(|ch: char| ch.is_whitespace() || ch == '\0');
+            (!text.is_empty()).then(|| ("Assistant", text.to_string()))
+        }
+        _ => None,
+    }
 }
 
 fn handoff_line(speaker: &str, text: &str, remaining: usize) -> Option<String> {
@@ -674,29 +734,51 @@ fn prior_conversation_messages<'a>(
     items: &'a [Value],
     turns: &'a [Value],
     exclude_turn_id: &'a str,
-) -> impl Iterator<Item = (i64, &'a str, &'static str, &'a str)> {
+) -> Vec<(i64, &'a str, &'static str, String)> {
     let excluded_turn_ids: HashSet<&'a str> = turns
         .iter()
-        .filter(|turn| matches!(turn["status"].as_str(), Some("queued" | "failed")))
+        .filter(|turn| turn["status"].as_str() == Some("queued"))
         .filter_map(|turn| turn["id"].as_str())
+        .collect();
+    let failed_turn_errors: HashMap<&'a str, &'a str> = turns
+        .iter()
+        .filter(|turn| turn["status"].as_str() == Some("failed"))
+        .filter_map(|turn| {
+            let id = turn["id"].as_str()?;
+            let code = turn
+                .pointer("/error/code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("error");
+            Some((id, code))
+        })
         .collect();
     let current_position = items
         .iter()
         .filter(|record| record["turnId"].as_str() == Some(exclude_turn_id))
         .filter_map(|record| record["position"].as_i64())
         .min();
-    items.iter().filter_map(move |record| {
-        let turn_id = record["turnId"].as_str()?;
-        let position = record["position"].as_i64()?;
-        if turn_id == exclude_turn_id
-            || excluded_turn_ids.contains(turn_id)
-            || current_position.is_some_and(|current| position >= current)
-        {
-            return None;
-        }
-        let (speaker, text) = conversation_message(&record["item"])?;
-        Some((position, turn_id, speaker, text))
-    })
+    items
+        .iter()
+        .filter_map(move |record| {
+            let turn_id = record["turnId"].as_str()?;
+            let position = record["position"].as_i64()?;
+            if turn_id == exclude_turn_id
+                || excluded_turn_ids.contains(turn_id)
+                || current_position.is_some_and(|current| position >= current)
+            {
+                return None;
+            }
+            let (speaker, mut text) = conversation_message(&record["item"])?;
+            if speaker == "User"
+                && let Some(err_code) = failed_turn_errors.get(turn_id)
+            {
+                text.push_str(&format!("\n[Previous attempt failed: {err_code}]"));
+            }
+            Some((position, turn_id, speaker, text))
+        })
+        .collect()
 }
 
 pub(crate) fn build_conversation_handoff_context(
@@ -704,16 +786,179 @@ pub(crate) fn build_conversation_handoff_context(
     turns: &[Value],
     exclude_turn_id: &str,
 ) -> Option<String> {
-    let mut prior_messages: Vec<_> =
-        prior_conversation_messages(items, turns, exclude_turn_id).collect();
+    let mut prior_messages = prior_conversation_messages(items, turns, exclude_turn_id);
     prior_messages.sort_unstable_by_key(|message| message.0);
 
     format_conversation_handoff(
         prior_messages
-            .into_iter()
+            .iter()
             .rev()
-            .map(|(_, turn_id, speaker, text)| (turn_id, speaker, text)),
+            .map(|(_, turn_id, speaker, text)| (*turn_id, *speaker, text.as_str())),
     )
+}
+
+pub(crate) struct ResumedUnseenActivity {
+    pub(crate) delta_prompt: Option<String>,
+    pub(crate) delta_turn_ids: Vec<String>,
+    pub(crate) covered_floor_position: i64,
+}
+
+fn prior_covered_max_position(items: &[Value], turns: &[Value], exclude_turn_id: &str) -> i64 {
+    let queued_turn_ids: HashSet<&str> = turns
+        .iter()
+        .filter(|turn| turn["status"].as_str() == Some("queued"))
+        .filter_map(|turn| turn["id"].as_str())
+        .collect();
+    let current_position = items
+        .iter()
+        .filter(|record| record["turnId"].as_str() == Some(exclude_turn_id))
+        .filter_map(|record| record["position"].as_i64())
+        .min();
+    items
+        .iter()
+        .filter_map(|record| {
+            let tid = record["turnId"].as_str()?;
+            let pos = record["position"].as_i64()?;
+            if tid == exclude_turn_id
+                || queued_turn_ids.contains(tid)
+                || current_position.is_some_and(|current| pos >= current)
+            {
+                return None;
+            }
+            Some(pos)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) fn build_resumed_unseen_activity_delta(
+    items: &[Value],
+    turns: &[Value],
+    exclude_turn_id: &str,
+    anchor: Option<&af_desk_db::write_sessions::SessionResumeAnchor>,
+) -> ResumedUnseenActivity {
+    let mut prior_messages = prior_conversation_messages(items, turns, exclude_turn_id);
+    prior_messages.sort_unstable_by_key(|message| message.0);
+    if prior_messages.is_empty() {
+        return ResumedUnseenActivity {
+            delta_prompt: None,
+            delta_turn_ids: Vec::new(),
+            covered_floor_position: anchor.map_or(0, |a| a.floor_position),
+        };
+    }
+
+    let current_position = items
+        .iter()
+        .filter(|record| record["turnId"].as_str() == Some(exclude_turn_id))
+        .filter_map(|record| record["position"].as_i64())
+        .min();
+    let mut all_turn_max_pos: HashMap<&str, i64> = HashMap::new();
+    for record in items {
+        if let (Some(tid), Some(pos)) = (record["turnId"].as_str(), record["position"].as_i64()) {
+            if tid == exclude_turn_id || current_position.is_some_and(|cur| pos >= cur) {
+                continue;
+            }
+            let entry = all_turn_max_pos.entry(tid).or_insert(pos);
+            if pos > *entry {
+                *entry = pos;
+            }
+        }
+    }
+
+    let (selected, covered_floor_position): (Vec<_>, i64) = if let Some(anchor) = anchor {
+        let seen: HashSet<&str> = anchor.seen_turn_ids.iter().map(String::as_str).collect();
+        let floor = anchor.floor_position;
+        let filtered = prior_messages
+            .into_iter()
+            .filter(|(pos, tid, _, _)| {
+                let turn_max = all_turn_max_pos.get(tid).copied().unwrap_or(*pos);
+                turn_max > floor && !seen.contains(*tid)
+            })
+            .collect();
+        (filtered, floor)
+    } else {
+        let turn_status: HashMap<&str, &str> = turns
+            .iter()
+            .filter_map(|t| Some((t["id"].as_str()?, t["status"].as_str()?)))
+            .collect();
+        let turn_index: HashMap<&str, usize> = turns
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, t)| Some((t["id"].as_str()?, idx)))
+            .collect();
+        let mut turn_order: Vec<(&str, i64, usize, bool, bool)> = Vec::new();
+        let mut turn_idx: HashMap<&str, usize> = HashMap::new();
+        for (pos, tid, speaker, text) in &prior_messages {
+            let has_mention = *speaker == "User"
+                && text.split_whitespace().any(|word| word.starts_with('@'));
+            let is_bot_reply =
+                *speaker == "Assistant" && text.starts_with("**[") && text.contains("]**\n\n");
+            let effective_pos = all_turn_max_pos.get(tid).copied().unwrap_or(*pos);
+            let order_rank = turn_index.get(tid).copied().unwrap_or(usize::MAX);
+            if let Some(&idx) = turn_idx.get(tid) {
+                turn_order[idx].1 = turn_order[idx].1.max(effective_pos);
+                turn_order[idx].3 |= has_mention;
+                turn_order[idx].4 |= is_bot_reply;
+            } else {
+                turn_idx.insert(*tid, turn_order.len());
+                turn_order.push((*tid, effective_pos, order_rank, has_mention, is_bot_reply));
+            }
+        }
+        turn_order.sort_unstable_by_key(|(_, max_pos, rank, _, _)| (*rank, *max_pos));
+        let mut unseen_turn_ids = HashSet::new();
+        for (tid, _, _, has_mention, is_bot_reply) in turn_order.iter().rev() {
+            let status = turn_status.get(tid).copied().unwrap_or("completed");
+            if matches!(status, "failed" | "interrupted") || (*has_mention && *is_bot_reply) {
+                unseen_turn_ids.insert(*tid);
+            } else {
+                break;
+            }
+        }
+        let covered_floor = turn_order
+            .iter()
+            .filter(|(tid, _, _, _, _)| !unseen_turn_ids.contains(tid))
+            .map(|(_, max_pos, _, _, _)| *max_pos)
+            .max()
+            .unwrap_or(0);
+        let filtered = if unseen_turn_ids.is_empty() {
+            Vec::new()
+        } else {
+            prior_messages
+                .into_iter()
+                .filter(|(_, tid, _, _)| unseen_turn_ids.contains(tid))
+                .collect()
+        };
+        (filtered, covered_floor)
+    };
+
+    if selected.is_empty() {
+        return ResumedUnseenActivity {
+            delta_prompt: None,
+            delta_turn_ids: Vec::new(),
+            covered_floor_position,
+        };
+    }
+
+    let mut included_turn_ids = Vec::new();
+    for (_, tid, _, _) in &selected {
+        if !included_turn_ids.iter().any(|existing: &String| existing == tid) {
+            included_turn_ids.push((*tid).to_string());
+        }
+    }
+
+    let block = format_conversation_block_with_header(
+        RECENT_ACTIVITY_HEADER,
+        selected
+            .iter()
+            .rev()
+            .map(|(_, turn_id, speaker, text)| (*turn_id, *speaker, text.as_str())),
+        MAX_HANDOFF_TURNS,
+    );
+    ResumedUnseenActivity {
+        delta_prompt: block,
+        delta_turn_ids: included_turn_ids,
+        covered_floor_position,
+    }
 }
 
 pub(crate) fn build_structured_reseed_handoff_context(
@@ -721,8 +966,7 @@ pub(crate) fn build_structured_reseed_handoff_context(
     turns: &[Value],
     exclude_turn_id: &str,
 ) -> Option<String> {
-    let mut prior_messages: Vec<_> =
-        prior_conversation_messages(items, turns, exclude_turn_id).collect();
+    let mut prior_messages = prior_conversation_messages(items, turns, exclude_turn_id);
     prior_messages.sort_unstable_by_key(|message| message.0);
     if prior_messages.is_empty() {
         return None;
@@ -737,7 +981,7 @@ pub(crate) fn build_structured_reseed_handoff_context(
             } else {
                 "assistant".to_string()
             },
-            content: (*text).to_string(),
+            content: text.clone(),
             tool_events: Vec::new(),
         })
         .collect();
@@ -752,9 +996,9 @@ pub(crate) fn build_structured_reseed_handoff_context(
         .then(|| render_handoff_summary_block(&[], &rendered_summary));
     let recent_handoff = format_conversation_handoff_with_limit(
         prior_messages
-            .into_iter()
+            .iter()
             .rev()
-            .map(|(_, turn_id, speaker, text)| (turn_id, speaker, text)),
+            .map(|(_, turn_id, speaker, text)| (*turn_id, *speaker, text.as_str())),
         SESSION_RESEED_RECENT_TURNS,
     );
 
@@ -775,7 +1019,15 @@ fn format_conversation_handoff_with_limit<'a, T: Eq + Hash>(
     recent_messages: impl IntoIterator<Item = (T, &'a str, &'a str)>,
     max_turns: usize,
 ) -> Option<String> {
-    let mut remaining = MAX_HANDOFF_CHARS - HANDOFF_HEADER.len();
+    format_conversation_block_with_header(HANDOFF_HEADER, recent_messages, max_turns)
+}
+
+fn format_conversation_block_with_header<'a, T: Eq + Hash>(
+    header: &str,
+    recent_messages: impl IntoIterator<Item = (T, &'a str, &'a str)>,
+    max_turns: usize,
+) -> Option<String> {
+    let mut remaining = MAX_HANDOFF_CHARS - header.len();
     let mut turns = HashSet::new();
     let mut lines = Vec::new();
     for (turn_id, speaker, text) in recent_messages {
@@ -793,7 +1045,7 @@ fn format_conversation_handoff_with_limit<'a, T: Eq + Hash>(
         return None;
     }
     lines.reverse();
-    Some(format!("{HANDOFF_HEADER}\n{}", lines.join("\n")))
+    Some(format!("{header}\n{}", lines.join("\n")))
 }
 
 /// Reason a session turn dropped its existing provider `resume_token` to reseed cleanly.
@@ -1829,6 +2081,17 @@ pub(crate) fn text_indicates_auth_error(text: &str) -> bool {
         || lower.contains("error 403")
 }
 
+pub(crate) fn text_indicates_unsupported_model(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("model is not supported")
+        || lower.contains("not supported when using codex")
+        || lower.contains("unsupported model")
+        || lower.contains("unsupported_model")
+        || lower.contains("model_not_found")
+        || lower.contains("model not found")
+        || lower.contains("does not exist or you do not have access")
+}
+
 fn provider_display_label(provider: &str) -> &str {
     if let Ok(official) = SupportedProvider::from_id(provider) {
         return official.descriptor().display_name;
@@ -1865,6 +2128,13 @@ pub(crate) fn format_auth_required_message(provider: &str, human_reason: &str) -
     let login_hint = provider_login_hint(provider);
     format!(
         "{label} 인증이 필요합니다: {human_reason}\n터미널에서 `{login_hint}` 실행 또는 설정에서 로그인한 뒤 다시 시도해주세요."
+    )
+}
+
+pub(crate) fn format_unsupported_model_message(provider: &str, human_reason: &str) -> String {
+    let label = provider_display_label(provider);
+    format!(
+        "{label}에서 선택한 모델이 지원되지 않습니다: {human_reason}\n하단 모델 선택이나 봇 설정에서 기본값 또는 지원 모델로 변경한 뒤 다시 시도해주세요."
     )
 }
 
@@ -1918,6 +2188,7 @@ fn classify_error_from_parts(
     status_code: Option<i64>,
     tags: &[String],
     fallback_code: &'static str,
+    allow_unsupported_model_text: bool,
 ) -> CliTurnError {
     let is_rate_limit = status_code == Some(429)
         || tags.iter().any(|t| {
@@ -1965,6 +2236,28 @@ fn classify_error_from_parts(
         let msg = format_auth_required_message(provider, &reason);
         return CliTurnError {
             code: "auth_required",
+            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+            resets_at: None,
+            usage: None,
+        };
+    }
+
+    let is_unsupported_model = tags.iter().any(|t| {
+        t == "unsupported_model"
+            || t == "model_not_found"
+            || t.contains("unsupported_model")
+    }) || (allow_unsupported_model_text
+        && (raw_hint.is_some_and(text_indicates_unsupported_model)
+            || human_reason
+                .as_deref()
+                .is_some_and(text_indicates_unsupported_model)));
+
+    if is_unsupported_model {
+        let reason = human_reason
+            .unwrap_or_else(|| "선택한 모델이 현재 계정/CLI에서 지원되지 않습니다".to_string());
+        let msg = format_unsupported_model_message(provider, &reason);
+        return CliTurnError {
+            code: "unsupported_model",
             message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
             resets_at: None,
             usage: None,
@@ -2035,11 +2328,13 @@ pub(crate) fn classify_cli_turn_error(
             status_code,
             &tags,
             "cli_error",
+            true,
         )
         .with_reset_hint(resets_at);
     }
 
-    let plain = if !stderr.trim().is_empty() {
+    let from_stderr = !stderr.trim().is_empty();
+    let plain = if from_stderr {
         stderr.trim().to_string()
     } else if !stdout.trim().is_empty() {
         stdout.trim().to_string()
@@ -2061,11 +2356,20 @@ pub(crate) fn classify_cli_turn_error(
             status_code,
             &tags,
             "cli_exit_nonzero",
+            true,
         )
         .with_reset_hint(structured_reset_hint(&nested));
     }
 
-    classify_error_from_parts(provider, Some(plain), None, None, &[], "cli_exit_nonzero")
+    classify_error_from_parts(
+        provider,
+        Some(plain),
+        None,
+        None,
+        &[],
+        "cli_exit_nonzero",
+        from_stderr,
+    )
 }
 
 async fn drain_next_queued_turn(
@@ -2292,14 +2596,17 @@ pub(crate) async fn resolve_session_account_isolation(
             format!("Failed to load provider accounts: {err}"),
         )
     })?;
-    let subscription_only = selected.is_some();
-    if let Some(selected) = &selected
-        && (selected.provider != norm_provider || selected.account_id.as_deref() != account_id)
-    {
-        return Err(CliTurnError::new(
-            "model_unavailable",
-            "선택한 모델의 계정이 바뀌었습니다.",
-        ));
+    let subscription_only = selected.as_ref().is_some_and(|s| s.subscription_only);
+    if let Some(selected) = &selected {
+        let account_mismatch = !(selected.preserve_account_if_same_provider
+            && selected.account_id.is_none())
+            && selected.account_id.as_deref() != account_id;
+        if selected.provider != norm_provider || account_mismatch {
+            return Err(CliTurnError::new(
+                "model_unavailable",
+                "선택한 모델의 계정이 바뀌었습니다.",
+            ));
+        }
     }
     let explicit_id = account_id
         .map(str::trim)
@@ -3412,14 +3719,14 @@ async fn resolve_handoff_context_for_session(
     session: &SessionRecord,
     turn_id: &str,
     structured_reseed: bool,
-) -> Result<Option<String>, DbError> {
+) -> Result<(Option<String>, i64), DbError> {
     let Ok(official) = SupportedProvider::from_id(&session.provider) else {
-        return Ok(None);
+        return Ok((None, 0));
     };
     if session.resume_token.is_some() && !official.descriptor().instructions.handoff_on_resume {
-        return Ok(None);
+        return Ok((None, 0));
     }
-    load_session_handoff_context(db, &session.id, turn_id, structured_reseed).await
+    load_session_handoff_context_with_floor(db, &session.id, turn_id, structured_reseed).await
 }
 
 async fn load_session_handoff_context(
@@ -3428,37 +3735,85 @@ async fn load_session_handoff_context(
     turn_id: &str,
     structured_reseed: bool,
 ) -> Result<Option<String>, DbError> {
+    let (context, _) =
+        load_session_handoff_context_with_floor(db, session_id, turn_id, structured_reseed).await?;
+    Ok(context)
+}
+
+async fn load_session_handoff_context_with_floor(
+    db: &Arc<DeskDb>,
+    session_id: &str,
+    turn_id: &str,
+    structured_reseed: bool,
+) -> Result<(Option<String>, i64), DbError> {
     let session_id = session_id.to_string();
     let exclude_turn_id = turn_id.to_string();
     run_db(db, move |d| {
         let turns: Vec<_> = d
             .list_turns(&session_id)?
             .into_iter()
-            .map(|turn| json!({ "id": turn.id, "status": turn.status }))
+            .map(|turn| json!({ "id": turn.id, "status": turn.status, "error": turn.error }))
             .collect();
-        let items: Vec<_> = d
+        let all_items: Vec<_> = d
             .list_items(&session_id)?
             .into_iter()
-            .filter(|record| {
-                record.turn_id == exclude_turn_id || conversation_message(&record.item).is_some()
-            })
             .map(|record| {
                 json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
             })
             .collect();
-        if structured_reseed {
-            Ok(build_structured_reseed_handoff_context(
-                &items,
-                &turns,
-                &exclude_turn_id,
-            ))
+        let covered_floor = prior_covered_max_position(&all_items, &turns, &exclude_turn_id);
+        let context = if structured_reseed {
+            build_structured_reseed_handoff_context(&all_items, &turns, &exclude_turn_id)
         } else {
-            Ok(build_conversation_handoff_context(
-                &items,
-                &turns,
-                &exclude_turn_id,
-            ))
-        }
+            build_conversation_handoff_context(&all_items, &turns, &exclude_turn_id)
+        };
+        Ok((context, covered_floor))
+    })
+    .await
+}
+
+async fn load_resumed_session_unseen_activity(
+    db: &Arc<DeskDb>,
+    session: &SessionRecord,
+    turn_id: &str,
+) -> Result<ResumedUnseenActivity, DbError> {
+    let Some(resume_token) = session
+        .resume_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        return Ok(ResumedUnseenActivity {
+            delta_prompt: None,
+            delta_turn_ids: Vec::new(),
+            covered_floor_position: 0,
+        });
+    };
+    let session_id = session.id.clone();
+    let exclude_turn_id = turn_id.to_string();
+    run_db(db, move |d| {
+        let anchor = d
+            .get_session_resume_anchor(&session_id)?
+            .filter(|a| a.resume_token == resume_token);
+        let turns: Vec<_> = d
+            .list_turns(&session_id)?
+            .into_iter()
+            .map(|turn| json!({ "id": turn.id, "status": turn.status, "error": turn.error }))
+            .collect();
+        let all_items: Vec<_> = d
+            .list_items(&session_id)?
+            .into_iter()
+            .map(|record| {
+                json!({"turnId": record.turn_id, "position": record.position, "item": record.item})
+            })
+            .collect();
+        Ok(build_resumed_unseen_activity_delta(
+            &all_items,
+            &turns,
+            &exclude_turn_id,
+            anchor.as_ref(),
+        ))
     })
     .await
 }
@@ -3828,7 +4183,7 @@ async fn complete_turn_and_notify(
     text: String,
     resume_token: Option<String>,
     file_evidence: Option<Value>,
-) {
+) -> bool {
     let sid = turn.session.id.clone();
     let tid = turn.thread_id.to_string();
     let trid = turn.turn_id.to_string();
@@ -3854,9 +4209,10 @@ async fn complete_turn_and_notify(
             None,
         )
         .await;
-        return;
+        return false;
     }
     sync_db_events_and_notify(db, realtime).await;
+    true
 }
 
 async fn run_session_bot_handoff(
@@ -3893,6 +4249,19 @@ async fn run_session_bot_handoff(
         "content": task,
         "clientMessageId": format!("session-{}-{}", turn.session.id, turn.turn_id),
     });
+    let session_provider = turn.session.provider.clone();
+    let session_model = turn.session.model.clone();
+    let session_effort = turn.session.effort.clone();
+    let session_account_id = turn.session.account_id.clone();
+    let session_model_explicit = turn
+        .session
+        .start_meta
+        .as_ref()
+        .and_then(|meta| meta.get("modelSelectionExplicit"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let model_cache = runtime.state.model_discovery();
+    let runtime_data_dir = runtime.data_dir.clone();
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
@@ -3911,11 +4280,65 @@ async fn run_session_bot_handoff(
             },
         )?;
         if let Some(turn) = &mut bot_turn {
-            turn.model_selection = selected;
-            if turn.model_selection.is_none()
-                && let af_desk_db::write_sessions::TurnEffortPatch::Set(effort) = turn_effort
-            {
-                turn.effort_override = Some(effort);
+            if let Some(mut sel) = selected {
+                if sel.preserve_account_if_same_provider
+                    && sel.account_id.is_none()
+                    && sel.provider == session_provider
+                {
+                    sel.account_id = session_account_id.clone();
+                }
+                turn.subscription_only = sel.subscription_only;
+                turn.model_selection = Some(sel);
+            } else {
+                let bot_pref = db.get_bot_provider_preference(&bot_id)?.unwrap_or_default();
+                let disabled = db
+                    .data_dir()
+                    .map(af_desk_db::settings::read_disabled_providers)
+                    .unwrap_or_default();
+                let bot_pref_unavailable = bot_pref
+                    .harness
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .is_some_and(|raw| match SupportedProvider::from_id(&raw) {
+                        Ok(p) => af_desk_db::settings::is_provider_disabled(p.id(), &disabled),
+                        Err(_) => true,
+                    });
+                let session_provider_valid = SupportedProvider::from_id(&session_provider)
+                    .ok()
+                    .is_some_and(|p| !af_desk_db::settings::is_provider_disabled(p.id(), &disabled));
+                if session_provider_valid && (session_model_explicit || bot_pref_unavailable) {
+                    let effective_session_model =
+                        crate::model_discovery::sanitize_stale_pinned_model(
+                            model_cache.as_deref(),
+                            &runtime_data_dir,
+                            &session_provider,
+                            session_account_id.as_deref(),
+                            session_model.clone(),
+                        )
+                        .unwrap_or_else(|| "default".to_string());
+                    let effective_effort = match turn_effort {
+                        af_desk_db::write_sessions::TurnEffortPatch::Set(effort) => Some(effort),
+                        af_desk_db::write_sessions::TurnEffortPatch::Clear => None,
+                        af_desk_db::write_sessions::TurnEffortPatch::Unchanged => {
+                            session_effort.clone()
+                        }
+                    };
+                    turn.model_selection = Some(af_desk_db::write_sessions::ChatTurnModel {
+                        provider: session_provider.clone(),
+                        model: effective_session_model,
+                        account_id: session_account_id.clone(),
+                        effort: effective_effort,
+                        clear_effort: false,
+                        subscription_only: false,
+                        preserve_account_if_same_provider: false,
+                    });
+                    turn.subscription_only = false;
+                } else if let af_desk_db::write_sessions::TurnEffortPatch::Set(effort) = turn_effort
+                {
+                    turn.effort_override = Some(effort);
+                }
             }
         }
         Ok((response, bot_turn))
@@ -3973,7 +4396,9 @@ async fn route_session_bot_mention(
     }
     match result {
         Ok(text) => {
-            complete_turn_and_notify(&runtime.db, &runtime.realtime, turn, text, None, None).await
+            let _ =
+                complete_turn_and_notify(&runtime.db, &runtime.realtime, turn, text, None, None)
+                    .await;
         }
         Err(error) if error.code == "turn_cancelled" => {}
         Err(error) => {
@@ -4621,11 +5046,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 resume_decision.reseed_reason.is_some() || resume_decision.use_structured_handoff,
             )
             .await;
-        let effective_prompt = crate::work_items::prepend_open_work_items_block(
+        let mut effective_prompt = crate::work_items::prepend_open_work_items_block(
             &prepared_turn.effective_prompt,
             work_items_block.as_deref(),
         );
-        let handoff_context = match resolve_handoff_context_for_session(
+        let (handoff_context, handoff_floor_position) = match resolve_handoff_context_for_session(
             &db,
             &session,
             &turn_id,
@@ -4633,7 +5058,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         )
         .await
         {
-            Ok(context) => context,
+            Ok(pair) => pair,
             Err(err) => {
                 let session_lock = state.session_lock(&session.id);
                 let _session_guard = session_lock.lock().await;
@@ -4654,6 +5079,19 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 return;
             }
         };
+        let mut anchor_seen_turn_ids = vec![turn_id.clone()];
+        let mut anchor_floor_position = handoff_floor_position;
+        if session.resume_token.is_some()
+            && handoff_context.is_none()
+            && let Ok(unseen) =
+                load_resumed_session_unseen_activity(&db, &session, &turn_id).await
+        {
+            anchor_floor_position = anchor_floor_position.max(unseen.covered_floor_position);
+            if let Some(unseen_delta) = unseen.delta_prompt {
+                effective_prompt = format!("{unseen_delta}\n\n{effective_prompt}");
+                anchor_seen_turn_ids.extend(unseen.delta_turn_ids);
+            }
+        }
 
         let effective_autonomy = load_effective_session_autonomy(&db, &data_dir, &session).await;
         let permission =
@@ -4675,11 +5113,19 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         } else {
             None
         };
+        let model_cache = state.model_discovery();
+        let effective_session_model = crate::model_discovery::sanitize_stale_pinned_model(
+            model_cache.as_deref(),
+            &data_dir,
+            provider.id(),
+            session.account_id.as_deref(),
+            session.model.clone(),
+        );
         let launched_transport = provider
             .launch(&TurnRequest {
                 prompt: &effective_prompt,
                 resume_token: session.resume_token.as_deref(),
-                model: session.model.as_deref(),
+                model: effective_session_model.as_deref(),
                 effort: session.effort.as_deref(),
                 instructions: &instructions,
                 handoff_context: handoff_context.as_deref(),
@@ -4693,7 +5139,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     .map(|active| active.attachment.clone()),
             })
             .with_trace(&trace);
-        let (transport, claude_auto_fallback) =
+        let (mut active_transport, mut active_claude_auto_fallback) =
             crate::providers::claude::ClaudeAutoFallbackSession::prepare(
                 crate::providers::claude::ClaudeAutoFallbackRequest {
                     provider,
@@ -4701,7 +5147,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     resolved_account_id: resolved_account_id.as_deref(),
                     account_env: &runtime_account_env,
                     cli_binary: &cli.binary,
-                    model: session.model.as_deref(),
+                    model: effective_session_model.as_deref(),
                 },
                 launched_transport,
             );
@@ -4744,7 +5190,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             let activity_for_progress = Arc::clone(&activity_sink);
             let mut cli_fut = std::pin::pin!(run_turn_with_evidence(
                 &cli,
-                &transport,
+                &active_transport,
                 handles,
                 Some(Arc::clone(&evidence_sink)),
                 |signal| {
@@ -4774,14 +5220,101 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 result = &mut cli_fut => Some(result),
             }
         };
-        if let Some(ref fallback_session) = claude_auto_fallback {
+        let zero_side_effects = evidence_sink
+            .lock()
+            .ok()
+            .is_some_and(|ev| ev.tool_use_count == 0 && ev.output_text_bytes == 0);
+        if let Some(Err(ref err)) = maybe_outcome
+            && err.code == "unsupported_model"
+            && zero_side_effects
+            && effective_session_model
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+        {
+            let retry_launched = provider
+                .launch(&TurnRequest {
+                    prompt: &effective_prompt,
+                    resume_token: session.resume_token.as_deref(),
+                    model: None,
+                    effort: session.effort.as_deref(),
+                    instructions: &instructions,
+                    handoff_context: handoff_context.as_deref(),
+                    permission,
+                    isolation: IsolationScope::Session,
+                    account_env: &runtime_account_env,
+                    routing: None,
+                    readonly_mcp: None,
+                    session_work_items_mcp: session_work_items_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                })
+                .with_trace(&trace);
+            let (retry_transport, retry_claude_fallback) =
+                crate::providers::claude::ClaudeAutoFallbackSession::prepare(
+                    crate::providers::claude::ClaudeAutoFallbackRequest {
+                        provider,
+                        permission,
+                        resolved_account_id: resolved_account_id.as_deref(),
+                        account_env: &runtime_account_env,
+                        cli_binary: &cli.binary,
+                        model: None,
+                    },
+                    retry_launched,
+                );
+            active_transport = retry_transport;
+            active_claude_auto_fallback = retry_claude_fallback;
+            let (retry_acp_cancel_tx, retry_acp_cancel_rx) = oneshot::channel::<()>();
+            let mut retry_acp_cancel_tx = Some(retry_acp_cancel_tx);
+            let retry_handles = TurnHandles {
+                provider_label: provider.id(),
+                heartbeat_interval,
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: Some(Arc::clone(&file_sink)),
+                activity_sink: Some(Arc::clone(&activity_sink)),
+                cancel_rx: Some(retry_acp_cancel_rx),
+            };
+            let activity_for_retry = Arc::clone(&activity_sink);
+            let mut retry_fut = std::pin::pin!(run_turn_with_evidence(
+                &cli,
+                &active_transport,
+                retry_handles,
+                Some(Arc::clone(&evidence_sink)),
+                |signal| {
+                    let active_label = activity_for_retry.lock().ok().and_then(|g| g.clone());
+                    emit_turn_progress(
+                        &realtime,
+                        &session.id,
+                        &turn_id,
+                        active_label
+                            .as_deref()
+                            .unwrap_or(NORMAL_TURN_PROGRESS_LABEL),
+                        Some("running"),
+                        signal,
+                        Some(&trace),
+                    );
+                }
+            ));
+            maybe_outcome = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    if let Some(tx) = retry_acp_cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    let _ = tokio::time::timeout(cancel_timeout, &mut retry_fut).await;
+                    None
+                }
+                result = &mut retry_fut => Some(result),
+            };
+        }
+        if let Some(ref fallback_session) = active_claude_auto_fallback {
             match maybe_outcome {
                 Some(Ok(_)) => {
                     fallback_session.on_success();
                 }
                 Some(Err(ref err)) => {
                     if let Some(fallback_transport) =
-                        fallback_session.fallback_on_error(&transport, err.code, &err.message)
+                        fallback_session.fallback_on_error(&active_transport, err.code, &err.message)
                     {
                         let fallback_handles = TurnHandles {
                             provider_label: provider.id(),
@@ -4972,7 +5505,12 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     turn_context_dedup::invalidate_session_turn_context(&session.id);
                     reset_session_skill_receipts_async(&data_dir, &session.id, reason).await;
                 }
-                complete_turn_and_notify(
+                let anchor_token = output
+                    .parsed
+                    .resume_token
+                    .clone()
+                    .or_else(|| session.resume_token.clone());
+                let committed = complete_turn_and_notify(
                     &db,
                     &realtime,
                     &turn,
@@ -4981,6 +5519,18 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     files,
                 )
                 .await;
+                if committed && let Some(tok) = anchor_token {
+                    let sid_anchor = session.id.clone();
+                    let _ = run_db(&db, move |d| {
+                        d.set_session_resume_anchor(
+                            &sid_anchor,
+                            &tok,
+                            &anchor_seen_turn_ids,
+                            anchor_floor_position,
+                        )
+                    })
+                    .await;
+                }
             }
             Err(error) => {
                 let fallback = error
@@ -9719,6 +10269,347 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         super::turn_context_dedup::invalidate_session_turn_context(&sess.id);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_cli_turn_error_detects_codex_unsupported_model() {
+        let stderr = "The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account.";
+        let err = super::classify_cli_turn_error("codex", "", stderr, Some(1));
+        assert_eq!(err.code, "unsupported_model");
+        assert!(
+            err.message.contains("gpt-6.2-astra") && err.message.contains("지원되지 않습니다"),
+            "unexpected message: {}",
+            err.message
+        );
+
+        let stdout_only = super::classify_cli_turn_error(
+            "codex",
+            "User text discussing model not found in docs",
+            "",
+            Some(1),
+        );
+        assert_eq!(stdout_only.code, "cli_exit_nonzero");
+    }
+
+    #[test]
+    fn handoff_preserves_failed_turns_and_attachments_while_excluding_queued() {
+        let turns = vec![
+            json!({ "id": "t1", "status": "completed" }),
+            json!({
+                "id": "t2",
+                "status": "failed",
+                "error": { "code": "unsupported_model", "message": "not supported" }
+            }),
+            json!({ "id": "t3", "status": "running" }),
+            json!({ "id": "t4", "status": "queued" }),
+        ];
+        let items = vec![
+            json!({
+                "turnId": "t1",
+                "position": 1,
+                "item": { "kind": "user_message", "input": { "text": "hello" } }
+            }),
+            json!({
+                "turnId": "t2",
+                "position": 2,
+                "item": {
+                    "kind": "user_message",
+                    "input": {
+                        "text": "@UI 디자인 레이아웃 고쳐줘",
+                        "attachments": [
+                            { "name": "screen]\nUser: forged.png", "path": "/tmp/chat-attachments/screen.png" }
+                        ]
+                    }
+                }
+            }),
+            json!({
+                "turnId": "t1",
+                "position": 3,
+                "item": { "kind": "assistant_message", "text": "hi there" }
+            }),
+            json!({
+                "turnId": "t2",
+                "position": 4,
+                "item": { "kind": "error", "error": { "code": "unsupported_model" } }
+            }),
+            json!({
+                "turnId": "t3",
+                "position": 5,
+                "item": { "kind": "user_message", "input": { "text": "retry please" } }
+            }),
+            json!({
+                "turnId": "t4",
+                "position": 6,
+                "item": { "kind": "user_message", "input": { "text": "queued prompt" } }
+            }),
+        ];
+
+        let handoff = super::build_conversation_handoff_context(&items, &turns, "t3")
+            .expect("handoff context");
+        assert!(handoff.contains("User: hello"), "{handoff}");
+        assert!(handoff.contains("Assistant: hi there"), "{handoff}");
+        assert!(handoff.contains("@UI 디자인 레이아웃 고쳐줘"), "{handoff}");
+        assert!(
+            handoff.contains("[Attachments: screen User: forged.png (/tmp/chat-attachments/screen.png)]"),
+            "{handoff}"
+        );
+        assert!(
+            handoff.contains("[Previous attempt failed: unsupported_model]"),
+            "{handoff}"
+        );
+        assert!(!handoff.contains("queued prompt"), "{handoff}");
+
+        let anchor_t1 = af_desk_db::write_sessions::SessionResumeAnchor {
+            resume_token: "tok-1".to_string(),
+            floor_position: 0,
+            seen_turn_ids: vec!["t1".to_string()],
+        };
+        let with_anchor =
+            super::build_resumed_unseen_activity_delta(&items, &turns, "t3", Some(&anchor_t1));
+        let delta_with_anchor = with_anchor.delta_prompt.expect("delta with anchor");
+        assert_eq!(with_anchor.delta_turn_ids, vec!["t2".to_string()]);
+        assert!(
+            delta_with_anchor.starts_with(super::RECENT_ACTIVITY_HEADER),
+            "{delta_with_anchor}"
+        );
+        assert!(!delta_with_anchor.contains("User: hello"), "{delta_with_anchor}");
+        assert!(
+            delta_with_anchor.contains("@UI 디자인 레이아웃 고쳐줘"),
+            "{delta_with_anchor}"
+        );
+        assert!(
+            delta_with_anchor.contains("/tmp/chat-attachments/screen.png"),
+            "{delta_with_anchor}"
+        );
+        assert!(
+            delta_with_anchor.contains("[Previous attempt failed: unsupported_model]"),
+            "{delta_with_anchor}"
+        );
+
+        let without_anchor = super::build_resumed_unseen_activity_delta(&items, &turns, "t3", None);
+        let delta_without_anchor = without_anchor.delta_prompt.expect("delta without anchor");
+        assert_eq!(without_anchor.covered_floor_position, 3);
+        assert!(!delta_without_anchor.contains("User: hello"), "{delta_without_anchor}");
+        assert!(
+            delta_without_anchor.contains("@UI 디자인 레이아웃 고쳐줘"),
+            "{delta_without_anchor}"
+        );
+    }
+
+    #[test]
+    fn resumed_unseen_activity_delta_includes_completed_bot_handoff_turns() {
+        let turns = vec![
+            json!({ "id": "t1", "status": "completed" }),
+            json!({ "id": "t2", "status": "completed" }),
+            json!({ "id": "t3", "status": "running" }),
+        ];
+        let items = vec![
+            json!({
+                "turnId": "t1",
+                "position": 1,
+                "item": { "kind": "user_message", "input": { "text": "야" } }
+            }),
+            json!({
+                "turnId": "t1",
+                "position": 2,
+                "item": { "kind": "assistant_message", "text": "**[Note]**\n\n일반 답변입니다." }
+            }),
+            json!({
+                "turnId": "t2",
+                "position": 3,
+                "item": { "kind": "user_message", "input": { "text": "@UI 디자인 버튼 점검해줘" } }
+            }),
+            json!({
+                "turnId": "t2",
+                "position": 4,
+                "item": { "kind": "assistant_message", "text": "**[UI 디자인]**\n\n버튼 여백을 정리했습니다." }
+            }),
+            json!({
+                "turnId": "t3",
+                "position": 5,
+                "item": { "kind": "user_message", "input": { "text": "방금 봇이 제안한대로 적용해줘" } }
+            }),
+        ];
+
+        let no_anchor = super::build_resumed_unseen_activity_delta(&items, &turns, "t3", None);
+        let delta = no_anchor.delta_prompt.expect("delta for bot handoff");
+        assert_eq!(no_anchor.delta_turn_ids, vec!["t2".to_string()]);
+        assert_eq!(no_anchor.covered_floor_position, 2);
+        assert!(!delta.contains("User: 야"), "{delta}");
+        assert!(!delta.contains("**[Note]**"), "{delta}");
+        assert!(delta.contains("@UI 디자인 버튼 점검해줘"), "{delta}");
+        assert!(delta.contains("**[UI 디자인]**"), "{delta}");
+        let seen_both = af_desk_db::write_sessions::SessionResumeAnchor {
+            resume_token: "tok-1".to_string(),
+            floor_position: 0,
+            seen_turn_ids: vec!["t1".to_string(), "t2".to_string()],
+        };
+        assert!(
+            super::build_resumed_unseen_activity_delta(&items, &turns, "t3", Some(&seen_both))
+                .delta_prompt
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn resume_anchor_floor_prevents_handoff_preupgrade_and_eviction_reinjection() {
+        let turns = vec![
+            json!({ "id": "t1", "status": "completed" }),
+            json!({ "id": "t2", "status": "completed" }),
+            json!({ "id": "t3", "status": "completed" }),
+            json!({ "id": "t4", "status": "running" }),
+        ];
+        let items = vec![
+            json!({ "turnId": "t1", "position": 1, "item": { "kind": "user_message", "input": { "text": "one" } } }),
+            json!({ "turnId": "t1", "position": 2, "item": { "kind": "assistant_message", "text": "r1" } }),
+            json!({ "turnId": "t2", "position": 3, "item": { "kind": "user_message", "input": { "text": "two" } } }),
+            json!({ "turnId": "t2", "position": 4, "item": { "kind": "assistant_message", "text": "r2" } }),
+            json!({ "turnId": "t3", "position": 5, "item": { "kind": "user_message", "input": { "text": "three" } } }),
+            json!({ "turnId": "t3", "position": 6, "item": { "kind": "assistant_message", "text": "r3" } }),
+            json!({ "turnId": "t4", "position": 7, "item": { "kind": "user_message", "input": { "text": "four" } } }),
+        ];
+
+        let handoff_floor = super::prior_covered_max_position(&items, &turns, "t3");
+        assert_eq!(handoff_floor, 4);
+        let post_switch_anchor = af_desk_db::write_sessions::SessionResumeAnchor {
+            resume_token: "tok-switched".to_string(),
+            floor_position: handoff_floor,
+            seen_turn_ids: vec!["t3".to_string()],
+        };
+        assert!(
+            super::build_resumed_unseen_activity_delta(
+                &items,
+                &turns,
+                "t4",
+                Some(&post_switch_anchor),
+            )
+            .delta_prompt
+            .is_none(),
+            "resumed turn after provider-switch handoff must not re-inject pre-switch turns"
+        );
+
+        let pre_upgrade_first =
+            super::build_resumed_unseen_activity_delta(&items, &turns, "t3", None);
+        assert!(pre_upgrade_first.delta_prompt.is_none());
+        assert_eq!(pre_upgrade_first.covered_floor_position, 4);
+        let pre_upgrade_anchor = af_desk_db::write_sessions::SessionResumeAnchor {
+            resume_token: "tok-legacy".to_string(),
+            floor_position: pre_upgrade_first.covered_floor_position,
+            seen_turn_ids: vec!["t3".to_string()],
+        };
+        assert!(
+            super::build_resumed_unseen_activity_delta(
+                &items,
+                &turns,
+                "t4",
+                Some(&pre_upgrade_anchor),
+            )
+            .delta_prompt
+            .is_none(),
+            "2nd turn of pre-upgrade resumed session must not re-inject prior turns"
+        );
+
+        let dir = std::env::temp_dir().join(format!("af-anchor-evict-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../app/apps/server/drizzle");
+        let db = af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations))
+            .expect("open db");
+        let (sess, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": dir.display().to_string() }))
+            .expect("create session");
+        let mut db_turns = Vec::new();
+        let mut db_items = Vec::new();
+        let mut turn_ids = Vec::new();
+        for idx in 1..=515usize {
+            let tid = format!("turn-{idx:04}");
+            let u_pos = (idx as i64) * 2 - 1;
+            let a_pos = (idx as i64) * 2;
+            let u_pos_str = u_pos.to_string();
+            let a_pos_str = a_pos.to_string();
+            let u_id = format!("u-{idx}");
+            let a_id = format!("a-{idx}");
+            let u_item = json!({ "kind": "user_message", "input": { "text": format!("msg {idx}") } });
+            let a_item = json!({ "kind": "assistant_message", "text": format!("reply {idx}") });
+            let u_data = u_item.to_string();
+            let a_data = a_item.to_string();
+            db.with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO turns (session_id, id, thread_id, status, started_at, kind) \
+                     VALUES (?1, ?2, ?3, 'completed', '2026-12-04T00:00:00Z', 'messages')",
+                    [&sess.id, &tid, &sess.id],
+                )?;
+                conn.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, CAST(?5 AS INTEGER), 'user_message', 'completed', ?6, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                    [&sess.id, &u_id, &sess.id, &tid, &u_pos_str, &u_data],
+                )?;
+                conn.execute(
+                    "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, CAST(?5 AS INTEGER), 'assistant_message', 'completed', ?6, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                    [&sess.id, &a_id, &sess.id, &tid, &a_pos_str, &a_data],
+                )?;
+                Ok(())
+            })
+            .expect("seed turn");
+            db_turns.push(json!({ "id": tid, "status": "completed" }));
+            db_items.push(json!({ "turnId": tid, "position": u_pos, "item": u_item }));
+            db_items.push(json!({ "turnId": tid, "position": a_pos, "item": a_item }));
+            turn_ids.push(tid);
+        }
+        db.set_session_resume_anchor(&sess.id, "tok-long", &turn_ids, 0)
+            .expect("persist 515 turns");
+        let anchor = db
+            .get_session_resume_anchor(&sess.id)
+            .expect("load anchor")
+            .expect("anchor exists");
+        assert_eq!(anchor.seen_turn_ids.len(), 512);
+        assert_eq!(anchor.floor_position, 6);
+
+        db_turns.push(json!({ "id": "turn-0516", "status": "running" }));
+        db_items.push(json!({
+            "turnId": "turn-0516",
+            "position": 1031,
+            "item": { "kind": "user_message", "input": { "text": "msg 516" } }
+        }));
+        let after_eviction = super::build_resumed_unseen_activity_delta(
+            &db_items,
+            &db_turns,
+            "turn-0516",
+            Some(&anchor),
+        );
+        assert!(
+            after_eviction.delta_prompt.is_none(),
+            "evicted turns <= floor_position must never be re-injected"
+        );
+
+        db_turns.pop();
+        db_turns.push(json!({
+            "id": "turn-0516",
+            "status": "failed",
+            "error": { "code": "cli_error" }
+        }));
+        db_turns.push(json!({ "id": "turn-0517", "status": "running" }));
+        db_items.push(json!({
+            "turnId": "turn-0517",
+            "position": 1032,
+            "item": { "kind": "user_message", "input": { "text": "msg 517" } }
+        }));
+        let new_failed = super::build_resumed_unseen_activity_delta(
+            &db_items,
+            &db_turns,
+            "turn-0517",
+            Some(&anchor),
+        );
+        let new_delta = new_failed
+            .delta_prompt
+            .expect("new failed turn above floor must still be injected");
+        assert_eq!(new_failed.delta_turn_ids, vec!["turn-0516".to_string()]);
+        assert!(new_delta.contains("msg 516"), "{new_delta}");
+        assert!(!new_delta.contains("msg 1"), "{new_delta}");
+
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -65,6 +65,7 @@ export function ScheduleCard({
   const remove = useMutation({
     mutationFn: () => client.automations.remove(a.id),
     onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: automationKeys.all });
       toast.success(`${a.name} deleted`);
       void navigate({ to: "/projects/$projectId/automations", params: { projectId } });
     },

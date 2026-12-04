@@ -1,0 +1,921 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_db::DeskDb;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::spawn_server_with_isolated_discovery;
+use futures_util::{SinkExt, StreamExt};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+const TEST_TOKEN: &str = "fix-server-regression-token-0123456789";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-fix-server-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn migrations_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+}
+
+fn write_executable(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(path, body).expect("write script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+}
+
+fn make_config(lock_home: PathBuf, data_dir: PathBuf) -> Config {
+    Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.0.0-test".to_string(),
+        instance_id: "test-fix-server".to_string(),
+        attach_port: None,
+        headless_host: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    }
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = body
+        .map(|v| v.to_string().into_bytes())
+        .unwrap_or_default();
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(payload)))
+        .expect("request");
+    let res = sender.send_request(req).await.expect("send");
+    let status = res.status();
+    let bytes = res.into_body().collect().await.expect("body").to_bytes();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    (status, json)
+}
+
+async fn connect_ws(
+    port: u16,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+    let mut req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TEST_TOKEN}").parse().expect("header"),
+    );
+    let (ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("ws connect");
+    ws
+}
+
+async fn wait_for_turn_count_idle(port: u16, sid: &str, expected_turns: usize) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, snap) =
+            http_req(port, Method::GET, &format!("/api/sessions/{sid}/snapshot"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let turns = snap["turns"].as_array().cloned().unwrap_or_default();
+        if snap["session"]["status"] == "idle"
+            && turns.len() >= expected_turns
+            && turns
+                .iter()
+                .all(|t| matches!(t["status"].as_str(), Some("completed" | "failed" | "interrupted")))
+        {
+            return snap;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session {sid} did not reach {expected_turns} settled turns: {snap}"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
+#[tokio::test]
+async fn stale_codex_model_sanitized_and_unsupported_model_retried_without_pin() {
+    let root = unique_temp_dir("stale-and-unsupported-model");
+    let lock_home = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_home).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    let calls_log = root.join("cli-calls.log");
+    let fake_cli = root.join("fake-cli.sh");
+    write_executable(
+        &fake_cli,
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "{log}"
+case "$*" in
+  *"-m gpt-6.2-astra"*)
+    printf '%s\n' "The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account." >&2
+    exit 1
+    ;;
+  *"-m unsupported-live-model"*)
+    printf '%s\n' "The 'unsupported-live-model' model is not supported when using Codex with a ChatGPT account." >&2
+    exit 1
+    ;;
+esac
+printf '%s\n' '{{"type":"thread.started","thread_id":"codex-thread-1"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"item_1","type":"agent_message","text":"ok-from-default"}}}}'
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":5,"output_tokens":5}}}}'
+"#,
+            log = calls_log.display()
+        ),
+    );
+
+    let fresh_ts = chrono::Utc::now().to_rfc3339();
+    fs::write(
+        data_dir.join("provider-models-cache.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": 2,
+            "providers": {
+                "codex": {
+                    "provider": "codex",
+                    "fingerprint": { "binaryPath": fake_cli.display().to_string(), "fileSizeBytes": 1, "mtimeUnixSecs": 1 },
+                    "status": "live",
+                    "fetchedAt": fresh_ts,
+                    "models": [
+                        { "id": "gpt-6-luna", "label": "GPT-6 Luna", "isDefault": true },
+                        { "id": "gpt-5.6-luna", "label": "GPT-5.6 Luna" },
+                        { "id": "unsupported-live-model", "label": "Unsupported Live Model" }
+                    ]
+                }
+            }
+        }))
+        .expect("cache json"),
+    )
+    .expect("write cache");
+
+    let isolated_home = root.join("isolated-home");
+    let isolated_bin = root.join("isolated-bin");
+    fs::create_dir_all(&isolated_home).expect("isolated home");
+    fs::create_dir_all(&isolated_bin).expect("isolated bin");
+    let srv = spawn_server_with_isolated_discovery(
+        make_config(lock_home, data_dir.clone()),
+        isolated_home,
+        isolated_bin,
+        true,
+    )
+    .await
+    .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (status, bot) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "displayName": "UI 디자인",
+            "slug": "ui-design",
+            "role": "designer",
+            "agentHarness": "codex",
+            "model": "gpt-6.2-astra"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bot_id = bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| bot["botId"].as_str())
+        .expect("botId")
+        .to_string();
+
+    let (status, session) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "model": "gpt-6.2-astra",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = session["sessionId"]
+        .as_str()
+        .or_else(|| session["session"]["id"].as_str())
+        .or_else(|| session["id"].as_str())
+        .expect("sid")
+        .to_string();
+
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "input": { "text": "@UI 디자인 stale model check" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap1 = wait_for_turn_count_idle(port, &sid, 1).await;
+    assert_eq!(snap1["turns"][0]["status"], "completed");
+    let logged1 = fs::read_to_string(&calls_log).expect("read log 1");
+    assert!(
+        !logged1.contains("-m gpt-6.2-astra"),
+        "stale model pin should be cleared before launch: {logged1}"
+    );
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "provider": "codex", "model": "unsupported-live-model" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let calls_before_retry = fs::read_to_string(&calls_log).expect("log").lines().count();
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "input": { "text": "session runtime unsupported model recovery" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap2 = wait_for_turn_count_idle(port, &sid, 2).await;
+    assert_eq!(snap2["turns"][1]["status"], "completed");
+    let new_calls: Vec<String> = fs::read_to_string(&calls_log)
+        .expect("log 2")
+        .lines()
+        .skip(calls_before_retry)
+        .map(ToOwned::to_owned)
+        .collect();
+    assert!(
+        new_calls.len() >= 2,
+        "expected initial pinned attempt + default-model retry: {new_calls:?}"
+    );
+    assert!(new_calls[0].contains("-m unsupported-live-model"));
+    assert!(!new_calls[1].contains("-m unsupported-live-model"));
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/bots/{bot_id}"),
+        Some(json!({ "agentHarness": "codex", "model": "unsupported-live-model" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, session_bot_retry) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "model": "gpt-6-luna",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid_bot = session_bot_retry["sessionId"]
+        .as_str()
+        .or_else(|| session_bot_retry["session"]["id"].as_str())
+        .or_else(|| session_bot_retry["id"].as_str())
+        .expect("sid_bot")
+        .to_string();
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_bot}/messages"),
+        Some(json!({ "input": { "text": "prior context seed message" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = wait_for_turn_count_idle(port, &sid_bot, 1).await;
+
+    let calls_before_bot_retry = fs::read_to_string(&calls_log).expect("log").lines().count();
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid_bot}/messages"),
+        Some(json!({ "input": { "text": "@UI 디자인 retry without stale bot pin" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap_bot = wait_for_turn_count_idle(port, &sid_bot, 2).await;
+    assert_eq!(snap_bot["turns"][1]["status"], "completed");
+    let bot_calls: Vec<String> = fs::read_to_string(&calls_log)
+        .expect("log 3")
+        .lines()
+        .skip(calls_before_bot_retry)
+        .map(ToOwned::to_owned)
+        .collect();
+    assert!(bot_calls.len() >= 2, "expected bot retry: {bot_calls:?}");
+    assert!(bot_calls[0].contains("-m unsupported-live-model"));
+    assert!(!bot_calls[1].contains("-m unsupported-live-model"));
+    assert!(
+        bot_calls[1].contains("prior context seed message"),
+        "bot retry must preserve prior conversation context: {}",
+        bot_calls[1]
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn mention_honors_model_selection_and_preserves_failed_turn_history_and_attachments() {
+    let root = unique_temp_dir("mention-precedence-and-delta");
+    let lock_home = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_home).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    let args_log = root.join("args.log");
+    let prompts_dir = root.join("prompts");
+    fs::create_dir_all(&prompts_dir).expect("prompts");
+    let fake_cli = root.join("fake-cli.sh");
+    write_executable(
+        &fake_cli,
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$(printf '%s ' "$@" | tr '\n' ' ')" >> "{log}"
+idx=$(wc -l < "{log}" | tr -d ' ')
+{{
+  printf '%s\n' "$*"
+  cat
+}} > "{prompts}/prompt-${{idx}}.txt"
+if [ "$1" = "exec" ]; then
+  printf '%s\n' "The 'force-fail' model is not supported when using Codex with a ChatGPT account." >&2
+  exit 1
+fi
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"claude-resume-1"}}'
+printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-resume-1","result":"claude-ok","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+"#,
+            log = args_log.display(),
+            prompts = prompts_dir.display()
+        ),
+    );
+
+    let isolated_home = root.join("isolated-home");
+    let isolated_bin = root.join("isolated-bin");
+    fs::create_dir_all(&isolated_home).expect("isolated home");
+    fs::create_dir_all(&isolated_bin).expect("isolated bin");
+    let srv = spawn_server_with_isolated_discovery(
+        make_config(lock_home, data_dir.clone()),
+        isolated_home,
+        isolated_bin,
+        true,
+    )
+    .await
+    .expect("spawn server");
+    srv.set_test_provider_bin(Some(fake_cli));
+    let port = srv.port();
+
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "displayName": "UI 디자인",
+            "slug": "ui-design",
+            "role": "designer",
+            "agentHarness": "codex",
+            "model": "force-fail"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, session) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "model": "default",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = session["sessionId"]
+        .as_str()
+        .or_else(|| session["session"]["id"].as_str())
+        .or_else(|| session["id"].as_str())
+        .expect("sid")
+        .to_string();
+
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "input": { "text": "야" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap1 = wait_for_turn_count_idle(port, &sid, 1).await;
+    assert_eq!(snap1["turns"][0]["status"], "completed");
+    assert_eq!(snap1["session"]["resumeToken"], "claude-resume-1");
+
+    let png_1x1_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": {
+                "text": "@UI 디자인 버튼 겹침 수정해줘",
+                "attachments": [{
+                    "name": "overlap.png",
+                    "mimeType": "image/png",
+                    "dataBase64": png_1x1_b64
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap2 = wait_for_turn_count_idle(port, &sid, 2).await;
+    assert_eq!(snap2["turns"][1]["status"], "failed");
+    assert_eq!(snap2["session"]["resumeToken"], "claude-resume-1");
+
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}"),
+        Some(json!({ "provider": "claude", "model": "opus", "effort": "medium" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let calls_before_t3 = fs::read_to_string(&args_log).expect("log").lines().count();
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "input": { "text": "지시한거 다시 실행해줘" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap3 = wait_for_turn_count_idle(port, &sid, 3).await;
+    assert_eq!(snap3["turns"][2]["status"], "completed");
+
+    let t3_prompt_idx = calls_before_t3 + 1;
+    let t3_prompt =
+        fs::read_to_string(prompts_dir.join(format!("prompt-{t3_prompt_idx}.txt"))).expect("t3 prompt");
+    assert!(
+        t3_prompt.contains("[Recent Session Activity Since Last Turn]"),
+        "expected unseen activity delta in resumed prompt: {t3_prompt}"
+    );
+    assert!(
+        t3_prompt.contains("@UI 디자인 버튼 겹침 수정해줘"),
+        "expected failed turn prompt in delta: {t3_prompt}"
+    );
+    assert!(
+        t3_prompt.contains("overlap.png"),
+        "expected attachment metadata in delta: {t3_prompt}"
+    );
+    assert!(
+        t3_prompt.contains("[Previous attempt failed: unsupported_model]"),
+        "expected failure marker in delta: {t3_prompt}"
+    );
+
+    let calls_before_t4 = fs::read_to_string(&args_log).expect("log").lines().count();
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({
+            "input": { "text": "@UI 디자인 이번엔 모델 선택으로 실행해줘" },
+            "modelSelection": {
+                "provider": "claude",
+                "model": "opus",
+                "effort": "medium",
+                "accountId": Value::Null
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap4 = wait_for_turn_count_idle(port, &sid, 4).await;
+    assert_eq!(snap4["turns"][3]["status"], "completed");
+    let t4_args = fs::read_to_string(&args_log)
+        .expect("log")
+        .lines()
+        .nth(calls_before_t4)
+        .expect("t4 args")
+        .to_string();
+    assert!(
+        t4_args.contains("--model opus") && t4_args.contains("--effort medium"),
+        "@mention turn must honor body.modelSelection: {t4_args}"
+    );
+
+    let calls_before_t5 = fs::read_to_string(&args_log).expect("log").lines().count();
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "input": { "text": "@UI 디자인 세션 패치 모델 유지 확인" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let snap5 = wait_for_turn_count_idle(port, &sid, 5).await;
+    assert_eq!(snap5["turns"][4]["status"], "completed");
+    let t5_args = fs::read_to_string(&args_log)
+        .expect("log")
+        .lines()
+        .nth(calls_before_t5)
+        .expect("t5 args")
+        .to_string();
+    assert!(
+        t5_args.contains("--model opus") && t5_args.contains("--effort medium"),
+        "@mention turn without body.modelSelection must honor explicit patched session model: {t5_args}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_disconnect() {
+    let root = unique_temp_dir("realtime-events");
+    let lock_home = root.join("lock");
+    let data_dir = root.join("data");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&lock_home).expect("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&repo_dir).expect("repo");
+
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git init");
+    assert!(init.success());
+    let cfg_name = Command::new("git")
+        .args(["config", "user.name", "Test"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git config name");
+    assert!(cfg_name.success());
+    let cfg_email = Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git config email");
+    assert!(cfg_email.success());
+    let commit = Command::new("git")
+        .args(["commit", "--allow-empty", "-q", "-m", "init"])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git commit");
+    assert!(commit.success());
+    let wt_dir = root.join("wt-session-1");
+    let wt_add = Command::new("git")
+        .args(["worktree", "add", "-q", "-b", "wt-test-1", wt_dir.to_str().expect("wt")])
+        .current_dir(&repo_dir)
+        .status()
+        .expect("git worktree add");
+    assert!(wt_add.success());
+
+    let isolated_home = root.join("isolated-home");
+    let isolated_bin = root.join("isolated-bin");
+    fs::create_dir_all(&isolated_home).expect("isolated home");
+    fs::create_dir_all(&isolated_bin).expect("isolated bin");
+    let srv = spawn_server_with_isolated_discovery(
+        make_config(lock_home, data_dir.clone()),
+        isolated_home,
+        isolated_bin,
+        true,
+    )
+    .await
+    .expect("spawn server");
+    srv.set_ws_reconcile_interval(Some(Duration::from_secs(30)));
+    let port = srv.port();
+
+    let (status_spa_settings, _) = http_req(port, Method::GET, "/settings", None).await;
+    assert_eq!(status_spa_settings, StatusCode::NOT_FOUND);
+    let (status_spa_session, _) = http_req(port, Method::GET, "/sessions/demo", None).await;
+    assert_eq!(status_spa_session, StatusCode::NOT_FOUND);
+    let (status_spa_project, _) = http_req(port, Method::GET, "/projects/demo", None).await;
+    assert_eq!(status_spa_project, StatusCode::NOT_FOUND);
+    let (status_api_settings, _) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(status_api_settings, StatusCode::OK);
+
+    let mut ws = connect_ws(port).await;
+    let _ = ws.next().await.expect("hello").expect("ok");
+    ws.send(Message::Text(
+        json!({ "type": "subscribe", "fromSeq": 0 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("subscribe");
+
+    let (status, project) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "Realtime Test",
+            "path": repo_dir.display().to_string(),
+            "kind": "github",
+            "github": { "owner": "acme", "repo": "demo" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pid = project["project"]["id"]
+        .as_str()
+        .or_else(|| project["id"].as_str())
+        .expect("pid")
+        .to_string();
+
+    let (status, session) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": pid,
+            "provider": "claude",
+            "cwd": repo_dir.display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sid = session["sessionId"]
+        .as_str()
+        .or_else(|| session["session"]["id"].as_str())
+        .or_else(|| session["id"].as_str())
+        .expect("sid")
+        .to_string();
+    let (status, snap_check) = http_req(port, Method::GET, &format!("/api/sessions/{sid}/snapshot"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(snap_check["session"]["startedBy"]["kind"], "user");
+    assert_eq!(snap_check["session"]["workKey"], format!("session:{sid}"));
+    assert_eq!(snap_check["session"]["scope"]["projectId"], pid);
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("db");
+    let wt_str = wt_dir.to_string_lossy().to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET worktree_path = ?1 WHERE id = ?2",
+            [wt_str.as_str(), sid.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("attach worktree path");
+
+    let archive_started = tokio::time::Instant::now();
+    let (status, archived_resp) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/archive"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(archived_resp["session"]["id"], sid);
+    assert!(archived_resp["session"]["archivedAt"].is_string());
+    assert_eq!(archived_resp["worktree"]["status"], "removed");
+    assert!(
+        archived_resp["worktree"].get("unpushed").is_none(),
+        "unpushed must be omitted when none: {}",
+        archived_resp["worktree"]
+    );
+    assert!(archived_resp["seq"].as_i64().unwrap_or(0) > 0);
+
+    let mut seen_session_archived = false;
+    let fast_deadline = archive_started + Duration::from_millis(600);
+    while tokio::time::Instant::now() < fast_deadline && !seen_session_archived {
+        let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+        else {
+            continue;
+        };
+        let Ok(txt) = frame.to_text() else { continue };
+        let Ok(msg) = serde_json::from_str::<Value>(txt) else {
+            continue;
+        };
+        if msg["type"] != "events" {
+            continue;
+        }
+        for ev in msg["events"].as_array().into_iter().flatten() {
+            if ev["type"].as_str() == Some("session.archived")
+                && ev["payload"]["sessionId"] == sid
+            {
+                seen_session_archived = true;
+            }
+        }
+    }
+    assert!(
+        seen_session_archived,
+        "session.archived must push over WS immediately before reconcile ticker"
+    );
+
+    let (status, pm_first) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/orchestration/projects/{pid}/pm"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let first_pm_id = pm_first["session"]["id"].as_str().expect("pm id").to_string();
+    let (status, pm_fresh) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/orchestration/projects/{pid}/pm/start-fresh"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pm_fresh["archivedSessionId"], first_pm_id);
+
+    let (status, bot) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({ "displayName": "Sync Bot", "slug": "sync-bot", "role": "assistant" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bot_id = bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| bot["botId"].as_str())
+        .expect("bot_id")
+        .to_string();
+
+    let conv_id = "conv-delete-realtime-1";
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_conversations (conversation_id, bot_id, title, created_at, updated_at)
+             VALUES (?1, ?2, 'Test', 1, 1)",
+            [conv_id, bot_id.as_str()],
+        )?;
+        Ok(())
+    })
+    .expect("seed bot conversation");
+
+    let (status, del_conv) = http_req(
+        port,
+        Method::DELETE,
+        &format!("/api/bots/{bot_id}/conversations/{conv_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(del_conv["ok"], true);
+
+    let mut seen_conv_deleted = false;
+    let conv_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < conv_deadline && !seen_conv_deleted {
+        let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_millis(150), ws.next()).await
+        else {
+            continue;
+        };
+        let Ok(txt) = frame.to_text() else { continue };
+        let Ok(msg) = serde_json::from_str::<Value>(txt) else {
+            continue;
+        };
+        if msg["type"] != "events" {
+            continue;
+        }
+        for ev in msg["events"].as_array().into_iter().flatten() {
+            if ev["type"].as_str() == Some("bot.chat.conversation_deleted")
+                && ev["payload"]["botId"] == bot_id
+                && ev["payload"]["conversationId"] == conv_id
+            {
+                seen_conv_deleted = true;
+            }
+        }
+    }
+    assert!(
+        seen_conv_deleted,
+        "missing immediate bot.chat.conversation_deleted WS event with 30s reconcile interval"
+    );
+
+    let (status, _) = http_req(port, Method::DELETE, &format!("/api/bots/{bot_id}"), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut seen_bot_archived_action = false;
+    let bot_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < bot_deadline && !seen_bot_archived_action {
+        let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_millis(150), ws.next()).await
+        else {
+            continue;
+        };
+        let Ok(txt) = frame.to_text() else { continue };
+        let Ok(msg) = serde_json::from_str::<Value>(txt) else {
+            continue;
+        };
+        if msg["type"] != "events" {
+            continue;
+        }
+        for ev in msg["events"].as_array().into_iter().flatten() {
+            if ev["type"].as_str() == Some("bot.updated")
+                && ev["payload"]["botId"] == bot_id
+                && ev["payload"]["state"] == "archived"
+                && ev["payload"]["action"] == "archived"
+            {
+                seen_bot_archived_action = true;
+            }
+        }
+    }
+    assert!(
+        seen_bot_archived_action,
+        "missing immediate bot.updated action=archived WS event with 30s reconcile interval"
+    );
+
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/projects/{pid}/disconnect-github"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut seen_project_updated_local = false;
+    let proj_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < proj_deadline && !seen_project_updated_local {
+        let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_millis(150), ws.next()).await
+        else {
+            continue;
+        };
+        let Ok(txt) = frame.to_text() else { continue };
+        let Ok(msg) = serde_json::from_str::<Value>(txt) else {
+            continue;
+        };
+        if msg["type"] != "events" {
+            continue;
+        }
+        for ev in msg["events"].as_array().into_iter().flatten() {
+            if ev["type"].as_str() == Some("project.updated")
+                && ev["payload"]["project"]["id"] == pid
+                && ev["payload"]["project"]["kind"] == "local"
+            {
+                seen_project_updated_local = true;
+            }
+        }
+    }
+    assert!(
+        seen_project_updated_local,
+        "missing immediate project.updated kind=local WS event with 30s reconcile interval"
+    );
+
+    let _ = ws.close(None).await;
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

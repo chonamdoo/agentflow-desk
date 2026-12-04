@@ -8,6 +8,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
 
 use af_desk_db::{DeskDb, EventRecord};
 use bytes::Bytes;
@@ -56,6 +57,7 @@ pub struct Batch4State {
     pub last_broadcast_seq: AtomicI64,
     pub computer_use: Arc<ComputerUseManager>,
     publish_lock: Mutex<()>,
+    ws_reconcile_interval: std::sync::Mutex<Option<Duration>>,
 }
 
 impl Default for Batch4State {
@@ -72,11 +74,24 @@ impl Default for Batch4State {
             last_broadcast_seq: AtomicI64::new(0),
             computer_use: Arc::new(ComputerUseManager::new()),
             publish_lock: Mutex::new(()),
+            ws_reconcile_interval: std::sync::Mutex::new(None),
         }
     }
 }
 
 impl Batch4State {
+    pub fn set_ws_reconcile_interval(&self, interval: Option<Duration>) {
+        if let Ok(mut guard) = self.ws_reconcile_interval.lock() {
+            *guard = interval;
+        }
+    }
+
+    pub fn ws_reconcile_interval(&self) -> Option<Duration> {
+        self.ws_reconcile_interval
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
     pub fn publish_event(
         &self,
         seq: i64,

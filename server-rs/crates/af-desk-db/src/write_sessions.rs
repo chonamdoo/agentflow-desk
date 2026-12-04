@@ -107,6 +107,14 @@ fn is_false(flag: &bool) -> bool {
     !*flag
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(flag: &bool) -> bool {
+    *flag
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum TurnEffortPatch {
@@ -138,6 +146,13 @@ impl TurnEffortPatch {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionResumeAnchor {
+    pub resume_token: String,
+    pub floor_position: i64,
+    pub seen_turn_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatTurnModel {
@@ -148,6 +163,10 @@ pub struct ChatTurnModel {
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub clear_effort: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub subscription_only: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preserve_account_if_same_provider: bool,
 }
 
 impl ChatTurnModel {
@@ -157,23 +176,34 @@ impl ChatTurnModel {
         } else {
             0
         };
+        let preserve_account_flag: i64 =
+            i64::from(self.preserve_account_if_same_provider && self.account_id.is_none());
         conn.execute(
             "UPDATE sessions SET
-                resume_token = CASE WHEN provider = ?2 AND account_id IS ?3 THEN resume_token END,
+                resume_token = CASE
+                    WHEN ?7 = 1 AND provider = ?2 THEN resume_token
+                    WHEN ?7 = 0 AND provider = ?2 AND account_id IS ?3 THEN resume_token
+                    ELSE NULL
+                END,
                 effort = CASE
                     WHEN ?5 IS NOT NULL THEN ?5
                     WHEN ?6 = 1 THEN NULL
                     WHEN provider = ?2 AND model = ?4 THEN effort
                     ELSE NULL
                 END,
-                provider = ?2, account_id = ?3, model = ?4 WHERE id = ?1",
+                account_id = CASE
+                    WHEN ?7 = 1 AND provider = ?2 THEN account_id
+                    ELSE ?3
+                END,
+                provider = ?2, model = ?4 WHERE id = ?1",
             params![
                 session_id,
                 self.provider,
                 self.account_id,
                 self.model,
                 self.effort,
-                clear_flag
+                clear_flag,
+                preserve_account_flag
             ],
         )?;
         Ok(())
@@ -518,6 +548,12 @@ pub(crate) fn create_session_on_conn(
     tx: &Connection,
     input: &Value,
 ) -> Result<(SessionRecord, i64), DbError> {
+    let id = input
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(new_uuid);
     let project_id = input
         .get("projectId")
         .and_then(Value::as_str)
@@ -539,7 +575,7 @@ pub(crate) fn create_session_on_conn(
     let started_by = match input.get("startedBy") {
         Some(Value::String(s)) => serde_json::to_string(&Value::String(s.clone()))?,
         Some(v) if !v.is_null() => serde_json::to_string(v)?,
-        _ => "human".to_string(),
+        _ => serde_json::to_string(&json!({ "kind": "user" }))?,
     };
     let purpose = input
         .get("purpose")
@@ -551,12 +587,14 @@ pub(crate) fn create_session_on_conn(
     let work_key = input
         .get("workKey")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .unwrap_or_else(|| format!("work-{}", &new_uuid()[..8]));
+        .unwrap_or_else(|| format!("session:{id}"));
     let scope = match input.get("scope") {
         Some(Value::String(s)) => s.clone(),
         Some(v) if !v.is_null() => serde_json::to_string(v)?,
-        _ => "project".to_string(),
+        _ => serde_json::to_string(&json!({ "projectId": project_id }))?,
     };
     let title = input
         .get("title")
@@ -642,12 +680,6 @@ pub(crate) fn create_session_on_conn(
         .map(ToString::to_string);
     let issue_json = json_text(input.get("issue"));
 
-    let id = input
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(new_uuid);
     let root_thread_id = input
         .get("rootThreadId")
         .and_then(Value::as_str)
@@ -775,14 +807,26 @@ impl DeskDb {
                 let autonomy = patched_autonomy
                     .map(ToString::to_string)
                     .unwrap_or(current.autonomy);
-                let start_meta = if patched_autonomy.is_some() {
-                    let existing = current
+                let patched_model_selection =
+                    patch_clone.get("provider").is_some() || patch_clone.get("model").is_some();
+                let start_meta = if patched_autonomy.is_some() || patched_model_selection {
+                    let mut meta = current
                         .start_meta
                         .as_deref()
                         .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
-                    Some(serde_json::to_string(
-                        &crate::settings::with_autonomy_explicit_meta(existing.as_ref(), true),
-                    )?)
+                    if patched_autonomy.is_some() {
+                        meta = Some(crate::settings::with_autonomy_explicit_meta(
+                            meta.as_ref(),
+                            true,
+                        ));
+                    }
+                    if patched_model_selection {
+                        meta = Some(crate::settings::with_model_selection_explicit_meta(
+                            meta.as_ref(),
+                            true,
+                        ));
+                    }
+                    meta.map(|val| serde_json::to_string(&val)).transpose()?
                 } else {
                     current.start_meta
                 };
@@ -1840,6 +1884,8 @@ impl DeskDb {
                      WHERE id = ?1 AND resume_token IS NOT NULL",
                     params![sid, now],
                 )?;
+                let anchor_key = format!("session_resume_anchor:{sid}");
+                tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&anchor_key])?;
                 if changed > 0 {
                     let updated = get_session_on_conn(tx, &sid)?;
                     append_event_on_conn(
@@ -1850,6 +1896,149 @@ impl DeskDb {
                     )?;
                 }
                 Ok(changed > 0)
+            })
+        })
+    }
+
+    pub fn get_session_resume_anchor(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionResumeAnchor>, DbError> {
+        let key = format!("session_resume_anchor:{session_id}");
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(val) = raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            else {
+                return Ok(None);
+            };
+            let Some(token) = val
+                .get("resumeToken")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(None);
+            };
+            let floor_position = val
+                .get("floorPosition")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .max(0);
+            let seen_turns: Vec<String> = val
+                .get("seenTurnIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if floor_position == 0 && seen_turns.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(SessionResumeAnchor {
+                resume_token: token.to_string(),
+                floor_position,
+                seen_turn_ids: seen_turns,
+            }))
+        })
+    }
+
+    pub fn set_session_resume_anchor(
+        &self,
+        session_id: &str,
+        resume_token: &str,
+        seen_turn_ids: &[String],
+        floor_position_hint: i64,
+    ) -> Result<(), DbError> {
+        let token = resume_token.trim();
+        if token.is_empty() {
+            return Ok(());
+        }
+        let sid = session_id.to_string();
+        let key = format!("session_resume_anchor:{sid}");
+        let token_owned = token.to_string();
+        let incoming: Vec<String> = seen_turn_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let floor_hint = floor_position_hint.max(0);
+        if floor_hint == 0 && incoming.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing = tx
+                    .query_row(
+                        "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                        [&key],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .filter(|val| val.get("resumeToken").and_then(Value::as_str) == Some(&token_owned));
+                let mut floor_position = existing
+                    .as_ref()
+                    .and_then(|val| val.get("floorPosition").and_then(Value::as_i64))
+                    .unwrap_or(0)
+                    .max(floor_hint);
+                let mut merged: Vec<String> = existing
+                    .as_ref()
+                    .and_then(|val| val.get("seenTurnIds").and_then(Value::as_array).cloned())
+                    .map(|arr| {
+                        arr.into_iter()
+                            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for tid in &incoming {
+                    if !merged.iter().any(|existing_id| existing_id == tid) {
+                        merged.push(tid.clone());
+                    }
+                }
+                const MAX_ANCHOR_TURN_IDS: usize = 512;
+                if merged.len() > MAX_ANCHOR_TURN_IDS {
+                    let drop_count = merged.len() - MAX_ANCHOR_TURN_IDS;
+                    for evicted_tid in &merged[..drop_count] {
+                        let evicted_max: i64 = tx.query_row(
+                            "SELECT COALESCE(MAX(position), 0) FROM items \
+                             WHERE session_id = ?1 AND turn_id = ?2",
+                            params![sid, evicted_tid],
+                            |row| row.get(0),
+                        )?;
+                        if evicted_max > floor_position {
+                            floor_position = evicted_max;
+                        }
+                    }
+                    merged.drain(..drop_count);
+                }
+                let payload = json!({
+                    "resumeToken": token_owned,
+                    "floorPosition": floor_position,
+                    "seenTurnIds": merged
+                })
+                .to_string();
+                tx.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![key, payload, now],
+                )?;
+                Ok(())
             })
         })
     }
@@ -2207,6 +2396,18 @@ impl DeskDb {
         force_new: bool,
         body: &Value,
     ) -> Result<(SessionRecord, i64), DbError> {
+        let (session, seq, _) =
+            self.ensure_role_session_with_archived(role, project_id, force_new, body)?;
+        Ok((session, seq))
+    }
+
+    pub fn ensure_role_session_with_archived(
+        &self,
+        role: &str,
+        project_id: Option<&str>,
+        force_new: bool,
+        body: &Value,
+    ) -> Result<(SessionRecord, i64, Option<String>), DbError> {
         let mut payload = body.clone();
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("role".to_string(), Value::String(role.to_string()));
@@ -2228,19 +2429,22 @@ impl DeskDb {
                         active_role_session_id_on_conn(tx, &role_owned, pid_owned.as_deref())?
                     {
                         let existing = get_session_on_conn(tx, &id)?;
-                        return Ok((existing, 0));
+                        return Ok((existing, 0, None));
                     }
-                    return create_session_on_conn(tx, &payload);
+                    let (created, seq) = create_session_on_conn(tx, &payload)?;
+                    return Ok((created, seq, None));
                 }
                 let mut stmt = tx.prepare(
                     "SELECT id FROM sessions WHERE role = ?1 \
                      AND ((?2 IS NULL AND project_id IS NULL) OR project_id = ?2) \
-                     AND archived_at IS NULL",
+                     AND archived_at IS NULL \
+                     ORDER BY updated_at DESC, created_at DESC",
                 )?;
                 let stale_ids: Vec<String> = stmt
                     .query_map(params![role_owned, pid_owned], |r| r.get(0))?
                     .collect::<Result<Vec<_>, _>>()?;
                 drop(stmt);
+                let archived_primary = stale_ids.first().cloned();
                 for sid in stale_ids {
                     tx.execute(
                         "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?2), \
@@ -2256,7 +2460,8 @@ impl DeskDb {
                     )?;
                     append_session_archived_on_conn(tx, &updated)?;
                 }
-                create_session_on_conn(tx, &payload)
+                let (created, seq) = create_session_on_conn(tx, &payload)?;
+                Ok((created, seq, archived_primary))
             })
         })
     }
@@ -2480,6 +2685,8 @@ mod tests {
             account_id: Some("qa".into()),
             effort: None,
             clear_effort: false,
+            subscription_only: true,
+            preserve_account_if_same_provider: false,
         };
         let queued = db
             .append_session_turn_with_model(
@@ -2510,6 +2717,8 @@ mod tests {
             account_id: None,
             effort: Some("xhigh".into()),
             clear_effort: false,
+            subscription_only: true,
+            preserve_account_if_same_provider: false,
         };
         let queued_effort = db
             .append_session_turn_with_model(
@@ -2538,6 +2747,8 @@ mod tests {
             account_id: None,
             effort: None,
             clear_effort: false,
+            subscription_only: true,
+            preserve_account_if_same_provider: false,
         };
         let queued_unchanged = db
             .append_session_turn_with_model(
@@ -2565,6 +2776,8 @@ mod tests {
             account_id: None,
             effort: None,
             clear_effort: true,
+            subscription_only: true,
+            preserve_account_if_same_provider: false,
         };
         let queued_clear = db
             .append_session_turn_with_model(

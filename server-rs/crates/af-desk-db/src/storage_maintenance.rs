@@ -2,9 +2,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::json;
 
 use crate::migrate::{DbError, DeskDb};
-use crate::write::{now_millis, with_write_tx};
+use crate::write::{append_event_on_conn, now_millis, with_write_tx};
 
 pub const MAINTENANCE_BATCH_ROWS: usize = 50;
 pub const EVENTS_MIN_RETAIN_ROWS: i64 = 10_000;
@@ -567,6 +568,24 @@ impl DeskDb {
                      VALUES ('bot_conversation', ?1, -1, ?2, 0, NULL)
                      ON CONFLICT(kind, owner_id) DO NOTHING",
                     params![trimmed_conv, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.chat.conversation_deleted",
+                    &json!({
+                        "botId": canonical_bot_id,
+                        "conversationId": trimmed_conv,
+                    }),
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "bot.updated",
+                    &json!({
+                        "botId": canonical_bot_id,
+                        "action": "updated",
+                    }),
                 )?;
                 Ok(())
             })

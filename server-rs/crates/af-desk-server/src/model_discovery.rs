@@ -66,6 +66,10 @@ pub struct CachedProviderModels {
 pub(crate) struct SubscriptionModel {
     #[serde(skip)]
     pub host_default: bool,
+    #[serde(skip)]
+    pub model_alias: Option<String>,
+    #[serde(skip)]
+    pub is_default: bool,
     pub account_id: String,
     pub provider: String,
     pub provider_label: String,
@@ -513,6 +517,32 @@ impl ModelDiscoveryCache {
         accounts: &[Value],
         requested_id: Option<&str>,
     ) -> Vec<SubscriptionModel> {
+        self.subscription_models_with_revalidation(
+            data_dir,
+            accounts,
+            requested_id,
+            requested_id.is_some(),
+        )
+        .await
+    }
+
+    pub(crate) async fn subscription_models_cached(
+        &self,
+        data_dir: &Path,
+        accounts: &[Value],
+        requested_id: Option<&str>,
+    ) -> Vec<SubscriptionModel> {
+        self.subscription_models_with_revalidation(data_dir, accounts, requested_id, false)
+            .await
+    }
+
+    async fn subscription_models_with_revalidation(
+        &self,
+        data_dir: &Path,
+        accounts: &[Value],
+        requested_id: Option<&str>,
+        revalidate: bool,
+    ) -> Vec<SubscriptionModel> {
         let disabled = read_disabled_providers(data_dir);
         let mut profiles = Vec::new();
         for provider in SupportedProvider::ALL {
@@ -552,7 +582,7 @@ impl ModelDiscoveryCache {
             .into_iter()
             .filter(|(_, id, _)| requested_id.is_none_or(|requested| id == requested))
             .map(|(provider, id, account)| async move {
-                self.account_model_options(data_dir, account, &id, provider, requested_id.is_some())
+                self.account_model_options(data_dir, account, &id, provider, revalidate)
                     .await
             });
         join_all(requests).await.into_iter().flatten().collect()
@@ -675,8 +705,16 @@ impl ModelDiscoveryCache {
                     .unwrap_or_default();
                 let default_effort =
                     non_empty_str(m.get("defaultEffort")).map(ToString::to_string);
+                let alias = m["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != model)
+                    .map(ToOwned::to_owned);
+                let is_default = m["isDefault"].as_bool() == Some(true);
                 Some(SubscriptionModel {
                     host_default: account.is_none(),
+                    model_alias: alias,
+                    is_default,
                     account_id: account_id.to_owned(),
                     provider: provider_id.to_owned(),
                     provider_label: provider.descriptor().display_name.to_owned(),
@@ -721,6 +759,46 @@ impl ModelDiscoveryCache {
             })
             .unwrap_or_default();
         Some(efforts)
+    }
+
+    pub(crate) fn live_model_ids_for_provider(
+        &self,
+        provider: &str,
+        account_id: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let now_utc = chrono::Utc::now();
+        let mut ids = Vec::new();
+        let mut has_fresh_live = false;
+        if let Some(entry) = self.get_cached(provider)
+            && !is_entry_stale(&entry, now_utc, MODEL_CACHE_TTL, FAILED_RETRY_COOLDOWN)
+            && let Some(host_ids) = extract_live_model_ids(&entry)
+        {
+            has_fresh_live = true;
+            merge_unique_model_ids(&mut ids, host_ids);
+        }
+        if let Ok(entries) = self.account_models.lock() {
+            if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(entry) = entries.get(aid)
+                    && entry.provider == provider
+                    && !is_entry_stale(entry, now_utc, MODEL_CACHE_TTL, FAILED_RETRY_COOLDOWN)
+                    && let Some(acc_ids) = extract_live_model_ids(entry)
+                {
+                    has_fresh_live = true;
+                    merge_unique_model_ids(&mut ids, acc_ids);
+                }
+            } else {
+                for entry in entries.values() {
+                    if entry.provider == provider
+                        && !is_entry_stale(entry, now_utc, MODEL_CACHE_TTL, FAILED_RETRY_COOLDOWN)
+                        && let Some(acc_ids) = extract_live_model_ids(entry)
+                    {
+                        has_fresh_live = true;
+                        merge_unique_model_ids(&mut ids, acc_ids);
+                    }
+                }
+            }
+        }
+        (has_fresh_live && !ids.is_empty()).then_some(ids)
     }
 
     /// Builds non-blocking `runner.providers` entries for `GET /api/snapshot` from installed binaries and cached live state.
@@ -803,6 +881,107 @@ fn load_persisted_cache(data_dir: &Path) -> HashMap<String, CachedProviderModels
         return HashMap::new();
     }
     parsed.providers
+}
+
+fn extract_live_model_ids(entry: &CachedProviderModels) -> Option<Vec<String>> {
+    if entry.status != "live" || entry.models.is_empty() {
+        return None;
+    }
+    let mut ids = Vec::new();
+    for m in &entry.models {
+        for field in ["id", "resolvedId"] {
+            if let Some(raw) = m.get(field).and_then(Value::as_str) {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("default")
+                    && !ids.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+                {
+                    ids.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+fn merge_unique_model_ids(target: &mut Vec<String>, incoming: Vec<String>) {
+    for id in incoming {
+        if !target.iter().any(|existing| existing.eq_ignore_ascii_case(&id)) {
+            target.push(id);
+        }
+    }
+}
+
+fn configured_custom_model_ids(data_dir: &Path, provider: &str) -> Vec<String> {
+    let settings = af_desk_db::read_settings_json(data_dir);
+    let Some(entries) = settings
+        .pointer("/models/custom")
+        .and_then(|v| v.get(provider))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let raw = entry
+            .as_str()
+            .or_else(|| entry.get("id").and_then(Value::as_str));
+        if let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            ids.push(trimmed.to_string());
+        }
+    }
+    ids
+}
+
+pub(crate) fn load_live_model_ids_from_disk(data_dir: &Path, provider: &str) -> Option<Vec<String>> {
+    let persisted = load_persisted_cache(data_dir);
+    let entry = persisted.get(provider)?;
+    if is_entry_stale(entry, chrono::Utc::now(), MODEL_CACHE_TTL, FAILED_RETRY_COOLDOWN) {
+        return None;
+    }
+    extract_live_model_ids(entry)
+}
+
+pub(crate) fn is_model_supported_by_live_discovery(
+    cache: Option<&ModelDiscoveryCache>,
+    data_dir: &Path,
+    provider: &str,
+    account_id: Option<&str>,
+    model: Option<&str>,
+) -> bool {
+    let Some(trimmed) = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+    else {
+        return true;
+    };
+    if configured_custom_model_ids(data_dir, provider)
+        .iter()
+        .any(|custom| custom.eq_ignore_ascii_case(trimmed))
+    {
+        return true;
+    }
+    let live_ids = cache
+        .and_then(|c| c.live_model_ids_for_provider(provider, account_id))
+        .or_else(|| load_live_model_ids_from_disk(data_dir, provider));
+    let Some(ids) = live_ids else {
+        return true;
+    };
+    ids.iter().any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+}
+
+pub(crate) fn sanitize_stale_pinned_model(
+    cache: Option<&ModelDiscoveryCache>,
+    data_dir: &Path,
+    provider: &str,
+    account_id: Option<&str>,
+    model: Option<String>,
+) -> Option<String> {
+    if is_model_supported_by_live_discovery(cache, data_dir, provider, account_id, model.as_deref()) {
+        model
+    } else {
+        None
+    }
 }
 
 /// Isolated environment and binary discovery settings passed to `ModelDiscoverer`.
@@ -1647,6 +1826,120 @@ mod tests {
         assert_eq!(agy.provider_label, "Antigravity");
         assert!(agy.efforts.is_empty());
         assert!(agy.default_effort.is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_stale_pinned_model_clears_unknown_codex_model_when_live_cache_present() {
+        let root = temp_dir("sanitize-stale-model");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).expect("data");
+        let fresh_ts = chrono::Utc::now().to_rfc3339();
+        let stale_ts = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        fs::write(
+            data_dir.join("settings.json"),
+            serde_json::to_string_pretty(&json!({
+                "models": {
+                    "custom": {
+                        "codex": [{ "id": "my-custom-codex", "label": "My Custom" }]
+                    }
+                }
+            }))
+            .expect("settings json"),
+        )
+        .expect("write settings");
+        fs::write(
+            data_dir.join(CACHE_FILE_NAME),
+            serde_json::to_string_pretty(&json!({
+                "version": CACHE_SCHEMA_VERSION,
+                "providers": {
+                    "codex": {
+                        "provider": "codex",
+                        "fingerprint": { "binaryPath": "/usr/bin/codex", "fileSizeBytes": 10, "mtimeUnixSecs": 1 },
+                        "status": "live",
+                        "fetchedAt": fresh_ts,
+                        "models": [
+                            { "id": "gpt-6-luna", "label": "GPT-6 Luna", "isDefault": true },
+                            { "id": "gpt-5.6-luna", "label": "GPT-5.6 Luna" }
+                        ]
+                    },
+                    "claude": {
+                        "provider": "claude",
+                        "fingerprint": { "binaryPath": "/usr/bin/claude", "fileSizeBytes": 10, "mtimeUnixSecs": 1 },
+                        "status": "live",
+                        "fetchedAt": stale_ts,
+                        "models": [
+                            { "id": "sonnet", "label": "Sonnet" }
+                        ]
+                    }
+                }
+            }))
+            .expect("serialize cache"),
+        )
+        .expect("write cache");
+
+        let cache = ModelDiscoveryCache::new(Some(&data_dir));
+        assert_eq!(
+            super::sanitize_stale_pinned_model(
+                Some(&cache),
+                &data_dir,
+                "codex",
+                None,
+                Some("gpt-6.2-astra".to_string())
+            ),
+            None
+        );
+        assert_eq!(
+            super::sanitize_stale_pinned_model(
+                Some(&cache),
+                &data_dir,
+                "codex",
+                None,
+                Some("gpt-6-luna".to_string())
+            ),
+            Some("gpt-6-luna".to_string())
+        );
+        assert_eq!(
+            super::sanitize_stale_pinned_model(
+                Some(&cache),
+                &data_dir,
+                "codex",
+                None,
+                Some("my-custom-codex".to_string())
+            ),
+            Some("my-custom-codex".to_string())
+        );
+        assert_eq!(
+            super::sanitize_stale_pinned_model(
+                Some(&cache),
+                &data_dir,
+                "codex",
+                None,
+                Some("default".to_string())
+            ),
+            Some("default".to_string())
+        );
+        assert_eq!(
+            super::sanitize_stale_pinned_model(
+                None,
+                &data_dir,
+                "codex",
+                None,
+                Some("gpt-6.2-astra".to_string())
+            ),
+            None
+        );
+        assert_eq!(
+            super::sanitize_stale_pinned_model(
+                Some(&cache),
+                &data_dir,
+                "claude",
+                None,
+                Some("opus".to_string())
+            ),
+            Some("opus".to_string())
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

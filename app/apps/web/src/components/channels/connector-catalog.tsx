@@ -1,5 +1,5 @@
 import type { McpServerEntry, McpServerSpec } from "@codeden/contracts";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   Copy,
@@ -103,6 +103,7 @@ export function ConnectorCatalog() {
   const { lang } = useI18n();
   const copy = getCatalogCopy(lang);
   const client = useClient();
+  const queryClient = useQueryClient();
 
   const [ingress, setIngress] = useState<ChannelIngressSummaryResponse | null>(null);
   const [ingressError, setIngressError] = useState<string | null>(null);
@@ -165,6 +166,7 @@ export function ConnectorCatalog() {
       setMcpFormError(null);
       setSelectedPreset(null);
       void mcpQuery.refetch();
+      void queryClient.invalidateQueries({ queryKey: ["agent-config-mcp"] });
     },
     onError: (err: Error) => {
       setMcpFormError(err.message);

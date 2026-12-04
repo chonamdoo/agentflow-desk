@@ -184,6 +184,7 @@ fn domain_reducer_applies_session_and_project_mutations() {
         provider: "claude".to_string(),
         model: None,
         effort: None,
+        account_id: None,
         autonomy: Some("auto".to_string()),
         status: SessionStatus::Running,
         cwd: "/tmp/agentflow".to_string(),

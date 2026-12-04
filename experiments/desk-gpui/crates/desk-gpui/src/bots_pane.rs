@@ -2622,8 +2622,18 @@ impl BotsPane {
                 }
             }
         }
+        let removed_bot_ids: Vec<String> = self
+            .bots
+            .iter()
+            .filter(|prev| !bots.iter().any(|next| next.bot_id == prev.bot_id))
+            .map(|prev| prev.bot_id.clone())
+            .collect();
         self.bots = bots;
         self.selected_bot_id = next_selected;
+
+        for removed_id in &removed_bot_ids {
+            self.prune_bot_caches(removed_id);
+        }
 
         for switched_bot_id in switched_conversations {
             self.reset_bot_conversation_scope(&switched_bot_id);
@@ -2641,6 +2651,9 @@ impl BotsPane {
             self.context_menu = None;
             self.pending_scroll_to_bottom = false;
             self.follow_submitted_scroll_bot_id = None;
+            if self.selected_bot_id.is_none() {
+                self.inspector_open = false;
+            }
             self.text_selection.borrow_mut().clear();
             self.reset_bot_list_state();
         }
@@ -2649,9 +2662,7 @@ impl BotsPane {
         cx.notify();
     }
 
-    pub fn remove_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) -> bool {
-        let was_selected =
-            remove_bot_from_roster(&mut self.bots, &mut self.selected_bot_id, bot_id);
+    fn prune_bot_caches(&mut self, bot_id: &str) {
         self.mention_candidates.retain(|c| c.bot_id != bot_id);
         self.runs_by_bot.remove(bot_id);
         self.messages_by_bot.remove(bot_id);
@@ -2689,6 +2700,12 @@ impl BotsPane {
         self.bot_paging_by_bot.remove(bot_id);
         self.transcript_lru
             .remove(&TranscriptCacheKey::Bot(bot_id.to_string()));
+    }
+
+    pub fn remove_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) -> bool {
+        let was_selected =
+            remove_bot_from_roster(&mut self.bots, &mut self.selected_bot_id, bot_id);
+        self.prune_bot_caches(bot_id);
         if was_selected {
             self.selected_run_id = None;
             self.selected_node_id = None;
@@ -5032,13 +5049,21 @@ impl BotsPane {
         )
     }
 
+    pub fn has_loaded_workflow_trace(&self, run_id: &str) -> bool {
+        self.selected_workflow_run_id.as_deref() == Some(run_id)
+            || self.workflow_trace_by_run.contains_key(run_id)
+    }
+
     pub fn set_workflow_run_trace(
         &mut self,
         trace: WorkflowRunStepsResponse,
+        select_in_ui: bool,
         cx: &mut Context<Self>,
     ) {
         let run_id = trace.workflow_run.workflow_run_id.clone();
-        self.selected_workflow_run_id = Some(run_id.clone());
+        if select_in_ui {
+            self.selected_workflow_run_id = Some(run_id.clone());
+        }
         self.workflow_trace_by_run.insert(run_id, trace);
         cx.notify();
     }

@@ -48,6 +48,17 @@ pub enum MessageAttachment {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessageModelSelection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub account_id: String,
+}
+
 /// Request parameters for `POST /api/sessions`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartSessionRequest {

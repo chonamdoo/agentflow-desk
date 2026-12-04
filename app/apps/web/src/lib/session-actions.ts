@@ -3,10 +3,11 @@ import {
   describeUnpushedWork,
   type HandoffSessionRequest,
   type Session,
+  type Snapshot,
   type UnpushedWork,
 } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { useNavigate, useRouter } from "@tanstack/react-router";
 import { toast } from "sonner";
 import { useUiStore } from "@/stores/ui";
 import { useClient } from "./api";
@@ -14,6 +15,7 @@ import { copyWithFeedback, notifyCopyFailed } from "./copy";
 import { saveMarkdown } from "./download";
 import { platform } from "./platform";
 import { snapshotKey, useProject, useSnapshotData } from "./queries";
+import { withArchivedSession } from "./snapshot-reducer";
 import {
   canReview,
   canStop,
@@ -82,7 +84,7 @@ const brief = (text: string | null) =>
  * Whether pushing the session's branch would save work a container was kept for: its checked-out
  * branch has commits no remote has (#337).
  */
-export const canPushFirst = (unpushed: UnpushedWork | undefined) =>
+export const canPushFirst = (unpushed: UnpushedWork | null | undefined) =>
   unpushed?.current != null && unpushed.branches.some((b) => b.name === unpushed.current);
 
 /**
@@ -196,10 +198,18 @@ export const MARKDOWN_HINT = "Secrets redacted";
  * it, stop, fork, hand off, review with another agent, archive (with Undo) and unarchive. They
  * all use this, so they show the same toasts.
  */
+function isViewingSession(pathname: string, sessionId: string): boolean {
+  return (
+    pathname === `/sessions/${sessionId}` ||
+    pathname === `/sessions/${encodeURIComponent(sessionId)}`
+  );
+}
+
 export function useSessionActions(session: Session) {
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const router = useRouter({ warn: false });
   const onError = (error: unknown) => toast.error(message(error));
 
   const stop = useMutation({
@@ -216,16 +226,35 @@ export function useSessionActions(session: Session) {
   });
   const unarchive = useMutation({
     mutationFn: () => client.unarchiveSession(session.id),
-    onSuccess: () => toast.success("Session restored to the sidebar"),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      toast.success("Session restored to the sidebar");
+    },
     onError,
   });
-  const announce = (result: ArchiveSessionResponse, force: boolean) =>
+  const announce = (result: ArchiveSessionResponse, force: boolean) => {
+    if (result?.session) {
+      const archivedAt = result.session.archivedAt ?? new Date().toISOString();
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+        s ? withArchivedSession(s, session.id, { ...result.session, archivedAt }) : s,
+      );
+    }
+    void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    const pathname = router?.state.location.pathname;
+    if (pathname && isViewingSession(pathname, session.id)) {
+      if (session.projectId) {
+        void navigate({ to: "/projects/$projectId", params: { projectId: session.projectId } });
+      } else {
+        void navigate({ to: "/" });
+      }
+    }
     announceArchive(result, {
       undo: () => unarchive.mutate(),
       retry: () => archive.mutate(force),
       force: () => archive.mutate(true),
       push: () => pushThenArchive.mutate(),
     });
+  };
   const archive = useMutation({
     mutationFn: (force: boolean) => client.archiveSession(session.id, { force }),
     onSuccess: announce,
@@ -243,6 +272,9 @@ export function useSessionActions(session: Session) {
   });
   const rename = useMutation({
     mutationFn: (title: string) => client.updateSession(session.id, { title }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    },
     onError,
   });
   // Share the transcript (§13): the server writes the Markdown, every thread included.

@@ -433,6 +433,8 @@ pub struct Session {
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
     pub autonomy: Option<String>,
     pub status: SessionStatus,
     #[serde(default)]

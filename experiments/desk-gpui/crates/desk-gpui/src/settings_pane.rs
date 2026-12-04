@@ -99,7 +99,7 @@ struct SettingsInputSpec {
 #[derive(Clone)]
 pub struct SettingsPaneCallbacks {
     pub on_toggle_theme: Arc<dyn Fn() + Send + Sync>,
-    pub on_patch_settings: Arc<dyn Fn(Value) + Send + Sync>,
+    pub on_patch_settings: Arc<dyn Fn(Value) -> bool + Send + Sync>,
     pub on_patch_project: Arc<dyn Fn(String, ProjectSettingsPatch) + Send + Sync>,
     pub on_refresh_provider_models: Arc<dyn Fn(String) + Send + Sync>,
     pub on_refresh_secrets: Arc<dyn Fn() + Send + Sync>,
@@ -130,7 +130,7 @@ impl Default for SettingsPaneCallbacks {
     fn default() -> Self {
         Self {
             on_toggle_theme: Arc::new(|| {}),
-            on_patch_settings: Arc::new(|_| {}),
+            on_patch_settings: Arc::new(|_| true),
             on_patch_project: Arc::new(|_, _| {}),
             on_refresh_provider_models: Arc::new(|_| {}),
             on_refresh_secrets: Arc::new(|| {}),
@@ -405,6 +405,60 @@ fn autonomy_label_ko(level: &str) -> &str {
 }
 
 #[derive(Debug, Clone, Default)]
+struct SettingsSyncState {
+    confirmed: SettingsDocument,
+    pending_patches: usize,
+}
+
+impl SettingsSyncState {
+    fn apply_patch_dispatch(&mut self, current: &mut SettingsDocument, dispatched: bool) -> bool {
+        if dispatched {
+            self.pending_patches = self.pending_patches.saturating_add(1);
+            true
+        } else {
+            if self.pending_patches == 0 {
+                *current = self.confirmed.clone();
+            }
+            false
+        }
+    }
+
+    fn apply_snapshot(&mut self, current: &mut SettingsDocument, incoming: SettingsDocument) {
+        if self.pending_patches > 0 {
+            return;
+        }
+        self.confirmed = incoming.clone();
+        *current = incoming;
+    }
+
+    fn apply_settings_document(
+        &mut self,
+        current: &mut SettingsDocument,
+        incoming: SettingsDocument,
+        from_patch: bool,
+    ) {
+        self.confirmed = incoming.clone();
+        if from_patch {
+            self.pending_patches = self.pending_patches.saturating_sub(1);
+        }
+        if self.pending_patches == 0 {
+            *current = incoming;
+        }
+    }
+
+    fn apply_settings_error(&mut self, current: &mut SettingsDocument, from_patch: bool) -> bool {
+        if !from_patch || self.pending_patches == 0 {
+            return false;
+        }
+        self.pending_patches = self.pending_patches.saturating_sub(1);
+        if self.pending_patches == 0 {
+            *current = self.confirmed.clone();
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct ResponseStyleUiState {
     confirmed: ResponseStyleSettings,
     pending_patch: bool,
@@ -578,6 +632,7 @@ pub struct SettingsPane {
     pub theme_mode: ThemeMode,
     pub active_tab: SettingsTab,
     pub settings: SettingsDocument,
+    settings_sync: SettingsSyncState,
     response_style_ui: ResponseStyleUiState,
     pub server_version: String,
     pub raw_providers: Vec<PickerProvider>,
@@ -632,6 +687,7 @@ impl SettingsPane {
             theme_mode: ThemeMode::Dark,
             active_tab: SettingsTab::General,
             settings: SettingsDocument::default(),
+            settings_sync: SettingsSyncState::default(),
             response_style_ui: ResponseStyleUiState::default(),
             server_version: String::new(),
             raw_providers: Vec::new(),
@@ -686,6 +742,22 @@ impl SettingsPane {
         }
     }
 
+    fn dispatch_settings_patch(&mut self, patch: Value) {
+        let dispatched = (self.callbacks.on_patch_settings)(patch);
+        if !self
+            .settings_sync
+            .apply_patch_dispatch(&mut self.settings, dispatched)
+        {
+            self.response_style_ui
+                .apply_settings_error(&mut self.settings.response_style);
+            self.busy = false;
+            self.notice = Some((
+                "설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".to_string(),
+                true,
+            ));
+        }
+    }
+
     /// Synchronizes snapshot settings, providers, projects, and `af` state into the pane.
     pub fn sync_from_snapshot(
         &mut self,
@@ -699,18 +771,22 @@ impl SettingsPane {
         let incoming_doc = SettingsDocument::from_snapshot_value(settings_val);
         let incoming_style = incoming_doc.response_style.clone();
         let preserved_style = self.settings.response_style.clone();
-        self.settings = incoming_doc;
+        self.settings_sync
+            .apply_snapshot(&mut self.settings, incoming_doc);
         if self.response_style_ui.pending_patch {
             self.settings.response_style = preserved_style;
+        } else if self.settings_sync.pending_patches == 0 {
+            self.response_style_ui.apply_snapshot(
+                &mut self.settings.response_style,
+                incoming_style,
+                self.active_field,
+                &mut self.response_style_custom_input,
+            );
         }
-        self.response_style_ui.apply_snapshot(
-            &mut self.settings.response_style,
-            incoming_style,
-            self.active_field,
-            &mut self.response_style_custom_input,
-        );
         self.raw_providers = parse_picker_providers(raw_providers);
         self.projects = projects.iter().filter(|p| p.archived_at.is_none()).cloned().collect();
+        self.project_ci_env
+            .retain(|pid, _| self.projects.iter().any(|p| &p.id == pid));
         for p in &self.projects {
             self.project_ci_env.entry(p.id.clone()).or_insert(true);
         }
@@ -739,26 +815,42 @@ impl SettingsPane {
     }
 
     /// Updates cached `SettingsDocument` after a `GET`/`PATCH /api/settings` response.
-    pub fn apply_settings_document(&mut self, doc: SettingsDocument, cx: &mut Context<Self>) {
+    pub fn apply_settings_document(
+        &mut self,
+        doc: SettingsDocument,
+        from_patch: bool,
+        cx: &mut Context<Self>,
+    ) {
         let incoming_style = doc.response_style.clone();
-        self.settings = doc;
-        let saved_style = self.response_style_ui.apply_settings_document(
-            &mut self.settings.response_style,
-            incoming_style,
-            self.active_field,
-            &mut self.response_style_custom_input,
-        );
-        self.busy = false;
-        if saved_style {
+        self.settings_sync
+            .apply_settings_document(&mut self.settings, doc, from_patch);
+        let saved_style = if from_patch || self.settings_sync.pending_patches == 0 {
+            self.response_style_ui.apply_settings_document(
+                &mut self.settings.response_style,
+                incoming_style,
+                self.active_field,
+                &mut self.response_style_custom_input,
+            )
+        } else {
+            false
+        };
+        if from_patch || self.settings_sync.pending_patches == 0 {
+            self.busy = false;
+        }
+        if from_patch && saved_style {
             self.notice = Some(("응답 말투를 저장했습니다.".to_string(), false));
         }
         cx.notify();
     }
 
-    pub fn apply_settings_error(&mut self, err: String, cx: &mut Context<Self>) {
-        self.busy = false;
-        self.response_style_ui
-            .apply_settings_error(&mut self.settings.response_style);
+    pub fn apply_settings_error(&mut self, err: String, from_patch: bool, cx: &mut Context<Self>) {
+        if from_patch {
+            self.busy = false;
+            self.settings_sync
+                .apply_settings_error(&mut self.settings, true);
+            self.response_style_ui
+                .apply_settings_error(&mut self.settings.response_style);
+        }
         self.notice = Some((err, true));
         cx.notify();
     }
@@ -1073,7 +1165,7 @@ impl SettingsPane {
         self.active_field = None;
         self.sync_response_style_input_from_settings();
         self.notice = None;
-        (self.callbacks.on_patch_settings)(json!({
+        self.dispatch_settings_patch(json!({
             "responseStyle": {
                 "preset": "custom",
                 "customText": trimmed
@@ -1134,7 +1226,7 @@ impl SettingsPane {
         self.custom_model_id.clear();
         self.custom_model_label.clear();
         self.notice = Some(("사용자 지정 모델을 추가했습니다.".to_string(), false));
-        (self.callbacks.on_patch_settings)(json!({
+        self.dispatch_settings_patch(json!({
             "models": {
                 "custom": {
                     provider_id: list
@@ -1157,7 +1249,7 @@ impl SettingsPane {
             .models
             .custom
             .insert(provider_id.to_string(), list.clone());
-        (self.callbacks.on_patch_settings)(json!({
+        self.dispatch_settings_patch(json!({
             "models": {
                 "custom": {
                     provider_id: list
@@ -1184,7 +1276,7 @@ impl SettingsPane {
             .models
             .hidden
             .insert(provider_id.to_string(), list.clone());
-        (self.callbacks.on_patch_settings)(json!({
+        self.dispatch_settings_patch(json!({
             "models": {
                 "hidden": {
                     provider_id: list
@@ -1214,7 +1306,7 @@ impl SettingsPane {
         let hosts = self.settings.providers.http_endpoint_hosts.clone();
         self.http_host_input.clear();
         self.notice = Some(("HTTP 엔드포인트 호스트를 추가했습니다.".to_string(), false));
-        (self.callbacks.on_patch_settings)(json!({
+        self.dispatch_settings_patch(json!({
             "providers": {
                 "httpEndpointHosts": hosts
             }
@@ -1228,7 +1320,7 @@ impl SettingsPane {
             .http_endpoint_hosts
             .retain(|entry| entry != host);
         let hosts = self.settings.providers.http_endpoint_hosts.clone();
-        (self.callbacks.on_patch_settings)(json!({
+        self.dispatch_settings_patch(json!({
             "providers": {
                 "httpEndpointHosts": hosts
             }
@@ -1312,7 +1404,7 @@ impl SettingsPane {
             "pm" => self.settings.providers.pm = defaults.clone(),
             _ => self.settings.providers.agent = defaults.clone(),
         }
-        (self.callbacks.on_patch_settings)(json!({
+        self.dispatch_settings_patch(json!({
             "providers": {
                 role: defaults
             }
@@ -1360,7 +1452,7 @@ impl SettingsPane {
             "pm" => self.settings.providers.pm = defaults.clone(),
             _ => self.settings.providers.agent = defaults.clone(),
         }
-        (self.callbacks.on_patch_settings)(json!({
+        self.dispatch_settings_patch(json!({
             "providers": {
                 role: defaults
             }
@@ -1393,7 +1485,7 @@ impl SettingsPane {
         };
         self.settings.utility_model.provider = next_provider.clone();
         self.settings.utility_model.model = next_model.clone();
-        (self.callbacks.on_patch_settings)(json!({
+        self.dispatch_settings_patch(json!({
             "utilityModel": {
                 "provider": next_provider,
                 "model": next_model
@@ -1916,7 +2008,7 @@ impl SettingsPane {
                             this.settings.response_style.preset = "custom".to_string();
                             this.busy = true;
                             this.response_style_ui.pending_patch = true;
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "responseStyle": {
                                     "preset": "custom",
                                     "customText": existing
@@ -1931,7 +2023,7 @@ impl SettingsPane {
                         }
                         this.busy = true;
                         this.response_style_ui.pending_patch = true;
-                        (this.callbacks.on_patch_settings)(json!({
+                        this.dispatch_settings_patch(json!({
                             "responseStyle": { "preset": preset_id }
                         }));
                     }
@@ -2103,7 +2195,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             this.settings.appearance.language = "ko".to_string();
                             this.settings.locale = Some("ko".to_string());
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "appearance": { "language": "ko" },
                                 "locale": "ko"
                             }));
@@ -2119,7 +2211,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             this.settings.appearance.language = "en".to_string();
                             this.settings.locale = Some("en".to_string());
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "appearance": { "language": "en" },
                                 "locale": "en"
                             }));
@@ -2155,7 +2247,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.followups.enabled;
                         this.settings.followups.enabled = next;
-                        (this.callbacks.on_patch_settings)(
+                        this.dispatch_settings_patch(
                             json!({ "followups": { "enabled": next } }),
                         );
                         cx.notify();
@@ -2176,7 +2268,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.followups.send_on_click;
                         this.settings.followups.send_on_click = next;
-                        (this.callbacks.on_patch_settings)(
+                        this.dispatch_settings_patch(
                             json!({ "followups": { "sendOnClick": next } }),
                         );
                         cx.notify();
@@ -2197,7 +2289,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.sessions.pr_feedback;
                         this.settings.sessions.pr_feedback = next;
-                        (this.callbacks.on_patch_settings)(
+                        this.dispatch_settings_patch(
                             json!({ "sessions": { "prFeedback": next } }),
                         );
                         cx.notify();
@@ -2218,7 +2310,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.sessions.auto_retry;
                         this.settings.sessions.auto_retry = next;
-                        (this.callbacks.on_patch_settings)(
+                        this.dispatch_settings_patch(
                             json!({ "sessions": { "autoRetry": next } }),
                         );
                         cx.notify();
@@ -2249,7 +2341,7 @@ impl SettingsPane {
                 palette,
                 move |this, _, cx| {
                     this.settings.token_saver.default = lvl;
-                    (this.callbacks.on_patch_settings)(json!({
+                    this.dispatch_settings_patch(json!({
                         "tokenSaver": { "default": lvl.as_str() }
                     }));
                     cx.notify();
@@ -2285,7 +2377,7 @@ impl SettingsPane {
                         "pm" => this.settings.token_saver.roles.pm = None,
                         _ => this.settings.token_saver.roles.agent = None,
                     }
-                    (this.callbacks.on_patch_settings)(json!({
+                    this.dispatch_settings_patch(json!({
                         "tokenSaver": { "roles": { role_key: Value::Null } }
                     }));
                     cx.notify();
@@ -2307,7 +2399,7 @@ impl SettingsPane {
                             "pm" => this.settings.token_saver.roles.pm = Some(lvl),
                             _ => this.settings.token_saver.roles.agent = Some(lvl),
                         }
-                        (this.callbacks.on_patch_settings)(json!({
+                        this.dispatch_settings_patch(json!({
                             "tokenSaver": { "roles": { role_key: lvl.as_str() } }
                         }));
                         cx.notify();
@@ -2347,7 +2439,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.automations.enabled;
                         this.settings.automations.enabled = next;
-                        (this.callbacks.on_patch_settings)(
+                        this.dispatch_settings_patch(
                             json!({ "automations": { "enabled": next } }),
                         );
                         cx.notify();
@@ -2373,7 +2465,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             let next = !this.settings.worktrees.cleanup;
                             this.settings.worktrees.cleanup = next;
-                            (this.callbacks.on_patch_settings)(
+                            this.dispatch_settings_patch(
                                 json!({ "worktrees": { "cleanup": next } }),
                             );
                             cx.notify();
@@ -2388,7 +2480,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             let next = this.settings.worktrees.after_days.saturating_sub(1).max(1);
                             this.settings.worktrees.after_days = next;
-                            (this.callbacks.on_patch_settings)(
+                            this.dispatch_settings_patch(
                                 json!({ "worktrees": { "afterDays": next } }),
                             );
                             cx.notify();
@@ -2411,7 +2503,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             let next = (this.settings.worktrees.after_days + 1).min(365);
                             this.settings.worktrees.after_days = next;
-                            (this.callbacks.on_patch_settings)(
+                            this.dispatch_settings_patch(
                                 json!({ "worktrees": { "afterDays": next } }),
                             );
                             cx.notify();
@@ -2435,7 +2527,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             this.settings.updates.mode = UpdateMode::Off;
                             this.settings.updates.check = None;
-                            (this.callbacks.on_patch_settings)(json!({ "updates": { "mode": "off" } }));
+                            this.dispatch_settings_patch(json!({ "updates": { "mode": "off" } }));
                             cx.notify();
                         },
                         cx,
@@ -2448,7 +2540,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             this.settings.updates.mode = UpdateMode::Notify;
                             this.settings.updates.check = None;
-                            (this.callbacks.on_patch_settings)(
+                            this.dispatch_settings_patch(
                                 json!({ "updates": { "mode": "notify" } }),
                             );
                             cx.notify();
@@ -2463,7 +2555,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             this.settings.updates.mode = UpdateMode::Auto;
                             this.settings.updates.check = None;
-                            (this.callbacks.on_patch_settings)(
+                            this.dispatch_settings_patch(
                                 json!({ "updates": { "mode": "auto" } }),
                             );
                             cx.notify();
@@ -2599,7 +2691,7 @@ impl SettingsPane {
                 |this, _, cx| {
                     let next = !this.settings.providers.auto_switch_on_limit;
                     this.settings.providers.auto_switch_on_limit = next;
-                    (this.callbacks.on_patch_settings)(json!({
+                    this.dispatch_settings_patch(json!({
                         "providers": { "autoSwitchOnLimit": next }
                     }));
                     cx.notify();
@@ -2663,7 +2755,7 @@ impl SettingsPane {
                             }
                             _ => this.settings.utility_model.jobs.handoff_summaries = next,
                         }
-                        (this.callbacks.on_patch_settings)(json!({
+                        this.dispatch_settings_patch(json!({
                             "utilityModel": { "jobs": { job_key: next } }
                         }));
                         cx.notify();
@@ -2974,7 +3066,7 @@ impl SettingsPane {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.settings.autonomy.default = lvl_owned.clone();
-                        (this.callbacks.on_patch_settings)(json!({
+                        this.dispatch_settings_patch(json!({
                             "autonomy": { "default": lvl_owned }
                         }));
                         cx.notify();
@@ -3443,7 +3535,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.notifications.toasts;
                         this.settings.notifications.toasts = next;
-                        (this.callbacks.on_patch_settings)(
+                        this.dispatch_settings_patch(
                             json!({ "notifications": { "toasts": next } }),
                         );
                         cx.notify();
@@ -3464,7 +3556,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.notifications.browser;
                         this.settings.notifications.browser = next;
-                        (this.callbacks.on_patch_settings)(
+                        this.dispatch_settings_patch(
                             json!({ "notifications": { "browser": next } }),
                         );
                         cx.notify();
@@ -3485,7 +3577,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.notifications.sound;
                         this.settings.notifications.sound = next;
-                        (this.callbacks.on_patch_settings)(
+                        this.dispatch_settings_patch(
                             json!({ "notifications": { "sound": next } }),
                         );
                         cx.notify();
@@ -3514,7 +3606,7 @@ impl SettingsPane {
                         "factory" => this.settings.notifications.categories.factory = next,
                         _ => this.settings.notifications.categories.automation = next,
                     }
-                    (this.callbacks.on_patch_settings)(json!({
+                    this.dispatch_settings_patch(json!({
                         "notifications": {
                             "categories": this.settings.notifications.categories
                         }
@@ -3611,7 +3703,7 @@ impl SettingsPane {
                             palette,
                             move |this, _, cx| {
                                 this.settings.image_generation.engine = eid_s.clone();
-                                (this.callbacks.on_patch_settings)(json!({
+                                this.dispatch_settings_patch(json!({
                                     "imageGeneration": { "engine": eid_s }
                                 }));
                                 cx.notify();
@@ -3637,7 +3729,7 @@ impl SettingsPane {
                         palette,
                         |this, _, cx| {
                             this.settings.image_generation.default_size = "1024x1024".to_string();
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "imageGeneration": { "defaultSize": "1024x1024" }
                             }));
                             cx.notify();
@@ -3651,7 +3743,7 @@ impl SettingsPane {
                         palette,
                         |this, _, cx| {
                             this.settings.image_generation.default_size = "1536x1024".to_string();
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "imageGeneration": { "defaultSize": "1536x1024" }
                             }));
                             cx.notify();
@@ -3665,7 +3757,7 @@ impl SettingsPane {
                         palette,
                         |this, _, cx| {
                             this.settings.image_generation.default_size = "1024x1536".to_string();
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "imageGeneration": { "defaultSize": "1024x1536" }
                             }));
                             cx.notify();
@@ -3685,7 +3777,7 @@ impl SettingsPane {
                                 _ => "auto",
                             };
                             this.settings.image_generation.quality = next.to_string();
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "imageGeneration": { "quality": next }
                             }));
                             cx.notify();
@@ -3717,7 +3809,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             let next = this.settings.image_generation.daily_cap.saturating_sub(5);
                             this.settings.image_generation.daily_cap = next;
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "imageGeneration": { "dailyCap": next }
                             }));
                             cx.notify();
@@ -3732,7 +3824,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             let next = this.settings.image_generation.daily_cap.saturating_add(5);
                             this.settings.image_generation.daily_cap = next;
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "imageGeneration": { "dailyCap": next }
                             }));
                             cx.notify();
@@ -3821,7 +3913,7 @@ impl SettingsPane {
                             palette,
                             move |this, _, cx| {
                                 this.settings.voice.dictation.engine = vid_s.clone();
-                                (this.callbacks.on_patch_settings)(json!({
+                                this.dispatch_settings_patch(json!({
                                     "voice": { "dictation": { "engine": vid_s } }
                                 }));
                                 cx.notify();
@@ -3879,7 +3971,7 @@ impl SettingsPane {
                                 Some(next_code.to_string())
                             };
                             this.settings.voice.dictation.language = next_val.clone();
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "voice": { "dictation": { "language": next_val } }
                             }));
                             cx.notify();
@@ -3900,7 +3992,7 @@ impl SettingsPane {
                                 .unwrap_or(0);
                             let next_model = WHISPER_MODELS[next_idx].to_string();
                             this.settings.voice.dictation.local.model = next_model.clone();
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "voice": { "dictation": { "local": { "model": next_model } } }
                             }));
                             cx.notify();
@@ -3925,7 +4017,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             let next = !this.settings.voice.read_aloud.enabled;
                             this.settings.voice.read_aloud.enabled = next;
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "voice": { "readAloud": { "enabled": next } }
                             }));
                             cx.notify();
@@ -3939,7 +4031,7 @@ impl SettingsPane {
                         palette,
                         |this, _, cx| {
                             this.settings.voice.read_aloud.content = "summary".to_string();
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "voice": { "readAloud": { "content": "summary" } }
                             }));
                             cx.notify();
@@ -3953,7 +4045,7 @@ impl SettingsPane {
                         palette,
                         |this, _, cx| {
                             this.settings.voice.read_aloud.content = "full".to_string();
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "voice": { "readAloud": { "content": "full" } }
                             }));
                             cx.notify();
@@ -3969,7 +4061,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             let next = !this.settings.voice.read_aloud.announce_speaker;
                             this.settings.voice.read_aloud.announce_speaker = next;
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "voice": { "readAloud": { "announceSpeaker": next } }
                             }));
                             cx.notify();
@@ -3985,7 +4077,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             let next = !this.settings.voice.read_aloud.only_when_unfocused;
                             this.settings.voice.read_aloud.only_when_unfocused = next;
-                            (this.callbacks.on_patch_settings)(json!({
+                            this.dispatch_settings_patch(json!({
                                 "voice": { "readAloud": { "onlyWhenUnfocused": next } }
                             }));
                             cx.notify();
@@ -5769,5 +5861,60 @@ mod tests {
         assert!(saved);
         assert!(!ui.pending_patch);
         assert_eq!(current.preset, "friendly");
+    }
+
+    #[test]
+    fn settings_sync_protects_all_optimistic_mutations_and_rolls_back_on_error() {
+        let mut sync = SettingsSyncState::default();
+        let mut current = SettingsDocument::default();
+        let mut confirmed = SettingsDocument::default();
+        confirmed.token_saver.default = TokenSaverLevel::Off;
+        confirmed.appearance.language = "ko".to_string();
+        confirmed.followups.enabled = true;
+        confirmed.sessions.auto_retry = false;
+        confirmed.response_style.preset = "default".to_string();
+
+        sync.apply_snapshot(&mut current, confirmed.clone());
+        assert_eq!(current.token_saver.default, TokenSaverLevel::Off);
+
+        current.token_saver.default = TokenSaverLevel::Ultra;
+        assert!(!sync.apply_patch_dispatch(&mut current, false));
+        assert_eq!(sync.pending_patches, 0);
+        assert_eq!(current.token_saver.default, TokenSaverLevel::Off);
+
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        current.token_saver.default = TokenSaverLevel::Ultra;
+        current.appearance.language = "en".to_string();
+        current.followups.enabled = false;
+        current.sessions.auto_retry = true;
+        current.response_style.preset = "concise".to_string();
+
+        sync.apply_snapshot(&mut current, confirmed.clone());
+        assert_eq!(current.token_saver.default, TokenSaverLevel::Ultra);
+        assert_eq!(current.appearance.language, "en");
+        assert!(!current.followups.enabled);
+        assert!(current.sessions.auto_retry);
+        assert_eq!(current.response_style.preset, "concise");
+
+        assert!(sync.apply_settings_error(&mut current, true));
+        assert_eq!(current.token_saver.default, TokenSaverLevel::Off);
+        assert_eq!(current.appearance.language, "ko");
+        assert!(current.followups.enabled);
+        assert!(!current.sessions.auto_retry);
+        assert_eq!(current.response_style.preset, "default");
+
+        assert!(sync.apply_patch_dispatch(&mut current, true));
+        current.token_saver.default = TokenSaverLevel::Full;
+        sync.apply_settings_document(&mut current, confirmed.clone(), false);
+        assert_eq!(sync.pending_patches, 1);
+        assert_eq!(current.token_saver.default, TokenSaverLevel::Full);
+        assert!(!sync.apply_settings_error(&mut current, false));
+        assert_eq!(sync.pending_patches, 1);
+        assert_eq!(current.token_saver.default, TokenSaverLevel::Full);
+        let mut saved = confirmed;
+        saved.token_saver.default = TokenSaverLevel::Full;
+        sync.apply_settings_document(&mut current, saved, true);
+        assert_eq!(sync.pending_patches, 0);
+        assert_eq!(current.token_saver.default, TokenSaverLevel::Full);
     }
 }

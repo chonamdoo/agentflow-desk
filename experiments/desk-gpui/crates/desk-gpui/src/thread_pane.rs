@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, McpPreviewServer,
-    ResumableSessionEntry, SessionWorkItem, StartSessionRequest,
+    ResumableSessionEntry, SendMessageModelSelection, SessionWorkItem, StartSessionRequest,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Div, ElementId,
@@ -1496,6 +1496,10 @@ pub struct ThreadPane {
     on_decide_approval: Option<ApproveHandler>,
     on_send: SendMessageHandler,
     capture_start: Box<dyn Fn() -> StartSessionRequest>,
+    resolve_message_model_selection: Box<
+        dyn Fn(Option<&str>, &str, &ModelSelection, &[PickerProvider])
+            -> Option<SendMessageModelSelection>,
+    >,
     on_interrupt: InterruptHandler,
     on_stop_session: StopSessionHandler,
     on_open_new_session: ThreadContextActionHandler,
@@ -1510,7 +1514,9 @@ pub struct ThreadPane {
     working_final_elapsed_ms: Option<u64>,
     working_details_expanded: bool,
     working_stopped_by_user: bool,
+    working_last_user_item_id: Option<String>,
     working_last_prompt: Option<gpui::SharedString>,
+    working_last_attachments: Vec<ComposerAttachment>,
     working_progress: ThreadTurnProgressTracker,
     working_tick_gen: u64,
     working_tick_task: Option<gpui::Task<()>>,
@@ -1627,6 +1633,7 @@ impl ThreadPane {
             on_decide_approval: None,
             on_send,
             capture_start: Box::new(StartSessionRequest::default),
+            resolve_message_model_selection: Box::new(|_, _, _, _| None),
             on_interrupt,
             on_stop_session,
             on_open_new_session: Arc::new(|| {}),
@@ -1641,7 +1648,9 @@ impl ThreadPane {
             working_final_elapsed_ms: None,
             working_details_expanded: false,
             working_stopped_by_user: false,
+            working_last_user_item_id: None,
             working_last_prompt: None,
+            working_last_attachments: Vec::new(),
             working_progress: ThreadTurnProgressTracker::default(),
             working_tick_gen: 0,
             working_tick_task: None,
@@ -2281,6 +2290,25 @@ impl ThreadPane {
         self.capture_start = Box::new(capture);
     }
 
+    pub fn set_model_selection_resolver(
+        &mut self,
+        resolver: impl Fn(Option<&str>, &str, &ModelSelection, &[PickerProvider])
+            -> Option<SendMessageModelSelection>
+        + 'static,
+    ) {
+        self.resolve_message_model_selection = Box::new(resolver);
+    }
+
+    fn active_send_model_selection(&self, text: &str) -> Option<SendMessageModelSelection> {
+        let selection = self.model_picker.model_selection.as_ref()?;
+        (self.resolve_message_model_selection)(
+            self.session_id.as_deref(),
+            text,
+            selection,
+            &self.model_picker.picker_providers,
+        )
+    }
+
     pub fn send_connection(&self) -> Option<u64> {
         self.send_ready.then_some(self.outbox.generation)
     }
@@ -2660,7 +2688,9 @@ impl ThreadPane {
         self.working_final_elapsed_ms = None;
         self.working_details_expanded = false;
         self.working_stopped_by_user = false;
+        self.working_last_user_item_id = None;
         self.working_last_prompt = None;
+        self.working_last_attachments.clear();
         self.working_progress.reset();
         self.working_tick_gen = self.working_tick_gen.wrapping_add(1);
         self.working_tick_task = None;
@@ -2801,10 +2831,34 @@ impl ThreadPane {
         }
     }
 
+    pub fn sync_last_user_prompt(&mut self, latest: Option<(String, String)>) {
+        let Some((item_id, raw_text)) = latest else {
+            return;
+        };
+        if self.working_last_user_item_id.as_deref() == Some(item_id.as_str()) {
+            return;
+        }
+        let trimmed = raw_text.trim();
+        let echoes_local = self.working_last_user_item_id.is_none()
+            && self
+                .working_last_prompt
+                .as_ref()
+                .map(|s| s.as_ref())
+                .unwrap_or("")
+                .trim()
+                == trimmed;
+        self.working_last_user_item_id = Some(item_id);
+        if !echoes_local {
+            self.working_last_prompt = (!trimmed.is_empty()).then(|| gpui::SharedString::new(trimmed));
+            self.working_last_attachments.clear();
+        }
+    }
+
     fn retry_last_working_prompt(&mut self, cx: &mut Context<Self>) {
         if self.is_turn_active() || !self.can_send() {
             return;
         }
+        let attachments = self.working_last_attachments.clone();
         let prompt = self
             .working_last_prompt
             .clone()
@@ -2813,13 +2867,15 @@ impl ThreadPane {
                     .iter()
                     .rev()
                     .find(|item| item.role_kind == ThreadRoleKind::User)
-                    .map(|item| gpui::SharedString::new(item.body.trim()))
+                    .map(|item| item.body.trim())
                     .filter(|s| !s.is_empty())
-            });
-        let Some(text) = prompt else {
+                    .map(gpui::SharedString::new)
+            })
+            .unwrap_or_default();
+        if prompt.trim().is_empty() && attachments.is_empty() {
             return;
-        };
-        self.submit_content(text, Vec::new(), cx);
+        }
+        self.submit_content(prompt, attachments, cx);
     }
 
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2991,14 +3047,17 @@ impl ThreadPane {
         }
         self.displayed_session_id = Some(sid);
         self.items = items;
-        if let Some(last_user) = self
-            .items
-            .iter()
-            .rev()
-            .find(|it| it.role_kind == ThreadRoleKind::User)
+        if self.working_last_prompt.is_none()
+            && self.working_last_attachments.is_empty()
+            && self.working_last_user_item_id.is_none()
+            && let Some(last_user) = self
+                .items
+                .iter()
+                .rev()
+                .find(|it| it.role_kind == ThreadRoleKind::User)
         {
             let trimmed = last_user.body.trim();
-            if !trimmed.is_empty() && self.working_last_prompt.as_ref().is_none_or(|prompt| prompt.as_str() != trimmed) {
+            if !trimmed.is_empty() {
                 self.working_last_prompt = Some(gpui::SharedString::new(trimmed));
             }
         }
@@ -3235,7 +3294,16 @@ impl ThreadPane {
             return;
         }
         if can_interrupt_session(&self.session_status) || !self.can_send() { return; }
-        if let Some(intent) = self.outbox.capture_composer(&mut self.composer, &mut self.pending_attachments, &self.capture_start) {
+        let draft_text = self.composer.text().to_string();
+        let model_selection = (!self.new_task_draft)
+            .then(|| self.active_send_model_selection(&draft_text))
+            .flatten();
+        if let Some(intent) = self.outbox.capture_composer_with_model(
+            &mut self.composer,
+            &mut self.pending_attachments,
+            &self.capture_start,
+            model_selection,
+        ) {
             self.composer_scroll_y = px(0.0);
             self.dispatch_send(intent, cx);
         }
@@ -3243,8 +3311,12 @@ impl ThreadPane {
 
     fn submit_content(&mut self, text: impl Into<gpui::SharedString>, files: Vec<ComposerAttachment>, cx: &mut Context<Self>) {
         if !self.can_send() { return; }
+        let text = text.into();
         let start = self.new_task_draft.then(|| (self.capture_start)());
-        let content = Arc::new(SendContent { text: text.into(), files, start });
+        let model_selection = (!self.new_task_draft)
+            .then(|| self.active_send_model_selection(text.as_ref()))
+            .flatten();
+        let content = Arc::new(SendContent { text, files, start, model_selection });
         if let Some(intent) = self.outbox.capture(content) {
             self.dispatch_send(intent, cx);
         }
@@ -3253,7 +3325,7 @@ impl ThreadPane {
     pub(crate) fn retry_session_prompt(&mut self, connection: u64, session: &str, prompt: String, cx: &mut Context<Self>) -> bool {
         if self.send_connection() != Some(connection) { return false; }
         let Some(server) = self.send_server.clone() else { return false; };
-        let Some(intent) = self.outbox.capture_retry(server, session, prompt) else { return false; };
+        let Some(intent) = self.outbox.capture_retry(server, session, prompt, None) else { return false; };
         if self.outbox.active.as_ref() == Some(&intent.origin) {
             self.dispatch_send(intent, cx);
         } else {
@@ -3270,7 +3342,9 @@ impl ThreadPane {
         self.working_final_elapsed_ms = None;
         self.working_stopped_by_user = false;
         self.working_details_expanded = false;
+        self.working_last_user_item_id = None;
         self.working_last_prompt = (!intent.content.text.is_empty()).then(|| intent.content.text.clone());
+        self.working_last_attachments = intent.content.files.clone();
         self.working_progress.begin_turn();
         self.sync_working_timer(cx);
         self.snap_to_bottom();
@@ -3281,6 +3355,7 @@ impl ThreadPane {
     fn recover_send(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.sending() || !self.can_send() { return; }
         let Some(entry) = self.outbox.visible().find(|entry| entry.intent.id == id) else { return };
+        let retry_text = entry.intent.content.text.clone();
         match &entry.failure {
             Some(SendFailure::Unknown) => {
                 self.outbox.entries.remove(&id);
@@ -3302,14 +3377,28 @@ impl ThreadPane {
                                 entry.failure = Some(SendFailure::Files(errors.join(" · ")));
                                 cx.notify();
                             }
-                        } else if pane.can_send() && let Some(intent) = pane.outbox.retry(id, Some(files)) {
-                            pane.dispatch_send(intent, cx);
+                        } else if pane.can_send() {
+                            let next_model = pane.active_send_model_selection(retry_text.as_ref());
+                            if let Some(intent) = pane.outbox.retry_with_model(
+                                id,
+                                Some(files),
+                                next_model,
+                            ) {
+                                pane.dispatch_send(intent, cx);
+                            }
                         }
                     });
                 }).detach();
             }
             Some(_) => {
-                if let Some(intent) = self.outbox.retry(id, None) { self.dispatch_send(intent, cx); }
+                let next_model = self.active_send_model_selection(retry_text.as_ref());
+                if let Some(intent) = self.outbox.retry_with_model(
+                    id,
+                    None,
+                    next_model,
+                ) {
+                    self.dispatch_send(intent, cx);
+                }
             }
             None => (),
         }
@@ -9167,5 +9256,73 @@ mod tests {
         let all_closed = vec![make("c1", "verified_done"), make("c2", "dropped_by_user")];
         assert!(filter_displayed_work_items(&all_closed, false).is_empty());
         assert_eq!(filter_displayed_work_items(&all_closed, true).len(), 2);
+    }
+
+    #[test]
+    fn outbox_capture_and_retry_preserve_raw_prompt_attachments_and_clear_stale_model_selection() {
+        use crate::composer::ComposerAttachmentKind;
+        let mut outbox = SendOutbox::default();
+        outbox.generation = 1;
+        outbox.active = Some(Origin {
+            server: Arc::from("local"),
+            chat: Chat::Existing(Arc::from("sess-1")),
+        });
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "@UI 디자인 검토해줘");
+        let mut files = vec![ComposerAttachment {
+            path: PathBuf::from("/tmp/screen.png"),
+            name: "screen.png".to_string(),
+            size_bytes: 128,
+            kind: ComposerAttachmentKind::Image,
+            media_type: "image/png".to_string(),
+        }];
+        let initial_model = SendMessageModelSelection {
+            provider: Some("codex".to_string()),
+            model: "gpt-6-luna".to_string(),
+            effort: Some("low".to_string()),
+            account_id: "host:codex".to_string(),
+        };
+        let intent = outbox
+            .capture_composer_with_model(
+                &mut composer,
+                &mut files,
+                StartSessionRequest::default,
+                Some(initial_model),
+            )
+            .unwrap();
+        assert_eq!(intent.content.text.as_ref(), "@UI 디자인 검토해줘");
+        assert_eq!(intent.content.files.len(), 1);
+        assert_eq!(
+            intent.content.model_selection.as_ref().map(|m| m.model.as_str()),
+            Some("gpt-6-luna")
+        );
+
+        outbox.finish(intent.id, Some(SendFailure::Rejected("cli_error".to_string())));
+        let switched_model = SendMessageModelSelection {
+            provider: Some("claude".to_string()),
+            model: "claude-opus-5-5".to_string(),
+            effort: Some("medium".to_string()),
+            account_id: "host:claude".to_string(),
+        };
+        let retried = outbox
+            .retry_with_model(intent.id, None, Some(switched_model))
+            .unwrap();
+        assert_eq!(retried.content.text.as_ref(), "@UI 디자인 검토해줘");
+        assert_eq!(retried.content.files.len(), 1);
+        assert_eq!(retried.content.files[0].name, "screen.png");
+        assert_eq!(
+            retried.content.model_selection.as_ref().map(|m| (
+                m.provider.as_deref(),
+                m.model.as_str(),
+                m.effort.as_deref(),
+                m.account_id.as_str(),
+            )),
+            Some((Some("claude"), "claude-opus-5-5", Some("medium"), "host:claude"))
+        );
+
+        outbox.finish(retried.id, Some(SendFailure::Rejected("cli_error".to_string())));
+        let cleared_retry = outbox.retry_with_model(retried.id, None, None).unwrap();
+        assert!(cleared_retry.content.model_selection.is_none());
+        assert_eq!(cleared_retry.content.files.len(), 1);
     }
 }

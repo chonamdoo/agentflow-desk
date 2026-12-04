@@ -30,7 +30,7 @@ import { SessionResult } from "../workbench";
  * - `interrupted`: cut off (runner restart, crash); resumable.
  * - `completed` / `failed` / `stopped`: terminal.
  */
-export const SessionStatus = z.enum([
+const SessionStatusCore = z.enum([
   "created",
   "queued",
   "starting",
@@ -42,6 +42,12 @@ export const SessionStatus = z.enum([
   "failed",
   "stopped",
 ]);
+export const SessionStatus = Object.assign(
+  z
+    .union([SessionStatusCore, z.literal("archived")])
+    .transform((v): z.infer<typeof SessionStatusCore> => (v === "archived" ? "stopped" : v)),
+  { options: SessionStatusCore.options },
+);
 export type SessionStatus = z.infer<typeof SessionStatus>;
 
 /**

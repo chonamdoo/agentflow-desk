@@ -125,6 +125,7 @@ pub struct ThreadLoadedPayload {
     pub archived: bool,
     pub project_archived: bool,
     pub project_id: Option<String>,
+    pub last_user_prompt: Option<(String, String)>,
 }
 
 pub enum BackendMsg {
@@ -432,6 +433,7 @@ pub enum BackendMsg {
         provider: String,
         model: Option<String>,
         effort: Option<String>,
+        account_id: Option<String>,
         idle: bool,
     },
     SessionModelPatchFailed {
@@ -454,7 +456,10 @@ pub enum BackendMsg {
     CloseWorkflowModal,
     WorkflowSaved(Result<String, String>),
     WorkflowDryRunResult(Result<WorkflowDryRunResponse, String>),
-    WorkflowStepsLoaded(Result<WorkflowRunStepsResponse, String>),
+    WorkflowStepsLoaded {
+        select_in_ui: bool,
+        result: Result<WorkflowRunStepsResponse, String>,
+    },
     BotGenUiBlockChanged(String),
     BotChatDelta {
         bot_id: String,
@@ -480,6 +485,12 @@ pub enum BackendMsg {
         progress: Option<BotChatProgress>,
     },
     BotScopeChanged(String),
+    AutomationsChanged,
+    ConnectorsChanged,
+    WorkflowChanged {
+        bot_id: Option<String>,
+        run_id: Option<String>,
+    },
     BotMessagesLoaded {
         bot_id: String,
         requested_conversation_id: Option<String>,
@@ -645,7 +656,11 @@ pub enum BackendMsg {
         project_id: Option<String>,
         result: Result<AgentConfigSyncCliResponse, String>,
     },
-    SettingsDocumentLoaded(u64, Result<Box<SettingsDocument>, String>),
+    SettingsDocumentLoaded {
+        connection: u64,
+        from_patch: bool,
+        result: Result<Box<SettingsDocument>, String>,
+    },
     ProjectSettingsPatched(Result<ProjectPatchResult, String>),
     SecretsLoaded(Result<SecretsListResponse, String>),
     SecretActionDone(Result<String, String>),
@@ -725,7 +740,10 @@ impl BackendMsg {
             | Self::ProviderAccountActionResult(generation, ..)
             | Self::ProviderFailoverToast(generation, _)
             | Self::ProviderLimitReached(generation, _)
-            | Self::SettingsDocumentLoaded(generation, _)
+            | Self::SettingsDocumentLoaded {
+                connection: generation,
+                ..
+            }
             | Self::OpenAddAccountModal(generation)
             | Self::CloseAddAccountModal(generation)
             | Self::ServerReady { generation, .. }
@@ -1556,6 +1574,13 @@ impl BackendController {
                     };
                     let status = format!("{:?}", snap.session.status).to_lowercase();
                     let raw_item_count = snap.items.len();
+                    let last_user_prompt = snap.items.iter().rev().find_map(|rec| {
+                        let Item::UserMessage(u) = &rec.item else {
+                            return None;
+                        };
+                        let id = rec.item.id().unwrap_or("item").to_string();
+                        Some((id, sanitize_user_prompt(&u.input.text)))
+                    });
                     let views = build_thread_items(&snap);
                     let work_items = snap.work_items;
                     let seq = snap.seq;
@@ -1576,6 +1601,7 @@ impl BackendController {
                         archived,
                         project_archived,
                         project_id,
+                        last_user_prompt,
                     })
                 });
             let _ = tx
@@ -2028,6 +2054,7 @@ impl BackendController {
                     provider: updated.provider,
                     model: updated.model,
                     effort: updated.effort,
+                    account_id: updated.account_id,
                     idle: updated.status == SessionStatus::Idle,
                 })
                 .await;
@@ -2780,17 +2807,22 @@ impl BackendController {
                 .map(Box::new)
                 .map_err(|e| e.to_string());
             let _ = tx
-                .send(BackendMsg::SettingsDocumentLoaded(connection, res))
+                .send(BackendMsg::SettingsDocumentLoaded {
+                    connection,
+                    from_patch: false,
+                    result: res,
+                })
                 .await;
         });
     }
 
     pub fn patch_settings_document(&self, connection: u64, patch: serde_json::Value) {
         let Some((client, _, mut turn)) = self.ordered_settings_client(connection, None) else {
-            let _ = self.ui_tx.try_send(BackendMsg::SettingsDocumentLoaded(
+            let _ = self.ui_tx.try_send(BackendMsg::SettingsDocumentLoaded {
                 connection,
-                Err("Desk 서버에 연결되지 않았습니다.".to_string()),
-            ));
+                from_patch: true,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
         let tx = self.ui_tx.clone();
@@ -2813,7 +2845,11 @@ impl BackendController {
                 .await;
             }
             let _ = tx
-                .send(BackendMsg::SettingsDocumentLoaded(connection, res))
+                .send(BackendMsg::SettingsDocumentLoaded {
+                    connection,
+                    from_patch: true,
+                    result: res,
+                })
                 .await;
         });
     }
@@ -2937,6 +2973,17 @@ impl BackendController {
                 .await;
         });
         true
+    }
+
+    pub fn refresh_snapshot(&self) {
+        let Some(client) = self.current_desk_client() else {
+            return;
+        };
+        let rt_slot = self.realtime_slot.clone();
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+        });
     }
 
     pub fn refresh_af_state(&self) {
@@ -5134,7 +5181,12 @@ impl BackendController {
                 Ok(run) => {
                     let _ = fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
                     if let Ok(trace) = client.get_workflow_run_steps(&run.workflow_run_id).await {
-                        let _ = tx.send(BackendMsg::WorkflowStepsLoaded(Ok(trace))).await;
+                        let _ = tx
+                            .send(BackendMsg::WorkflowStepsLoaded {
+                                select_in_ui: true,
+                                result: Ok(trace),
+                            })
+                            .await;
                     }
                     Ok(())
                 }
@@ -5145,6 +5197,14 @@ impl BackendController {
     }
 
     pub fn inspect_workflow_run(&self, run_id: String) {
+        self.fetch_workflow_run_steps(run_id, true);
+    }
+
+    pub fn refresh_workflow_run_trace(&self, run_id: String) {
+        self.fetch_workflow_run_steps(run_id, false);
+    }
+
+    fn fetch_workflow_run_steps(&self, run_id: String, select_in_ui: bool) {
         let Some(client) = self.client_slot.lock().expect("client").clone() else {
             return;
         };
@@ -5154,7 +5214,12 @@ impl BackendController {
                 .get_workflow_run_steps(&run_id)
                 .await
                 .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::WorkflowStepsLoaded(res)).await;
+            let _ = tx
+                .send(BackendMsg::WorkflowStepsLoaded {
+                    select_in_ui,
+                    result: res,
+                })
+                .await;
         });
     }
 
@@ -5168,7 +5233,12 @@ impl BackendController {
             let res = match client.cancel_workflow_run(&run_id).await {
                 Ok(_) => {
                     if let Ok(trace) = client.get_workflow_run_steps(&run_id).await {
-                        let _ = tx.send(BackendMsg::WorkflowStepsLoaded(Ok(trace))).await;
+                        let _ = tx
+                            .send(BackendMsg::WorkflowStepsLoaded {
+                                select_in_ui: true,
+                                result: Ok(trace),
+                            })
+                            .await;
                     }
                     fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                 }
@@ -5201,7 +5271,12 @@ impl BackendController {
             {
                 Ok(_) => {
                     if let Ok(trace) = client.get_workflow_run_steps(&run_id).await {
-                        let _ = tx.send(BackendMsg::WorkflowStepsLoaded(Ok(trace))).await;
+                        let _ = tx
+                            .send(BackendMsg::WorkflowStepsLoaded {
+                                select_in_ui: true,
+                                result: Ok(trace),
+                            })
+                            .await;
                     }
                     fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                 }
@@ -7624,7 +7699,11 @@ pub fn map_realtime_notice_to_backend_msg(
             event_type,
             progress,
         } => {
-            if event_type.starts_with("bot.chat.") {
+            if event_type == "bot.chat.conversation_deleted" {
+                Some(BackendMsg::BotsListChanged {
+                    bot_id: Some(bot_id),
+                })
+            } else if event_type.starts_with("bot.chat.") {
                 Some(BackendMsg::BotChatChanged {
                     bot_id,
                     conversation_id,
@@ -7660,6 +7739,11 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::BotsUpdated { bot_id, .. } => Some(BackendMsg::BotsListChanged { bot_id }),
         RealtimeNotice::BotApprovalsUpdated { bot_id, .. } => {
             Some(BackendMsg::BotApprovalsChanged { bot_id })
+        }
+        RealtimeNotice::AutomationsUpdated { .. } => Some(BackendMsg::AutomationsChanged),
+        RealtimeNotice::ConnectorsUpdated { .. } => Some(BackendMsg::ConnectorsChanged),
+        RealtimeNotice::WorkflowUpdated { bot_id, run_id, .. } => {
+            Some(BackendMsg::WorkflowChanged { bot_id, run_id })
         }
         RealtimeNotice::RoomMessage {
             room_id,
@@ -9547,7 +9631,14 @@ mod tests {
                 let get = settings_http(&listener, "GET /api/settings").await.0;
                 stop(2).await;
                 settings_reply(get, "503 Unavailable", "{}").await;
-                assert!(matches!(rx.recv().await.unwrap(), BackendMsg::SettingsDocumentLoaded(c, Err(_)) if c == connection));
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::SettingsDocumentLoaded {
+                        connection: c,
+                        from_patch: false,
+                        result: Err(_)
+                    } if c == connection
+                ));
                 stop(3).await;
                 let patch_body = serde_json::json!({"automations":{"enabled":true}});
                 backend.patch_settings_document(connection, patch_body.clone());
@@ -9561,7 +9652,14 @@ mod tests {
                 let BackendMsg::ConnectionSnapshotUpdated(c, state) = rx.recv().await.unwrap() else { panic!("missing snapshot") };
                 assert_eq!(c, connection);
                 assert_eq!(state.last_seq, 7);
-                assert!(matches!(rx.recv().await.unwrap(), BackendMsg::SettingsDocumentLoaded(c, Ok(doc)) if c == connection && doc.automations.enabled));
+                assert!(matches!(
+                    rx.recv().await.unwrap(),
+                    BackendMsg::SettingsDocumentLoaded {
+                        connection: c,
+                        from_patch: true,
+                        result: Ok(doc)
+                    } if c == connection && doc.automations.enabled
+                ));
                 settings_reply(discovery, "200 OK", r#"{"ok":true,"killSwitch":false,"revision":0}"#).await;
                 let BackendMsg::KillSwitchUpdated { request, response } = rx.recv().await.unwrap() else { panic!("missing discovery") };
                 assert_eq!(request, read);
@@ -9653,6 +9751,7 @@ mod tests {
             provider: "claude".to_string(),
             model: None,
             effort: None,
+            account_id: None,
             autonomy: None,
             status: SessionStatus::Idle,
             cwd: "/tmp/repo".to_string(),

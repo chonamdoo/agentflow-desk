@@ -484,7 +484,62 @@ export const ProviderFailoverPayload = z.object({
 });
 export type ProviderFailoverPayload = z.infer<typeof ProviderFailoverPayload>;
 
-export const EventEnvelope = z.discriminatedUnion("type", [
+function normalizeLegacyEventEnvelope(raw: unknown): unknown {
+  if (typeof raw !== "object" || raw === null) return raw;
+  const env = raw as Record<string, unknown>;
+  const payload = env.payload;
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return raw;
+  const body = payload as Record<string, unknown>;
+
+  if (env.type === "bot.created") {
+    return {
+      ...env,
+      type: "bot.updated",
+      payload: { ...body, action: body.action ?? "created" },
+    };
+  }
+
+  if (env.type === "bots.estop.updated") {
+    const { estop, active, ...rest } = body;
+    return {
+      ...env,
+      type: "bot.estop_changed",
+      payload: {
+        ...rest,
+        active: active !== undefined ? active : estop,
+      },
+    };
+  }
+
+  if (
+    env.type === "bot.approval.approved" ||
+    env.type === "bot.approval.denied" ||
+    env.type === "bot.approval.consumed"
+  ) {
+    const status =
+      env.type === "bot.approval.approved"
+        ? "approved"
+        : env.type === "bot.approval.denied"
+          ? "denied"
+          : "consumed";
+    const { actionId: _actionId, callId: _callId, approvedBy, deniedBy, resolvedBy, ...rest } =
+      body;
+    const actor = resolvedBy ?? approvedBy ?? deniedBy;
+    return {
+      ...env,
+      type: "bot.approval_resolved",
+      payload: {
+        ...rest,
+        status: rest.status ?? status,
+        ...(actor !== undefined ? { resolvedBy: actor } : {}),
+      },
+    };
+  }
+
+  return raw;
+}
+
+const EventEnvelopeUnion = z.discriminatedUnion("type", [
   // Agent events, from runners.
   agentEvent("session.updated", SessionUpdatedEvent),
   agentEvent("thread.started", ThreadStartedEvent),
@@ -629,6 +684,7 @@ export const EventEnvelope = z.discriminatedUnion("type", [
   globalEvent("qa.result", QaResultEvent),
   globalEvent("provider.failover", ProviderFailoverPayload),
 ]);
+export const EventEnvelope = z.preprocess(normalizeLegacyEventEnvelope, EventEnvelopeUnion);
 export type EventEnvelope = z.infer<typeof EventEnvelope>;
 export type EventType = EventEnvelope["type"];
 /** Narrow an envelope by type: `EventOf<"session.created">`. */

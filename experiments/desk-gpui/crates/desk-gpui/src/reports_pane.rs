@@ -566,6 +566,12 @@ impl ReportsPane {
             self.selected_project_id = None;
             self.project_usage = None;
         }
+        if let Some(sid) = self.selected_session_id.as_deref()
+            && !self.sessions.iter().any(|s| s.id == sid)
+        {
+            self.selected_session_id = None;
+            self.session_usage = None;
+        }
         if self.selected_session_id.is_none()
             && let Some(first) = self.sessions.first()
         {

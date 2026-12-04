@@ -770,6 +770,7 @@ pub enum BotChatOrigin {
 #[derive(Clone)]
 struct BotTurnModelOverride {
     selection: Option<ChatTurnModel>,
+    subscription_only: bool,
     effort: Option<String>,
     readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
 }
@@ -778,6 +779,7 @@ impl Default for BotTurnModelOverride {
     fn default() -> Self {
         Self {
             selection: None,
+            subscription_only: true,
             effort: None,
             readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(
             ),
@@ -787,6 +789,7 @@ impl Default for BotTurnModelOverride {
 
 pub struct BotChatTurn {
     pub(crate) model_selection: Option<ChatTurnModel>,
+    pub(crate) subscription_only: bool,
     pub(crate) effort_override: Option<String>,
     pub(crate) attachment_context: Option<String>,
     direct_cwd: Option<PathBuf>,
@@ -838,6 +841,7 @@ impl BotChatTurn {
     fn clone_for_subagent(&self) -> Self {
         Self {
             model_selection: self.model_selection.clone(),
+            subscription_only: self.subscription_only,
             effort_override: self.effort_override.clone(),
             attachment_context: self.attachment_context.clone(),
             direct_cwd: self.direct_cwd.clone(),
@@ -936,6 +940,7 @@ pub fn prepare_bot_chat_turn_with_registry(
     };
     let turn = BotChatTurn {
         model_selection: None,
+        subscription_only: true,
         effort_override: None,
         attachment_context: None,
         direct_cwd,
@@ -2038,8 +2043,9 @@ impl BotCliTurn {
         let selection = model_override.selection;
         let effort_override = model_override.effort;
         let readonly_mcp_budget = model_override.readonly_mcp_budget;
-        let explicit_subscription = selection.is_some();
-        let (provider, model, account_id, effort, instructions, skill_events) =
+        let has_explicit_selection = selection.is_some();
+        let explicit_subscription = has_explicit_selection && model_override.subscription_only;
+        let (provider, raw_model, account_id, effort, instructions, skill_events) =
             run_db(&runtime.db, move |db| {
                 let (provider, model, account_id, effort) = match selection {
                     Some(selected) => (
@@ -2067,6 +2073,18 @@ impl BotCliTurn {
             })
             .await
             .map_err(bot_db_error)?;
+        let model = if has_explicit_selection {
+            raw_model
+        } else {
+            let cache = runtime.state.model_discovery();
+            crate::model_discovery::sanitize_stale_pinned_model(
+                cache.as_deref(),
+                &runtime.data_dir,
+                &provider,
+                account_id.as_deref(),
+                raw_model,
+            )
+        };
         let usage_attribution = BotUsageAttribution::from_origin(&bot_id, origin);
         Self::resolve_with_spec(
             runtime,
@@ -2117,6 +2135,7 @@ impl BotCliTurn {
             &turn.origin,
             BotTurnModelOverride {
                 selection: turn.model_selection.clone(),
+                subscription_only: turn.subscription_only,
                 effort: turn.effort_override.clone(),
                 readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
             },
@@ -2138,6 +2157,7 @@ impl BotCliTurn {
             &turn.origin,
             BotTurnModelOverride {
                 selection: turn.model_selection.clone(),
+                subscription_only: turn.subscription_only,
                 effort: turn.effort_override.clone(),
                 readonly_mcp_budget: turn.readonly_mcp_budget.clone(),
             },
@@ -2211,6 +2231,30 @@ impl BotCliTurn {
         subagent_roster: Option<&[ResolvedSubagentSlot]>,
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<BotPassOutput, (CliTurnError, TurnExecutionEvidence)> {
+        self.run_pass_output_with_evidence_and_overrides(
+            cancel_ctx,
+            pass,
+            tool_profile,
+            subagent_roster,
+            None,
+            None,
+            on_progress,
+        )
+        .await
+    }
+
+    async fn run_pass_output_with_evidence_and_overrides(
+        &self,
+        cancel_ctx: BotPassCancel<'_>,
+        pass: BotPassParams<'_>,
+        tool_profile: ToolProfile,
+        subagent_roster: Option<&[ResolvedSubagentSlot]>,
+        model_override: Option<Option<&str>>,
+        context_override: Option<&str>,
+        on_progress: impl FnMut(CliProgressSignal),
+    ) -> Result<BotPassOutput, (CliTurnError, TurnExecutionEvidence)> {
+        let effective_model = model_override.unwrap_or(self.model.as_deref());
+        let effective_context = context_override.or(self.context.as_deref());
         let mut cancel_rx = cancel_ctx.cancel;
         let resume_requested = pass
             .resume_token
@@ -2289,10 +2333,10 @@ impl BotCliTurn {
                     .launch(&TurnRequest {
                         prompt: &effective_prompt,
                         resume_token: pass.resume_token,
-                        model: self.model.as_deref(),
+                        model: effective_model,
                         effort: self.effort.as_deref(),
                         instructions: pass.instructions,
-                        handoff_context: self.context.as_deref(),
+                        handoff_context: effective_context,
                         permission: ResolvedPermission::for_bot(tool_profile),
                         isolation: IsolationScope::Bot,
                         account_env: &account_env,
@@ -2307,9 +2351,9 @@ impl BotCliTurn {
                     legacy,
                     &effective_prompt,
                     None,
-                    self.model.as_deref(),
+                    effective_model,
                     pass.instructions.as_deref(),
-                    self.context.as_deref(),
+                    effective_context,
                     tool_profile,
                 );
                 spawn.env.extend(account_env.env);
@@ -3903,7 +3947,7 @@ async fn run_pass_with_failover_and_evidence(
         )
         .await;
 
-    let (first_err, first_evidence) = match first_attempt {
+    let (mut first_err, mut first_evidence) = match first_attempt {
         Ok(output) => {
             return Ok(PassOutputWithFailover {
                 text: output.text,
@@ -3919,6 +3963,63 @@ async fn run_pass_with_failover_and_evidence(
         }
         Err(pair) => pair,
     };
+
+    let has_pinned_model = primary_cli
+        .model
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"));
+    let zero_side_effects =
+        first_evidence.tool_use_count == 0 && first_evidence.output_text_bytes == 0;
+    if first_err.code == "unsupported_model" && has_pinned_model && zero_side_effects {
+        let retry_context = if primary_cli.context.is_some() {
+            primary_cli.context.clone()
+        } else if req.resume_token.is_some() {
+            load_turn_context(runtime, turn).await.ok().flatten()
+        } else {
+            None
+        };
+        let retry_turn_id = format!("{}:default-model", req.turn_id);
+        let retry_attempt = primary_cli
+            .run_pass_output_with_evidence_and_overrides(
+                BotPassCancel::for_turn(runtime, turn, cancel.as_deref_mut()),
+                BotPassParams {
+                    thread_id: req.thread_id,
+                    turn_id: &retry_turn_id,
+                    prompt: req.prompt,
+                    resume_token: None,
+                    instructions: req.instructions,
+                    heartbeat_interval,
+                },
+                req.tool_profile,
+                req.subagent_roster,
+                Some(None),
+                retry_context.as_deref(),
+                |signal| {
+                    emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
+                },
+            )
+            .await;
+        match retry_attempt {
+            Ok(output) => {
+                return Ok(PassOutputWithFailover {
+                    text: output.text,
+                    resume_token: output.resume_token,
+                    cli_events: output.tool_events,
+                    routing_call: output.routing_call,
+                    used_provider: primary_cli.provider.clone(),
+                    used_model: None,
+                    used_account_id: primary_cli.account_id.clone(),
+                    failover_event: None,
+                    failover_cli: None,
+                });
+            }
+            Err((retry_err, retry_evidence)) => {
+                first_err = retry_err;
+                first_evidence = retry_evidence;
+            }
+        }
+    }
 
     if !pool.failover_on_limit || !is_rate_limit_turn_error(&first_err) {
         return Err((first_err, first_evidence));
@@ -6123,6 +6224,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
         let turn = BotChatTurn {
             model_selection: None,
+            subscription_only: true,
             effort_override: None,
             attachment_context: None,
             direct_cwd: None,

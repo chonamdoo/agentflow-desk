@@ -109,6 +109,7 @@ fn sample_session_meta(provider: &str, model: Option<&str>, effort: Option<&str>
         provider: provider.to_string(),
         model: model.map(str::to_string),
         effort: effort.map(str::to_string),
+        account_id: None,
         project_id: Some("proj-a".to_string()),
         cwd: "/tmp/proj-a".to_string(),
         branch: Some("main".to_string()),
@@ -250,6 +251,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
             provider: "codex",
             model: Some("gpt-5.4".to_string()),
             effort: Some("high".to_string()),
+            account_id: Some("sub-codex-1".to_string()),
         },
     );
     assert!(!stale_matched);
@@ -285,6 +287,7 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
             provider: "codex",
             model: Some("gpt-5.4".to_string()),
             effort: Some("high".to_string()),
+            account_id: Some("sub-codex-1".to_string()),
         },
     );
     assert!(confirmed);
@@ -292,6 +295,10 @@ fn switching_active_session_provider_survives_snapshot_race_and_reverts_cleanly_
     assert_eq!(sessions_meta["sess-1"].provider, "codex");
     assert_eq!(sessions_meta["sess-1"].model.as_deref(), Some("gpt-5.4"));
     assert_eq!(sessions_meta["sess-1"].effort.as_deref(), Some("high"));
+    assert_eq!(
+        sessions_meta["sess-1"].account_id.as_deref(),
+        Some("sub-codex-1")
+    );
     assert_eq!(session_providers.get("sess-1").map(String::as_str), Some("codex"));
 }
 

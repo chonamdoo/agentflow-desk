@@ -1,10 +1,11 @@
 import {
   type AgentConfigFile,
   type AgentConfigKind,
+  type AgentConfigListResponse,
   AgentConfigProvider,
   isUnifiedInstructionsFile,
 } from "@codeden/contracts";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { FilePlus2, FileText, FolderOpen, Plus } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { EmptyState, ProviderMark } from "@/components/common/bits";
@@ -71,6 +72,7 @@ export function ConfigFilesView({
   onFilesChanged?: () => void;
 }) {
   const files = useAgentConfigFiles(projectId);
+  const queryClient = useQueryClient();
   const { t } = useI18n();
   const changed = () => {
     void files.refetch();
@@ -84,6 +86,16 @@ export function ConfigFilesView({
   const open = (key: string) => {
     setSelectedKey(key);
     setFileOpen(true);
+  };
+  const deleted = (deletedFile: AgentConfigFile) => {
+    const targetKey = fileKey(deletedFile);
+    queryClient.setQueryData<AgentConfigListResponse>(
+      ["agent-config-files", projectId],
+      (prev) =>
+        prev ? { ...prev, files: prev.files.filter((f) => fileKey(f) !== targetKey) } : prev,
+    );
+    setSelectedKey(null);
+    setFileOpen(false);
   };
   const list = (files.data?.files ?? [])
     .filter((f) => kinds.includes(f.kind) || (kinds.includes("memory") && isUnifiedInstructionsFile(f)))
@@ -184,6 +196,7 @@ export function ConfigFilesView({
           file={current}
           placeholder={placeholder}
           onChanged={changed}
+          onDeleted={deleted}
           hidden={!showFile}
           onBack={phone ? () => setFileOpen(false) : undefined}
         />

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use desk_protocol::StartSessionRequest;
+use desk_protocol::{SendMessageModelSelection, StartSessionRequest};
 
 use crate::composer::{ComposerAttachment, ComposerBuffer};
 
@@ -22,6 +22,7 @@ pub struct SendContent {
     pub text: gpui::SharedString,
     pub files: Vec<ComposerAttachment>,
     pub start: Option<StartSessionRequest>,
+    pub model_selection: Option<SendMessageModelSelection>,
 }
 
 #[derive(Debug)]
@@ -78,7 +79,23 @@ impl SendOutbox {
         self.visible().any(|entry| entry.failure.is_none())
     }
 
-    pub fn capture_composer(&mut self, composer: &mut ComposerBuffer, files: &mut Vec<ComposerAttachment>, start: impl FnOnce() -> StartSessionRequest) -> Option<Arc<SendIntent>> {
+    #[cfg(test)]
+    pub fn capture_composer(
+        &mut self,
+        composer: &mut ComposerBuffer,
+        files: &mut Vec<ComposerAttachment>,
+        start: impl FnOnce() -> StartSessionRequest,
+    ) -> Option<Arc<SendIntent>> {
+        self.capture_composer_with_model(composer, files, start, None)
+    }
+
+    pub fn capture_composer_with_model(
+        &mut self,
+        composer: &mut ComposerBuffer,
+        files: &mut Vec<ComposerAttachment>,
+        start: impl FnOnce() -> StartSessionRequest,
+        model_selection: Option<SendMessageModelSelection>,
+    ) -> Option<Arc<SendIntent>> {
         if self.sending() { return None; }
         let origin = self.active.as_ref()?;
         let text = match composer.take_for_send() {
@@ -86,8 +103,10 @@ impl SendOutbox {
             None if files.is_empty() => return None,
             None => { composer.clear(); gpui::SharedString::default() }
         };
-        let start = matches!(origin.chat, Chat::New(_)).then(start);
-        let content = Arc::new(SendContent { text, files: std::mem::take(files), start });
+        let is_new = matches!(origin.chat, Chat::New(_));
+        let start = is_new.then(start);
+        let model_selection = (!is_new).then_some(model_selection).flatten();
+        let content = Arc::new(SendContent { text, files: std::mem::take(files), start, model_selection });
         Some(self.enqueue(origin.clone(), content))
     }
 
@@ -102,12 +121,18 @@ impl SendOutbox {
         Some(self.enqueue(origin, content))
     }
 
-    pub(super) fn capture_retry(&mut self, server: Arc<str>, session: &str, prompt: String) -> Option<Arc<SendIntent>> {
+    pub(super) fn capture_retry(
+        &mut self,
+        server: Arc<str>,
+        session: &str,
+        prompt: String,
+        model_selection: Option<SendMessageModelSelection>,
+    ) -> Option<Arc<SendIntent>> {
         let origin = Origin { server, chat: Chat::Existing(Arc::from(session)) };
         if prompt.trim().is_empty() || self.entries.values().any(|entry| entry.intent.origin == origin && entry.failure.is_none()) {
             return None;
         }
-        Some(self.enqueue(origin, Arc::new(SendContent { text: prompt.into(), files: Vec::new(), start: None })))
+        Some(self.enqueue(origin, Arc::new(SendContent { text: prompt.into(), files: Vec::new(), start: None, model_selection })))
     }
 
     fn enqueue(&mut self, origin: Origin, content: Arc<SendContent>) -> Arc<SendIntent> {
@@ -131,7 +156,17 @@ impl SendOutbox {
         (self.active.as_ref() == Some(&intent.origin) && self.generation == intent.generation).then_some(intent)
     }
 
+    #[cfg(test)]
     pub fn retry(&mut self, id: u64, files: Option<Vec<ComposerAttachment>>) -> Option<Arc<SendIntent>> {
+        self.retry_with_model(id, files, None)
+    }
+
+    pub fn retry_with_model(
+        &mut self,
+        id: u64,
+        files: Option<Vec<ComposerAttachment>>,
+        model_selection: Option<SendMessageModelSelection>,
+    ) -> Option<Arc<SendIntent>> {
         let entry = self.entries.get(&id)?;
         if self.active.as_ref() != Some(&entry.intent.origin) || self.sending() { return None; }
         match (&entry.failure, &files) {
@@ -139,12 +174,23 @@ impl SendOutbox {
             (Some(SendFailure::ConnectionChanged | SendFailure::Rejected(_)), None) => (),
             _ => return None,
         }
+        let is_new = matches!(entry.intent.origin.chat, Chat::New(_));
         let mut content = self.entries.remove(&id)?.intent.content.clone();
-        if let Some(files) = files {
+        if files.is_some() || !is_new {
             let old = Arc::try_unwrap(content).unwrap_or_else(|old| SendContent {
-                text: old.text.clone(), files: Vec::new(), start: old.start.clone(),
+                text: old.text.clone(),
+                files: old.files.clone(),
+                start: old.start.clone(),
+                model_selection: old.model_selection.clone(),
             });
-            content = Arc::new(SendContent { files, ..old });
+            let next_files = files.unwrap_or(old.files);
+            let next_model = if is_new { None } else { model_selection };
+            content = Arc::new(SendContent {
+                text: old.text,
+                files: next_files,
+                start: old.start,
+                model_selection: next_model,
+            });
         }
         self.capture(content)
     }

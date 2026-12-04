@@ -1,5 +1,5 @@
-import type { Session } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import type { Session, Snapshot } from "@codeden/contracts";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Archive } from "lucide-react";
 import { useState } from "react";
@@ -15,7 +15,8 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { useClient } from "@/lib/api";
-import { useProjectArchived, useSnapshotData } from "@/lib/queries";
+import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
+import { withArchivedSession } from "@/lib/snapshot-reducer";
 
 type RoleSession = Session & { role: "orchestrator" | "pm" };
 
@@ -57,6 +58,7 @@ function useOpenRoleChat() {
  */
 export function useStartFresh(session: Session, running: boolean) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const navigate = useNavigate();
   const openRoleChat = useOpenRoleChat();
   const [confirming, setConfirming] = useState(false);
@@ -77,7 +79,33 @@ export function useStartFresh(session: Session, running: boolean) {
         session.projectId,
         session.id,
       ),
-    onSuccess: ({ archivedSessionId }) => {
+    onSuccess: ({ session: freshSession, archivedSessionId }) => {
+      const archivedId = archivedSessionId ?? session.id;
+      const archivedAt = new Date().toISOString();
+      queryClient.setQueryData<Snapshot>(snapshotKey, (s) => {
+        if (!s) return s;
+        const archivedSnap = withArchivedSession(s, archivedId, { archivedAt });
+        const sessions = archivedSnap.sessions.some((item) => item.id === freshSession.id)
+          ? archivedSnap.sessions
+          : [...archivedSnap.sessions, freshSession];
+        const roleSessions =
+          session.role === "pm" && session.projectId
+            ? {
+                orchestrator: archivedSnap.roleSessions?.orchestrator ?? null,
+                pms: {
+                  ...(archivedSnap.roleSessions?.pms ?? {}),
+                  [session.projectId]: freshSession.id,
+                },
+              }
+            : session.role === "orchestrator"
+              ? {
+                  orchestrator: freshSession.id,
+                  pms: archivedSnap.roleSessions?.pms ?? {},
+                }
+              : archivedSnap.roleSessions;
+        return { ...archivedSnap, sessions, roleSessions };
+      });
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
       setConfirming(false);
       void openRoleChat(session);
       toast.success(`Started a fresh ${roleName(session)} conversation`, {
@@ -85,7 +113,7 @@ export function useStartFresh(session: Session, running: boolean) {
         action: {
           label: "Open earlier",
           onClick: () =>
-            void navigate({ to: "/sessions/$sessionId", params: { sessionId: archivedSessionId } }),
+            void navigate({ to: "/sessions/$sessionId", params: { sessionId: archivedId } }),
         },
       });
     },
