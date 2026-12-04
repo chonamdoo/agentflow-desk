@@ -33,6 +33,7 @@ import com.agentflow.mobile.ui.screens.formatTokenCount
 import com.agentflow.mobile.ui.screens.formatUsd
 import com.agentflow.mobile.viewmodel.HealthStudioTab
 import com.agentflow.mobile.viewmodel.HealthStudioViewModel
+import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -250,7 +251,7 @@ class HealthStudioViewModelTest {
         vm.updateBaselineRef("HEAD~1")
         vm.updateTargetRef("main")
         vm.updateSurface(ReproSurface.ANDROID)
-        vm.updateIncidentSummary("건강 화면 로드 실패")
+        vm.updateIncidentSummary("상태 화면 로드 실패")
         vm.updateErrorLog("HTTP 503")
         vm.submitReproPlan()
         runCurrent()
@@ -434,5 +435,43 @@ class HealthStudioViewModelTest {
             listOf("봇·스킬 상태", "문제 재현", "스킬 자동 개선"),
             HealthStudioTab.entries.map { it.labelKo },
         )
+    }
+
+    @Test
+    fun androidScreenSourcesContainZeroForbiddenLiteralTranslations() {
+        val candidates = listOf(
+            File("src/main/kotlin/com/agentflow/mobile/ui/screens"),
+            File("app/src/main/kotlin/com/agentflow/mobile/ui/screens"),
+            File("mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/screens"),
+        )
+        val screensDir = candidates.firstOrNull { it.isDirectory }
+        assertNotNull("Android screens directory must exist", screensDir)
+
+        val targetFiles = listOf(
+            "HealthStudioScreen.kt",
+            "SettingsScreens.kt",
+            "ThreadsScreens.kt",
+        )
+        val forbiddenTerms = listOf(
+            listOf("건강", "스튜디오").joinToString(" "),
+            "온콜 자동 재현",
+            "유계 힐클라이밍",
+            "단조 향상",
+            "릴리스 핀",
+            "봉인된 벤치마크",
+            "하드 캡",
+        )
+
+        for (fileName in targetFiles) {
+            val file = File(screensDir!!, fileName)
+            assertTrue("Expected screen source file to exist: ${file.path}", file.isFile)
+            val content = file.readText()
+            for (term in forbiddenTerms) {
+                assertFalse(
+                    "$fileName must not contain forbidden literal translation '$term'",
+                    content.contains(term),
+                )
+            }
+        }
     }
 }

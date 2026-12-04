@@ -20,7 +20,9 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
     primary_action_style, radius, status_pill, type_scale,
 };
-use crate::ui_components::render_centered_block_scroll_viewport;
+use crate::ui_components::{
+    ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AutomationsTab {
@@ -270,6 +272,7 @@ pub struct AutomationsPane {
     field_caret_x: [Option<Pixels>; 5],
     main_scroll: ScrollHandle,
     callbacks: AutomationsPaneCallbacks,
+    pub(crate) layout_probe: Option<ChildLayoutProbe>,
 }
 
 impl AutomationsPane {
@@ -314,7 +317,12 @@ impl AutomationsPane {
             field_caret_x: [None, None, None, None, None],
             main_scroll: ScrollHandle::new(),
             callbacks,
+            layout_probe: None,
         }
+    }
+
+    fn probe_children(&self, tag: &'static str, el: gpui::Div) -> gpui::Div {
+        probe_div_children(self.layout_probe.as_ref(), tag, el)
     }
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -1018,109 +1026,114 @@ impl AutomationsPane {
 
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
 
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(16.0))
-            .py(px(10.0))
-            .bg(rgb(palette.surface_card))
-            .border_b_1()
-            .border_color(rgba(palette.border_subtle))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .min_w(px(180.0))
-                    .max_w_full()
-                    .flex_1()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(type_scale::BODY))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .whitespace_nowrap()
-                            .child("자동화 관리"),
-                    )
-                    .child(tabs),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("auto-back-schedule-btn")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg2))
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| on_schedule())
-                            .child("← 스케줄 달력"),
-                    )
-                    .child(
-                        div()
-                            .id("auto-refresh-btn")
-                            .px(px(9.0))
-                            .py(px(5.0))
-                            .rounded(px(radius::MD))
-                            .bg(rgb(palette.s2))
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg2))
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
-                            .child(icon_svg(
-                                IconName::Refresh,
-                                12.0,
-                                Hsla::from(rgb(palette.fg2)),
-                            ))
-                            .child("새로고침"),
-                    )
-                    .child(
-                        div()
-                            .id("auto-new-btn")
-                            .px(px(11.0))
-                            .py(px(5.0))
-                            .rounded(px(radius::MD))
-                            .bg(cta_bg)
-                            .text_color(cta_fg)
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .whitespace_nowrap()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_tab = AutomationsTab::List;
-                                this.open_create_editor(cx);
-                            }))
-                            .child("+ 새 자동화"),
-                    ),
-            )
+        self.probe_children(
+            "auto-top-bar",
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .py(px(10.0))
+                .bg(rgb(palette.surface_card))
+                .border_b_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(self.probe_children(
+                    "auto-top-left",
+                    div()
+                        .min_w(px(180.0))
+                        .max_w_full()
+                        .flex_1()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(type_scale::BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .whitespace_nowrap()
+                                .child("자동화 관리"),
+                        )
+                        .child(self.probe_children("auto-tabs", tabs)),
+                ))
+                .child(self.probe_children(
+                    "auto-top-actions",
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("auto-back-schedule-btn")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| on_schedule())
+                                .child("← 스케줄 달력"),
+                        )
+                        .child(
+                            div()
+                                .id("auto-refresh-btn")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::MD))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.fg2))
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                                .child(icon_svg(
+                                    IconName::Refresh,
+                                    12.0,
+                                    Hsla::from(rgb(palette.fg2)),
+                                ))
+                                .child("새로고침"),
+                        )
+                        .child(
+                            div()
+                                .id("auto-new-btn")
+                                .px(px(11.0))
+                                .py(px(5.0))
+                                .rounded(px(radius::MD))
+                                .bg(cta_bg)
+                                .text_color(cta_fg)
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_tab = AutomationsTab::List;
+                                    this.open_create_editor(cx);
+                                }))
+                                .child("+ 새 자동화"),
+                        ),
+                )),
+        )
     }
 
     fn render_project_settings_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
@@ -1430,6 +1443,7 @@ impl AutomationsPane {
             filter_row = filter_row.child(
                 div()
                     .id(("auto-trig-filter", ix))
+                    .flex_shrink_0()
                     .px(px(10.0))
                     .py(px(4.0))
                     .rounded(px(radius::PILL))
@@ -1455,7 +1469,7 @@ impl AutomationsPane {
                     .child(f.label_ko()),
             );
         }
-        col = col.child(filter_row);
+        col = col.child(self.probe_children("auto-trig-filters", filter_row));
 
         let visible: Vec<&AutomationRecord> = self
             .automations
@@ -1694,6 +1708,7 @@ impl AutomationsPane {
             filter_row = filter_row.child(
                 div()
                     .id(("auto-run-filter", ix))
+                    .flex_shrink_0()
                     .px(px(10.0))
                     .py(px(4.0))
                     .rounded(px(radius::PILL))
@@ -1725,7 +1740,7 @@ impl AutomationsPane {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(filter_row);
+            .child(self.probe_children("auto-run-filters", filter_row));
 
         let visible: Vec<&AutomationRunRecord> = self
             .runs

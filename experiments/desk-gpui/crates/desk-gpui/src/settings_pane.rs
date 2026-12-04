@@ -4288,7 +4288,8 @@ impl SettingsPane {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(
+            .child(self.probe_children(
+                "settings-header",
                 div()
                     .w_full()
                     .flex()
@@ -4313,10 +4314,10 @@ impl SettingsPane {
                                     .child("환경 및 상세 설정"),
                             ),
                     ),
-            )
-            .child(tabs_bar)
+            ))
+            .child(self.probe_children("settings-tabs", tabs_bar))
             .when_some(notice_banner, |d, b| d.child(b))
-            .child(body)
+            .child(self.probe_children("settings-body", body))
     }
 }
 

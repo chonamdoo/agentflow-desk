@@ -620,6 +620,36 @@ pub fn format_cli_sync_banner(
     }
 }
 
+fn is_primary_file_selection(
+    sel_root: &str,
+    sel_path: &str,
+    files: &[AgentConfigFileDescriptor],
+) -> bool {
+    let sel_desc = files
+        .iter()
+        .find(|f| f.root == sel_root && f.path == sel_path);
+    sel_desc.is_some_and(AgentConfigFileDescriptor::is_primary)
+        || sel_root.eq_ignore_ascii_case("agentflow")
+        || sel_path.eq_ignore_ascii_case("INSTRUCTIONS.md")
+}
+
+fn is_legacy_file_selection(
+    sel_root: &str,
+    sel_path: &str,
+    files: &[AgentConfigFileDescriptor],
+) -> bool {
+    if is_primary_file_selection(sel_root, sel_path, files) {
+        return false;
+    }
+    let sel_desc = files
+        .iter()
+        .find(|f| f.root == sel_root && f.path == sel_path);
+    sel_desc.is_some_and(AgentConfigFileDescriptor::is_legacy)
+        || sel_path.eq_ignore_ascii_case("CLAUDE.md")
+        || sel_path.eq_ignore_ascii_case("AGENTS.md")
+        || sel_path.eq_ignore_ascii_case("GEMINI.md")
+}
+
 fn format_file_header_label(
     sel_root: &str,
     sel_path: &str,
@@ -738,7 +768,7 @@ pub struct AgentConfigPane {
     selected_project_id: Option<String>,
     files: Vec<AgentConfigFileDescriptor>,
     auto_memory_dir: Option<String>,
-    selected_file: Option<(String, String)>,
+    pub(crate) selected_file: Option<(String, String)>,
     loaded_file: Option<AgentConfigFileContent>,
     file_draft: ComposerBuffer,
     file_diff: Option<AgentConfigDiffResponse>,
@@ -1045,6 +1075,12 @@ impl AgentConfigPane {
         );
     }
 
+    fn selected_file_is_legacy(&self) -> bool {
+        self.selected_file
+            .as_ref()
+            .is_some_and(|(root, path)| is_legacy_file_selection(root, path, &self.files))
+    }
+
     pub fn open_file(&mut self, root: String, path: String, cx: &mut Context<Self>) {
         let client = match self.current_client() {
             Ok(c) => c,
@@ -1058,7 +1094,11 @@ impl AgentConfigPane {
         if self.selected_file.as_ref() != Some(&next) {
             self.reset_editor_scroll();
         }
+        let next_is_legacy = is_legacy_file_selection(&root, &path, &self.files);
         self.selected_file = Some(next);
+        if next_is_legacy && self.active_field == Some(AgentFieldKey::FileEditor) {
+            self.active_field = None;
+        }
         self.confirm_delete_file = false;
         self.file_diff = None;
         self.error_message = None;
@@ -1094,7 +1134,7 @@ impl AgentConfigPane {
     }
 
     fn save_current_file(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.selected_file_is_legacy() {
             return;
         }
         let Some((root, path)) = self.selected_file.clone() else {
@@ -1148,7 +1188,7 @@ impl AgentConfigPane {
     }
 
     fn preview_current_file_diff(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.selected_file_is_legacy() {
             return;
         }
         let Some((root, path)) = self.selected_file.clone() else {
@@ -1284,7 +1324,7 @@ impl AgentConfigPane {
     }
 
     fn delete_current_file(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.selected_file_is_legacy() {
             return;
         }
         let Some((root, path)) = self.selected_file.clone() else {
@@ -1810,6 +1850,9 @@ impl AgentConfigPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.selected_file_is_legacy() {
+            return;
+        }
         self.focus_field(AgentFieldKey::FileEditor, window, cx);
         if let Some(point) = pos
             && let Some(offset) = self.editor_byte_offset_for_point(point)
@@ -2393,18 +2436,8 @@ impl AgentConfigPane {
                 self.selected_project_id.as_deref(),
                 &self.files,
             );
-            let sel_desc = self
-                .files
-                .iter()
-                .find(|f| &f.root == sel_root && &f.path == sel_path);
-            let sel_is_primary = sel_desc.is_some_and(AgentConfigFileDescriptor::is_primary)
-                || sel_root.eq_ignore_ascii_case("agentflow")
-                || sel_path.eq_ignore_ascii_case("INSTRUCTIONS.md");
-            let sel_is_legacy = !sel_is_primary
-                && (sel_desc.is_some_and(AgentConfigFileDescriptor::is_legacy)
-                    || sel_path.eq_ignore_ascii_case("CLAUDE.md")
-                    || sel_path.eq_ignore_ascii_case("AGENTS.md")
-                    || sel_path.eq_ignore_ascii_case("GEMINI.md"));
+            let sel_is_primary = is_primary_file_selection(sel_root, sel_path, &self.files);
+            let sel_is_legacy = is_legacy_file_selection(sel_root, sel_path, &self.files);
             let import_root = sel_root.clone();
             let import_path = sel_path.clone();
             let mut toolbar = self.probe_children(
@@ -2442,15 +2475,18 @@ impl AgentConfigPane {
                                 ))
                             })
                             .when(sel_is_legacy, |row| {
-                                row.child(wrapping_neutral_chip(palette, "기존 CLI 참고 파일"))
+                                row.child(wrapping_neutral_chip(
+                                    palette,
+                                    "읽기 전용 · 기존 CLI 참고 파일",
+                                ))
                             })
                             .when(is_default, |row| {
                                 row.child(status_pill(palette, "✓", "기본 내장", StatusTone::Done))
                             })
-                            .when(!exists && !is_default, |row| {
+                            .when(!sel_is_legacy && !exists && !is_default, |row| {
                                 row.child(neutral_chip(palette, "새 파일"))
                             })
-                            .when(dirty, |row| {
+                            .when(!sel_is_legacy && dirty, |row| {
                                 row.child(status_pill(palette, "●", "수정됨", StatusTone::Needs))
                             }),
                     ))
@@ -2476,84 +2512,88 @@ impl AgentConfigPane {
                                     }),
                                 ))
                             })
-                            .child(render_action_chip(
-                                "agent-file-revert",
-                                "되돌리기",
-                                dirty && !self.busy,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(loaded) = &this.loaded_file {
-                                        this.file_draft = seeded_buf(&loaded.content);
-                                        this.file_diff = None;
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
-                            .child(render_action_chip(
-                                "agent-file-diff",
-                                "변경 비교",
-                                !self.busy,
-                                palette,
-                                cx.listener(|this, _, _, cx| {
-                                    this.preview_current_file_diff(cx);
-                                }),
-                            ))
-                            .when(exists, |row| {
-                                row.child(
+                            .when(!sel_is_legacy, |row| {
+                                row.child(render_action_chip(
+                                    "agent-file-revert",
+                                    "되돌리기",
+                                    dirty && !self.busy,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(loaded) = &this.loaded_file {
+                                            this.file_draft = seeded_buf(&loaded.content);
+                                            this.file_diff = None;
+                                            cx.notify();
+                                        }
+                                    }),
+                                ))
+                                .child(render_action_chip(
+                                    "agent-file-diff",
+                                    "변경 비교",
+                                    !self.busy,
+                                    palette,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.preview_current_file_diff(cx);
+                                    }),
+                                ))
+                                .when(exists, |row| {
+                                    row.child(
+                                        div()
+                                            .id("agent-file-delete")
+                                            .px(px(9.0))
+                                            .py(px(5.0))
+                                            .rounded(px(radius::MD))
+                                            .bg(danger_bg)
+                                            .border_1()
+                                            .border_color(danger_border)
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(danger_fg)
+                                            .whitespace_nowrap()
+                                            .flex_shrink_0()
+                                            .when(!self.busy, |d| {
+                                                d.cursor_pointer().on_click(cx.listener(
+                                                    |this, _, _, cx| {
+                                                        if this.confirm_delete_file {
+                                                            this.delete_current_file(cx);
+                                                        } else {
+                                                            this.confirm_delete_file = true;
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                ))
+                                            })
+                                            .child(if self.confirm_delete_file {
+                                                "삭제 확인"
+                                            } else {
+                                                "삭제"
+                                            }),
+                                    )
+                                })
+                                .child(
                                     div()
-                                        .id("agent-file-delete")
-                                        .px(px(9.0))
-                                        .py(px(5.0))
+                                        .id("agent-file-save")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
                                         .rounded(px(radius::MD))
-                                        .bg(danger_bg)
-                                        .border_1()
-                                        .border_color(danger_border)
+                                        .bg(action_bg)
                                         .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(danger_fg)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(action_fg)
                                         .whitespace_nowrap()
                                         .flex_shrink_0()
                                         .when(!self.busy, |d| {
                                             d.cursor_pointer().on_click(cx.listener(
                                                 |this, _, _, cx| {
-                                                    if this.confirm_delete_file {
-                                                        this.delete_current_file(cx);
-                                                    } else {
-                                                        this.confirm_delete_file = true;
-                                                        cx.notify();
-                                                    }
+                                                    this.save_current_file(cx);
                                                 },
                                             ))
                                         })
-                                        .child(if self.confirm_delete_file {
-                                            "삭제 확인"
-                                        } else {
-                                            "삭제"
-                                        }),
+                                        .child("저장"),
                                 )
-                            })
-                            .child(
-                                div()
-                                    .id("agent-file-save")
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(radius::MD))
-                                    .bg(action_bg)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(action_fg)
-                                    .whitespace_nowrap()
-                                    .flex_shrink_0()
-                                    .when(!self.busy, |d| {
-                                        d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                                            this.save_current_file(cx);
-                                        }))
-                                    })
-                                    .child("저장"),
-                            ),
+                            }),
                     )),
             );
-            if self.confirm_delete_file {
+            if !sel_is_legacy && self.confirm_delete_file {
                 toolbar = toolbar.child(render_action_chip(
                     "agent-file-delete-cancel",
                     "삭제 취소",
@@ -2567,58 +2607,101 @@ impl AgentConfigPane {
             }
             editor_col = editor_col.child(toolbar);
 
-            let editor_active = self.active_field == Some(AgentFieldKey::FileEditor);
+            let editor_active =
+                !sel_is_legacy && self.active_field == Some(AgentFieldKey::FileEditor);
             let editor_focused = self.focus_handle.is_focused(window);
             let line_count = self.file_draft.text().split('\n').count().max(1);
             let viewport_height =
                 (line_count as f32 * EDITOR_LINE_HEIGHT_PX + EDITOR_TOP_PAD_PX * 2.0)
                     .clamp(240.0, 420.0);
 
-            editor_col = editor_col.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(if editor_active {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line2)
-                    })
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id("agent-markdown-editor")
-                            .block()
-                            .w_full()
-                            .min_w_0()
-                            .h(px(viewport_height))
-                            .overflow_scroll()
-                            .track_scroll(&self.editor_scroll)
-                            .cursor_text()
-                            .on_scroll_wheel(cx.listener(|this, event, window, cx| {
-                                let _ = this.handle_editor_scroll_wheel(event, window, cx);
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                                    this.focus_editor_at_point(Some(event.position), window, cx);
+            if sel_is_legacy {
+                let preview_text = self.file_draft.text().to_string();
+                let empty_preview = preview_text.trim().is_empty();
+                editor_col = editor_col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.sunk))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("agent-legacy-preview")
+                                .block()
+                                .w_full()
+                                .min_w_0()
+                                .h(px(viewport_height))
+                                .overflow_scroll()
+                                .track_scroll(&self.editor_scroll)
+                                .on_scroll_wheel(cx.listener(|this, event, window, cx| {
+                                    let _ = this.handle_editor_scroll_wheel(event, window, cx);
+                                }))
+                                .p(px(12.0))
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(px(12.0))
+                                .line_height(px(EDITOR_LINE_HEIGHT_PX))
+                                .text_color(if empty_preview {
+                                    rgb(palette.fg4)
+                                } else {
+                                    rgb(palette.fg2)
+                                })
+                                .child(if empty_preview {
+                                    "아직 생성되지 않았거나 내용이 비어 있는 기존 CLI 파일입니다.".to_string()
+                                } else {
+                                    preview_text
                                 }),
-                            )
-                            .child(AgentMultilineEditorHook {
-                                view: cx.entity(),
-                                palette,
-                                text: self.file_draft.text().to_string(),
-                                selected: self.file_draft.selected_range(),
-                                marked: self.file_draft.marked_range(),
-                                is_active: editor_active,
-                                focused: editor_focused && self.caret_visible,
-                                viewport_height_px: viewport_height,
-                                reveal_cursor: self.editor_reveal_cursor,
-                            }),
-                    ),
-            );
+                        ),
+                );
+            } else {
+                editor_col = editor_col.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.sunk))
+                        .border_1()
+                        .border_color(if editor_active {
+                            palette.active_border()
+                        } else {
+                            rgba(palette.line2)
+                        })
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("agent-markdown-editor")
+                                .block()
+                                .w_full()
+                                .min_w_0()
+                                .h(px(viewport_height))
+                                .overflow_scroll()
+                                .track_scroll(&self.editor_scroll)
+                                .cursor_text()
+                                .on_scroll_wheel(cx.listener(|this, event, window, cx| {
+                                    let _ = this.handle_editor_scroll_wheel(event, window, cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                                        this.focus_editor_at_point(Some(event.position), window, cx);
+                                    }),
+                                )
+                                .child(AgentMultilineEditorHook {
+                                    view: cx.entity(),
+                                    palette,
+                                    text: self.file_draft.text().to_string(),
+                                    selected: self.file_draft.selected_range(),
+                                    marked: self.file_draft.marked_range(),
+                                    is_active: editor_active,
+                                    focused: editor_focused && self.caret_visible,
+                                    viewport_height_px: viewport_height,
+                                    reveal_cursor: self.editor_reveal_cursor,
+                                }),
+                        ),
+                );
+            }
 
             if let Some(diff_resp) = &self.file_diff {
                 let diff_text = if !diff_resp.diff.trim().is_empty() {
@@ -2784,6 +2867,12 @@ impl AgentConfigPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let selected = self
+            .selected_file
+            .as_ref()
+            .is_some_and(|(r, p)| r == &file.root && p == &file.path);
+        let r_open = file.root.clone();
+        let p_open = file.path.clone();
         let r_import = file.root.clone();
         let p_import = file.path.clone();
         let title_text = truncate_utf8_preview(file.display_title(), 26, "…");
@@ -2793,45 +2882,62 @@ impl AgentConfigPane {
             .px(px(8.0))
             .py(px(7.0))
             .rounded(px(radius::MD))
-            .bg(rgb(palette.s1))
+            .bg(if selected {
+                rgb(palette.s2)
+            } else {
+                rgb(palette.s1)
+            })
             .border_1()
-            .border_color(rgba(palette.line))
+            .border_color(if selected {
+                palette.active_border()
+            } else {
+                rgba(palette.line)
+            })
             .flex()
             .flex_col()
             .gap(px(5.0))
-            .child(self.probe_children(
-                "files-row-hdr",
+            .child(
                 div()
+                    .id(("agent-legacy-row", ix))
                     .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_file(r_open.clone(), p_open.clone(), cx);
+                    }))
+                    .child(self.probe_children(
+                        "files-row-hdr",
                         div()
-                            .flex_1()
-                            .min_w(px(90.0))
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if file.exists {
-                                rgb(palette.fg)
-                            } else {
-                                rgb(palette.fg3)
-                            })
-                            .child(title_text),
-                    )
-                    .child(status_pill(
-                        palette,
-                        if file.exists { "✓" } else { "○" },
-                        if file.exists { "있음" } else { "없음" },
-                        if file.exists {
-                            StatusTone::Done
-                        } else {
-                            StatusTone::Idle
-                        },
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(90.0))
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if file.exists {
+                                        rgb(palette.fg)
+                                    } else {
+                                        rgb(palette.fg3)
+                                    })
+                                    .child(title_text),
+                            )
+                            .child(status_pill(
+                                palette,
+                                if file.exists { "✓" } else { "○" },
+                                if file.exists { "있음" } else { "없음" },
+                                if file.exists {
+                                    StatusTone::Done
+                                } else {
+                                    StatusTone::Idle
+                                },
+                            )),
                     )),
-            ))
+            )
             .when(file.exists, |row| {
                 row.child(self.probe_children(
                     "files-legacy-actions",
@@ -5239,5 +5345,57 @@ mod tests {
             skills[0].subtitle.as_deref(),
             Some("skills/write-for-work/SKILL.md")
         );
+    }
+
+    #[test]
+    fn legacy_file_selection_identifies_external_cli_files_and_protects_primary() {
+        let files = vec![
+            AgentConfigFileDescriptor {
+                root: "agentflow".to_string(),
+                path: "INSTRUCTIONS.md".to_string(),
+                exists: true,
+                provider: Some("all".to_string()),
+                scope: Some("global".to_string()),
+                role: Some("primary".to_string()),
+                ..Default::default()
+            },
+            AgentConfigFileDescriptor {
+                root: "claude".to_string(),
+                path: "CLAUDE.md".to_string(),
+                exists: true,
+                provider: Some("claude".to_string()),
+                scope: Some("global".to_string()),
+                role: Some("legacy".to_string()),
+                ..Default::default()
+            },
+            AgentConfigFileDescriptor {
+                root: "codex".to_string(),
+                path: "AGENTS.md".to_string(),
+                exists: true,
+                provider: Some("codex".to_string()),
+                scope: Some("global".to_string()),
+                role: Some("legacy".to_string()),
+                ..Default::default()
+            },
+        ];
+
+        assert!(is_primary_file_selection(
+            "agentflow",
+            "INSTRUCTIONS.md",
+            &files
+        ));
+        assert!(!is_legacy_file_selection(
+            "agentflow",
+            "INSTRUCTIONS.md",
+            &files
+        ));
+        assert!(is_legacy_file_selection("claude", "CLAUDE.md", &files));
+        assert!(is_legacy_file_selection("codex", "AGENTS.md", &files));
+        assert!(is_legacy_file_selection("gemini", "GEMINI.md", &files));
+        assert!(!is_legacy_file_selection(
+            "project",
+            "docs/custom.md",
+            &files
+        ));
     }
 }

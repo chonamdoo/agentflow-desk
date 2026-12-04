@@ -3,6 +3,7 @@ pub(crate) mod factory_stop;
 #[path = "ui_components/self_improvement.rs"]
 pub(crate) mod self_improvement;
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -22,8 +23,82 @@ use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::composer::floor_char_boundary;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    StatusTone, ThemePalette, danger_pill_colors, radius, space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, danger_pill_colors, radius, space, status_pill,
+    type_scale,
 };
+
+pub(crate) type ChildLayoutProbe = Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>;
+
+pub(crate) fn probe_div_children(
+    probe: Option<&ChildLayoutProbe>,
+    tag: &'static str,
+    el: Div,
+) -> Div {
+    if let Some(probe) = probe {
+        let cap = Rc::clone(probe);
+        el.on_children_prepainted(move |children, _, _| {
+            let mut sink = cap.borrow_mut();
+            for (ix, child) in children.iter().enumerate() {
+                sink.push((format!("{tag}[{ix}]"), *child));
+            }
+        })
+    } else {
+        el
+    }
+}
+
+pub(crate) fn render_custom_flow_chip(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(7.0))
+        .py(px(2.5))
+        .rounded(px(radius::PILL))
+        .bg(rgb(palette.s2))
+        .hover(|s| s.bg(rgb(palette.s3)))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .font_family(MONO_FONT_FAMILY)
+        .text_size(px(10.5))
+        .text_color(rgb(palette.fg))
+        .cursor_pointer()
+        .child(label.into())
+}
+
+pub(crate) fn render_connections_channel_chips(
+    palette: &ThemePalette,
+    probe: Option<&ChildLayoutProbe>,
+) -> Div {
+    let mut channel_chips = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_wrap()
+        .gap(px(6.0));
+    for name in ["Slack", "Discord", "Telegram", "Gmail", "소셜"] {
+        channel_chips = channel_chips.child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(8.0))
+                .py(px(2.5))
+                .rounded(px(radius::PILL))
+                .bg(rgb(palette.s2))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(palette.fg2))
+                .child(name),
+        );
+    }
+    probe_div_children(probe, "connections-card-channels", channel_chips)
+}
 
 pub const DEEP_DRILL_SLUG: &str = "deep-drill";
 

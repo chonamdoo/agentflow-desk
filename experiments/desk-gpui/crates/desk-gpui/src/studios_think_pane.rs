@@ -20,7 +20,9 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
     primary_action_style, radius, status_pill, type_scale,
 };
-use crate::ui_components::render_centered_block_scroll_viewport;
+use crate::ui_components::{
+    ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StudiosThinkTab {
@@ -185,6 +187,7 @@ pub struct StudiosThinkPane {
     field_caret_x: [Option<Pixels>; 6],
     main_scroll: ScrollHandle,
     callbacks: StudiosThinkCallbacks,
+    pub(crate) layout_probe: Option<ChildLayoutProbe>,
 }
 
 impl StudiosThinkPane {
@@ -227,7 +230,12 @@ impl StudiosThinkPane {
             field_caret_x: [None, None, None, None, None, None],
             main_scroll: ScrollHandle::new(),
             callbacks,
+            layout_probe: None,
         }
+    }
+
+    fn probe_children(&self, tag: &'static str, el: gpui::Div) -> gpui::Div {
+        probe_div_children(self.layout_probe.as_ref(), tag, el)
     }
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -781,65 +789,69 @@ impl StudiosThinkPane {
             );
         }
 
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(16.0))
-            .py(px(10.0))
-            .bg(rgb(palette.surface_card))
-            .border_b_1()
-            .border_color(rgba(palette.border_subtle))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .min_w(px(180.0))
-                    .max_w_full()
-                    .flex_1()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(type_scale::BODY))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .whitespace_nowrap()
-                            .child("스튜디오 · 생각"),
-                    )
-                    .child(tabs),
-            )
-            .child(
-                div()
-                    .id("st-refresh-btn")
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg2))
-                    .whitespace_nowrap()
-                    .flex_shrink_0()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
-                    .child(icon_svg(
-                        IconName::Refresh,
-                        12.0,
-                        Hsla::from(rgb(palette.fg2)),
-                    ))
-                    .child("새로고침"),
-            )
+        self.probe_children(
+            "st-top-bar",
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .py(px(10.0))
+                .bg(rgb(palette.surface_card))
+                .border_b_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(self.probe_children(
+                    "st-top-left",
+                    div()
+                        .min_w(px(180.0))
+                        .max_w_full()
+                        .flex_1()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(type_scale::BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(palette.fg))
+                                .whitespace_nowrap()
+                                .child("스튜디오 · 생각"),
+                        )
+                        .child(self.probe_children("st-tabs", tabs)),
+                ))
+                .child(
+                    div()
+                        .id("st-refresh-btn")
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .hover(|s| s.bg(rgb(palette.s3)))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg2))
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                        .child(icon_svg(
+                            IconName::Refresh,
+                            12.0,
+                            Hsla::from(rgb(palette.fg2)),
+                        ))
+                        .child("새로고침"),
+                ),
+        )
     }
 
     fn render_think_tab(
@@ -953,9 +965,10 @@ impl StudiosThinkPane {
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .child(mode_bar)
+                    .child(self.probe_children("st-think-modes", mode_bar))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(radius::PILL))
@@ -968,7 +981,7 @@ impl StudiosThinkPane {
                             .child("저장소 없이 바로 시작"),
                     ),
             )
-            .child(lens_row)
+            .child(self.probe_children("st-think-lenses", lens_row))
             .child(
                 div()
                     .text_size(px(type_scale::XS2))

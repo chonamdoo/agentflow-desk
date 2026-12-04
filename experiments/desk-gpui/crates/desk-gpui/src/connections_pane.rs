@@ -623,7 +623,6 @@ impl Render for ConnectionsPane {
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .flex_shrink_0()
                         .child(render_action_pill(
                             SharedString::from("connections-mobile-pairing"),
                             "모바일 기기 연결",

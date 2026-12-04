@@ -18,7 +18,7 @@ use crate::theme::{
     danger_pill_colors, neutral_chip, primary_action_style, radius, status_pill, type_scale,
     well_surface,
 };
-use crate::ui_components::render_block_scroll_viewport;
+use crate::ui_components::{ChildLayoutProbe, probe_div_children, render_block_scroll_viewport};
 
 pub const HEALTH_WINDOW_OPTIONS: [u32; 4] = [7, 14, 30, 90];
 
@@ -124,6 +124,7 @@ pub struct HealthStudioPane {
     snapshot: HealthStudioSnapshot,
     scroll_handle: ScrollHandle,
     callbacks: HealthStudioCallbacks,
+    pub(crate) layout_probe: Option<ChildLayoutProbe>,
 }
 
 pub fn format_percent(ratio: Option<f64>) -> String {
@@ -326,7 +327,19 @@ impl HealthStudioPane {
             snapshot: HealthStudioSnapshot::default(),
             scroll_handle: ScrollHandle::new(),
             callbacks,
+            layout_probe: None,
         }
+    }
+
+    pub fn set_tab(&mut self, tab: HealthStudioTab, cx: &mut Context<Self>) {
+        if self.active_tab != tab {
+            self.active_tab = tab;
+            cx.notify();
+        }
+    }
+
+    fn probe_children(&self, tag: &'static str, el: Div) -> Div {
+        probe_div_children(self.layout_probe.as_ref(), tag, el)
     }
 
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -763,8 +776,10 @@ impl HealthStudioPane {
             );
         }
 
-        filter_bar = filter_bar.child(window_row).child(status_row);
-        col = col.child(filter_bar);
+        filter_bar = filter_bar
+            .child(self.probe_children("health-window-row", window_row))
+            .child(self.probe_children("health-status-row", status_row));
+        col = col.child(self.probe_children("health-filter-bar", filter_bar));
 
         let Some(summary) = &self.snapshot.health_summary else {
             let message = self
@@ -1010,10 +1025,12 @@ impl HealthStudioPane {
                         "확인할 영역(데스크톱·웹·서버 API·iOS·Android)을 고른 뒤 버튼을 누르면, 직전 버전(HEAD~1)과 현재 버전(main)을 안전하게 비교할 단계와 확인 기록 초안을 만듭니다. 유료 AI 호출 없이 무료로 실행됩니다.",
                     ),
             )
-            .child(surface_row)
-            .child(
+            .child(self.probe_children("health-repro-surfaces", surface_row))
+            .child(self.probe_children(
+                "health-repro-create-actions",
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
@@ -1062,7 +1079,7 @@ impl HealthStudioPane {
                                 "점검 계획 만들기"
                             }),
                     ),
-            );
+            ));
         col = col.child(create_card);
 
         let Some(repro) = &self.snapshot.repro_runs else {
@@ -1458,7 +1475,8 @@ impl HealthStudioPane {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(
+            .child(self.probe_children(
+                "health-hill-card-hdr",
                 div()
                     .w_full()
                     .flex()
@@ -1495,7 +1513,8 @@ impl HealthStudioPane {
                                     )),
                             ),
                     )
-                    .child(
+                    .child(self.probe_children(
+                        "health-hill-card-pills",
                         div()
                             .flex()
                             .flex_wrap()
@@ -1506,8 +1525,8 @@ impl HealthStudioPane {
                                 format!("향상폭 {}", format_lift_points(run.skill_lift)),
                             ))
                             .child(status_pill(palette, glyph, verdict_label, tone)),
-                    ),
-            )
+                    )),
+            ))
             .child(
                 div()
                     .flex()
@@ -1663,7 +1682,8 @@ impl HealthStudioPane {
             );
         };
 
-        col = col.child(
+        col = col.child(self.probe_children(
+            "health-hill-stats",
             div()
                 .w_full()
                 .flex()
@@ -1697,7 +1717,7 @@ impl HealthStudioPane {
                     format!("{cap}회"),
                     "자동 중단 기준",
                 )),
-        );
+        ));
 
         if data.runs.is_empty() {
             return col.child(
@@ -1898,8 +1918,7 @@ impl Render for HealthStudioPane {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.active_tab = tab;
-                            cx.notify();
+                            this.set_tab(tab, cx);
                         }),
                     )
                     .child(label),
@@ -1929,8 +1948,8 @@ impl Render for HealthStudioPane {
             .flex_col()
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.fg))
-            .child(header)
-            .child(tabs_bar)
+            .child(self.probe_children("health-header", header))
+            .child(self.probe_children("health-tabs", tabs_bar))
             .child(render_block_scroll_viewport(
                 "health-studio-scroll",
                 &self.scroll_handle,

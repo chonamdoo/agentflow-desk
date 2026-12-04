@@ -27,7 +27,8 @@ use crate::theme::{
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
-    render_centered_block_scroll_viewport, render_pill_toggle_button, render_secondary_button,
+    ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
+    render_pill_toggle_button, render_secondary_button,
     render_secondary_button_frame, render_segmented_toggle_group, render_segmented_toggle_item,
 };
 
@@ -1004,6 +1005,7 @@ pub struct FactoryIncidentsPane {
     vision_wrapped_lines: Vec<WrappedLine>,
     vision_text_origin: Option<Point<Pixels>>,
     main_scroll: ScrollHandle,
+    pub(crate) layout_probe: Option<ChildLayoutProbe>,
 }
 
 impl FactoryIncidentsPane {
@@ -1045,7 +1047,12 @@ impl FactoryIncidentsPane {
             vision_wrapped_lines: Vec::new(),
             vision_text_origin: None,
             main_scroll: ScrollHandle::new(),
+            layout_probe: None,
         }
+    }
+
+    fn probe_children(&self, tag: &'static str, el: gpui::Div) -> gpui::Div {
+        probe_div_children(self.layout_probe.as_ref(), tag, el)
     }
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -2057,60 +2064,66 @@ impl FactoryIncidentsPane {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("프로젝트 미선택");
 
-        div()
-            .min_w(px(220.0))
-            .max_w_full()
-            .flex_1()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(type_scale::BODY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .whitespace_nowrap()
-                    .child(format!("팩토리 · 장애 ({project_label})")),
-            )
-            .child(tabs)
+        self.probe_children(
+            "fi-top-left",
+            div()
+                .min_w(px(220.0))
+                .max_w_full()
+                .flex_1()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(type_scale::BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .whitespace_nowrap()
+                        .child(format!("팩토리 · 장애 ({project_label})")),
+                )
+                .child(self.probe_children("fi-tabs", tabs)),
+        )
     }
 
     pub(crate) fn render_top_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
-        div()
-            .w_full()
-            .flex_shrink_0()
-            .px(px(18.0))
-            .py(px(11.0))
-            .bg(rgb(palette.surface_card))
-            .border_b_1()
-            .border_color(rgba(palette.border_subtle))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(self.render_top_bar_title_group(palette, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_shrink_0()
-                    .child(self.factory_stop.clone())
-                    .child(
-                        render_secondary_button_frame("fi-refresh-btn", palette)
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
-                            .child(icon_svg(
-                                IconName::Refresh,
-                                12.0,
-                                Hsla::from(rgb(palette.fg2)),
-                            ))
-                            .child("새로고침"),
-                    ),
-            )
+        self.probe_children(
+            "fi-top-bar",
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(18.0))
+                .py(px(11.0))
+                .bg(rgb(palette.surface_card))
+                .border_b_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(self.render_top_bar_title_group(palette, cx))
+                .child(self.probe_children(
+                    "fi-top-actions",
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(self.factory_stop.clone())
+                        .child(
+                            render_secondary_button_frame("fi-refresh-btn", palette)
+                                .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                                .child(icon_svg(
+                                    IconName::Refresh,
+                                    12.0,
+                                    Hsla::from(rgb(palette.fg2)),
+                                ))
+                                .child("새로고침"),
+                        ),
+                )),
+        )
     }
 
     pub(crate) fn render_autonomy_chips(
@@ -2142,7 +2155,7 @@ impl FactoryIncidentsPane {
                 })),
             );
         }
-        autonomy_chips
+        self.probe_children("fi-autonomy-chips", autonomy_chips)
     }
 
     pub(crate) fn render_kpi_strip(&self, palette: &'static ThemePalette) -> gpui::Div {
@@ -2212,7 +2225,7 @@ impl FactoryIncidentsPane {
                     ),
             );
         }
-        scorecard_row
+        self.probe_children("fi-kpi-strip", scorecard_row)
     }
 
     pub(crate) fn render_vision_checklist_card_header(

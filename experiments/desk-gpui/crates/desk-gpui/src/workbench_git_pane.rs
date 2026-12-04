@@ -22,7 +22,7 @@ use crate::theme::{
     MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
     primary_action_style, radius, status_pill, type_scale,
 };
-use crate::ui_components::render_block_scroll_viewport;
+use crate::ui_components::{ChildLayoutProbe, probe_div_children, render_block_scroll_viewport};
 
 const MAX_TERMINAL_LINES: usize = 500;
 const MAX_TERMINAL_LINE_BYTES: usize = 4096;
@@ -264,6 +264,7 @@ pub struct WorkbenchGitPane {
     github_dirty: bool,
     github_loading: bool,
     callbacks: WorkbenchGitCallbacks,
+    pub(crate) layout_probe: Option<ChildLayoutProbe>,
 }
 
 impl WorkbenchGitPane {
@@ -307,7 +308,12 @@ impl WorkbenchGitPane {
             github_dirty: false,
             github_loading: false,
             callbacks,
+            layout_probe: None,
         }
+    }
+
+    fn probe_children(&self, tag: &'static str, el: gpui::Div) -> gpui::Div {
+        probe_div_children(self.layout_probe.as_ref(), tag, el)
     }
 
     pub fn set_theme(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -991,7 +997,8 @@ impl WorkbenchGitPane {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(
+                .child(self.probe_children(
+                    "wb-git-hdr",
                     div()
                         .w_full()
                         .flex()
@@ -1032,6 +1039,7 @@ impl WorkbenchGitPane {
                         .child(
                             div()
                                 .id("wb-force-lease-toggle")
+                                .flex_shrink_0()
                                 .px(px(7.0))
                                 .py(px(2.5))
                                 .rounded(px(radius::PILL))
@@ -1060,7 +1068,7 @@ impl WorkbenchGitPane {
                                     "force-with-lease"
                                 }),
                         ),
-                )
+                ))
                 .child(self.render_input_box(
                     "wb-commit-msg",
                     WbField::CommitMsg,
@@ -1447,7 +1455,8 @@ impl WorkbenchGitPane {
                                 )
                             }),
                     )
-                    .child(
+                    .child(self.probe_children(
+                        "wb-pty-actions",
                         div()
                             .flex()
                             .flex_wrap()
@@ -1456,6 +1465,7 @@ impl WorkbenchGitPane {
                             .child(
                                 div()
                                     .id("wb-pty-new-btn")
+                                    .flex_shrink_0()
                                     .px(px(9.0))
                                     .py(px(4.5))
                                     .rounded(px(radius::SM))
@@ -1473,6 +1483,7 @@ impl WorkbenchGitPane {
                             .child(
                                 div()
                                     .id("wb-pty-clear-btn")
+                                    .flex_shrink_0()
                                     .px(px(8.0))
                                     .py(px(4.5))
                                     .rounded(px(radius::SM))
@@ -1493,6 +1504,7 @@ impl WorkbenchGitPane {
                                 d.child(
                                     div()
                                         .id("wb-pty-attach-btn")
+                                        .flex_shrink_0()
                                         .px(px(9.0))
                                         .py(px(4.5))
                                         .rounded(px(radius::SM))
@@ -1513,6 +1525,7 @@ impl WorkbenchGitPane {
                                 d.child(
                                     div()
                                         .id("wb-pty-detach-btn")
+                                        .flex_shrink_0()
                                         .px(px(8.0))
                                         .py(px(4.5))
                                         .rounded(px(radius::SM))
@@ -1531,6 +1544,7 @@ impl WorkbenchGitPane {
                                 .child(
                                     div()
                                         .id("wb-pty-kill-btn")
+                                        .flex_shrink_0()
                                         .px(px(8.0))
                                         .py(px(4.5))
                                         .rounded(px(radius::SM))
@@ -1547,7 +1561,7 @@ impl WorkbenchGitPane {
                                         .child("종료"),
                                 )
                             }),
-                    ),
+                    )),
             )
             .child(
                 div()
@@ -1794,7 +1808,7 @@ impl Render for WorkbenchGitPane {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(tab_row);
+            .child(self.probe_children("wb-tabs", tab_row));
 
         if let Some(err) = &self.error_message {
             root = root.child(

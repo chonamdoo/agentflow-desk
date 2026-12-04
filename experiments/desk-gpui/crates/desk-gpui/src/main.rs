@@ -11790,31 +11790,20 @@ impl DeskApp {
                             let pid_chip = pid.clone();
                             let sel_id = item.id.clone();
                             flow_list = flow_list.child(
-                                div()
-                                    .id(("project-tasks-custom-flow", cidx))
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .px(px(7.0))
-                                    .py(px(2.5))
-                                    .rounded(px(radius::PILL))
-                                    .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
-                                    .border_1()
-                                    .border_color(rgba(palette.line))
-                                    .font_family(crate::theme::MONO_FONT_FAMILY)
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(palette.fg))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let _ = this.backend.ui_tx.try_send(
-                                            BackendMsg::OpenAfWorkflowModal {
-                                                project_id: pid_chip.clone(),
-                                                select_id: Some(sel_id.clone()),
-                                            },
-                                        );
-                                        cx.notify();
-                                    }))
-                                    .child(item.id.clone()),
+                                crate::ui_components::render_custom_flow_chip(
+                                    ("project-tasks-custom-flow", cidx),
+                                    item.id.clone(),
+                                    palette,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ = this.backend.ui_tx.try_send(
+                                        BackendMsg::OpenAfWorkflowModal {
+                                            project_id: pid_chip.clone(),
+                                            select_id: Some(sel_id.clone()),
+                                        },
+                                    );
+                                    cx.notify();
+                                })),
                             );
                         }
                         if list.customs.is_empty() {
@@ -12587,29 +12576,8 @@ impl DeskApp {
         };
 
         let connections_card = {
-            let mut channel_chips = div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_wrap()
-                .gap(px(6.0));
-            for name in ["Slack", "Discord", "Telegram", "Gmail", "소셜"] {
-                channel_chips = channel_chips.child(
-                    div()
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(8.0))
-                        .py(px(2.5))
-                        .rounded(px(radius::PILL))
-                        .bg(rgb(palette.s2))
-                        .border_1()
-                        .border_color(rgba(palette.line))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.fg2))
-                        .child(name),
-                );
-            }
+            let channel_chips =
+                crate::ui_components::render_connections_channel_chips(palette, None);
             let (conn_bg, conn_fg) = primary_action_style(palette, true);
             div()
                 .relative()

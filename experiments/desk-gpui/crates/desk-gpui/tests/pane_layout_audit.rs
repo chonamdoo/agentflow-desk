@@ -188,7 +188,7 @@ use crate::factory_incidents_pane::{FactoryIncidentsPane, FactoryIncidentsTab};
 use crate::features::qa::browser_backend::BrowserUpdate;
 use crate::features::qa::browser_panel::DiagnosticsTab;
 use crate::features::qa::pane::{QaPane, QaPaneCallbacks};
-use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane};
+use crate::health_studio::{HealthStudioCallbacks, HealthStudioPane, HealthStudioTab};
 use crate::inbox_pane::{InboxItemView, InboxPane};
 use crate::mcp_marketplace_pane::{McpMarketplaceCallbacks, McpMarketplacePane};
 use crate::media_preview::{
@@ -216,6 +216,10 @@ use crate::task_pane::{
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind};
 use crate::ui_components::factory_stop::FactoryStopControl;
+use crate::ui_components::{
+    ChildLayoutProbe, probe_div_children, render_connections_channel_chips,
+    render_custom_flow_chip,
+};
 use crate::working_card::{
     WorkingBotIdentity, WorkingCardData, WorkingDetails, WorkingHeaderKind, WorkingNote,
     WorkingNoteKind, WorkingRoomData, WorkingRoomEntry, WorkingStage, WorkingStep, WorkingStepKind,
@@ -255,17 +259,101 @@ fn check_no_vertical_crush(label: &str, b: Bounds<Pixels>, failures: &mut Vec<St
     }
 }
 
-fn check_chip_or_pill_not_crushed(label: &str, b: Bounds<Pixels>, failures: &mut Vec<String>) {
+const CHIP_SINGLE_LINE_MAX_H_PX: f32 = 32.0;
+const CTA_SINGLE_LINE_MAX_H_PX: f32 = 36.0;
+const UNDERLINE_TAB_SINGLE_LINE_MAX_H_PX: f32 = 42.0;
+
+fn check_single_line_control_not_wrapped(
+    label: &str,
+    b: Bounds<Pixels>,
+    max_h: f32,
+    failures: &mut Vec<String>,
+) {
     let w = px_f(b.size.width);
     let h = px_f(b.size.height);
     if w <= 0.0 || h <= 0.0 {
         failures.push(format!("{label}: zero-size chip/pill ({w:.1}x{h:.1})"));
         return;
     }
+    if h > max_h {
+        failures.push(format!(
+            "{label}: control wrapped past single line h={h:.1} (>{max_h:.1}) w={w:.1}"
+        ));
+        return;
+    }
     if (w < 48.0 && h > 40.0) || (h > 44.0 && h > w * 1.15) {
         failures.push(format!(
             "{label}: vertical noodle crush detected w={w:.1} h={h:.1}"
         ));
+    }
+}
+
+fn check_chip_or_pill_not_crushed(label: &str, b: Bounds<Pixels>, failures: &mut Vec<String>) {
+    check_single_line_control_not_wrapped(label, b, CHIP_SINGLE_LINE_MAX_H_PX, failures);
+}
+
+fn require_probed_tag(
+    scope: &str,
+    probed: &[(String, Bounds<Pixels>)],
+    tag: &str,
+    failures: &mut Vec<String>,
+) -> Option<Bounds<Pixels>> {
+    match probed.iter().find(|(t, _)| t == tag).map(|(_, b)| *b) {
+        Some(b) => Some(b),
+        None => {
+            failures.push(format!("{scope}: missing required layout probe tag '{tag}'"));
+            None
+        }
+    }
+}
+
+fn audit_probed_children(
+    scope: &str,
+    outer: Bounds<Pixels>,
+    probed: &[(String, Bounds<Pixels>)],
+    required_tags: &[&str],
+    chip_prefixes: &[&str],
+    chip_exact_tags: &[&str],
+    failures: &mut Vec<String>,
+) {
+    if probed.is_empty() {
+        failures.push(format!("{scope}: layout probe recorded zero children"));
+        return;
+    }
+    for req in required_tags {
+        let _ = require_probed_tag(scope, probed, req, failures);
+    }
+    let mut grouped: BTreeMap<String, Vec<(String, Bounds<Pixels>)>> = BTreeMap::new();
+    for (tag, b) in probed {
+        let w = px_f(b.size.width);
+        let h = px_f(b.size.height);
+        if w <= 0.0 || h <= 0.0 {
+            failures.push(format!("{scope}: zero-size {tag} ({w:.1}x{h:.1})"));
+        }
+        check_no_vertical_crush(&format!("{scope}:{tag}"), *b, failures);
+        let is_chip = chip_prefixes.iter().any(|p| tag.starts_with(p))
+            || chip_exact_tags.iter().any(|e| tag == e);
+        if is_chip {
+            check_chip_or_pill_not_crushed(&format!("{scope}:{tag}"), *b, failures);
+        }
+        if right_of(*b) > right_of(outer) + EPS || px_f(b.origin.x) < px_f(outer.origin.x) - EPS {
+            failures.push(format!(
+                "{scope}: {tag} horizontal overflow [{:.1}..{:.1}] outside [{:.1}..{:.1}]",
+                px_f(b.origin.x),
+                right_of(*b),
+                px_f(outer.origin.x),
+                right_of(outer)
+            ));
+        }
+        if let Some(prefix) = tag.split('[').next() {
+            grouped
+                .entry(prefix.to_string())
+                .or_default()
+                .push((tag.clone(), *b));
+        }
+    }
+    for (group, items) in &grouped {
+        check_siblings_no_overlap(&format!("{scope}:{group}"), items, failures);
     }
 }
 
@@ -345,6 +433,33 @@ fn prepaint_entity_in_window<V: Render + 'static>(
         prepaint_sized(wrapper.into_any_element(), width, height, window, cx);
     }
     slot.borrow().unwrap_or_default()
+}
+
+fn prepaint_entity_with_probe<V: Render + 'static>(
+    entity: Entity<V>,
+    probe: &ChildLayoutProbe,
+    width: f32,
+    height: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Bounds<Pixels>, Vec<(String, Bounds<Pixels>)>) {
+    let slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+    window.resize(size(px(width), px(height)));
+    for _ in 0..2 {
+        probe.borrow_mut().clear();
+        let capture = Rc::clone(&slot);
+        let wrapper = div()
+            .w(px(width))
+            .h(px(height))
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(b) = children.first().copied() {
+                    *capture.borrow_mut() = Some(b);
+                }
+            })
+            .child(entity.clone());
+        prepaint_sized(wrapper.into_any_element(), width, height, window, cx);
+    }
+    (slot.borrow().unwrap_or_default(), probe.borrow().clone())
 }
 
 fn sample_picker_providers() -> Vec<PickerProvider> {
@@ -3376,65 +3491,78 @@ fn measure_agent_config_pane(
         });
 
         let scope = format!("agent_config[{tab:?}] {win_w}x{win_h} ({theme:?})");
-        let find_tag = |name: &str| {
-            probed
-                .iter()
-                .find(|(t, _)| t == name)
-                .map(|(_, b)| *b)
-        };
-        let hdr_root = find_tag("body-root[0]").unwrap_or_default();
-        let tab_root = find_tag("body-root[1]").unwrap_or_default();
-        let body_tab = find_tag("body-root[2]").unwrap_or_default();
-        let hdr_title = find_tag("body-header[0]").unwrap_or_default();
-        let hdr_actions = find_tag("body-header[1]").unwrap_or_default();
-        let scope_chip = find_tag("body-header-actions[1]").unwrap_or_default();
-        println!(
-            "[{scope}] outer=({:.1}x{:.1}) hdr_box=({:.1}x{:.1} b={:.1}) hdr_title_b={:.1} hdr_acts_b={:.1} scope=({:.1}x{:.1}) tabs_y={:.1} tab_body_y={:.1}",
-            px_f(outer.size.width),
-            px_f(outer.size.height),
-            px_f(hdr_root.size.width),
-            px_f(hdr_root.size.height),
-            bottom_of(hdr_root),
-            bottom_of(hdr_title),
-            bottom_of(hdr_actions),
-            px_f(scope_chip.size.width),
-            px_f(scope_chip.size.height),
-            px_f(tab_root.origin.y),
-            px_f(body_tab.origin.y),
-        );
-        if bottom_of(hdr_title) > px_f(tab_root.origin.y) + EPS
-            || bottom_of(hdr_actions) > px_f(tab_root.origin.y) + EPS
+        if probed.is_empty() {
+            failures.push(format!("{scope}: layout probe recorded zero children"));
+            continue;
+        }
+        let hdr_root = require_probed_tag(&scope, &probed, "body-root[0]", failures);
+        let tab_root = require_probed_tag(&scope, &probed, "body-root[1]", failures);
+        let body_tab = require_probed_tag(&scope, &probed, "body-root[2]", failures);
+        let hdr_title = require_probed_tag(&scope, &probed, "body-header[0]", failures);
+        let hdr_actions = require_probed_tag(&scope, &probed, "body-header[1]", failures);
+        let _ = require_probed_tag(&scope, &probed, "body-header-actions[0]", failures);
+        let scope_chip = require_probed_tag(&scope, &probed, "body-header-actions[1]", failures);
+        let _ = require_probed_tag(&scope, &probed, "tab-strip[0]", failures);
+        if let (Some(hdr_root), Some(tab_root), Some(body_tab), Some(hdr_title), Some(hdr_actions)) =
+            (hdr_root, tab_root, body_tab, hdr_title, hdr_actions)
         {
-            failures.push(format!(
-                "{scope}: header content overflows into tab_strip (title_b={:.1}, acts_b={:.1} > tabs_top={:.1})",
+            let scope_w = scope_chip.map(|b| px_f(b.size.width)).unwrap_or(0.0);
+            let scope_h = scope_chip.map(|b| px_f(b.size.height)).unwrap_or(0.0);
+            println!(
+                "[{scope}] outer=({:.1}x{:.1}) hdr_box=({:.1}x{:.1} b={:.1}) hdr_title_b={:.1} hdr_acts_b={:.1} scope=({:.1}x{:.1}) tabs_y={:.1} tab_body_y={:.1}",
+                px_f(outer.size.width),
+                px_f(outer.size.height),
+                px_f(hdr_root.size.width),
+                px_f(hdr_root.size.height),
+                bottom_of(hdr_root),
                 bottom_of(hdr_title),
                 bottom_of(hdr_actions),
-                px_f(tab_root.origin.y)
-            ));
-        }
-        if bottom_of(tab_root) > px_f(body_tab.origin.y) + EPS {
-            failures.push(format!(
-                "{scope}: tab_strip bottom {:.1} overlaps tab_body top {:.1}",
-                bottom_of(tab_root),
-                px_f(body_tab.origin.y)
-            ));
+                scope_w,
+                scope_h,
+                px_f(tab_root.origin.y),
+                px_f(body_tab.origin.y),
+            );
+            if bottom_of(hdr_title) > px_f(tab_root.origin.y) + EPS
+                || bottom_of(hdr_actions) > px_f(tab_root.origin.y) + EPS
+            {
+                failures.push(format!(
+                    "{scope}: header content overflows into tab_strip (title_b={:.1}, acts_b={:.1} > tabs_top={:.1})",
+                    bottom_of(hdr_title),
+                    bottom_of(hdr_actions),
+                    px_f(tab_root.origin.y)
+                ));
+            }
+            if bottom_of(tab_root) > px_f(body_tab.origin.y) + EPS {
+                failures.push(format!(
+                    "{scope}: tab_strip bottom {:.1} overlaps tab_body top {:.1}",
+                    bottom_of(tab_root),
+                    px_f(body_tab.origin.y)
+                ));
+            }
         }
         if tab == AgentConfigTab::Loaded {
-            let p0 = find_tag("loaded-pills[0]").unwrap_or_default();
-            let s1 = find_tag("loaded-summary-hdr[1]").unwrap_or_default();
-            let s2 = find_tag("loaded-summary-hdr[2]").unwrap_or_default();
-            let m0 = find_tag("loaded-mcp-hdr[0]").unwrap_or_default();
-            println!(
-                "  [{scope} chips] pill0=({:.1}x{:.1}) provider=({:.1}x{:.1}) counts=({:.1}x{:.1}) mcp0=({:.1}x{:.1})",
-                px_f(p0.size.width),
-                px_f(p0.size.height),
-                px_f(s1.size.width),
-                px_f(s1.size.height),
-                px_f(s2.size.width),
-                px_f(s2.size.height),
-                px_f(m0.size.width),
-                px_f(m0.size.height),
-            );
+            let p0 = require_probed_tag(&scope, &probed, "loaded-pills[0]", failures);
+            let s1 = require_probed_tag(&scope, &probed, "loaded-summary-hdr[1]", failures);
+            let s2 = require_probed_tag(&scope, &probed, "loaded-summary-hdr[2]", failures);
+            let m0 = require_probed_tag(&scope, &probed, "loaded-mcp-hdr[0]", failures);
+            if let (Some(p0), Some(s1), Some(s2), Some(m0)) = (p0, s1, s2, m0) {
+                println!(
+                    "  [{scope} chips] pill0=({:.1}x{:.1}) provider=({:.1}x{:.1}) counts=({:.1}x{:.1}) mcp0=({:.1}x{:.1})",
+                    px_f(p0.size.width),
+                    px_f(p0.size.height),
+                    px_f(s1.size.width),
+                    px_f(s1.size.height),
+                    px_f(s2.size.width),
+                    px_f(s2.size.height),
+                    px_f(m0.size.width),
+                    px_f(m0.size.height),
+                );
+            }
+        } else if tab == AgentConfigTab::Files {
+            let _ = require_probed_tag(&scope, &probed, "files-list-col[0]", failures);
+            let _ = require_probed_tag(&scope, &probed, "files-toolbar[0]", failures);
+            let _ = require_probed_tag(&scope, &probed, "files-toolbar-left[0]", failures);
+            let _ = require_probed_tag(&scope, &probed, "files-toolbar-actions[0]", failures);
         }
 
         if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
@@ -3453,11 +3581,18 @@ fn measure_agent_config_pane(
                 failures.push(format!("{scope}: zero-size {tag} ({w:.1}x{h:.1})"));
             }
             check_no_vertical_crush(&format!("{scope}:{tag}"), *b, failures);
-            if tag.starts_with("loaded-pills[")
+            if tag.starts_with("tab-strip[") {
+                check_single_line_control_not_wrapped(
+                    &format!("{scope}:{tag}"),
+                    *b,
+                    UNDERLINE_TAB_SINGLE_LINE_MAX_H_PX,
+                    failures,
+                );
+            } else if tag.starts_with("loaded-pills[")
                 || tag.starts_with("loaded-extra-chips[")
                 || tag.starts_with("body-header-actions[")
-                || tag.starts_with("tab-strip[")
                 || tag.starts_with("skills-legend[")
+                || tag.starts_with("files-toolbar-actions[")
                 || (tag.starts_with("loaded-summary-hdr[") && !tag.ends_with("[0]"))
                 || (tag.starts_with("mcp-card-hdr[") && !tag.ends_with("[0]"))
                 || (tag.starts_with("hooks-card-hdr[") && !tag.ends_with("[0]"))
@@ -3502,6 +3637,45 @@ fn measure_agent_config_pane(
                 check_siblings_no_overlap(&format!("{scope}:{group}"), items, failures);
             }
         }
+    }
+
+    let legacy_probe: AgentConfigLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+    pane.update(cx, |p, cx| {
+        p.theme_mode = theme;
+        p.active_tab = AgentConfigTab::Files;
+        p.selected_file = Some(("claude".to_string(), "CLAUDE.md".to_string()));
+        p.layout_probe = Some(Rc::clone(&legacy_probe));
+        cx.notify();
+    });
+    let (legacy_outer, legacy_probed) =
+        prepaint_entity_with_probe(pane.clone(), &legacy_probe, pane_w, pane_h, window, cx);
+    pane.update(cx, |p, _| {
+        p.layout_probe = None;
+    });
+    let legacy_scope = format!("agent_config[Files:legacy_preview] {win_w}x{win_h} ({theme:?})");
+    audit_probed_children(
+        &legacy_scope,
+        legacy_outer,
+        &legacy_probed,
+        &[
+            "body-root[0]",
+            "body-root[1]",
+            "body-root[2]",
+            "files-toolbar[0]",
+            "files-toolbar-left[0]",
+            "files-toolbar-actions[0]",
+        ],
+        &["body-header-actions[", "files-toolbar-actions["],
+        &[],
+        failures,
+    );
+    if legacy_probed
+        .iter()
+        .any(|(t, _)| t == "files-toolbar-actions[1]")
+    {
+        failures.push(format!(
+            "{legacy_scope}: legacy CLI file preview exposed extra write/delete toolbar buttons"
+        ));
     }
 }
 
@@ -3618,32 +3792,41 @@ fn measure_connections_pane(
         });
 
         let scope = format!("connections[{tab:?}] {win_w}x{win_h} ({theme:?})");
-        let find_conn = |name: &str| probed.iter().find(|(t, _)| t == name).map(|(_, b)| *b);
-        let conn_hdr_box = find_conn("connections-body-root[0]").unwrap_or_default();
-        let conn_tabs_box = find_conn("connections-body-root[1]").unwrap_or_default();
-        let conn_hdr0 = find_conn("connections-header[0]").unwrap_or_default();
-        let conn_hdr1 = find_conn("connections-header[1]").unwrap_or_default();
-        if bottom_of(conn_hdr0) > px_f(conn_tabs_box.origin.y) + EPS
-            || bottom_of(conn_hdr1) > px_f(conn_tabs_box.origin.y) + EPS
-        {
-            failures.push(format!(
-                "{scope}: header content overflows into tabs (hdr0_b={:.1}, hdr1_b={:.1} > tabs_y={:.1}, hdr_box_b={:.1})",
-                bottom_of(conn_hdr0),
-                bottom_of(conn_hdr1),
-                px_f(conn_tabs_box.origin.y),
-                bottom_of(conn_hdr_box),
-            ));
+        if probed.is_empty() {
+            failures.push(format!("{scope}: layout probe recorded zero children"));
+            continue;
         }
-        println!(
-            "[{scope}] outer=({:.1}x{:.1}) hdr_box=({:.1}x{:.1} b={:.1}) hdr0_b={:.1} tabs_y={:.1}",
-            px_f(outer.size.width),
-            px_f(outer.size.height),
-            px_f(conn_hdr_box.size.width),
-            px_f(conn_hdr_box.size.height),
-            bottom_of(conn_hdr_box),
-            bottom_of(conn_hdr0),
-            px_f(conn_tabs_box.origin.y),
-        );
+        let conn_hdr_box = require_probed_tag(&scope, &probed, "connections-body-root[0]", failures);
+        let conn_tabs_box = require_probed_tag(&scope, &probed, "connections-body-root[1]", failures);
+        let conn_hdr0 = require_probed_tag(&scope, &probed, "connections-header[0]", failures);
+        let conn_hdr1 = require_probed_tag(&scope, &probed, "connections-header[1]", failures);
+        let _ = require_probed_tag(&scope, &probed, "connections-header-actions[0]", failures);
+        let _ = require_probed_tag(&scope, &probed, "connections-tabs[0]", failures);
+        if let (Some(conn_hdr_box), Some(conn_tabs_box), Some(conn_hdr0), Some(conn_hdr1)) =
+            (conn_hdr_box, conn_tabs_box, conn_hdr0, conn_hdr1)
+        {
+            if bottom_of(conn_hdr0) > px_f(conn_tabs_box.origin.y) + EPS
+                || bottom_of(conn_hdr1) > px_f(conn_tabs_box.origin.y) + EPS
+            {
+                failures.push(format!(
+                    "{scope}: header content overflows into tabs (hdr0_b={:.1}, hdr1_b={:.1} > tabs_y={:.1}, hdr_box_b={:.1})",
+                    bottom_of(conn_hdr0),
+                    bottom_of(conn_hdr1),
+                    px_f(conn_tabs_box.origin.y),
+                    bottom_of(conn_hdr_box),
+                ));
+            }
+            println!(
+                "[{scope}] outer=({:.1}x{:.1}) hdr_box=({:.1}x{:.1} b={:.1}) hdr0_b={:.1} tabs_y={:.1}",
+                px_f(outer.size.width),
+                px_f(outer.size.height),
+                px_f(conn_hdr_box.size.width),
+                px_f(conn_hdr_box.size.height),
+                bottom_of(conn_hdr_box),
+                bottom_of(conn_hdr0),
+                px_f(conn_tabs_box.origin.y),
+            );
+        }
         if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
             failures.push(format!(
                 "{scope}: outer collapsed to {:.1}x{:.1}",
@@ -3659,9 +3842,21 @@ fn measure_connections_pane(
                 failures.push(format!("{scope}: zero-size {tag} ({w:.1}x{h:.1})"));
             }
             check_no_vertical_crush(&format!("{scope}:{tag}"), *b, failures);
-            if tag.starts_with("connections-header-actions[")
-                || tag.starts_with("connections-tabs[")
-            {
+            if tag == "connections-header-actions[2]" {
+                check_single_line_control_not_wrapped(
+                    &format!("{scope}:{tag}"),
+                    *b,
+                    CTA_SINGLE_LINE_MAX_H_PX,
+                    failures,
+                );
+            } else if tag.starts_with("connections-tabs[") {
+                check_single_line_control_not_wrapped(
+                    &format!("{scope}:{tag}"),
+                    *b,
+                    UNDERLINE_TAB_SINGLE_LINE_MAX_H_PX,
+                    failures,
+                );
+            } else if tag.starts_with("connections-header-actions[") {
                 check_chip_or_pill_not_crushed(&format!("{scope}:{tag}"), *b, failures);
             }
             if right_of(*b) > right_of(outer) + EPS || px_f(b.origin.x) < px_f(outer.origin.x) - EPS
@@ -3738,6 +3933,7 @@ fn measure_settings_all_tabs(
         });
 
         let root_bounds = root_slot.borrow().unwrap_or_default();
+        let probed = probe_slot.borrow().clone();
         let scope = format!("settings[{tab:?}] {win_w}x{win_h} ({theme:?})");
         if px_f(root_bounds.size.width) <= 0.0 || px_f(root_bounds.size.height) <= 0.0 {
             failures.push(format!(
@@ -3746,23 +3942,24 @@ fn measure_settings_all_tabs(
                 px_f(root_bounds.size.height)
             ));
         }
-        let root_left = px_f(root_bounds.origin.x);
-        let root_right = right_of(root_bounds);
-        for (tag, b) in probe_slot.borrow().iter() {
-            let w = px_f(b.size.width);
-            let h = px_f(b.size.height);
-            if w <= 0.0 || h <= 0.0 {
-                failures.push(format!("{scope}: zero-size {tag} ({w:.1}x{h:.1})"));
-            }
-            check_no_vertical_crush(&format!("{scope}:{tag}"), *b, failures);
-            if px_f(b.origin.x) < root_left - EPS || right_of(*b) > root_right + EPS {
-                failures.push(format!(
-                    "{scope}: {tag} overflow [{:.1}..{:.1}] outside [{root_left:.1}..{root_right:.1}]",
-                    px_f(b.origin.x),
-                    right_of(*b)
-                ));
-            }
-        }
+        audit_probed_children(
+            &scope,
+            root_bounds,
+            &probed,
+            &[
+                "settings-header[0]",
+                "settings-tabs[0]",
+                "settings-tabs[1]",
+                "settings-tabs[2]",
+                "settings-tabs[3]",
+                "settings-tabs[4]",
+                "settings-tabs[5]",
+                "settings-body[0]",
+            ],
+            &["settings-tabs[", "proj-autonomy-pills["],
+            &[],
+            failures,
+        );
     }
 }
 
@@ -3779,11 +3976,14 @@ fn measure_all_secondary_screens(
         AutomationRecord, AutomationRunRecord, BotHealthEntryDto, BotHealthStatusDto,
         BotSkillHealthSummaryDto, BotSkillHealthTotalsDto, FactoryItemRecord, FactoryLessonRecord,
         FactoryLoopRecord, FactoryProjectState, FactoryScorecard, GithubIssueRecord,
-        GithubPrRecord, IncidentRecordEntry, IncidentsStoreResponse, NetworkListeningMode,
-        NetworkStatus, ProjectAutomationSettings, ProviderRegistry, ScorecardParticipantRow,
-        SetupCheck, SetupCheckState, SetupStatusResponse, StudioDeliverableRecord,
-        StudioRecipeRecord, StudioRecord, TailscaleStatus, TokenCountsSummary, UsageBucket,
-        UsageReportResponse,
+        GithubPrRecord, HillClimbRoundSummaryDto, HillClimbRunSummaryDto,
+        HillClimbRunsResponseDto, IncidentRecordEntry, IncidentSeverityDto,
+        IncidentsStoreResponse, NetworkListeningMode, NetworkStatus, OncallReproPlanDto,
+        OncallReproRunsResponseDto, ParsedIncidentSignalsDto, ProjectAutomationSettings,
+        ProviderRegistry, ReproApprovalStatusDto, ReproEvidenceReceiptDto, ReproSurfaceDto,
+        ScorecardParticipantRow, SetupCheck, SetupCheckState, SetupStatusResponse,
+        StudioDeliverableRecord, StudioRecipeRecord, StudioRecord, TailscaleStatus,
+        TokenCountsSummary, UsageBucket, UsageReportResponse,
     };
     use serde_json::json;
 
@@ -3850,18 +4050,52 @@ fn measure_all_secondary_screens(
         p
     });
     for tab in AutomationsTab::ALL {
+        let probe: ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
         auto_pane.update(cx, |p, cx| {
             p.active_tab = tab;
+            p.layout_probe = Some(Rc::clone(&probe));
             cx.notify();
         });
-        let outer = prepaint_entity_in_window(auto_pane.clone(), pane_w, pane_h, window, cx);
+        let (outer, probed) =
+            prepaint_entity_with_probe(auto_pane.clone(), &probe, pane_w, pane_h, window, cx);
+        auto_pane.update(cx, |p, _| {
+            p.layout_probe = None;
+        });
+        let scope = format!("automations[{tab:?}] {win_w}x{win_h} ({theme:?})");
         if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
             failures.push(format!(
-                "automations[{tab:?}] {win_w}x{win_h} ({theme:?}): collapsed ({:.1}x{:.1})",
+                "{scope}: collapsed ({:.1}x{:.1})",
                 px_f(outer.size.width),
                 px_f(outer.size.height)
             ));
         }
+        let mut req_tags = vec![
+            "auto-top-bar[0]",
+            "auto-top-bar[1]",
+            "auto-top-left[0]",
+            "auto-top-left[1]",
+            "auto-tabs[0]",
+            "auto-top-actions[0]",
+        ];
+        if tab == AutomationsTab::List {
+            req_tags.push("auto-trig-filters[0]");
+        } else if tab == AutomationsTab::Runs {
+            req_tags.push("auto-run-filters[0]");
+        }
+        audit_probed_children(
+            &scope,
+            outer,
+            &probed,
+            &req_tags,
+            &[
+                "auto-tabs[",
+                "auto-top-actions[",
+                "auto-trig-filters[",
+                "auto-run-filters[",
+            ],
+            &[],
+            failures,
+        );
     }
 
     let health_pane = cx.new(|cx| {
@@ -3915,20 +4149,178 @@ fn measure_all_secondary_screens(
                     }],
                     skills: Vec::new(),
                 }),
+                repro_runs: Some(OncallReproRunsResponseDto {
+                    schema_version: "oncall-repro/1".to_string(),
+                    generated_at: "2026-12-04T00:00:00Z".to_string(),
+                    total: 1,
+                    awaiting_approval: 1,
+                    approved: 0,
+                    rejected: 0,
+                    runs: vec![OncallReproPlanDto {
+                        schema_version: "oncall-repro/1".to_string(),
+                        plan_id: "plan-audit-1".to_string(),
+                        created_at: "2026-12-04T00:00:00Z".to_string(),
+                        updated_at: "2026-12-04T00:00:00Z".to_string(),
+                        title: "데스크톱 회귀 점검 재현 계획".to_string(),
+                        incident_summary: "칩 줄바꿈 회귀 여부 확인".to_string(),
+                        surface: ReproSurfaceDto::Gpui,
+                        severity: IncidentSeverityDto::High,
+                        baseline_ref: "HEAD~1".to_string(),
+                        target_ref: "main".to_string(),
+                        affected_route: Some("/bots".to_string()),
+                        target_url: None,
+                        execution_mode: "read_only_sandbox".to_string(),
+                        approval_status: ReproApprovalStatusDto::AwaitingOwnerApproval,
+                        decision_actor: None,
+                        decision_reason: None,
+                        decided_at: None,
+                        signals: ParsedIncidentSignalsDto {
+                            http_statuses: vec![503],
+                            error_classes: Vec::new(),
+                            routes: vec!["/bots".to_string()],
+                            selectors: Vec::new(),
+                            candidate_refs: Vec::new(),
+                            feature_map_journeys: Vec::new(),
+                        },
+                        steps: Vec::new(),
+                        evidence_receipt: ReproEvidenceReceiptDto {
+                            spec_sha256: "abc123".to_string(),
+                            redaction_applied: true,
+                            redacted_field_count: 1,
+                            paid_llm_calls: 0,
+                            auto_mutate: false,
+                            not_af_run_done: true,
+                            verified_scope: vec!["redaction".to_string()],
+                            unverified_scope: vec!["sandbox_run".to_string()],
+                        },
+                    }],
+                }),
+                hill_climb_runs: Some(HillClimbRunsResponseDto {
+                    schema_version: "hill-climb-summary/1".to_string(),
+                    generated_at: "2026-12-04T00:00:00Z".to_string(),
+                    hard_max_rounds_cap: 3,
+                    offline_layer_zero_default: true,
+                    total_runs: 1,
+                    passing_runs: 1,
+                    escalated_runs: 0,
+                    runs: vec![HillClimbRunSummaryDto {
+                        run_id: "hc-audit-1".to_string(),
+                        skill_id: "write-for-work".to_string(),
+                        skill_version: "1.0.0".to_string(),
+                        verdict: "PASS".to_string(),
+                        baseline_score: 0.72,
+                        best_score: 0.86,
+                        skill_lift: 0.14,
+                        rounds_executed: 2,
+                        max_rounds: 3,
+                        hard_max_rounds_cap: 3,
+                        cumulative_rounds_used: 2,
+                        paid_llm_calls: 0,
+                        benchmark_sha256: Some("sha256-fixed".to_string()),
+                        blind_ab_winner: Some("candidate".to_string()),
+                        requires_owner_approval_to_swap_pin: true,
+                        updated_at: Some("2026-12-04T00:00:00Z".to_string()),
+                        rounds: vec![HillClimbRoundSummaryDto {
+                            round_number: 1,
+                            candidate_label: "plain-korean-v1".to_string(),
+                            incumbent_score: 0.72,
+                            candidate_score: 0.86,
+                            score_delta: 0.14,
+                            accepted: true,
+                            reason: "score improved".to_string(),
+                            estimated_cost_usd: 0.0,
+                        }],
+                    }],
+                }),
                 ..Default::default()
             },
             cx,
         );
         p
     });
-    let health_outer = prepaint_entity_in_window(health_pane, pane_w, pane_h, window, cx);
-    if px_f(health_outer.size.width) < pane_w - EPS || px_f(health_outer.size.height) < pane_h - EPS
-    {
-        failures.push(format!(
-            "health_studio {win_w}x{win_h} ({theme:?}): collapsed ({:.1}x{:.1})",
-            px_f(health_outer.size.width),
-            px_f(health_outer.size.height)
-        ));
+    for tab in HealthStudioTab::ALL {
+        let probe: ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+        health_pane.update(cx, |p, cx| {
+            p.set_tab(tab, cx);
+            p.layout_probe = Some(Rc::clone(&probe));
+            cx.notify();
+        });
+        let (health_outer, probed) =
+            prepaint_entity_with_probe(health_pane.clone(), &probe, pane_w, pane_h, window, cx);
+        health_pane.update(cx, |p, _| {
+            p.layout_probe = None;
+        });
+        let scope = format!("health_studio[{tab:?}] {win_w}x{win_h} ({theme:?})");
+        if px_f(health_outer.size.width) < pane_w - EPS
+            || px_f(health_outer.size.height) < pane_h - EPS
+        {
+            failures.push(format!(
+                "{scope}: collapsed ({:.1}x{:.1})",
+                px_f(health_outer.size.width),
+                px_f(health_outer.size.height)
+            ));
+        }
+        let mut req_tags = vec![
+            "health-header[0]",
+            "health-header[1]",
+            "health-tabs[0]",
+            "health-tabs[1]",
+            "health-tabs[2]",
+        ];
+        match tab {
+            HealthStudioTab::BotHealth => {
+                req_tags.extend([
+                    "health-filter-bar[0]",
+                    "health-window-row[0]",
+                    "health-status-row[0]",
+                ]);
+            }
+            HealthStudioTab::OncallRepro => {
+                req_tags.extend([
+                    "health-repro-surfaces[0]",
+                    "health-repro-create-actions[0]",
+                    "health-repro-create-actions[1]",
+                ]);
+            }
+            HealthStudioTab::HillClimb => {
+                req_tags.extend([
+                    "health-hill-stats[0]",
+                    "health-hill-card-hdr[0]",
+                    "health-hill-card-pills[0]",
+                    "health-hill-card-pills[1]",
+                ]);
+            }
+        }
+        audit_probed_children(
+            &scope,
+            health_outer,
+            &probed,
+            &req_tags,
+            &[
+                "health-tabs[",
+                "health-window-row[",
+                "health-status-row[",
+                "health-repro-surfaces[",
+                "health-hill-card-pills[",
+            ],
+            &["health-header[1]", "health-repro-create-actions[0]"],
+            failures,
+        );
+        if tab == HealthStudioTab::OncallRepro
+            && let Some(cta_b) = require_probed_tag(
+                &scope,
+                &probed,
+                "health-repro-create-actions[1]",
+                failures,
+            )
+        {
+            check_single_line_control_not_wrapped(
+                &format!("{scope}:health-repro-create-actions[1]"),
+                cta_b,
+                CTA_SINGLE_LINE_MAX_H_PX,
+                failures,
+            );
+        }
     }
 
     let palette = ThemePalette::for_mode(theme);
@@ -4080,15 +4472,45 @@ fn measure_all_secondary_screens(
         p
     });
     for tab in FactoryIncidentsTab::ALL {
-        fi_pane.update(cx, |p, cx| p.set_tab(tab, cx));
-        let outer = prepaint_entity_in_window(fi_pane.clone(), pane_w, pane_h, window, cx);
+        let probe: ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+        fi_pane.update(cx, |p, cx| {
+            p.set_tab(tab, cx);
+            p.layout_probe = Some(Rc::clone(&probe));
+            cx.notify();
+        });
+        let (outer, probed) =
+            prepaint_entity_with_probe(fi_pane.clone(), &probe, pane_w, pane_h, window, cx);
+        fi_pane.update(cx, |p, _| {
+            p.layout_probe = None;
+        });
+        let scope = format!("factory_incidents[{tab:?}] {win_w}x{win_h} ({theme:?})");
         if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
             failures.push(format!(
-                "factory_incidents[{tab:?}] {win_w}x{win_h} ({theme:?}): collapsed ({:.1}x{:.1})",
+                "{scope}: collapsed ({:.1}x{:.1})",
                 px_f(outer.size.width),
                 px_f(outer.size.height)
             ));
         }
+        let mut req_tags = vec![
+            "fi-top-bar[0]",
+            "fi-top-bar[1]",
+            "fi-top-left[0]",
+            "fi-top-left[1]",
+            "fi-tabs[0]",
+            "fi-top-actions[0]",
+        ];
+        if tab == FactoryIncidentsTab::Factory {
+            req_tags.extend(["fi-autonomy-chips[0]", "fi-kpi-strip[0]"]);
+        }
+        audit_probed_children(
+            &scope,
+            outer,
+            &probed,
+            &req_tags,
+            &["fi-tabs[", "fi-autonomy-chips["],
+            &[],
+            failures,
+        );
     }
 
     let st_pane = cx.new(|cx| {
@@ -4140,15 +4562,44 @@ fn measure_all_secondary_screens(
         p
     });
     for tab in StudiosThinkTab::ALL {
-        st_pane.update(cx, |p, cx| p.set_tab(tab, cx));
-        let outer = prepaint_entity_in_window(st_pane.clone(), pane_w, pane_h, window, cx);
+        let probe: ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+        st_pane.update(cx, |p, cx| {
+            p.set_tab(tab, cx);
+            p.layout_probe = Some(Rc::clone(&probe));
+            cx.notify();
+        });
+        let (outer, probed) =
+            prepaint_entity_with_probe(st_pane.clone(), &probe, pane_w, pane_h, window, cx);
+        st_pane.update(cx, |p, _| {
+            p.layout_probe = None;
+        });
+        let scope = format!("studios_think[{tab:?}] {win_w}x{win_h} ({theme:?})");
         if px_f(outer.size.width) < pane_w - EPS || px_f(outer.size.height) < pane_h - EPS {
             failures.push(format!(
-                "studios_think[{tab:?}] {win_w}x{win_h} ({theme:?}): collapsed ({:.1}x{:.1})",
+                "{scope}: collapsed ({:.1}x{:.1})",
                 px_f(outer.size.width),
                 px_f(outer.size.height)
             ));
         }
+        let mut req_tags = vec![
+            "st-top-bar[0]",
+            "st-top-bar[1]",
+            "st-top-left[0]",
+            "st-top-left[1]",
+            "st-tabs[0]",
+        ];
+        if tab == StudiosThinkTab::Think {
+            req_tags.extend(["st-think-modes[0]", "st-think-lenses[0]"]);
+        }
+        audit_probed_children(
+            &scope,
+            outer,
+            &probed,
+            &req_tags,
+            &["st-tabs[", "st-think-modes[", "st-think-lenses["],
+            &["st-top-bar[1]"],
+            failures,
+        );
     }
 
     let wb_pane = cx.new(|cx| {
@@ -4197,15 +4648,40 @@ fn measure_all_secondary_screens(
         p
     });
     for tab in WorkbenchSectionTab::ALL {
-        wb_pane.update(cx, |p, cx| p.set_tab(tab, cx));
-        let outer = prepaint_entity_in_window(wb_pane.clone(), DIFF_W, pane_h, window, cx);
+        let probe: ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+        wb_pane.update(cx, |p, cx| {
+            p.set_tab(tab, cx);
+            p.layout_probe = Some(Rc::clone(&probe));
+            cx.notify();
+        });
+        let (outer, probed) =
+            prepaint_entity_with_probe(wb_pane.clone(), &probe, DIFF_W, pane_h, window, cx);
+        wb_pane.update(cx, |p, _| {
+            p.layout_probe = None;
+        });
+        let scope = format!("workbench_git[{tab:?}] {win_w}x{win_h} ({theme:?})");
         if px_f(outer.size.width) < DIFF_W - EPS || px_f(outer.size.height) < pane_h - EPS {
             failures.push(format!(
-                "workbench_git[{tab:?}] {win_w}x{win_h} ({theme:?}): collapsed ({:.1}x{:.1})",
+                "{scope}: collapsed ({:.1}x{:.1})",
                 px_f(outer.size.width),
                 px_f(outer.size.height)
             ));
         }
+        let mut req_tags = vec!["wb-tabs[0]", "wb-tabs[1]"];
+        if tab == WorkbenchSectionTab::GitAndGithub {
+            req_tags.extend(["wb-git-hdr[0]", "wb-git-hdr[1]"]);
+        } else {
+            req_tags.extend(["wb-pty-actions[0]", "wb-pty-actions[1]"]);
+        }
+        audit_probed_children(
+            &scope,
+            outer,
+            &probed,
+            &req_tags,
+            &["wb-tabs[", "wb-pty-actions["],
+            &["wb-git-hdr[1]"],
+            failures,
+        );
     }
 
     let setup_probe = new_probe();
@@ -4289,6 +4765,94 @@ fn measure_all_secondary_screens(
             px_f(pairing_outer.size.width),
             px_f(pairing_outer.size.height)
         ));
+    }
+
+    measure_main_chip_rows(window, cx, pane_w, palette, theme, failures);
+}
+
+fn measure_main_chip_rows(
+    window: &mut Window,
+    cx: &mut App,
+    pane_w: f32,
+    palette: &'static ThemePalette,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    let custom_ids = [
+        "nightly-regression-check",
+        "release-gate-verify",
+        "mobile-qa-smoke",
+        "skill-hill-climb",
+    ];
+    for width in [pane_w, 280.0f32] {
+        let probe: ChildLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+        let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+        let outer_cap = Rc::clone(&outer_slot);
+        let mut flow_list = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(11.0))
+                    .child("작업 흐름"),
+            );
+        for (cidx, id) in custom_ids.iter().enumerate() {
+            flow_list = flow_list.child(render_custom_flow_chip(
+                ("audit-custom-flow", cidx),
+                *id,
+                palette,
+            ));
+        }
+        let strip = div()
+            .w(px(width))
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(probe_div_children(
+                Some(&probe),
+                "project-tasks-custom-flows",
+                flow_list,
+            ))
+            .child(render_connections_channel_chips(palette, Some(&probe)));
+        let wrapper = div()
+            .w(px(width))
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(first) = children.first().copied() {
+                    *outer_cap.borrow_mut() = Some(first);
+                }
+            })
+            .child(strip);
+        prepaint_sized(wrapper.into_any_element(), width, 320.0, window, cx);
+        let outer = outer_slot.borrow().unwrap_or_default();
+        let probed = probe.borrow().clone();
+        let scope = format!("main_chip_rows w={width:.0} ({theme:?})");
+        audit_probed_children(
+            &scope,
+            outer,
+            &probed,
+            &[
+                "project-tasks-custom-flows[0]",
+                "project-tasks-custom-flows[1]",
+                "project-tasks-custom-flows[2]",
+                "project-tasks-custom-flows[3]",
+                "project-tasks-custom-flows[4]",
+                "connections-card-channels[0]",
+                "connections-card-channels[1]",
+                "connections-card-channels[2]",
+                "connections-card-channels[3]",
+                "connections-card-channels[4]",
+            ],
+            &["project-tasks-custom-flows[", "connections-card-channels["],
+            &[],
+            failures,
+        );
     }
 }
 
