@@ -14067,7 +14067,7 @@ fn resolve_context_label(
             .to_string(),
         CenterMode::Connections => "연결 · 채널".to_string(),
         CenterMode::Schedule => "일정".to_string(),
-        CenterMode::HealthStudio => "건강 스튜디오".to_string(),
+        CenterMode::HealthStudio => "운영 점검".to_string(),
         CenterMode::Reports => "사용량 · 리포트".to_string(),
         CenterMode::Automations => "자동화 관리".to_string(),
         CenterMode::FactoryIncidents => "팩토리 · 장애".to_string(),

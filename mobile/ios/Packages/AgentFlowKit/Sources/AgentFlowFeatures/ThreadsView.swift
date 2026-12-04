@@ -81,8 +81,8 @@ public struct ThreadsView: View {
                     if let onOpenHealthStudio {
                         Button(action: onOpenHealthStudio) {
                             NavRowLabel(
-                                title: "봇·스킬 건강 스튜디오",
-                                subtitle: "실행 건강, 온콜 재현, 힐클라이밍"
+                                title: "봇·스킬 운영 점검",
+                                subtitle: "실행 상태, 문제 재현, 스킬 자동 개선"
                             )
                             .agentFlowCard()
                         }

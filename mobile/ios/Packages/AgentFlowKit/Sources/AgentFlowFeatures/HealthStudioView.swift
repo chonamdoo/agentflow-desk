@@ -36,10 +36,14 @@ public struct HealthStudioView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                Text("봇의 실행 상태와 비용을 확인하고, 문제가 생긴 작업을 안전하게 점검·개선하는 화면입니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+
                 if !isConnected {
                     EmptyStateCard(
                         title: "연결된 Desk가 없습니다",
-                        detail: "기기를 연결하면 봇·스킬 건강 지표, 온콜 재현 계획, 힐클라이밍 기록을 확인할 수 있습니다.",
+                        detail: "기기를 연결하면 봇·스킬 실행 상태, 문제 재현, 스킬 자동 개선 기록을 확인할 수 있습니다.",
                         actionTitle: "기기 연결",
                         action: onPair
                     )
@@ -66,7 +70,7 @@ public struct HealthStudioView: View {
             }
         }
         .screenBackground(palette)
-        .navigationTitle("봇·스킬 건강 스튜디오")
+        .navigationTitle("봇·스킬 운영 점검")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.large)
         #endif
@@ -129,6 +133,14 @@ public struct HealthStudioView: View {
 
     @ViewBuilder
     private func botHealthSection(state: HealthStudioState, palette: AgentFlowPalette) -> some View {
+        InlineNotice(
+            tone: .idle,
+            icon: "info.circle",
+            title: "봇·스킬 상태 안내",
+            detail: "최근 기간 동안 각 봇이 얼마나 안정적으로 완료됐는지, 캐시를 얼마나 재사용했는지, 비용이 얼마나 들었는지 한눈에 확인합니다."
+        )
+        .accessibilityIdentifier("health-studio-bot-intro")
+
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: AgentFlowSpace.u2) {
                 ForEach(HealthWindowDays.allCases) { window in
@@ -144,12 +156,12 @@ public struct HealthStudioView: View {
         }
 
         if let error = state.healthError {
-            RefusalNoticeBanner(title: "봇·스킬 건강 정보를 불러오지 못했습니다", detail: error)
+            RefusalNoticeBanner(title: "봇·스킬 상태 정보를 불러오지 못했습니다", detail: error)
                 .accessibilityIdentifier("health-studio-health-error")
         }
 
         if state.isLoadingHealth && state.healthSummary == nil {
-            loadingCard(title: "건강 지표를 집계하고 있습니다", palette: palette)
+            loadingCard(title: "상태 지표를 집계하고 있습니다", palette: palette)
         } else if let summary = state.healthSummary {
             LazyVGrid(
                 columns: [
@@ -189,14 +201,14 @@ public struct HealthStudioView: View {
                 kpiCard(
                     label: "추정 비용",
                     value: HealthStudioFormat.usd(summary.totalEstimatedCostUsd),
-                    detail: "원장 단가 집계",
+                    detail: "기록된 사용량 기준",
                     tone: nil,
                     palette: palette
                 )
                 kpiCard(
                     label: "고정 스킬",
                     value: "\(summary.summary.totalPinnedSkills)",
-                    detail: "기본 번들 \(summary.bundledSkillCount)종",
+                    detail: "기본 제공 \(summary.bundledSkillCount)종",
                     tone: nil,
                     palette: palette
                 )
@@ -234,7 +246,7 @@ public struct HealthStudioView: View {
                 .accessibilityIdentifier("health-studio-failure-patterns")
             }
 
-            SectionHeading(text: "봇별 실행 건강")
+            SectionHeading(text: "봇별 실행 상태")
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: AgentFlowSpace.u2) {
                     ForEach(BotHealthFilter.allCases) { filter in
@@ -260,11 +272,11 @@ public struct HealthStudioView: View {
                 }
             }
 
-            SectionHeading(text: "스킬별 배포·건강 현황")
+            SectionHeading(text: "스킬별 배포·상태 현황")
             if summary.skills.isEmpty {
                 EmptyStateCard(
                     title: "고정된 스킬이 없습니다",
-                    detail: "봇에 스킬을 연결하면 정상·실패 분포와 번들 포함 여부가 여기에 표시됩니다."
+                    detail: "봇에 스킬을 연결하면 정상·실패 분포와 기본 제공 여부가 여기에 표시됩니다."
                 )
             } else {
                 ForEach(summary.skills) { skill in
@@ -289,7 +301,7 @@ public struct HealthStudioView: View {
             .agentFlowCard()
         } else if state.healthError == nil {
             EmptyStateCard(
-                title: "표시할 건강 데이터가 없습니다",
+                title: "표시할 상태 데이터가 없습니다",
                 detail: "최근 실행 기록이 쌓이면 봇 성공률, 캐시 적중률, 비용 추이가 여기에 표시됩니다."
             )
         }
@@ -351,7 +363,7 @@ public struct HealthStudioView: View {
                         .font(AgentFlowFont.monoSmall.weight(.semibold))
                         .foregroundStyle(palette.fg)
                     StatusPill(
-                        text: skill.bundledPresent ? "기본 번들" : "로컬 전용",
+                        text: skill.bundledPresent ? "기본 제공" : "로컬 전용",
                         tone: skill.bundledPresent ? .done : .needs
                     )
                 }
@@ -374,7 +386,7 @@ public struct HealthStudioView: View {
             tone: .needs,
             icon: "lock.shield",
             title: "승인·거절은 Mac Desk 소유자 세션에서만 가능합니다",
-            detail: "모바일에서는 읽기 전용 재현 계획 초안 작성과 승인 상태 조회만 지원합니다. 민감 정보는 저장 전에 자동으로 마스킹되며, 저장소나 원장을 자동으로 수정하지 않습니다."
+            detail: "앱이나 서비스에 문제가 생겼을 때, 최근 변경 전후를 비교해 문제를 다시 확인하는 점검 계획을 미리 만들어 둡니다. 모바일에서는 초안 작성과 상태 조회만 지원하며 코드나 실행 기록을 자동으로 바꾸지 않습니다. 민감한 정보는 저장 전에 가려지며, 재현 결과가 완료 판정이나 코드 병합 승인을 대신하지 않습니다."
         )
         .accessibilityIdentifier("oncall-repro-desktop-owner-notice")
 
@@ -382,8 +394,8 @@ public struct HealthStudioView: View {
             InlineNotice(
                 tone: .failed,
                 icon: "exclamationmark.octagon",
-                title: "온콜 재현 기능이 비활성화되어 있습니다",
-                detail: "현재 데스크톱 확장 기능이 꺼져 있어 온콜 재현을 사용할 수 없습니다. 데스크톱 설정에서 확장 기능을 켠 뒤 새로고침해 주세요."
+                title: "문제 재현 기능이 비활성화되어 있습니다",
+                detail: "현재 데스크톱 확장 기능이 꺼져 있어 문제 재현을 사용할 수 없습니다. 데스크톱 설정에서 확장 기능을 켠 뒤 새로고침해 주세요."
             )
             .accessibilityIdentifier("oncall-repro-capability-unavailable-notice")
         }
@@ -399,7 +411,7 @@ public struct HealthStudioView: View {
         }
 
         if let error = state.reproError, !state.reproCapabilityUnavailable {
-            RefusalNoticeBanner(title: "온콜 재현 목록을 불러오지 못했습니다", detail: error)
+            RefusalNoticeBanner(title: "점검 계획 목록을 불러오지 못했습니다", detail: error)
                 .accessibilityIdentifier("oncall-repro-load-error")
         }
 
@@ -411,24 +423,24 @@ public struct HealthStudioView: View {
                 ],
                 spacing: AgentFlowSpace.u2
             ) {
-                kpiCard(label: "전체 계획", value: "\(runsData.total)", detail: nil, tone: nil, palette: palette)
+                kpiCard(label: "전체 점검 계획", value: "\(runsData.total)", detail: "저장된 계획", tone: nil, palette: palette)
                 kpiCard(
-                    label: "승인 대기",
+                    label: "확인 대기",
                     value: "\(runsData.awaitingApproval)",
-                    detail: "Mac Desk 확인 필요",
+                    detail: "직접 검토 필요",
                     tone: runsData.awaitingApproval > 0 ? .needs : .idle,
                     palette: palette
                 )
-                kpiCard(label: "계획 승인됨", value: "\(runsData.approved)", detail: nil, tone: .done, palette: palette)
-                kpiCard(label: "거절됨", value: "\(runsData.rejected)", detail: nil, tone: .refusal, palette: palette)
+                kpiCard(label: "승인 완료", value: "\(runsData.approved)", detail: "검토 완료", tone: .done, palette: palette)
+                kpiCard(label: "거절됨", value: "\(runsData.rejected)", detail: "보류·거절", tone: .refusal, palette: palette)
             }
         }
 
         reproDraftFormCard(state: state, palette: palette)
 
-        SectionHeading(text: "저장된 재현 계획")
+        SectionHeading(text: "저장된 점검 계획")
         if state.isLoadingRepro && state.reproRuns == nil {
-            loadingCard(title: "온콜 재현 목록을 불러오고 있습니다", palette: palette)
+            loadingCard(title: "점검 계획 목록을 불러오고 있습니다", palette: palette)
         } else if let runs = state.reproRuns?.runs, !runs.isEmpty {
             ForEach(runs) { plan in
                 OncallReproPlanCard(
@@ -439,8 +451,8 @@ public struct HealthStudioView: View {
             }
         } else if !state.reproCapabilityUnavailable {
             EmptyStateCard(
-                title: "저장된 온콜 재현 계획이 없습니다",
-                detail: "위 양식에 장애 내용과 비교할 커밋을 입력하면 읽기 전용 재현 계획을 만듭니다."
+                title: "아직 만든 점검 계획이 없습니다",
+                detail: "위 양식에 문제 내용과 비교할 버전을 입력한 뒤 '점검 계획 만들기'를 눌러 시작해 보세요."
             )
         }
     }
@@ -450,16 +462,16 @@ public struct HealthStudioView: View {
 
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("새 온콜 재현 계획 만들기")
+                Text("최근 변경 비교 점검 계획 만들기")
                     .font(AgentFlowFont.title)
                     .foregroundStyle(palette.fg)
-                Text("장애 내용과 비교 기준을 입력하면 시크릿을 마스킹한 읽기 전용 재현 계획을 만듭니다.")
+                Text("확인할 영역과 문제 내용, 비교 기준을 입력하면 민감한 정보를 가린 뒤 읽기 전용 점검 계획 초안을 만듭니다. 유료 AI 호출 없이 무료로 실행됩니다.")
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg3)
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                fieldLabel("대상 표면", palette: palette)
+                fieldLabel("확인할 영역", palette: palette)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: AgentFlowSpace.u2) {
                         ForEach(ReproSurface.allCases) { surface in
@@ -568,7 +580,7 @@ public struct HealthStudioView: View {
             }
 
             HStack {
-                Text("유료 호출 0회 · 읽기 전용 샌드박스 계획")
+                Text("유료 AI 호출 없음 · 읽기 전용 점검 계획")
                     .font(AgentFlowFont.xxxs)
                     .foregroundStyle(palette.fg3)
                 Spacer(minLength: 0)
@@ -580,11 +592,11 @@ public struct HealthStudioView: View {
                 if state.isSubmittingReproPlan {
                     HStack(spacing: AgentFlowSpace.u2) {
                         ProgressView().controlSize(.small)
-                        Text("재현 계획 생성 중…")
+                        Text("점검 계획 만드는 중…")
                     }
                     .frame(maxWidth: .infinity)
                 } else {
-                    Text("재현 계획 생성")
+                    Text("점검 계획 만들기")
                         .frame(maxWidth: .infinity)
                 }
             }
@@ -625,18 +637,18 @@ public struct HealthStudioView: View {
         InlineNotice(
             tone: .running,
             icon: "lock.shield",
-            title: "최대 \(cap)라운드 유계 평가, 핀 교체는 Mac Desk 전용",
-            detail: "오프라인 기준(유료 호출 0회)으로 최대 \(cap)라운드까지만 단조 개선을 평가합니다. 블라인드 A/B에서 후보안이 앞서더라도 Mac Desk에서 소유자가 직접 승인하기 전까지 릴리스 핀은 교체되지 않습니다."
+            title: "최대 \(cap)회 오프라인 시험, 실제 적용은 Mac Desk 승인 필요",
+            detail: "봇이 쓰는 스킬(작업 지침)을 유료 AI 호출 없이 오프라인 시험으로 최대 \(cap)회까지 단계별로 다듬어 비교하는 기능입니다. 시험 점수가 올라도 Mac Desk에서 사용자가 직접 승인하기 전까지 실제 봇에 적용된 버전은 바뀌지 않습니다."
         )
         .accessibilityIdentifier("hill-climb-policy-notice")
 
         if let error = state.hillClimbError {
-            RefusalNoticeBanner(title: "힐클라이밍 기록을 불러오지 못했습니다", detail: error)
+            RefusalNoticeBanner(title: "스킬 자동 개선 시험 기록을 불러오지 못했습니다", detail: error)
                 .accessibilityIdentifier("hill-climb-load-error")
         }
 
         if state.isLoadingHillClimb && state.hillClimbRuns == nil {
-            loadingCard(title: "힐클라이밍 실행 기록을 불러오고 있습니다", palette: palette)
+            loadingCard(title: "스킬 자동 개선 시험 기록을 불러오고 있습니다", palette: palette)
         } else if let data = state.hillClimbRuns {
             LazyVGrid(
                 columns: [
@@ -645,22 +657,22 @@ public struct HealthStudioView: View {
                 ],
                 spacing: AgentFlowSpace.u2
             ) {
-                kpiCard(label: "총 실험", value: "\(data.totalRuns)", detail: nil, tone: nil, palette: palette)
-                kpiCard(label: "개선 통과", value: "\(data.passingRuns)", detail: nil, tone: .done, palette: palette)
+                kpiCard(label: "전체 시험", value: "\(data.totalRuns)", detail: "오프라인 기록", tone: nil, palette: palette)
+                kpiCard(label: "개선 성공", value: "\(data.passingRuns)", detail: "점수 향상 확인", tone: .done, palette: palette)
                 kpiCard(
-                    label: "재검토 필요",
+                    label: "직접 검토 필요",
                     value: "\(data.escalatedRuns)",
-                    detail: nil,
+                    detail: "\(cap)회 제한 도달",
                     tone: data.escalatedRuns > 0 ? .needs : .idle,
                     palette: palette
                 )
-                kpiCard(label: "라운드 상한", value: "\(cap)회", detail: "하드 캡", tone: .running, palette: palette)
+                kpiCard(label: "최대 반복 횟수", value: "\(cap)회", detail: "자동 중단 기준", tone: .running, palette: palette)
             }
 
             if data.runs.isEmpty {
                 EmptyStateCard(
-                    title: "오프라인 힐클라이밍 기록이 없습니다",
-                    detail: "봉인된 벤치마크 기반 블라인드 A/B 개선 실험을 실행하면 결과가 이곳에 집계됩니다."
+                    title: "아직 실행한 스킬 개선 시험이 없습니다",
+                    detail: "고정된 시험 기준으로 오프라인 스킬 개선을 실행하면 단계별 점수 변화와 승인 대기 결과가 이곳에 모입니다."
                 )
                 .accessibilityIdentifier("hill-climb-empty-state")
             } else {
@@ -670,8 +682,8 @@ public struct HealthStudioView: View {
             }
         } else if state.hillClimbError == nil {
             EmptyStateCard(
-                title: "오프라인 힐클라이밍 기록이 없습니다",
-                detail: "봉인된 벤치마크 기반 블라인드 A/B 개선 실험을 실행하면 결과가 이곳에 집계됩니다."
+                title: "아직 실행한 스킬 개선 시험이 없습니다",
+                detail: "고정된 시험 기준으로 오프라인 스킬 개선을 실행하면 단계별 점수 변화와 승인 대기 결과가 이곳에 모입니다."
             )
         }
     }
@@ -986,7 +998,7 @@ private struct HillClimbRunCard: View {
                 )
                 KindTag("블라인드 A/B · \(run.blindAbWinnerLabelKo)")
                 if run.requiresOwnerApprovalToSwapPin {
-                    KindTag("핀 교체: Mac Desk 승인 필요")
+                    KindTag("배포 변경: Mac Desk 승인 필요")
                 }
             }
 
@@ -1015,7 +1027,7 @@ private struct HillClimbRunCard: View {
 
             if !run.rounds.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("라운드별 단조 개선 추이")
+                    Text("라운드별 점수 변화")
                         .font(AgentFlowFont.xxxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
                     ForEach(run.rounds) { round in
@@ -1052,9 +1064,9 @@ private struct HillClimbRunCard: View {
                 VStack(alignment: .leading, spacing: 4) {
                     diagnosticRow("실행 ID", run.runId, palette: palette)
                     diagnosticRow("원시 판정 코드", run.verdict, palette: palette)
-                    diagnosticRow("벤치마크 봉인", run.benchmarkSha256 ?? "—", palette: palette)
+                    diagnosticRow("벤치마크 해시", run.benchmarkSha256 ?? "—", palette: palette)
                     diagnosticRow("유료 모델 호출", "\(run.paidLlmCalls)회", palette: palette)
-                    diagnosticRow("릴리스 핀 교체", run.requiresOwnerApprovalToSwapPin ? "소유자 승인 필수" : "확인 필요", palette: palette)
+                    diagnosticRow("배포 버전 교체", run.requiresOwnerApprovalToSwapPin ? "소유자 승인 필수" : "확인 필요", palette: palette)
                 }
                 .padding(.top, 4)
             } label: {

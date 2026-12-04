@@ -37,9 +37,9 @@ public enum HealthStudioTab: String, CaseIterable, Sendable, Equatable, Hashable
 
     public var labelKo: String {
         switch self {
-        case .botHealth: return "봇·스킬 건강"
-        case .oncallRepro: return "온콜 재현"
-        case .hillClimb: return "힐클라이밍"
+        case .botHealth: return "봇·스킬 상태"
+        case .oncallRepro: return "문제 재현"
+        case .hillClimb: return "스킬 자동 개선"
         }
     }
 
@@ -1070,7 +1070,7 @@ public enum HealthStudioFormat {
     ) -> String {
         switch code {
         case "capability_unavailable":
-            return "현재 확장 기능이 꺼져 있어 온콜 재현을 사용할 수 없습니다."
+            return "현재 확장 기능이 꺼져 있어 문제 재현을 사용할 수 없습니다."
         case "host_boot_hold":
             return "호스트가 대기 잠금 상태입니다. 잠금을 해제한 뒤 다시 시도해 주세요."
         case "owner_approval_required", "desktop_owner_required":

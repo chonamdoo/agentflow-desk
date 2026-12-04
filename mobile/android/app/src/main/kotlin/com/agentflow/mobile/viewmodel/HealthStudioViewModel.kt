@@ -36,9 +36,9 @@ enum class HealthStudioTab(
     val labelKo: String,
     val testTag: String,
 ) {
-    BOT_HEALTH("봇·스킬 건강", "health-studio-tab-health"),
-    ONCALL_REPRO("온콜 재현", "health-studio-tab-repro"),
-    HILL_CLIMB("힐클라이밍", "health-studio-tab-hill-climb"),
+    BOT_HEALTH("봇·스킬 상태", "health-studio-tab-health"),
+    ONCALL_REPRO("문제 재현", "health-studio-tab-repro"),
+    HILL_CLIMB("스킬 자동 개선", "health-studio-tab-hill-climb"),
 }
 
 enum class BotHealthFilter(
@@ -305,7 +305,7 @@ class HealthStudioViewModel @Inject constructor(
         }
 
         if (current.reproCapabilityUnavailable) {
-            val message = "현재 호스트에서 온콜 자동 재현 기능이 꺼져 있습니다. 데스크톱 설정에서 기능을 켠 뒤 다시 시도해 주세요."
+            val message = "현재 호스트에서 문제 재현 기능이 꺼져 있습니다. 데스크톱 설정에서 기능을 켠 뒤 다시 시도해 주세요."
             mutableState.update {
                 it.copy(form = it.form.copy(submitError = message, validationError = null))
             }
@@ -390,7 +390,7 @@ class HealthStudioViewModel @Inject constructor(
                 mutableState.update { it.copy(healthSummary = Loadable.Loaded(report)) }
             }.onFailure { error ->
                 mutableState.update {
-                    it.copy(healthSummary = Loadable.Failed(userFacingErrorMessage(error, "봇·스킬 건강 정보를 불러오지 못했습니다.")))
+                    it.copy(healthSummary = Loadable.Failed(userFacingErrorMessage(error, "봇·스킬 상태 정보를 불러오지 못했습니다.")))
                 }
             }
         }
@@ -428,7 +428,7 @@ class HealthStudioViewModel @Inject constructor(
                 val forbidden = studioError?.kind == HealthStudioFailureKind.FORBIDDEN
                 mutableState.update { current ->
                     current.copy(
-                        reproRuns = Loadable.Failed(userFacingErrorMessage(error, "온콜 재현 목록을 불러오지 못했습니다.")),
+                        reproRuns = Loadable.Failed(userFacingErrorMessage(error, "점검 계획 목록을 불러오지 못했습니다.")),
                         reproCapabilityUnavailable = capabilityOff,
                         reproReadOnlyBlocked = current.reproReadOnlyBlocked || forbidden,
                     )
@@ -452,7 +452,7 @@ class HealthStudioViewModel @Inject constructor(
                 mutableState.update { it.copy(hillClimbRuns = Loadable.Loaded(report)) }
             }.onFailure { error ->
                 mutableState.update {
-                    it.copy(hillClimbRuns = Loadable.Failed(userFacingErrorMessage(error, "힐클라이밍 기록을 불러오지 못했습니다.")))
+                    it.copy(hillClimbRuns = Loadable.Failed(userFacingErrorMessage(error, "스킬 자동 개선 시험 기록을 불러오지 못했습니다.")))
                 }
             }
         }

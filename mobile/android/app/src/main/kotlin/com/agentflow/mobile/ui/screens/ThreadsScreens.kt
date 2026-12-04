@@ -307,14 +307,14 @@ fun ThreadsScreen(
                         modifier = Modifier.weight(1f),
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Text("봇·스킬 건강 스튜디오", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Text("봇·스킬 운영 점검", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                         Text(
-                            "봇 성공률, 온콜 재현 계획, 스킬 힐클라이밍을 확인합니다.",
+                            "봇 실행 상태와 비용, 문제 재현, 스킬 자동 개선을 확인합니다.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = tokens.fg3,
                         )
                     }
-                    Icon(DsIcons.Chevron, contentDescription = "건강 스튜디오 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
+                    Icon(DsIcons.Chevron, contentDescription = "운영 점검 열기", tint = tokens.fg3, modifier = Modifier.size(20.dp))
                 }
             }
         }

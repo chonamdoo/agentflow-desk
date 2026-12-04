@@ -228,8 +228,8 @@ fun SettingsScreen(
                     SettingsRow(title = "안전·장애 이력", leading = DsIcons.Warning, onClick = onOpenIncidents)
                     HorizontalDivider(color = tokens.line)
                     SettingsRow(
-                        title = "봇·스킬 건강 스튜디오",
-                        subtitle = "봇 성공률, 온콜 재현 계획, 힐클라이밍",
+                        title = "봇·스킬 운영 점검",
+                        subtitle = "봇 실행 상태, 문제 재현, 스킬 자동 개선",
                         leading = DsIcons.Layers,
                         onClick = onOpenHealthStudio,
                         modifier = Modifier.testTag("settings-open-health-studio"),

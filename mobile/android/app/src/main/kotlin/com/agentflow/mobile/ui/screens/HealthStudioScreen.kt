@@ -103,7 +103,7 @@ fun HealthStudioScreen(
                         HeaderActionButton(
                             icon = DsIcons.Retry,
                             label = if (state.isRefreshing) "갱신 중" else "새로고침",
-                            contentDescription = "건강 스튜디오 새로고침",
+                            contentDescription = "운영 점검 새로고침",
                             onClick = onRefreshAll,
                             modifier = Modifier.testTag("health-studio-refresh-btn"),
                         )
@@ -114,8 +114,8 @@ fun HealthStudioScreen(
 
         item(key = "title") {
             ScreenTitle(
-                text = "봇·스킬 건강 스튜디오",
-                subtitle = "봇 성공률, 온콜 재현 계획 초안, 힐클라이밍 실험 결과를 확인합니다.",
+                text = "봇·스킬 운영 점검",
+                subtitle = "봇의 실행 상태와 비용을 확인하고, 문제가 생긴 작업을 안전하게 점검·개선하는 화면입니다.",
             )
         }
 
@@ -123,7 +123,7 @@ fun HealthStudioScreen(
             item(key = "unpaired") {
                 EmptyStateCard(
                     title = "연결된 Desk가 없습니다",
-                    body = "데스크톱과 기기를 연결하면 봇 건강 지표와 재현 계획을 볼 수 있습니다.",
+                    body = "데스크톱과 기기를 연결하면 봇 실행 상태와 비용, 문제 재현, 스킬 자동 개선을 볼 수 있습니다.",
                     actionLabel = "기기 연결",
                     onAction = onOpenPairing,
                 )
@@ -193,6 +193,16 @@ private fun LazyListScope.botHealthTabItems(
     onRetry: () -> Unit,
     loadingTextColor: Color,
 ) {
+    item(key = "bot-health-intro") {
+        NoticeBox(
+            title = "봇·스킬 상태 안내",
+            body = "최근 기간 동안 각 봇이 얼마나 안정적으로 완료됐는지, 캐시를 얼마나 재사용했는지, 비용이 얼마나 들었는지 한눈에 확인합니다.",
+            tone = NoticeTone.INFO,
+            emphasized = false,
+            modifier = Modifier.testTag("health-studio-bot-intro"),
+        )
+    }
+
     item(key = "window-selector") {
         Row(
             modifier = Modifier
@@ -216,7 +226,7 @@ private fun LazyListScope.botHealthTabItems(
         Loadable.Idle, Loadable.Loading -> {
             item(key = "health-loading") {
                 Text(
-                    text = "봇·스킬 건강 정보를 불러오는 중입니다.",
+                    text = "봇·스킬 상태 정보를 불러오는 중입니다.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = loadingTextColor,
                     modifier = Modifier.testTag("health-studio-bot-loading"),
@@ -226,7 +236,7 @@ private fun LazyListScope.botHealthTabItems(
         is Loadable.Failed -> {
             item(key = "health-error") {
                 NoticeBox(
-                    title = "봇·스킬 건강 정보를 불러오지 못했습니다",
+                    title = "봇·스킬 상태 정보를 불러오지 못했습니다",
                     body = loadable.message,
                     tone = NoticeTone.DANGER,
                     modifier = Modifier.testTag("health-studio-bot-error"),
@@ -291,13 +301,13 @@ private fun LazyListScope.botHealthTabItems(
                         StudioStatCard(
                             label = "추정 비용",
                             value = formatUsd(report.totalEstimatedCostUsd),
-                            detail = "사용 기록 집계",
+                            detail = "기록된 사용량 기준",
                             modifier = Modifier.weight(1f).testTag("health-stat-cost"),
                         )
                         StudioStatCard(
                             label = "고정 스킬",
                             value = totals.totalPinnedSkills.toString(),
-                            detail = "기본 번들 ${report.bundledSkillCount}종",
+                            detail = "기본 제공 ${report.bundledSkillCount}종",
                             modifier = Modifier.weight(1f).testTag("health-stat-skills"),
                         )
                     }
@@ -310,7 +320,7 @@ private fun LazyListScope.botHealthTabItems(
                 }
             }
 
-            item(key = "section-bots") { SectionLabel("봇별 실행 건강") }
+            item(key = "section-bots") { SectionLabel("봇별 실행 상태") }
 
             item(key = "bot-filters") {
                 Row(
@@ -349,7 +359,7 @@ private fun LazyListScope.botHealthTabItems(
                 }
             }
 
-            item(key = "section-skills") { SectionLabel("스킬별 배포·건강 현황") }
+            item(key = "section-skills") { SectionLabel("스킬별 배포·상태 현황") }
 
             if (report.skills.isEmpty()) {
                 item(key = "empty-skills") {
@@ -400,8 +410,8 @@ private fun LazyListScope.oncallReproTabItems(
 ) {
     item(key = "repro-safety-notice") {
         NoticeBox(
-            title = "소유자 승인은 맥 데스크톱에서만 진행합니다",
-            body = "모바일에서는 읽기 전용 재현 계획 초안을 만들고 목록을 확인할 수 있습니다. 계획 승인·거절과 실행은 맥 데스크톱 소유자 세션에서만 처리하며, 민감 정보는 저장 전에 자동으로 가려집니다.",
+            title = "승인·거절은 맥 데스크톱에서만 진행합니다",
+            body = "앱이나 서비스에 문제가 생겼을 때, 최근 변경 전후를 비교해 문제를 다시 확인하는 점검 계획을 미리 만들어 둡니다. 모바일에서는 초안 작성과 목록 조회만 지원하며 코드나 실행 기록을 자동으로 바꾸지 않습니다. 민감한 정보는 저장 전에 가려지며, 재현 결과가 완료 판정이나 코드 병합 승인을 대신하지 않습니다.",
             tone = NoticeTone.INFO,
             icon = DsIcons.Shield,
             modifier = Modifier.testTag("oncall-repro-safety-banner"),
@@ -411,8 +421,8 @@ private fun LazyListScope.oncallReproTabItems(
     if (state.reproCapabilityUnavailable) {
         item(key = "repro-capability-off") {
             NoticeBox(
-                title = "온콜 자동 재현 기능이 꺼져 있습니다",
-                body = "현재 호스트에서 온콜 자동 재현 기능이 비활성화되어 있습니다. 맥 데스크톱 설정에서 기능을 켠 뒤 새로고침해 주세요.",
+                title = "문제 재현 기능이 꺼져 있습니다",
+                body = "현재 호스트에서 문제 재현 기능이 비활성화되어 있습니다. 맥 데스크톱 설정에서 기능을 켠 뒤 새로고침해 주세요.",
                 tone = NoticeTone.WARN,
                 modifier = Modifier.testTag("oncall-repro-capability-off-banner"),
             )
@@ -440,13 +450,15 @@ private fun LazyListScope.oncallReproTabItems(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     StudioStatCard(
-                        label = "전체 계획",
+                        label = "전체 점검 계획",
                         value = loadedReport.total.toString(),
+                        detail = "저장된 계획",
                         modifier = Modifier.weight(1f).testTag("repro-stat-total"),
                     )
                     StudioStatCard(
-                        label = "승인 대기",
+                        label = "확인 대기",
                         value = loadedReport.awaitingApproval.toString(),
+                        detail = "직접 검토 필요",
                         modifier = Modifier.weight(1f).testTag("repro-stat-awaiting"),
                     )
                 }
@@ -455,13 +467,15 @@ private fun LazyListScope.oncallReproTabItems(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     StudioStatCard(
-                        label = "계획 승인됨",
+                        label = "승인 완료",
                         value = loadedReport.approved.toString(),
+                        detail = "승인 기록됨",
                         modifier = Modifier.weight(1f).testTag("repro-stat-approved"),
                     )
                     StudioStatCard(
                         label = "거절됨",
                         value = loadedReport.rejected.toString(),
+                        detail = "보류·거절",
                         modifier = Modifier.weight(1f).testTag("repro-stat-rejected"),
                     )
                 }
@@ -484,13 +498,13 @@ private fun LazyListScope.oncallReproTabItems(
         )
     }
 
-    item(key = "repro-runs-section") { SectionLabel("재현 계획 목록") }
+    item(key = "repro-runs-section") { SectionLabel("점검 계획 목록") }
 
     when (val loadable = state.reproRuns) {
         Loadable.Idle, Loadable.Loading -> {
             item(key = "repro-loading") {
                 Text(
-                    text = "온콜 재현 목록을 불러오는 중입니다.",
+                    text = "점검 계획 목록을 불러오는 중입니다.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = loadingTextColor,
                     modifier = Modifier.testTag("oncall-repro-loading"),
@@ -501,7 +515,7 @@ private fun LazyListScope.oncallReproTabItems(
             if (!state.reproCapabilityUnavailable) {
                 item(key = "repro-error") {
                     NoticeBox(
-                        title = "온콜 재현 목록을 불러오지 못했습니다",
+                        title = "점검 계획 목록을 불러오지 못했습니다",
                         body = loadable.message,
                         tone = NoticeTone.DANGER,
                         modifier = Modifier.testTag("oncall-repro-error"),
@@ -521,8 +535,8 @@ private fun LazyListScope.oncallReproTabItems(
             if (runs.isEmpty()) {
                 item(key = "repro-empty") {
                     EmptyStateCard(
-                        title = "저장된 온콜 재현 계획이 없습니다",
-                        body = "위 양식에 장애 내용과 비교할 커밋을 입력하면 읽기 전용 재현 계획 초안을 만듭니다.",
+                        title = "아직 만든 점검 계획이 없습니다",
+                        body = "위 양식에 문제 내용과 비교할 버전을 입력한 뒤 '점검 계획 만들기'를 눌러 시작해 보세요.",
                         modifier = Modifier.testTag("oncall-repro-empty"),
                     )
                 }
@@ -554,8 +568,8 @@ private fun LazyListScope.hillClimbTabItems(
 
     item(key = "hill-policy-banner") {
         NoticeBox(
-            title = "배포 고정 버전 교체는 맥 데스크톱 소유자 승인이 필요합니다",
-            body = "힐클라이밍은 오프라인 기준으로 최대 ${hardCap}라운드까지만 개선 여부를 비교합니다. 가림 비교(A/B)에서 점수가 올라도 맥 데스크톱에서 소유자가 승인하기 전까지 배포 고정 버전은 바뀌지 않습니다.",
+            title = "실제 봇 적용은 맥 데스크톱에서 직접 승인해야 합니다",
+            body = "봇이 쓰는 스킬(작업 지침)을 유료 AI 호출 없이 오프라인 시험으로 최대 ${hardCap}회까지 단계별로 다듬어 비교하는 기능입니다. 시험 점수가 올라도 맥 데스크톱에서 사용자가 직접 승인하기 전까지 실제 봇에 적용된 버전은 바뀌지 않습니다.",
             tone = NoticeTone.INFO,
             icon = DsIcons.Shield,
             modifier = Modifier.testTag("hill-climb-policy-banner"),
@@ -566,7 +580,7 @@ private fun LazyListScope.hillClimbTabItems(
         Loadable.Idle, Loadable.Loading -> {
             item(key = "hill-loading") {
                 Text(
-                    text = "힐클라이밍 실행 기록을 불러오는 중입니다.",
+                    text = "스킬 자동 개선 시험 기록을 불러오는 중입니다.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = loadingTextColor,
                     modifier = Modifier.testTag("health-studio-hill-climb-loading"),
@@ -576,7 +590,7 @@ private fun LazyListScope.hillClimbTabItems(
         is Loadable.Failed -> {
             item(key = "hill-error") {
                 NoticeBox(
-                    title = "힐클라이밍 기록을 불러오지 못했습니다",
+                    title = "스킬 자동 개선 시험 기록을 불러오지 못했습니다",
                     body = loadable.message,
                     tone = NoticeTone.DANGER,
                     modifier = Modifier.testTag("health-studio-hill-climb-error"),
@@ -602,13 +616,15 @@ private fun LazyListScope.hillClimbTabItems(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         StudioStatCard(
-                            label = "총 실험",
+                            label = "전체 시험",
                             value = report.totalRuns.toString(),
+                            detail = "오프라인 기록",
                             modifier = Modifier.weight(1f).testTag("hill-climb-stat-total"),
                         )
                         StudioStatCard(
-                            label = "개선 통과",
+                            label = "개선 성공",
                             value = report.passingRuns.toString(),
+                            detail = "점수 향상 확인",
                             modifier = Modifier.weight(1f).testTag("hill-climb-stat-passing"),
                         )
                     }
@@ -617,14 +633,15 @@ private fun LazyListScope.hillClimbTabItems(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         StudioStatCard(
-                            label = "재검토 필요",
+                            label = "직접 검토 필요",
                             value = report.escalatedRuns.toString(),
+                            detail = "${report.hardMaxRoundsCap}회 제한 도달",
                             modifier = Modifier.weight(1f).testTag("hill-climb-stat-escalated"),
                         )
                         StudioStatCard(
-                            label = "라운드 상한",
+                            label = "최대 반복 횟수",
                             value = "${report.hardMaxRoundsCap}회",
-                            detail = "고정 상한",
+                            detail = "자동 중단 기준",
                             modifier = Modifier.weight(1f).testTag("hill-climb-stat-cap"),
                         )
                     }
@@ -634,8 +651,8 @@ private fun LazyListScope.hillClimbTabItems(
             if (report.runs.isEmpty()) {
                 item(key = "hill-empty") {
                     EmptyStateCard(
-                        title = "아직 힐클라이밍 실행 기록이 없습니다",
-                        body = "맥 데스크톱에서 고정 평가셋으로 가림 비교(A/B) 개선 실험을 실행하면 결과가 여기에 집계됩니다.",
+                        title = "아직 실행한 스킬 개선 시험이 없습니다",
+                        body = "고정된 시험 기준으로 오프라인 스킬 개선을 실행하면 단계별 점수 변화와 승인 대기 결과가 이곳에 모입니다.",
                         modifier = Modifier.testTag("hill-climb-empty"),
                     )
                 }
@@ -823,7 +840,7 @@ private fun SkillHealthCard(skill: SkillHealthEntry) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    MonoTag(if (skill.bundledPresent) "기본 번들" else "로컬 전용")
+                    MonoTag(if (skill.bundledPresent) "기본 제공" else "로컬 전용")
                 }
                 Text(
                     text = "연결 봇 ${skill.pinnedBotCount}개, 활성 ${skill.activeBots.size}개, 정상 ${skill.healthyBots}개, 실패 ${skill.failingBots}개",
@@ -867,14 +884,14 @@ private fun OncallReproDraftCard(
     val enabled = canSubmit && !form.isSubmitting
 
     DsCard(modifier = Modifier.testTag("oncall-repro-form")) {
-        Text("새 온콜 재현 계획 초안", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+        Text("최근 변경 비교 점검 계획 만들기", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
         Text(
-            text = "실행 환경, 비교할 커밋, 장애 신호를 입력하면 민감 정보를 가린 뒤 읽기 전용 재현 단계 초안을 요청합니다.",
+            text = "확인할 영역, 비교할 버전, 문제 내용을 입력하면 민감한 정보를 가린 뒤 읽기 전용 점검 계획 초안을 만듭니다. 유료 AI 호출 없이 무료로 실행됩니다.",
             style = MaterialTheme.typography.bodyMedium,
             color = tokens.fg3,
         )
 
-        Text("실행 환경", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
+        Text("확인할 영역", style = MaterialTheme.typography.labelLarge, color = tokens.fg2)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -977,13 +994,13 @@ private fun OncallReproDraftCard(
         }
 
         Text(
-            text = "읽기 전용 초안 요청이며 유료 모델 호출 없이 서버에서 생성됩니다.",
+            text = "읽기 전용 점검 계획 초안이며 유료 AI 호출 없이 무료로 만들어집니다.",
             style = MaterialTheme.typography.labelMedium,
             color = tokens.fg3,
         )
 
         PrimaryActionButton(
-            label = if (form.isSubmitting) "계획 초안 생성 중…" else "재현 계획 초안 만들기",
+            label = if (form.isSubmitting) "점검 계획 만드는 중…" else "점검 계획 만들기",
             onClick = onSubmit,
             enabled = enabled,
             modifier = Modifier.fillMaxWidth().testTag("oncall-repro-submit-btn"),
@@ -1251,7 +1268,7 @@ private fun HillClimbRunCard(run: HillClimbRunSummary) {
                 text = "향상폭 ${formatLiftPoints(run.skillLift)}",
                 tone = if (run.skillLift > 0.0) StatusTone.DONE else StatusTone.IDLE,
             )
-            MonoTag("가림 비교(A/B) · ${run.blindAbWinnerLabelKo}")
+            MonoTag("블라인드 A/B · ${run.blindAbWinnerLabelKo}")
         }
 
         StudioMetricBar(

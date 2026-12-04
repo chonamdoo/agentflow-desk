@@ -31,6 +31,7 @@ import com.agentflow.mobile.ui.screens.formatScorePercent
 import com.agentflow.mobile.ui.screens.formatSkillVersion
 import com.agentflow.mobile.ui.screens.formatTokenCount
 import com.agentflow.mobile.ui.screens.formatUsd
+import com.agentflow.mobile.viewmodel.HealthStudioTab
 import com.agentflow.mobile.viewmodel.HealthStudioViewModel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -273,7 +274,7 @@ class HealthStudioViewModelTest {
                     kind = HealthStudioFailureKind.CAPABILITY_UNAVAILABLE,
                     code = "capability_unavailable",
                     httpStatus = 503,
-                    message = "현재 호스트에서 온콜 자동 재현 기능이 꺼져 있습니다.",
+                    message = "현재 호스트에서 문제 재현 기능이 꺼져 있습니다.",
                 ),
             )
             override suspend fun createOncallReproPlan(draft: CreateOncallReproPlanDraft): Result<OncallReproPlan> {
@@ -425,5 +426,13 @@ class HealthStudioViewModelTest {
         assertEquals("고정 버전", formatSkillVersion("  "))
         assertEquals("v1.2.0", formatSkillVersion("1.2.0"))
         assertEquals("v2.0", formatSkillVersion("v2.0"))
+    }
+
+    @Test
+    fun usesPlainKoreanTabLabelsPerAdr0003() {
+        assertEquals(
+            listOf("봇·스킬 상태", "문제 재현", "스킬 자동 개선"),
+            HealthStudioTab.entries.map { it.labelKo },
+        )
     }
 }

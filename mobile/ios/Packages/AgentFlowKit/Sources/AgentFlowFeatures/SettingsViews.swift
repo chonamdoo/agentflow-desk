@@ -142,7 +142,7 @@ public struct SettingsView: View {
                     navRow("모바일 QA", subtitle: "요청 조회·승인·플랫폼별 결과", action: onOpenQa, palette: palette)
                 }
                 if let onOpenHealthStudio {
-                    navRow("봇·스킬 건강 스튜디오", subtitle: "실행 건강, 온콜 재현, 힐클라이밍", action: onOpenHealthStudio, palette: palette)
+                    navRow("봇·스킬 운영 점검", subtitle: "실행 상태, 문제 재현, 스킬 자동 개선", action: onOpenHealthStudio, palette: palette)
                         .accessibilityIdentifier("settings-open-health-studio")
                 }
                 navRow("사용량", subtitle: "읽기 전용", action: onOpenUsage, palette: palette)

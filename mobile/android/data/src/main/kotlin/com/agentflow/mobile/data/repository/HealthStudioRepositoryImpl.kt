@@ -250,7 +250,7 @@ internal object HealthStudioMapper {
                 kind = HealthStudioFailureKind.CAPABILITY_UNAVAILABLE,
                 code = normalized,
                 httpStatus = status,
-                message = "현재 호스트에서 온콜 자동 재현 기능이 꺼져 있습니다. 데스크톱 설정에서 기능을 켠 뒤 다시 시도해 주세요.",
+                message = "현재 호스트에서 문제 재현 기능이 꺼져 있습니다. 데스크톱 설정에서 기능을 켠 뒤 다시 시도해 주세요.",
             )
             "host_boot_hold" -> HealthStudioException(
                 kind = HealthStudioFailureKind.BOOT_HOLD,

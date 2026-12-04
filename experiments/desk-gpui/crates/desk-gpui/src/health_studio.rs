@@ -43,9 +43,9 @@ impl HealthStudioTab {
 
     pub fn label_ko(self) -> &'static str {
         match self {
-            Self::BotHealth => "봇·스킬 건강",
-            Self::OncallRepro => "온콜 자동 재현",
-            Self::HillClimb => "힐클라이밍 스튜디오",
+            Self::BotHealth => "봇·스킬 상태",
+            Self::OncallRepro => "문제 재현",
+            Self::HillClimb => "스킬 자동 개선",
         }
     }
 }
@@ -218,7 +218,7 @@ pub fn translate_error_ko(raw: &str) -> String {
     const CODE_MESSAGES: &[(&str, &str)] = &[
         (
             "capability_unavailable",
-            "현재 확장 기능이 비활성화되어 온콜 자동 재현을 사용할 수 없습니다.",
+            "현재 확장 기능이 비활성화되어 문제 재현 기능을 사용할 수 없습니다.",
         ),
         (
             "host_boot_hold",
@@ -651,7 +651,7 @@ impl HealthStudioPane {
                             .child(neutral_chip(
                                 palette,
                                 if skill.bundled_present {
-                                    "기본 번들"
+                                    "기본 제공"
                                 } else {
                                     "로컬 전용"
                                 },
@@ -674,7 +674,16 @@ impl HealthStudioPane {
     }
 
     fn render_bot_health_tab(&self, palette: &ThemePalette, cx: &mut Context<Self>) -> Div {
-        let mut col = div().w_full().flex().flex_col().gap(px(16.0));
+        let mut col = div().w_full().flex().flex_col().gap(px(16.0)).child(
+            well_surface(palette)
+                .id("health-studio-bot-health-intro")
+                .w_full()
+                .p(px(12.0))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(palette.fg2))
+                .child("최근 기간 동안 각 봇이 얼마나 안정적으로 완료됐는지, 캐시를 얼마나 재사용했는지, 비용이 얼마나 들었는지 한눈에 확인합니다."),
+        );
 
         let mut filter_bar = div()
             .w_full()
@@ -765,9 +774,9 @@ impl HealthStudioPane {
                 .map(translate_error_ko)
                 .unwrap_or_else(|| {
                     if self.loading {
-                        "봇·스킬 건강 정보를 불러오는 중입니다…".to_string()
+                        "봇·스킬 상태 정보를 불러오는 중입니다…".to_string()
                     } else {
-                        "표시할 봇·스킬 건강 데이터가 아직 없습니다.".to_string()
+                        "표시할 봇·스킬 상태 데이터가 아직 없습니다.".to_string()
                     }
                 });
             return col.child(
@@ -822,14 +831,14 @@ impl HealthStudioPane {
                 "health-stat-cost",
                 "추정 비용",
                 format_usd(total_cost),
-                "원장 단가 집계",
+                "기록된 사용량 기준",
             ))
             .child(Self::render_stat_card(
                 palette,
                 "health-stat-skills",
                 "고정 스킬",
                 summary.summary.total_pinned_skills.to_string(),
-                format!("기본 번들 {}종", summary.bundled_skill_count),
+                format!("기본 제공 {}종", summary.bundled_skill_count),
             ));
         col = col.child(stats_row);
 
@@ -839,7 +848,7 @@ impl HealthStudioPane {
                 .text_size(px(type_scale::TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
-                .child(format!("봇별 실행 건강 ({})", visible_bots.len())),
+                .child(format!("봇별 실행 상태 ({})", visible_bots.len())),
         );
         if visible_bots.is_empty() {
             bots_section = bots_section.child(
@@ -861,7 +870,7 @@ impl HealthStudioPane {
                 .text_size(px(type_scale::TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette.fg))
-                .child(format!("스킬별 배포·건강 현황 ({})", summary.skills.len())),
+                .child(format!("스킬별 배포·상태 현황 ({})", summary.skills.len())),
         );
         if summary.skills.is_empty() {
             skills_section = skills_section.child(
@@ -910,7 +919,7 @@ impl HealthStudioPane {
                         .line_height(px(type_scale::LH_UI))
                         .text_color(rgb(palette.fg2))
                         .child(
-                            "온콜 자동 재현은 읽기 전용 재현 계획과 소유자 승인 기록만 관리하며 저장소·원장을 자동으로 수정하거나 실행하지 않습니다. 민감 정보는 저장 전에 마스킹되며, 재현 결과는 완료 판정이나 PR 머지 승인을 대신하지 않습니다.",
+                            "앱이나 서비스에 문제가 생겼을 때, 최근 변경 전후를 비교해 문제를 다시 확인하는 점검 계획을 미리 만들어 둡니다. 계획 생성과 승인 기록만 관리하며 코드나 실행 기록을 자동으로 바꾸지 않습니다. 민감한 정보는 저장 전에 가려지며, 재현 결과가 완료 판정이나 코드 병합 승인을 대신하지 않습니다.",
                         ),
                 ),
         );
@@ -931,7 +940,7 @@ impl HealthStudioPane {
                     .p(px(16.0))
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
-                    .child("확장 기능이 비활성화되어 온콜 자동 재현 기능이 꺼져 있습니다."),
+                    .child("확장 기능이 비활성화되어 문제 재현 기능이 꺼져 있습니다."),
             );
         }
 
@@ -991,14 +1000,14 @@ impl HealthStudioPane {
                     .text_size(px(type_scale::TITLE))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
-                    .child("기준 커밋 대비 읽기 전용 재현 계획 생성"),
+                    .child("최근 변경 비교 점검 계획 만들기"),
             )
             .child(
                 div()
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child(
-                        "대상 표면을 고르고 계획을 만들면 HEAD~1과 main의 읽기 전용 비교 단계와 증거 영수증 초안을 생성합니다(유료 모델 호출 0회).",
+                        "확인할 영역(데스크톱·웹·서버 API·iOS·Android)을 고른 뒤 버튼을 누르면, 직전 버전(HEAD~1)과 현재 버전(main)을 안전하게 비교할 단계와 확인 기록 초안을 만듭니다. 유료 AI 호출 없이 무료로 실행됩니다.",
                     ),
             )
             .child(surface_row)
@@ -1034,7 +1043,7 @@ impl HealthStudioPane {
                                     let req = CreateOncallReproPlanRequest {
                                         title: format!("{surface_ko} 회귀 점검 재현 계획"),
                                         incident_summary: format!(
-                                            "{surface_ko} 표면에서 기준 커밋(HEAD~1)과 main의 동작 차이를 읽기 전용으로 확인합니다."
+                                            "{surface_ko} 영역에서 직전 버전(HEAD~1)과 현재 버전(main)의 동작 차이를 읽기 전용으로 확인합니다."
                                         ),
                                         error_log: None,
                                         surface: Some(selected_surface),
@@ -1048,9 +1057,9 @@ impl HealthStudioPane {
                                 }),
                             )
                             .child(if self.submitting_plan {
-                                "계획 생성 중…"
+                                "점검 계획 만드는 중…"
                             } else {
-                                "재현 계획 생성"
+                                "점검 계획 만들기"
                             }),
                     ),
             );
@@ -1062,7 +1071,7 @@ impl HealthStudioPane {
                 .repro_error
                 .as_deref()
                 .map(translate_error_ko)
-                .unwrap_or_else(|| "온콜 재현 계획 목록을 불러오는 중입니다…".to_string());
+                .unwrap_or_else(|| "점검 계획 목록을 불러오는 중입니다…".to_string());
             return col.child(
                 well_surface(palette)
                     .p(px(14.0))
@@ -1081,23 +1090,23 @@ impl HealthStudioPane {
                 .child(Self::render_stat_card(
                     palette,
                     "repro-stat-total",
-                    "전체 재현 계획",
+                    "전체 점검 계획",
                     repro.total.to_string(),
                     "저장된 계획",
                 ))
                 .child(Self::render_stat_card(
                     palette,
                     "repro-stat-awaiting",
-                    "승인 대기",
+                    "확인 대기",
                     repro.awaiting_approval.to_string(),
-                    "소유자 검토 필요",
+                    "직접 검토 필요",
                 ))
                 .child(Self::render_stat_card(
                     palette,
                     "repro-stat-approved",
-                    "계획 승인됨",
+                    "승인 완료",
                     repro.approved.to_string(),
-                    "승인 기록 완료",
+                    "승인 기록됨",
                 ))
                 .child(Self::render_stat_card(
                     palette,
@@ -1114,7 +1123,7 @@ impl HealthStudioPane {
                     .p(px(16.0))
                     .text_size(px(type_scale::UI))
                     .text_color(rgb(palette.fg3))
-                    .child("저장된 온콜 재현 계획이 아직 없습니다."),
+                    .child("아직 만든 점검 계획이 없습니다. 위에서 확인할 영역을 고른 뒤 '점검 계획 만들기'를 눌러 시작해 보세요."),
             );
         }
 
@@ -1593,7 +1602,7 @@ impl HealthStudioPane {
                     .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.fg3))
                     .child(format!(
-                        "실행 ID: {} · 원시 판정: {} · 유료 호출: {} · 핀 교체: 소유자 승인 필수",
+                        "실행 ID: {} · 원시 판정: {} · 유료 호출: {} · 배포 버전 교체: 소유자 승인 필수",
                         run.run_id, run.verdict, run.paid_llm_calls
                     )),
             );
@@ -1633,7 +1642,7 @@ impl HealthStudioPane {
                         .line_height(px(type_scale::LH_UI))
                         .text_color(rgb(palette.fg2))
                         .child(format!(
-                            "유계 힐클라이밍은 오프라인 기준(유료 호출 0회)으로 최대 {cap}라운드까지만 단조 개선을 평가합니다. 블라인드 A/B에서 점수가 올라도 소유자가 직접 승인하기 전까지 릴리스 핀은 교체되지 않습니다."
+                            "봇이 쓰는 스킬(작업 지침)을 유료 AI 호출 없이 오프라인 시험으로 최대 {cap}회까지 단계별로 다듬어 비교하는 기능입니다. 시험 점수가 올라도 사용자가 직접 승인하기 전까지 실제 봇에 적용된 버전은 바뀌지 않습니다."
                         )),
                 ),
         );
@@ -1644,7 +1653,7 @@ impl HealthStudioPane {
                 .hill_climb_error
                 .as_deref()
                 .map(translate_error_ko)
-                .unwrap_or_else(|| "힐클라이밍 기록을 불러오는 중입니다…".to_string());
+                .unwrap_or_else(|| "스킬 자동 개선 시험 기록을 불러오는 중입니다…".to_string());
             return col.child(
                 well_surface(palette)
                     .p(px(14.0))
@@ -1663,30 +1672,30 @@ impl HealthStudioPane {
                 .child(Self::render_stat_card(
                     palette,
                     "hill-climb-stat-total",
-                    "총 실험",
+                    "전체 시험",
                     data.total_runs.to_string(),
                     "오프라인 기록",
                 ))
                 .child(Self::render_stat_card(
                     palette,
                     "hill-climb-stat-passing",
-                    "개선 통과",
+                    "개선 성공",
                     data.passing_runs.to_string(),
-                    "단조 향상 달성",
+                    "점수 향상 확인",
                 ))
                 .child(Self::render_stat_card(
                     palette,
                     "hill-climb-stat-escalated",
-                    "재검토 필요",
+                    "직접 검토 필요",
                     data.escalated_runs.to_string(),
-                    "상한 도달·구조 개선",
+                    format!("{cap}회 제한 도달"),
                 ))
                 .child(Self::render_stat_card(
                     palette,
                     "hill-climb-stat-cap",
-                    "라운드 상한",
+                    "최대 반복 횟수",
                     format!("{cap}회"),
-                    "하드 캡",
+                    "자동 중단 기준",
                 )),
         );
 
@@ -1702,13 +1711,13 @@ impl HealthStudioPane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
-                            .child("아직 오프라인 힐클라이밍 실행 기록이 없습니다"),
+                            .child("아직 실행한 스킬 개선 시험이 없습니다"),
                     )
                     .child(
                         div()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
-                            .child("봉인된 벤치마크로 오프라인 개선 실험을 실행하면 결과가 이곳에 집계됩니다."),
+                            .child("고정된 시험 기준으로 오프라인 스킬 개선을 실행하면 단계별 점수 변화와 승인 대기 결과가 이곳에 모입니다."),
                     ),
             );
         }
@@ -1785,18 +1794,32 @@ impl Render for HealthStudioPane {
                     .min_w(px(180.0))
                     .flex_1()
                     .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(icon_svg(IconName::Sparkles, 18.0, rgb(palette.fg2).into()))
+                    .flex_col()
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(type_scale::H2))
-                            .line_height(px(type_scale::LH_H2))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("봇·스킬 건강 스튜디오"),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon_svg(IconName::Sparkles, 18.0, rgb(palette.fg2).into()))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(type_scale::H2))
+                                    .line_height(px(type_scale::LH_H2))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("봇·스킬 운영 점검"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(type_scale::LH_UI))
+                            .text_color(rgb(palette.fg3))
+                            .child("봇의 실행 상태와 비용을 확인하고, 문제가 생긴 작업을 안전하게 점검·개선하는 화면입니다."),
                     ),
             )
             .child(
@@ -2076,5 +2099,36 @@ mod tests {
             !prod_section.contains("0x"),
             "health_studio.rs must reuse ThemePalette SSOT tokens with zero raw 0x hex colors"
         );
+    }
+
+    #[test]
+    fn health_studio_copy_uses_plain_korean_labels_per_adr0003() {
+        assert_eq!(HealthStudioTab::BotHealth.label_ko(), "봇·스킬 상태");
+        assert_eq!(HealthStudioTab::OncallRepro.label_ko(), "문제 재현");
+        assert_eq!(HealthStudioTab::HillClimb.label_ko(), "스킬 자동 개선");
+
+        let src = include_str!("health_studio.rs");
+        let prod_section = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let legacy_studio_title = ["건강", "스튜디오"].join(" ");
+        for forbidden in [
+            legacy_studio_title.as_str(),
+            "힐클라이밍",
+            "온콜 자동 재현",
+            "봇별 실행 건강",
+            "단조 개선",
+            "단조 향상",
+            "봉인된 벤치마크",
+            "릴리스 핀",
+            "하드 캡",
+            "저장소·원장",
+            "대상 표면",
+            "증거 영수증 초안",
+            "원장 단가 집계",
+        ] {
+            assert!(
+                !prod_section.contains(forbidden),
+                "health_studio.rs production copy must not contain literal translation '{forbidden}'"
+            );
+        }
     }
 }

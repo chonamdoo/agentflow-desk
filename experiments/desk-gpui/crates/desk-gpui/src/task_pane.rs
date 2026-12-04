@@ -1606,7 +1606,7 @@ impl Render for TaskListPane {
                 this.child(render_primary_sidebar_row(
                     "sidebar-nav-health-studio",
                     IconName::Sparkles,
-                    "건강 스튜디오",
+                    "운영 점검",
                     health_studio_active,
                     None,
                     palette,

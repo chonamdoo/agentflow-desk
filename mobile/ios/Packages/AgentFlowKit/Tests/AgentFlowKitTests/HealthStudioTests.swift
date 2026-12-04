@@ -732,6 +732,12 @@ final class HealthStudioTests: XCTestCase {
                 HealthStudioFormat.translateErrorKo(code: nil, fallback: "HTTP 500", context: .healthSummary)
             ]
 
+        XCTAssertEqual(
+            HealthStudioTab.allCases.map(\.labelKo),
+            ["봇·스킬 상태", "문제 재현", "스킬 자동 개선"]
+        )
+
+        let legacyStudioTitle = ["건강", "스튜디오"].joined(separator: " ")
         let forbiddenPatterns = [
             #"AFDESK_B_OFF"#,
             #"\brun\.done\b"#,
@@ -740,7 +746,16 @@ final class HealthStudioTests: XCTestCase {
             #"mobile:readonly"#,
             #"HTTP 503"#,
             #"HTTP 500"#,
-            #"desktop_owner:"#
+            #"desktop_owner:"#,
+            legacyStudioTitle,
+            #"힐클라이밍"#,
+            #"온콜 자동 재현"#,
+            #"온콜 재현"#,
+            #"실행 건강"#,
+            #"단조 개선"#,
+            #"봉인된 벤치마크"#,
+            #"릴리스 핀"#,
+            #"하드 캡"#
         ]
         for label in primaryLabels {
             for pattern in forbiddenPatterns {
@@ -782,5 +797,23 @@ final class HealthStudioTests: XCTestCase {
             viewSource.contains("승인 기록") || viewSource.contains("onDecidePlan"),
             "Mobile HealthStudioView must never render desktop-owner approve/reject mutation controls"
         )
+        for forbidden in [
+            legacyStudioTitle,
+            "힐클라이밍",
+            "온콜 자동 재현",
+            "온콜 재현",
+            "실행 건강",
+            "단조 개선",
+            "봉인된 벤치마크",
+            "릴리스 핀",
+            "하드 캡",
+            "대상 표면",
+            "원장 단가 집계"
+        ] {
+            XCTAssertFalse(
+                viewSource.contains(forbidden),
+                "HealthStudioView.swift must not contain literal translation '\(forbidden)'"
+            )
+        }
     }
 }

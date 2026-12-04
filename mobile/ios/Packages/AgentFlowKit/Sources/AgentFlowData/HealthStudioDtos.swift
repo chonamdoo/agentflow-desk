@@ -189,7 +189,7 @@ public enum HealthStudioDtoMapper {
     public static func mapHealthSummary(_ dto: BotSkillHealthSummaryDTO) throws -> BotSkillHealthSummary {
         let mappedBots = try dto.bots.map { bot -> BotHealthEntry in
             guard let status = BotHealthStatus(rawValue: bot.healthStatus) else {
-                throw DomainError.networkFailure("서버 응답의 봇 건강 상태 형식이 올바르지 않습니다.")
+                throw DomainError.networkFailure("서버 응답의 봇 실행 상태 형식이 올바르지 않습니다.")
             }
             return BotHealthEntry(
                 botId: bot.botId,
@@ -258,7 +258,7 @@ public enum HealthStudioDtoMapper {
 
     public static func mapReproPlan(_ dto: OncallReproPlanDTO) throws -> OncallReproPlan {
         guard dto.evidenceReceipt.notAfRunDone else {
-            throw DomainError.networkFailure("온콜 재현 계획은 완료 판정을 대체할 수 없습니다.")
+            throw DomainError.networkFailure("문제 재현 계획은 완료 판정을 대체할 수 없습니다.")
         }
         guard let surface = ReproSurface(rawValue: dto.surface) else {
             throw DomainError.networkFailure("서버 응답의 재현 대상 형식이 올바르지 않습니다.")
