@@ -170,9 +170,10 @@ impl TurnLauncher for AgyAdapter {
             readonly_mcp: matches!(request.isolation, IsolationScope::Bot)
                 .then(|| request.readonly_mcp.clone().map(Box::new))
                 .flatten(),
-            session_work_items_mcp: matches!(request.isolation, IsolationScope::Session)
-                .then(|| request.session_work_items_mcp.clone().map(Box::new))
-                .flatten(),
+            session_work_items_mcp: (matches!(request.isolation, IsolationScope::Session)
+                && request.permission.allows_session_work_items_mcp())
+            .then(|| request.session_work_items_mcp.clone().map(Box::new))
+            .flatten(),
         };
 
         let mut env = request.account_env.env.clone();

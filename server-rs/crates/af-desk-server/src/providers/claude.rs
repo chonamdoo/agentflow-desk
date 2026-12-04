@@ -490,7 +490,8 @@ mod auto_mode_fallback {
     }
 
     fn global_cache() -> &'static Mutex<ClaudeAutoModeRejectionCache> {
-        AUTO_MODE_REJECTION_CACHE.get_or_init(|| Mutex::new(ClaudeAutoModeRejectionCache::default()))
+        AUTO_MODE_REJECTION_CACHE
+            .get_or_init(|| Mutex::new(ClaudeAutoModeRejectionCache::default()))
     }
 
     fn is_claude_auto_mode_rejected_with_class_b_off(
@@ -502,10 +503,9 @@ mod auto_mode_fallback {
         if class_b_off {
             return false;
         }
-        global_cache()
-            .lock()
-            .ok()
-            .is_some_and(|mut cache| cache.is_rejected_at(account_id, cli_version, model, Instant::now()))
+        global_cache().lock().ok().is_some_and(|mut cache| {
+            cache.is_rejected_at(account_id, cli_version, model, Instant::now())
+        })
     }
 
     /// Returns `true` when `(account_id, cli_version, model)` has an active cached `--permission-mode auto` rejection.
@@ -678,7 +678,12 @@ mod auto_mode_fallback {
             }
             let account_id = req
                 .resolved_account_id
-                .or_else(|| req.account_env.env.get("CLAUDE_CONFIG_DIR").map(String::as_str))
+                .or_else(|| {
+                    req.account_env
+                        .env
+                        .get("CLAUDE_CONFIG_DIR")
+                        .map(String::as_str)
+                })
                 .map(ToOwned::to_owned);
             let cli_version = claude_cli_version_key(req.cli_binary);
             let model_owned = req
@@ -969,7 +974,8 @@ impl TurnLauncher for ClaudeAdapter {
         args.extend(self.permission_plan_for_scope(request.permission, request.isolation));
         match request.isolation {
             IsolationScope::Session => {
-                if let Some(wi) = &request.session_work_items_mcp
+                if request.permission.allows_session_work_items_mcp()
+                    && let Some(wi) = &request.session_work_items_mcp
                     && let Some(config_path) = &wi.mcp_config_path
                 {
                     append_claude_mcp_attachment(
@@ -1670,7 +1676,10 @@ mod tests {
     #[test]
     fn auto_permission_mode_matcher_rejects_oauth_network_and_generic_auto_errors() {
         let non_matches = [
-            ("", "Error: OAuth session expired. Please run claude login to re-authenticate."),
+            (
+                "",
+                "Error: OAuth session expired. Please run claude login to re-authenticate.",
+            ),
             (
                 "",
                 "Error: OAuth token expired while running in auto mode; requires login.",
@@ -1680,11 +1689,26 @@ mod tests {
                 "Error: auto-refresh OAuth credentials failed: session expired, service unavailable",
             ),
             ("", "Error: Auto mode requires you to log in first."),
-            ("", "Error: Auto mode is unavailable due to authentication failure."),
-            ("", "Error: 503 Service Unavailable while initializing auto mode"),
-            ("", "Error: ECONNREFUSED connecting to api.anthropic.com in auto mode"),
-            ("", "Error: API temporarily unavailable while starting auto mode"),
-            ("", "Error: Auto mode timed out waiting for network connection"),
+            (
+                "",
+                "Error: Auto mode is unavailable due to authentication failure.",
+            ),
+            (
+                "",
+                "Error: 503 Service Unavailable while initializing auto mode",
+            ),
+            (
+                "",
+                "Error: ECONNREFUSED connecting to api.anthropic.com in auto mode",
+            ),
+            (
+                "",
+                "Error: API temporarily unavailable while starting auto mode",
+            ),
+            (
+                "",
+                "Error: Auto mode timed out waiting for network connection",
+            ),
             (
                 "",
                 "Error: Rate limit exceeded (429 Too Many Requests); auto mode request could not be completed",
@@ -1852,7 +1876,9 @@ mod tests {
         let transport = sample_claude_auto_transport();
 
         assert!(super::auto_mode_fallback::test_class_b_off_from(Some("1")));
-        assert!(super::auto_mode_fallback::test_class_b_off_from(Some(" 1 ")));
+        assert!(super::auto_mode_fallback::test_class_b_off_from(Some(
+            " 1 "
+        )));
         for other in [None, Some("0"), Some(""), Some("true")] {
             assert!(!super::auto_mode_fallback::test_class_b_off_from(other));
         }
@@ -1900,7 +1926,12 @@ mod tests {
         .expect("explicit rejection must return acceptEdits fallback");
         match fallback {
             TurnTransport::OneShotCli { spawn, .. } => {
-                assert!(spawn.args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+                assert!(
+                    spawn
+                        .args
+                        .windows(2)
+                        .any(|w| w == ["--permission-mode", "acceptEdits"])
+                );
             }
             TurnTransport::AcpSession { .. } => panic!("expected one-shot cli transport"),
         }
@@ -1910,7 +1941,12 @@ mod tests {
         assert!(!opus_hit, "Haiku rejection must not downgrade Opus");
         match opus_transport {
             TurnTransport::OneShotCli { spawn, .. } => {
-                assert!(spawn.args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+                assert!(
+                    spawn
+                        .args
+                        .windows(2)
+                        .any(|w| w == ["--permission-mode", "auto"])
+                );
             }
             TurnTransport::AcpSession { .. } => panic!("expected one-shot cli transport"),
         }
@@ -1926,7 +1962,12 @@ mod tests {
         assert!(!off_hit, "AFDESK_B_OFF=1 must bypass cached auto fallback");
         match off_transport {
             TurnTransport::OneShotCli { spawn, .. } => {
-                assert!(spawn.args.windows(2).any(|w| w == ["--permission-mode", "auto"]));
+                assert!(
+                    spawn
+                        .args
+                        .windows(2)
+                        .any(|w| w == ["--permission-mode", "auto"])
+                );
             }
             TurnTransport::AcpSession { .. } => panic!("expected one-shot cli transport"),
         }
@@ -1936,7 +1977,12 @@ mod tests {
         assert!(cache_hit);
         match cached_transport {
             TurnTransport::OneShotCli { spawn, .. } => {
-                assert!(spawn.args.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+                assert!(
+                    spawn
+                        .args
+                        .windows(2)
+                        .any(|w| w == ["--permission-mode", "acceptEdits"])
+                );
             }
             TurnTransport::AcpSession { .. } => panic!("expected one-shot cli transport"),
         }

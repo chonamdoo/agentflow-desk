@@ -40,18 +40,18 @@ use desk_protocol::{
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
     SendExecuteRequest, SendRoomMessageRequest, ServerTranscriptSearchQuery,
     ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SessionWorkItem,
-    SetNetworkPasswordRequest,
-    SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse, SetupLoginCommandResponse,
-    SetupStatusResponse, StartSessionOutcome, StartSessionRequest, TailscalePairRequest,
-    TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields,
-    ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse, UpdateNotesResponse,
-    UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse,
-    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
-    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
-    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
-    VoiceInventoryResponse, WalkthroughGraph, WorkflowDefinitionRecord, WorkflowDryRunResponse,
-    WorkflowRunRecord, WorkflowRunStepsResponse, classify_project_remove_blocker,
-    classify_project_remove_op, parse_af_abort_outcome, parse_project_remove_http_blocker,
+    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
+    SetupLoginCommandResponse, SetupStatusResponse, StartSessionOutcome, StartSessionRequest,
+    TailscalePairRequest, TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe,
+    ToolCallItemFields, ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse,
+    UpdateNotesResponse, UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest,
+    UpdateStatusResponse, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
+    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
+    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
+    UsageSettingsResponse, VoiceInventoryResponse, WalkthroughGraph, WorkflowDefinitionRecord,
+    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
+    classify_project_remove_blocker, classify_project_remove_op, parse_af_abort_outcome,
+    parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -7212,6 +7212,43 @@ pub(crate) fn format_bot_channel_binding_error_ko(err: &DeskError) -> String {
     }
 }
 
+fn extract_http_error_code(message: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(message).ok()?;
+    let code = parsed
+        .get("code")
+        .or_else(|| parsed.pointer("/error/code"))
+        .and_then(serde_json::Value::as_str)?;
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
+
+fn map_work_item_error_code_ko(code: &str) -> Option<&'static str> {
+    match code {
+        "session_archived" => Some("보관된 대화에서는 작업 항목을 변경할 수 없습니다."),
+        "work_item_not_found" => {
+            Some("작업 항목을 찾을 수 없습니다. 목록을 새로 불러온 뒤 다시 시도해 주세요.")
+        }
+        "work_item_limit_exceeded" => Some("이 대화의 작업 항목 수 상한을 초과했습니다."),
+        "evidence_required_for_completion" => Some("완료 확인에는 완료 근거가 필요합니다."),
+        "invalid_work_item_evidence_too_long" => {
+            Some("완료 근거가 허용 길이를 초과했습니다. 더 짧게 입력해 주세요.")
+        }
+        "invalid_work_item_title_too_long" | "invalid_work_item_constraint_too_long" => {
+            Some("작업 항목 입력 길이가 허용 범위를 초과했습니다.")
+        }
+        "invalid_work_item_status" | "mcp_user_only_status" | "mcp_terminal_status_locked" => {
+            Some("요청한 작업 상태로 변경할 수 없습니다.")
+        }
+        "estop_active" => Some("전체 정지 상태에서는 작업 항목을 변경할 수 없습니다."),
+        "host_boot_hold" => Some("호스트 재개 대기 중에는 작업 항목을 변경할 수 없습니다."),
+        _ => None,
+    }
+}
+
 pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
     match err {
         DeskError::SessionRevoked => "세션이 만료되었습니다. 다시 연결해 주세요.".to_string(),
@@ -7219,42 +7256,42 @@ pub(crate) fn format_work_item_error_ko(err: &DeskError) -> String {
             "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.".to_string()
         }
         DeskError::HttpStatus { status, message } => {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("session_archived") {
-                return "보관된 대화에서는 작업 항목을 변경할 수 없습니다.".to_string();
+            if let Some(code) = extract_http_error_code(message) {
+                if let Some(mapped) = map_work_item_error_code_ko(&code) {
+                    return mapped.to_string();
+                }
+                if code.ends_with("_too_long") {
+                    return "작업 항목 입력 길이가 허용 범위를 초과했습니다.".to_string();
+                }
+            } else {
+                let lower = message.to_ascii_lowercase();
+                for token in [
+                    "evidence_required_for_completion",
+                    "invalid_work_item_evidence_too_long",
+                    "invalid_work_item_title_too_long",
+                    "invalid_work_item_constraint_too_long",
+                    "work_item_limit_exceeded",
+                    "session_archived",
+                    "work_item_not_found",
+                    "invalid_work_item_status",
+                    "mcp_user_only_status",
+                    "mcp_terminal_status_locked",
+                    "estop_active",
+                    "host_boot_hold",
+                ] {
+                    if lower.contains(token)
+                        && let Some(mapped) = map_work_item_error_code_ko(token)
+                    {
+                        return mapped.to_string();
+                    }
+                }
+                if lower.contains("requires a fresh, non-empty evidenceref") {
+                    return "완료 확인에는 완료 근거가 필요합니다.".to_string();
+                }
             }
-            if lower.contains("work_item_not_found") || *status == 404 {
+            if *status == 404 {
                 return "작업 항목을 찾을 수 없습니다. 목록을 새로 불러온 뒤 다시 시도해 주세요."
                     .to_string();
-            }
-            if lower.contains("work_item_limit_exceeded") {
-                return "이 대화의 작업 항목 수 상한을 초과했습니다.".to_string();
-            }
-            if lower.contains("invalid_work_item_evidence_too_long") {
-                return "완료 근거가 허용 길이를 초과했습니다. 더 짧게 입력해 주세요.".to_string();
-            }
-            if lower.contains("invalid_work_item_title_too_long")
-                || lower.contains("invalid_work_item_constraint_too_long")
-                || lower.contains("_too_long")
-            {
-                return "작업 항목 입력 길이가 허용 범위를 초과했습니다.".to_string();
-            }
-            if lower.contains("evidence_required_for_completion")
-                || lower.contains("requires a fresh, non-empty evidenceref")
-            {
-                return "완료 확인에는 완료 근거가 필요합니다.".to_string();
-            }
-            if lower.contains("invalid_work_item_status")
-                || lower.contains("mcp_user_only_status")
-                || lower.contains("mcp_terminal_status_locked")
-            {
-                return "요청한 작업 상태로 변경할 수 없습니다.".to_string();
-            }
-            if lower.contains("estop_active") {
-                return "전체 정지 상태에서는 작업 항목을 변경할 수 없습니다.".to_string();
-            }
-            if lower.contains("host_boot_hold") {
-                return "호스트 재개 대기 중에는 작업 항목을 변경할 수 없습니다.".to_string();
             }
             if *status == 403 {
                 return "이 세션의 작업 항목을 변경할 권한이 없습니다.".to_string();
@@ -11109,6 +11146,27 @@ Idle: 2
                 DeskError::HttpStatus {
                     status: 400,
                     message: r#"{"code":"invalid_work_item_evidence_ref","message":"evidenceRef must be a string"}"#.to_string(),
+                },
+                "작업 항목을 변경하지 못했습니다 (HTTP 400)",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 400,
+                    message: r#"{"error":{"code":"evidence_required_for_completion","message":"hint: avoid _too_long"}}"#.to_string(),
+                },
+                "완료 근거가 필요합니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 400,
+                    message: r#"{"error":{"code":"invalid_work_item_evidence_too_long","message":"evidenceRef exceeds 1000 characters"}}"#.to_string(),
+                },
+                "완료 근거가 허용 길이를 초과했습니다",
+            ),
+            (
+                DeskError::HttpStatus {
+                    status: 400,
+                    message: r#"{"error":{"code":"invalid_work_items_batch","message":"batch conflict"}}"#.to_string(),
                 },
                 "작업 항목을 변경하지 못했습니다 (HTTP 400)",
             ),

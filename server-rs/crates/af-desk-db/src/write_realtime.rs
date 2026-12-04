@@ -568,6 +568,19 @@ impl DeskDb {
         })
     }
 
+    /// Deletes all persisted per-turn `session_work_items` MCP tokens left behind by prior runs.
+    pub fn revoke_all_session_work_items_tokens(&self) -> Result<usize, DbError> {
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let deleted = tx.execute(
+                    "DELETE FROM mcp_tokens WHERE role = 'session_work_items'",
+                    [],
+                )?;
+                Ok(deleted)
+            })
+        })
+    }
+
     pub fn list_bot_run_events_after(
         &self,
         bot_id: &str,

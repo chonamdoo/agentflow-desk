@@ -50,7 +50,7 @@ async fn main() -> ExitCode {
         local_addr.ip().to_string()
     };
 
-    let state = match ServerState::from_config(config, bound_port, None).await {
+    let state = match ServerState::from_config_for_addr(config, local_addr, None).await {
         Ok(state) => Arc::new(state),
         Err(err) => {
             eprintln!("af-desk-server: failed to initialize server: {err}");

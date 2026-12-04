@@ -1268,6 +1268,11 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
     }
 
     fn is_session_work_items_mcp_permission(&self, params: &Value) -> bool {
+        if self.tool_profile == ToolProfile::NoTools
+            || self.permission_policy == TurnPermissionPolicy::UnattendedReject
+        {
+            return false;
+        }
         self.session_work_items_mcp.as_ref().is_some_and(|wi| {
             self.matches_allowed_mcp_tool(params, &wi.server_name, &wi.allowed_tool_names)
         })
@@ -1300,6 +1305,8 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
         if let Some(wi) = &self.session_work_items_mcp
             && http_supported
+            && self.tool_profile != ToolProfile::NoTools
+            && self.permission_policy != TurnPermissionPolicy::UnattendedReject
         {
             servers.push(wi.acp_server_entry());
             eager.push(Value::String(wi.server_name.clone()));
@@ -5888,6 +5895,158 @@ done
                 reply["result"]["outcome"],
                 json!({ "outcome": "selected", "optionId": "allow-once" }),
                 "ReadOnlyExplorer must allow lookup tool {lookup_tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_work_items_mcp_permission_allows_only_three_tools_in_readonly_and_rejects_no_tools_and_unattended()
+     {
+        let attachment = SessionWorkItemsMcpAttachment {
+            url: "http://127.0.0.1:45123/mcp".to_string(),
+            token: "unit-test-token".to_string(),
+            server_name: crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME.to_string(),
+            token_env_var: crate::work_items::SESSION_WORK_ITEMS_TOKEN_ENV_VAR.to_string(),
+            allowed_tool_names: crate::work_items::SESSION_WORK_ITEMS_MCP_TOOLS
+                .iter()
+                .map(|tool| (*tool).to_string())
+                .collect(),
+            mcp_config_path: None,
+        };
+        let make_perm_req = |server: &str, tool: &str| {
+            json!({
+                "sessionId": "acp-wi-perm",
+                "toolCall": {
+                    "toolCallId": format!("call-{server}-{tool}"),
+                    "kind": "other",
+                    "_meta": {
+                        "is_mcp_tool_call": true,
+                        "mcp": { "server": server, "tool": tool }
+                    }
+                },
+                "options": [
+                    { "optionId": "allow-once", "kind": "allow_once" },
+                    { "optionId": "reject-once", "kind": "reject_once" }
+                ]
+            })
+        };
+
+        let mut readonly_state = TurnState::new(
+            ToolProfile::ReadOnlyExplorer,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(10),
+            |_| {},
+        );
+        readonly_state.permission_policy = TurnPermissionPolicy::ReadOnly;
+        readonly_state.session_id = Some("acp-wi-perm".to_string());
+        readonly_state.capture_updates = true;
+        readonly_state.session_work_items_mcp = Some(attachment.clone());
+
+        for tool in crate::work_items::SESSION_WORK_ITEMS_MCP_TOOLS {
+            let reply: Value = serde_json::from_str(&readonly_state.answer_request(
+                &json!(1),
+                "session/request_permission",
+                &make_perm_req(crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME, tool),
+            ))
+            .expect("json reply");
+            assert_eq!(
+                reply["result"]["outcome"],
+                json!({ "outcome": "selected", "optionId": "allow-once" }),
+                "ReadOnly must allow afdesk_work_items tool {tool}"
+            );
+        }
+
+        let same_server_other_tool: Value = serde_json::from_str(&readonly_state.answer_request(
+            &json!(2),
+            "session/request_permission",
+            &make_perm_req(
+                crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+                "desk.bots.estop",
+            ),
+        ))
+        .expect("json reply");
+        assert_eq!(
+            same_server_other_tool["result"]["outcome"],
+            json!({ "outcome": "selected", "optionId": "reject-once" }),
+            "ReadOnly must reject non-allowlisted tool on afdesk_work_items"
+        );
+
+        let foreign_server_tool: Value = serde_json::from_str(&readonly_state.answer_request(
+            &json!(3),
+            "session/request_permission",
+            &make_perm_req(
+                "other_mcp_server",
+                crate::work_items::MCP_TOOL_WORK_ITEMS_LIST,
+            ),
+        ))
+        .expect("json reply");
+        assert_eq!(
+            foreign_server_tool["result"]["outcome"],
+            json!({ "outcome": "selected", "optionId": "reject-once" }),
+            "ReadOnly must reject tool on foreign MCP server"
+        );
+
+        let init_http = json!({
+            "agentCapabilities": { "mcpCapabilities": { "http": true } }
+        });
+        let ro_fields = readonly_state
+            .build_session_mcp_fields(&init_http)
+            .expect("readonly session mcp fields");
+        assert_eq!(
+            ro_fields["mcpServers"].as_array().map(Vec::len),
+            Some(1),
+            "ReadOnly attended state attaches afdesk_work_items"
+        );
+
+        for (profile, policy, label) in [
+            (
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::ReadOnly,
+                "NoTools+ReadOnly",
+            ),
+            (
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::UnattendedReject,
+                "NoTools+UnattendedReject",
+            ),
+            (
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::UnattendedReject,
+                "WriteWorker+UnattendedReject",
+            ),
+        ] {
+            let mut restricted = TurnState::new(
+                profile,
+                UsageSnapshotSink::default(),
+                Duration::from_secs(10),
+                |_| {},
+            );
+            restricted.permission_policy = policy;
+            restricted.session_id = Some("acp-wi-perm".to_string());
+            restricted.capture_updates = true;
+            restricted.session_work_items_mcp = Some(attachment.clone());
+
+            for tool in crate::work_items::SESSION_WORK_ITEMS_MCP_TOOLS {
+                let reply: Value = serde_json::from_str(&restricted.answer_request(
+                    &json!(4),
+                    "session/request_permission",
+                    &make_perm_req(crate::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME, tool),
+                ))
+                .expect("json reply");
+                assert_eq!(
+                    reply["result"]["outcome"],
+                    json!({ "outcome": "selected", "optionId": "reject-once" }),
+                    "{label} must reject afdesk_work_items tool {tool}"
+                );
+            }
+
+            let fields = restricted
+                .build_session_mcp_fields(&init_http)
+                .expect("restricted session mcp fields");
+            assert_eq!(
+                fields["mcpServers"].as_array().map(Vec::len),
+                Some(0),
+                "{label} must omit afdesk_work_items from session/new mcpServers"
             );
         }
     }

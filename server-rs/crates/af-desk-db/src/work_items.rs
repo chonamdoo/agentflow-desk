@@ -129,7 +129,9 @@ pub struct UpsertSessionWorkItemOutcome {
 fn table_has_legacy_single_id_pk(conn: &Connection) -> Result<bool, DbError> {
     let mut stmt = conn.prepare("PRAGMA table_info(session_work_items)")?;
     let cols: Vec<(String, i64)> = stmt
-        .query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?)))?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     if cols.is_empty() {
         return Ok(false);
@@ -275,8 +277,9 @@ fn normalize_optional_id(raw: Option<&str>) -> Result<Option<String>, DbError> {
     {
         return Err(DbError::InvalidInput {
             code: "invalid_work_item_id",
-            message: "Work item id must be 1..=128 ASCII alphanumeric, '-', '_', '.', or ':' characters"
-                .to_string(),
+            message:
+                "Work item id must be 1..=128 ASCII alphanumeric, '-', '_', '.', or ':' characters"
+                    .to_string(),
         });
     }
     Ok(Some(trimmed.to_string()))
@@ -324,7 +327,11 @@ fn resolve_next_evidence(
         None if already_verified => existing.and_then(|row| row.evidence_ref.clone()),
         None => None,
     };
-    if candidate.as_deref().map(str::trim).is_none_or(str::is_empty) {
+    if candidate
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
         return Err(DbError::InvalidInput {
             code: ERR_EVIDENCE_REQUIRED_FOR_COMPLETION,
             message: "Transitioning a work item to verified_done requires a fresh, non-empty evidenceRef (command, test, commit, file reference, or user_confirmed)."
@@ -460,7 +467,9 @@ struct ValidatedUpsertInput {
     actor: WorkItemActor,
 }
 
-fn validate_upsert_input(input: UpsertSessionWorkItemInput) -> Result<ValidatedUpsertInput, DbError> {
+fn validate_upsert_input(
+    input: UpsertSessionWorkItemInput,
+) -> Result<ValidatedUpsertInput, DbError> {
     let title = normalize_required_title(&input.title)?;
     let requested_id = normalize_optional_id(input.id.as_deref())?;
     let requested_status = match input.status.as_deref() {
@@ -529,8 +538,7 @@ fn upsert_session_work_item_on_tx(
         let provided_evidence = validated
             .has_evidence_field
             .then(|| validated.requested_evidence.clone());
-        let next_evidence =
-            resolve_next_evidence(Some(&existing), next_status, provided_evidence)?;
+        let next_evidence = resolve_next_evidence(Some(&existing), next_status, provided_evidence)?;
 
         let next_constraint = if validated.has_constraint_field {
             if validated.actor == WorkItemActor::AgentMcp
@@ -538,8 +546,9 @@ fn upsert_session_work_item_on_tx(
             {
                 return Err(DbError::Forbidden {
                     code: ERR_MCP_CONSTRAINT_IMMUTABLE,
-                    message: "Agent MCP calls cannot modify an existing work item's verbatimConstraint"
-                        .to_string(),
+                    message:
+                        "Agent MCP calls cannot modify an existing work item's verbatimConstraint"
+                            .to_string(),
                 });
             }
             validated.requested_constraint
@@ -606,9 +615,7 @@ fn upsert_session_work_item_on_tx(
     if existing_count >= MAX_WORK_ITEMS_PER_SESSION as i64 {
         return Err(DbError::InvalidInput {
             code: ERR_WORK_ITEM_LIMIT_EXCEEDED,
-            message: format!(
-                "Session work item limit ({MAX_WORK_ITEMS_PER_SESSION}) exceeded"
-            ),
+            message: format!("Session work item limit ({MAX_WORK_ITEMS_PER_SESSION}) exceeded"),
         });
     }
 
@@ -657,10 +664,12 @@ fn upsert_session_work_item_on_tx(
             now,
         ],
     )?;
-    let created_item = get_work_item_by_session_and_id_on_conn(tx, session_id, &id)?
-        .ok_or_else(|| DbError::NotFound {
-            code: "work_item_not_found",
-            message: format!("Work item '{id}' not found"),
+    let created_item =
+        get_work_item_by_session_and_id_on_conn(tx, session_id, &id)?.ok_or_else(|| {
+            DbError::NotFound {
+                code: "work_item_not_found",
+                message: format!("Work item '{id}' not found"),
+            }
         })?;
     let seq = append_event_on_conn(
         tx,
@@ -743,9 +752,7 @@ impl DeskDb {
         if inputs.len() > MAX_WORK_ITEMS_PER_SESSION {
             return Err(DbError::InvalidInput {
                 code: ERR_WORK_ITEM_LIMIT_EXCEEDED,
-                message: format!(
-                    "Session work item limit ({MAX_WORK_ITEMS_PER_SESSION}) exceeded"
-                ),
+                message: format!("Session work item limit ({MAX_WORK_ITEMS_PER_SESSION}) exceeded"),
             });
         }
         let validated_items: Vec<ValidatedUpsertInput> = inputs
@@ -1917,10 +1924,40 @@ mod tests {
             Some(("session".to_string(), "sess-1".to_string()))
         );
         assert!(db.revoke_mcp_token("ephemeral-tok-123").expect("revoke"));
-        assert!(!db.revoke_mcp_token("ephemeral-tok-123").expect("revoke idempotent"));
+        assert!(
+            !db.revoke_mcp_token("ephemeral-tok-123")
+                .expect("revoke idempotent")
+        );
         assert_eq!(
-            db.verify_mcp_token("ephemeral-tok-123").expect("verify revoked"),
+            db.verify_mcp_token("ephemeral-tok-123")
+                .expect("verify revoked"),
             None
+        );
+    }
+
+    #[test]
+    fn revoke_all_session_work_items_tokens_deletes_only_session_work_items_role() {
+        let db = open_test_db();
+        db.issue_mcp_token("wi-tok-1", "session_work_items", "sess-1", None)
+            .expect("issue wi 1");
+        db.issue_mcp_token("wi-tok-2", "session_work_items", "sess-2", None)
+            .expect("issue wi 2");
+        db.issue_mcp_token("other-tok-1", "session", "sess-1", None)
+            .expect("issue other");
+        let deleted = db
+            .revoke_all_session_work_items_tokens()
+            .expect("revoke all session_work_items");
+        assert_eq!(deleted, 2);
+        assert_eq!(db.verify_mcp_token("wi-tok-1").expect("verify wi 1"), None);
+        assert_eq!(db.verify_mcp_token("wi-tok-2").expect("verify wi 2"), None);
+        assert_eq!(
+            db.verify_mcp_token("other-tok-1").expect("verify other"),
+            Some(("session".to_string(), "sess-1".to_string()))
+        );
+        assert_eq!(
+            db.revoke_all_session_work_items_tokens()
+                .expect("revoke idempotent"),
+            0
         );
     }
 

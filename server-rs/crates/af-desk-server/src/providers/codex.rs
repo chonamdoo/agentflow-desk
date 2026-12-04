@@ -246,10 +246,11 @@ fn append_codex_mcp_server_args(
     args.push(format!(
         "mcp_servers.{server_name}.bearer_token_env_var=\"{token_env_var}\""
     ));
-    let tools_toml =
-        serde_json::to_string(allowed_tool_names).unwrap_or_else(|_| "[]".to_string());
+    let tools_toml = serde_json::to_string(allowed_tool_names).unwrap_or_else(|_| "[]".to_string());
     args.push("-c".to_string());
-    args.push(format!("mcp_servers.{server_name}.enabled_tools={tools_toml}"));
+    args.push(format!(
+        "mcp_servers.{server_name}.enabled_tools={tools_toml}"
+    ));
 }
 
 impl TurnLauncher for CodexAdapter {
@@ -309,7 +310,9 @@ impl TurnLauncher for CodexAdapter {
         let mut env = request.account_env.env.clone();
         match request.isolation {
             IsolationScope::Session => {
-                if let Some(wi) = &request.session_work_items_mcp {
+                if request.permission.allows_session_work_items_mcp()
+                    && let Some(wi) = &request.session_work_items_mcp
+                {
                     append_codex_mcp_server_args(
                         &mut args,
                         &mut env,

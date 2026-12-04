@@ -599,6 +599,13 @@ impl ResolvedPermission {
     pub const fn rejects_interactive_prompts(self) -> bool {
         self.unattended_non_full
     }
+
+    /// Returns `true` when this permission allows attaching the session-scoped work-items MCP ledger.
+    pub const fn allows_session_work_items_mcp(self) -> bool {
+        !matches!(self.profile, ToolProfile::NoTools)
+            && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
+            && !self.unattended_non_full
+    }
 }
 
 /// Shared global + project `INSTRUCTIONS.md` loaded from disk (or built-in 10+8 baseline).
@@ -710,7 +717,7 @@ pub enum CodexCodeModeExperiment {
 }
 
 /// Per-turn read-only loopback MCP server attachment (`afdesk_ro`) for bot turns.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReadOnlyMcpAttachment {
     pub url: String,
     pub token: String,
@@ -718,6 +725,19 @@ pub struct ReadOnlyMcpAttachment {
     pub allowed_tool_names: Vec<String>,
     pub mcp_config_path: Option<PathBuf>,
     pub codex_code_mode: Option<CodexCodeModeExperiment>,
+}
+
+impl std::fmt::Debug for ReadOnlyMcpAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadOnlyMcpAttachment")
+            .field("url", &self.url)
+            .field("token", &"[REDACTED]")
+            .field("server_name", &self.server_name)
+            .field("allowed_tool_names", &self.allowed_tool_names)
+            .field("mcp_config_path", &self.mcp_config_path)
+            .field("codex_code_mode", &self.codex_code_mode)
+            .finish()
+    }
 }
 
 impl ReadOnlyMcpAttachment {
@@ -735,7 +755,7 @@ impl ReadOnlyMcpAttachment {
 }
 
 /// Per-turn session-scoped loopback MCP attachment exposing only `desk.session.work_items.*`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionWorkItemsMcpAttachment {
     pub url: String,
     pub token: String,
@@ -743,6 +763,19 @@ pub struct SessionWorkItemsMcpAttachment {
     pub token_env_var: String,
     pub allowed_tool_names: Vec<String>,
     pub mcp_config_path: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for SessionWorkItemsMcpAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionWorkItemsMcpAttachment")
+            .field("url", &self.url)
+            .field("token", &"[REDACTED]")
+            .field("server_name", &self.server_name)
+            .field("token_env_var", &self.token_env_var)
+            .field("allowed_tool_names", &self.allowed_tool_names)
+            .field("mcp_config_path", &self.mcp_config_path)
+            .finish()
+    }
 }
 
 impl SessionWorkItemsMcpAttachment {
@@ -919,5 +952,82 @@ impl SupportedProvider {
             }
             Self::Agy => AGY_ACP_ARGS.to_vec(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_attachment_debug_redacts_bearer_token() {
+        let secret = "super-secret-bearer-token-9f8e7d6c";
+        let wi = SessionWorkItemsMcpAttachment {
+            url: "http://127.0.0.1:45123/mcp".to_string(),
+            token: secret.to_string(),
+            server_name: "afdesk_work_items".to_string(),
+            token_env_var: "AFDESK_WORK_ITEMS_TOKEN".to_string(),
+            allowed_tool_names: vec!["desk.session.work_items.list".to_string()],
+            mcp_config_path: None,
+        };
+        let wi_dbg = format!("{wi:?}");
+        assert!(wi_dbg.contains("[REDACTED]"));
+        assert!(!wi_dbg.contains(secret));
+
+        let ro = ReadOnlyMcpAttachment {
+            url: "http://127.0.0.1:45123/mcp".to_string(),
+            token: secret.to_string(),
+            server_name: "afdesk_ro".to_string(),
+            allowed_tool_names: vec!["desk.projects.brief".to_string()],
+            mcp_config_path: None,
+            codex_code_mode: None,
+        };
+        let ro_dbg = format!("{ro:?}");
+        assert!(ro_dbg.contains("[REDACTED]"));
+        assert!(!ro_dbg.contains(secret));
+    }
+
+    #[test]
+    fn resolved_permission_gates_session_work_items_mcp_strictly() {
+        assert!(
+            ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                false,
+            )
+            .allows_session_work_items_mcp()
+        );
+        assert!(
+            ResolvedPermission::from_parts(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                false,
+            )
+            .allows_session_work_items_mcp()
+        );
+        assert!(
+            !ResolvedPermission::from_parts(
+                ToolProfile::NoTools,
+                TurnPermissionPolicy::ReadOnly,
+                false,
+            )
+            .allows_session_work_items_mcp()
+        );
+        assert!(
+            !ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::UnattendedReject,
+                false,
+            )
+            .allows_session_work_items_mcp()
+        );
+        assert!(
+            !ResolvedPermission::from_parts(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                true,
+            )
+            .allows_session_work_items_mcp()
+        );
     }
 }

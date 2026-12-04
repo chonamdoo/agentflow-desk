@@ -82,6 +82,33 @@ const MAX_PIPELINED_READAHEAD: usize = 256 * 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 512;
 static SERVER_JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy)]
+struct BoundListenAddr {
+    ip: Option<IpAddr>,
+    port: u16,
+}
+
+fn format_local_mcp_host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(addr) if addr.is_unspecified() => "127.0.0.1".to_string(),
+        IpAddr::V4(addr) => addr.to_string(),
+        IpAddr::V6(addr) if addr.is_unspecified() => "[::1]".to_string(),
+        IpAddr::V6(addr) => format!("[{addr}]"),
+    }
+}
+
+fn resolve_local_mcp_endpoint(
+    bound_ip: Option<IpAddr>,
+    configured_host: &str,
+    bound_port: u16,
+) -> String {
+    let host = match bound_ip.or_else(|| configured_host.parse::<IpAddr>().ok()) {
+        Some(ip) => format_local_mcp_host(ip),
+        None => "127.0.0.1".to_string(),
+    };
+    format!("http://{host}:{bound_port}/mcp")
+}
+
 pub struct ServerState {
     pub config: Config,
     pub auth: AuthConfig,
@@ -143,6 +170,27 @@ impl ServerState {
         .await
     }
 
+    /// Initializes `ServerState` using the concrete bound `SocketAddr` for loopback/non-loopback local MCP routing.
+    pub async fn from_config_for_addr(
+        config: Config,
+        local_addr: SocketAddr,
+        resume_handler: Option<ResumeHandler>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        Self::from_config_inner(
+            config,
+            BoundListenAddr {
+                ip: Some(local_addr.ip()),
+                port: local_addr.port(),
+            },
+            resume_handler,
+            af_skills_sync::TrustAnchors::compiled(),
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
     pub async fn from_config_with_trust_anchors(
         config: Config,
         bound_port: u16,
@@ -151,7 +199,10 @@ impl ServerState {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         Self::from_config_inner(
             config,
-            bound_port,
+            BoundListenAddr {
+                ip: None,
+                port: bound_port,
+            },
             resume_handler,
             trust_anchors,
             None,
@@ -170,7 +221,10 @@ impl ServerState {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         Self::from_config_inner(
             config,
-            bound_port,
+            BoundListenAddr {
+                ip: None,
+                port: bound_port,
+            },
             resume_handler,
             af_skills_sync::TrustAnchors::compiled(),
             None,
@@ -182,13 +236,14 @@ impl ServerState {
 
     async fn from_config_inner(
         config: Config,
-        bound_port: u16,
+        bound_addr: BoundListenAddr,
         resume_handler: Option<ResumeHandler>,
         trust_anchors: af_skills_sync::TrustAnchors,
         isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
         publish_credential_override: Option<PublishCredentialOptions>,
         test_tailscale_bin: Option<PathBuf>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let bound_port = bound_addr.port;
         if config.legacy_upstream.is_some()
             && (config.resume_cmd.is_some() || resume_handler.is_some())
         {
@@ -243,6 +298,8 @@ impl ServerState {
                 let opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
                 if config.legacy_upstream.is_none() {
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
+                    let _ = opened.revoke_all_session_work_items_tokens()?;
+                    crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
                     if config.host_mode == HostMode::Normal
                         && let Err(err) =
                             crate::routes_batch3::bots_platform::backfill_default_bot_skills_on_boot(
@@ -306,11 +363,11 @@ impl ServerState {
         let batch2_state = Arc::new(Batch2State::default());
         let batch3_state = Arc::new(Batch3State::default());
         if config.legacy_upstream.is_none() && db.is_some() && bound_port > 0 {
-            let mcp_host = match config.host.parse::<IpAddr>() {
-                Ok(IpAddr::V6(addr)) if addr.is_loopback() || addr.is_unspecified() => "[::1]",
-                _ => "127.0.0.1",
-            };
-            batch3_state.set_local_mcp_endpoint(Some(format!("http://{mcp_host}:{bound_port}/mcp")));
+            batch3_state.set_local_mcp_endpoint(Some(resolve_local_mcp_endpoint(
+                bound_addr.ip,
+                &config.host,
+                bound_port,
+            )));
         }
         let batch4_state = Arc::new(Batch4State::default());
         let computer_use = Arc::clone(&batch4_state.computer_use);
@@ -883,7 +940,10 @@ async fn spawn_server_inner(
     let state = Arc::new(
         ServerState::from_config_inner(
             config,
-            local_addr.port(),
+            BoundListenAddr {
+                ip: Some(local_addr.ip()),
+                port: local_addr.port(),
+            },
             resume_handler,
             trust_anchors,
             isolated_discovery,
@@ -2733,8 +2793,7 @@ async fn dispatch_authenticated(
             && let Some(rest) = decoded_path.strip_prefix("/api/qa/mobile/devices/")
         {
             let segs: Vec<&str> = rest.split('/').collect();
-            if segs.len() >= 3
-                && matches!(segs[2], "boot" | "launch" | "input" | "element-action")
+            if segs.len() >= 3 && matches!(segs[2], "boot" | "launch" | "input" | "element-action")
             {
                 state.publish_qa_mobile_activity(Some(segs[0]), Some(segs[1]), segs[2]);
             }
@@ -2993,4 +3052,125 @@ fn attach_cookie<B>(mut response: Response<B>, set_cookie: Option<String>) -> Re
         response.headers_mut().append(SET_COOKIE, val);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn resolve_local_mcp_endpoint_supports_specific_and_wildcard_ips() {
+        assert_eq!(
+            resolve_local_mcp_endpoint(Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), "0.0.0.0", 4317),
+            "http://127.0.0.1:4317/mcp"
+        );
+        assert_eq!(
+            resolve_local_mcp_endpoint(Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)), "::", 4317),
+            "http://[::1]:4317/mcp"
+        );
+        assert_eq!(
+            resolve_local_mcp_endpoint(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), "127.0.0.1", 4317),
+            "http://127.0.0.1:4317/mcp"
+        );
+        assert_eq!(
+            resolve_local_mcp_endpoint(Some(IpAddr::V6(Ipv6Addr::LOCALHOST)), "::1", 4317),
+            "http://[::1]:4317/mcp"
+        );
+        assert_eq!(
+            resolve_local_mcp_endpoint(
+                Some(IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40))),
+                "localhost",
+                4317,
+            ),
+            "http://10.20.30.40:4317/mcp"
+        );
+        assert_eq!(
+            resolve_local_mcp_endpoint(
+                Some(IpAddr::V6("fd00::12".parse().expect("ipv6"))),
+                "localhost",
+                4317,
+            ),
+            "http://[fd00::12]:4317/mcp"
+        );
+        assert_eq!(
+            resolve_local_mcp_endpoint(None, "192.168.1.50", 4317),
+            "http://192.168.1.50:4317/mcp"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_boot_revokes_stale_session_work_items_tokens_and_deletes_stale_temp_files() {
+        let root =
+            std::env::temp_dir().join(format!("af-desk-boot-cleanup-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let lock_home = root.join("lock");
+        let tmp_dir = data_dir.join("tmp");
+        fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
+        fs::create_dir_all(&lock_home).expect("mkdir lock");
+
+        let migrations_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let db_path = data_dir.join("agentflow.db");
+        {
+            let pre_db = DeskDb::open(&db_path, Some(&migrations_dir)).expect("open pre_db");
+            pre_db
+                .issue_mcp_token("stale-wi-tok", "session_work_items", "sess-crashed", None)
+                .expect("issue stale wi token");
+            pre_db
+                .issue_mcp_token("keep-session-tok", "session", "sess-live", None)
+                .expect("issue preserved token");
+        }
+        let stale_file = tmp_dir.join("afdesk-work-items-mcp-crashed-1.json");
+        let keep_file = tmp_dir.join("unrelated-keep.json");
+        fs::write(&stale_file, "{}").expect("write stale file");
+        fs::write(&keep_file, "{}").expect("write keep file");
+
+        let cfg = Config {
+            host: "10.20.30.40".to_string(),
+            port: 0,
+            attach_port: None,
+            token: "boot-cleanup-test-token-0123456789abcdef".to_string(),
+            version: "0.0.0-test".to_string(),
+            instance_id: "boot-cleanup-test".to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            resume_cmd: None,
+            lock_home,
+            data_dir: Some(data_dir.clone()),
+            migrations_dir: Some(migrations_dir),
+            web_dir: None,
+            host_mode: HostMode::BootHold,
+            headless_host: false,
+        };
+        let state = ServerState::from_config_for_addr(
+            cfg,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 20, 30, 40)), 44123),
+            None,
+        )
+        .await
+        .expect("boot server state");
+
+        assert_eq!(
+            state.batch3_state.local_mcp_endpoint().as_deref(),
+            Some("http://10.20.30.40:44123/mcp")
+        );
+        let db = state.db.as_ref().expect("db opened");
+        assert_eq!(
+            db.verify_mcp_token("stale-wi-tok")
+                .expect("verify stale wi token"),
+            None
+        );
+        assert_eq!(
+            db.verify_mcp_token("keep-session-tok")
+                .expect("verify keep token"),
+            Some(("session".to_string(), "sess-live".to_string()))
+        );
+        assert!(!stale_file.exists());
+        assert!(keep_file.exists());
+
+        state.release_lock();
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -78,10 +78,14 @@ pub struct ActiveSessionWorkItemsMcp {
 impl ActiveSessionWorkItemsMcp {
     /// Revokes the per-turn MCP bearer token asynchronously and drops any temporary config file.
     pub async fn close(mut self) {
-        self.revoked = true;
         let db = Arc::clone(&self.db);
         let token = self.token.clone();
-        let _ = run_db(&db, move |d| d.revoke_mcp_token(&token)).await;
+        if run_db(&db, move |d| d.revoke_mcp_token(&token))
+            .await
+            .is_ok()
+        {
+            self.revoked = true;
+        }
     }
 }
 
@@ -91,6 +95,35 @@ impl Drop for ActiveSessionWorkItemsMcp {
             let _ = self.db.revoke_mcp_token(&self.token);
         }
     }
+}
+
+/// Removes stale `afdesk-work-items-mcp-*.json` temporary config files left in `<data_dir>/tmp`.
+pub fn cleanup_stale_session_work_items_mcp_files(data_dir: &Path) -> usize {
+    let tmp_dir = data_dir.join("tmp");
+    let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
+        return 0;
+    };
+    let prefix = format!("{SESSION_WORK_ITEMS_MCP_FILE_PREFIX}-");
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn random_session_mcp_token() -> std::io::Result<String> {
@@ -237,7 +270,8 @@ impl WorkItemsDeliveryCache {
         };
         self.next_seq = self.next_seq.saturating_add(1);
         let seq = self.next_seq;
-        if !self.entries.contains_key(session_id) && self.entries.len() >= MAX_DELIVERY_CACHE_ENTRIES
+        if !self.entries.contains_key(session_id)
+            && self.entries.len() >= MAX_DELIVERY_CACHE_ENTRIES
             && let Some(oldest_key) = self
                 .entries
                 .iter()
@@ -341,7 +375,11 @@ pub fn should_reinject_open_work_items(
     open_item_count: usize,
     ctx: WorkItemReinjectionContext,
 ) -> bool {
-    should_reinject_open_work_items_with_flag(is_class_b_work_items_disabled(), open_item_count, ctx)
+    should_reinject_open_work_items_with_flag(
+        is_class_b_work_items_disabled(),
+        open_item_count,
+        ctx,
+    )
 }
 
 fn open_status_priority_rank(status: &str) -> u8 {
@@ -535,7 +573,8 @@ fn observe_turn_compaction_signals_with_flag(
     let snapshot = usage?;
     let detected_reason = if snapshot.compact_boundary_seen() {
         Some("compact_boundary")
-    } else if let (Some(prev), Some(cur)) = (prev_last_context_tokens, snapshot.last_context_tokens())
+    } else if let (Some(prev), Some(cur)) =
+        (prev_last_context_tokens, snapshot.last_context_tokens())
         && detect_context_token_drop(prev, cur)
     {
         Some("context_token_drop")
@@ -728,11 +767,38 @@ pub enum UpsertWorkItemsPayload {
     Batch(Vec<UpsertSessionWorkItemInput>),
 }
 
+const BATCH_CONFLICTING_SINGLE_ITEM_KEYS: [&str; 13] = [
+    "title",
+    "id",
+    "itemId",
+    "item_id",
+    "projectId",
+    "project_id",
+    "status",
+    "verbatimConstraint",
+    "verbatim_constraint",
+    "originTurnSeq",
+    "origin_turn_seq",
+    "evidenceRef",
+    "evidence_ref",
+];
+
 /// Parses either a single work-item object or `{ items: [...] }` batch payload with strict type validation.
 pub fn parse_upsert_work_items_payload(body: &Value) -> Result<UpsertWorkItemsPayload, DbError> {
     require_json_object(body)?;
     match body.get("items") {
         Some(Value::Array(arr)) => {
+            if let Some(conflict) = BATCH_CONFLICTING_SINGLE_ITEM_KEYS
+                .iter()
+                .find(|key| body.get(**key).is_some_and(|v| !v.is_null()))
+            {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_work_items_batch",
+                    message: format!(
+                        "batch items payload cannot be combined with top-level single-item field '{conflict}'"
+                    ),
+                });
+            }
             if arr.is_empty() {
                 return Err(DbError::InvalidInput {
                     code: ERR_WORK_ITEMS_BATCH_EMPTY,
@@ -1298,7 +1364,14 @@ mod tests {
     fn class_b_disable_flag_matches_exact_one_only() {
         assert!(is_class_b_work_items_disabled_value(Some("1")));
         assert!(is_class_b_work_items_disabled_value(Some(" 1 ")));
-        for other in [Some("true"), Some("yes"), Some("on"), Some("0"), Some(""), None] {
+        for other in [
+            Some("true"),
+            Some("yes"),
+            Some("on"),
+            Some("0"),
+            Some(""),
+            None,
+        ] {
             assert!(!is_class_b_work_items_disabled_value(other));
         }
     }
@@ -1320,13 +1393,7 @@ mod tests {
         assert!(rendered.contains("Keep single line constraint"));
 
         let near_cap_items = vec![
-            sample_item(
-                "wi-tight-1",
-                1,
-                "open",
-                &"A".repeat(1_470),
-                None,
-            ),
+            sample_item("wi-tight-1", 1, "open", &"A".repeat(1_470), None),
             sample_item("wi-tight-2", 2, "open", "Second item omitted", None),
         ];
         let tight_block = render_open_work_items_block(&near_cap_items).expect("tight block");
@@ -1340,10 +1407,34 @@ mod tests {
     #[test]
     fn render_open_work_items_block_excludes_done_and_enforces_1536_byte_cap() {
         let items = vec![
-            sample_item("wi-1", 1, "open", "Build schema", Some("Keep CHECK constraint")),
-            sample_item("wi-2", 2, "verified_done", "Already done", Some("Do not inject")),
-            sample_item("wi-3", 3, "in_progress", "Wire REST API", Some("Return HTTP 400")),
-            sample_item("wi-4", 4, "dropped_by_user", "User dropped", Some("Skip me")),
+            sample_item(
+                "wi-1",
+                1,
+                "open",
+                "Build schema",
+                Some("Keep CHECK constraint"),
+            ),
+            sample_item(
+                "wi-2",
+                2,
+                "verified_done",
+                "Already done",
+                Some("Do not inject"),
+            ),
+            sample_item(
+                "wi-3",
+                3,
+                "in_progress",
+                "Wire REST API",
+                Some("Return HTTP 400"),
+            ),
+            sample_item(
+                "wi-4",
+                4,
+                "dropped_by_user",
+                "User dropped",
+                Some("Skip me"),
+            ),
             sample_item("wi-5", 5, "blocked", "Verify GPUI bar", Some("0 raw hex")),
         ];
         let block = render_open_work_items_block(&items).expect("open block");
@@ -1380,7 +1471,9 @@ mod tests {
     #[test]
     fn class_b_toggle_and_digest_gate_prevent_redundant_resumed_reinjection() {
         let unchanged = WorkItemReinjectionContext::default();
-        assert!(!should_reinject_open_work_items_with_flag(false, 5, unchanged));
+        assert!(!should_reinject_open_work_items_with_flag(
+            false, 5, unchanged
+        ));
 
         let changed = WorkItemReinjectionContext {
             digest_changed_or_unseen: true,
@@ -1388,7 +1481,9 @@ mod tests {
         };
         assert!(should_reinject_open_work_items_with_flag(false, 2, changed));
         assert!(!should_reinject_open_work_items_with_flag(true, 2, changed));
-        assert!(!should_reinject_open_work_items_with_flag(false, 0, changed));
+        assert!(!should_reinject_open_work_items_with_flag(
+            false, 0, changed
+        ));
 
         let mut cache = WorkItemsDeliveryCache::default();
         assert!(cache.is_digest_changed_or_unseen("s1", None, "sha-a"));
@@ -1454,7 +1549,10 @@ mod tests {
                 .iter()
                 .find(|d| d["name"] == name)
                 .unwrap_or_else(|| panic!("missing descriptor for {name}"));
-            assert_eq!(desc["inputSchema"]["properties"]["status"]["enum"], expected);
+            assert_eq!(
+                desc["inputSchema"]["properties"]["status"]["enum"],
+                expected
+            );
         }
     }
 
@@ -1548,9 +1646,18 @@ mod tests {
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0], OPEN_WORK_ITEMS_HEADER);
-        assert!(lines[1].contains("wi-active"), "first item must be in_progress: {rendered}");
-        assert!(lines[2].contains("wi-blocked"), "second item must be blocked: {rendered}");
-        assert!(lines[3].contains("wi-open"), "third item must be open: {rendered}");
+        assert!(
+            lines[1].contains("wi-active"),
+            "first item must be in_progress: {rendered}"
+        );
+        assert!(
+            lines[2].contains("wi-blocked"),
+            "second item must be blocked: {rendered}"
+        );
+        assert!(
+            lines[3].contains("wi-open"),
+            "third item must be open: {rendered}"
+        );
     }
 
     #[test]
@@ -1611,10 +1718,7 @@ mod tests {
         };
         use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
-        let dir = std::env::temp_dir().join(format!(
-            "af-wi-mcp-launch-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("af-wi-mcp-launch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create dir");
         let db = std::sync::Arc::new(
             DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
@@ -1670,7 +1774,11 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
-        assert!(db.verify_mcp_token(&claude_token).expect("verify").is_some());
+        assert!(
+            db.verify_mcp_token(&claude_token)
+                .expect("verify")
+                .is_some()
+        );
 
         let claude_transport = SupportedProvider::Claude.launch(&TurnRequest {
             prompt: "plan multi-step work",
@@ -1708,10 +1816,7 @@ mod tests {
             .position(|a| a == "--allowedTools")
             .expect("claude allowedTools");
         for tool in super::SESSION_WORK_ITEMS_MCP_TOOLS {
-            let expected = format!(
-                "mcp__{}__{tool}",
-                super::SESSION_WORK_ITEMS_MCP_SERVER_NAME
-            );
+            let expected = format!("mcp__{}__{tool}", super::SESSION_WORK_ITEMS_MCP_SERVER_NAME);
             assert!(claude_spec.args[allowed_idx + 1].contains(&expected));
         }
 
@@ -1738,9 +1843,14 @@ mod tests {
         );
 
         claude_active.close().await;
-        assert!(!claude_cfg_path.exists(), "Claude temp config must delete on close");
         assert!(
-            db.verify_mcp_token(&claude_token).expect("verify revoked").is_none(),
+            !claude_cfg_path.exists(),
+            "Claude temp config must delete on close"
+        );
+        assert!(
+            db.verify_mcp_token(&claude_token)
+                .expect("verify revoked")
+                .is_none(),
             "Session MCP token must be revoked on close"
         );
 
@@ -1782,9 +1892,11 @@ mod tests {
             !codex_spec.args.iter().any(|a| a.contains(&codex_token)),
             "Codex argv must never contain bearer token"
         );
-        assert!(codex_spec.args.iter().any(|a| {
-            a == "mcp_servers.afdesk_work_items.url=\"http://127.0.0.1:45123/mcp\""
-        }));
+        assert!(
+            codex_spec.args.iter().any(|a| {
+                a == "mcp_servers.afdesk_work_items.url=\"http://127.0.0.1:45123/mcp\""
+            })
+        );
         assert!(codex_spec.args.iter().any(|a| {
             a == "mcp_servers.afdesk_work_items.bearer_token_env_var=\"AFDESK_WORK_ITEMS_TOKEN\""
         }));
@@ -1795,7 +1907,11 @@ mod tests {
                 && a.contains(super::MCP_TOOL_WORK_ITEMS_TRANSITION)
         }));
         codex_active.close().await;
-        assert!(db.verify_mcp_token(&codex_token).expect("verify codex revoked").is_none());
+        assert!(
+            db.verify_mcp_token(&codex_token)
+                .expect("verify codex revoked")
+                .is_none()
+        );
 
         let agy_active = super::maybe_prepare_session_work_items_mcp(
             &db,
@@ -1835,20 +1951,89 @@ mod tests {
                 let attached = plan
                     .session_work_items_mcp
                     .expect("AGY plan must carry session_work_items_mcp");
-                assert_eq!(attached.server_name, super::SESSION_WORK_ITEMS_MCP_SERVER_NAME);
+                assert_eq!(
+                    attached.server_name,
+                    super::SESSION_WORK_ITEMS_MCP_SERVER_NAME
+                );
                 let entry = attached.acp_server_entry();
                 assert_eq!(entry["type"], "http");
                 assert_eq!(entry["name"], super::SESSION_WORK_ITEMS_MCP_SERVER_NAME);
                 assert_eq!(entry["url"], "http://127.0.0.1:45123/mcp");
-                assert_eq!(
-                    entry["headers"][0]["value"],
-                    format!("Bearer {agy_token}")
-                );
+                assert_eq!(entry["headers"][0]["value"], format!("Bearer {agy_token}"));
             }
             TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
         }
         agy_active.close().await;
-        assert!(db.verify_mcp_token(&agy_token).expect("verify agy revoked").is_none());
+        assert!(
+            db.verify_mcp_token(&agy_token)
+                .expect("verify agy revoked")
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_upsert_work_items_payload_rejects_mixed_batch_and_single_item_fields() {
+        let valid_with_session = json!({
+            "sessionId": "sess-1",
+            "items": [{ "id": "wi-1", "title": "Task 1" }]
+        });
+        assert!(matches!(
+            super::parse_upsert_work_items_payload(&valid_with_session),
+            Ok(super::UpsertWorkItemsPayload::Batch(ref items)) if items.len() == 1
+        ));
+
+        let conflicting_cases = [
+            json!({ "items": [{ "title": "A" }], "title": "Top level" }),
+            json!({ "items": [{ "title": "A" }], "id": "wi-top" }),
+            json!({ "items": [{ "title": "A" }], "itemId": "wi-top" }),
+            json!({ "items": [{ "title": "A" }], "status": "open" }),
+            json!({ "items": [{ "title": "A" }], "verbatimConstraint": "Keep strict" }),
+            json!({ "items": [{ "title": "A" }], "originTurnSeq": 3 }),
+            json!({ "items": [{ "title": "A" }], "evidenceRef": "commit:abc" }),
+            json!({ "items": [{ "title": "A" }], "evidence_ref": "commit:abc" }),
+        ];
+        for payload in conflicting_cases {
+            let err = super::parse_upsert_work_items_payload(&payload)
+                .expect_err("mixed batch + single-item payload must fail fast");
+            assert!(
+                matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "invalid_work_items_batch",
+                        ..
+                    }
+                ),
+                "unexpected error for {payload}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cleanup_stale_session_work_items_mcp_files_removes_only_matching_regular_files() {
+        let dir =
+            std::env::temp_dir().join(format!("afdesk-wi-cleanup-test-{}", uuid::Uuid::new_v4()));
+        let tmp_dir = dir.join("tmp");
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
+        let stale_a = tmp_dir.join("afdesk-work-items-mcp-1111.json");
+        let stale_b = tmp_dir.join("afdesk-work-items-mcp-2222.json");
+        let unrelated_ro = tmp_dir.join("afdesk-ro-mcp-3333.json");
+        let unrelated_txt = tmp_dir.join("afdesk-work-items-mcp-4444.txt");
+        let matching_dir = tmp_dir.join("afdesk-work-items-mcp-dir.json");
+        std::fs::write(&stale_a, "{}").expect("write stale a");
+        std::fs::write(&stale_b, "{}").expect("write stale b");
+        std::fs::write(&unrelated_ro, "{}").expect("write ro");
+        std::fs::write(&unrelated_txt, "{}").expect("write txt");
+        std::fs::create_dir_all(&matching_dir).expect("mkdir matching dir");
+
+        let removed = super::cleanup_stale_session_work_items_mcp_files(&dir);
+        assert_eq!(removed, 2);
+        assert!(!stale_a.exists());
+        assert!(!stale_b.exists());
+        assert!(unrelated_ro.exists());
+        assert!(unrelated_txt.exists());
+        assert!(matching_dir.is_dir());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

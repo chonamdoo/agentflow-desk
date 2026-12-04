@@ -2454,7 +2454,8 @@ async fn resolve_session_project_metadata(
     cwd: &str,
 ) -> (Option<String>, Option<PathBuf>) {
     let trimmed_cwd = cwd.trim();
-    let cwd_fallback = (!is_placeholder_session_cwd(trimmed_cwd) && Path::new(trimmed_cwd) != data_dir)
+    let cwd_fallback = (!is_placeholder_session_cwd(trimmed_cwd)
+        && Path::new(trimmed_cwd) != data_dir)
         .then(|| PathBuf::from(trimmed_cwd));
     let Some(pid) = project_id
         .map(str::trim)
@@ -3644,9 +3645,8 @@ async fn run_session_bot_handoff(
     task: String,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<String, CliTurnError> {
-    let context =
-        load_session_handoff_context(&runtime.db, &turn.session.id, turn.turn_id, false)
-            .await
+    let context = load_session_handoff_context(&runtime.db, &turn.session.id, turn.turn_id, false)
+        .await
         .map_err(|_| {
             CliTurnError::new("turn_context_failed", "이전 세션 대화를 읽을 수 없습니다.")
         })?;
@@ -4405,13 +4405,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let instructions = prepared_turn.instructions;
         let prefix_sha256 = compute_static_prefix_sha256(instructions.as_deref());
         let turn_context_delivery = prepared_turn.turn_context_delivery;
-        let (work_items_block, work_items_delivery) = crate::work_items::build_open_work_items_block(
-            &db,
-            &session,
-            is_compacted_turn(&session, &prompt),
-            resume_decision.reseed_reason.is_some() || resume_decision.use_structured_handoff,
-        )
-        .await;
+        let (work_items_block, work_items_delivery) =
+            crate::work_items::build_open_work_items_block(
+                &db,
+                &session,
+                is_compacted_turn(&session, &prompt),
+                resume_decision.reseed_reason.is_some() || resume_decision.use_structured_handoff,
+            )
+            .await;
         let effective_prompt = crate::work_items::prepend_open_work_items_block(
             &prepared_turn.effective_prompt,
             work_items_block.as_deref(),
@@ -4453,7 +4454,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             env: account_env,
             env_remove: account_env_remove,
         };
-        let session_work_items_mcp =
+        let session_work_items_mcp = if permission.allows_session_work_items_mcp() {
             crate::work_items::maybe_prepare_session_work_items_mcp(
                 &db,
                 &data_dir,
@@ -4462,7 +4463,10 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 session.project_id.as_deref(),
                 provider,
             )
-            .await;
+            .await
+        } else {
+            None
+        };
         let launched_transport = provider
             .launch(&TurnRequest {
                 prompt: &effective_prompt,
@@ -4495,6 +4499,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             );
 
         if cancel_rx.try_recv().is_ok() {
+            if let Some(active_mcp) = session_work_items_mcp {
+                active_mcp.close().await;
+            }
             return;
         }
         let heartbeat_interval = state.progress_heartbeat_interval();
@@ -4762,11 +4769,8 @@ async fn handle_non_success_compaction_boundary(
     let sid = session_id.to_string();
     let usage_owned = usage.cloned();
     let _ = run_db(db, move |d| {
-        let _ = crate::work_items::observe_non_success_turn_compaction(
-            d,
-            &sid,
-            usage_owned.as_ref(),
-        );
+        let _ =
+            crate::work_items::observe_non_success_turn_compaction(d, &sid, usage_owned.as_ref());
         Ok(())
     })
     .await;
@@ -8739,7 +8743,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
     }
 
     #[test]
-    fn turn_context_deduplicator_is_readonly_on_resolve_and_keys_by_provider_resume_token_date_and_hash() {
+    fn turn_context_deduplicator_is_readonly_on_resolve_and_keys_by_provider_resume_token_date_and_hash()
+     {
         let mut dedup = super::turn_context_dedup::TurnContextDeduplicator::default();
         let day1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).expect("day1");
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day2");
@@ -8772,7 +8777,9 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let sha_day2 = af_desk_db::write::sha256_lower_hex(ctx_day2.as_bytes());
 
         assert!(super::turn_context_dedup::test_class_b_off_from(Some("1")));
-        assert!(super::turn_context_dedup::test_class_b_off_from(Some(" 1 ")));
+        assert!(super::turn_context_dedup::test_class_b_off_from(Some(
+            " 1 "
+        )));
         for other in [None, Some("0"), Some(""), Some("true")] {
             assert!(!super::turn_context_dedup::test_class_b_off_from(other));
         }
@@ -8915,15 +8922,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).expect("day");
         let ctx = format_session_turn_context_for_date("pm", &[], day).expect("ctx");
 
-        let (first, delivery) = super::turn_context_dedup::resolve_session_turn_context_with_class_b_off(
-            &sid,
-            "claude",
-            None,
-            false,
-            day,
-            Some(ctx.clone()),
-            false,
-        );
+        let (first, delivery) =
+            super::turn_context_dedup::resolve_session_turn_context_with_class_b_off(
+                &sid,
+                "claude",
+                None,
+                false,
+                day,
+                Some(ctx.clone()),
+                false,
+            );
         assert_eq!(first, Some(ctx.clone()));
         delivery
             .expect("pending delivery when Class B enabled")
@@ -8965,9 +8973,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
     #[tokio::test]
     async fn prepare_session_turn_context_dedups_only_after_commit_and_resets_on_resume_token_change_or_early_failure()
-    {
-        let root =
-            std::env::temp_dir().join(format!("af-turn-ctx-dedup-{}", uuid::Uuid::new_v4()));
+     {
+        let root = std::env::temp_dir().join(format!("af-turn-ctx-dedup-{}", uuid::Uuid::new_v4()));
         let data_dir = root.join("data");
         let workspace = root.join("workspace");
         std::fs::create_dir_all(&data_dir).expect("data dir");

@@ -18,8 +18,8 @@ use af_desk_server::agy_acp::permission_outcome_for_policy;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, LoginVerification,
-    ResolvedPermission, SupportedProvider, TurnInstructions, TurnRequest, TurnTransport,
-    all_provider_dtos,
+    ResolvedPermission, SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions,
+    TurnRequest, TurnTransport, all_provider_dtos,
 };
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
@@ -1441,4 +1441,148 @@ async fn descriptor_snapshot_setup_ids_are_consistent() {
     drop(srv);
     let _ = fs::remove_dir_all(&fresh_root);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn session_work_items_mcp_respects_no_tools_and_unattended_reject_across_providers() {
+    let empty_instructions = TurnInstructions::compose(
+        None,
+        EffectiveInstructions::load(Path::new("/nonexistent-conformance"), None),
+    );
+    let env = AccountRuntimeEnv::default();
+    let attachment = SessionWorkItemsMcpAttachment {
+        url: "http://127.0.0.1:45123/mcp".to_string(),
+        token: "conformance-wi-token".to_string(),
+        server_name: af_desk_server::work_items::SESSION_WORK_ITEMS_MCP_SERVER_NAME.to_string(),
+        token_env_var: af_desk_server::work_items::SESSION_WORK_ITEMS_TOKEN_ENV_VAR.to_string(),
+        allowed_tool_names: af_desk_server::work_items::SESSION_WORK_ITEMS_MCP_TOOLS
+            .iter()
+            .map(|t| (*t).to_string())
+            .collect(),
+        mcp_config_path: Some(PathBuf::from("/tmp/afdesk-work-items-mcp-conformance.json")),
+    };
+
+    let blocked_permissions = [
+        ResolvedPermission::from_parts(ToolProfile::NoTools, TurnPermissionPolicy::ReadOnly, false),
+        ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::UnattendedReject,
+            true,
+        ),
+        ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::UnattendedReject,
+            false,
+        ),
+        ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            true,
+        ),
+    ];
+
+    for provider in SupportedProvider::ALL {
+        for permission in blocked_permissions {
+            assert!(!permission.allows_session_work_items_mcp());
+            let transport = provider.launch(&TurnRequest {
+                prompt: "blocked check",
+                resume_token: None,
+                model: None,
+                effort: None,
+                instructions: &empty_instructions,
+                handoff_context: None,
+                permission,
+                isolation: IsolationScope::Session,
+                account_env: &env,
+                routing: None,
+                readonly_mcp: None,
+                session_work_items_mcp: Some(attachment.clone()),
+            });
+            match provider {
+                SupportedProvider::Claude => {
+                    let args = &transport.spawn_spec().args;
+                    assert!(
+                        !args.iter().any(|a| a == "--mcp-config"),
+                        "Claude must not inject --mcp-config under {permission:?}"
+                    );
+                    assert!(
+                        !args.iter().any(|a| a.contains("afdesk_work_items")),
+                        "Claude must not inject afdesk_work_items --allowedTools under {permission:?}"
+                    );
+                }
+                SupportedProvider::Codex => {
+                    let spec = transport.spawn_spec();
+                    assert!(
+                        !spec
+                            .args
+                            .iter()
+                            .any(|a| a.contains("mcp_servers.afdesk_work_items")),
+                        "Codex must not inject afdesk_work_items under {permission:?}"
+                    );
+                    assert!(
+                        !spec.env.contains_key(
+                            af_desk_server::work_items::SESSION_WORK_ITEMS_TOKEN_ENV_VAR
+                        ),
+                        "Codex must not inject token env under {permission:?}"
+                    );
+                }
+                SupportedProvider::Agy => match transport {
+                    TurnTransport::AcpSession { plan, .. } => {
+                        assert!(
+                            plan.session_work_items_mcp.is_none(),
+                            "AGY must not attach session_work_items_mcp under {permission:?}"
+                        );
+                    }
+                    TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
+                },
+            }
+        }
+
+        let attended_readonly = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        assert!(attended_readonly.allows_session_work_items_mcp());
+        let ro_transport = provider.launch(&TurnRequest {
+            prompt: "attended readonly check",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &empty_instructions,
+            handoff_context: None,
+            permission: attended_readonly,
+            isolation: IsolationScope::Session,
+            account_env: &env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: Some(attachment.clone()),
+        });
+        match provider {
+            SupportedProvider::Claude => {
+                assert!(
+                    ro_transport
+                        .spawn_spec()
+                        .args
+                        .iter()
+                        .any(|a| a.contains("mcp__afdesk_work_items__desk.session.work_items.list"))
+                );
+            }
+            SupportedProvider::Codex => {
+                assert!(
+                    ro_transport
+                        .spawn_spec()
+                        .args
+                        .iter()
+                        .any(|a| a.contains("mcp_servers.afdesk_work_items.url="))
+                );
+            }
+            SupportedProvider::Agy => match ro_transport {
+                TurnTransport::AcpSession { plan, .. } => {
+                    assert!(plan.session_work_items_mcp.is_some());
+                }
+                TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
+            },
+        }
+    }
 }
