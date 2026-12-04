@@ -16,8 +16,8 @@ use crate::agy_routing::{
 };
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::{
-    ProviderError, ReadOnlyMcpAttachment, SupportedProvider, TurnExecutionEvidence,
-    TurnExecutionEvidenceSink,
+    ProviderError, ReadOnlyMcpAttachment, SessionWorkItemsMcpAttachment, SupportedProvider,
+    TurnExecutionEvidence, TurnExecutionEvidenceSink,
 };
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink,
@@ -113,6 +113,7 @@ pub struct AcpTurnPlan {
     pub permission_policy: TurnPermissionPolicy,
     pub routing: Option<RoutingToolset>,
     pub readonly_mcp: Option<Box<ReadOnlyMcpAttachment>>,
+    pub session_work_items_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
 }
 
 /// Builds the `agy acp --stdio --process-per-session` invocation carrying `plan`.
@@ -1059,6 +1060,7 @@ struct TurnState<F> {
     permission_policy: TurnPermissionPolicy,
     routing: Option<RoutingAttachment>,
     readonly_mcp: Option<ReadOnlyMcpAttachment>,
+    session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
     session_id: Option<String>,
     resumed_session: bool,
     active_mode: Option<String>,
@@ -1099,6 +1101,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             permission_policy: default_policy_for_profile(tool_profile),
             routing: None,
             readonly_mcp: None,
+            session_work_items_mcp: None,
             session_id: None,
             resumed_session: false,
             active_mode: None,
@@ -1232,10 +1235,12 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && is_any_routing_tool_call(tool_call, &routing.lookup_tools)
     }
 
-    fn is_readonly_mcp_permission(&self, params: &Value) -> bool {
-        let Some(ro) = &self.readonly_mcp else {
-            return false;
-        };
+    fn matches_allowed_mcp_tool(
+        &self,
+        params: &Value,
+        server_name: &str,
+        allowed_tool_names: &[String],
+    ) -> bool {
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
         let addressable = tool_call
             .get("toolCallId")
@@ -1249,11 +1254,23 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             return false;
         };
         meta.get("is_mcp_tool_call").and_then(Value::as_bool) == Some(true)
-            && meta.pointer("/mcp/server").and_then(Value::as_str) == Some(ro.server_name.as_str())
+            && meta.pointer("/mcp/server").and_then(Value::as_str) == Some(server_name)
             && meta
                 .pointer("/mcp/tool")
                 .and_then(Value::as_str)
-                .is_some_and(|tool| ro.allowed_tool_names.iter().any(|allowed| allowed == tool))
+                .is_some_and(|tool| allowed_tool_names.iter().any(|allowed| allowed == tool))
+    }
+
+    fn is_readonly_mcp_permission(&self, params: &Value) -> bool {
+        self.readonly_mcp.as_ref().is_some_and(|ro| {
+            self.matches_allowed_mcp_tool(params, &ro.server_name, &ro.allowed_tool_names)
+        })
+    }
+
+    fn is_session_work_items_mcp_permission(&self, params: &Value) -> bool {
+        self.session_work_items_mcp.as_ref().is_some_and(|wi| {
+            self.matches_allowed_mcp_tool(params, &wi.server_name, &wi.allowed_tool_names)
+        })
     }
 
     fn build_session_mcp_fields(&self, init: &Value) -> Result<Value, AcpFailure> {
@@ -1271,15 +1288,21 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 eager.extend(arr.iter().cloned());
             }
         }
-        if let Some(ro) = &self.readonly_mcp {
-            let http_supported = init
-                .pointer("/agentCapabilities/mcpCapabilities/http")
-                .and_then(Value::as_bool)
-                == Some(true);
-            if http_supported {
-                servers.push(ro.acp_server_entry());
-                eager.push(Value::String(ro.server_name.clone()));
-            }
+        let http_supported = init
+            .pointer("/agentCapabilities/mcpCapabilities/http")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if let Some(ro) = &self.readonly_mcp
+            && http_supported
+        {
+            servers.push(ro.acp_server_entry());
+            eager.push(Value::String(ro.server_name.clone()));
+        }
+        if let Some(wi) = &self.session_work_items_mcp
+            && http_supported
+        {
+            servers.push(wi.acp_server_entry());
+            eager.push(Value::String(wi.server_name.clone()));
         }
         if eager.is_empty() {
             Ok(json!({ "mcpServers": servers }))
@@ -1380,6 +1403,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     }
                 } else if self.is_routing_permission(params)
                     || self.is_readonly_mcp_permission(params)
+                    || self.is_session_work_items_mcp_permission(params)
                 {
                     select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE)
                 } else {
@@ -2548,6 +2572,7 @@ where
     state.evidence_sink = request.evidence_sink;
     state.routing = routing_server.as_ref().map(RoutingAttachment::new);
     state.readonly_mcp = request.plan.readonly_mcp.as_deref().cloned();
+    state.session_work_items_mcp = request.plan.session_work_items_mcp.as_deref().cloned();
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
     let cwd = absolute_cwd(request.cwd).display().to_string();
     let timeout = turn_timeout_duration();
@@ -2641,6 +2666,7 @@ mod tests {
             permission_policy: default_policy_for_profile(profile),
             routing: None,
             readonly_mcp: None,
+            session_work_items_mcp: None,
         }
     }
 
@@ -3259,6 +3285,7 @@ mod tests {
             permission_policy: TurnPermissionPolicy::ReadOnly,
             routing: None,
             readonly_mcp: None,
+            session_work_items_mcp: None,
         };
         let stop = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work")
             .await

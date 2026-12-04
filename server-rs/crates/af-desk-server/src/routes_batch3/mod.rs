@@ -56,6 +56,7 @@ pub struct Batch3State {
     pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub test_provider_bin: Mutex<Option<PathBuf>>,
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
+    pub local_mcp_endpoint: Mutex<Option<String>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
 }
@@ -95,6 +96,21 @@ impl Batch3State {
             .and_then(|guard| *guard)
             .unwrap_or(crate::session_runner::DEFAULT_PROGRESS_HEARTBEAT_INTERVAL)
             .max(crate::session_runner::MIN_PROGRESS_HEARTBEAT_INTERVAL)
+    }
+
+    /// Configures the local loopback `/mcp` endpoint URL served by this host instance.
+    pub fn set_local_mcp_endpoint(&self, endpoint: Option<String>) {
+        if let Ok(mut guard) = self.local_mcp_endpoint.lock() {
+            *guard = endpoint;
+        }
+    }
+
+    /// Returns the local loopback `/mcp` endpoint URL when this host instance is actively listening.
+    pub fn local_mcp_endpoint(&self) -> Option<String> {
+        self.local_mcp_endpoint
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 }
 

@@ -55,10 +55,11 @@ impl Drop for ChildServer {
     }
 }
 
-async fn http_req(
+async fn http_req_with_bearer(
     port: u16,
     method: Method,
     path: &str,
+    bearer: &str,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value), String> {
     let stream = TcpStream::connect(("127.0.0.1", port))
@@ -80,7 +81,7 @@ async fn http_req(
         .method(method)
         .uri(path)
         .header("host", format!("127.0.0.1:{port}"))
-        .header("authorization", format!("Bearer {TEST_TOKEN}"))
+        .header("authorization", format!("Bearer {bearer}"))
         .header("content-type", "application/json")
         .body(Full::new(bytes::Bytes::from(body_bytes)))
         .expect("build request");
@@ -103,6 +104,15 @@ async fn http_req(
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&collected).into_owned()))
     };
     Ok((status, parsed))
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value), String> {
+    http_req_with_bearer(port, method, path, TEST_TOKEN, body).await
 }
 
 async fn spawn_server_subprocess(
@@ -1185,4 +1195,635 @@ async fn class_b_off_suppresses_work_item_reinjection_while_preserving_class_a_a
         pending_flag_count, 0,
         "AFDESK_B_OFF=1 must perform zero desk_flags writes for work_items_compact_pending"
     );
+}
+
+const PYTHON_MCP_ROUNDTRIP_HELPER: &str = r#"
+def run_work_items_mcp_roundtrip(url, token, other_sid):
+    def post(payload):
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8")
+            return err.code, json.loads(raw) if raw else {}
+
+    st_init, _ = post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+    assert st_init == 200, f"initialize status={st_init}"
+
+    st_tools, tools_resp = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    assert st_tools == 200, f"tools/list status={st_tools}"
+    tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
+    assert tool_names == [
+        "desk.session.work_items.list",
+        "desk.session.work_items.upsert",
+        "desk.session.work_items.transition",
+    ], f"unexpected tools/list: {tool_names}"
+
+    st_estop, estop_resp = post({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {"name": "desk.bots.estop", "arguments": {}},
+    })
+    assert st_estop == 403, f"estop status={st_estop} resp={estop_resp}"
+    assert estop_resp["error"]["data"]["code"] == "mcp_tool_not_allowed_for_scope", estop_resp
+
+    st_batch, batch_resp = post({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "desk.session.work_items.upsert",
+            "arguments": {
+                "items": [
+                    {"id": "wi-1", "originTurnSeq": 1, "title": "First open step", "verbatimConstraint": "Preserve constraint 1"},
+                    {"id": "wi-2", "originTurnSeq": 1, "title": "Blocked step", "status": "blocked"},
+                    {"id": "wi-3", "originTurnSeq": 2, "title": "Third step to prioritize"},
+                ]
+            },
+        },
+    })
+    assert st_batch == 200, f"batch upsert status={st_batch} resp={batch_resp}"
+    assert batch_resp["result"]["structuredContent"]["createdCount"] == 3, batch_resp
+
+    st_bad_batch, bad_batch_resp = post({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "desk.session.work_items.upsert",
+            "arguments": {
+                "items": [
+                    {"id": "wi-rollback", "title": "Must roll back"},
+                    {"id": "wi-empty", "title": "   "},
+                ]
+            },
+        },
+    })
+    assert st_bad_batch == 400, f"invalid batch status={st_bad_batch} resp={bad_batch_resp}"
+
+    st_trans, trans_resp = post({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "desk.session.work_items.transition",
+            "arguments": {"itemId": "wi-3", "status": "in_progress"},
+        },
+    })
+    assert st_trans == 200, f"transition status={st_trans} resp={trans_resp}"
+
+    st_self_done, self_done_resp = post({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "desk.session.work_items.transition",
+            "arguments": {"itemId": "wi-3", "status": "verified_done", "evidenceRef": "self-claimed"},
+        },
+    })
+    assert st_self_done == 403, f"verified_done status={st_self_done} resp={self_done_resp}"
+    assert self_done_resp["error"]["data"]["code"] == "mcp_user_only_status", self_done_resp
+
+    st_cross, cross_resp = post({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+            "name": "desk.session.work_items.list",
+            "arguments": {"sessionId": other_sid},
+        },
+    })
+    assert st_cross == 403, f"cross session status={st_cross} resp={cross_resp}"
+    assert cross_resp["error"]["data"]["code"] == "mcp_session_scope_mismatch", cross_resp
+
+    st_list, list_resp = post({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {"name": "desk.session.work_items.list", "arguments": {}},
+    })
+    assert st_list == 200, f"list status={st_list} resp={list_resp}"
+    ordered_ids = [item["id"] for item in list_resp["result"]["structuredContent"]["workItems"]]
+    assert ordered_ids == ["wi-3", "wi-2", "wi-1"], f"unexpected priority order: {ordered_ids}"
+    return {
+        "toolNames": tool_names,
+        "orderedIds": ordered_ids,
+        "crossStatus": st_cross,
+        "selfDoneStatus": st_self_done,
+        "estopStatus": st_estop,
+    }
+"#;
+
+async fn wait_for_file(path: &Path) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if path.is_file() {
+            return fs::read_to_string(path).expect("read report file");
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn assert_post_turn_ledger_and_revocation(
+    port: u16,
+    sid: &str,
+    other_sid: &str,
+    captured_token: &str,
+) {
+    let (st_items, items_resp) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/work-items"),
+        None,
+    )
+    .await
+    .expect("get session work items");
+    assert_eq!(st_items, StatusCode::OK, "resp={items_resp}");
+    let ids: Vec<&str> = items_resp["workItems"]
+        .as_array()
+        .expect("workItems array")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["wi-3", "wi-2", "wi-1"]);
+    assert_eq!(items_resp["workItems"][0]["status"], "in_progress");
+    assert_eq!(items_resp["workItems"][1]["status"], "blocked");
+    assert_eq!(items_resp["workItems"][2]["status"], "open");
+
+    let (st_other, other_resp) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{other_sid}/work-items"),
+        None,
+    )
+    .await
+    .expect("get other session work items");
+    assert_eq!(st_other, StatusCode::OK);
+    assert_eq!(
+        other_resp["workItems"].as_array().map(Vec::len),
+        Some(0),
+        "other session must stay untouched"
+    );
+
+    let (st_revoked, revoked_resp) = http_req_with_bearer(
+        port,
+        Method::POST,
+        "/mcp",
+        captured_token,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/list",
+            "params": {}
+        })),
+    )
+    .await
+    .expect("call mcp with revoked token");
+    assert_eq!(
+        st_revoked,
+        StatusCode::UNAUTHORIZED,
+        "per-turn token must be revoked after turn completion: {revoked_resp}"
+    );
+}
+
+#[tokio::test]
+async fn claude_session_mcp_roundtrip_e2e() {
+    for class_b_off in [false, true] {
+        let label = if class_b_off {
+            "claude-mcp-b-off"
+        } else {
+            "claude-mcp-e2e"
+        };
+        let root = unique_temp_dir(label);
+        let cwd = root.join("workspace");
+        fs::create_dir_all(&cwd).expect("workspace dir");
+        let report_path = root.join("claude-probe.json");
+        let other_sid_path = root.join("other-sid.txt");
+        let script_path = root.join("bin/claude");
+        let template = r#"#!/usr/bin/env python3
+import json, os, stat, sys, urllib.error, urllib.request
+__HELPER__
+argv = sys.argv[1:]
+assert "--strict-mcp-config" in argv, argv
+cfg_idx = argv.index("--mcp-config")
+cfg_path = argv[cfg_idx + 1]
+mode = stat.S_IMODE(os.stat(cfg_path).st_mode)
+assert mode == 0o600, oct(mode)
+with open(cfg_path, "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+entry = cfg["mcpServers"]["afdesk_work_items"]
+url = entry["url"]
+auth = entry["headers"]["Authorization"]
+assert auth.startswith("Bearer "), auth
+token = auth[len("Bearer "):]
+assert all(token not in a for a in argv), "token leaked in argv"
+assert all(token not in v for v in os.environ.values()), "token leaked in env"
+with open(__OTHER_SID__, "r", encoding="utf-8") as f:
+    other_sid = f.read().strip()
+summary = run_work_items_mcp_roundtrip(url, token, other_sid)
+summary["token"] = token
+summary["configPath"] = cfg_path
+with open(__REPORT__, "w", encoding="utf-8") as f:
+    json.dump(summary, f)
+print(json.dumps({"type": "result", "subtype": "success", "result": "claude mcp ok"}))
+"#;
+        let script = template
+            .replace("__HELPER__", PYTHON_MCP_ROUNDTRIP_HELPER)
+            .replace(
+                "__OTHER_SID__",
+                &serde_json::to_string(&other_sid_path.display().to_string()).expect("encode path"),
+            )
+            .replace(
+                "__REPORT__",
+                &serde_json::to_string(&report_path.display().to_string()).expect("encode path"),
+            );
+        write_executable(&script_path, &script);
+
+        let srv = spawn_server_subprocess(&root, &script_path, class_b_off).await;
+        let (_, other_created) = http_req(
+            srv.port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "role": "worker",
+                "cwd": cwd.to_str().unwrap(),
+                "title": "Other Claude session"
+            })),
+        )
+        .await
+        .expect("create other session");
+        let other_sid = other_created["sessionId"].as_str().unwrap().to_string();
+        fs::write(&other_sid_path, &other_sid).expect("write other sid");
+
+        let (st_sess, created) = http_req(
+            srv.port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "role": "worker",
+                "cwd": cwd.to_str().unwrap(),
+                "title": "Claude MCP roundtrip"
+            })),
+        )
+        .await
+        .expect("create claude session");
+        assert_eq!(st_sess, StatusCode::CREATED);
+        let sid = created["sessionId"].as_str().unwrap().to_string();
+
+        let (st_msg, _) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "Track three steps via MCP" })),
+        )
+        .await
+        .expect("send claude message");
+        assert_eq!(st_msg, StatusCode::OK);
+
+        let snap = wait_for_session_idle(srv.port, &sid, false).await;
+        assert_eq!(snap["session"]["status"].as_str(), Some("idle"), "snap={snap}");
+        assert_eq!(
+            snap["turns"][0]["status"].as_str(),
+            Some("completed"),
+            "claude turn failed: {snap}"
+        );
+        let report_raw = wait_for_file(&report_path).await;
+        let report: Value = serde_json::from_str(&report_raw).expect("parse claude report");
+        let captured_token = report["token"].as_str().expect("captured token");
+        let cfg_path = PathBuf::from(report["configPath"].as_str().expect("configPath"));
+        assert!(
+            !cfg_path.exists(),
+            "Claude temp --mcp-config file must be deleted after turn: {}",
+            cfg_path.display()
+        );
+        assert_post_turn_ledger_and_revocation(srv.port, &sid, &other_sid, captured_token).await;
+
+        let (st_rest_batch, rest_batch) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/work-items"),
+            Some(json!({
+                "items": [
+                    { "id": "wi-rest-1", "title": "REST batch item 1" },
+                    { "id": "wi-rest-2", "title": "REST batch item 2" }
+                ]
+            })),
+        )
+        .await
+        .expect("rest batch upsert");
+        assert_eq!(st_rest_batch, StatusCode::CREATED, "resp={rest_batch}");
+        assert_eq!(rest_batch["createdCount"], 2);
+        assert_eq!(rest_batch["workItems"].as_array().map(Vec::len), Some(5));
+    }
+}
+
+#[tokio::test]
+async fn codex_session_mcp_roundtrip_e2e() {
+    let root = unique_temp_dir("codex-mcp-e2e");
+    let cwd = root.join("workspace");
+    fs::create_dir_all(&cwd).expect("workspace dir");
+    let report_path = root.join("codex-probe.json");
+    let other_sid_path = root.join("other-sid.txt");
+    let script_path = root.join("bin/codex");
+    let template = r#"#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.request
+__HELPER__
+argv = sys.argv[1:]
+url = None
+env_var = None
+enabled_tools = None
+for item in argv:
+    if item.startswith("mcp_servers.afdesk_work_items.url="):
+        url = json.loads(item.split("=", 1)[1])
+    elif item.startswith("mcp_servers.afdesk_work_items.bearer_token_env_var="):
+        env_var = json.loads(item.split("=", 1)[1])
+    elif item.startswith("mcp_servers.afdesk_work_items.enabled_tools="):
+        enabled_tools = json.loads(item.split("=", 1)[1])
+assert url, f"missing codex mcp url in {argv}"
+assert env_var == "AFDESK_WORK_ITEMS_TOKEN", f"unexpected env_var={env_var}"
+assert enabled_tools == [
+    "desk.session.work_items.list",
+    "desk.session.work_items.upsert",
+    "desk.session.work_items.transition",
+], f"unexpected enabled_tools={enabled_tools}"
+token = os.environ[env_var]
+assert all(token not in a for a in argv), "token leaked in codex argv"
+with open(__OTHER_SID__, "r", encoding="utf-8") as f:
+    other_sid = f.read().strip()
+summary = run_work_items_mcp_roundtrip(url, token, other_sid)
+summary["token"] = token
+with open(__REPORT__, "w", encoding="utf-8") as f:
+    json.dump(summary, f)
+print(json.dumps({"type": "thread.started", "thread_id": "codex-thread-mcp-1"}))
+print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "codex mcp ok"}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 20}}))
+"#;
+    let script = template
+        .replace("__HELPER__", PYTHON_MCP_ROUNDTRIP_HELPER)
+        .replace(
+            "__OTHER_SID__",
+            &serde_json::to_string(&other_sid_path.display().to_string()).expect("encode path"),
+        )
+        .replace(
+            "__REPORT__",
+            &serde_json::to_string(&report_path.display().to_string()).expect("encode path"),
+        );
+    write_executable(&script_path, &script);
+
+    let srv = spawn_server_subprocess(&root, &script_path, false).await;
+    let (_, other_created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "Other Codex session"
+        })),
+    )
+    .await
+    .expect("create other codex session");
+    let other_sid = other_created["sessionId"].as_str().unwrap().to_string();
+    fs::write(&other_sid_path, &other_sid).expect("write other sid");
+
+    let (st_sess, created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "codex",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "Codex MCP roundtrip"
+        })),
+    )
+    .await
+    .expect("create codex session");
+    assert_eq!(st_sess, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+
+    let (st_msg, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Track three steps via Codex MCP" })),
+    )
+    .await
+    .expect("send codex message");
+    assert_eq!(st_msg, StatusCode::OK);
+
+    let snap = wait_for_session_idle(srv.port, &sid, false).await;
+    assert_eq!(snap["session"]["status"].as_str(), Some("idle"), "snap={snap}");
+    assert_eq!(
+        snap["turns"][0]["status"].as_str(),
+        Some("completed"),
+        "codex turn failed: {snap}"
+    );
+    let report_raw = wait_for_file(&report_path).await;
+    let report: Value = serde_json::from_str(&report_raw).expect("parse codex report");
+    let captured_token = report["token"].as_str().expect("captured token");
+    assert_post_turn_ledger_and_revocation(srv.port, &sid, &other_sid, captured_token).await;
+}
+
+#[tokio::test]
+async fn agy_session_mcp_roundtrip_e2e() {
+    let root = unique_temp_dir("agy-mcp-e2e");
+    let cwd = root.join("workspace");
+    fs::create_dir_all(&cwd).expect("workspace dir");
+    let report_path = root.join("agy-probe.json");
+    let other_sid_path = root.join("other-sid.txt");
+    let script_path = root.join("bin/agy");
+    let template = r#"#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.request
+__HELPER__
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+mcp_url = None
+mcp_token = None
+session_id = "acp-work-items-1"
+with open(__OTHER_SID__, "r", encoding="utf-8") as f:
+    other_sid = f.read().strip()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "mcpCapabilities": {"http": True},
+                    "sessionCapabilities": {"close": {}},
+                },
+            },
+        })
+    elif method == "session/new":
+        params = msg.get("params", {})
+        servers = params.get("mcpServers", [])
+        matched = [s for s in servers if s.get("name") == "afdesk_work_items"]
+        assert len(matched) == 1, f"expected afdesk_work_items server: {servers}"
+        entry = matched[0]
+        assert entry.get("type") == "http", entry
+        mcp_url = entry["url"]
+        auth = entry["headers"][0]["value"]
+        assert auth.startswith("Bearer "), auth
+        mcp_token = auth[len("Bearer "):]
+        eager = params.get("_meta", {}).get("antigravity", {}).get("eagerMcpServers", [])
+        assert "afdesk_work_items" in eager, eager
+        assert all(mcp_token not in a for a in sys.argv), "token leaked in agy argv"
+        assert all(mcp_token not in v for v in os.environ.values()), "token leaked in agy env"
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": session_id,
+                "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}]},
+            },
+        })
+    elif method == "session/prompt":
+        emit({
+            "jsonrpc": "2.0",
+            "id": "perm-wi-1",
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": session_id,
+                "toolCall": {
+                    "toolCallId": "tc-wi-1",
+                    "title": "desk.session.work_items.upsert",
+                    "_meta": {
+                        "is_mcp_tool_call": True,
+                        "mcp": {
+                            "server": "afdesk_work_items",
+                            "tool": "desk.session.work_items.upsert",
+                        },
+                    },
+                },
+                "options": [
+                    {"optionId": "allow_once", "kind": "allow_once"},
+                    {"optionId": "reject_once", "kind": "reject_once"},
+                ],
+            },
+        })
+        perm_raw = sys.stdin.readline().strip()
+        perm_resp = json.loads(perm_raw)
+        assert perm_resp["result"]["outcome"]["optionId"] == "allow_once", perm_resp
+        summary = run_work_items_mcp_roundtrip(mcp_url, mcp_token, other_sid)
+        summary["token"] = mcp_token
+        summary["permOptionId"] = perm_resp["result"]["outcome"]["optionId"]
+        with open(__REPORT__, "w", encoding="utf-8") as f:
+            json.dump(summary, f)
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "agy mcp ok"},
+                },
+            },
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn"},
+        })
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        break
+"#;
+    let script = template
+        .replace("__HELPER__", PYTHON_MCP_ROUNDTRIP_HELPER)
+        .replace(
+            "__OTHER_SID__",
+            &serde_json::to_string(&other_sid_path.display().to_string()).expect("encode path"),
+        )
+        .replace(
+            "__REPORT__",
+            &serde_json::to_string(&report_path.display().to_string()).expect("encode path"),
+        );
+    write_executable(&script_path, &script);
+
+    let srv = spawn_server_subprocess(&root, &script_path, false).await;
+    let (_, other_created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "agy",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "Other AGY session"
+        })),
+    )
+    .await
+    .expect("create other agy session");
+    let other_sid = other_created["sessionId"].as_str().unwrap().to_string();
+    fs::write(&other_sid_path, &other_sid).expect("write other sid");
+
+    let (st_sess, created) = http_req(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "agy",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "AGY MCP roundtrip"
+        })),
+    )
+    .await
+    .expect("create agy session");
+    assert_eq!(st_sess, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+
+    let (st_msg, _) = http_req(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Track three steps via AGY ACP MCP" })),
+    )
+    .await
+    .expect("send agy message");
+    assert_eq!(st_msg, StatusCode::OK);
+
+    let snap = wait_for_session_idle(srv.port, &sid, false).await;
+    assert_eq!(snap["session"]["status"].as_str(), Some("idle"), "snap={snap}");
+    assert_eq!(
+        snap["turns"][0]["status"].as_str(),
+        Some("completed"),
+        "agy turn failed: {snap}"
+    );
+    let report_raw = wait_for_file(&report_path).await;
+    let report: Value = serde_json::from_str(&report_raw).expect("parse agy report");
+    assert_eq!(report["permOptionId"].as_str(), Some("allow_once"));
+    let captured_token = report["token"].as_str().expect("captured token");
+    assert_post_turn_ledger_and_revocation(srv.port, &sid, &other_sid, captured_token).await;
 }

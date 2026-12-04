@@ -305,6 +305,13 @@ impl ServerState {
         };
         let batch2_state = Arc::new(Batch2State::default());
         let batch3_state = Arc::new(Batch3State::default());
+        if config.legacy_upstream.is_none() && db.is_some() && bound_port > 0 {
+            let mcp_host = match config.host.parse::<IpAddr>() {
+                Ok(IpAddr::V6(addr)) if addr.is_loopback() || addr.is_unspecified() => "[::1]",
+                _ => "127.0.0.1",
+            };
+            batch3_state.set_local_mcp_endpoint(Some(format!("http://{mcp_host}:{bound_port}/mcp")));
+        }
         let batch4_state = Arc::new(Batch4State::default());
         let computer_use = Arc::clone(&batch4_state.computer_use);
         let model_discovery = Arc::new(match isolated_discovery {

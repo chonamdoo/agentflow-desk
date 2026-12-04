@@ -1701,6 +1701,7 @@ pub fn try_build_bot_pass_invocation(
             account_env: &account_env,
             routing: None,
             readonly_mcp: None,
+            session_work_items_mcp: None,
         });
         return Ok(match transport {
             TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
@@ -2331,6 +2332,7 @@ impl BotCliTurn {
                         account_env: &account_env,
                         routing,
                         readonly_mcp: session.as_ref().map(|item| item.attachment.clone()),
+                        session_work_items_mcp: None,
                     })
                     .with_trace(&self.trace);
                 (BotPassTransport::Official(transport), session)
@@ -5831,6 +5833,7 @@ mod tests {
                 account_env: &env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: None,
             });
             match transport {
                 TurnTransport::OneShotCli { spawn, .. } => {

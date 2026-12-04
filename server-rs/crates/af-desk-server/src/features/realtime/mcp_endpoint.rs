@@ -410,6 +410,25 @@ pub enum McpCaller {
     ScopedToken { role: String, session_id: String },
 }
 
+impl McpCaller {
+    /// Returns `true` when this caller holds a session work-items token restricted to `desk.session.work_items.*`.
+    pub fn is_session_work_items_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ScopedToken { role, .. }
+                if role.eq_ignore_ascii_case(crate::work_items::MCP_ROLE_SESSION_WORK_ITEMS)
+        )
+    }
+}
+
+/// Returns the `tools/list` payload filtered to the tools permitted for `caller`.
+pub fn mcp_tools_list_payload_for_caller(caller: &McpCaller) -> Value {
+    if caller.is_session_work_items_only() {
+        return json!({ "tools": crate::work_items::mcp_work_item_tool_descriptors() });
+    }
+    mcp_tools_list_payload()
+}
+
 async fn authorize_mcp(ctx: &Batch4HttpContext<'_>) -> Option<McpCaller> {
     let tok = bearer_token(ctx.headers)?;
     if tok.len() == ctx.install_token.len()
@@ -601,7 +620,7 @@ pub async fn handle(method: &Method, ctx: &Batch4HttpContext<'_>) -> Response<Fu
             )
         }
         "notifications/initialized" | "ping" => jsonrpc_ok(id, json!({}), ctx),
-        "tools/list" => jsonrpc_ok(id, mcp_tools_list_payload(), ctx),
+        "tools/list" => jsonrpc_ok(id, mcp_tools_list_payload_for_caller(&caller), ctx),
         "tools/call" => handle_tool_call(id, &params, &caller, ctx).await,
         _ => jsonrpc_err(
             id,
@@ -1265,6 +1284,19 @@ async fn handle_tool_call(
             ctx,
         );
     };
+
+    if caller.is_session_work_items_only() && !crate::work_items::is_mcp_work_items_tool(tool) {
+        return db_error_to_jsonrpc(
+            id,
+            DbError::Forbidden {
+                code: "mcp_tool_not_allowed_for_scope",
+                message: format!(
+                    "Session-scoped MCP token is not authorized to invoke tool '{tool}'"
+                ),
+            },
+            ctx,
+        );
+    }
 
     let args = match params.get("arguments") {
         None | Some(Value::Null) => json!({}),
@@ -2166,7 +2198,39 @@ mod tests {
                 },
             )
             .expect("user host confirms verified_done");
-        assert_eq!(done_by_host.status, af_desk_db::WORK_ITEM_STATUS_VERIFIED_DONE);
+        assert_eq!(
+            done_by_host.status,
+            af_desk_db::WORK_ITEM_STATUS_VERIFIED_DONE
+        );
+
+        let (st_terminal_mut, terminal_mut_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "scoped-sess-a-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1102,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.upsert",
+                    "arguments": {
+                        "id": "wi-own",
+                        "title": "Tampered after verified_done"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            st_terminal_mut,
+            StatusCode::FORBIDDEN,
+            "resp={terminal_mut_resp}"
+        );
+        assert_eq!(
+            terminal_mut_resp["error"]["data"]["code"],
+            "mcp_terminal_status_locked"
+        );
 
         let (st_reopen, reopen_resp) = call_mcp_with_token(
             &db,
@@ -2328,6 +2392,204 @@ mod tests {
         .await;
         assert_eq!(st_arch_trans, StatusCode::CONFLICT, "resp={arch_trans}");
         assert_eq!(arch_trans["error"]["data"]["code"], "session_archived");
+
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test]
+    async fn mcp_session_scoped_token_restricts_tools_autobinds_session_id_and_batches_atomically() {
+        let temp = unique_temp_dir("work-items-session-scoped");
+        let db = Arc::new(
+            DeskDb::open(&temp.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+        );
+        let realtime = Arc::new(Batch4State::default());
+        let computer_use = Arc::new(ComputerUseManager::new());
+
+        let (sess_a, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create sess a");
+        let (sess_b, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create sess b");
+
+        db.issue_mcp_token(
+            "session-scope-a",
+            crate::work_items::MCP_ROLE_SESSION_WORK_ITEMS,
+            &sess_a.id,
+            None,
+        )
+        .expect("issue session token");
+
+        let (st_list, list_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "session-scope-a",
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK, "resp={list_resp}");
+        let tool_names: Vec<&str> = list_resp["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            tool_names,
+            vec![
+                "desk.session.work_items.list",
+                "desk.session.work_items.upsert",
+                "desk.session.work_items.transition",
+            ]
+        );
+
+        for (req_id, forbidden_tool) in [(2, "desk.bots.estop"), (3, "desk.snapshot"), (4, "desk.sessions.list")] {
+            let (st_deny, deny_resp) = call_mcp_with_token(
+                &db,
+                &realtime,
+                &computer_use,
+                "session-scope-a",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": { "name": forbidden_tool, "arguments": {} }
+                }),
+            )
+            .await;
+            assert_eq!(st_deny, StatusCode::FORBIDDEN, "tool={forbidden_tool} resp={deny_resp}");
+            assert_eq!(
+                deny_resp["error"]["data"]["code"],
+                "mcp_tool_not_allowed_for_scope"
+            );
+        }
+
+        let (st_batch_ok, batch_ok) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "session-scope-a",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.upsert",
+                    "arguments": {
+                        "items": [
+                            { "id": "wi-1", "originTurnSeq": 1, "title": "Task 1", "verbatimConstraint": "Rule 1" },
+                            { "id": "wi-2", "originTurnSeq": 1, "title": "Task 2" },
+                            { "id": "wi-3", "originTurnSeq": 2, "title": "Task 3", "status": "blocked" },
+                            { "id": "wi-4", "originTurnSeq": 2, "title": "Task 4" },
+                            { "id": "wi-5", "originTurnSeq": 3, "title": "Task 5" }
+                        ]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_batch_ok, StatusCode::OK, "resp={batch_ok}");
+        assert_eq!(
+            batch_ok["result"]["structuredContent"]["sessionId"],
+            sess_a.id
+        );
+        assert_eq!(batch_ok["result"]["structuredContent"]["createdCount"], 5);
+
+        let (st_batch_fail, batch_fail) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "session-scope-a",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.upsert",
+                    "arguments": {
+                        "items": [
+                            { "id": "wi-rollback-1", "title": "Should roll back" },
+                            { "id": "wi-rollback-2", "title": "   " }
+                        ]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_batch_fail, StatusCode::BAD_REQUEST, "resp={batch_fail}");
+        assert_eq!(
+            db.list_session_work_items(&sess_a.id).expect("list after rollback").len(),
+            5
+        );
+
+        let (st_trans, trans_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "session-scope-a",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.transition",
+                    "arguments": {
+                        "itemId": "wi-5",
+                        "status": "in_progress"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_trans, StatusCode::OK, "resp={trans_resp}");
+
+        let (st_omitted_list, omitted_list) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "session-scope-a",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.list",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_omitted_list, StatusCode::OK, "resp={omitted_list}");
+        let ids: Vec<&str> = omitted_list["result"]["structuredContent"]["workItems"]
+            .as_array()
+            .expect("workItems array")
+            .iter()
+            .filter_map(|i| i["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["wi-5", "wi-3", "wi-1", "wi-2", "wi-4"]);
+
+        let (st_cross, cross_resp) = call_mcp_with_token(
+            &db,
+            &realtime,
+            &computer_use,
+            "session-scope-a",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.list",
+                    "arguments": { "sessionId": sess_b.id }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_cross, StatusCode::FORBIDDEN, "resp={cross_resp}");
+        assert_eq!(
+            cross_resp["error"]["data"]["code"],
+            "mcp_session_scope_mismatch"
+        );
 
         let _ = fs::remove_dir_all(&temp);
     }

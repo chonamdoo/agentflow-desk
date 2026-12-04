@@ -412,6 +412,7 @@ async fn every_provider_injects_default_and_project_instructions() {
             account_env: &env,
             routing: None,
             readonly_mcp: None,
+            session_work_items_mcp: None,
         });
         assert_instructions_delivered(
             provider,
@@ -433,6 +434,7 @@ async fn every_provider_injects_default_and_project_instructions() {
             account_env: &env,
             routing: None,
             readonly_mcp: None,
+            session_work_items_mcp: None,
         });
         assert_instructions_delivered(provider, &resume, true, proj_rule);
     }
@@ -776,6 +778,7 @@ fn permission_matrix_matches_adr_0012_option1() {
                 account_env: &env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: None,
             });
             assert_provider_permission_flags(
                 provider,
@@ -801,6 +804,7 @@ fn permission_matrix_matches_adr_0012_option1() {
             account_env: &env,
             routing: None,
             readonly_mcp: None,
+            session_work_items_mcp: None,
         });
         assert_provider_permission_flags(
             provider,
@@ -841,6 +845,7 @@ fn permission_matrix_matches_adr_0012_option1() {
             account_env: &env,
             routing: None,
             readonly_mcp: None,
+            session_work_items_mcp: None,
         });
         assert_provider_permission_flags(
             provider,
@@ -901,6 +906,7 @@ fn unattended_non_full_never_prompts() {
                 account_env: &env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: None,
             });
             let spec = transport.spawn_spec();
             match provider {

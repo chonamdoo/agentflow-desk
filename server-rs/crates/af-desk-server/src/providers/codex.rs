@@ -229,6 +229,29 @@ impl PermissionMapping for CodexAdapter {
     }
 }
 
+fn append_codex_mcp_server_args(
+    args: &mut Vec<String>,
+    env: &mut std::collections::BTreeMap<String, String>,
+    server_name: &str,
+    url: &str,
+    token_env_var: &str,
+    token: &str,
+    allowed_tool_names: &[String],
+) {
+    env.insert(token_env_var.to_string(), token.to_string());
+    let quoted_url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".to_string());
+    args.push("-c".to_string());
+    args.push(format!("mcp_servers.{server_name}.url={quoted_url}"));
+    args.push("-c".to_string());
+    args.push(format!(
+        "mcp_servers.{server_name}.bearer_token_env_var=\"{token_env_var}\""
+    ));
+    let tools_toml =
+        serde_json::to_string(allowed_tool_names).unwrap_or_else(|_| "[]".to_string());
+    args.push("-c".to_string());
+    args.push(format!("mcp_servers.{server_name}.enabled_tools={tools_toml}"));
+}
+
 impl TurnLauncher for CodexAdapter {
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
         let mut args = Vec::new();
@@ -285,7 +308,19 @@ impl TurnLauncher for CodexAdapter {
         );
         let mut env = request.account_env.env.clone();
         match request.isolation {
-            IsolationScope::Session => {}
+            IsolationScope::Session => {
+                if let Some(wi) = &request.session_work_items_mcp {
+                    append_codex_mcp_server_args(
+                        &mut args,
+                        &mut env,
+                        &wi.server_name,
+                        &wi.url,
+                        &wi.token_env_var,
+                        &wi.token,
+                        &wi.allowed_tool_names,
+                    );
+                }
+            }
             IsolationScope::Bot => {
                 let mut trailing_separator = false;
                 for arg in CODEX_BOT_ISOLATION_ARGS {
@@ -296,23 +331,15 @@ impl TurnLauncher for CodexAdapter {
                     }
                 }
                 if let Some(ro) = &request.readonly_mcp {
-                    env.insert(READONLY_BRIEF_TOKEN_ENV_VAR.to_string(), ro.token.clone());
-                    let quoted_url =
-                        serde_json::to_string(&ro.url).unwrap_or_else(|_| "\"\"".to_string());
-                    args.push("-c".to_string());
-                    args.push(format!("mcp_servers.{}.url={quoted_url}", ro.server_name));
-                    args.push("-c".to_string());
-                    args.push(format!(
-                        "mcp_servers.{}.bearer_token_env_var=\"{READONLY_BRIEF_TOKEN_ENV_VAR}\"",
-                        ro.server_name
-                    ));
-                    let tools_toml = serde_json::to_string(&ro.allowed_tool_names)
-                        .unwrap_or_else(|_| "[]".to_string());
-                    args.push("-c".to_string());
-                    args.push(format!(
-                        "mcp_servers.{}.enabled_tools={tools_toml}",
-                        ro.server_name
-                    ));
+                    append_codex_mcp_server_args(
+                        &mut args,
+                        &mut env,
+                        &ro.server_name,
+                        &ro.url,
+                        READONLY_BRIEF_TOKEN_ENV_VAR,
+                        &ro.token,
+                        &ro.allowed_tool_names,
+                    );
                     match ro.codex_code_mode {
                         None => {}
                         Some(CodexCodeModeExperiment::CodeMode) => {

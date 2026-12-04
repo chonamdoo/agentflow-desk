@@ -962,6 +962,7 @@ pub fn try_build_cli_turn_invocation(
         account_env: &account_env,
         routing: None,
         readonly_mcp: None,
+        session_work_items_mcp: None,
     });
     Ok(match transport {
         TurnTransport::OneShotCli { spawn, .. } => CliInvocation {
@@ -4452,6 +4453,16 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             env: account_env,
             env_remove: account_env_remove,
         };
+        let session_work_items_mcp =
+            crate::work_items::maybe_prepare_session_work_items_mcp(
+                &db,
+                &data_dir,
+                state.local_mcp_endpoint(),
+                &session.id,
+                session.project_id.as_deref(),
+                provider,
+            )
+            .await;
         let launched_transport = provider
             .launch(&TurnRequest {
                 prompt: &effective_prompt,
@@ -4465,6 +4476,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 account_env: &runtime_account_env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: session_work_items_mcp
+                    .as_ref()
+                    .map(|active| active.attachment.clone()),
             })
             .with_trace(&trace);
         let (transport, claude_auto_fallback) =
@@ -4587,6 +4601,9 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
                 None => {}
             }
+        }
+        if let Some(active_mcp) = session_work_items_mcp {
+            active_mcp.close().await;
         }
         let files = std::mem::take(&mut *file_sink.lock().expect("file evidence")).finish(false);
         let Some(outcome) = maybe_outcome else {
@@ -5626,6 +5643,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 account_env: &empty_env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: None,
             });
         let signals = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&signals);
@@ -5708,6 +5726,7 @@ printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\
                 account_env: &empty_env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: None,
             });
         let ticks = std::sync::Arc::new(AtomicUsize::new(0));
         let sink = std::sync::Arc::clone(&ticks);
@@ -5841,6 +5860,7 @@ done
                 account_env: &account_env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: None,
             },
         );
         let signals = Arc::new(Mutex::new(Vec::new()));
@@ -5957,6 +5977,7 @@ done
                 account_env: &empty_env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: None,
             },
         );
         let err = match crate::providers::drivers::run_turn(
@@ -6006,6 +6027,7 @@ done
                 account_env: &empty_env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: None,
             });
         assert!(
             transport.is_acp(),
@@ -6865,6 +6887,7 @@ exit 0\n",
                 account_env: &empty_env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: None,
             });
         let output = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -7761,6 +7784,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 account_env: &empty_env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: None,
             },
         );
         assert!(
@@ -7785,6 +7809,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 account_env: &empty_env,
                 routing: None,
                 readonly_mcp: None,
+                session_work_items_mcp: None,
             },
         );
         assert!(

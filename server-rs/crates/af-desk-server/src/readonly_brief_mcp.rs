@@ -542,8 +542,19 @@ impl TempMcpConfigFile {
         url: &str,
         token: &str,
     ) -> std::io::Result<Self> {
+        Self::create_with_prefix(dir, "afdesk-ro-mcp", server_name, url, token)
+    }
+
+    /// Creates a `0600` temporary MCP config JSON file with a custom filename prefix.
+    pub fn create_with_prefix(
+        dir: &Path,
+        file_prefix: &str,
+        server_name: &str,
+        url: &str,
+        token: &str,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let file_name = format!("afdesk-ro-mcp-{}.json", Uuid::new_v4());
+        let file_name = format!("{file_prefix}-{}.json", Uuid::new_v4());
         let path = dir.join(file_name);
         let payload = json!({
             "mcpServers": {

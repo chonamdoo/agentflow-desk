@@ -884,6 +884,41 @@ impl PermissionMapping for ClaudeAdapter {
     }
 }
 
+fn append_claude_allowed_tools(args: &mut Vec<String>, extra_tools: &[String]) {
+    if extra_tools.is_empty() {
+        return;
+    }
+    let joined = extra_tools.join(",");
+    if let Some(idx) = args.iter().position(|arg| arg == "--allowedTools")
+        && idx + 1 < args.len()
+    {
+        if args[idx + 1].is_empty() {
+            args[idx + 1] = joined;
+        } else {
+            args[idx + 1].push(',');
+            args[idx + 1].push_str(&joined);
+        }
+    } else {
+        args.push("--allowedTools".to_string());
+        args.push(joined);
+    }
+}
+
+fn append_claude_mcp_attachment(
+    args: &mut Vec<String>,
+    config_path: &Path,
+    server_name: &str,
+    allowed_tool_names: &[String],
+) {
+    args.push("--mcp-config".to_string());
+    args.push(config_path.display().to_string());
+    let mcp_tools: Vec<String> = allowed_tool_names
+        .iter()
+        .map(|tool| format!("mcp__{server_name}__{tool}"))
+        .collect();
+    append_claude_allowed_tools(args, &mcp_tools);
+}
+
 impl TurnLauncher for ClaudeAdapter {
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
         let mut args = Vec::new();
@@ -933,7 +968,18 @@ impl TurnLauncher for ClaudeAdapter {
         }
         args.extend(self.permission_plan_for_scope(request.permission, request.isolation));
         match request.isolation {
-            IsolationScope::Session => {}
+            IsolationScope::Session => {
+                if let Some(wi) = &request.session_work_items_mcp
+                    && let Some(config_path) = &wi.mcp_config_path
+                {
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &wi.server_name,
+                        &wi.allowed_tool_names,
+                    );
+                }
+            }
             IsolationScope::Bot => {
                 args.extend(
                     CLAUDE_BOT_ISOLATION_ARGS
@@ -943,29 +989,12 @@ impl TurnLauncher for ClaudeAdapter {
                 if let Some(ro) = &request.readonly_mcp
                     && let Some(config_path) = &ro.mcp_config_path
                 {
-                    args.push("--mcp-config".to_string());
-                    args.push(config_path.display().to_string());
-                    let mcp_tools: Vec<String> = ro
-                        .allowed_tool_names
-                        .iter()
-                        .map(|tool| format!("mcp__{}__{tool}", ro.server_name))
-                        .collect();
-                    if !mcp_tools.is_empty() {
-                        let joined = mcp_tools.join(",");
-                        if let Some(idx) = args.iter().position(|arg| arg == "--allowedTools")
-                            && idx + 1 < args.len()
-                        {
-                            if args[idx + 1].is_empty() {
-                                args[idx + 1] = joined;
-                            } else {
-                                args[idx + 1].push(',');
-                                args[idx + 1].push_str(&joined);
-                            }
-                        } else {
-                            args.push("--allowedTools".to_string());
-                            args.push(joined);
-                        }
-                    }
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &ro.server_name,
+                        &ro.allowed_tool_names,
+                    );
                     let has_mode = args.iter().any(|arg| {
                         arg == "--permission-mode" || arg.starts_with("--permission-mode=")
                     });

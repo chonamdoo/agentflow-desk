@@ -1229,6 +1229,7 @@ async fn run_room_cli_pass(
         readonly_mcp: readonly_mcp_session
             .as_ref()
             .map(|session| session.attachment.clone()),
+        session_work_items_mcp: None,
     });
     let is_acp = transport.is_acp();
     let provider_id = params.provider.id();

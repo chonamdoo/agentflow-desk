@@ -1,11 +1,14 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use af_desk_db::rusqlite::{OptionalExtension, params};
 use af_desk_db::validation::truncate_utf8_bytes;
 use af_desk_db::{
-    DbError, DeskDb, SessionRecord, SessionWorkItemRecord, TransitionSessionWorkItemInput,
-    UpsertSessionWorkItemInput, WorkItemActor,
+    DbError, DeskDb, ERR_WORK_ITEMS_BATCH_EMPTY, SessionRecord, SessionWorkItemRecord,
+    TransitionSessionWorkItemInput, UpsertSessionWorkItemInput, WORK_ITEM_STATUS_BLOCKED,
+    WORK_ITEM_STATUS_IN_PROGRESS, WORK_ITEM_STATUS_OPEN, WorkItemActor,
 };
 use af_redact::{RedactedText, sha256_hex};
 use bytes::Bytes;
@@ -16,6 +19,8 @@ use serde_json::{Value, json};
 
 use crate::features::realtime::mcp_endpoint::McpCaller;
 use crate::prompt_compaction::LiveOpenItemRef;
+use crate::providers::{SessionWorkItemsMcpAttachment, SupportedProvider};
+use crate::readonly_brief_mcp::TempMcpConfigFile;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_batch4::sync_db_events_and_notify;
@@ -39,8 +44,143 @@ pub const MCP_TOOL_WORK_ITEMS_LIST: &str = "desk.session.work_items.list";
 pub const MCP_TOOL_WORK_ITEMS_UPSERT: &str = "desk.session.work_items.upsert";
 /// MCP tool name for transitioning a session work item's status with completion evidence.
 pub const MCP_TOOL_WORK_ITEMS_TRANSITION: &str = "desk.session.work_items.transition";
+/// Canonical MCP server name exposed to general session turns for session-scoped work items.
+pub const SESSION_WORK_ITEMS_MCP_SERVER_NAME: &str = "afdesk_work_items";
+/// Environment variable name carrying the per-turn bearer token for Codex without exposing it in argv.
+pub const SESSION_WORK_ITEMS_TOKEN_ENV_VAR: &str = "AFDESK_WORK_ITEMS_TOKEN";
+/// Temporary `0600` Claude `--mcp-config` filename prefix for session-scoped work items.
+pub const SESSION_WORK_ITEMS_MCP_FILE_PREFIX: &str = "afdesk-work-items-mcp";
+/// Canonical `mcp_tokens.role` issued for per-turn session-scoped work-item MCP access.
+pub const MCP_ROLE_SESSION_WORK_ITEMS: &str = "session_work_items";
+/// Closed set of work-item MCP tools exposed to session-scoped tokens.
+pub const SESSION_WORK_ITEMS_MCP_TOOLS: [&str; 3] = [
+    MCP_TOOL_WORK_ITEMS_LIST,
+    MCP_TOOL_WORK_ITEMS_UPSERT,
+    MCP_TOOL_WORK_ITEMS_TRANSITION,
+];
 /// Deterministic error code returned when a scoped MCP token requests a different session's work items.
 pub const ERR_MCP_SESSION_SCOPE_MISMATCH: &str = "mcp_session_scope_mismatch";
+
+/// Returns `true` when `tool` is one of the 3 closed `desk.session.work_items.*` MCP tools.
+pub fn is_mcp_work_items_tool(tool: &str) -> bool {
+    SESSION_WORK_ITEMS_MCP_TOOLS.contains(&tool)
+}
+
+/// Active per-turn session-scoped work-items MCP credentials and optional Claude config file guard.
+pub struct ActiveSessionWorkItemsMcp {
+    db: Arc<DeskDb>,
+    token: String,
+    revoked: bool,
+    pub attachment: SessionWorkItemsMcpAttachment,
+    _claude_config_guard: Option<TempMcpConfigFile>,
+}
+
+impl ActiveSessionWorkItemsMcp {
+    /// Revokes the per-turn MCP bearer token asynchronously and drops any temporary config file.
+    pub async fn close(mut self) {
+        self.revoked = true;
+        let db = Arc::clone(&self.db);
+        let token = self.token.clone();
+        let _ = run_db(&db, move |d| d.revoke_mcp_token(&token)).await;
+    }
+}
+
+impl Drop for ActiveSessionWorkItemsMcp {
+    fn drop(&mut self) {
+        if !self.revoked {
+            let _ = self.db.revoke_mcp_token(&self.token);
+        }
+    }
+}
+
+fn random_session_mcp_token() -> std::io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)?;
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(token, "{byte:02x}");
+    }
+    Ok(token)
+}
+
+/// Issues a per-turn session-scoped MCP token and provider attachment when the host `/mcp` listener is active.
+pub async fn maybe_prepare_session_work_items_mcp(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    local_mcp_endpoint: Option<String>,
+    session_id: &str,
+    project_id: Option<&str>,
+    provider: SupportedProvider,
+) -> Option<ActiveSessionWorkItemsMcp> {
+    let url = local_mcp_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let sid = session_id.trim().to_string();
+    if sid.is_empty() {
+        return None;
+    }
+    let token = random_session_mcp_token().ok()?;
+    let tok_issue = token.clone();
+    let sid_issue = sid.clone();
+    let pid_issue = project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    run_db(db, move |d| {
+        d.issue_mcp_token(
+            &tok_issue,
+            MCP_ROLE_SESSION_WORK_ITEMS,
+            &sid_issue,
+            pid_issue.as_deref(),
+        )
+    })
+    .await
+    .ok()?;
+
+    let claude_config_guard = match provider {
+        SupportedProvider::Claude => {
+            let tmp_dir = data_dir.join("tmp");
+            match TempMcpConfigFile::create_with_prefix(
+                &tmp_dir,
+                SESSION_WORK_ITEMS_MCP_FILE_PREFIX,
+                SESSION_WORK_ITEMS_MCP_SERVER_NAME,
+                &url,
+                &token,
+            ) {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    let tok_revoke = token.clone();
+                    let _ = run_db(db, move |d| d.revoke_mcp_token(&tok_revoke)).await;
+                    return None;
+                }
+            }
+        }
+        SupportedProvider::Codex | SupportedProvider::Agy => None,
+    };
+    let mcp_config_path = claude_config_guard
+        .as_ref()
+        .map(|guard| guard.path().to_path_buf());
+    let attachment = SessionWorkItemsMcpAttachment {
+        url,
+        token: token.clone(),
+        server_name: SESSION_WORK_ITEMS_MCP_SERVER_NAME.to_string(),
+        token_env_var: SESSION_WORK_ITEMS_TOKEN_ENV_VAR.to_string(),
+        allowed_tool_names: SESSION_WORK_ITEMS_MCP_TOOLS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect(),
+        mcp_config_path,
+    };
+    Some(ActiveSessionWorkItemsMcp {
+        db: Arc::clone(db),
+        token,
+        revoked: false,
+        attachment,
+        _claude_config_guard: claude_config_guard,
+    })
+}
 
 const COMPACT_PENDING_FLAG_PREFIX: &str = "work_items_compact_pending:";
 const MAX_DELIVERY_CACHE_ENTRIES: usize = 512;
@@ -204,11 +344,24 @@ pub fn should_reinject_open_work_items(
     should_reinject_open_work_items_with_flag(is_class_b_work_items_disabled(), open_item_count, ctx)
 }
 
-/// Converts open `SessionWorkItemRecord` rows into live `LiveOpenItemRef::WorkItem` entries in deterministic order.
+fn open_status_priority_rank(status: &str) -> u8 {
+    match status {
+        WORK_ITEM_STATUS_IN_PROGRESS => 0,
+        WORK_ITEM_STATUS_BLOCKED => 1,
+        WORK_ITEM_STATUS_OPEN => 2,
+        _ => 3,
+    }
+}
+
+/// Converts open `SessionWorkItemRecord` rows into live `LiveOpenItemRef::WorkItem` entries ordered `in_progress`, `blocked`, then `open`.
 pub fn to_live_work_item_refs(items: &[SessionWorkItemRecord]) -> Vec<LiveOpenItemRef> {
-    items
+    let mut open_items: Vec<&SessionWorkItemRecord> = items
         .iter()
         .filter(|item| item.is_open_for_reinjection())
+        .collect();
+    open_items.sort_by_key(|item| open_status_priority_rank(&item.status));
+    open_items
+        .into_iter()
         .map(|item| LiveOpenItemRef::WorkItem {
             id: item.id.clone(),
             origin_turn_seq: item.origin_turn_seq,
@@ -568,6 +721,40 @@ fn parse_nullable_string_field(
     Ok(None)
 }
 
+/// Parsed single-item or atomic batch work-item upsert payload.
+#[derive(Debug, Clone)]
+pub enum UpsertWorkItemsPayload {
+    Single(UpsertSessionWorkItemInput),
+    Batch(Vec<UpsertSessionWorkItemInput>),
+}
+
+/// Parses either a single work-item object or `{ items: [...] }` batch payload with strict type validation.
+pub fn parse_upsert_work_items_payload(body: &Value) -> Result<UpsertWorkItemsPayload, DbError> {
+    require_json_object(body)?;
+    match body.get("items") {
+        Some(Value::Array(arr)) => {
+            if arr.is_empty() {
+                return Err(DbError::InvalidInput {
+                    code: ERR_WORK_ITEMS_BATCH_EMPTY,
+                    message: "items must be a non-empty array".to_string(),
+                });
+            }
+            let mut inputs = Vec::with_capacity(arr.len());
+            for entry in arr {
+                inputs.push(parse_upsert_work_item_input(entry)?);
+            }
+            Ok(UpsertWorkItemsPayload::Batch(inputs))
+        }
+        Some(Value::Null) | None => Ok(UpsertWorkItemsPayload::Single(
+            parse_upsert_work_item_input(body)?,
+        )),
+        Some(_) => Err(DbError::InvalidInput {
+            code: "invalid_work_items_batch",
+            message: "items must be an array of work item objects".to_string(),
+        }),
+    }
+}
+
 /// Parses a JSON payload for REST or MCP work-item creation/upsert with strict type validation.
 pub fn parse_upsert_work_item_input(body: &Value) -> Result<UpsertSessionWorkItemInput, DbError> {
     require_json_object(body)?;
@@ -676,41 +863,85 @@ pub async fn handle_session_work_items_route(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let input = match parse_upsert_work_item_input(&body) {
-                Ok(inp) => inp,
+            let payload = match parse_upsert_work_items_payload(&body) {
+                Ok(parsed) => parsed,
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
-            let sid_write = sid.clone();
-            let res = run_db(ctx.db, move |db| {
-                let outcome = db.upsert_session_work_item(&sid_write, input)?;
-                let work_items = db.list_session_work_items(&sid_write)?;
-                Ok((outcome, work_items))
-            })
-            .await;
-            if res.is_ok() {
-                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-            }
-            return Some(match res {
-                Ok((outcome, work_items)) => {
-                    let status = if outcome.created {
-                        StatusCode::CREATED
-                    } else {
-                        StatusCode::OK
-                    };
-                    json_response_opts(
-                        status,
-                        &json!({
-                            "sessionId": sid,
-                            "workItem": outcome.item,
-                            "workItems": work_items,
-                            "seq": outcome.seq,
-                        }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
+            match payload {
+                UpsertWorkItemsPayload::Single(input) => {
+                    let sid_write = sid.clone();
+                    let res = run_db(ctx.db, move |db| {
+                        let outcome = db.upsert_session_work_item(&sid_write, input)?;
+                        let work_items = db.list_session_work_items(&sid_write)?;
+                        Ok((outcome, work_items))
+                    })
+                    .await;
+                    if res.is_ok() {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    }
+                    return Some(match res {
+                        Ok((outcome, work_items)) => {
+                            let status = if outcome.created {
+                                StatusCode::CREATED
+                            } else {
+                                StatusCode::OK
+                            };
+                            json_response_opts(
+                                status,
+                                &json!({
+                                    "sessionId": sid,
+                                    "workItem": outcome.item,
+                                    "workItems": work_items,
+                                    "seq": outcome.seq,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            )
+                        }
+                        Err(err) => db_error_response(err, &b1),
+                    });
                 }
-                Err(err) => db_error_response(err, &b1),
-            });
+                UpsertWorkItemsPayload::Batch(inputs) => {
+                    let sid_write = sid.clone();
+                    let res = run_db(ctx.db, move |db| {
+                        let outcomes = db.upsert_session_work_items_batch(&sid_write, inputs)?;
+                        let work_items = db.list_session_work_items(&sid_write)?;
+                        Ok((outcomes, work_items))
+                    })
+                    .await;
+                    if res.is_ok() {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    }
+                    return Some(match res {
+                        Ok((outcomes, work_items)) => {
+                            let created_count = outcomes.iter().filter(|o| o.created).count();
+                            let updated_count = outcomes.len().saturating_sub(created_count);
+                            let last_seq = outcomes.last().map(|o| o.seq).unwrap_or(0);
+                            let items: Vec<&SessionWorkItemRecord> =
+                                outcomes.iter().map(|o| &o.item).collect();
+                            let status = if created_count > 0 {
+                                StatusCode::CREATED
+                            } else {
+                                StatusCode::OK
+                            };
+                            json_response_opts(
+                                status,
+                                &json!({
+                                    "sessionId": sid,
+                                    "createdCount": created_count,
+                                    "updatedCount": updated_count,
+                                    "items": items,
+                                    "workItems": work_items,
+                                    "seq": last_seq,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            )
+                        }
+                        Err(err) => db_error_response(err, &b1),
+                    });
+                }
+            }
         }
         return None;
     }
@@ -760,25 +991,42 @@ pub async fn handle_session_work_items_route(
 
 /// Returns MCP tool descriptors for `desk.session.work_items.{list,upsert,transition}`.
 pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
+    let session_id_prop = json!({
+        "type": "string",
+        "description": "Target session ID. Optional when called with a session-scoped token (omitted automatically uses the current bound session)."
+    });
+    let item_schema = json!({
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "originTurnSeq": { "type": "integer", "minimum": 0 },
+            "title": { "type": "string" },
+            "verbatimConstraint": { "type": "string" },
+            "status": {
+                "type": "string",
+                "enum": ["open", "in_progress", "blocked"]
+            }
+        },
+        "required": ["title"]
+    });
     vec![
         json!({
             "name": MCP_TOOL_WORK_ITEMS_LIST,
-            "description": "List persistent work items for a session",
+            "description": "List persistent work items for the session ordered with in_progress, blocked, then open items first. Omitting sessionId automatically uses the current bound session.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "sessionId": { "type": "string" }
-                },
-                "required": ["sessionId"]
+                    "sessionId": session_id_prop
+                }
             }
         }),
         json!({
             "name": MCP_TOOL_WORK_ITEMS_UPSERT,
-            "description": "Create or update a persistent session work item (open, in_progress, or blocked)",
+            "description": "Create or update one persistent work item (top-level title/...) or an atomic batch (items: [...]) for the session. Do NOT call this for single simple questions, greetings, or casual chat; ONLY register work items for requests with 2 or more steps, explicit constraints/requirements to preserve across turns or compaction, or follow-up verification/deployment instructions. Only open, in_progress, and blocked statuses are allowed via MCP; verified_done and dropped_by_user are host/user-only. Omitting sessionId automatically uses the current bound session.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "sessionId": { "type": "string" },
+                    "sessionId": session_id_prop,
                     "id": { "type": "string" },
                     "originTurnSeq": { "type": "integer", "minimum": 0 },
                     "title": { "type": "string" },
@@ -786,18 +1034,23 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                     "status": {
                         "type": "string",
                         "enum": ["open", "in_progress", "blocked"]
+                    },
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Optional atomic batch of work items to create or update in one transaction.",
+                        "items": item_schema
                     }
-                },
-                "required": ["sessionId", "title"]
+                }
             }
         }),
         json!({
             "name": MCP_TOOL_WORK_ITEMS_TRANSITION,
-            "description": "Transition a session work item among open, in_progress, and blocked (completion confirmation is user/host-only)",
+            "description": "Transition a session work item among open, in_progress, and blocked statuses. verified_done and dropped_by_user are host/user-only and rejected on agent MCP calls. Omitting sessionId automatically uses the current bound session.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "sessionId": { "type": "string" },
+                    "sessionId": session_id_prop,
                     "itemId": { "type": "string" },
                     "status": {
                         "type": "string",
@@ -805,7 +1058,7 @@ pub fn mcp_work_item_tool_descriptors() -> Vec<Value> {
                     },
                     "title": { "type": "string" }
                 },
-                "required": ["sessionId", "itemId", "status"]
+                "required": ["itemId", "status"]
             }
         }),
     ]
@@ -823,22 +1076,60 @@ fn require_mcp_string(args: &Value, key: &str, code: &'static str) -> Result<Str
         })
 }
 
-fn authorize_mcp_session_scope(caller: &McpCaller, requested_session_id: &str) -> Result<(), DbError> {
+fn parse_optional_mcp_session_id(args: &Value) -> Result<Option<String>, DbError> {
+    match args.get("sessionId") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Some(_) => Err(DbError::InvalidInput {
+            code: "missing_session_id",
+            message: "sessionId must be a non-empty string".to_string(),
+        }),
+    }
+}
+
+fn resolve_and_authorize_mcp_session_id(
+    caller: &McpCaller,
+    args: &Value,
+) -> Result<String, DbError> {
+    let requested = parse_optional_mcp_session_id(args)?;
     match caller {
-        McpCaller::HostInstallToken => Ok(()),
+        McpCaller::HostInstallToken => requested.ok_or_else(|| DbError::InvalidInput {
+            code: "missing_session_id",
+            message: "sessionId must be a non-empty string".to_string(),
+        }),
         McpCaller::ScopedToken { role, session_id } => {
             if role.eq_ignore_ascii_case("admin") || role.eq_ignore_ascii_case("host") {
-                return Ok(());
+                return requested
+                    .or_else(|| {
+                        let bound = session_id.trim();
+                        (!bound.is_empty()).then(|| bound.to_string())
+                    })
+                    .ok_or_else(|| DbError::InvalidInput {
+                        code: "missing_session_id",
+                        message: "sessionId must be a non-empty string".to_string(),
+                    });
             }
             let bound = session_id.trim();
-            if bound.is_empty() || bound != requested_session_id {
+            if bound.is_empty() {
                 return Err(DbError::Forbidden {
                     code: ERR_MCP_SESSION_SCOPE_MISMATCH,
                     message: "MCP token is not authorized to access another session's work items"
                         .to_string(),
                 });
             }
-            Ok(())
+            if let Some(req) = requested
+                && req != bound
+            {
+                return Err(DbError::Forbidden {
+                    code: ERR_MCP_SESSION_SCOPE_MISMATCH,
+                    message: "MCP token is not authorized to access another session's work items"
+                        .to_string(),
+                });
+            }
+            Ok(bound.to_string())
         }
     }
 }
@@ -852,58 +1143,83 @@ pub async fn execute_mcp_work_items_tool(
 ) -> Option<Result<(Value, bool), DbError>> {
     match tool {
         MCP_TOOL_WORK_ITEMS_LIST => {
-            let sid = match require_mcp_string(args, "sessionId", "missing_session_id") {
+            let sid = match resolve_and_authorize_mcp_session_id(caller, args) {
                 Ok(s) => s,
                 Err(err) => return Some(Err(err)),
             };
-            if let Err(err) = authorize_mcp_session_scope(caller, &sid) {
-                return Some(Err(err));
-            }
             let sid_q = sid.clone();
             let res = run_db(db, move |d| d.list_session_work_items(&sid_q)).await;
             Some(res.map(|items| (json!({ "sessionId": sid, "workItems": items }), false)))
         }
         MCP_TOOL_WORK_ITEMS_UPSERT => {
-            let sid = match require_mcp_string(args, "sessionId", "missing_session_id") {
+            let sid = match resolve_and_authorize_mcp_session_id(caller, args) {
                 Ok(s) => s,
                 Err(err) => return Some(Err(err)),
             };
-            if let Err(err) = authorize_mcp_session_scope(caller, &sid) {
-                return Some(Err(err));
-            }
-            let mut input = match parse_upsert_work_item_input(args) {
-                Ok(inp) => inp,
+            let payload = match parse_upsert_work_items_payload(args) {
+                Ok(parsed) => parsed,
                 Err(err) => return Some(Err(err)),
             };
-            input.actor = WorkItemActor::AgentMcp;
-            let sid_w = sid.clone();
-            let res = run_db(db, move |d| {
-                let outcome = d.upsert_session_work_item(&sid_w, input)?;
-                let work_items = d.list_session_work_items(&sid_w)?;
-                Ok((outcome, work_items))
-            })
-            .await;
-            Some(res.map(|(outcome, work_items)| {
-                (
-                    json!({
-                        "sessionId": sid,
-                        "created": outcome.created,
-                        "workItem": outcome.item,
-                        "workItems": work_items,
-                        "seq": outcome.seq,
-                    }),
-                    true,
-                )
-            }))
+            match payload {
+                UpsertWorkItemsPayload::Single(mut input) => {
+                    input.actor = WorkItemActor::AgentMcp;
+                    let sid_w = sid.clone();
+                    let res = run_db(db, move |d| {
+                        let outcome = d.upsert_session_work_item(&sid_w, input)?;
+                        let work_items = d.list_session_work_items(&sid_w)?;
+                        Ok((outcome, work_items))
+                    })
+                    .await;
+                    Some(res.map(|(outcome, work_items)| {
+                        (
+                            json!({
+                                "sessionId": sid,
+                                "created": outcome.created,
+                                "workItem": outcome.item,
+                                "workItems": work_items,
+                                "seq": outcome.seq,
+                            }),
+                            true,
+                        )
+                    }))
+                }
+                UpsertWorkItemsPayload::Batch(mut inputs) => {
+                    for input in &mut inputs {
+                        input.actor = WorkItemActor::AgentMcp;
+                    }
+                    let sid_w = sid.clone();
+                    let res = run_db(db, move |d| {
+                        let outcomes = d.upsert_session_work_items_batch(&sid_w, inputs)?;
+                        let work_items = d.list_session_work_items(&sid_w)?;
+                        Ok((outcomes, work_items))
+                    })
+                    .await;
+                    Some(res.map(|(outcomes, work_items)| {
+                        let created_count = outcomes.iter().filter(|o| o.created).count();
+                        let updated_count = outcomes.len().saturating_sub(created_count);
+                        let last_seq = outcomes.last().map(|o| o.seq).unwrap_or(0);
+                        let items: Vec<&SessionWorkItemRecord> =
+                            outcomes.iter().map(|o| &o.item).collect();
+                        (
+                            json!({
+                                "sessionId": sid,
+                                "createdCount": created_count,
+                                "updatedCount": updated_count,
+                                "items": items,
+                                "workItems": work_items,
+                                "seq": last_seq,
+                            }),
+                            true,
+                        )
+                    }))
+                }
+            }
         }
         MCP_TOOL_WORK_ITEMS_TRANSITION => {
-            let sid = match require_mcp_string(args, "sessionId", "missing_session_id") {
+            let sid = match resolve_and_authorize_mcp_session_id(caller, args) {
                 Ok(s) => s,
                 Err(err) => return Some(Err(err)),
             };
-            if let Err(err) = authorize_mcp_session_scope(caller, &sid) {
-                return Some(Err(err));
-            }
             let item_id = match require_mcp_string(args, "itemId", "missing_item_id") {
                 Ok(s) => s,
                 Err(err) => return Some(Err(err)),
@@ -1219,5 +1535,321 @@ mod tests {
         assert!(!detect_context_token_drop(20_000, 18_000));
         assert!(!detect_context_token_drop(5_000, 1_000));
         assert!(!detect_context_token_drop(100_000, 0));
+    }
+
+    #[test]
+    fn render_open_work_items_block_orders_in_progress_before_blocked_and_open() {
+        let items = vec![
+            sample_item("wi-open", 1, "open", "Pending step", None),
+            sample_item("wi-blocked", 2, "blocked", "Waiting on approval", None),
+            sample_item("wi-active", 5, "in_progress", "Current priority step", None),
+        ];
+        let rendered = render_open_work_items_block(&items).expect("rendered block");
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], OPEN_WORK_ITEMS_HEADER);
+        assert!(lines[1].contains("wi-active"), "first item must be in_progress: {rendered}");
+        assert!(lines[2].contains("wi-blocked"), "second item must be blocked: {rendered}");
+        assert!(lines[3].contains("wi-open"), "third item must be open: {rendered}");
+    }
+
+    #[test]
+    fn mcp_work_item_tool_descriptors_state_optional_session_id_batch_and_chatter_guard() {
+        let descriptors = super::mcp_work_item_tool_descriptors();
+        assert_eq!(descriptors.len(), 3);
+        for desc in &descriptors {
+            let required = desc
+                .pointer("/inputSchema/required")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                !required.iter().any(|v| v == "sessionId"),
+                "sessionId must be optional for scoped tokens: {desc}"
+            );
+            let sid_desc = desc
+                .pointer("/inputSchema/properties/sessionId/description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            assert!(
+                sid_desc.contains("bound session"),
+                "sessionId schema must document auto-binding: {desc}"
+            );
+        }
+        let upsert = descriptors
+            .iter()
+            .find(|d| d["name"] == super::MCP_TOOL_WORK_ITEMS_UPSERT)
+            .expect("upsert descriptor");
+        let upsert_desc = upsert["description"].as_str().unwrap_or_default();
+        assert!(upsert_desc.contains("Do NOT call this"));
+        assert!(upsert_desc.contains("2 or more steps"));
+        assert!(upsert.pointer("/inputSchema/properties/items").is_some());
+        let upsert_enum = upsert
+            .pointer("/inputSchema/properties/status/enum")
+            .and_then(serde_json::Value::as_array)
+            .expect("upsert status enum");
+        assert!(!upsert_enum.iter().any(|v| v == "verified_done"));
+        assert!(!upsert_enum.iter().any(|v| v == "dropped_by_user"));
+
+        let transition = descriptors
+            .iter()
+            .find(|d| d["name"] == super::MCP_TOOL_WORK_ITEMS_TRANSITION)
+            .expect("transition descriptor");
+        let trans_enum = transition
+            .pointer("/inputSchema/properties/status/enum")
+            .and_then(serde_json::Value::as_array)
+            .expect("transition status enum");
+        assert!(!trans_enum.iter().any(|v| v == "verified_done"));
+        assert!(!trans_enum.iter().any(|v| v == "dropped_by_user"));
+    }
+
+    #[tokio::test]
+    async fn session_work_items_mcp_launch_injects_safely_across_claude_codex_and_agy() {
+        use crate::providers::{
+            AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider,
+            TurnInstructions, TurnRequest, TurnTransport,
+        };
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-wi-mcp-launch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let db = std::sync::Arc::new(
+            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
+        );
+        let (sess, _) = db
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .expect("create session");
+
+        let none_when_no_listener = super::maybe_prepare_session_work_items_mcp(
+            &db,
+            &dir,
+            None,
+            &sess.id,
+            None,
+            SupportedProvider::Claude,
+        )
+        .await;
+        assert!(none_when_no_listener.is_none());
+
+        let endpoint = Some("http://127.0.0.1:45123/mcp".to_string());
+        let instructions = TurnInstructions::empty();
+        let account_env = AccountRuntimeEnv::default();
+        let permission = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+
+        let claude_active = super::maybe_prepare_session_work_items_mcp(
+            &db,
+            &dir,
+            endpoint.clone(),
+            &sess.id,
+            None,
+            SupportedProvider::Claude,
+        )
+        .await
+        .expect("claude active mcp");
+        let claude_token = claude_active.attachment.token.clone();
+        let claude_cfg_path = claude_active
+            .attachment
+            .mcp_config_path
+            .clone()
+            .expect("claude config path");
+        assert!(claude_cfg_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&claude_cfg_path)
+                .expect("stat cfg")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(db.verify_mcp_token(&claude_token).expect("verify").is_some());
+
+        let claude_transport = SupportedProvider::Claude.launch(&TurnRequest {
+            prompt: "plan multi-step work",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: Some(claude_active.attachment.clone()),
+        });
+        let claude_spec = claude_transport.spawn_spec();
+        assert!(claude_spec.args.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(
+            claude_spec
+                .args
+                .windows(2)
+                .any(|w| w == ["--mcp-config", &claude_cfg_path.display().to_string()])
+        );
+        assert!(
+            !claude_spec.args.iter().any(|a| a.contains(&claude_token)),
+            "Claude argv must never contain bearer token"
+        );
+        assert!(
+            !claude_spec.env.values().any(|v| v.contains(&claude_token)),
+            "Claude env must never contain bearer token"
+        );
+        let allowed_idx = claude_spec
+            .args
+            .iter()
+            .position(|a| a == "--allowedTools")
+            .expect("claude allowedTools");
+        for tool in super::SESSION_WORK_ITEMS_MCP_TOOLS {
+            let expected = format!(
+                "mcp__{}__{tool}",
+                super::SESSION_WORK_ITEMS_MCP_SERVER_NAME
+            );
+            assert!(claude_spec.args[allowed_idx + 1].contains(&expected));
+        }
+
+        let claude_bot_ignores = SupportedProvider::Claude.launch(&TurnRequest {
+            prompt: "bot turn",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: ResolvedPermission::for_bot(ToolProfile::NoTools),
+            isolation: IsolationScope::Bot,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: Some(claude_active.attachment.clone()),
+        });
+        assert!(
+            !claude_bot_ignores
+                .spawn_spec()
+                .args
+                .iter()
+                .any(|a| a == "--mcp-config")
+        );
+
+        claude_active.close().await;
+        assert!(!claude_cfg_path.exists(), "Claude temp config must delete on close");
+        assert!(
+            db.verify_mcp_token(&claude_token).expect("verify revoked").is_none(),
+            "Session MCP token must be revoked on close"
+        );
+
+        let codex_active = super::maybe_prepare_session_work_items_mcp(
+            &db,
+            &dir,
+            endpoint.clone(),
+            &sess.id,
+            None,
+            SupportedProvider::Codex,
+        )
+        .await
+        .expect("codex active mcp");
+        let codex_token = codex_active.attachment.token.clone();
+        assert!(codex_active.attachment.mcp_config_path.is_none());
+        let codex_transport = SupportedProvider::Codex.launch(&TurnRequest {
+            prompt: "plan multi-step work",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: Some(codex_active.attachment.clone()),
+        });
+        let codex_spec = codex_transport.spawn_spec();
+        assert_eq!(
+            codex_spec
+                .env
+                .get(super::SESSION_WORK_ITEMS_TOKEN_ENV_VAR)
+                .map(String::as_str),
+            Some(codex_token.as_str())
+        );
+        assert!(
+            !codex_spec.args.iter().any(|a| a.contains(&codex_token)),
+            "Codex argv must never contain bearer token"
+        );
+        assert!(codex_spec.args.iter().any(|a| {
+            a == "mcp_servers.afdesk_work_items.url=\"http://127.0.0.1:45123/mcp\""
+        }));
+        assert!(codex_spec.args.iter().any(|a| {
+            a == "mcp_servers.afdesk_work_items.bearer_token_env_var=\"AFDESK_WORK_ITEMS_TOKEN\""
+        }));
+        assert!(codex_spec.args.iter().any(|a| {
+            a.starts_with("mcp_servers.afdesk_work_items.enabled_tools=[")
+                && a.contains(super::MCP_TOOL_WORK_ITEMS_LIST)
+                && a.contains(super::MCP_TOOL_WORK_ITEMS_UPSERT)
+                && a.contains(super::MCP_TOOL_WORK_ITEMS_TRANSITION)
+        }));
+        codex_active.close().await;
+        assert!(db.verify_mcp_token(&codex_token).expect("verify codex revoked").is_none());
+
+        let agy_active = super::maybe_prepare_session_work_items_mcp(
+            &db,
+            &dir,
+            endpoint,
+            &sess.id,
+            None,
+            SupportedProvider::Agy,
+        )
+        .await
+        .expect("agy active mcp");
+        let agy_token = agy_active.attachment.token.clone();
+        let agy_transport = SupportedProvider::Agy.launch(&TurnRequest {
+            prompt: "plan multi-step work",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission,
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: Some(agy_active.attachment.clone()),
+        });
+        match agy_transport {
+            TurnTransport::AcpSession { spawn, plan } => {
+                assert!(
+                    !spawn.args.iter().any(|a| a.contains(&agy_token)),
+                    "AGY argv must never contain bearer token"
+                );
+                assert!(
+                    !spawn.env.values().any(|v| v.contains(&agy_token)),
+                    "AGY env must never contain bearer token"
+                );
+                let attached = plan
+                    .session_work_items_mcp
+                    .expect("AGY plan must carry session_work_items_mcp");
+                assert_eq!(attached.server_name, super::SESSION_WORK_ITEMS_MCP_SERVER_NAME);
+                let entry = attached.acp_server_entry();
+                assert_eq!(entry["type"], "http");
+                assert_eq!(entry["name"], super::SESSION_WORK_ITEMS_MCP_SERVER_NAME);
+                assert_eq!(entry["url"], "http://127.0.0.1:45123/mcp");
+                assert_eq!(
+                    entry["headers"][0]["value"],
+                    format!("Bearer {agy_token}")
+                );
+            }
+            TurnTransport::OneShotCli { .. } => panic!("AGY must produce AcpSession"),
+        }
+        agy_active.close().await;
+        assert!(db.verify_mcp_token(&agy_token).expect("verify agy revoked").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

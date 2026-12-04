@@ -553,6 +553,21 @@ impl DeskDb {
         })
     }
 
+    /// Marks an issued MCP bearer token as revoked so subsequent `/mcp` calls are rejected.
+    pub fn revoke_mcp_token(&self, raw_token: &str) -> Result<bool, DbError> {
+        let token_hash = sha256_lower_hex(raw_token.as_bytes());
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let updated = tx.execute(
+                    "UPDATE mcp_tokens SET revoked_at = ?1 WHERE token_hash = ?2 AND revoked_at IS NULL",
+                    params![now, token_hash],
+                )?;
+                Ok(updated > 0)
+            })
+        })
+    }
+
     pub fn list_bot_run_events_after(
         &self,
         bot_id: &str,

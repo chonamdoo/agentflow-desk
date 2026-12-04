@@ -1306,6 +1306,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         account_env: &account_env,
         routing: None,
         readonly_mcp: Some(attachment.clone()),
+        session_work_items_mcp: None,
     });
     assert!(
         !claude_session
@@ -1328,6 +1329,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         account_env: &account_env,
         routing: None,
         readonly_mcp: Some(attachment.clone()),
+        session_work_items_mcp: None,
     });
     let claude_args = &claude_bot.spawn_spec().args;
     assert!(claude_args.iter().any(|a| a == "--strict-mcp-config"));
@@ -1380,6 +1382,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         account_env: &account_env,
         routing: None,
         readonly_mcp: Some(attachment.clone()),
+        session_work_items_mcp: None,
     });
     let codex_spec = codex_default.spawn_spec();
     assert_eq!(
@@ -1445,6 +1448,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         account_env: &account_env,
         routing: None,
         readonly_mcp: Some(codemode_attachment),
+        session_work_items_mcp: None,
     });
     let cm_args = &codex_cm.spawn_spec().args;
     let cm_sep = cm_args.iter().position(|a| a == "--").expect("sep");
@@ -1466,6 +1470,7 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
         account_env: &account_env,
         routing: None,
         readonly_mcp: Some(attachment),
+        session_work_items_mcp: None,
     });
     match agy_bot {
         TurnTransport::AcpSession { spawn, plan } => {

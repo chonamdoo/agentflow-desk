@@ -734,6 +734,31 @@ impl ReadOnlyMcpAttachment {
     }
 }
 
+/// Per-turn session-scoped loopback MCP attachment exposing only `desk.session.work_items.*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionWorkItemsMcpAttachment {
+    pub url: String,
+    pub token: String,
+    pub server_name: String,
+    pub token_env_var: String,
+    pub allowed_tool_names: Vec<String>,
+    pub mcp_config_path: Option<PathBuf>,
+}
+
+impl SessionWorkItemsMcpAttachment {
+    /// Returns the ACP `mcpServers` HTTP entry object for AGY sessions.
+    pub fn acp_server_entry(&self) -> Value {
+        json!({
+            "type": "http",
+            "name": self.server_name,
+            "url": self.url,
+            "headers": [
+                { "name": "Authorization", "value": format!("Bearer {}", self.token) }
+            ],
+        })
+    }
+}
+
 /// Normalized turn launch request accepted by `TurnLauncher`.
 pub struct TurnRequest<'a> {
     pub prompt: &'a str,
@@ -747,6 +772,7 @@ pub struct TurnRequest<'a> {
     pub account_env: &'a AccountRuntimeEnv,
     pub routing: Option<RoutingToolset>,
     pub readonly_mcp: Option<ReadOnlyMcpAttachment>,
+    pub session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
 }
 
 /// Concrete arguments and environment overrides for spawning a provider child process.
