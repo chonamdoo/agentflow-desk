@@ -234,6 +234,24 @@ positive = ".agent-flow/checks/fixtures/server-features-realtime-no-business-bat
 negative = ".agent-flow/checks/fixtures/server-features-realtime-no-business-batches/negative"
 
 [[rules]]
+id = "server-event-hub-no-business-routes"
+kind = "graph_adapter"
+mode = "blocking"
+enabled = true
+description = "af-desk-server event_hub는 routes_batch2..4와 features 모듈 전체를 직접 참조하지 않는다"
+command = [".agent-flow/checks/rust-module-graph.sh"]
+timeout_sec = 30
+graph_policy = "layer_deny"
+from_modules = ["af_desk_server::event_hub", "af_desk_server::event_hub::*"]
+deny_targets = ["af_desk_server::routes_batch2", "af_desk_server::routes_batch2::*", "af_desk_server::routes_batch3", "af_desk_server::routes_batch3::*", "af_desk_server::routes_batch4", "af_desk_server::routes_batch4::*", "af_desk_server::features", "af_desk_server::features::*"]
+transitive = false
+origin = "PR-215"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/server-event-hub-no-business-routes/positive"
+negative = ".agent-flow/checks/fixtures/server-event-hub-no-business-routes/negative"
+
+[[rules]]
 id = "desk-gpui-qa-pure-layer-no-transport"
 kind = "graph_adapter"
 mode = "blocking"

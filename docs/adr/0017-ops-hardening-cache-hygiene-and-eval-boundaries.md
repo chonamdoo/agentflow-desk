@@ -12,7 +12,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
 
 `main @ 4dd916d2` 기준 코드베이스 실측에서 다음 5가지 구조적 공백이 확인됐다.
 
-1. **운영 진단 수단 부재 (`#191`)**: 레거시 TypeScript CLI(`app/apps/cli/src/doctor.ts`)는 `ADR-0006`으로 동결됐고, Rust 쪽에는 읽기 전용 진단 바이너리가 없었다. 기존 `DeskDb::open`은 디렉터리 생성, WAL 전환, 마이그레이션을 수행하므로 진단 경로에서 호출하면 파일시스템과 DB 상태를 변경하는 부수 효과가 생긴다.
+1. **운영 진단 수단 부재 (`#191`)**: 레거시 TypeScript CLI(`app/apps/cli/src/doctor.ts`)는 `ADR-0006`으로 동결됐고(이후 `1c2b7368e`에서 `app/apps/cli`째 삭제), Rust 쪽에는 읽기 전용 진단 바이너리가 없었다. 기존 `DeskDb::open`은 디렉터리 생성, WAL 전환, 마이그레이션을 수행하므로 진단 경로에서 호출하면 파일시스템과 DB 상태를 변경하는 부수 효과가 생긴다.
 2. **아키텍처 경계 CI 미연결 (`#194`)**: `af-arch-lint` 크레이트에 그래프 평가 엔진(`layer_deny`, `no_cycles`, `allowed_entries`), 쌍 픽스처 증명, 메타 정책 보호가 구현돼 있었으나, `tools/check-adr-ci.sh`(8단계)가 `af-arch-lint check`를 실행하지 않았고 `.agent-flow/arch-rules.toml`에도 `secret-prefix-ssot` 규칙 1건만 등록돼 있었다.
 3. **프롬프트 캐시 프리픽스 오염과 조기 재시드 회귀 (`#210`)**: 1:1 봇 `--resume`(`bot_conversations.resume_token`)이 활성화된 상태에서 `latest_bot_conversation_input_tokens`가 최근 3행의 `MAX`와 멀티스텝 누적 `result.usage`를 그대로 읽어, 35K 컨텍스트 × 3스텝 턴이 105K로 기록되며 90K 재시드 임계값을 오발화했다. 동시에 `room_runner.rs`의 `remaining hops`와 재개 세션의 동적 auto-skills가 `--append-system-prompt`를 턴마다 변경해 캐시 프리픽스를 깨뜨렸다.
 4. **클라우드 호스트 배포 잔재와 QA 노드 인증·내구성 공백 (`#169`, `#170`)**: `#169`의 핵심 Rust 호스트 모듈은 대부분 구현됐으나 `deploy/vm/` 유닛과 강제 명령이 여전히 레거시 `/usr/local/bin/codeden`과 Rust 서버가 거부하는 인자(`--no-open`, `--tailscale-mobile`)를 참조했다. 또한 `/api/qa-node/*` 경로에 `CONTRACTS.md §7.6`이 요구하는 `qa:node` 베어러 스코프 격리와 세션 바인딩 `node_id` 검증이 빠져 요청 본문 스푸핑이 가능했고, 아티팩트 업로드가 `DiskGuard`·쿼터·원자적 쓰기 없이 `fs::write`를 직접 호출했다.
@@ -53,7 +53,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --test desk_doctor_cli
   ```
 
-### 3.2 D2 — `#194` ADR-0014 외부 모듈 그래프 어댑터 및 CI 9단계 강제
+### 3.2 D2 — `#194` ADR-0014 외부 모듈 그래프 어댑터 및 CI Stage 9 강제
 
 - **배경과 기각안**:
   - `af-arch-lint` 내부에 Rust AST/모듈 파서를 직접 내장하는 안은 기각했다. `ADR-0014`는 `af-arch-lint`를 언어 중립 검증 코어로 유지하고 언어별 추출기는 프로젝트 로컬 `.agent-flow/checks/` 어댑터로 분리하도록 규정한다.
@@ -71,7 +71,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
     8. `desk-gpui-ui-components-pure` (`graph_adapter`, `layer_deny`, `blocking`, 전이): `desk_gpui::theme`와 `ui_components`가 `backend`·`server_host`·`remote_attach`·`chat_transport`를 참조하지 않음.
     9. `no-rust-dead-code-allow` (`diff_token_ratchet`, `ratchet_diff`, `net_delta=false`): `server-rs/crates/**/*.rs`에 `#[allow(dead_code)]`·`#![allow(dead_code)]` 신규 추가 차단(기존 예외 경로 `af-skills-sync/tests/common/mod.rs`는 제거 시 `exclude_globs` 삭제).
     10. `no-rust-clippy-allow` (`diff_token_ratchet`, `ratchet_diff`, `net_delta=false`): `server-rs/crates/**/*.rs`에 `#[allow(clippy::`·`#![allow(clippy::` 신규 추가 차단(기존 예외 경로 `room_runner.rs`·`rooms.rs`는 정리 시 `exclude_globs` 삭제).
-  - **CI Stage 9/9 강제 (`tools/check-adr-ci.sh`)**: Stage 9/9에 `af-arch-lint check --repo-root "$REPO_ROOT" --config "$REPO_ROOT/.agent-flow/arch-rules.toml"`을 연결해 매 CI 실행마다 10쌍의 픽스처 증명과 규칙 검사를 fail-closed로 강제한다.
+  - **CI Stage 9/10 강제 (`tools/check-adr-ci.sh`)**: Stage 9/10에 `af-arch-lint check --repo-root "$REPO_ROOT" --config "$REPO_ROOT/.agent-flow/arch-rules.toml"`을 연결해 매 CI 실행마다 10쌍의 픽스처 증명과 규칙 검사를 fail-closed로 강제한다.
   - **후속 구조 이동 분할**: `desk-gpui` 미사용 코드 정리, `desk-gpui` 기능별 디렉터리 이동, `routes_batch1..4` 도메인 이동은 규칙 도입 PR과 분리된 순수 구조 PR로 후속 진행한다.
 - **불변식**:
   - 어댑터는 `AF_ARCH_MODE` 같은 모드 분기를 두지 않으며, 쌍 픽스처 중 하나라도 실패하면 `exit 2`로 즉시 차단된다.
@@ -98,7 +98,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - **조기 재시드 쿼리 교정 (`af-desk-db/src/history_paging.rs`)**:
     - `latest_bot_conversation_input_tokens`를 최근 3행의 `MAX`에서 최신 1행(`ORDER BY updated_at DESC, ts DESC LIMIT 1`)으로 교정하고, 기록된 `last_context_tokens`(단일 스텝 실제 점유량)를 우선 사용해 재시드 직후 2턴이 이전 대형 턴 때문에 반복 재시드되는 회귀와 멀티스텝 합산 오판(35K × 3 = 105K)을 동시에 제거한다.
   - **`usage_ledger` 및 CSV 6컬럼 확장과 `2.0x` 단가 반영**:
-    - Drizzle 마이그레이션(`app/apps/server/drizzle/20261204090000_usage_cache_metrics/`) 및 `af-desk-db/src/write_usage.rs`, `read.rs`에 6개 컬럼을 추가한다: `turn_kind`, `api_request_count`, `last_context_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `idle_gap_ms`.
+    - Drizzle 마이그레이션(`app/apps/server/drizzle/20261204090000_usage_cache_metrics/`, #219 뒤 `server-rs/crates/af-desk-db/migrations/20261204090000_usage_cache_metrics/`) 및 `af-desk-db/src/write_usage.rs`, `read.rs`에 6개 컬럼을 추가한다: `turn_kind`, `api_request_count`, `last_context_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `idle_gap_ms`.
     - 비용 계산에서 `cache_write_5m_tokens`는 `1.25x`, `cache_write_1h_tokens`는 `2.0x` 입력 단가를 적용한다. 측정되지 않은 `idle_gap_ms`는 `NULL`로 보존하고 CSV에서도 빈 문자열로 출력해 `0`과 구분한다.
   - **워밍·1h TTL 배제 정책**: CLI 래퍼 환경에서는 Pi식 주기 워밍을 구현하지 않으며, 1h TTL은 기본 비활성으로 유지한다. 향후 P2 단계에서 장기 수동 PM 세션(`turn_count >= 2` 및 대형 컨텍스트 조건)에 한해 명시적 옵트인으로만 재검토한다.
 - **불변식**:

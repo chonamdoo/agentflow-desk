@@ -6,6 +6,8 @@ scope: agentflow-desk, agentFlow, design/SPEC, design/model, docs/adr
 
 # ADR-0007: CopilotKit/openbot 커스텀 워크플로우 설계 기능 도입 여부 평가
 
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 `af` 호출기 `server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`(`invoke_af_with_env`, `/api/af/:op` 인자 조립 `build_af_op_argv`)와 봇 라우트 `routes_batch3/bots_platform.rs`다. `routes-table.ts`·`routes-schemas.ts`·`bots/workflows/`·`routes/bots-p45.ts`·`p45-wiring/adapters.ts`의 Rust 대응은 [미확인]. 아래 본문의 경로는 결정 당시 근거로 둔다.
+
 `CopilotKit/openbot`의 커스텀 워크플로우 설계 기능을 `agentflow-desk`에 도입할지 결정하기 위해, 소스 코드·OpenAPI/AsyncAPI 계약·이슈/PR 이력·왕복 변환·정형 모델·독립 블라인드 리뷰를 코드 수정 없는 읽기 전용으로 수행한 평가 결과와 아키텍처 결정을 본 ADR에 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 삭제 가능한 하네스·순수 Rust 코어(`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`), UI 문구 기준(`docs/adr/0003-ui-copy-and-naming.md`), 봇 플랫폼·코딩 위임 경화(`docs/adr/0004-bot-templates-routing-coding-delegation-and-channels.md`), 단일 제품 IA·비가시 코어 경계(`docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md`), CodeDen 업스트림 동기화 종료 및 `server-rs/` Strangler Fig 이관(`docs/adr/0006-end-codeden-upstream-and-strangler-rust-api-migration.md`), 인터페이스 계약(`design/SPEC/CONTRACTS.md` 7판) 및 구현자 안내(`design/SPEC/IMPLEMENTER-GUIDE.md` 7판)와 함께 적용한다.
 
 **결정 한 줄:** **`CopilotKit/openbot` 도입(라이브러리 의존·포맷 브리지·그래프 설계 차용)을 기각하고, 기존 `af` 코어(Rust `agentFlow`) 내 v2 YAML phase 조합 기능 확장안(A안)을 조건부 채택한다.** 단, 구현 착수 전 `IMPLEMENTER-GUIDE.md` §8 및 `AGENTS.md` §3·§5 절차에 따라 `design-change` 이슈 발행, 정형 모델(`design/model/*.py`) 확장 검증, `CONTRACTS.md` 개정(`BundlePinned`/`GraphPin`, `State::graph()`, `afdesk/<n>` 능력 버전 상향), 그리고 v2 안전 검증(`V07`·`V12`·`V14`)과 P4.5 비코딩 경계 유지를 선행 조건으로 고정한다.
@@ -503,4 +505,4 @@ no_v07_forward_dag (V07 forward DAG 검사 끔)    상태      148  전이      
   - `agentFlow`: `sh tools/local-ci.sh rust pytest` (`cargo test`, `V07`/`V12`/`V14`/핀 변조/구 kit `78` 실패 부정 시험 포함)
   - `agentflow-desk`: `pnpm --dir app build`, `pnpm --dir app typecheck`, `pnpm --dir app test`, `node app/scripts/lint-af-boundaries.mjs`, `node app/scripts/lint-single-core.mjs`, `node app/scripts/lint-electron-boundaries.mjs`, `node app/scripts/lint-anti-slop.mjs`, E-1–E-12 CLI/App 바이트 동치성 시험(`conformance-e1-e7.test.ts`, `conformance-e8-e12.test.ts`), `sh tools/lint-diff.sh --staged` (`ADR-0001` `no-comments` 검사)
   - `server-rs/`: `cargo test --offline`, `cargo clippy --all-targets -- -D warnings`, Wave 2 `af-shadow-verifier` 0-mismatch 게이트
-  - PR 전 필수 확인: `gh api repos/<owner>/<repo>/actions/workflows --jq '.workflows[].state'` 전부 `disabled_manually` 확인(2026-12-02 전 원격 CI 금지)
+  - PR 전 확인: GitHub CI는 켜져 있다(2026-12-05 기준 `.github/workflows`의 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 계속 금지한다

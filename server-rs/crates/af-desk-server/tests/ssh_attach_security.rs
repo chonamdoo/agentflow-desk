@@ -1174,6 +1174,107 @@ async fn ssh_attach_live_ws_closes_when_session_ttl_expires() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn ssh_attach_session_cannot_revoke_mobile_devices() {
+    let root = temp_dir("attach-revoke");
+    let srv = spawn_server(
+        make_config(
+            &root.join("data"),
+            &root.join("lock"),
+            true,
+            HostMode::Normal,
+            "inst-attach-revoke",
+            Some(0),
+            None,
+        ),
+        None,
+    )
+    .await
+    .expect("spawn server");
+    let (attach_port, _code, _exchanged, cookie_pair) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+
+    let local_auth = format!("Bearer {TEST_TOKEN}");
+    let issued = send_req(
+        srv.port(),
+        "POST",
+        "/api/network/mobile-pair",
+        &[("authorization", &local_auth)],
+        Some(&json!({ "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.text);
+    let exchanged = send_req(
+        srv.port(),
+        "POST",
+        "/api/auth/pair/exchange",
+        &[],
+        Some(&json!({
+            "code": issued.json["code"],
+            "env": issued.json["environmentId"],
+            "deviceId": "dev-phone-a",
+            "deviceName": "dev-phone-a",
+            "platform": "ios",
+        })),
+    )
+    .await;
+    assert_eq!(exchanged.status, StatusCode::OK, "{}", exchanged.text);
+    let session_id = exchanged.json["sessionId"].as_str().expect("sessionId");
+    let mobile_auth = format!(
+        "Bearer {}",
+        exchanged.json["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+    );
+
+    let attach_headers = [
+        ("host", FORWARD_HOST),
+        ("origin", FORWARD_ORIGIN),
+        ("cookie", cookie_pair.as_str()),
+    ];
+    for target in [session_id, "current"] {
+        let refused = send_req(
+            attach_port,
+            "DELETE",
+            &format!("/api/mobile/devices/{target}"),
+            &attach_headers,
+            None,
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{target}: {}",
+            refused.text
+        );
+    }
+    for path in [
+        format!("/api/network/devices/{session_id}"),
+        "/api/network/devices".to_string(),
+    ] {
+        let refused = send_req(attach_port, "DELETE", &path, &attach_headers, None).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            refused.text
+        );
+    }
+
+    let alive = send_req(
+        srv.port(),
+        "GET",
+        "/api/snapshot",
+        &[("authorization", &mobile_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(alive.status, StatusCode::OK, "mobile session must survive");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
 async fn attach_ws_upgrade_with_delayed_body(
     attach_port: u16,
     cookie_pair: &str,
