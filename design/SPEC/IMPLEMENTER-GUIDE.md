@@ -42,7 +42,7 @@
 | 항목 | 값 |
 |---|---|
 | 기준 커밋 | `911551159b30ae44367c1cea5f2ba3fa9f755346`(v0.7.7. 2026-11-19에 upstream `main`의 head다). 비공개 저장소 `agentflow-desk`로 가른다 |
-| upstream의 PR | 열린 PR 넷 가운데 **#559**(GUI 앱이 로그인 셸의 `PATH`를 쓴다)는 M1의 C1에서, **#560**(macOS의 Electron dist 경로)은 M5 착수 전에 들인다. #553(Windows 쪽 보안 수정)은 upstream의 병합본을 기다린다. #552(Factory)는 무관하다. **추종 규칙**: upstream에 병합된 보안·프로바이더·실행 경로의 수정만 들인다. 들이기 전에 `git merge-tree`로 충돌을 보고, SPEC이 가리키는 CodeDen 줄 번호가 움직였는지 본다. 아직 병합되지 않은 PR을 미리 들일 때는 head sha를 고정하고 `app/UPSTREAM`에 `upstream-unmerged: #N @<sha>`를 남긴다(DESIGN §3.7) |
+| upstream의 PR | upstream 추종은 끝났다(`ADR-0006` §1.1, 2026-11-27). 기준 커밋은 `b0b2a5a8a5e938efe1675dad2889507155fc2b3a`에서, `app/UPSTREAM`의 `upstream-unmerged` 기록은 #576·#604·#676·#677에서 멈췄다. upstream의 수정이 필요하면 정기 추종 없이 근거를 붙여 하나씩 골라 들이거나 직접 다시 만든다. 그 전 규칙(#559·#560·#553·#552를 들이는 순서, `git merge-tree` 확인, `upstream-unmerged` 기록)은 더 쓰지 않는다. #560이 겨눈 Electron 데스크톱(`app/apps/desktop`)은 `c23a631e8`에서 걷어냈다 |
 | 도구 | Node.js 24 이상, pnpm `10.12.1`(`corepack enable`), TypeScript 7, Vitest 5, Biome 2.6 |
 | 명령 | `pnpm install`, `pnpm build`, `pnpm typecheck`, `pnpm lint`, `pnpm test`, `pnpm e2e` |
 | 첫 커밋 | `.github/workflows/`를 지운다. "CodeDen" 이름과 로고를 뺀다. `LICENSE`와 저작권 고지는 남긴다 |
@@ -58,7 +58,7 @@
 3. **시험을 약하게 만들거나 건너뛰지 않는다.** 실패하는 시험을 지우거나, 기대값을 느슨하게 하거나, `skip`·`xfail`을 붙여 통과시키지 않는다. 환경이 안 돼서 못 돌린 것은 "미실행(사유)"로 적는다. 미실행은 통과가 아니다.
 4. **장치가 없어도 통과하는 시험을 쓰지 않는다.** 시험마다 "끄면 실패"가 적혀 있다. 구현 전에 실패하는 것을 먼저 본다.
 5. **비밀을 커밋·로그·시험 자료에 넣지 않는다.** 로그인 파일(`~/.claude*`, `~/.codex*`, `auth.json`), 토큰, 서명 인증서와 키를 읽거나 옮기지 않는다. 시험 자료는 합성한 것을 쓴다.
-6. **GitHub CI를 돌리지 않는다(2026-12-02 전).** PR을 열기 전에 그 저장소의 workflow가 전부 꺼져 있는지 확인한다: `gh api repos/<owner>/<repo>/actions/workflows --jq '.workflows[].state'`가 전부 `disabled_manually`. 아니면 PR을 열지 말고 로컬 브랜치로 두고 사람에게 묻는다. 검사는 로컬에서 돌린다.
+6. **GitHub CI는 켜져 있다. 유료 모델을 부르거나 비밀을 쓰는 workflow는 계속 금지한다.** 2026-12-05 기준 이 저장소의 workflow는 `adr-dev-guide-ci.yml`, `feature-map-selectors-ci.yml`, `skills-overlap-ci.yml` 셋이고 모두 `active`다(`gh api repos/<owner>/<repo>/actions/workflows --jq '.workflows[] | .path + " " + .state'`). workflow를 더하거나 고칠 때 모델 API 호출과 `secrets.*` 참조를 넣지 않는다. 검사는 로컬에서도 돌린다.
 7. **남의 프로세스를 건드리지 않는다.** cgroup에 다른 프로세스의 pid를 쓰지 않는다(자식이 스스로 가입한다). 범위 밖의 프로세스에 신호를 보내지 않는다. 예외는 계약 §6.5의 lock 보유자 종료 하나다.
 8. **포크에서 `af`를 실행하는 곳은 호출기 한 파일이다.** 조작 하나는 `af` 호출 하나다. `af` 호출을 이어 붙이는 서비스를 만들지 않는다.
 9. **게이트의 거부를 실패로 만들지 않는다.** 계약 §11의 코드는 "건너뜀"이다.

@@ -1433,57 +1433,6 @@ pub struct BotApprovalCard {
     pub send_preview: Option<crate::connectors::OutboundSendPreview>,
 }
 
-/// Single node in a bot architecture [`WalkthroughGraph`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WalkthroughNode {
-    pub node_id: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub label: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub layer: u8,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub kind: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub file_paths: Vec<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub summary: String,
-}
-
-/// Directed edge between two [`WalkthroughNode`] entries.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WalkthroughEdge {
-    pub from: String,
-    pub to: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub relation: String,
-}
-
-/// Architecture walkthrough graph for a bot or worktree.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WalkthroughGraph {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub nodes: Vec<WalkthroughNode>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub edges: Vec<WalkthroughEdge>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub total_node_count: usize,
-}
-
-/// Envelope returned by `GET /api/bots/:id/walkthrough`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WalkthroughResponse {
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub bot_id: String,
-    #[serde(default)]
-    pub worktree_id: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub graph: WalkthroughGraph,
-}
-
 #[derive(Deserialize)]
 struct BotsListEnvelope {
     #[serde(default, deserialize_with = "null_as_default")]
