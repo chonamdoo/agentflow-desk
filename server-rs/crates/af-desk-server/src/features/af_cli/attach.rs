@@ -695,7 +695,7 @@ impl AfAttachSupervisor {
             rec.clear_fast_exit_state();
         }
         if stall_enabled {
-            if is_fast_exit {
+            if backoff_enabled && is_fast_exit {
                 rec.pending_exit_fingerprint = None;
             } else {
                 rec.pending_exit_fingerprint = attached_fp;

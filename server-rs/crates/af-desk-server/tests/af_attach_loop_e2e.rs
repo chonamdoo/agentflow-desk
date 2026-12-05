@@ -3259,6 +3259,60 @@ async fn backoff_fast_exit_backs_off() {
 }
 
 #[tokio::test]
+async fn backoff_disabled_fast_exits_still_hit_stall_cap() {
+    let clock = Arc::new(AtomicU64::new(8_000_000));
+    let mut cfg = clocked_manual_attach_config(Arc::clone(&clock), Some(false));
+    cfg.backoff_ms = 0;
+    let mut fx = AttachFixture::start_with(
+        "backoff-off-stall",
+        HostMode::Normal,
+        Some(cfg),
+        "printf 'crash\\n' >&2\nexit 1",
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "20");
+    let run = fx.start_fake_run(
+        "card:backoffoffstall",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    for attempt in 1..=5u32 {
+        clock.fetch_add(1_000, Ordering::SeqCst);
+        let rep = attach.tick_once().await;
+        assert_eq!(rep.attached_runs, vec![run.clone()], "attempt {attempt}");
+        wait_until_async("backoff-off attempt finishes", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+    }
+
+    clock.fetch_add(1_000, Ordering::SeqCst);
+    let capped = attach.tick_once().await;
+    assert!(capped.attached_runs.is_empty(), "{capped:?}");
+    assert!(
+        capped
+            .skipped
+            .iter()
+            .any(|(k, r)| k == "fake:card:backoffoffstall" && r == "stalled"),
+        "{capped:?}"
+    );
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 5);
+    let st = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("capped run status");
+    assert_eq!(st.state, RunAttachState::Stalled);
+    assert_eq!(st.consecutive_fast_exits, 0);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
 async fn backoff_stalled_after_five() {
     let gate_dir = temp_root("t14-gate");
     fs::create_dir_all(&gate_dir).expect("create gate dir");
