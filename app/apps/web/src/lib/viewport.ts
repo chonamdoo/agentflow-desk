@@ -53,6 +53,21 @@ export function viewportFrom(flags: Record<Key, boolean>): Viewport {
   return { phone: flags.phone, drawerNav, railNav, sheetPanels: drawerNav || railNav };
 }
 
+function readWindowWidth(): number {
+  if (typeof window === "undefined") return 1440;
+  return window.innerWidth;
+}
+
+function subscribeWindowWidth(onChange: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  window.addEventListener("resize", onChange);
+  return () => window.removeEventListener("resize", onChange);
+}
+
+export function useWindowWidth(): number {
+  return useSyncExternalStore(subscribeWindowWidth, readWindowWidth, () => 1440);
+}
+
 /** The current layout modes, updated as the window resizes or rotates. */
 export function useViewport(): Viewport {
   const key = useSyncExternalStore(subscribe, read, () => "0000");

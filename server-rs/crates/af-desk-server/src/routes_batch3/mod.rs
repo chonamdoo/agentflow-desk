@@ -223,12 +223,11 @@ impl<'a> Batch3Context<'a> {
         )
     }
 
-    pub(crate) fn validate_session_create_effort(&self, body: &Value) -> Result<(), DbError> {
-        let raw = body
-            .get("effort")
-            .or_else(|| body.get("input").and_then(|v| v.get("effort")));
-        let _ = parse_turn_effort_patch(raw, EffortValidationPolicy::SafeTokenOnly)?;
-        Ok(())
+    pub(crate) fn validate_session_create_effort(
+        &self,
+        body: &Value,
+    ) -> Result<TurnEffortPatch, DbError> {
+        validate_and_normalize_session_create_effort(self.model_discovery, body)
     }
 
     pub(crate) fn validate_default_turn_effort(
@@ -259,7 +258,7 @@ impl<'a> Batch3Context<'a> {
             Some(efforts) => {
                 parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
             }
-            None => parse_turn_effort_patch(raw, EffortValidationPolicy::SafeTokenOnly),
+            None => parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback),
         }
     }
 
@@ -410,7 +409,7 @@ impl<'a> Batch3Context<'a> {
                 Some(efforts) => {
                     parse_turn_effort_patch(raw_effort, EffortValidationPolicy::AllowedList(&efforts))?
                 }
-                None => parse_turn_effort_patch(raw_effort, EffortValidationPolicy::SafeTokenOnly)?,
+                None => parse_turn_effort_patch(raw_effort, EffortValidationPolicy::CanonicalFallback)?,
             }
         };
         let (effort, clear_effort) = match effort_patch {
@@ -442,10 +441,54 @@ impl<'a> Batch3Context<'a> {
     }
 }
 
+pub(crate) fn validate_and_normalize_session_create_effort(
+    model_discovery: &crate::model_discovery::ModelDiscoveryCache,
+    body: &Value,
+) -> Result<TurnEffortPatch, DbError> {
+    let raw = body
+        .get("effort")
+        .or_else(|| body.get("input").and_then(|v| v.get("effort")));
+    if raw.is_none() {
+        return Ok(TurnEffortPatch::Unchanged);
+    }
+    if matches!(raw, Some(Value::Null)) {
+        return Ok(TurnEffortPatch::Clear);
+    }
+    let provider_id = body
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let model_id = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(raw_provider) = provider_id
+        && let Ok(provider) = crate::providers::SupportedProvider::from_id(raw_provider)
+        && provider.descriptor().models.reasoning_effort
+    {
+        match model_discovery.cached_model_efforts(provider, model_id) {
+            Some(efforts) if efforts.is_empty() => {
+                parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
+            }
+            Some(efforts) => {
+                parse_turn_effort_patch(raw, EffortValidationPolicy::AllowedList(&efforts))
+            }
+            None => parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback),
+        }
+    } else {
+        parse_turn_effort_patch(raw, EffortValidationPolicy::CanonicalFallback)
+    }
+}
+
+const CANONICAL_REASONING_EFFORTS: &[&str] =
+    &["minimal", "low", "medium", "high", "xhigh", "max"];
+
 pub(crate) enum EffortValidationPolicy<'a> {
     Unsupported,
     AllowedList(&'a [String]),
-    SafeTokenOnly,
+    CanonicalFallback,
 }
 
 pub(crate) fn parse_turn_effort_patch(
@@ -490,7 +533,16 @@ pub(crate) fn parse_turn_effort_patch(
                 })
             }
         }
-        EffortValidationPolicy::SafeTokenOnly => Ok(TurnEffortPatch::Set(normalized)),
+        EffortValidationPolicy::CanonicalFallback => {
+            if CANONICAL_REASONING_EFFORTS.contains(&normalized.as_str()) {
+                Ok(TurnEffortPatch::Set(normalized))
+            } else {
+                Err(DbError::InvalidInput {
+                    code: "invalid_effort",
+                    message: format!("Effort '{normalized}' is not a valid reasoning effort"),
+                })
+            }
+        }
     }
 }
 

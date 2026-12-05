@@ -409,6 +409,87 @@ pub fn classify_markdown_link_target(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkspaceFileRevealOs {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl WorkspaceFileRevealOs {
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkspaceRevealCommand {
+    program: &'static str,
+    args: Vec<std::ffi::OsString>,
+}
+
+fn strip_windows_verbatim_prefix(path: &std::ffi::OsStr) -> std::ffi::OsString {
+    if let Some(raw) = path.to_str() {
+        if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
+            return std::ffi::OsString::from(format!(r"\\{unc_tail}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return std::ffi::OsString::from(stripped);
+        }
+    }
+    path.to_os_string()
+}
+
+fn build_workspace_file_reveal_command(
+    target_path: &Path,
+    workspace_root: &Path,
+    os: WorkspaceFileRevealOs,
+) -> Option<WorkspaceRevealCommand> {
+    let canon_root = workspace_root.canonicalize().ok()?;
+    let canon_target = target_path.canonicalize().ok()?;
+    if !canon_target.is_file()
+        || !canon_target.starts_with(&canon_root)
+        || !is_safe_workspace_text_file(&canon_target)
+    {
+        return None;
+    }
+    match os {
+        WorkspaceFileRevealOs::MacOs => Some(WorkspaceRevealCommand {
+            program: "open",
+            args: vec![
+                std::ffi::OsString::from("-R"),
+                std::ffi::OsString::from("--"),
+                canon_target.into_os_string(),
+            ],
+        }),
+        WorkspaceFileRevealOs::Windows => {
+            let explorer_target = strip_windows_verbatim_prefix(canon_target.as_os_str());
+            let mut select_arg = std::ffi::OsString::from("/select,");
+            select_arg.push(explorer_target);
+            Some(WorkspaceRevealCommand {
+                program: "explorer",
+                args: vec![select_arg],
+            })
+        }
+        WorkspaceFileRevealOs::Linux => {
+            let parent_dir = canon_target.parent()?;
+            if !parent_dir.is_dir() || !parent_dir.starts_with(&canon_root) {
+                return None;
+            }
+            Some(WorkspaceRevealCommand {
+                program: "xdg-open",
+                args: vec![parent_dir.as_os_str().to_os_string()],
+            })
+        }
+    }
+}
+
 /// Opens a validated Markdown link target safely, revealing workspace text files without executing them.
 pub fn open_safe_markdown_link(
     target: &str,
@@ -430,24 +511,23 @@ pub fn open_safe_markdown_link(
             true
         }
         MarkdownLinkTarget::WorkspaceFile { path, .. } => {
-            #[cfg(target_os = "macos")]
-            {
-                let target_path = Path::new(&path);
-                if !target_path.is_file() {
-                    return false;
-                }
-                let _ = std::process::Command::new("open")
-                    .arg("-R")
-                    .arg("--")
-                    .arg(target_path)
-                    .spawn();
-                true
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (path, cx);
-                false
-            }
+            let Some(root) = workspace_root else {
+                return false;
+            };
+            let Some(cmd) = build_workspace_file_reveal_command(
+                Path::new(&path),
+                root,
+                WorkspaceFileRevealOs::current(),
+            ) else {
+                return false;
+            };
+            std::process::Command::new(cmd.program)
+                .args(cmd.args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
         }
         MarkdownLinkTarget::Rejected => false,
     }
@@ -694,13 +774,14 @@ pub fn build_inline_markdown_runs_with_links(
                 if s.is_empty() {
                     continue;
                 }
-                let padded = format!(" {s} ");
-                text.push_str(&padded);
+                let bg = (code_bg.a > 0.0).then(|| code_bg.into());
+                let rendered = if bg.is_some() { format!(" {s} ") } else { s };
+                text.push_str(&rendered);
                 runs.push(TextRun {
-                    len: padded.len(),
+                    len: rendered.len(),
                     font: code_font.clone(),
                     color: rgb(palette.ember).into(),
-                    background_color: Some(code_bg.into()),
+                    background_color: bg,
                     underline: None,
                     strikethrough: None,
                 });
@@ -5332,7 +5413,6 @@ impl Render for ThreadPane {
                         mode,
                         selection,
                         focus_handle,
-                        copied,
                         submitted_a2ui_labels,
                         a2ui_toggle_overrides,
                         a2ui_tx,
@@ -5352,9 +5432,6 @@ impl Render for ThreadPane {
                         let selected = item.as_ref().is_some_and(|it| {
                             pane.selected_item_id.as_deref() == Some(it.id.as_str())
                         });
-                        let copied = item.as_ref().is_some_and(|it| {
-                            pane.copied_item_id.as_deref() == Some(it.id.as_str())
-                        });
                         let has_later_user_message = item.as_ref().is_some_and(|_| {
                             pane.items
                                 .get(orig_ix + 1..)
@@ -5372,7 +5449,6 @@ impl Render for ThreadPane {
                             pane.theme_mode,
                             pane.text_selection.clone(),
                             pane.focus_handle.clone(),
-                            copied,
                             pane.submitted_a2ui_labels.clone(),
                             pane.a2ui_toggle_overrides.clone(),
                             pane.a2ui_action_tx.clone(),
@@ -5412,7 +5488,6 @@ impl Render for ThreadPane {
                         orig_ix,
                         &item,
                         is_selected,
-                        copied,
                         row_palette,
                         selection,
                         focus_handle,
@@ -5677,6 +5752,15 @@ impl Render for ThreadPane {
                     .px_4()
                     .pt_3()
                     .pb_1()
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock()
+                                && let Some(b) = children.first().copied()
+                            {
+                                map.insert("thread-composer-input", b);
+                            }
+                        })
+                    })
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                         let delta_y = event
                             .delta
@@ -6075,7 +6159,20 @@ impl Render for ThreadPane {
                 .pt(px(spacing::COMPOSER_TOP_GAP_PX))
                 .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
                 .bg(rgb(palette.bg))
-                .child(centered_reading_row(composer_card)),
+                .child(centered_reading_row(
+                    div()
+                        .w_full()
+                        .when_some(self.layout_probe.clone(), |el, probe| {
+                            el.on_children_prepainted(move |children, _, _| {
+                                if let Ok(mut map) = probe.lock()
+                                    && let Some(b) = children.first().copied()
+                                {
+                                    map.insert("thread-composer-card", b);
+                                }
+                            })
+                        })
+                        .child(composer_card),
+                )),
         );
 
         if let Some(menu) = self.context_menu.clone() {
@@ -6318,7 +6415,6 @@ fn render_thread_item(
     ix: usize,
     item: &ThreadItemView,
     is_selected: bool,
-    copied: bool,
     palette: &'static ThemePalette,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
@@ -6337,7 +6433,6 @@ fn render_thread_item(
         ThreadRoleKind::User => render_user_message(
             ix,
             item,
-            copied,
             palette,
             selection,
             focus_handle,
@@ -6348,7 +6443,6 @@ fn render_thread_item(
         ThreadRoleKind::Assistant => render_assistant_message(
             ix,
             item,
-            copied,
             palette,
             selection,
             focus_handle,
@@ -6393,7 +6487,6 @@ fn render_unread_divider(palette: &'static ThemePalette) -> Div {
 fn render_user_message(
     ix: usize,
     item: &ThreadItemView,
-    copied: bool,
     palette: &'static ThemePalette,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
@@ -6419,7 +6512,7 @@ fn render_user_message(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let user_code_bg = palette.tint_bg(palette.ember);
+    let user_code_bg = palette.inline_code_bg();
     let bubble_body: AnyElement = if has_mentions {
         render_user_message_with_mentions(&item.body, mention_candidates, palette)
     } else if paragraphs.is_empty() {
@@ -6448,40 +6541,6 @@ fn render_user_message(
     };
 
     let bubble = render_user_message_bubble(UserMessageBubbleStyle::THREAD, palette, bubble_body);
-
-    let copy_id = item.id.clone();
-    let copy_body = item.body.clone();
-    let pane_for_copy = pane.clone();
-    let mut footer = div()
-        .mt_1()
-        .pr_1()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .child(render_copy_chip(
-            ("thread-user-copy", ix),
-            copied,
-            palette,
-            move |_, cx| {
-                let id = copy_id.clone();
-                let body = copy_body.clone();
-                pane_for_copy.update(cx, |this, cx| {
-                    this.copy_text_with_feedback(id, body, cx);
-                });
-            },
-        ));
-
-    if let Some(meta) = &item.meta
-        && !meta.is_empty()
-    {
-        footer = footer.child(
-            div()
-                .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.5))
-                .text_color(rgb(palette.fg4))
-                .child(meta.clone()),
-        );
-    }
 
     let media_refs = extract_chat_media_references(&item.body);
     let mut col = div()
@@ -6512,7 +6571,19 @@ fn render_user_message(
             media_callbacks.on_open_loopback_url.clone(),
         ));
     }
-    col = col.child(footer);
+    if let Some(meta) = &item.meta
+        && !meta.is_empty()
+    {
+        col = col.child(
+            div()
+                .mt_1()
+                .pr_1()
+                .font_family(crate::theme::MONO_FONT_FAMILY)
+                .text_size(px(10.5))
+                .text_color(rgb(palette.fg4))
+                .child(meta.clone()),
+        );
+    }
 
     let ctx_body = item.body.clone();
     let ctx_id = item.id.clone();
@@ -6548,7 +6619,6 @@ fn render_user_message(
 fn render_assistant_message(
     ix: usize,
     item: &ThreadItemView,
-    copied: bool,
     palette: &'static ThemePalette,
     selection: SharedChatTextSelection,
     focus_handle: FocusHandle,
@@ -6592,7 +6662,7 @@ fn render_assistant_message(
     let md_style = MarkdownBlockStyle {
         palette,
         base_color: rgb(palette.fg),
-        code_bg: palette.tint_bg(palette.ember),
+        code_bg: palette.inline_code_bg(),
         text_size_px: 14.0,
         line_height_px: 24.0,
     };
@@ -6874,40 +6944,18 @@ fn render_assistant_message(
         ));
     }
 
-    let copy_id = item.id.clone();
-    let copy_body = item.body.clone();
-    let pane_for_copy = pane.clone();
-    let mut footer = div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .child(render_copy_chip(
-            ("thread-assistant-copy", ix),
-            copied,
-            palette,
-            move |_, cx| {
-                let id = copy_id.clone();
-                let body = copy_body.clone();
-                pane_for_copy.update(cx, |this, cx| {
-                    this.copy_text_with_feedback(id, body, cx);
-                });
-            },
-        ));
-
     if let Some(meta) = &item.meta
         && !meta.is_empty()
     {
-        footer = footer.child(
+        content = content.child(
             div()
+                .flex_shrink_0()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
                 .text_size(px(10.5))
                 .text_color(rgb(palette.fg4))
                 .child(meta.clone()),
         );
     }
-
-    content = content.child(footer);
     if let Some(evidence) = evidence_row {
         content = content.child(evidence);
     }
@@ -9261,6 +9309,130 @@ mod tests {
     }
 
     #[test]
+    fn builds_safe_cross_platform_workspace_file_reveal_commands() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "desk-gpui-link-reveal-{}-{nonce}",
+            std::process::id()
+        ));
+        let workspace = base.join("workspace");
+        let src_dir = workspace.join("src");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&src_dir).expect("create src");
+        std::fs::create_dir_all(&outside_dir).expect("create outside");
+
+        let safe_file = src_dir.join("main.rs");
+        let unsafe_script = src_dir.join("run.sh");
+        let outside_file = outside_dir.join("notes.md");
+        std::fs::write(&safe_file, "fn main() {}\n").expect("write safe_file");
+        std::fs::write(&unsafe_script, "#!/bin/sh\n").expect("write unsafe_script");
+        std::fs::write(&outside_file, "secret\n").expect("write outside_file");
+
+        let canon_file = safe_file.canonicalize().expect("canon safe_file");
+        let canon_src_dir = src_dir.canonicalize().expect("canon src_dir");
+
+        let mac = build_workspace_file_reveal_command(
+            &safe_file,
+            &workspace,
+            WorkspaceFileRevealOs::MacOs,
+        )
+        .expect("macos command");
+        assert_eq!(mac.program, "open");
+        assert_eq!(
+            mac.args,
+            vec![
+                std::ffi::OsString::from("-R"),
+                std::ffi::OsString::from("--"),
+                canon_file.clone().into_os_string(),
+            ]
+        );
+
+        let linux = build_workspace_file_reveal_command(
+            &safe_file,
+            &workspace,
+            WorkspaceFileRevealOs::Linux,
+        )
+        .expect("linux command");
+        assert_eq!(linux.program, "xdg-open");
+        assert_eq!(linux.args, vec![canon_src_dir.into_os_string()]);
+
+        let win = build_workspace_file_reveal_command(
+            &safe_file,
+            &workspace,
+            WorkspaceFileRevealOs::Windows,
+        )
+        .expect("windows command");
+        assert_eq!(win.program, "explorer");
+        let mut expected_win_arg = std::ffi::OsString::from("/select,");
+        expected_win_arg.push(strip_windows_verbatim_prefix(canon_file.as_os_str()));
+        assert_eq!(win.args, vec![expected_win_arg]);
+        assert!(
+            !win.args[0]
+                .to_string_lossy()
+                .contains(r"\\?\"),
+            "explorer /select argument must not include Windows verbatim prefix"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::ffi::OsStr::new(r"\\?\C:\workspace\src\main.rs")),
+            std::ffi::OsString::from(r"C:\workspace\src\main.rs")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::ffi::OsStr::new(
+                r"\\?\UNC\server\share\src\main.rs"
+            )),
+            std::ffi::OsString::from(r"\\server\share\src\main.rs")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(std::ffi::OsStr::new("/workspace/src/main.rs")),
+            std::ffi::OsString::from("/workspace/src/main.rs")
+        );
+
+        for os in [
+            WorkspaceFileRevealOs::MacOs,
+            WorkspaceFileRevealOs::Linux,
+            WorkspaceFileRevealOs::Windows,
+        ] {
+            assert_eq!(
+                build_workspace_file_reveal_command(&unsafe_script, &workspace, os),
+                None
+            );
+            assert_eq!(
+                build_workspace_file_reveal_command(&outside_file, &workspace, os),
+                None
+            );
+            assert_eq!(
+                build_workspace_file_reveal_command(&src_dir, &workspace, os),
+                None
+            );
+            assert_eq!(
+                build_workspace_file_reveal_command(&src_dir.join("missing.rs"), &workspace, os),
+                None
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let escaping_link = src_dir.join("escape.md");
+            std::os::unix::fs::symlink(&outside_file, &escaping_link).expect("create symlink");
+            for os in [
+                WorkspaceFileRevealOs::MacOs,
+                WorkspaceFileRevealOs::Linux,
+                WorkspaceFileRevealOs::Windows,
+            ] {
+                assert_eq!(
+                    build_workspace_file_reveal_command(&escaping_link, &workspace, os),
+                    None
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn parses_gfm_tables_headings_lists_and_blockquotes() {
         let md = "\
 ## 검토 결과
@@ -9838,5 +10010,75 @@ mod tests {
             &mut last_activity,
             base + Duration::from_secs(3),
         ));
+    }
+
+    #[test]
+    fn message_timestamp_footers_omit_inline_copy_chip_while_keeping_context_menu_copy() {
+        let thread_src = include_str!("thread_pane.rs");
+        let thread_prod = thread_src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("thread_pane production source");
+        assert!(!thread_prod.contains("thread-user-copy"));
+        assert!(!thread_prod.contains("thread-assistant-copy"));
+        assert!(thread_prod.contains("thread-detail-copy"));
+        assert!(thread_prod.contains("\"메시지 복사\""));
+
+        let bots_src = include_str!("bots_pane.rs");
+        let bots_prod = bots_src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("bots_pane production source");
+        assert!(!bots_prod.contains("bots-user-msg-copy"));
+        assert!(!bots_prod.contains("bots-asst-msg-copy"));
+        assert!(bots_prod.contains("bots-run-copy"));
+        assert!(bots_prod.contains("\"메시지 복사\""));
+    }
+
+    #[test]
+    fn inline_code_runs_omit_amber_background_for_ssot_inline_code_bg_in_dark_and_light() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let (text, runs) = build_inline_markdown_runs(
+                "변경: `server-rs/crates/af-desk-server`, `SL-1~22`, `SC-1~10` 확인",
+                palette,
+                rgb(palette.fg),
+                palette.inline_code_bg(),
+            );
+            assert_eq!(
+                text,
+                "변경: server-rs/crates/af-desk-server, SL-1~22, SC-1~10 확인"
+            );
+            let total_len: usize = runs.iter().map(|r| r.len).sum();
+            assert_eq!(total_len, text.len());
+
+            let ember_hsla: gpui::Hsla = rgb(palette.ember).into();
+            let ember_bg_hsla: gpui::Hsla = palette.tint_bg(palette.ember).into();
+            let code_runs: Vec<&TextRun> = runs
+                .iter()
+                .filter(|r| r.font.family.as_ref() == crate::theme::MONO_FONT_FAMILY)
+                .collect();
+            assert_eq!(code_runs.len(), 3);
+            for run in code_runs {
+                assert_eq!(run.color, ember_hsla);
+                assert_eq!(run.font.weight, FontWeight::MEDIUM);
+                assert_eq!(run.background_color, None);
+                assert_ne!(run.background_color, Some(ember_bg_hsla));
+            }
+        }
+
+        let thread_prod = include_str!("thread_pane.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("thread_pane production source");
+        assert!(!thread_prod.contains("code_bg = palette.tint_bg(palette.ember)"));
+        assert!(!thread_prod.contains("code_bg: palette.tint_bg(palette.ember)"));
+
+        let diff_prod = include_str!("diff_pane.rs")
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("diff_pane production source");
+        assert!(!diff_prod.contains("code_bg = palette.tint_bg(palette.ember)"));
+        assert!(!diff_prod.contains("code_bg: palette.tint_bg(palette.ember)"));
     }
 }

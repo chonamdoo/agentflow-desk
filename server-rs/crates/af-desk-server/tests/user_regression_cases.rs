@@ -18,7 +18,7 @@ use af_desk_server::model_discovery::{
 use af_desk_server::routes_batch3::Batch3State;
 use af_desk_server::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use af_desk_server::schedule::{RoutineSchedulerState, run_scheduler_tick_sync};
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{
     SpawnTurnParams, extract_cli_error, resolve_workflow_step_invocation, spawn_session_turn,
 };
@@ -115,8 +115,12 @@ async fn http_req_with_token(
 async fn spawn_in_process_server(root: &Path, fake_cli: Option<PathBuf>) -> RunningServer {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
+    let home_dir = root.join("home");
+    let discovery_bin = root.join("discovery-bin");
     fs::create_dir_all(&lock_home).expect("lock dir");
     fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&home_dir).expect("home dir");
+    fs::create_dir_all(&discovery_bin).expect("discovery bin dir");
 
     let cfg = Config {
         port: 0,
@@ -136,7 +140,9 @@ async fn spawn_in_process_server(root: &Path, fake_cli: Option<PathBuf>) -> Runn
         headless_host: false,
         resume_cmd: None,
     };
-    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let srv = spawn_server_with_isolated_discovery(cfg, home_dir, discovery_bin, true)
+        .await
+        .expect("spawn server");
     srv.set_test_provider_bin(fake_cli);
     srv
 }
@@ -1804,8 +1810,9 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
     let sid = created["sessionId"].as_str().expect("session id");
 
     let first_prompt = format!(
-        "old opening {}\nkeep this context {{\"token\":\"synthetic-handoff-secret\"}}",
-        "가".repeat(8_200)
+        "old opening {}middle-elided-segment{}\nkeep this context {{\"token\":\"synthetic-handoff-secret\"}}",
+        "가".repeat(4_100),
+        "가".repeat(4_100)
     );
     let (m1, _) = http_req(
         port,
@@ -1897,12 +1904,20 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
         .find("[Previous Conversation Handoff]\n")
         .expect("switched provider receives previous conversation handoff section");
     let handoff = &prefix[handoff_idx..];
-    assert!(handoff.starts_with("[Previous Conversation Handoff]\n"));
-    assert!(handoff.contains("keep this context"));
-    assert!(handoff.contains("provider-ok"));
-    assert!(handoff.contains("[REDACTED"));
-    assert!(!handoff.contains("synthetic-handoff-secret"));
-    assert!(!handoff.contains("old opening"));
+    let handoff_body = handoff
+        .strip_prefix("[Previous Conversation Handoff]\n")
+        .expect("handoff starts with header");
+    let (user_handoff, assistant_handoff) = handoff_body
+        .split_once("\nAssistant: ")
+        .expect("handoff preserves both user and assistant messages");
+    assert!(user_handoff.starts_with("User: old opening "));
+    assert!(user_handoff.contains('…'));
+    assert!(!user_handoff.contains("middle-elided-segment"));
+    assert!(user_handoff.contains("keep this context"));
+    assert!(user_handoff.contains("[REDACTED"));
+    assert!(!user_handoff.contains("synthetic-handoff-secret"));
+    assert!(user_handoff.chars().count() <= 2_000);
+    assert!(assistant_handoff.contains("provider-ok"));
     assert!(handoff.chars().count() <= 8_000);
     assert_eq!(current_prompt, "turn two on codex");
     assert_eq!(&turns[2].1[..3], ["exec", "resume", "codex-resume-tok-1"]);

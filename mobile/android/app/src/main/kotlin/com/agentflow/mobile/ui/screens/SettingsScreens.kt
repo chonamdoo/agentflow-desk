@@ -33,6 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
 import com.agentflow.mobile.core.designsystem.components.BackHeader
@@ -369,26 +370,52 @@ fun UsageScreen(
                 if (u.windows.isEmpty()) {
                     item { NoticeBox("관측된 구독 한도가 없습니다", "프로바이더가 한도를 알려 주면 표시합니다.", emphasized = false) }
                 }
-                items(u.windows.size) { index ->
+                items(
+                    count = u.windows.size,
+                    key = { index ->
+                        val w = u.windows[index]
+                        "${w.key.ifBlank { w.label }}:$index"
+                    },
+                ) { index ->
                     val w = u.windows[index]
                     DsCard {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(w.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = w.label,
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = tokens.fg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             val (text, textColor) = when {
                                 w.level == LimitLevel.LIMITED -> "한도 도달" to tokens.accessibleToneTextColor(StatusTone.FAILED)
                                 w.usedPercent != null -> "${w.usedPercent}% 사용" to if (w.level == LimitLevel.WARNING) tokens.accessibleToneTextColor(StatusTone.NEEDS) else tokens.fg3
-                                else -> "미관측" to tokens.fg3
+                                else -> "미확인" to tokens.fg3
                             }
-                            Text(text, style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace), color = textColor)
+                            Text(
+                                text = text,
+                                style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
+                                color = textColor,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
-                        ProgressBar(
-                            fraction = (w.usedPercent ?: 0) / 100f,
-                            color = when (w.level) {
-                                LimitLevel.OK -> tokens.done
-                                LimitLevel.WARNING -> tokens.needs
-                                LimitLevel.LIMITED -> tokens.failed
-                            },
-                        )
+                        val usedPercent = w.usedPercent
+                        if (usedPercent != null) {
+                            ProgressBar(
+                                fraction = usedPercent / 100f,
+                                color = when (w.level) {
+                                    LimitLevel.OK -> tokens.done
+                                    LimitLevel.WARNING -> tokens.needs
+                                    LimitLevel.LIMITED -> tokens.failed
+                                },
+                            )
+                        }
                         Text(
                             UiFormat.resetsLabel(nowMs, w.resetsAtEpochMs) + if (w.stale) " · 오래된 값" else "",
                             style = MaterialTheme.typography.bodyMedium,
@@ -409,8 +436,19 @@ fun UsageScreen(
                         BudgetLevel.EXCEEDED -> tokens.failed
                     }
                     DsCard {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            Text(b.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = b.label,
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = tokens.fg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             StatusPill(
                                 b.level.labelKo,
                                 when (b.level) {

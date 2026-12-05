@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ use crate::composer::{
     compute_wrapped_caret, paint_wrapped_selection,
 };
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
-use crate::model_picker::{PickerModelOption, PickerProvider};
+use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 use crate::selectable_text::selection_highlight_color;
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
@@ -822,6 +823,8 @@ pub struct AddBotModalState {
     pub subagent_max_concurrency: u8,
     pub subagent_failover_on_limit: bool,
     pub subagent_slots: Vec<SubagentSlotDraft>,
+    pub refreshing_model_providers: HashSet<String>,
+    pub auto_refreshed_model_providers: HashSet<String>,
     pub room_name_composer: ComposerBuffer,
     pub room_starter_composer: ComposerBuffer,
     pub room_mode: RoomMode,
@@ -874,6 +877,8 @@ impl Default for AddBotModalState {
             subagent_max_concurrency: 2,
             subagent_failover_on_limit: true,
             subagent_slots: Vec::new(),
+            refreshing_model_providers: HashSet::new(),
+            auto_refreshed_model_providers: HashSet::new(),
             room_name_composer: ComposerBuffer::default(),
             room_starter_composer: ComposerBuffer::default(),
             room_mode: RoomMode::Pipeline,
@@ -1483,12 +1488,54 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
     }
 
     #[allow(dead_code)]
-    pub fn set_providers(&mut self, providers: Vec<PickerProvider>) {
-        if providers.is_empty() && !self.registry.is_empty() {
-            self.providers = Self::synthesize_providers_from_registry(&self.registry);
+    pub fn set_providers(&mut self, providers: Vec<PickerProvider>) -> bool {
+        let next = if providers.is_empty() && !self.registry.is_empty() {
+            Self::synthesize_providers_from_registry(&self.registry)
         } else {
-            self.providers = providers;
+            providers
+        };
+        let changed = self.providers != next;
+        if changed {
+            self.providers = next;
         }
+        let before = self.refreshing_model_providers.len();
+        let registry = self.registry.clone();
+        self.refreshing_model_providers.retain(|pid| {
+            self.providers
+                .iter()
+                .find(|p| normalize_subagent_harness(&registry, &p.id) == *pid)
+                .is_some_and(|p| {
+                    p.models.is_empty()
+                        && !matches!(p.discovery_status.as_deref(), Some("live" | "failed"))
+                })
+        });
+        changed || self.refreshing_model_providers.len() != before
+    }
+
+    pub fn begin_subagent_model_refresh(
+        &mut self,
+        provider_id: &str,
+        force: bool,
+    ) -> Option<String> {
+        let canonical = normalize_subagent_harness(&self.registry, provider_id);
+        if canonical.is_empty() {
+            return None;
+        }
+        if self.refreshing_model_providers.contains(&canonical) {
+            return None;
+        }
+        if !force && self.auto_refreshed_model_providers.contains(&canonical) {
+            return None;
+        }
+        self.auto_refreshed_model_providers
+            .insert(canonical.clone());
+        self.refreshing_model_providers.insert(canonical.clone());
+        Some(canonical)
+    }
+
+    pub fn is_subagent_provider_refreshing(&self, harness: &str) -> bool {
+        let canonical = normalize_subagent_harness(&self.registry, harness);
+        self.refreshing_model_providers.contains(&canonical)
     }
 
     pub fn reset_subagent_defaults(&mut self) {
@@ -1496,6 +1543,8 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
         self.subagent_max_concurrency = 2;
         self.subagent_failover_on_limit = true;
         self.subagent_slots.clear();
+        self.refreshing_model_providers.clear();
+        self.auto_refreshed_model_providers.clear();
         if matches!(
             self.active_field,
             AddBotField::SubagentRole0 | AddBotField::SubagentRole1 | AddBotField::SubagentRole2
@@ -1508,13 +1557,136 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
         &self.providers
     }
 
-    pub fn models_for_subagent_provider(&self, harness: &str) -> Vec<PickerModelOption> {
+    pub fn subagent_provider(&self, harness: &str) -> Option<&PickerProvider> {
         let needle = normalize_subagent_harness(&self.registry, harness);
         self.providers
             .iter()
             .find(|p| normalize_subagent_harness(&self.registry, &p.id) == needle)
+    }
+
+    pub fn subagent_provider_supports_effort(&self, harness: &str) -> bool {
+        if let Some(provider) = self.subagent_provider(harness) {
+            return provider.supports_effort;
+        }
+        if let Some(desc) = self.registry.resolve(harness) {
+            return desc.capabilities.reasoning_effort;
+        }
+        true
+    }
+
+    pub fn models_for_subagent_provider(&self, harness: &str) -> Vec<PickerModelOption> {
+        self.subagent_provider(harness)
             .map(|p| p.models.clone())
             .unwrap_or_default()
+    }
+
+    pub fn effort_choices_for_subagent_slot(
+        &self,
+        harness: &str,
+        model: Option<&str>,
+    ) -> Vec<(Option<String>, String)> {
+        if !self.subagent_provider_supports_effort(harness) {
+            return Vec::new();
+        }
+        let models = self.models_for_subagent_provider(harness);
+        if let Some(target) = model.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(matched) = models
+                .iter()
+                .find(|m| m.id == target || m.resolved_id.as_deref() == Some(target))
+        {
+            if matched.efforts.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(matched.efforts.len() + 1);
+            out.push((None, "기본".to_string()));
+            for effort in &matched.efforts {
+                out.push((Some(effort.clone()), effort_label_ko(effort)));
+            }
+            return out;
+        }
+        if let Some(default_model) = models
+            .iter()
+            .find(|m| m.is_default && !m.efforts.is_empty())
+            .or_else(|| models.iter().find(|m| !m.efforts.is_empty()))
+        {
+            let mut out = Vec::with_capacity(default_model.efforts.len() + 1);
+            out.push((None, "기본".to_string()));
+            for effort in &default_model.efforts {
+                out.push((Some(effort.clone()), effort_label_ko(effort)));
+            }
+            return out;
+        }
+        SUBAGENT_EFFORT_CHOICES
+            .iter()
+            .map(|choice| (choice.wire.map(str::to_string), choice.label.to_string()))
+            .collect()
+    }
+
+    fn sanitize_subagent_effort(
+        &self,
+        harness: &str,
+        model: Option<&str>,
+        effort: Option<String>,
+    ) -> Option<String> {
+        let requested = effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)?;
+        let choices = self.effort_choices_for_subagent_slot(harness, model);
+        if choices
+            .iter()
+            .any(|(wire, _)| wire.as_deref() == Some(requested.as_str()))
+        {
+            Some(requested)
+        } else {
+            None
+        }
+    }
+
+    pub fn pending_model_refresh_provider_id(&self, harness: &str) -> Option<String> {
+        let prov = self.subagent_provider(harness)?;
+        if !prov.models.is_empty() {
+            return None;
+        }
+        if prov.discovery_status.as_deref() == Some("failed") {
+            return None;
+        }
+        let is_manual_refresh = self
+            .registry
+            .resolve(&prov.id)
+            .is_some_and(|desc| desc.model_refresh == desk_protocol::ModelRefreshDto::Manual);
+        if prov.discovery_status.as_deref() == Some("pending") || is_manual_refresh {
+            Some(prov.id.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn subagent_models_status_notice(&self, harness: &str, refreshing: bool) -> Option<String> {
+        if !self.models_for_subagent_provider(harness).is_empty() {
+            return None;
+        }
+        if refreshing {
+            return Some("모델 목록을 불러오는 중...".to_string());
+        }
+        if let Some(prov) = self.subagent_provider(harness) {
+            if prov.discovery_status.as_deref() == Some("failed") {
+                return Some(prov.discovery_error.clone().unwrap_or_else(|| {
+                    "모델 목록을 불러오지 못했습니다. '모델 새로고침'을 눌러 주세요.".to_string()
+                }));
+            }
+            if prov.discovery_status.as_deref() == Some("pending") {
+                return Some(
+                    "모델 목록이 아직 로드되지 않았습니다. '모델 새로고침'을 눌러 주세요."
+                        .to_string(),
+                );
+            }
+            if let Some(err) = &prov.discovery_error {
+                return Some(err.clone());
+            }
+        }
+        Some("사용 가능한 모델 목록이 없습니다. '모델 새로고침'을 눌러 주세요.".to_string())
     }
 
     pub fn default_model_for_subagent_provider(&self, harness: &str) -> Option<String> {
@@ -1600,14 +1772,32 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
     }
 
     pub fn set_subagent_slot_model(&mut self, idx: usize, model: Option<String>) {
+        let Some(harness) = self.subagent_slots.get(idx).map(|s| s.harness.clone()) else {
+            return;
+        };
+        let current_effort = self
+            .subagent_slots
+            .get(idx)
+            .and_then(|s| s.effort.clone());
+        let next_effort =
+            self.sanitize_subagent_effort(&harness, model.as_deref(), current_effort);
         if let Some(slot) = self.subagent_slots.get_mut(idx) {
             slot.model = model;
+            slot.effort = next_effort;
         }
     }
 
     pub fn set_subagent_slot_effort(&mut self, idx: usize, effort: Option<String>) {
+        let Some((harness, model)) = self
+            .subagent_slots
+            .get(idx)
+            .map(|s| (s.harness.clone(), s.model.clone()))
+        else {
+            return;
+        };
+        let sanitized = self.sanitize_subagent_effort(&harness, model.as_deref(), effort);
         if let Some(slot) = self.subagent_slots.get_mut(idx) {
-            slot.effort = effort;
+            slot.effort = sanitized;
         }
     }
 
@@ -1672,10 +1862,19 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
                 if let Some(role) = spec.role.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     role_composer.replace_text_in_range(None, role);
                 }
+                let effort = if self.subagent_provider_supports_effort(&spec.harness) {
+                    spec.effort
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                } else {
+                    None
+                };
                 SubagentSlotDraft {
                     harness: spec.harness.clone(),
                     model: spec.model.clone(),
-                    effort: spec.effort.clone(),
+                    effort,
                     account_id: spec.account_id.clone(),
                     role_composer,
                 }
@@ -1782,15 +1981,35 @@ fn is_room_eligible_picker_bot(bot: &PickerBotEntry) -> bool {
 
     pub fn build_subagent_config(&mut self) -> BotSubagentConfig {
         let mut sub_agents = Vec::new();
-        for slot in self.subagent_slots.iter_mut().take(MAX_SUBAGENT_SLOTS) {
-            slot.role_composer.unmark_text();
-            let role_text = slot.role_composer.text().trim();
-            let role = (!role_text.is_empty()).then(|| role_text.to_string());
+        let slot_count = self.subagent_slots.len().min(MAX_SUBAGENT_SLOTS);
+        for idx in 0..slot_count {
+            let (harness, model, raw_effort, account_id, role) = {
+                let slot = &mut self.subagent_slots[idx];
+                slot.role_composer.unmark_text();
+                let role_text = slot.role_composer.text().trim();
+                let role = (!role_text.is_empty()).then(|| role_text.to_string());
+                (
+                    slot.harness.clone(),
+                    slot.model.clone(),
+                    slot.effort.clone(),
+                    slot.account_id.clone(),
+                    role,
+                )
+            };
+            let effort = if self.subagent_provider_supports_effort(&harness) {
+                raw_effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
             let spec = BotSubagentSpec {
-                harness: slot.harness.clone(),
-                model: slot.model.clone(),
-                effort: slot.effort.clone(),
-                account_id: slot.account_id.clone(),
+                harness,
+                model,
+                effort,
+                account_id,
                 role,
             };
             if let Some(clean) = spec.normalized() {
@@ -2168,6 +2387,7 @@ pub struct AddBotModal {
     on_save_instructions: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     on_save_subagent_config: Option<Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>>,
     on_save_bot_patch: Option<Arc<dyn Fn(String, BotPatchRequest) + Send + Sync>>,
+    on_refresh_models: Option<Arc<dyn Fn(String) + Send + Sync>>,
     on_submit: SubmitBotHandler,
     on_create_room: Option<CreateRoomHandler>,
     on_create_room_preset: Option<CreateRoomPresetHandler>,
@@ -2198,6 +2418,7 @@ impl AddBotModal {
             on_save_instructions: None,
             on_save_subagent_config: None,
             on_save_bot_patch: None,
+            on_refresh_models: None,
             on_submit,
             on_create_room: None,
             on_create_room_preset: None,
@@ -2216,6 +2437,10 @@ impl AddBotModal {
         handler: Arc<dyn Fn(String, BotSubagentConfig) + Send + Sync>,
     ) {
         self.on_save_subagent_config = Some(handler);
+    }
+
+    pub fn set_on_refresh_models(&mut self, handler: Arc<dyn Fn(String) + Send + Sync>) {
+        self.on_refresh_models = Some(handler);
     }
 
     #[allow(dead_code)]
@@ -2237,8 +2462,43 @@ impl AddBotModal {
     }
 
     pub fn set_providers(&mut self, providers: Vec<PickerProvider>, cx: &mut Context<Self>) {
-        self.state.set_providers(providers);
-        cx.notify();
+        if self.state.set_providers(providers) {
+            cx.notify();
+        }
+    }
+
+    fn trigger_subagent_model_refresh_no_cx(&mut self, provider_id: &str, force: bool) -> bool {
+        let Some(canonical) = self
+            .state
+            .begin_subagent_model_refresh(provider_id, force)
+        else {
+            return false;
+        };
+        if let Some(refresh) = &self.on_refresh_models {
+            refresh(canonical);
+        }
+        true
+    }
+
+    fn trigger_subagent_model_refresh(
+        &mut self,
+        provider_id: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.trigger_subagent_model_refresh_no_cx(provider_id, force) {
+            cx.notify();
+        }
+    }
+
+    fn maybe_auto_refresh_subagent_provider(&mut self, harness: &str, cx: &mut Context<Self>) {
+        if let Some(pid) = self.state.pending_model_refresh_provider_id(harness) {
+            self.trigger_subagent_model_refresh(&pid, false, cx);
+        }
+    }
+
+    fn is_subagent_provider_refreshing(&self, harness: &str) -> bool {
+        self.state.is_subagent_provider_refreshing(harness)
     }
 
     #[allow(dead_code)]
@@ -2252,6 +2512,17 @@ impl AddBotModal {
         } else {
             AddBotField::SubagentRole0
         };
+        let harnesses: Vec<String> = self
+            .state
+            .subagent_slots
+            .iter()
+            .map(|s| s.harness.clone())
+            .collect();
+        for harness in harnesses {
+            if let Some(pid) = self.state.pending_model_refresh_provider_id(&harness) {
+                self.trigger_subagent_model_refresh_no_cx(&pid, false);
+            }
+        }
     }
 
     fn save_subagents(&mut self, cx: &mut Context<Self>) {
@@ -6164,6 +6435,9 @@ impl AddBotModal {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.set_subagent_mode(choice);
+                        if let Some(last) = this.state.subagent_slots.last().map(|s| s.harness.clone()) {
+                            this.maybe_auto_refresh_subagent_provider(&last, cx);
+                        }
                         cx.notify();
                     }))
                     .child(choice.label()),
@@ -6387,6 +6661,9 @@ impl AddBotModal {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.add_subagent_slot();
+                        if let Some(last) = this.state.subagent_slots.last().map(|s| s.harness.clone()) {
+                            this.maybe_auto_refresh_subagent_provider(&last, cx);
+                        }
                         cx.notify();
                     }))
                     .child("+ 서브 에이전트 추가"),
@@ -6451,6 +6728,7 @@ impl AddBotModal {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.set_subagent_slot_harness(slot_idx, &pid);
+                        this.maybe_auto_refresh_subagent_provider(&pid, cx);
                         cx.notify();
                     }))
                     .child(prov.display_name.clone()),
@@ -6535,10 +6813,13 @@ impl AddBotModal {
             );
         }
 
+        let effort_choices = self
+            .state
+            .effort_choices_for_subagent_slot(&slot.harness, slot.model.as_deref());
         let mut effort_pills = div().w_full().min_w_0().flex().flex_wrap().gap_1();
-        for (e_ix, choice) in SUBAGENT_EFFORT_CHOICES.iter().enumerate() {
-            let active = slot.effort.as_deref() == choice.wire;
-            let next_effort = choice.wire.map(str::to_string);
+        for (e_ix, (wire, label)) in effort_choices.iter().enumerate() {
+            let active = slot.effort.as_deref() == wire.as_deref();
+            let next_effort = wire.clone();
             effort_pills = effort_pills.child(
                 div()
                     .id(("add-bot-subagent-effort", slot_idx * 16 + e_ix))
@@ -6575,9 +6856,15 @@ impl AddBotModal {
                             .set_subagent_slot_effort(slot_idx, next_effort.clone());
                         cx.notify();
                     }))
-                    .child(choice.label),
+                    .child(label.clone()),
             );
         }
+        let show_effort_row = !effort_choices.is_empty();
+        let models_refreshing = self.is_subagent_provider_refreshing(&slot.harness);
+        let models_notice = self
+            .state
+            .subagent_models_status_notice(&slot.harness, models_refreshing);
+        let refresh_pid = normalize_subagent_harness(&self.state.registry, &slot.harness);
 
         let matching_accounts = self.state.accounts_for_subagent_provider(&slot.harness);
         let acct_label = self.state.subagent_slot_account_label(slot);
@@ -6684,25 +6971,76 @@ impl AddBotModal {
                     .gap_1()
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(palette.fg3))
-                            .child("모델"),
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(palette.fg3))
+                                    .child("모델"),
+                            )
+                            .when(!refresh_pid.is_empty(), |row| {
+                                let pid_for_refresh = refresh_pid.clone();
+                                row.child(
+                                    div()
+                                        .id(("add-bot-subagent-refresh-models", slot_idx))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(radius::SM))
+                                        .bg(rgb(palette.s2))
+                                        .hover(|s| s.bg(rgb(palette.s3)))
+                                        .border_1()
+                                        .border_color(rgba(palette.line))
+                                        .text_size(px(10.0))
+                                        .text_color(rgb(palette.fg2))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.trigger_subagent_model_refresh(
+                                                &pid_for_refresh,
+                                                true,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(if models_refreshing {
+                                            "불러오는 중..."
+                                        } else {
+                                            "모델 새로고침"
+                                        }),
+                                )
+                            }),
                     )
-                    .child(model_pills),
+                    .child(model_pills)
+                    .when_some(models_notice, |section, msg| {
+                        section.child(
+                            div()
+                                .w_full()
+                                .text_size(px(10.0))
+                                .text_color(rgb(palette.fg3))
+                                .child(msg),
+                        )
+                    }),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(rgb(palette.fg3))
-                            .child("추론 강도"),
-                    )
-                    .child(effort_pills),
-            )
+            .when(show_effort_row, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(palette.fg3))
+                                .child("추론 강도"),
+                        )
+                        .child(effort_pills),
+                )
+            })
             .child(
                 div()
                     .w_full()
@@ -9011,6 +9349,286 @@ mod tests {
         edit_state.remove_subagent_slot(1);
         edit_state.remove_subagent_slot(0);
         assert!(edit_state.build_patch_request().is_err());
+    }
+
+    #[test]
+    fn subagent_agy_strips_unsupported_effort_and_resolves_models_across_alias() {
+        let mut state = AddBotModalState::default();
+        let make_desc = |id: &str,
+                         display_name: &str,
+                         aliases: &[&str],
+                         model_refresh: desk_protocol::ModelRefreshDto,
+                         reasoning_effort: bool,
+                         auto_fallback: bool| {
+            desk_protocol::ProviderDescriptorDto {
+                id: id.to_string(),
+                display_name: display_name.to_string(),
+                aliases: aliases.iter().map(|s| (*s).to_string()).collect(),
+                enabled: true,
+                setup_label: display_name.to_string(),
+                setup_subtitle: String::new(),
+                login_command: None,
+                login_deferred_to_session: false,
+                manual_refresh_only: model_refresh == desk_protocol::ModelRefreshDto::Manual,
+                model_refresh,
+                capabilities: desk_protocol::ProviderCapabilitiesDto {
+                    reasoning_effort,
+                    routing_tools: false,
+                    auto_fallback,
+                    af_coding_delegation: auto_fallback,
+                },
+                cli_sync_supported: false,
+                cli_sync_path: None,
+                config_root: None,
+            }
+        };
+        state.set_registry(ProviderRegistry::new(vec![
+            make_desc(
+                "claude",
+                "Claude",
+                &["claude-code"],
+                desk_protocol::ModelRefreshDto::Background,
+                true,
+                true,
+            ),
+            make_desc(
+                "codex",
+                "Codex",
+                &[],
+                desk_protocol::ModelRefreshDto::Background,
+                true,
+                true,
+            ),
+            make_desc(
+                "agy",
+                "Antigravity",
+                &["antigravity"],
+                desk_protocol::ModelRefreshDto::Manual,
+                false,
+                false,
+            ),
+        ]));
+        state.set_providers(vec![
+            PickerProvider {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                supports_effort: true,
+                discovery_status: Some("live".to_string()),
+                discovery_error: None,
+                models: vec![PickerModelOption {
+                    id: "claude-opus-4-6".to_string(),
+                    label: "Claude Opus 4.6".to_string(),
+                    resolved_id: None,
+                    description: None,
+                    efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                    default_effort: Some("high".to_string()),
+                    is_default: true,
+                }],
+            },
+            PickerProvider {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                supports_effort: false,
+                discovery_status: Some("pending".to_string()),
+                discovery_error: None,
+                models: Vec::new(),
+            },
+        ]);
+
+        state.open_blank_form();
+        state.set_subagent_mode(SubagentModeChoice::Manual);
+        state.set_subagent_slot_harness(0, "agy");
+        assert_eq!(
+            state.pending_model_refresh_provider_id("agy").as_deref(),
+            Some("agy")
+        );
+        assert_eq!(
+            state
+                .pending_model_refresh_provider_id("antigravity")
+                .as_deref(),
+            Some("agy")
+        );
+        assert_eq!(
+            state
+                .subagent_models_status_notice("agy", true)
+                .as_deref(),
+            Some("모델 목록을 불러오는 중...")
+        );
+        assert!(
+            state
+                .effort_choices_for_subagent_slot("agy", None)
+                .is_empty()
+        );
+        assert!(
+            !state
+                .effort_choices_for_subagent_slot("claude", Some("claude-opus-4-6"))
+                .is_empty()
+        );
+        state.set_subagent_slot_effort(0, Some("high".to_string()));
+        assert_eq!(state.subagent_slots[0].effort, None);
+        let cfg = state.build_subagent_config();
+        assert_eq!(cfg.sub_agents[0].effort, None);
+
+        state.set_providers(vec![
+            PickerProvider {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                supports_effort: true,
+                discovery_status: Some("live".to_string()),
+                discovery_error: None,
+                models: vec![PickerModelOption {
+                    id: "claude-opus-4-6".to_string(),
+                    label: "Claude Opus 4.6".to_string(),
+                    resolved_id: None,
+                    description: None,
+                    efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                    default_effort: Some("high".to_string()),
+                    is_default: true,
+                }],
+            },
+            PickerProvider {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                supports_effort: false,
+                discovery_status: Some("live".to_string()),
+                discovery_error: None,
+                models: vec![
+                    PickerModelOption {
+                        id: "gemini-4-neon-high".to_string(),
+                        label: "Gemini 4 Neon (High)".to_string(),
+                        resolved_id: None,
+                        description: None,
+                        efforts: Vec::new(),
+                        default_effort: None,
+                        is_default: true,
+                    },
+                    PickerModelOption {
+                        id: "claude-opus-5-5-high".to_string(),
+                        label: "Claude Opus 5.5 (High)".to_string(),
+                        resolved_id: None,
+                        description: None,
+                        efforts: Vec::new(),
+                        default_effort: None,
+                        is_default: false,
+                    },
+                ],
+            },
+        ]);
+
+        assert_eq!(state.pending_model_refresh_provider_id("agy"), None);
+        assert_eq!(state.subagent_models_status_notice("agy", false), None);
+        let agy_models = state.models_for_subagent_provider("agy");
+        assert_eq!(agy_models.len(), 2);
+        assert_eq!(agy_models[0].id, "gemini-4-neon-high");
+        assert_eq!(
+            state.models_for_subagent_provider("antigravity").len(),
+            2
+        );
+        assert!(
+            state
+                .effort_choices_for_subagent_slot("antigravity", Some("gemini-4-neon-high"))
+                .is_empty()
+        );
+        state.set_subagent_slot_model(0, Some("gemini-4-neon-high".to_string()));
+        state.set_subagent_slot_effort(0, Some("high".to_string()));
+        assert_eq!(state.subagent_slots[0].effort, None);
+
+        state.set_providers(vec![PickerProvider {
+            id: "agy".to_string(),
+            display_name: "Antigravity".to_string(),
+            supports_effort: false,
+            discovery_status: Some("failed".to_string()),
+            discovery_error: Some("agy cli error".to_string()),
+            models: Vec::new(),
+        }]);
+        assert_eq!(state.pending_model_refresh_provider_id("agy"), None);
+        assert_eq!(
+            state
+                .subagent_models_status_notice("agy", false)
+                .as_deref(),
+            Some("agy cli error")
+        );
+
+        assert_eq!(
+            state.begin_subagent_model_refresh("agy", true).as_deref(),
+            Some("agy")
+        );
+        assert!(state.is_subagent_provider_refreshing("agy"));
+        assert_eq!(state.begin_subagent_model_refresh("agy", true), None);
+
+        let unchanged_failed = state.providers.clone();
+        assert!(state.set_providers(unchanged_failed));
+        assert!(!state.is_subagent_provider_refreshing("agy"));
+
+        assert_eq!(
+            state.begin_subagent_model_refresh("agy", true).as_deref(),
+            Some("agy")
+        );
+        assert!(state.set_providers(vec![PickerProvider {
+            id: "claude".to_string(),
+            display_name: "Claude".to_string(),
+            supports_effort: true,
+            discovery_status: Some("live".to_string()),
+            discovery_error: None,
+            models: Vec::new(),
+        }]));
+        assert!(!state.is_subagent_provider_refreshing("agy"));
+
+        state.reset();
+        assert!(state.refreshing_model_providers.is_empty());
+        assert!(state.auto_refreshed_model_providers.is_empty());
+
+        state.set_providers(vec![
+            PickerProvider {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                supports_effort: true,
+                discovery_status: Some("live".to_string()),
+                discovery_error: None,
+                models: vec![PickerModelOption {
+                    id: "gpt-5.3".to_string(),
+                    label: "GPT-5.3".to_string(),
+                    resolved_id: None,
+                    description: None,
+                    efforts: vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+                    default_effort: Some("medium".to_string()),
+                    is_default: true,
+                }],
+            },
+            PickerProvider {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                supports_effort: false,
+                discovery_status: Some("pending".to_string()),
+                discovery_error: None,
+                models: Vec::new(),
+            },
+        ]);
+        let saved_cfg = BotSubagentConfig {
+            mode: "manual".to_string(),
+            max_concurrency: 2,
+            failover_on_limit: true,
+            sub_agents: vec![
+                BotSubagentSpec {
+                    harness: "codex".to_string(),
+                    model: Some("gpt-5.4-unlisted".to_string()),
+                    effort: Some("xhigh".to_string()),
+                    ..Default::default()
+                },
+                BotSubagentSpec {
+                    harness: "antigravity".to_string(),
+                    model: Some("gemini-4-neon-high".to_string()),
+                    effort: Some("high".to_string()),
+                    ..Default::default()
+                },
+            ],
+        };
+        state.hydrate_subagent_config(Some(&saved_cfg));
+        assert_eq!(state.subagent_slots[0].effort.as_deref(), Some("xhigh"));
+        assert_eq!(state.subagent_slots[1].effort, None);
+        let rebuilt = state.build_subagent_config();
+        assert_eq!(rebuilt.sub_agents[0].effort.as_deref(), Some("xhigh"));
+        assert_eq!(rebuilt.sub_agents[1].effort, None);
     }
 
     #[test]

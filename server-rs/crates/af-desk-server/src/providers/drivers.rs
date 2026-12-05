@@ -657,6 +657,7 @@ fn observe_claude_content_blocks(blocks: &[Value], evidence: &mut TurnExecutionE
                         evidence.output_text_bytes.saturating_add(text.len() as u64);
                 }
             }
+            Some("redacted_thinking") => {}
             Some(
                 "tool_use" | "server_tool_use" | "mcp_tool_use" | "tool_result" | "mcp_tool_result",
             ) => {
@@ -670,6 +671,50 @@ fn observe_claude_content_blocks(blocks: &[Value], evidence: &mut TurnExecutionE
     }
 }
 
+fn observe_claude_stream_event_evidence(event: &Value, evidence: &mut TurnExecutionEvidence) {
+    let Some(obj) = event.as_object() else {
+        return;
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("content_block_start") => {
+            let Some(cb) = obj.get("content_block").and_then(Value::as_object) else {
+                evidence.unknown_tool_or_block_count =
+                    evidence.unknown_tool_or_block_count.saturating_add(1);
+                return;
+            };
+            match cb.get("type").and_then(Value::as_str) {
+                Some("text" | "thinking" | "redacted_thinking") => {}
+                Some(
+                    "tool_use" | "server_tool_use" | "mcp_tool_use" | "tool_result"
+                    | "mcp_tool_result",
+                ) => {
+                    evidence.tool_use_count = evidence.tool_use_count.saturating_add(1);
+                }
+                Some(_) | None => {
+                    evidence.unknown_tool_or_block_count =
+                        evidence.unknown_tool_or_block_count.saturating_add(1);
+                }
+            }
+        }
+        Some("content_block_delta") => {
+            if let Some(delta) = obj.get("delta").and_then(Value::as_object) {
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta" | "thinking_delta" | "signature_delta" | "citations_delta") => {
+                    }
+                    Some("input_json_delta") => {
+                        evidence.tool_use_count = evidence.tool_use_count.saturating_add(1);
+                    }
+                    Some(_) | None => {
+                        evidence.unknown_tool_or_block_count =
+                            evidence.unknown_tool_or_block_count.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Some(_) | None => {}
+    }
+}
+
 fn observe_claude_value_evidence(val: &Value, evidence: &mut TurnExecutionEvidence) {
     if let Some(items) = val.as_array() {
         for item in items {
@@ -680,6 +725,12 @@ fn observe_claude_value_evidence(val: &Value, evidence: &mut TurnExecutionEviden
     let Some(obj) = val.as_object() else {
         return;
     };
+    if obj.get("type").and_then(Value::as_str) == Some("stream_event") {
+        if let Some(inner) = obj.get("event") {
+            observe_claude_stream_event_evidence(inner, evidence);
+        }
+        return;
+    }
     if let Some(blocks) = obj
         .get("message")
         .and_then(|m| m.get("content"))
@@ -715,6 +766,7 @@ fn observe_claude_value_evidence(val: &Value, evidence: &mut TurnExecutionEviden
                                 evidence.output_text_bytes.saturating_add(text.len() as u64);
                         }
                     }
+                    Some("signature_delta" | "citations_delta") => {}
                     Some("input_json_delta") => {
                         evidence.tool_use_count = evidence.tool_use_count.saturating_add(1);
                     }
@@ -1994,6 +2046,115 @@ pub(crate) fn append_capped_chunk(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ClaudeEventTypeProbe {
+    #[serde(rename = "type")]
+    event_type: Option<String>,
+}
+
+fn is_claude_stream_event_line(line: &[u8]) -> bool {
+    let trimmed = line.trim_ascii();
+    if !trimmed.starts_with(b"{") || !trimmed.ends_with(b"}") {
+        return false;
+    }
+    if !trimmed
+        .windows(b"stream_event".len())
+        .any(|window| window == b"stream_event")
+    {
+        return false;
+    }
+    serde_json::from_slice::<ClaudeEventTypeProbe>(trimmed)
+        .ok()
+        .is_some_and(|probe| probe.event_type.as_deref() == Some("stream_event"))
+}
+
+struct StdoutRetainer {
+    kept: Vec<u8>,
+    truncated: bool,
+    cap: usize,
+    pending_limit: usize,
+    skip_claude_stream_events: bool,
+    pending_line: Vec<u8>,
+    overflowing_line: bool,
+}
+
+impl StdoutRetainer {
+    fn new(cap: usize, skip_claude_stream_events: bool) -> Self {
+        Self {
+            kept: Vec::new(),
+            truncated: false,
+            cap,
+            pending_limit: cap.max(PIPE_READ_CHUNK_BYTES),
+            skip_claude_stream_events,
+            pending_line: Vec::new(),
+            overflowing_line: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if !self.skip_claude_stream_events {
+            append_capped_chunk(&mut self.kept, &mut self.truncated, self.cap, chunk);
+            return;
+        }
+        for piece in chunk.split_inclusive(|&byte| byte == b'\n') {
+            let ends_newline = piece.ends_with(b"\n");
+            if self.overflowing_line {
+                append_capped_chunk(&mut self.kept, &mut self.truncated, self.cap, piece);
+                if ends_newline {
+                    self.overflowing_line = false;
+                }
+                continue;
+            }
+            if self.pending_line.is_empty() && ends_newline {
+                if !is_claude_stream_event_line(piece) {
+                    append_capped_chunk(&mut self.kept, &mut self.truncated, self.cap, piece);
+                }
+                continue;
+            }
+            if self.pending_line.len().saturating_add(piece.len()) > self.pending_limit {
+                if !self.pending_line.is_empty() {
+                    append_capped_chunk(
+                        &mut self.kept,
+                        &mut self.truncated,
+                        self.cap,
+                        &self.pending_line,
+                    );
+                    self.pending_line.clear();
+                }
+                append_capped_chunk(&mut self.kept, &mut self.truncated, self.cap, piece);
+                if !ends_newline {
+                    self.overflowing_line = true;
+                }
+                continue;
+            }
+            self.pending_line.extend_from_slice(piece);
+            if ends_newline {
+                if !is_claude_stream_event_line(&self.pending_line) {
+                    append_capped_chunk(
+                        &mut self.kept,
+                        &mut self.truncated,
+                        self.cap,
+                        &self.pending_line,
+                    );
+                }
+                self.pending_line.clear();
+            }
+        }
+    }
+
+    fn finish(mut self) -> (Vec<u8>, bool) {
+        if !self.pending_line.is_empty() && !is_claude_stream_event_line(&self.pending_line) {
+            append_capped_chunk(
+                &mut self.kept,
+                &mut self.truncated,
+                self.cap,
+                &self.pending_line,
+            );
+        }
+        (self.kept, self.truncated)
+    }
+}
+
 async fn read_opt_pipe<R>(pipe: &mut Option<R>, buf: &mut [u8]) -> std::io::Result<usize>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -2065,8 +2226,8 @@ where
     let effective_interval = heartbeat_interval.max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
     let stdout_throttle = (effective_interval / 2).max(MIN_PROGRESS_HEARTBEAT_INTERVAL);
 
-    let mut stdout_kept = Vec::new();
-    let mut stdout_truncated = false;
+    let mut stdout_retainer =
+        StdoutRetainer::new(stdout_cap, tracker.ingestor.captures_claude_terminal());
     let mut stderr_kept = Vec::new();
     let mut stderr_truncated = false;
     let mut stdout_chunk = [0u8; PIPE_READ_CHUNK_BYTES];
@@ -2098,12 +2259,7 @@ where
                     0 => stdout_reader = None,
                     n => {
                         tracker.feed_bytes(&stdout_chunk[..n]);
-                        append_capped_chunk(
-                            &mut stdout_kept,
-                            &mut stdout_truncated,
-                            stdout_cap,
-                            &stdout_chunk[..n],
-                        );
+                        stdout_retainer.push(&stdout_chunk[..n]);
                         saw_output = true;
                         startup_deadline = None;
                         if exit_status.is_none() {
@@ -2181,6 +2337,7 @@ where
     tracker.flush_remaining();
     let claude_terminal = tracker.claude_terminal.take();
     let usage = tracker.finish();
+    let (stdout_kept, stdout_truncated) = stdout_retainer.finish();
     let stdout_text =
         finalize_capped_stream_bytes(&stdout_kept, stdout_cap, stdout_truncated, "stdout");
     let stderr_bytes =
@@ -2306,5 +2463,185 @@ mod evidence_tests {
         assert_eq!(ev.tool_use_count, 1);
         assert_eq!(ev.usage.cache_read_tokens, 42);
         assert!(!ev.is_side_effect_free());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_partial_stream_events_emit_non_heartbeat_progress_record_evidence_and_avoid_stdout_truncation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-claude-partial-stream-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bin = dir.join("fake-claude");
+        let script = r#"#!/bin/sh
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-dd-1"}'
+sleep 0.03
+pad=$(printf '%256s' '' | tr ' ' 'x')
+i=0
+while [ "$i" -lt 3600 ]; do
+  printf '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"%s"}}}\n' "$pad"
+  if [ "$i" -eq 1200 ] || [ "$i" -eq 2400 ]; then
+    sleep 0.03
+  fi
+  i=$((i + 1))
+done
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"abc"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-abc"}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"citations_delta","citation":{}}}}'
+printf '%s\n' '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"<rewritten_prompt>deep</rewritten_prompt>"}}}'
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"WebSearch","input":{"query":"rust"}}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<rewritten_prompt>deep</rewritten_prompt>","session_id":"sess-dd-1","usage":{"input_tokens":100,"output_tokens":50}}'
+"#;
+        std::fs::write(&bin, script).expect("write fake claude");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake claude");
+
+        let cli = ProviderCli {
+            binary: bin,
+            path: std::env::var("PATH").unwrap_or_default(),
+            cwd: dir.clone(),
+        };
+        let spawn = ProcessSpec {
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+        };
+        let evidence_sink: TurnExecutionEvidenceSink =
+            Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(false)));
+        let mut signals = Vec::new();
+        let output = run_one_shot_with_evidence(
+            &cli,
+            &spawn,
+            StreamDialect::ClaudeStreamJson,
+            StartupTimeout::Standard,
+            TurnHandles {
+                provider_label: "claude",
+                heartbeat_interval: Duration::from_millis(40),
+                usage_sink: None,
+                file_sink: None,
+                activity_sink: None,
+                cancel_rx: None,
+            },
+            Some(Arc::clone(&evidence_sink)),
+            |sig| signals.push(sig),
+        )
+        .await
+        .expect("fake claude turn succeeds");
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let non_heartbeat_outputs = signals
+            .iter()
+            .filter(|sig| !sig.heartbeat && sig.has_output)
+            .count();
+        assert!(
+            non_heartbeat_outputs >= 2,
+            "expected repeated non-heartbeat progress during partial streaming, got {signals:?}"
+        );
+        assert_eq!(output.parsed.text, "<rewritten_prompt>deep</rewritten_prompt>");
+        assert!(
+            output
+                .parsed
+                .tool_events
+                .iter()
+                .any(|ev| ev["name"] == "WebSearch"),
+            "tool_events after >1 MiB of stream_event deltas must not be lost to stdout truncation: {:?}",
+            output.parsed.tool_events
+        );
+        let ev = evidence_sink.lock().expect("evidence lock").clone();
+        assert_eq!(
+            ev.output_text_bytes,
+            "<rewritten_prompt>deep</rewritten_prompt>".len() as u64,
+            "stream_event deltas must not double-count output_text_bytes alongside completed result"
+        );
+        assert_eq!(
+            ev.unknown_tool_or_block_count, 0,
+            "stream_event volume, redacted_thinking, citations_delta, and signature_delta must not falsely mark unknown blocks or stdout truncation: {ev:?}"
+        );
+    }
+
+    #[test]
+    fn claude_stream_event_thinking_and_text_deltas_keep_turn_side_effect_free_before_error() {
+        let sink: TurnExecutionEvidenceSink =
+            Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(false)));
+        let mut tracker = StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None);
+        tracker.evidence_sink = Some(Arc::clone(&sink));
+
+        let pre_error_stream = concat!(
+            r#"{"type":"system","subtype":"init","session_id":"sess-err-1"}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"deep internal reasoning"}}}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque"}}}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"partial draft"}}}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":2,"delta":{"type":"citations_delta","citation":{}}}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true,"result":"overloaded"}"#,
+            "\n"
+        );
+        tracker.feed_bytes(pre_error_stream.as_bytes());
+        tracker.flush_remaining();
+
+        let ev = sink.lock().expect("evidence lock").clone();
+        assert_eq!(ev.output_text_bytes, 0);
+        assert_eq!(ev.tool_use_count, 0);
+        assert_eq!(ev.unknown_tool_or_block_count, 0);
+        assert!(ev.is_side_effect_free());
+
+        let tool_sink: TurnExecutionEvidenceSink =
+            Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(false)));
+        let mut tool_tracker = StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None);
+        tool_tracker.evidence_sink = Some(Arc::clone(&tool_sink));
+        let tool_stream = concat!(
+            r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"Bash","input":{}}}}"#,
+            "\n",
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}}"#,
+            "\n"
+        );
+        tool_tracker.feed_bytes(tool_stream.as_bytes());
+        tool_tracker.flush_remaining();
+
+        let tool_ev = tool_sink.lock().expect("evidence lock").clone();
+        assert_eq!(tool_ev.tool_use_count, 2);
+        assert_eq!(tool_ev.unknown_tool_or_block_count, 0);
+        assert!(!tool_ev.is_side_effect_free());
+    }
+
+    #[test]
+    fn claude_stdout_stream_event_filter_preserves_non_stream_lines_across_split_chunks_and_bounds_huge_lines() {
+        let mut retainer = StdoutRetainer::new(512, true);
+        let stream_a = r#"  {"type":"stream_event","event":{"type":"ping"}}  "#;
+        let stream_b = r#"{"event":{"type":"content_block_delta"},"type":"stream_event"}"#;
+        let keep_a = r#"{"type":"system","subtype":"init"}"#;
+        let keep_literal = r#"{"type":"result","result":"literal {\"type\":\"stream_event\"} text"}"#;
+        let payload = format!(
+            "{keep_a}\r\n{stream_a}\r\n{stream_b}\nplain line\n  {keep_literal}  \r\n"
+        );
+        for chunk in payload.as_bytes().chunks(11) {
+            retainer.push(chunk);
+        }
+        let (kept, truncated) = retainer.finish();
+        assert!(!truncated);
+        let text = String::from_utf8(kept).expect("utf8");
+        assert_eq!(text, format!("{keep_a}\r\nplain line\n  {keep_literal}  \r\n"));
+
+        let mut bounded = StdoutRetainer::new(64, true);
+        let huge = vec![b'a'; PIPE_READ_CHUNK_BYTES + 256];
+        bounded.push(&huge);
+        bounded.push(b"\n");
+        let (kept_huge, truncated_huge) = bounded.finish();
+        assert!(truncated_huge);
+        assert_eq!(kept_huge.len(), 64);
     }
 }

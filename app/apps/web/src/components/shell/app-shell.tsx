@@ -11,8 +11,8 @@ import { useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
 import { cn } from "@/lib/utils";
-import { useViewport } from "@/lib/viewport";
-import { RIGHT, SIDEBAR, useLayoutStore } from "@/stores/layout";
+import { useViewport, useWindowWidth } from "@/lib/viewport";
+import { RIGHT, resolveRightPanelLayout, SIDEBAR, useLayoutStore } from "@/stores/layout";
 import { useUiStore } from "@/stores/ui";
 import { AmbientStatusFooter, AmbientTopBar } from "./ambient-bar";
 import { CommandPalette } from "./command-palette";
@@ -57,6 +57,7 @@ function useFirstRunRedirect() {
 export function AppShell() {
   const layout = useLayoutStore();
   const viewport = useViewport();
+  const viewportWidth = useWindowWidth();
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const sessionId = useCurrentSessionId();
   // Every agent session has the panel, in a worktree or in place (#409).
@@ -70,6 +71,15 @@ export function AppShell() {
   useFirstRunRedirect();
   const inlineSidebar = !viewport.drawerNav;
   const collapsed = viewport.railNav || layout.sidebarCollapsed;
+  const rightPanelLayout = resolveRightPanelLayout({
+    viewportWidth,
+    inlineSidebar,
+    sidebarCollapsed: collapsed,
+    sidebarWidth: layout.sidebarWidth,
+    requestedRightWidth: layout.rightWidth,
+    sheetPanels: viewport.sheetPanels,
+  });
+  const useSheetPanel = rightPanelLayout.mode === "sheet";
   const panel = sessionId && (hasWorkbench || hasSideChat) ? sessionId : null;
   const remoteDisconnect = useRemoteDisconnect();
   const isDisconnected = Boolean(remoteDisconnect);
@@ -127,7 +137,7 @@ export function AppShell() {
         </div>
       </main>
 
-      {panel && viewport.sheetPanels && (
+      {panel && useSheetPanel && (
         <Sheet
           open={layout.rightSheetOpen}
           onOpenChange={(open) => layout.toggleRight(open, panel)}
@@ -153,21 +163,21 @@ export function AppShell() {
           </SheetContent>
         </Sheet>
       )}
-      {panel && !viewport.sheetPanels && layout.rightOpen && (
+      {panel && rightPanelLayout.mode === "inline" && layout.rightOpen && (
         <>
           <ResizeHandle
             label="Resize panel"
-            value={layout.rightWidth}
+            value={rightPanelLayout.width}
             direction={-1}
-            onResize={layout.setRightWidth}
-            onReset={() => layout.setRightWidth(RIGHT.default)}
+            onResize={(next) => layout.setRightWidth(Math.min(next, rightPanelLayout.maxWidth))}
+            onReset={() => layout.setRightWidth(Math.min(RIGHT.default, rightPanelLayout.maxWidth))}
           />
           <div
             inert={isDisconnected || undefined}
             aria-disabled={isDisconnected || undefined}
             className={cn("flex shrink-0", isDisconnected && "pointer-events-none opacity-60")}
           >
-            <RightPanel sessionId={panel} width={layout.rightWidth} />
+            <RightPanel sessionId={panel} width={rightPanelLayout.width} />
           </div>
         </>
       )}

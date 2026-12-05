@@ -71,6 +71,7 @@ const NORMAL_TURN_PROGRESS_LABEL: &str = "응답 생성 중…";
 const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
 pub(crate) const MAX_HANDOFF_TURNS: usize = 12;
 const MAX_HANDOFF_CHARS: usize = 8_000;
+const MAX_HANDOFF_MESSAGE_CHARS: usize = 2_000;
 const HANDOFF_HEADER: &str = "[Previous Conversation Handoff]";
 const RECENT_ACTIVITY_HEADER: &str = "[Recent Session Activity Since Last Turn]";
 /// Context token threshold at which PM and orchestrator sessions drop `--resume` and reseed with a structured handoff.
@@ -736,6 +737,24 @@ fn handoff_line(speaker: &str, text: &str, remaining: usize) -> Option<String> {
     if char_count <= available {
         return Some(format!("{label}{redacted}"));
     }
+    if available >= 3 {
+        let body_budget = available - 1;
+        let head_chars = body_budget / 2;
+        let tail_chars = body_budget - head_chars;
+        let head_end = redacted
+            .char_indices()
+            .nth(head_chars)
+            .map_or(redacted.len(), |(idx, _)| idx);
+        let tail_start = redacted
+            .char_indices()
+            .nth(char_count - tail_chars)
+            .map_or(redacted.len(), |(idx, _)| idx);
+        return Some(format!(
+            "{label}{}…{}",
+            &redacted[..head_end],
+            &redacted[tail_start..]
+        ));
+    }
     let skip = char_count - available + 1;
     let (offset, _) = redacted.char_indices().nth(skip)?;
     Some(format!("{label}…{}", &redacted[offset..]))
@@ -1051,15 +1070,42 @@ fn format_conversation_block_with_header<'a, T: Eq + Hash>(
     recent_messages: impl IntoIterator<Item = (T, &'a str, &'a str)>,
     max_turns: usize,
 ) -> Option<String> {
-    let mut remaining = MAX_HANDOFF_CHARS - header.len();
     let mut turns = HashSet::new();
-    let mut lines = Vec::new();
+    let mut candidates = Vec::new();
     for (turn_id, speaker, text) in recent_messages {
         if turns.len() == max_turns && !turns.contains(&turn_id) {
             continue;
         }
         turns.insert(turn_id);
-        let Some(line) = handoff_line(speaker, text, remaining) else {
+        candidates.push((speaker, text));
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut remaining = MAX_HANDOFF_CHARS - header.len();
+    let latest_user_idx = candidates
+        .iter()
+        .position(|(speaker, _)| speaker.eq_ignore_ascii_case("user"));
+    let mut reserved_user_line = latest_user_idx.and_then(|idx| {
+        let (speaker, text) = candidates[idx];
+        let cap = remaining.min(MAX_HANDOFF_MESSAGE_CHARS);
+        let line = handoff_line(speaker, text, cap)?;
+        remaining -= line.chars().count() + 1;
+        Some(line)
+    });
+    let mut lines = Vec::new();
+    for (idx, (speaker, text)) in candidates.into_iter().enumerate() {
+        if Some(idx) == latest_user_idx {
+            if let Some(line) = reserved_user_line.take() {
+                lines.push(line);
+            }
+            continue;
+        }
+        let cap = remaining.min(MAX_HANDOFF_MESSAGE_CHARS);
+        let Some(line) = handoff_line(speaker, text, cap) else {
+            if reserved_user_line.is_some() {
+                continue;
+            }
             break;
         };
         remaining -= line.chars().count() + 1;
@@ -1077,6 +1123,7 @@ fn format_conversation_block_with_header<'a, T: Eq + Hash>(
 pub enum SessionReseedReason {
     ContextThresholdExceeded,
     PriorTurnPoisoned,
+    AccountChanged,
 }
 
 /// Outcome of evaluating whether a session turn should keep `--resume` or reseed cleanly.
@@ -2119,6 +2166,22 @@ pub(crate) fn text_indicates_unsupported_model(text: &str) -> bool {
         || lower.contains("does not exist or you do not have access")
 }
 
+pub(crate) fn text_indicates_context_full(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("prompt is too long")
+        || lower.contains("blocking_limit")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("context length exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("exceeds the context window")
+        || lower.contains("exceeded the context window")
+        || lower.contains("context window exceeded")
+        || lower.contains("context window limit")
+        || lower.contains("input is too long")
+        || lower.contains("prompt is too large")
+        || lower.contains("too many tokens")
+}
+
 fn provider_display_label(provider: &str) -> &str {
     if let Ok(official) = SupportedProvider::from_id(provider) {
         return official.descriptor().display_name;
@@ -2162,6 +2225,13 @@ pub(crate) fn format_unsupported_model_message(provider: &str, human_reason: &st
     let label = provider_display_label(provider);
     format!(
         "{label}에서 선택한 모델이 지원되지 않습니다: {human_reason}\n하단 모델 선택이나 봇 설정에서 기본값 또는 지원 모델로 변경한 뒤 다시 시도해주세요."
+    )
+}
+
+pub(crate) fn format_context_full_message(provider: &str, human_reason: &str) -> String {
+    let label = provider_display_label(provider);
+    format!(
+        "{label} 컨텍스트 한도에 도달했습니다: {human_reason}\n이전 대화 연결을 초기화했으므로 다음 턴에서 요약된 문맥으로 이어서 진행됩니다."
     )
 }
 
@@ -2291,6 +2361,29 @@ fn classify_error_from_parts(
         };
     }
 
+    let is_context_full = tags.iter().any(|t| {
+        t == "context_full"
+            || t == "context_length_exceeded"
+            || t == "blocking_limit"
+            || t.contains("context_length")
+            || t.contains("prompt_too_long")
+    }) || raw_hint.is_some_and(text_indicates_context_full)
+        || human_reason
+            .as_deref()
+            .is_some_and(text_indicates_context_full);
+
+    if is_context_full {
+        let reason = human_reason
+            .unwrap_or_else(|| "프롬프트 길이가 모델 컨텍스트 한도를 초과했습니다".to_string());
+        let msg = format_context_full_message(provider, &reason);
+        return CliTurnError {
+            code: "context_full",
+            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+            resets_at: None,
+            usage: None,
+        };
+    }
+
     let label = provider_display_label(provider);
     let reason = human_reason.unwrap_or_else(|| format!("{label} CLI 실행 중 오류가 발생했습니다"));
     CliTurnError {
@@ -2399,6 +2492,47 @@ pub(crate) fn classify_cli_turn_error(
     )
 }
 
+const QUEUE_DRAIN_RETRY_BACKOFFS: &[Duration] = &[
+    Duration::from_millis(50),
+    Duration::from_millis(150),
+    Duration::from_millis(400),
+    Duration::from_millis(1_000),
+];
+
+fn is_retryable_queue_drain_db_error(err: &DbError) -> bool {
+    matches!(err, DbError::Sqlite(_) | DbError::Io(_))
+}
+
+/// Retries a queue-drain DB lookup with bounded backoff on transient SQLite/IO errors, logging each failure and returning immediately on non-retryable errors.
+pub async fn retry_queue_drain_db<T, F, Fut>(
+    session_id: &str,
+    op: &str,
+    backoffs: &[Duration],
+    mut fetch: F,
+) -> Result<T, DbError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, DbError>>,
+{
+    let total_attempts = backoffs.len() + 1;
+    for attempt in 0..total_attempts {
+        match fetch().await {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                eprintln!(
+                    "queue drain {op} failed for session {session_id} (attempt {}/{total_attempts}): {err}",
+                    attempt + 1
+                );
+                if !is_retryable_queue_drain_db_error(&err) || attempt == backoffs.len() {
+                    return Err(err);
+                }
+                tokio::time::sleep(backoffs[attempt]).await;
+            }
+        }
+    }
+    Err(DbError::Poisoned)
+}
+
 async fn drain_next_queued_turn(
     db: &Arc<DeskDb>,
     state: &Arc<Batch3State>,
@@ -2406,27 +2540,50 @@ async fn drain_next_queued_turn(
     data_dir: &Path,
     session_id: &str,
 ) {
-    let sid_q = session_id.to_string();
-    let data_dir_q = data_dir.to_path_buf();
-    let Ok(Some((thread_id, turn_id, prompt, attachments))) = run_db(db, move |d| {
-        let Some((thread_id, turn_id, prompt, raw_attachments)) =
-            d.next_queued_session_turn_with_attachments(&sid_q)?
-        else {
-            return Ok(None);
-        };
-        let attachments = crate::chat_attachments::rehydrate_saved_attachments(
-            &raw_attachments,
-            &data_dir_q,
-            Some(d),
-        );
-        Ok(Some((thread_id, turn_id, prompt, attachments)))
-    })
+    let next_queued = match retry_queue_drain_db(
+        session_id,
+        "next_queued_session_turn",
+        QUEUE_DRAIN_RETRY_BACKOFFS,
+        || {
+            let db_c = Arc::clone(db);
+            let sid_q = session_id.to_string();
+            let data_dir_q = data_dir.to_path_buf();
+            async move {
+                run_db(&db_c, move |d| {
+                    let Some((thread_id, turn_id, prompt, raw_attachments)) =
+                        d.next_queued_session_turn_with_attachments(&sid_q)?
+                    else {
+                        return Ok(None);
+                    };
+                    let attachments = crate::chat_attachments::rehydrate_saved_attachments(
+                        &raw_attachments,
+                        &data_dir_q,
+                        Some(d),
+                    );
+                    Ok(Some((thread_id, turn_id, prompt, attachments)))
+                })
+                .await
+            }
+        },
+    )
+    .await
+    {
+        Ok(Some(item)) => item,
+        Ok(None) | Err(_) => return,
+    };
+    let (thread_id, turn_id, prompt, attachments) = next_queued;
+    let Ok(session) = retry_queue_drain_db(
+        session_id,
+        "get_session",
+        QUEUE_DRAIN_RETRY_BACKOFFS,
+        || {
+            let db_c = Arc::clone(db);
+            let sid_s = session_id.to_string();
+            async move { run_db(&db_c, move |d| d.get_session(&sid_s)).await }
+        },
+    )
     .await
     else {
-        return;
-    };
-    let sid_s = session_id.to_string();
-    let Ok(session) = run_db(db, move |d| d.get_session(&sid_s)).await else {
         return;
     };
     spawn_session_turn(SpawnTurnParams {
@@ -2758,30 +2915,56 @@ fn is_unsafe_unscoped_session_cwd(raw: &str) -> bool {
         .is_some_and(|home| Path::new(trimmed) == home.as_path())
 }
 
+fn normalize_session_path_str(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() && !raw.trim().is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn normalized_session_path_eq(a: &str, b: &str) -> bool {
+    let na = normalize_session_path_str(a);
+    let nb = normalize_session_path_str(b);
+    !na.is_empty() && na == nb
+}
+
 pub(crate) async fn resolve_effective_session_cwd(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
 ) -> Result<String, (&'static str, String)> {
-    let has_worktree = session
+    let raw_worktree = session
         .worktree_path
         .as_deref()
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
+        .filter(|s| !s.is_empty());
+    if let Some(wt) = raw_worktree
+        && session.worktree_removed_at.is_none()
+    {
+        if Path::new(wt).is_dir() {
+            return Ok(wt.to_string());
+        }
+        return Err((
+            "worktree_missing",
+            format!("Session worktree directory is missing: {wt}"),
+        ));
+    }
     let has_project = session
         .project_id
         .as_deref()
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
-    if has_worktree
-        || (has_project && !is_placeholder_session_cwd(&session.cwd))
-        || (!has_project && !is_unsafe_unscoped_session_cwd(&session.cwd))
+    let cwd_points_to_removed_worktree = session.worktree_removed_at.is_some()
+        && raw_worktree.is_some_and(|wt| {
+            normalized_session_path_eq(&session.cwd, wt) || !Path::new(session.cwd.trim()).is_dir()
+        });
+    if !cwd_points_to_removed_worktree
+        && ((has_project && !is_placeholder_session_cwd(&session.cwd))
+            || (!has_project && !is_unsafe_unscoped_session_cwd(&session.cwd)))
     {
-        return Ok(resolve_session_cwd_from_project(
-            session.worktree_path.as_deref(),
-            &session.cwd,
-            None,
-        ));
+        return Ok(resolve_session_cwd_from_project(None, &session.cwd, None));
     }
     let Some(pid) = session
         .project_id
@@ -2818,8 +3001,8 @@ pub(crate) async fn resolve_effective_session_cwd(
         ));
     }
     Ok(resolve_session_cwd_from_project(
-        session.worktree_path.as_deref(),
-        &session.cwd,
+        None,
+        "",
         Some(&project.path),
     ))
 }
@@ -3754,6 +3937,7 @@ async fn resolve_session_resume_decision(
     db: &Arc<DeskDb>,
     session: &SessionRecord,
     turn_id: &str,
+    resolved_account_id: Option<&str>,
 ) -> Result<(SessionResumeDecision, Option<i64>), DbError> {
     let sid = session.id.clone();
     let tid = turn_id.to_string();
@@ -3761,6 +3945,15 @@ async fn resolve_session_resume_decision(
     let provider = session.provider.clone();
     let model = session.model.clone();
     let incoming_token = session.resume_token.clone();
+    let is_floating_account = session
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    let resolved_norm = resolved_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     run_db(db, move |d| {
         let latest_usage = d.latest_session_usage_metrics(&sid, Some(&tid))?;
         let prev_last_context_tokens = latest_usage
@@ -3771,7 +3964,7 @@ async fn resolve_session_resume_decision(
         let prior_ref = prior_outcome
             .as_ref()
             .map(|(status, err_code)| (status.as_str(), err_code.as_deref()));
-        let decision = evaluate_session_resume_policy(
+        let mut decision = evaluate_session_resume_policy(
             &role,
             &provider,
             model.as_deref(),
@@ -3779,6 +3972,17 @@ async fn resolve_session_resume_decision(
             latest_usage.as_ref(),
             prior_ref,
         );
+        if is_floating_account
+            && let Some(ref token) = decision.effective_resume_token
+            && let Some(issuer_account) = d.get_session_resume_account_id(&sid, token)?
+            && issuer_account != resolved_norm
+        {
+            decision = SessionResumeDecision {
+                effective_resume_token: None,
+                reseed_reason: Some(SessionReseedReason::AccountChanged),
+                use_structured_handoff: true,
+            };
+        }
         Ok((decision, prev_last_context_tokens))
     })
     .await
@@ -5124,8 +5328,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 }
             };
 
-        let (resume_decision, prev_last_context_tokens) =
-            match resolve_session_resume_decision(&db, &session, &turn_id).await {
+        let (resume_decision, prev_last_context_tokens) = match resolve_session_resume_decision(
+            &db,
+            &session,
+            &turn_id,
+            resolved_account_id.as_deref(),
+        )
+        .await
+        {
                 Ok(pair) => pair,
                 Err(err) => {
                     let session_lock = state.session_lock(&session.id);
@@ -5828,13 +6038,24 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         let tok_owned = tok.to_string();
                         let exp_provider = session.provider.clone();
                         let exp_account = session.account_id.clone();
+                        let resolved_acct = resolved_account_id.clone();
                         let _ = run_db(&db, move |d| {
                             d.set_session_resume_token_if_identity_matches(
                                 &sid_tok,
                                 &tok_owned,
                                 &exp_provider,
                                 exp_account.as_deref(),
-                            )
+                            )?;
+                            if d.get_session(&sid_tok)?.resume_token.as_deref()
+                                == Some(tok_owned.as_str())
+                            {
+                                d.set_session_resume_account_id(
+                                    &sid_tok,
+                                    &tok_owned,
+                                    resolved_acct.as_deref(),
+                                )?;
+                            }
+                            Ok(())
                         })
                         .await;
                     }
@@ -5865,13 +6086,24 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     .await;
                     if committed && let Some(tok) = anchor_token {
                         let sid_anchor = session.id.clone();
+                        let resolved_acct = resolved_account_id.clone();
                         let _ = run_db(&db, move |d| {
                             d.set_session_resume_anchor(
                                 &sid_anchor,
                                 &tok,
                                 &anchor_seen_turn_ids,
                                 anchor_floor_position,
-                            )
+                            )?;
+                            if d.get_session(&sid_anchor)?.resume_token.as_deref()
+                                == Some(tok.as_str())
+                            {
+                                d.set_session_resume_account_id(
+                                    &sid_anchor,
+                                    &tok,
+                                    resolved_acct.as_deref(),
+                                )?;
+                            }
+                            Ok(())
                         })
                         .await;
                     }
@@ -6064,8 +6296,9 @@ mod tests {
                 "text": "answer {\"token\":\"synthetic-assistant-secret\"}"}}),
         ];
         let handoff = build_conversation_handoff_context(&items, &[], "current").unwrap();
-        assert_eq!(handoff.chars().count(), 8_000);
-        assert!(handoff.contains("\nUser: …가"));
+        assert!(handoff.chars().count() <= super::MAX_HANDOFF_CHARS);
+        assert!(handoff.contains("\nUser: old "));
+        assert!(handoff.contains('…'));
         assert!(handoff.contains("recent"));
         assert!(!handoff.contains('\0'));
         assert!(handoff.contains("\nAssistant: answer"));
@@ -6243,7 +6476,14 @@ mod tests {
         assert_eq!(
             claude_default.args,
             with_slice(
-                &["-p", "hello", "--output-format", "stream-json", "--verbose"],
+                &[
+                    "-p",
+                    "hello",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--include-partial-messages",
+                ],
                 CLAUDE_SESSION_ISOLATION_ARGS,
                 &["--effort", "high"],
             )
@@ -6458,7 +6698,8 @@ mod tests {
                     "너 pm역할하는거지?",
                     "--output-format",
                     "stream-json",
-                    "--verbose"
+                    "--verbose",
+                    "--include-partial-messages"
                 ],
                 CLAUDE_SESSION_ISOLATION_ARGS,
                 &["--append-system-prompt", rp.as_str()],
@@ -6485,7 +6726,8 @@ mod tests {
                     "후속 질문",
                     "--output-format",
                     "stream-json",
-                    "--verbose"
+                    "--verbose",
+                    "--include-partial-messages"
                 ],
                 CLAUDE_SESSION_ISOLATION_ARGS,
                 &[
@@ -6660,6 +6902,7 @@ mod tests {
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--include-partial-messages",
                 "--strict-mcp-config",
                 "--disable-slash-commands",
                 "--no-chrome",
@@ -6772,7 +7015,8 @@ mod tests {
                     "run review",
                     "--output-format",
                     "stream-json",
-                    "--verbose"
+                    "--verbose",
+                    "--include-partial-messages"
                 ],
                 CLAUDE_SESSION_ISOLATION_ARGS,
                 &["--model", "opus", "--effort", "high"],

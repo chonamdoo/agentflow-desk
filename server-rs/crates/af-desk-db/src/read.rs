@@ -10,12 +10,13 @@ use serde_json::{Value, json};
 use crate::migrate::{DbError, DeskDb};
 use crate::models::{
     ActivitySummary, ArchivedSessionsPage, ArtifactRecord, AutomationRecord, AutomationRunRecord,
-    EventRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution, ProjectRecord,
-    QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse, ResumableSessionItem,
-    RunnerRecord, SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord,
-    TokenCountsSummary, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord, UsageBucket,
-    UsageBudgetsResponse, UsageProjectSummary, UsageReportResponse, UsageSessionSummary,
-    UsageSettingsResponse,
+    AutomationSpendRecord, EventRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
+    ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
+    ResumableSessionItem, RunnerRecord, SessionRecord, SessionSnapshotResponse, ThreadItemsPage,
+    ThreadRecord, TokenCountsSummary, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
+    UsageAutomationsSummary, UsageAveragesSummary, UsageBucket, UsageBudgetsResponse,
+    UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSeriesRecord,
+    UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
 };
 use crate::settings::{normalize_provider_id, read_usage_settings_json};
 
@@ -1350,35 +1351,50 @@ impl DeskDb {
         project_id: Option<&str>,
         tz_offset_minutes: i32,
     ) -> Result<UsageReportResponse, DbError> {
+        self.usage_report_with_filters(
+            from,
+            to,
+            tz_offset_minutes,
+            UsageReportFilters {
+                project_id,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn usage_report_with_filters(
+        &self,
+        from: &str,
+        to: &str,
+        tz_offset_minutes: i32,
+        filters: UsageReportFilters<'_>,
+    ) -> Result<UsageReportResponse, DbError> {
         let range = resolve_usage_date_range(from, to, tz_offset_minutes)?;
+        let (from_date, to_date) = resolve_report_calendar_bounds(from, to, &range);
+        let days = enumerate_report_days(from_date, to_date);
+        let day_index: HashMap<String, usize> = days
+            .iter()
+            .enumerate()
+            .map(|(idx, day)| (day.clone(), idx))
+            .collect();
+        let timezone = resolve_usage_timezone(self.data_dir(), tz_offset_minutes);
+        let overrides = load_price_overrides(self.data_dir());
+        let effective_filters = UsageReportFilters {
+            project_id: filters.project_id.map(str::trim).filter(|s| !s.is_empty()),
+            provider: filters.provider.map(str::trim).filter(|s| !s.is_empty()),
+            model: filters.model.map(str::trim).filter(|s| !s.is_empty()),
+            role: parse_usage_role_filter(filters.role),
+            source: parse_usage_source_filter(filters.source),
+        };
+
         self.with_conn(|conn| {
-            let (where_sql, args) = build_usage_where(&range, project_id);
-            let sql = format!(
-                "SELECT provider, model, project_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens
-                 FROM usage_ledger{where_sql} ORDER BY ts ASC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(args), |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i64>(7)?,
-                    r.get::<_, Option<f64>>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, i64>(11)?,
-                ))
-            })?;
+            let rows = load_ledger_report_rows(conn, &range, &effective_filters)?;
 
             let mut project_names = HashMap::new();
             {
                 let mut pstmt = conn.prepare("SELECT id, name FROM projects")?;
-                let prows = pstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let prows =
+                    pstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
                 for pr in prows {
                     let (id, name) = pr?;
                     project_names.insert(id, name);
@@ -1388,86 +1404,363 @@ impl DeskDb {
                 .entry("unassigned".to_string())
                 .or_insert_with(|| "홈 · 봇".to_string());
 
-            let overrides = load_price_overrides(self.data_dir());
+            let ProviderAccountMetadata {
+                mut billing,
+                ..
+            } = load_provider_account_metadata(conn)?;
+
             let mut totals = empty_totals();
-            let mut day_map: BTreeMap<String, TokenCountsSummary> = BTreeMap::new();
-            let mut provider_map: BTreeMap<String, TokenCountsSummary> = BTreeMap::new();
-            let mut model_map: BTreeMap<String, TokenCountsSummary> = BTreeMap::new();
-            let mut project_map: BTreeMap<String, TokenCountsSummary> = BTreeMap::new();
+            let mut total_sessions: HashSet<String> = HashSet::new();
+            let mut day_map: BTreeMap<String, (TokenCountsSummary, HashSet<String>)> =
+                BTreeMap::new();
+            let mut provider_map: BTreeMap<String, (TokenCountsSummary, HashSet<String>)> =
+                BTreeMap::new();
+            let mut model_map: BTreeMap<String, (TokenCountsSummary, HashSet<String>)> =
+                BTreeMap::new();
+            let mut project_map: BTreeMap<String, (TokenCountsSummary, HashSet<String>)> =
+                BTreeMap::new();
+
+            let day_len = days.len();
+            let mut series_provider: HashMap<String, SeriesAccumulator> = HashMap::new();
+            let mut series_model: HashMap<String, SeriesAccumulator> = HashMap::new();
+            let mut series_project: HashMap<String, SeriesAccumulator> = HashMap::new();
+            let mut series_role: HashMap<String, SeriesAccumulator> = HashMap::new();
+            let mut series_source: HashMap<String, SeriesAccumulator> = HashMap::new();
+
+            let mut session_acc: HashMap<String, SessionRowAccumulator> = HashMap::new();
+            let mut manual_cost_usd = 0.0f64;
+            let mut automation_cost_usd = 0.0f64;
+            let mut factory_cost_usd = 0.0f64;
+            let mut automation_acc: HashMap<String, (f64, HashSet<String>)> = HashMap::new();
 
             for row in rows {
-                let (provider, model, pid, inp, outp, cr, cw, reas, cost, ts, cw5m, cw1h) = row?;
-                let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
+                let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
                     continue;
                 };
                 if !range.contains(dt_utc) {
                     continue;
                 }
-                let inp = uncached_ledger_input(&provider, inp, cw);
+                let norm_provider = normalize_usage_provider_id(&row.provider);
+                let norm_role = normalize_usage_role(&row.role);
+                let norm_source =
+                    normalize_usage_source(&row.source, row.automation_id.as_deref());
+                if !row_matches_filters(
+                    &row,
+                    &norm_provider,
+                    norm_role,
+                    norm_source,
+                    &effective_filters,
+                ) {
+                    continue;
+                }
+                let inp = uncached_ledger_input(&row.provider, row.input_tokens, row.cache_write_tokens);
                 let day = dt_utc
                     .with_timezone(&range.offset)
                     .format("%Y-%m-%d")
                     .to_string();
-                let cost_val = resolve_turn_cost_usd(
+                let (cost_val, cost_source) = resolve_turn_cost_details(
                     &TurnCostInput {
-                        provider: &provider,
-                        model: &model,
+                        provider: &row.provider,
+                        model: &row.model,
                         input_tokens: inp,
-                        output_tokens: outp,
-                        cache_read_tokens: cr,
-                        cache_write_tokens: cw,
-                        cache_write_5m_tokens: cw5m,
-                        cache_write_1h_tokens: cw1h,
-                        reasoning_tokens: reas,
-                        reported_cost_usd: cost,
+                        output_tokens: row.output_tokens,
+                        cache_read_tokens: row.cache_read_tokens,
+                        cache_write_tokens: row.cache_write_tokens,
+                        cache_write_5m_tokens: row.cache_write_5m_tokens,
+                        cache_write_1h_tokens: row.cache_write_1h_tokens,
+                        reasoning_tokens: row.reasoning_tokens,
+                        reported_cost_usd: row.reported_cost_usd,
                     },
                     &overrides,
                 );
                 let sample = UsageSample {
-                    provider: &provider,
+                    provider: &row.provider,
                     inp,
-                    outp,
-                    cr,
-                    cw,
-                    reas,
+                    outp: row.output_tokens,
+                    cr: row.cache_read_tokens,
+                    cw: row.cache_write_tokens,
+                    reas: row.reasoning_tokens,
                     cost: cost_val,
+                    cost_source,
                 };
+                let row_tokens = sample_total_tokens(&sample);
+                let est_cost = if cost_source == "estimated" {
+                    cost_val
+                } else {
+                    0.0
+                };
+                let d_idx = day_index.get(&day).copied();
+
                 add_usage(&mut totals, &sample);
-                add_usage(day_map.entry(day).or_insert_with(empty_totals), &sample);
-                add_usage(model_map.entry(model).or_insert_with(empty_totals), &sample);
-                let proj_key = pid
+                total_sessions.insert(row.session_id.clone());
+
+                add_bucket_usage(
+                    day_map
+                        .entry(day)
+                        .or_insert_with(|| (empty_totals(), HashSet::new())),
+                    &sample,
+                    &row.session_id,
+                );
+                add_bucket_usage(
+                    model_map
+                        .entry(row.model.clone())
+                        .or_insert_with(|| (empty_totals(), HashSet::new())),
+                    &sample,
+                    &row.session_id,
+                );
+                let clean_pid = row
+                    .project_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("unassigned")
-                    .to_string();
-                add_usage(
-                    project_map.entry(proj_key).or_insert_with(empty_totals),
+                    .map(ToString::to_string);
+                let proj_key = clean_pid
+                    .clone()
+                    .unwrap_or_else(|| "unassigned".to_string());
+                add_bucket_usage(
+                    project_map
+                        .entry(proj_key.clone())
+                        .or_insert_with(|| (empty_totals(), HashSet::new())),
                     &sample,
+                    &row.session_id,
                 );
-                add_usage(
-                    provider_map.entry(provider.clone()).or_insert_with(empty_totals),
+                add_bucket_usage(
+                    provider_map
+                        .entry(row.provider.clone())
+                        .or_insert_with(|| (empty_totals(), HashSet::new())),
                     &sample,
+                    &row.session_id,
                 );
+
+                billing
+                    .entry(norm_provider.clone())
+                    .or_insert_with(|| "unknown".to_string());
+
+                let series_input = SeriesSampleInput {
+                    cost_usd: cost_val,
+                    estimated_cost_usd: est_cost,
+                    tokens: row_tokens,
+                    session_id: &row.session_id,
+                    day_idx: d_idx,
+                    day_len,
+                };
+                record_series_sample(
+                    &mut series_provider,
+                    &norm_provider,
+                    usage_provider_label(&norm_provider),
+                    &series_input,
+                );
+                record_series_sample(&mut series_model, &row.model, &row.model, &series_input);
+                let proj_label = project_names
+                    .get(&proj_key)
+                    .map(String::as_str)
+                    .unwrap_or(&proj_key);
+                record_series_sample(&mut series_project, &proj_key, proj_label, &series_input);
+                record_series_sample(
+                    &mut series_role,
+                    norm_role,
+                    usage_role_label(norm_role),
+                    &series_input,
+                );
+                record_series_sample(
+                    &mut series_source,
+                    norm_source,
+                    usage_source_label(norm_source),
+                    &series_input,
+                );
+
+                match norm_source {
+                    "automation" => {
+                        automation_cost_usd += cost_val;
+                        if let Some(aid) = row
+                            .automation_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let entry = automation_acc
+                                .entry(aid.to_string())
+                                .or_insert_with(|| (0.0, HashSet::new()));
+                            entry.0 += cost_val;
+                            entry.1.insert(row.session_id.clone());
+                        }
+                    }
+                    "factory" => factory_cost_usd += cost_val,
+                    _ => manual_cost_usd += cost_val,
+                }
+
+                let sess = session_acc
+                    .entry(row.session_id.clone())
+                    .or_insert_with(|| SessionRowAccumulator {
+                        project_id: clean_pid.clone(),
+                        provider: norm_provider.clone(),
+                        model: row.model.clone(),
+                        role: norm_role.to_string(),
+                        source: norm_source.to_string(),
+                        cost_usd: 0.0,
+                        has_estimated: false,
+                        has_reported: false,
+                        tokens: 0,
+                        turns: 0,
+                        last_at: dt_utc,
+                    });
+                sess.cost_usd += cost_val;
+                if cost_source == "estimated" {
+                    sess.has_estimated = true;
+                } else if cost_source == "reported" {
+                    sess.has_reported = true;
+                }
+                sess.tokens += row_tokens;
+                sess.turns += 1;
+                if dt_utc >= sess.last_at {
+                    sess.last_at = dt_utc;
+                    sess.model = row.model.clone();
+                    sess.provider = norm_provider;
+                }
             }
-            round_summary_cost(&mut totals);
-            for bucket_totals in day_map
-                .values_mut()
-                .chain(provider_map.values_mut())
-                .chain(model_map.values_mut())
-                .chain(project_map.values_mut())
-            {
-                round_summary_cost(bucket_totals);
-            }
+
+            finalize_summary(&mut totals, total_sessions.len());
+            let by_day = map_session_buckets(day_map, None);
+            let by_provider = map_session_buckets(provider_map, None);
+            let by_model = map_session_buckets(model_map, None);
+            let by_project = map_session_buckets(project_map, Some(&project_names));
+
+            let previous_totals = compute_previous_totals(
+                conn,
+                from_date,
+                to_date,
+                tz_offset_minutes,
+                &effective_filters,
+                &overrides,
+            )?;
+
+            let mut series = BTreeMap::new();
+            series.insert("provider".to_string(), finalize_series(series_provider));
+            series.insert("model".to_string(), finalize_series(series_model));
+            series.insert("project".to_string(), finalize_series(series_project));
+            series.insert("role".to_string(), finalize_series(series_role));
+            series.insert("source".to_string(), finalize_series(series_source));
+
+            let session_meta = load_session_report_metadata(conn)?;
+            let mut merged_prs = 0i64;
+            let mut merged_pr_cost_usd = 0.0f64;
+            let mut top_sessions: Vec<UsageSessionRowRecord> = session_acc
+                .into_iter()
+                .map(|(session_id, acc)| {
+                    let meta = session_meta.get(&session_id);
+                    let title = meta
+                        .and_then(|m| m.title.clone())
+                        .unwrap_or_else(|| session_id.clone());
+                    let pr = meta.and_then(|m| m.pr.clone());
+                    if pr
+                        .as_ref()
+                        .and_then(|v| v.get("state"))
+                        .and_then(Value::as_str)
+                        == Some("merged")
+                    {
+                        merged_prs += 1;
+                        merged_pr_cost_usd += acc.cost_usd;
+                    }
+                    let project_name = acc
+                        .project_id
+                        .as_deref()
+                        .and_then(|pid| project_names.get(pid).cloned());
+                    UsageSessionRowRecord {
+                        session_id,
+                        title,
+                        project_id: acc.project_id,
+                        project_name,
+                        provider: acc.provider,
+                        model: acc.model,
+                        role: acc.role,
+                        source: acc.source,
+                        cost_usd: round_usd(acc.cost_usd),
+                        estimated: acc.has_estimated && !acc.has_reported,
+                        tokens: acc.tokens.max(0),
+                        turns: acc.turns.max(0),
+                        last_at: acc
+                            .last_at
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        pr,
+                    }
+                })
+                .collect();
+            top_sessions.sort_by(|a, b| {
+                b.cost_usd
+                    .total_cmp(&a.cost_usd)
+                    .then_with(|| a.session_id.cmp(&b.session_id))
+            });
+            top_sessions.truncate(20);
+
+            let automation_names = load_automation_names(conn)?;
+            let mut by_automation: Vec<AutomationSpendRecord> = automation_acc
+                .into_iter()
+                .map(|(automation_id, (cost_usd, sessions))| {
+                    let name = automation_names
+                        .get(&automation_id)
+                        .cloned()
+                        .unwrap_or_else(|| automation_id.clone());
+                    AutomationSpendRecord {
+                        automation_id,
+                        name,
+                        cost_usd: round_usd(cost_usd),
+                        sessions: sessions.len() as i64,
+                    }
+                })
+                .collect();
+            by_automation.sort_by(|a, b| {
+                b.cost_usd
+                    .total_cmp(&a.cost_usd)
+                    .then_with(|| a.automation_id.cmp(&b.automation_id))
+            });
+
+            let per_session_usd = if totals.sessions > 0 {
+                Some(round_usd(totals.cost_usd / totals.sessions as f64))
+            } else {
+                None
+            };
+            let per_merged_pr_usd = if merged_prs > 0 {
+                Some(round_usd(merged_pr_cost_usd / merged_prs as f64))
+            } else {
+                None
+            };
+
+            let query = UsageQueryEcho {
+                from: from_date.format("%Y-%m-%d").to_string(),
+                to: to_date.format("%Y-%m-%d").to_string(),
+                project_id: effective_filters.project_id.map(ToString::to_string),
+                provider: effective_filters.provider.map(normalize_usage_provider_id),
+                model: effective_filters.model.map(ToString::to_string),
+                role: effective_filters.role.map(ToString::to_string),
+                source: effective_filters.source.map(ToString::to_string),
+            };
 
             Ok(UsageReportResponse {
                 from: from.to_string(),
                 to: to.to_string(),
+                query,
+                timezone,
+                days,
                 totals,
-                by_day: map_to_buckets(day_map, None),
-                by_provider: map_to_buckets(provider_map, None),
-                by_model: map_to_buckets(model_map, None),
-                by_project: map_to_buckets(project_map, Some(&project_names)),
+                previous_totals,
+                series,
+                top_sessions,
+                automations: UsageAutomationsSummary {
+                    manual_cost_usd: round_usd(manual_cost_usd),
+                    automation_cost_usd: round_usd(automation_cost_usd),
+                    factory_cost_usd: round_usd(factory_cost_usd),
+                    by_automation,
+                },
+                averages: UsageAveragesSummary {
+                    per_session_usd,
+                    per_merged_pr_usd,
+                    merged_prs,
+                },
+                billing,
+                by_day,
+                by_provider,
+                by_model,
+                by_project,
             })
         })
     }
@@ -1671,7 +1964,7 @@ impl DeskDb {
                     latest_turn_context_tokens = Some(last_ctx as u64);
                 }
                 let inp = uncached_ledger_input(&provider, inp, cw);
-                let cost_val = resolve_turn_cost_usd(
+                let (cost_val, cost_source) = resolve_turn_cost_details(
                     &TurnCostInput {
                         provider: &provider,
                         model: &model,
@@ -1696,11 +1989,12 @@ impl DeskDb {
                         cw,
                         reas,
                         cost: cost_val,
+                        cost_source,
                     },
                 );
             }
-            round_summary_cost(&mut totals);
             let turns = totals.turns;
+            finalize_summary(&mut totals, usize::from(turns > 0));
             Ok(UsageSessionSummary {
                 session_id: session_id.to_string(),
                 totals,
@@ -1714,28 +2008,30 @@ impl DeskDb {
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
             let mut totals = empty_totals();
+            let mut sessions = HashSet::new();
             let mut stmt = conn.prepare(
-                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, cache_write_5m_tokens, cache_write_1h_tokens
+                "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, cache_write_5m_tokens, cache_write_1h_tokens
                  FROM usage_ledger WHERE project_id = ?1",
             )?;
             let rows = stmt.query_map([project_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
                     r.get::<_, i64>(5)?,
                     r.get::<_, i64>(6)?,
-                    r.get::<_, Option<f64>>(7)?,
-                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<f64>>(8)?,
                     r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
                 ))
             })?;
             for row in rows {
-                let (provider, model, inp, outp, cr, cw, reas, cost, cw5m, cw1h) = row?;
+                let (sid, provider, model, inp, outp, cr, cw, reas, cost, cw5m, cw1h) = row?;
                 let inp = uncached_ledger_input(&provider, inp, cw);
-                let cost_val = resolve_turn_cost_usd(
+                let (cost_val, cost_source) = resolve_turn_cost_details(
                     &TurnCostInput {
                         provider: &provider,
                         model: &model,
@@ -1760,10 +2056,12 @@ impl DeskDb {
                         cw,
                         reas,
                         cost: cost_val,
+                        cost_source,
                     },
                 );
+                sessions.insert(sid);
             }
-            round_summary_cost(&mut totals);
+            finalize_summary(&mut totals, sessions.len());
             let turns = totals.turns;
             Ok(UsageProjectSummary {
                 project_id: project_id.to_string(),
@@ -1775,38 +2073,80 @@ impl DeskDb {
 
     pub fn usage_limits(&self) -> Result<RateLimitsResponse, DbError> {
         let now_ms = Utc::now().timestamp_millis();
+        let warn_percent = self
+            .data_dir()
+            .map(read_usage_settings_json)
+            .and_then(|v| v.get("rateLimitWarnPercent").and_then(Value::as_i64))
+            .filter(|&p| (1..=100).contains(&p))
+            .unwrap_or(85);
         self.with_conn(|conn| {
+            let ProviderAccountMetadata {
+                labels: account_labels,
+                mut billing,
+            } = load_provider_account_metadata(conn)?;
             let mut stmt = conn.prepare(
                 "SELECT account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id
                  FROM rate_limit_windows ORDER BY observed_at DESC",
             )?;
             let rows = stmt.query_map([], |r| {
+                let account_id: String = r.get(0)?;
+                let provider: String = r.get(1)?;
+                let window_id: String = r.get(2)?;
+                let status: String = r.get(3)?;
+                let used_percent: Option<f64> = r.get(4)?;
+                let used_percent_at: Option<String> = r.get(5)?;
+                let resets_at: Option<String> = r.get(6)?;
+                let observed_at: String = r.get(7)?;
+                let session_id: Option<String> = r.get(8)?;
                 Ok(RateLimitWindowRecord {
-                    account_id: r.get(0)?,
-                    provider: r.get(1)?,
-                    window_id: r.get(2)?,
-                    status: r.get(3)?,
-                    used_percent: r.get(4)?,
-                    used_percent_at: r.get(5)?,
-                    resets_at: r.get(6)?,
-                    observed_at: r.get(7)?,
-                    session_id: r.get(8)?,
+                    account_label: None,
+                    label: rate_limit_window_label(&window_id),
+                    account_id,
+                    provider,
+                    window_id,
+                    status,
+                    used_percent,
+                    used_percent_at,
+                    resets_at,
+                    observed_at,
+                    stale: false,
+                    session_id,
                 })
             })?;
             let mut windows = Vec::new();
             for row in rows {
                 let mut record = row?;
-                if record
+                let norm_provider = normalize_usage_provider_id(&record.provider);
+                record.provider = norm_provider.clone();
+                record.used_percent = record
+                    .used_percent
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 100.0));
+                record.account_label = account_labels.get(&record.account_id).cloned();
+                let reset_passed = record
                     .resets_at
                     .as_deref()
                     .and_then(parse_ledger_ts_utc)
-                    .is_some_and(|dt| dt.timestamp_millis() <= now_ms)
-                {
+                    .is_some_and(|dt| dt.timestamp_millis() <= now_ms);
+                if reset_passed {
                     record.status = "expired".to_string();
                 }
+                let observed_stale = record.resets_at.is_none()
+                    && parse_ledger_ts_utc(&record.observed_at)
+                        .is_some_and(|dt| now_ms - dt.timestamp_millis() > 86_400_000);
+                record.stale = reset_passed
+                    || matches!(record.status.as_str(), "stale" | "expired")
+                    || observed_stale;
+                billing
+                    .entry(norm_provider)
+                    .or_insert_with(|| "unknown".to_string());
                 windows.push(record);
             }
-            Ok(RateLimitsResponse { windows })
+            Ok(RateLimitsResponse {
+                windows,
+                warn_percent,
+                billing,
+            })
         })
     }
 
@@ -2109,6 +2449,73 @@ fn build_search_snippet(text: &str, query: &str, max_chars: usize) -> String {
     crate::validation::build_utf8_safe_snippet(text, query, max_chars)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct UsageReportFilters<'a> {
+    pub project_id: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub role: Option<&'a str>,
+    pub source: Option<&'a str>,
+}
+
+struct LedgerReportRow {
+    session_id: String,
+    provider: String,
+    model: String,
+    project_id: Option<String>,
+    role: String,
+    source: String,
+    automation_id: Option<String>,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    reasoning_tokens: i64,
+    reported_cost_usd: Option<f64>,
+    ts: String,
+    cache_write_5m_tokens: i64,
+    cache_write_1h_tokens: i64,
+}
+
+struct SeriesAccumulator {
+    label: String,
+    cost_usd: f64,
+    estimated_cost_usd: f64,
+    tokens: i64,
+    turns: i64,
+    sessions: HashSet<String>,
+    daily_cost_usd: Vec<f64>,
+    daily_tokens: Vec<i64>,
+}
+
+struct SeriesSampleInput<'a> {
+    cost_usd: f64,
+    estimated_cost_usd: f64,
+    tokens: i64,
+    session_id: &'a str,
+    day_idx: Option<usize>,
+    day_len: usize,
+}
+
+struct SessionRowAccumulator {
+    project_id: Option<String>,
+    provider: String,
+    model: String,
+    role: String,
+    source: String,
+    cost_usd: f64,
+    has_estimated: bool,
+    has_reported: bool,
+    tokens: i64,
+    turns: i64,
+    last_at: DateTime<Utc>,
+}
+
+struct SessionReportMetadata {
+    title: Option<String>,
+    pr: Option<Value>,
+}
+
 fn empty_totals() -> TokenCountsSummary {
     TokenCountsSummary {
         input_tokens: 0,
@@ -2118,7 +2525,11 @@ fn empty_totals() -> TokenCountsSummary {
         reasoning_tokens: 0,
         total_tokens: 0,
         cost_usd: 0.0,
+        estimated_cost_usd: 0.0,
+        unpriced_turns: 0,
         turns: 0,
+        sessions: 0,
+        cache_hit_rate: None,
     }
 }
 
@@ -2145,6 +2556,15 @@ struct UsageSample<'a> {
     cw: i64,
     reas: i64,
     cost: f64,
+    cost_source: &'static str,
+}
+
+fn sample_total_tokens(sample: &UsageSample<'_>) -> i64 {
+    sample.inp
+        + sample.outp
+        + sample.cr
+        + sample.cw
+        + additive_reasoning_tokens(sample.provider, sample.reas)
 }
 
 fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
@@ -2153,13 +2573,555 @@ fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
     target.cache_read_tokens += sample.cr;
     target.cache_write_tokens += sample.cw;
     target.reasoning_tokens += sample.reas;
-    target.total_tokens += sample.inp
-        + sample.outp
-        + sample.cr
-        + sample.cw
-        + additive_reasoning_tokens(sample.provider, sample.reas);
+    target.total_tokens += sample_total_tokens(sample);
     target.cost_usd += sample.cost;
+    if sample.cost_source == "estimated" {
+        target.estimated_cost_usd += sample.cost;
+    } else if sample.cost_source == "unpriced" {
+        target.unpriced_turns += 1;
+    }
     target.turns += 1;
+}
+
+fn add_bucket_usage(
+    target: &mut (TokenCountsSummary, HashSet<String>),
+    sample: &UsageSample<'_>,
+    session_id: &str,
+) {
+    add_usage(&mut target.0, sample);
+    target.1.insert(session_id.to_string());
+}
+
+fn round_usd(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        0.0
+    } else {
+        (value * 1e9).round() / 1e9
+    }
+}
+
+fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
+    totals.cost_usd = round_usd(totals.cost_usd);
+    totals.estimated_cost_usd = round_usd(totals.estimated_cost_usd);
+    totals.sessions = session_count as i64;
+    let denom = totals
+        .cache_read_tokens
+        .saturating_add(totals.cache_write_tokens)
+        .saturating_add(totals.input_tokens);
+    totals.cache_hit_rate = if denom > 0 {
+        Some((totals.cache_read_tokens as f64 / denom as f64).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+}
+
+fn map_session_buckets(
+    map: BTreeMap<String, (TokenCountsSummary, HashSet<String>)>,
+    labels: Option<&HashMap<String, String>>,
+) -> Vec<UsageBucket> {
+    map.into_iter()
+        .map(|(k, (mut totals, sessions))| {
+            finalize_summary(&mut totals, sessions.len());
+            let label = labels
+                .and_then(|m| m.get(&k).cloned())
+                .unwrap_or_else(|| k.clone());
+            UsageBucket {
+                key: k,
+                label,
+                totals,
+            }
+        })
+        .collect()
+}
+
+fn normalize_usage_provider_id(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let normalized = normalize_provider_id(&lower);
+    let mut cleaned = String::new();
+    for ch in normalized.chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' {
+            cleaned.push(ch);
+            if cleaned.len() >= 40 {
+                break;
+            }
+        }
+    }
+    if cleaned.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+        cleaned
+    } else {
+        "unknown".to_string()
+    }
+}
+
+fn normalize_usage_role(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "orchestrator" => "orchestrator",
+        "pm" => "pm",
+        _ => "agent",
+    }
+}
+
+fn normalize_usage_source(raw: &str, automation_id: Option<&str>) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "orchestrator" => "orchestrator",
+        "pm" => "pm",
+        "automation" => "automation",
+        "factory" => "factory",
+        "user" => "user",
+        _ if automation_id.map(str::trim).is_some_and(|s| !s.is_empty()) => "automation",
+        _ => "user",
+    }
+}
+
+fn usage_provider_label(provider: &str) -> &str {
+    match provider {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "gemini" => "Gemini",
+        "agy" => "AGY",
+        _ => provider,
+    }
+}
+
+fn usage_role_label(role: &str) -> &str {
+    match role {
+        "orchestrator" => "Orchestrator",
+        "pm" => "Project manager",
+        _ => "Agent",
+    }
+}
+
+fn usage_source_label(source: &str) -> &str {
+    match source {
+        "automation" => "Automations",
+        "factory" => "Factory",
+        "orchestrator" => "Orchestrator",
+        "pm" => "Project manager",
+        _ => "You",
+    }
+}
+
+fn rate_limit_window_label(window_id: &str) -> String {
+    match window_id.trim().to_ascii_lowercase().as_str() {
+        "5h" | "five_hour" | "5-hour" => "5-hour window".to_string(),
+        "weekly" | "seven_day" | "7d" => "Weekly".to_string(),
+        "weekly-opus" | "seven_day_opus" => "Weekly (Opus)".to_string(),
+        "weekly-sonnet" | "seven_day_sonnet" => "Weekly (Sonnet)".to_string(),
+        "daily" | "1d" => "Daily".to_string(),
+        "account" => "Account".to_string(),
+        _ => {
+            let trimmed = window_id.trim();
+            if trimmed.is_empty() {
+                "Window".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+}
+
+fn resolve_usage_timezone(data_dir: Option<&Path>, tz_offset_minutes: i32) -> String {
+    if let Some(tz) = data_dir
+        .map(read_usage_settings_json)
+        .and_then(|v| v.get("timezone").and_then(Value::as_str).map(str::trim).map(ToString::to_string))
+        .filter(|s| !s.is_empty())
+    {
+        return tz;
+    }
+    if tz_offset_minutes == 0 {
+        return "UTC".to_string();
+    }
+    let sign = if tz_offset_minutes >= 0 { '+' } else { '-' };
+    let abs_mins = tz_offset_minutes.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", abs_mins / 60, abs_mins % 60)
+}
+
+fn resolve_report_calendar_bounds(
+    from: &str,
+    to: &str,
+    range: &UsageDateRange,
+) -> (NaiveDate, NaiveDate) {
+    let today = Utc::now().with_timezone(&range.offset).date_naive();
+    let parse_prefix_date = |raw: &str| {
+        let trimmed = raw.trim();
+        (trimmed.len() >= 10)
+            .then(|| NaiveDate::parse_from_str(&trimmed[..10], "%Y-%m-%d").ok())
+            .flatten()
+    };
+    let from_date = parse_prefix_date(from)
+        .or_else(|| range.start_utc.map(|dt| dt.with_timezone(&range.offset).date_naive()))
+        .unwrap_or(today);
+    let to_date = parse_prefix_date(to)
+        .or_else(|| {
+            range.end_utc.map(|(dt, exclusive)| {
+                let d = dt.with_timezone(&range.offset).date_naive();
+                if exclusive {
+                    d.pred_opt().unwrap_or(d)
+                } else {
+                    d
+                }
+            })
+        })
+        .unwrap_or(from_date);
+    if to_date < from_date {
+        (from_date, from_date)
+    } else {
+        (from_date, to_date)
+    }
+}
+
+fn enumerate_report_days(from_date: NaiveDate, to_date: NaiveDate) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = from_date;
+    while cur <= to_date && out.len() < 3660 {
+        out.push(cur.format("%Y-%m-%d").to_string());
+        let Some(next) = cur.succ_opt() else {
+            break;
+        };
+        cur = next;
+    }
+    out
+}
+
+fn record_series_sample(
+    map: &mut HashMap<String, SeriesAccumulator>,
+    key: &str,
+    label: &str,
+    sample: &SeriesSampleInput<'_>,
+) {
+    let entry = map
+        .entry(key.to_string())
+        .or_insert_with(|| SeriesAccumulator {
+            label: label.to_string(),
+            cost_usd: 0.0,
+            estimated_cost_usd: 0.0,
+            tokens: 0,
+            turns: 0,
+            sessions: HashSet::new(),
+            daily_cost_usd: vec![0.0; sample.day_len],
+            daily_tokens: vec![0; sample.day_len],
+        });
+    entry.cost_usd += sample.cost_usd;
+    entry.estimated_cost_usd += sample.estimated_cost_usd;
+    entry.tokens += sample.tokens;
+    entry.turns += 1;
+    entry.sessions.insert(sample.session_id.to_string());
+    if let Some(idx) = sample.day_idx
+        && idx < entry.daily_cost_usd.len()
+    {
+        entry.daily_cost_usd[idx] += sample.cost_usd;
+        entry.daily_tokens[idx] += sample.tokens;
+    }
+}
+
+fn finalize_series(map: HashMap<String, SeriesAccumulator>) -> Vec<UsageSeriesRecord> {
+    let mut out: Vec<UsageSeriesRecord> = map
+        .into_iter()
+        .map(|(key, acc)| UsageSeriesRecord {
+            key,
+            label: acc.label,
+            cost_usd: round_usd(acc.cost_usd),
+            estimated_cost_usd: round_usd(acc.estimated_cost_usd),
+            tokens: acc.tokens.max(0),
+            turns: acc.turns.max(0),
+            sessions: acc.sessions.len() as i64,
+            daily_cost_usd: acc.daily_cost_usd.into_iter().map(round_usd).collect(),
+            daily_tokens: acc.daily_tokens.into_iter().map(|t| t.max(0)).collect(),
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.cost_usd
+            .total_cmp(&a.cost_usd)
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    out
+}
+
+fn parse_usage_role_filter(raw: Option<&str>) -> Option<&'static str> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    match trimmed.to_ascii_lowercase().as_str() {
+        "orchestrator" => Some("orchestrator"),
+        "pm" => Some("pm"),
+        "agent" => Some("agent"),
+        _ => None,
+    }
+}
+
+fn parse_usage_source_filter(raw: Option<&str>) -> Option<&'static str> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    match trimmed.to_ascii_lowercase().as_str() {
+        "user" => Some("user"),
+        "orchestrator" => Some("orchestrator"),
+        "pm" => Some("pm"),
+        "automation" => Some("automation"),
+        "factory" => Some("factory"),
+        _ => None,
+    }
+}
+
+fn row_matches_filters(
+    row: &LedgerReportRow,
+    norm_provider: &str,
+    norm_role: &str,
+    norm_source: &str,
+    filters: &UsageReportFilters<'_>,
+) -> bool {
+    if let Some(p) = filters.provider.map(str::trim).filter(|s| !s.is_empty()) {
+        let want = normalize_usage_provider_id(p);
+        if norm_provider != want {
+            return false;
+        }
+    }
+    if let Some(m) = filters.model.map(str::trim).filter(|s| !s.is_empty())
+        && row.model != m
+    {
+        return false;
+    }
+    if let Some(r) = parse_usage_role_filter(filters.role)
+        && norm_role != r
+    {
+        return false;
+    }
+    if let Some(s) = parse_usage_source_filter(filters.source)
+        && norm_source != s
+    {
+        return false;
+    }
+    true
+}
+
+fn load_ledger_report_rows(
+    conn: &Connection,
+    range: &UsageDateRange,
+    filters: &UsageReportFilters<'_>,
+) -> Result<Vec<LedgerReportRow>, DbError> {
+    let (where_sql, args) = build_usage_where(range, filters.project_id);
+    let sql = format!(
+        "SELECT session_id, provider, model, project_id, role, source, automation_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens
+         FROM usage_ledger{where_sql} ORDER BY ts ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), |r| {
+        Ok(LedgerReportRow {
+            session_id: r.get(0)?,
+            provider: r.get(1)?,
+            model: r.get(2)?,
+            project_id: r.get(3)?,
+            role: r.get(4)?,
+            source: r.get(5)?,
+            automation_id: r.get(6)?,
+            input_tokens: r.get(7)?,
+            output_tokens: r.get(8)?,
+            cache_read_tokens: r.get(9)?,
+            cache_write_tokens: r.get(10)?,
+            reasoning_tokens: r.get(11)?,
+            reported_cost_usd: r.get(12)?,
+            ts: r.get(13)?,
+            cache_write_5m_tokens: r.get(14)?,
+            cache_write_1h_tokens: r.get(15)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn compute_previous_totals(
+    conn: &Connection,
+    from_date: NaiveDate,
+    to_date: NaiveDate,
+    tz_offset_minutes: i32,
+    filters: &UsageReportFilters<'_>,
+    overrides: &[ModelPriceRate],
+) -> Result<TokenCountsSummary, DbError> {
+    let span_days = (to_date - from_date).num_days() + 1;
+    if !(1..=3660).contains(&span_days) {
+        return Ok(empty_totals());
+    }
+    let prev_to = from_date - Duration::days(1);
+    let prev_from = from_date - Duration::days(span_days);
+    let prev_from_str = prev_from.format("%Y-%m-%d").to_string();
+    let prev_to_str = prev_to.format("%Y-%m-%d").to_string();
+    let prev_range = resolve_usage_date_range(&prev_from_str, &prev_to_str, tz_offset_minutes)?;
+    let rows = load_ledger_report_rows(conn, &prev_range, filters)?;
+    let mut totals = empty_totals();
+    let mut sessions = HashSet::new();
+    for row in rows {
+        let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
+            continue;
+        };
+        if !prev_range.contains(dt_utc) {
+            continue;
+        }
+        let norm_provider = normalize_usage_provider_id(&row.provider);
+        let norm_role = normalize_usage_role(&row.role);
+        let norm_source = normalize_usage_source(&row.source, row.automation_id.as_deref());
+        if !row_matches_filters(&row, &norm_provider, norm_role, norm_source, filters) {
+            continue;
+        }
+        let inp = uncached_ledger_input(&row.provider, row.input_tokens, row.cache_write_tokens);
+        let (cost_val, cost_source) = resolve_turn_cost_details(
+            &TurnCostInput {
+                provider: &row.provider,
+                model: &row.model,
+                input_tokens: inp,
+                output_tokens: row.output_tokens,
+                cache_read_tokens: row.cache_read_tokens,
+                cache_write_tokens: row.cache_write_tokens,
+                cache_write_5m_tokens: row.cache_write_5m_tokens,
+                cache_write_1h_tokens: row.cache_write_1h_tokens,
+                reasoning_tokens: row.reasoning_tokens,
+                reported_cost_usd: row.reported_cost_usd,
+            },
+            overrides,
+        );
+        add_usage(
+            &mut totals,
+            &UsageSample {
+                provider: &row.provider,
+                inp,
+                outp: row.output_tokens,
+                cr: row.cache_read_tokens,
+                cw: row.cache_write_tokens,
+                reas: row.reasoning_tokens,
+                cost: cost_val,
+                cost_source,
+            },
+        );
+        sessions.insert(row.session_id);
+    }
+    finalize_summary(&mut totals, sessions.len());
+    Ok(totals)
+}
+
+struct ProviderAccountMetadata {
+    labels: HashMap<String, String>,
+    billing: BTreeMap<String, String>,
+}
+
+fn load_provider_account_metadata(
+    conn: &Connection,
+) -> Result<ProviderAccountMetadata, DbError> {
+    let mut labels = HashMap::new();
+    let mut billing: BTreeMap<String, String> = BTreeMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, provider_kind, label, auth_mode, enabled FROM provider_accounts",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, provider_kind, label, auth_mode, enabled) = row?;
+        let trimmed_label = label.trim();
+        if !trimmed_label.is_empty() {
+            labels.insert(id, trimmed_label.to_string());
+        }
+        if enabled == 0 {
+            continue;
+        }
+        let provider = normalize_usage_provider_id(&provider_kind);
+        let mode = match auth_mode.trim() {
+            "subscription_cli" => "subscription",
+            "api_key" => "api",
+            _ => "unknown",
+        };
+        billing
+            .entry(provider)
+            .and_modify(|existing| {
+                if existing != "subscription" && mode == "subscription" {
+                    *existing = "subscription".to_string();
+                } else if existing == "unknown" && mode == "api" {
+                    *existing = "api".to_string();
+                }
+            })
+            .or_insert_with(|| mode.to_string());
+    }
+    Ok(ProviderAccountMetadata { labels, billing })
+}
+
+fn sanitize_github_pr_ref(raw: Option<String>) -> Option<Value> {
+    let val = parse_json_opt(raw)?;
+    let obj = val.as_object()?;
+    let number = obj.get("number").and_then(Value::as_i64).filter(|&n| n > 0)?;
+    let url = obj
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))?;
+    let state = obj
+        .get("state")
+        .and_then(Value::as_str)
+        .filter(|s| matches!(*s, "draft" | "open" | "closed" | "merged"))?;
+    let mut out = serde_json::Map::new();
+    out.insert("number".to_string(), json!(number));
+    out.insert("url".to_string(), Value::String(url.to_string()));
+    out.insert("state".to_string(), Value::String(state.to_string()));
+    if let Some(title) = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("title".to_string(), Value::String(title.to_string()));
+    }
+    Some(Value::Object(out))
+}
+
+fn load_session_report_metadata(
+    conn: &Connection,
+) -> Result<HashMap<String, SessionReportMetadata>, DbError> {
+    let mut out = HashMap::new();
+    let mut stmt = conn.prepare("SELECT id, title, purpose, pr FROM sessions")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, title, purpose, pr_raw) = row?;
+        let display = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let p = purpose.trim();
+                (!p.is_empty()).then_some(p)
+            })
+            .map(ToString::to_string);
+        out.insert(
+            id,
+            SessionReportMetadata {
+                title: display,
+                pr: sanitize_github_pr_ref(pr_raw),
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn load_automation_names(conn: &Connection) -> Result<HashMap<String, String>, DbError> {
+    let mut out = HashMap::new();
+    let mut stmt = conn.prepare("SELECT id, name FROM automations")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (id, name) = row?;
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            out.insert(id, trimmed.to_string());
+        }
+    }
+    Ok(out)
 }
 
 struct UsageDateRange {
@@ -2344,24 +3306,6 @@ fn build_usage_where(range: &UsageDateRange, project_id: Option<&str>) -> (Strin
         format!(" WHERE {}", clauses.join(" AND "))
     };
     (where_sql, args)
-}
-
-fn map_to_buckets(
-    map: BTreeMap<String, TokenCountsSummary>,
-    labels: Option<&HashMap<String, String>>,
-) -> Vec<UsageBucket> {
-    map.into_iter()
-        .map(|(k, totals)| {
-            let label = labels
-                .and_then(|m| m.get(&k).cloned())
-                .unwrap_or_else(|| k.clone());
-            UsageBucket {
-                key: k,
-                label,
-                totals,
-            }
-        })
-        .collect()
 }
 
 fn csv_cell(raw: &str) -> String {
@@ -2954,10 +3898,6 @@ pub(crate) fn sum_project_effective_cost_since(
         );
     }
     Ok((total * 1e9).round() / 1e9)
-}
-
-fn round_summary_cost(totals: &mut TokenCountsSummary) {
-    totals.cost_usd = (totals.cost_usd * 1e9).round() / 1e9;
 }
 
 fn bundled_prices_json() -> Vec<Value> {

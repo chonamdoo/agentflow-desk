@@ -38,7 +38,12 @@ export function setPackageVersion(text, version) {
   return next;
 }
 
-/** Replaces `SOURCE_VERSION` in packages/contracts/src/version.ts. */
+export function readSourceVersion(text) {
+  const match = /export const SOURCE_VERSION = "([^"]+)";/.exec(text);
+  if (!match) throw new Error("SOURCE_VERSION not found in version.ts");
+  return match[1];
+}
+
 export function setSourceVersion(text, version) {
   const pattern = /(export const SOURCE_VERSION = ")[^"]*(";)/;
   if (!pattern.test(text)) throw new Error("SOURCE_VERSION not found in version.ts");
@@ -80,19 +85,18 @@ export function bumpRepository(root, bump, date = today(), options = {}) {
     );
   }
   const { dryRun = false } = options;
-  const cliPath = join(root, "apps/cli/package.json");
   const sourcePath = join(root, "packages/contracts/src/version.ts");
   const changelogPath = join(root, "CHANGELOG.md");
   const changesDir = join(root, "changes");
 
-  const current = JSON.parse(readFileSync(cliPath, "utf8")).version;
+  const sourceText = readFileSync(sourcePath, "utf8");
+  const current = readSourceVersion(sourceText);
   const version = nextVersion(current, bump);
   const fragments = readFragments(changesDir);
   const notes = assembleSection(fragments);
 
   const writes = [
-    [cliPath, setPackageVersion(readFileSync(cliPath, "utf8"), version)],
-    [sourcePath, setSourceVersion(readFileSync(sourcePath, "utf8"), version)],
+    [sourcePath, setSourceVersion(sourceText, version)],
     [changelogPath, releaseChangelog(readFileSync(changelogPath, "utf8"), version, date, notes)],
   ];
   if (!dryRun) {

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -343,7 +345,15 @@ pub struct TokenCountsSummary {
     pub reasoning_tokens: i64,
     pub total_tokens: i64,
     pub cost_usd: f64,
+    #[serde(default)]
+    pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub unpriced_turns: i64,
     pub turns: i64,
+    #[serde(default)]
+    pub sessions: i64,
+    #[serde(default)]
+    pub cache_hit_rate: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,10 +366,95 @@ pub struct UsageBucket {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UsageQueryEcho {
+    pub from: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSeriesRecord {
+    pub key: String,
+    pub label: String,
+    pub cost_usd: f64,
+    pub estimated_cost_usd: f64,
+    pub tokens: i64,
+    pub turns: i64,
+    pub sessions: i64,
+    pub daily_cost_usd: Vec<f64>,
+    pub daily_tokens: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSessionRowRecord {
+    pub session_id: String,
+    pub title: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub role: String,
+    pub source: String,
+    pub cost_usd: f64,
+    pub estimated: bool,
+    pub tokens: i64,
+    pub turns: i64,
+    pub last_at: String,
+    pub pr: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationSpendRecord {
+    pub automation_id: String,
+    pub name: String,
+    pub cost_usd: f64,
+    pub sessions: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageAutomationsSummary {
+    pub manual_cost_usd: f64,
+    pub automation_cost_usd: f64,
+    pub factory_cost_usd: f64,
+    pub by_automation: Vec<AutomationSpendRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageAveragesSummary {
+    pub per_session_usd: Option<f64>,
+    pub per_merged_pr_usd: Option<f64>,
+    pub merged_prs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageReportResponse {
     pub from: String,
     pub to: String,
+    pub query: UsageQueryEcho,
+    pub timezone: String,
+    pub days: Vec<String>,
     pub totals: TokenCountsSummary,
+    pub previous_totals: TokenCountsSummary,
+    pub series: BTreeMap<String, Vec<UsageSeriesRecord>>,
+    pub top_sessions: Vec<UsageSessionRowRecord>,
+    pub automations: UsageAutomationsSummary,
+    pub averages: UsageAveragesSummary,
+    pub billing: BTreeMap<String, String>,
     pub by_day: Vec<UsageBucket>,
     pub by_provider: Vec<UsageBucket>,
     pub by_model: Vec<UsageBucket>,
@@ -388,13 +483,17 @@ pub struct UsageProjectSummary {
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitWindowRecord {
     pub account_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
     pub provider: String,
     pub window_id: String,
+    pub label: String,
     pub status: String,
     pub used_percent: Option<f64>,
     pub used_percent_at: Option<String>,
     pub resets_at: Option<String>,
     pub observed_at: String,
+    pub stale: bool,
     pub session_id: Option<String>,
 }
 
@@ -402,6 +501,8 @@ pub struct RateLimitWindowRecord {
 #[serde(rename_all = "camelCase")]
 pub struct RateLimitsResponse {
     pub windows: Vec<RateLimitWindowRecord>,
+    pub warn_percent: i64,
+    pub billing: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

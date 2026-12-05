@@ -2414,7 +2414,7 @@ export function BotWorkspace({
   return (
     <div
       data-testid="bot-workspace"
-      className="grid shrink-0 grid-cols-1 overflow-hidden rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/26%)] lg:grid-cols-12"
+      className="grid shrink-0 grid-cols-1 rounded-[16px] border border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),0_1px_2px_oklch(0_0_0/26%)] lg:grid-cols-12"
     >
       <div
         className={`flex min-w-0 flex-col gap-3.5 p-4 ${inspectorOpen && activeBot ? "lg:col-span-8" : "lg:col-span-12"}`}
@@ -4024,33 +4024,40 @@ export function BotWorkspace({
                                 >
                                   <span>모든 봇</span>
                                 </button>
-                                {activeRoomMembers.map((member) => {
-                                  const isSelected =
-                                    activeRoomReplyTarget?.mode === "bot" &&
-                                    activeRoomReplyTarget.botId === member.botId;
-                                  return (
-                                    <button
-                                      key={member.botId}
-                                      type="button"
-                                      role="menuitemradio"
-                                      aria-checked={isSelected}
-                                      data-testid={`room-reply-option-bot-${member.botId}`}
-                                      onClick={() =>
-                                        handleRoomReplyTargetChange(activeRoom.roomId, {
-                                          mode: "bot",
-                                          botId: member.botId,
-                                        })
-                                      }
-                                      className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
-                                        isSelected
-                                          ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
-                                          : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
-                                      }`}
-                                    >
-                                      <span className="truncate">{member.name}</span>
-                                    </button>
-                                  );
-                                })}
+                                {activeRoomMembers.length > 0 ? (
+                                  <div
+                                    data-testid="room-reply-target-members"
+                                    className="mt-1 max-h-64 overflow-y-auto border-t border-[var(--line-2,var(--border))] pt-1"
+                                  >
+                                    {activeRoomMembers.map((member) => {
+                                      const isSelected =
+                                        activeRoomReplyTarget?.mode === "bot" &&
+                                        activeRoomReplyTarget.botId === member.botId;
+                                      return (
+                                        <button
+                                          key={member.botId}
+                                          type="button"
+                                          role="menuitemradio"
+                                          aria-checked={isSelected}
+                                          data-testid={`room-reply-option-bot-${member.botId}`}
+                                          onClick={() =>
+                                            handleRoomReplyTargetChange(activeRoom.roomId, {
+                                              mode: "bot",
+                                              botId: member.botId,
+                                            })
+                                          }
+                                          className={`flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                                            isSelected
+                                              ? "bg-[var(--s3,var(--accent))] font-semibold text-foreground"
+                                              : "text-foreground/90 hover:bg-[var(--s2,var(--secondary))]"
+                                          }`}
+                                        >
+                                          <span className="truncate">{member.name}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                ) : null}
                               </div>
                             ) : null}
                           </div>
@@ -4182,7 +4189,7 @@ export function BotWorkspace({
         <section
           aria-label="봇 설정"
           data-testid="bot-inspector"
-          className="ds-drawer-enter flex flex-col gap-3 border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-2)] lg:col-span-4 lg:border-t-0 lg:border-l"
+          className="ds-drawer-enter flex min-w-0 flex-col gap-3 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-4 shadow-[var(--lift-2)] lg:col-span-4 lg:rounded-bl-none lg:rounded-tr-[15px] lg:border-t-0 lg:border-l"
         >
           <div
             role="tablist"

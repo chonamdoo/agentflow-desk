@@ -71,15 +71,14 @@ describe("bumpRepository", () => {
   const changelog = `# Changelog\n\n## [Unreleased]\n\n${UNRELEASED_POINTER}\n\n## [0.4.0] - 2026-11-08\n\n- Old.\n`;
   const read = (path) => readFileSync(join(root, path), "utf8");
 
-  function makeRepo(cli, fragments = {}) {
+  function makeRepo(current, fragments = {}) {
     root = mkdtempSync(join(tmpdir(), "codeden-bump-"));
-    for (const dir of ["apps/cli", "packages/contracts/src", "changes"]) {
+    for (const dir of ["packages/contracts/src", "changes"]) {
       mkdirSync(join(root, dir), { recursive: true });
     }
-    writeFileSync(join(root, "apps/cli/package.json"), `{\n  "version": "${cli}"\n}\n`);
     writeFileSync(
       join(root, "packages/contracts/src/version.ts"),
-      `export const SOURCE_VERSION = "${cli}";\n`,
+      `export const SOURCE_VERSION = "${current}";\n`,
     );
     writeFileSync(join(root, "CHANGELOG.md"), changelog);
     writeFileSync(join(root, "changes/README.md"), "# Changelog fragments\n");
@@ -103,8 +102,7 @@ describe("bumpRepository", () => {
   }
   const gitIndex = () =>
     execFileSync("git", ["ls-files", "--stage"], { cwd: root, encoding: "utf8" });
-  const snapshot = () =>
-    ["apps/cli/package.json", "packages/contracts/src/version.ts", "CHANGELOG.md"].map(read);
+  const snapshot = () => ["packages/contracts/src/version.ts", "CHANGELOG.md"].map(read);
   const bumpScript = fileURLToPath(new URL("./bump-version.mjs", import.meta.url));
   const runCli = (...args) =>
     execFileSync(process.execPath, [bumpScript, ...args], { encoding: "utf8" });
@@ -117,7 +115,6 @@ describe("bumpRepository", () => {
       notes: assembled,
       fragments: ["changes/75-new.md", "changes/77-more.md", "changes/80-fix.md"],
     });
-    expect(JSON.parse(read("apps/cli/package.json")).version).toBe("0.5.0");
     expect(read("packages/contracts/src/version.ts")).toContain('"0.5.0"');
     expect(read("CHANGELOG.md")).toBe(
       changelog.replace("## [0.4.0]", `## [0.5.0] - 2026-11-09\n\n${assembled}\n\n## [0.4.0]`),
@@ -175,7 +172,7 @@ describe("bumpRepository", () => {
   it("writes nothing when a fragment is malformed", () => {
     makeRepo("0.4.0", { ...sample, "81-bad.md": ["feature", "- X."] });
     expect(() => bumpRepository(root, "patch")).toThrow(/changes\/81-bad\.md: section/);
-    expect(JSON.parse(read("apps/cli/package.json")).version).toBe("0.4.0");
+    expect(read("packages/contracts/src/version.ts")).toContain('"0.4.0"');
     expect(readdirSync(join(root, "changes"))).toHaveLength(5);
   });
 });

@@ -27,6 +27,41 @@ export interface UsageApi {
   csvUrl(q: UsageQuery): string;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function normalizeRateLimitsResponse(raw: unknown): unknown {
+  if (!isRecord(raw) || !Array.isArray(raw.windows)) return raw;
+  return {
+    ...raw,
+    windows: raw.windows.map((entry) => {
+      if (!isRecord(entry)) return entry;
+      const next: Record<string, unknown> = { ...entry };
+      const rawStatus = typeof entry.status === "string" ? entry.status.trim().toLowerCase() : "";
+      if (rawStatus === "ok" || rawStatus === "warning" || rawStatus === "limited") {
+        next.status = rawStatus;
+      } else if (rawStatus === "expired" || rawStatus === "stale") {
+        next.status = "ok";
+        next.stale = true;
+      } else if (rawStatus === "restricted") {
+        next.status = "limited";
+      } else {
+        next.status = "ok";
+      }
+      if ("accountId" in next) {
+        const rawAccountId = typeof next.accountId === "string" ? next.accountId.trim() : "";
+        if (rawAccountId.length === 0 || rawAccountId.length > 80) {
+          delete next.accountId;
+        } else {
+          next.accountId = rawAccountId;
+        }
+      }
+      return next;
+    }),
+  };
+}
+
 function queryString(q: UsageQuery): string {
   const params = new URLSearchParams();
   for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") params.set(k, String(v));
@@ -42,7 +77,8 @@ export function createHttpUsageApi(origin: string): UsageApi {
     report: (q) => http.get(`/usage/report?${queryString(q)}`, (v) => UsageReport.parse(v)),
     session: (id) => http.get(`/usage/sessions/${enc(id)}`, (v) => SessionUsage.parse(v)),
     project: (id) => http.get(`/usage/projects/${enc(id)}`, (v) => ProjectSpend.parse(v)),
-    limits: () => http.get("/usage/limits", (v) => RateLimitsResponse.parse(v)),
+    limits: () =>
+      http.get("/usage/limits", (v) => RateLimitsResponse.parse(normalizeRateLimitsResponse(v))),
     budgets: () => http.get("/usage/budgets", (v) => BudgetsResponse.parse(v)),
     settings: () => http.get("/usage/settings", (v) => UsageSettingsResponse.parse(v)),
     saveSettings: (settings) =>

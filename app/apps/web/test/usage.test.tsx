@@ -1,11 +1,12 @@
-import type {
-  BudgetStatus,
+import {
+  type BudgetStatus,
   RateLimitsResponse,
-  RateLimitWindow,
-  SubagentCost,
+  type RateLimitWindow,
+  type SubagentCost,
 } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { normalizeRateLimitsResponse } from "@/components/usage/api";
 import { BreakdownTable } from "@/components/usage/breakdown";
 import { BudgetsPanel } from "@/components/usage/budgets";
 import { DailyChart } from "@/components/usage/daily-chart";
@@ -377,6 +378,55 @@ describe("usage components", () => {
     expect(screen.getByText(/No limit readings yet/)).toBeTruthy();
   });
 
+  it("groups multi-account provider windows separately without duplicate React keys", () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const now = new Date().toISOString();
+      const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+      const data: RateLimitsResponse = {
+        windows: [
+          {
+            provider: "claude",
+            accountId: "acct-personal",
+            accountLabel: "Personal",
+            windowId: "5h",
+            label: "5-hour window",
+            status: "ok",
+            usedPercent: 25,
+            usedPercentAt: now,
+            resetsAt,
+            observedAt: now,
+            stale: false,
+          },
+          {
+            provider: "claude",
+            accountId: "acct-work",
+            windowId: "5h",
+            label: "5-hour window",
+            status: "warning",
+            usedPercent: 88,
+            usedPercentAt: now,
+            resetsAt,
+            observedAt: now,
+            stale: false,
+          },
+        ],
+        warnPercent: 85,
+        billing: { claude: "subscription" },
+      };
+      renderWithClient(<RateLimitMeters data={data} />);
+      expect(screen.getAllByTestId("rate-limit-account-card")).toHaveLength(2);
+      expect(screen.getByText(/Personal/)).toBeTruthy();
+      expect(screen.getByText(/acct-work/)).toBeTruthy();
+      const keyWarnings = errorSpy.mock.calls.filter((args) =>
+        args.some((arg) => typeof arg === "string" && arg.includes("same key")),
+      );
+      expect(keyWarnings).toHaveLength(0);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
   it("renders the reports screen from the usage API", async () => {
     renderWithClient(<ReportsPage />, undefined, { withRouter: true });
     await waitFor(() => expect(screen.getByTestId("usage-total")).toBeTruthy());
@@ -389,5 +439,80 @@ describe("usage components", () => {
     expect(
       await screen.findByRole("button", { name: /Remove filter Provider: Codex/ }),
     ).toBeTruthy();
+  });
+
+  it("normalizes expired, stale, restricted, unknown status and invalid accountId windows before parsing and rendering", () => {
+    const now = new Date().toISOString();
+    const resetsAt = new Date(Date.now() + 3_600_000).toISOString();
+    const raw = {
+      windows: [
+        {
+          provider: "claude",
+          accountId: "",
+          windowId: "5h",
+          label: "5-hour window",
+          status: "expired",
+          usedPercent: 42,
+          usedPercentAt: now,
+          resetsAt,
+          observedAt: now,
+          stale: false,
+        },
+        {
+          provider: "codex",
+          accountId: "a".repeat(81),
+          windowId: "weekly",
+          label: "Weekly",
+          status: "restricted",
+          usedPercent: null,
+          usedPercentAt: null,
+          resetsAt,
+          observedAt: now,
+          stale: false,
+        },
+        {
+          provider: "claude",
+          accountId: "acct-stale",
+          windowId: "weekly",
+          label: "Weekly (stale)",
+          status: "stale",
+          usedPercent: 18,
+          usedPercentAt: now,
+          resetsAt,
+          observedAt: now,
+          stale: false,
+        },
+        {
+          provider: "codex",
+          accountId: "acct-other",
+          windowId: "daily",
+          label: "Daily",
+          status: "unexpected_future_state",
+          usedPercent: 12,
+          usedPercentAt: now,
+          resetsAt,
+          observedAt: now,
+          stale: false,
+        },
+      ],
+      warnPercent: 85,
+      billing: { claude: "subscription", codex: "subscription" },
+    };
+
+    const parsed = RateLimitsResponse.parse(normalizeRateLimitsResponse(raw));
+    expect(parsed.windows[0]?.status).toBe("ok");
+    expect(parsed.windows[0]?.stale).toBe(true);
+    expect(parsed.windows[0]?.accountId).toBeUndefined();
+    expect(parsed.windows[1]?.status).toBe("limited");
+    expect(parsed.windows[1]?.accountId).toBeUndefined();
+    expect(parsed.windows[2]?.status).toBe("ok");
+    expect(parsed.windows[2]?.stale).toBe(true);
+    expect(parsed.windows[2]?.accountId).toBe("acct-stale");
+    expect(parsed.windows[3]?.status).toBe("ok");
+    expect(parsed.windows[3]?.stale).toBe(false);
+
+    renderWithClient(<RateLimitMeters data={parsed} />);
+    expect(screen.getAllByTestId("limit-window")).toHaveLength(4);
+    expect(screen.getByText(/Limit reached/)).toBeTruthy();
   });
 });

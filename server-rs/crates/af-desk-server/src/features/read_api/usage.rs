@@ -23,8 +23,39 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let provider = q
+            .get("provider")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let model = q
+            .get("model")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let role = q
+            .get("role")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let source = q
+            .get("source")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let res = run_db(ctx.db, move |db| {
-            db.usage_report_with_tz(&from, &to, project_id.as_deref(), tz_offset)
+            db.usage_report_with_filters(
+                &from,
+                &to,
+                tz_offset,
+                af_desk_db::read::UsageReportFilters {
+                    project_id: project_id.as_deref(),
+                    provider: provider.as_deref(),
+                    model: model.as_deref(),
+                    role: role.as_deref(),
+                    source: source.as_deref(),
+                },
+            )
         })
         .await;
         return Some(match res {

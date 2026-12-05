@@ -174,12 +174,20 @@ public struct MarkdownInlineSpan: Sendable, Equatable {
     public let isBold: Bool
     public let isCode: Bool
     public let isMention: Bool
+    public let linkURL: URL?
 
-    public init(text: String, isBold: Bool = false, isCode: Bool = false, isMention: Bool = false) {
+    public init(
+        text: String,
+        isBold: Bool = false,
+        isCode: Bool = false,
+        isMention: Bool = false,
+        linkURL: URL? = nil
+    ) {
         self.text = text
         self.isBold = isBold
         self.isCode = isCode
         self.isMention = isMention
+        self.linkURL = linkURL
     }
 }
 
@@ -211,6 +219,11 @@ public enum MarkdownInlineParser {
             if span.isMention {
                 container[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = palette.running
             }
+            if let linkURL = span.linkURL {
+                container[AttributeScopes.FoundationAttributes.LinkAttribute.self] = linkURL
+                container[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = palette.running
+                container[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] = .single
+            }
             result.append(AttributedString(span.text, attributes: container))
         }
         return result
@@ -237,10 +250,83 @@ public enum MarkdownInlineParser {
                     continue
                 }
             }
+            if character == "[", let link = parseInlineLink(in: text, from: index) {
+                appendPlain(&plain, bold: bold, into: &spans)
+                spans.append(MarkdownInlineSpan(text: link.label, isBold: bold, linkURL: link.url))
+                index = link.end
+                continue
+            }
             plain.append(character)
             index = next
         }
         appendPlain(&plain, bold: bold, into: &spans)
+    }
+
+    private static func parseInlineLink(
+        in text: Substring,
+        from start: Substring.Index
+    ) -> (label: String, url: URL?, end: Substring.Index)? {
+        let labelStart = text.index(after: start)
+        var cursor = labelStart
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            if ch == "]" { break }
+            if ch == "[" || ch == "\n" || ch == "\r" { return nil }
+            cursor = text.index(after: cursor)
+        }
+        guard cursor < text.endIndex, cursor > labelStart else { return nil }
+        let label = String(text[labelStart..<cursor])
+        let openParen = text.index(after: cursor)
+        guard openParen < text.endIndex, text[openParen] == "(" else { return nil }
+        let targetStart = text.index(after: openParen)
+        var targetCursor = targetStart
+        var depth = 0
+        while targetCursor < text.endIndex {
+            let ch = text[targetCursor]
+            if ch == "\n" || ch == "\r" || ch == " " || ch == "\t" { return nil }
+            if ch == "(" {
+                depth += 1
+            } else if ch == ")" {
+                if depth == 0 { break }
+                depth -= 1
+            }
+            targetCursor = text.index(after: targetCursor)
+        }
+        guard targetCursor < text.endIndex, targetCursor > targetStart else { return nil }
+        let rawTarget = String(text[targetStart..<targetCursor])
+        guard let resolved = resolveLinkTarget(rawTarget) else { return nil }
+        return (label: label, url: resolved, end: text.index(after: targetCursor))
+    }
+
+    private static func resolveLinkTarget(_ rawTarget: String) -> URL?? {
+        if let colonIndex = rawTarget.firstIndex(of: ":") {
+            let prefix = rawTarget[..<colonIndex]
+            let suffix = rawTarget[rawTarget.index(after: colonIndex)...]
+            let isFileLineRef = prefix.contains(".")
+                && suffix.first?.isNumber == true
+                && suffix.allSatisfy { $0.isNumber || $0 == ":" || $0 == "-" }
+            if isFileLineRef {
+                return .some(nil)
+            }
+            let isScheme = !prefix.isEmpty
+                && !prefix.contains("/")
+                && !prefix.contains("?")
+                && !prefix.contains("#")
+                && prefix.first?.isLetter == true
+                && prefix.allSatisfy { $0.isLetter || $0.isNumber || $0 == "+" || $0 == "." || $0 == "-" }
+            if isScheme {
+                let scheme = prefix.lowercased()
+                guard scheme == "http" || scheme == "https" || scheme == "mailto",
+                      let url = URL(string: rawTarget) else {
+                    return nil
+                }
+                if (scheme == "http" || scheme == "https"), (url.host?.isEmpty ?? true) {
+                    return nil
+                }
+                return .some(url)
+            }
+        }
+        return .some(nil)
     }
 
     private static func appendPlain(_ plain: inout String, bold: Bool, into spans: inout [MarkdownInlineSpan]) {
@@ -253,6 +339,7 @@ public enum MarkdownInlineParser {
         var merged: [MarkdownInlineSpan] = []
         for span in spans {
             if let last = merged.last,
+               last.linkURL == nil, span.linkURL == nil,
                last.isBold == span.isBold, last.isCode == span.isCode, last.isMention == span.isMention {
                 merged[merged.count - 1] = MarkdownInlineSpan(
                     text: last.text + span.text,
@@ -268,7 +355,7 @@ public enum MarkdownInlineParser {
     }
 
     private static func splitMentions(_ span: MarkdownInlineSpan) -> [MarkdownInlineSpan] {
-        guard !span.isCode else { return [span] }
+        guard !span.isCode && span.linkURL == nil else { return [span] }
         let ranges = mentionRanges(in: span.text)
         guard !ranges.isEmpty else { return [span] }
         var pieces: [MarkdownInlineSpan] = []

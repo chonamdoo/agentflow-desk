@@ -88,10 +88,57 @@ function WindowMeter({ w, warnPercent }: { w: RateLimitWindow; warnPercent: numb
   );
 }
 
+interface AccountWindowGroup {
+  key: string;
+  provider: RateLimitWindow["provider"];
+  accountId: string;
+  accountLabel: string | null;
+  windows: RateLimitWindow[];
+}
+
+function groupRateLimitWindows(windows: readonly RateLimitWindow[]): AccountWindowGroup[] {
+  const byKey = new Map<string, AccountWindowGroup>();
+  for (const w of windows) {
+    const accountId = w.accountId ?? "";
+    const key = `${w.provider}:${accountId}`;
+    const trimmedLabel = w.accountLabel?.trim() || null;
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.windows.push(w);
+      if (!existing.accountLabel && trimmedLabel) {
+        existing.accountLabel = trimmedLabel;
+      }
+    } else {
+      byKey.set(key, {
+        key,
+        provider: w.provider,
+        accountId,
+        accountLabel: trimmedLabel,
+        windows: [w],
+      });
+    }
+  }
+  return [...byKey.values()];
+}
+
+function formatAccountHeading(group: AccountWindowGroup, multiAccount: boolean): string {
+  const providerName = PROVIDER_NAMES[group.provider] ?? group.provider;
+  if (group.accountLabel) {
+    return group.accountLabel.startsWith(providerName)
+      ? group.accountLabel
+      : `${providerName} · ${group.accountLabel}`;
+  }
+  const hasExplicitId = group.accountId.length > 0 && !group.accountId.startsWith("default:");
+  if (multiAccount || hasExplicitId) {
+    return `${providerName} · ${group.accountId || "default"}`;
+  }
+  return providerName;
+}
+
 export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined }) {
   const windows = data?.windows ?? [];
-  const providers = [...new Set(windows.map((w) => w.provider))];
-  if (!data || providers.length === 0) {
+  const groups = groupRateLimitWindows(windows);
+  if (!data || groups.length === 0) {
     return (
       <div className="well flex items-start gap-3 border-dashed p-4 text-xs text-fg3">
         <Gauge className="mt-0.5 size-4 shrink-0 text-fg4" />
@@ -103,17 +150,26 @@ export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined
       </div>
     );
   }
+  const accountsPerProvider = new Map<string, number>();
+  for (const group of groups) {
+    accountsPerProvider.set(group.provider, (accountsPerProvider.get(group.provider) ?? 0) + 1);
+  }
   return (
     <div className="space-y-3" data-testid="rate-limit-meters">
       <div className="grid grid-cols-[minmax(0,1fr)] gap-3.5 md:grid-cols-2">
-        {providers.map((provider) => {
-          const billing = data.billing[provider];
+        {groups.map((group) => {
+          const billing = data.billing[group.provider];
+          const multiAccount = (accountsPerProvider.get(group.provider) ?? 0) > 1;
           return (
-            <div key={provider} className="card space-y-4 p-5">
+            <div
+              key={group.key}
+              data-testid="rate-limit-account-card"
+              className="card space-y-4 p-5"
+            >
               <div className="flex items-center gap-2">
-                <ProviderMark provider={provider} className="size-5 text-[10px]" />
+                <ProviderMark provider={group.provider} className="size-5 text-[10px]" />
                 <span className="t-ui font-semibold text-fg">
-                  {PROVIDER_NAMES[provider] ?? provider}
+                  {formatAccountHeading(group, multiAccount)}
                 </span>
                 <span className="chip ml-auto px-2.5 py-0.5 text-3xs">
                   {billing === "subscription"
@@ -123,11 +179,13 @@ export function RateLimitMeters({ data }: { data: RateLimitsResponse | undefined
                       : "Login type unknown"}
                 </span>
               </div>
-              {windows
-                .filter((w) => w.provider === provider)
-                .map((w) => (
-                  <WindowMeter key={w.windowId} w={w} warnPercent={data.warnPercent} />
-                ))}
+              {group.windows.map((w) => (
+                <WindowMeter
+                  key={`${w.provider}:${w.accountId ?? ""}:${w.windowId}`}
+                  w={w}
+                  warnPercent={data.warnPercent}
+                />
+              ))}
             </div>
           );
         })}

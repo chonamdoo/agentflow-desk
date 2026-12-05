@@ -27,6 +27,82 @@ import type { z } from "zod";
 import type { Fetcher } from "./http";
 import { qs } from "./http-features";
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function firstNonEmptyString(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim().length > 0) {
+      return value.trim();
+    }
+  }
+  return null;
+}
+
+function toWorkSummary(
+  existing: Record<string, unknown>,
+  rawItem: Record<string, unknown> | null,
+): Record<string, unknown> {
+  const rawId = firstNonEmptyString(existing.id, existing.sessionId);
+  const id = rawId ?? "unknown";
+  const projectId =
+    typeof existing.projectId === "string"
+      ? existing.projectId
+      : typeof rawItem?.projectId === "string"
+        ? rawItem.projectId
+        : null;
+  const rawWorkKey = typeof existing.workKey === "string" ? existing.workKey.trim() : "";
+  const workKey = /^[a-z][a-z0-9_-]*:\S.*$/.test(rawWorkKey) ? rawWorkKey : `session:${id}`;
+  const purpose = firstNonEmptyString(existing.purpose, existing.title, rawWorkKey) ?? workKey;
+  const startedAt =
+    firstNonEmptyString(
+      existing.startedAt,
+      existing.createdAt,
+      existing.updatedAt,
+      rawItem?.updatedAt,
+      rawItem?.createdAt,
+    ) ?? "1970-01-01T00:00:00.000Z";
+  return {
+    kind: existing.kind === "automation_run" ? "automation_run" : "session",
+    id,
+    sessionId: firstNonEmptyString(existing.sessionId, existing.id),
+    projectId,
+    startedBy: isRecord(existing.startedBy) ? existing.startedBy : { kind: "user" },
+    purpose,
+    workKey,
+    scope: isRecord(existing.scope) ? existing.scope : { projectId },
+    progress: existing.progress ?? null,
+    status: firstNonEmptyString(existing.status) ?? "running",
+    startedAt,
+  };
+}
+
+export function normalizeTriageDecisionResponse(raw: unknown): unknown {
+  if (!isRecord(raw) || !isRecord(raw.start)) return raw;
+  const start = raw.start;
+  const rawItem = isRecord(raw.item) ? raw.item : null;
+  if (start.status === "conflict" && isRecord(start.existing)) {
+    return {
+      ...raw,
+      start: {
+        ...start,
+        existing: [toWorkSummary(start.existing, rawItem)],
+      },
+    };
+  }
+  if (start.status === "queued" && !Array.isArray(start.behind)) {
+    return {
+      ...raw,
+      start: {
+        ...start,
+        behind: [],
+      },
+    };
+  }
+  return raw;
+}
+
 /** `POST /api/automations` body before defaults (`enabled` is optional). */
 export type CreateAutomationInput = z.input<typeof CreateAutomationRequest>;
 
@@ -138,7 +214,7 @@ export function httpAutomationsApi(http: Fetcher): AutomationsApi {
       ),
     acceptTriage: (itemId, req = {}) =>
       post(`/automations/triage/${enc(itemId)}/accept`, req, (v) =>
-        TriageDecisionResponse.parse(v),
+        TriageDecisionResponse.parse(normalizeTriageDecisionResponse(v)),
       ),
     declineTriage: (itemId, req = {}) =>
       post(`/automations/triage/${enc(itemId)}/decline`, req, (v) =>

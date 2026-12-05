@@ -3801,7 +3801,7 @@ fn render_markdown_preview(
         .gap_2p5()
         .p_3()
         .pb(px(36.0));
-    let code_bg = palette.tint_bg(palette.ember);
+    let code_bg = palette.inline_code_bg();
 
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {

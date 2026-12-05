@@ -328,3 +328,260 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
+    let root = temp_dir("usage-contracts");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let proj_dir = root.join("proj");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&proj_dir).expect("mkdir proj");
+    fs::write(
+        data_dir.join("usage-settings.json"),
+        r#"{"prices":[],"budgets":[],"rateLimitWarnPercent":82,"timezone":"Asia/Seoul"}"#,
+    )
+    .expect("write usage settings");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-usage".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: "inst-usage".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir.clone(),
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+
+    let future_reset = (chrono::Utc::now() + chrono::Duration::hours(3))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let past_reset = (chrono::Utc::now() - chrono::Duration::minutes(20))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let obs_ts = (chrono::Utc::now() - chrono::Duration::minutes(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    if let Some(db) = state.db.as_ref() {
+        let proj_str = proj_dir.display().to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p-usage', 'local', 'Usage Demo', 'usage-demo', ?1, '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z')",
+                [&proj_str],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts (id, provider_kind, label, auth_mode, profile_isolation, profile_dir, enabled, priority, created_at, updated_at)
+                 VALUES ('acc-work', 'claude', 'work@corp.example', 'subscription_cli', 'isolated_dir', 'profiles/work', 1, 0, '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO provider_accounts (id, provider_kind, label, auth_mode, profile_isolation, profile_dir, vault_secret_ref, enabled, priority, created_at, updated_at)
+                 VALUES ('acc-api', 'codex', 'codex-api-key', 'api_key', 'host_default', NULL, 'vault:codex-api', 1, 0, '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-u1', 'p-usage', 'agent', '{\"kind\":\"user\"}', 'Fix usage', 'Fix usage report', 'wk-u1', '{\"kind\":\"repo\"}', 'claude', 'auto', 'idle', ?1, '2026-11-28T01:00:00Z', '2026-11-28T01:05:00Z')",
+                [&proj_str],
+            )?;
+            conn.execute(
+                "INSERT INTO usage_ledger (session_id, turn_id, thread_id, project_id, provider, account_id, model, role, source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, updated_at)
+                 VALUES ('s-u1', 't-cur-1', 'th1', 'p-usage', 'claude', 'acc-work', 'claude-sonnet-5-5', 'agent', 'user', 1000, 200, 500, 100, 0, 0.25, '2026-11-28T01:00:00Z', '2026-11-28T01:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO usage_ledger (session_id, turn_id, thread_id, project_id, provider, account_id, model, role, source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, updated_at)
+                 VALUES ('bot:helper', 't-cur-2', 'th2', NULL, 'codex', 'acc-api', 'gpt-5.4', 'bot', 'bot', 1000, 500, 0, 0, 0, NULL, '2026-11-29T02:00:00Z', '2026-11-29T02:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO usage_ledger (session_id, turn_id, thread_id, project_id, provider, account_id, model, role, source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, updated_at)
+                 VALUES ('s-u1', 't-cur-3', 'th1', 'p-usage', 'claude', 'acc-work', 'unlisted-custom-model', 'agent', 'automation', 500, 100, 0, 0, 0, NULL, '2026-11-29T03:00:00Z', '2026-11-29T03:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO usage_ledger (session_id, turn_id, thread_id, project_id, provider, account_id, model, role, source, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, updated_at)
+                 VALUES ('s-prev', 't-prev-1', 'th0', 'p-usage', 'claude', 'acc-work', 'claude-sonnet-5-5', 'agent', 'user', 400, 100, 0, 0, 0, 0.10, '2026-11-26T01:00:00Z', '2026-11-26T01:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO rate_limit_windows (account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id)
+                 VALUES ('acc-work', 'claude', '5h', 'ok', 42.0, ?1, ?2, ?1, 's-u1')",
+                [&obs_ts, &future_reset],
+            )?;
+            conn.execute(
+                "INSERT INTO rate_limit_windows (account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id)
+                 VALUES ('acc-work', 'claude', 'weekly', 'limited', NULL, NULL, ?2, ?1, 's-u1')",
+                [&obs_ts, &future_reset],
+            )?;
+            conn.execute(
+                "INSERT INTO rate_limit_windows (account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id)
+                 VALUES ('default:codex', 'codex', '5h', 'warning', 88.0, ?1, ?2, ?1, NULL)",
+                [&obs_ts, &past_reset],
+            )?;
+            conn.execute(
+                "INSERT INTO rate_limit_windows (account_id, provider, window_id, status, used_percent, used_percent_at, resets_at, observed_at, session_id)
+                 VALUES ('acc-agy', 'Antigravity', '5h', 'limited', 142.5, ?1, ?2, ?1, NULL)",
+                [&obs_ts, &future_reset],
+            )?;
+            Ok(())
+        })
+        .expect("seed usage db");
+    }
+
+    let signals = af_desk_server::server::ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = af_desk_server::server::serve_with_signals(listener, srv_state, signals).await;
+    });
+
+    let (st, _, raw_limits) = send_get(port, "/api/usage/limits", true).await;
+    assert_eq!(st, StatusCode::OK);
+    let limits: Value = serde_json::from_slice(&raw_limits).expect("limits json");
+    assert_eq!(limits["warnPercent"], 82, "limits={limits}");
+    assert_eq!(limits["billing"]["claude"], "subscription", "limits={limits}");
+    assert_eq!(limits["billing"]["codex"], "api", "limits={limits}");
+    let windows = limits["windows"].as_array().expect("windows array");
+    assert_eq!(windows.len(), 4);
+
+    let claude_5h = windows
+        .iter()
+        .find(|w| w["accountId"] == "acc-work" && w["windowId"] == "5h")
+        .expect("claude 5h");
+    assert_eq!(claude_5h["label"], "5-hour window");
+    assert_eq!(claude_5h["stale"], false);
+    assert_eq!(claude_5h["accountLabel"], "work@corp.example");
+    assert_eq!(claude_5h["usedPercent"], 42.0);
+    assert_eq!(claude_5h["status"], "ok");
+
+    let claude_weekly = windows
+        .iter()
+        .find(|w| w["accountId"] == "acc-work" && w["windowId"] == "weekly")
+        .expect("claude weekly");
+    assert_eq!(claude_weekly["label"], "Weekly");
+    assert_eq!(claude_weekly["stale"], false);
+    assert_eq!(claude_weekly["accountLabel"], "work@corp.example");
+    assert!(claude_weekly["usedPercent"].is_null());
+
+    let codex_5h = windows
+        .iter()
+        .find(|w| w["accountId"] == "default:codex" && w["windowId"] == "5h")
+        .expect("codex 5h");
+    assert_eq!(codex_5h["label"], "5-hour window");
+    assert_eq!(codex_5h["stale"], true);
+    assert!(codex_5h.get("accountLabel").is_none());
+
+    let agy_5h = windows
+        .iter()
+        .find(|w| w["accountId"] == "acc-agy" && w["windowId"] == "5h")
+        .expect("agy 5h");
+    assert_eq!(agy_5h["provider"], "agy");
+    assert_eq!(agy_5h["usedPercent"], 100.0);
+    assert_eq!(limits["billing"]["agy"], "unknown");
+
+    let (st, _, raw_report) = send_get(
+        port,
+        "/api/usage/report?from=2026-11-28&to=2026-11-29",
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let report: Value = serde_json::from_slice(&raw_report).expect("report json");
+
+    assert_eq!(report["from"], "2026-11-28");
+    assert_eq!(report["to"], "2026-11-29");
+    assert_eq!(report["query"]["from"], "2026-11-28");
+    assert_eq!(report["query"]["to"], "2026-11-29");
+    assert_eq!(report["timezone"], "Asia/Seoul");
+    assert_eq!(report["days"], serde_json::json!(["2026-11-28", "2026-11-29"]));
+
+    assert_eq!(report["totals"]["turns"], 3);
+    assert_eq!(report["totals"]["sessions"], 2);
+    assert_eq!(report["totals"]["unpricedTurns"], 1);
+    assert!(report["totals"]["estimatedCostUsd"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(report["totals"]["costUsd"].as_f64().unwrap_or(0.0) > 0.25);
+    assert!(report["totals"]["cacheHitRate"].as_f64().is_some());
+
+    assert_eq!(report["previousTotals"]["turns"], 1);
+    assert_eq!(report["previousTotals"]["sessions"], 1);
+    assert_eq!(report["previousTotals"]["costUsd"], 0.1);
+
+    for dim in ["provider", "model", "project", "role", "source"] {
+        let arr = report["series"][dim]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing series.{dim} in {report}"));
+        assert!(!arr.is_empty(), "expected non-empty series.{dim}");
+        for entry in arr {
+            assert_eq!(entry["dailyCostUsd"].as_array().expect("dailyCostUsd").len(), 2);
+            assert_eq!(entry["dailyTokens"].as_array().expect("dailyTokens").len(), 2);
+            assert!(entry["key"].is_string());
+            assert!(entry["label"].is_string());
+            assert!(entry["estimatedCostUsd"].is_number());
+            assert!(entry["sessions"].is_i64());
+        }
+    }
+
+    assert!(report["byDay"].as_array().is_some_and(|a| a.len() == 2));
+    assert!(report["byProvider"].as_array().is_some_and(|a| a.len() == 2));
+    assert!(report["byModel"].as_array().is_some_and(|a| a.len() == 3));
+    assert!(report["byProject"].as_array().is_some_and(|a| a.len() == 2));
+
+    let top_sessions = report["topSessions"].as_array().expect("topSessions");
+    assert_eq!(top_sessions.len(), 2);
+    for row in top_sessions {
+        let role = row["role"].as_str().expect("role");
+        assert!(matches!(role, "agent" | "pm" | "orchestrator"), "bad role={role}");
+        let source = row["source"].as_str().expect("source");
+        assert!(
+            matches!(source, "user" | "orchestrator" | "pm" | "automation" | "factory"),
+            "bad source={source}"
+        );
+        assert!(row["lastAt"].as_str().is_some());
+        assert!(row.get("pr").is_some());
+    }
+
+    assert!(report["automations"]["manualCostUsd"].is_number());
+    assert!(report["automations"]["automationCostUsd"].is_number());
+    assert!(report["automations"]["factoryCostUsd"].is_number());
+    assert!(report["automations"]["byAutomation"].is_array());
+    assert!(report["averages"]["perSessionUsd"].is_number());
+    assert!(report["averages"]["mergedPrs"].is_i64());
+    assert_eq!(report["billing"]["claude"], "subscription");
+    assert_eq!(report["billing"]["codex"], "api");
+
+    let (st_invalid_filter, _, raw_invalid_filter) = send_get(
+        port,
+        "/api/usage/report?from=2026-11-28&to=2026-11-29&role=invalid_role&source=invalid_source",
+        true,
+    )
+    .await;
+    assert_eq!(st_invalid_filter, StatusCode::OK);
+    let invalid_filter_report: Value =
+        serde_json::from_slice(&raw_invalid_filter).expect("invalid filter report json");
+    assert!(invalid_filter_report["query"].get("role").is_none());
+    assert!(invalid_filter_report["query"].get("source").is_none());
+    assert_eq!(invalid_filter_report["totals"]["turns"], 3);
+
+    srv_task.abort();
+    state.release_lock();
+    let _ = fs::remove_dir_all(&root);
+}

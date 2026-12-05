@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use af_desk_db::project_config::diagnose_project_config;
 use bytes::Bytes;
 use http::StatusCode;
 use http_body_util::Full;
@@ -56,10 +57,38 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     match sub {
         None => {
             let res = run_db(ctx.db, move |db| db.get_project(&id)).await;
-            Some(match res {
-                Ok(proj) => json_response_opts(StatusCode::OK, &proj, ctx.csp_host, ctx.skip_csp),
-                Err(err) => db_error_response(err, ctx),
-            })
+            let proj = match res {
+                Ok(proj) => proj,
+                Err(err) => return Some(db_error_response(err, ctx)),
+            };
+            let project_path = PathBuf::from(&proj.path);
+            let diag = tokio::task::spawn_blocking(move || diagnose_project_config(&project_path))
+                .await
+                .ok();
+            let mut payload = match serde_json::to_value(&proj) {
+                Ok(val) => val,
+                Err(_) => {
+                    return Some(json_response_opts(
+                        StatusCode::OK,
+                        &proj,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            if let Some(diag) = diag
+                && (!diag.errors.is_empty() || !diag.warnings.is_empty())
+                && let Some(obj) = payload.as_object_mut()
+                && let Ok(diag_val) = serde_json::to_value(&diag)
+            {
+                obj.insert("projectConfigDiagnostics".to_string(), diag_val);
+            }
+            Some(json_response_opts(
+                StatusCode::OK,
+                &payload,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
         }
         Some("sessions/archived") => {
             let q = parse_query_map(ctx.raw_query);
@@ -223,6 +252,13 @@ pub fn list_folder_tree(root: &Path) -> Result<FolderFilesResponse, (&'static st
 }
 
 fn read_project_checks(project_path: &Path) -> Vec<Value> {
+    let diag = diagnose_project_config(project_path);
+    if let Some(cfg) = diag.config
+        && !cfg.checks.is_empty()
+        && let Ok(Value::Array(arr)) = serde_json::to_value(&cfg.checks)
+    {
+        return arr;
+    }
     for candidate in [
         ".agentflow/config.json",
         ".codeden/config.json",

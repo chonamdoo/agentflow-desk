@@ -35,7 +35,73 @@ fn format_triage_title(issue_number: i64, title: &str) -> String {
     }
 }
 
-fn build_issue_payload(issue_number: i64, title: &str, body: &Value) -> Value {
+fn is_valid_github_segment(s: &str) -> bool {
+    !s.is_empty()
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn fallback_issue_url(project_id: Option<&str>, issue_number: i64) -> String {
+    let seg = project_id
+        .map(str::trim)
+        .filter(|s| is_valid_github_segment(s))
+        .unwrap_or("project");
+    format!("https://issue.invalid/{seg}/issues/{issue_number}")
+}
+
+fn resolve_project_issue_url(
+    conn: &Connection,
+    project_id: Option<&str>,
+    issue_number: i64,
+) -> Option<String> {
+    let pid = project_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let from_issue: Option<String> = conn
+        .query_row(
+            "SELECT url FROM github_issues WHERE project_id = ?1 AND number = ?2 LIMIT 1",
+            params![pid, issue_number],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|s: String| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if from_issue.is_some() {
+        return from_issue;
+    }
+    let github_json: Option<String> = conn
+        .query_row(
+            "SELECT github FROM projects WHERE id = ?1 LIMIT 1",
+            [pid],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let github_val = github_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())?;
+    let owner = github_val
+        .get("owner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_github_segment(s))?;
+    let repo = github_val
+        .get("repo")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_github_segment(s))?;
+    Some(format!("https://github.com/{owner}/{repo}/issues/{issue_number}"))
+}
+
+fn build_issue_payload(
+    project_id: Option<&str>,
+    issue_number: i64,
+    title: &str,
+    body: &Value,
+    resolved_url: Option<&str>,
+) -> Value {
     let mut map = match body.get("issue").and_then(Value::as_object) {
         Some(obj) => obj.clone(),
         None => Map::new(),
@@ -45,15 +111,22 @@ fn build_issue_payload(issue_number: i64, title: &str, body: &Value) -> Value {
     if !clean_title.is_empty() && !map.contains_key("title") {
         map.insert("title".to_string(), Value::String(clean_title.to_string()));
     }
-    if !map.contains_key("url")
-        && let Some(url) = body
+    let has_valid_url = map
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_valid_url {
+        let url = body
             .get("issueUrl")
             .or_else(|| body.get("url"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    {
-        map.insert("url".to_string(), Value::String(url.to_string()));
+            .or_else(|| resolved_url.map(str::trim).filter(|s| !s.is_empty()))
+            .map(ToString::to_string)
+            .unwrap_or_else(|| fallback_issue_url(project_id, issue_number));
+        map.insert("url".to_string(), Value::String(url));
     }
     Value::Object(map)
 }
@@ -255,6 +328,37 @@ pub fn find_active_session_by_work_key(
     Ok(hit)
 }
 
+fn find_active_session_by_id_and_work_key(
+    conn: &Connection,
+    session_id: &str,
+    project_id: Option<&str>,
+    work_key: &str,
+) -> Result<Option<SessionRecord>, DbError> {
+    let clean_sid = session_id.trim();
+    let clean_key = work_key.trim();
+    if clean_sid.is_empty() || clean_key.is_empty() {
+        return Ok(None);
+    }
+    let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
+    let sql = format!(
+        "{SESSION_SELECT}
+         WHERE id = ?1
+           AND archived_at IS NULL
+           AND {ACTIVE_SESSION_STATUS_PREDICATE}
+           AND work_key = ?2
+           AND ((?3 IS NULL AND project_id IS NULL) OR project_id = ?3)
+         LIMIT 1"
+    );
+    let hit = conn
+        .query_row(
+            &sql,
+            params![clean_sid, clean_key, clean_pid],
+            row_to_session,
+        )
+        .optional()?;
+    Ok(hit)
+}
+
 impl DeskDb {
     /// Reports a `ready` triage decision with active-work deduplication for `issue:<n>`.
     pub fn report_triage_ready(
@@ -315,7 +419,9 @@ impl DeskDb {
                     ));
                 }
 
-                let issue_val = build_issue_payload(issue_number, title, body);
+                let resolved_url = resolve_project_issue_url(tx, Some(pid), issue_number);
+                let issue_val =
+                    build_issue_payload(Some(pid), issue_number, title, body, resolved_url.as_deref());
                 let policy_allow_start = body
                     .get("policyAllowStart")
                     .and_then(Value::as_bool)
@@ -455,7 +561,16 @@ impl DeskDb {
                         message: "Not a triage decision".to_string(),
                     });
                 }
-                if item.status != "open" {
+                let conflict_obj = body.get("conflict").filter(|v| !v.is_null());
+                let has_conflict_override = conflict_obj.is_some();
+                let resolved_already_running = item.status == "resolved"
+                    && item
+                        .resolution
+                        .as_ref()
+                        .and_then(|r| r.get("decision"))
+                        .and_then(Value::as_str)
+                        == Some("already_running");
+                if item.status != "open" && !(has_conflict_override && resolved_already_running) {
                     return Err(DbError::Conflict {
                         code: "resolved",
                         message: "The decision was already made".to_string(),
@@ -468,7 +583,25 @@ impl DeskDb {
                     });
                 };
                 let work_key = format!("issue:{issue_number}");
-                let has_conflict_override = body.get("conflict").is_some_and(|v| !v.is_null());
+
+                let conflict_action = if let Some(conflict_val) = conflict_obj {
+                    let Some(action) = conflict_val
+                        .as_object()
+                        .and_then(|c| c.get("action").or_else(|| c.get("resolution")))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_conflict_action",
+                            message: "Conflict override requires an explicit action or resolution"
+                                .to_string(),
+                        });
+                    };
+                    Some(action)
+                } else {
+                    None
+                };
 
                 if !has_conflict_override
                     && let Some(existing) =
@@ -496,30 +629,123 @@ impl DeskDb {
                     ));
                 }
 
+                let mut force_reason: Option<String> = None;
+                match conflict_action {
+                    Some("skip") => {
+                        let resolution = json!({
+                            "decision": "skip",
+                            "workKey": work_key,
+                        });
+                        let seq = settle_triage_item_on_conn(tx, &item.id, &resolution, &now)?;
+                        let settled_item = get_inbox_item_on_conn(tx, &item.id)?;
+                        return Ok((
+                            json!({
+                                "item": settled_item,
+                                "start": {
+                                    "status": "skipped",
+                                },
+                            }),
+                            seq,
+                        ));
+                    }
+                    Some("join") => {
+                        let requested_sid = conflict_obj
+                            .and_then(|c| c.get("sessionId"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let existing_opt = if let Some(req_sid) = requested_sid {
+                            find_active_session_by_id_and_work_key(
+                                tx,
+                                req_sid,
+                                item.project_id.as_deref(),
+                                &work_key,
+                            )?
+                        } else {
+                            find_active_session_by_work_key(
+                                tx,
+                                item.project_id.as_deref(),
+                                &work_key,
+                            )?
+                        };
+                        let Some(existing) = existing_opt else {
+                            return Err(DbError::Conflict {
+                                code: "no_active_session",
+                                message: "No active session found to join".to_string(),
+                            });
+                        };
+                        let resolution = json!({
+                            "decision": "join",
+                            "workKey": work_key,
+                            "start": {
+                                "status": "joined",
+                                "sessionId": existing.id,
+                            },
+                        });
+                        let seq = settle_triage_item_on_conn(tx, &item.id, &resolution, &now)?;
+                        let settled_item = get_inbox_item_on_conn(tx, &item.id)?;
+                        return Ok((
+                            json!({
+                                "item": settled_item,
+                                "start": {
+                                    "status": "joined",
+                                    "sessionId": existing.id,
+                                    "session": existing,
+                                },
+                            }),
+                            seq,
+                        ));
+                    }
+                    Some("force") => {
+                        let Some(reason) = conflict_obj
+                            .and_then(|c| c.get("reason"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return Err(DbError::InvalidInput {
+                                code: "missing_force_reason",
+                                message: "Force resolution requires a non-empty reason".to_string(),
+                            });
+                        };
+                        force_reason = Some(reason.to_string());
+                    }
+                    None | Some("queue" | "wait") => {}
+                    Some(other) => {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_conflict_action",
+                            message: format!("Unsupported conflict action: {other}"),
+                        });
+                    }
+                }
+
                 let issue_title = item
                     .issue
                     .as_ref()
                     .and_then(|v| v.get("title"))
                     .and_then(Value::as_str)
                     .unwrap_or(&item.title);
-                let issue_val = item
-                    .issue
-                    .clone()
-                    .unwrap_or_else(|| json!({ "number": issue_number, "title": issue_title }));
-                let conflict_action = body
-                    .get("conflict")
-                    .and_then(|c| c.get("action"))
-                    .and_then(Value::as_str);
-                let session_status = if conflict_action == Some("queue") {
-                    "queued"
-                } else {
-                    "running"
+                let resolved_url =
+                    resolve_project_issue_url(tx, item.project_id.as_deref(), issue_number);
+                let issue_val = match item.issue.clone() {
+                    Some(existing_issue) => build_issue_payload(
+                        item.project_id.as_deref(),
+                        issue_number,
+                        issue_title,
+                        &json!({ "issue": existing_issue }),
+                        resolved_url.as_deref(),
+                    ),
+                    None => build_issue_payload(
+                        item.project_id.as_deref(),
+                        issue_number,
+                        issue_title,
+                        body,
+                        resolved_url.as_deref(),
+                    ),
                 };
-                let start_status = if conflict_action == Some("queue") {
-                    "queued"
-                } else {
-                    "started"
-                };
+                let is_queue = matches!(conflict_action, Some("queue" | "wait"));
+                let session_status = if is_queue { "queued" } else { "running" };
+                let start_status = if is_queue { "queued" } else { "started" };
                 let session_input = build_issue_session_input(
                     item.project_id.as_deref(),
                     issue_number,
@@ -530,13 +756,25 @@ impl DeskDb {
                     session_status,
                 );
                 let (session, _) = create_session_on_conn(tx, &session_input)?;
-                let resolution = json!({
-                    "decision": "accept",
-                    "start": {
-                        "status": start_status,
-                        "sessionId": session.id,
-                    },
-                });
+                let resolution = if let Some(reason) = force_reason {
+                    json!({
+                        "decision": "force",
+                        "reason": reason,
+                        "workKey": work_key,
+                        "start": {
+                            "status": start_status,
+                            "sessionId": session.id,
+                        },
+                    })
+                } else {
+                    json!({
+                        "decision": "accept",
+                        "start": {
+                            "status": start_status,
+                            "sessionId": session.id,
+                        },
+                    })
+                };
                 let seq = settle_triage_item_on_conn(tx, &item.id, &resolution, &now)?;
                 let settled_item = get_inbox_item_on_conn(tx, &item.id)?;
                 Ok((
@@ -547,6 +785,61 @@ impl DeskDb {
                             "sessionId": session.id,
                             "session": session,
                         },
+                    }),
+                    seq,
+                ))
+            })
+        })
+    }
+
+    pub fn decline_triage_inbox_item(
+        &self,
+        item_id: &str,
+        body: &Value,
+    ) -> Result<(Value, i64), DbError> {
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let item = get_inbox_item_on_conn(tx, item_id)?;
+                if item.kind != "triage" {
+                    return Err(DbError::InvalidInput {
+                        code: "not_triage",
+                        message: "Not a triage decision".to_string(),
+                    });
+                }
+                if item.status != "open" {
+                    return Err(DbError::Conflict {
+                        code: "resolved",
+                        message: "The decision was already made".to_string(),
+                    });
+                }
+                let reason = body
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let resolution = match reason {
+                    Some(text) => json!({ "decision": "decline", "reason": text }),
+                    None => json!({ "decision": "decline" }),
+                };
+                let res_json = serde_json::to_string(&resolution)?;
+                tx.execute(
+                    "UPDATE inbox_items
+                     SET status = 'dismissed', resolution = ?2, resolved_at = ?3, updated_at = ?3
+                     WHERE id = ?1",
+                    params![&item.id, res_json, now],
+                )?;
+                let seq = append_event_on_conn(
+                    tx,
+                    None,
+                    "inbox.updated",
+                    &json!({ "id": &item.id, "status": "dismissed", "resolution": resolution }),
+                )?;
+                let settled_item = get_inbox_item_on_conn(tx, &item.id)?;
+                Ok((
+                    json!({
+                        "item": settled_item,
+                        "start": Value::Null,
                     }),
                     seq,
                 ))
@@ -645,5 +938,100 @@ impl DeskDb {
                 Ok(Some((updated, seq)))
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn migrations_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    }
+
+    #[test]
+    fn fallback_and_project_issue_url_use_rfc2606_and_validate_owner_repo() {
+        assert_eq!(
+            fallback_issue_url(Some("proj-1"), 42),
+            "https://issue.invalid/proj-1/issues/42"
+        );
+        assert_eq!(
+            fallback_issue_url(Some(".."), 42),
+            "https://issue.invalid/project/issues/42"
+        );
+        assert_eq!(
+            fallback_issue_url(Some("a/b"), 42),
+            "https://issue.invalid/project/issues/42"
+        );
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, github, created_at, updated_at)
+                 VALUES ('p-good', 'local', 'Good', 'good', '/tmp/good', '{\"owner\":\"acme-org\",\"repo\":\"desk.app\"}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, github, created_at, updated_at)
+                 VALUES ('p-bad-slash', 'local', 'Bad1', 'bad1', '/tmp/bad1', '{\"owner\":\"evil/org\",\"repo\":\"repo\"}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, github, created_at, updated_at)
+                 VALUES ('p-bad-dotdot', 'local', 'Bad2', 'bad2', '/tmp/bad2', '{\"owner\":\"..\",\"repo\":\"repo?x=1\"}', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+
+            assert_eq!(
+                resolve_project_issue_url(conn, Some("p-good"), 9).as_deref(),
+                Some("https://github.com/acme-org/desk.app/issues/9")
+            );
+            assert_eq!(resolve_project_issue_url(conn, Some("p-bad-slash"), 9), None);
+            assert_eq!(resolve_project_issue_url(conn, Some("p-bad-dotdot"), 9), None);
+            Ok(())
+        })
+        .expect("url resolution check");
+    }
+
+    #[test]
+    fn find_active_session_by_id_and_work_key_isolates_null_project_id() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p-alpha', 'local', 'Alpha', 'alpha', '/tmp/alpha', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-proj', 'p-alpha', 'agent', '{\"kind\":\"user\"}', 'Fix #7', 'Fix #7', 'issue:7', '{\"kind\":\"repo\"}', 'claude', 'auto', 'running', '/tmp/alpha', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, title, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-null', NULL, 'agent', '{\"kind\":\"user\"}', 'Fix #7', 'Fix #7', 'issue:7', '{\"kind\":\"repo\"}', 'claude', 'auto', 'running', '/tmp', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+
+            assert!(
+                find_active_session_by_id_and_work_key(conn, "s-proj", None, "issue:7")?
+                    .is_none()
+            );
+            assert!(
+                find_active_session_by_id_and_work_key(conn, "s-proj", Some("p-alpha"), "issue:7")?
+                    .is_some()
+            );
+            assert!(
+                find_active_session_by_id_and_work_key(conn, "s-null", None, "issue:7")?
+                    .is_some()
+            );
+            assert!(
+                find_active_session_by_id_and_work_key(conn, "s-null", Some("p-alpha"), "issue:7")?
+                    .is_none()
+            );
+            Ok(())
+        })
+        .expect("project isolation check");
     }
 }

@@ -586,7 +586,7 @@ fn render_streaming_markdown_preview(
     let md_style = crate::thread_pane::MarkdownBlockStyle {
         palette,
         base_color: rgb(palette.fg),
-        code_bg: palette.tint_bg(palette.ember),
+        code_bg: palette.inline_code_bg(),
         text_size_px: 14.0,
         line_height_px: 24.0,
     };
@@ -1562,7 +1562,7 @@ fn measure_group_room_markdown_and_proposal_cards(
             let md_style = crate::thread_pane::MarkdownBlockStyle {
                 palette,
                 base_color: rgb(palette.fg),
-                code_bg: palette.tint_bg(palette.ember),
+                code_bg: palette.inline_code_bg(),
                 text_size_px: 13.0,
                 line_height_px: 20.0,
             };

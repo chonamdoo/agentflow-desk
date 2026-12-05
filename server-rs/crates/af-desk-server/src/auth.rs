@@ -1386,7 +1386,7 @@ pub fn percent_decode_strict(input: &str) -> String {
     decode_percent_bytes(input, false)
 }
 
-fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, ()> {
+pub(crate) fn decode_uri_component_strict(bytes: &[u8]) -> Result<String, ()> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
     while idx < bytes.len() {

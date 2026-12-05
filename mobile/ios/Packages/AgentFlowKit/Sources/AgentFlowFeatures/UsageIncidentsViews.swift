@@ -58,12 +58,15 @@ public struct UsageView: View {
                         EmptyStateCard(title: "한도 정보가 없습니다", detail: "관측된 프로바이더 한도가 없습니다.")
                     }
                     ForEach(usage.limits) { window in
+                        let presentation = Self.limitPresentation(for: window)
                         row(
                             title: window.label,
-                            trailing: window.usedPercent.map { "\($0)%" } ?? "—",
-                            trailingColor: limitColor(window.status, palette: palette, text: true),
+                            trailing: presentation.trailing,
+                            trailingColor: presentation.isNeutral
+                                ? palette.fg3
+                                : limitColor(window.status, palette: palette, text: true),
                             barColor: limitColor(window.status, palette: palette, text: false),
-                            fraction: Double(window.usedPercent ?? 0) / 100,
+                            fraction: presentation.fraction,
                             caption: window.resetsAt.map { "재개 \(BoardCard.clock($0))" },
                             palette: palette
                         )
@@ -145,12 +148,29 @@ public struct UsageView: View {
         }
     }
 
+    nonisolated struct LimitPresentation: Equatable, Sendable {
+        let trailing: String
+        let fraction: Double?
+        let isNeutral: Bool
+    }
+
+    nonisolated static func limitPresentation(for window: UsageLimitWindow) -> LimitPresentation {
+        guard let usedPercent = window.usedPercent else {
+            return LimitPresentation(trailing: "미확인", fraction: nil, isNeutral: true)
+        }
+        return LimitPresentation(
+            trailing: "\(usedPercent)%",
+            fraction: Double(usedPercent) / 100,
+            isNeutral: false
+        )
+    }
+
     private func row(
         title: String,
         trailing: String,
         trailingColor: Color,
         barColor: Color,
-        fraction: Double,
+        fraction: Double?,
         caption: String?,
         palette: AgentFlowPalette
     ) -> some View {
@@ -160,17 +180,19 @@ public struct UsageView: View {
                 Spacer(minLength: 0)
                 Text(trailing).font(AgentFlowFont.monoSmall).foregroundStyle(trailingColor)
             }
-            GeometryReader { proxy in
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(palette.sunk)
-                        .overlay(Capsule().strokeBorder(palette.line, lineWidth: 1))
-                    Capsule()
-                        .fill(barColor)
-                        .frame(width: proxy.size.width * min(max(fraction, 0), 1))
+            if let fraction {
+                GeometryReader { proxy in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(palette.sunk)
+                            .overlay(Capsule().strokeBorder(palette.line, lineWidth: 1))
+                        Capsule()
+                            .fill(barColor)
+                            .frame(width: proxy.size.width * min(max(fraction, 0), 1))
+                    }
                 }
+                .frame(height: 8)
             }
-            .frame(height: 8)
             if let caption {
                 Text(caption).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
             }

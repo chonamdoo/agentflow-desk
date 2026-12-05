@@ -743,6 +743,8 @@ data class UsageSeriesDto(
 @Serializable
 data class RateLimitWindowDto(
     val provider: String = "",
+    val accountId: String? = null,
+    val accountLabel: String? = null,
     val windowId: String = "",
     val label: String = "",
     val status: String = "ok",

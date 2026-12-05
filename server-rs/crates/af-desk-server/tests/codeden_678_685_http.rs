@@ -399,3 +399,225 @@ async fn http_and_ws_triage_dedup_and_runner_session_idle_lifecycle() {
     srv.wait().await.expect("server clean exit");
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[tokio::test]
+async fn http_triage_accept_and_decline_decode_percent_encoded_item_id_and_populate_issue_url() {
+    let temp = unique_temp_dir("triage-percent");
+    let lock_home = temp.join("home");
+    let data_dir = temp.join("data");
+    let proj_dir = temp.join("proj");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&proj_dir).expect("proj dir");
+
+    let token = "codeden-triage-percent-token-0123456789";
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-triage-percent".to_string(),
+        instance_id: "inst-triage-percent".to_string(),
+        attach_port: None,
+        headless_host: false,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let port = srv.port();
+
+    let (st, proj_resp) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "EncodedTriageProj", "path": proj_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let project_id = proj_resp["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (st, report_73) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/automations/triage/report",
+        Some(json!({
+            "projectId": project_id,
+            "issueNumber": 73,
+            "title": "Encoded accept conflict"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "report_73={report_73}");
+    let url_73 = report_73["item"]["issue"]["url"]
+        .as_str()
+        .expect("issue.url must always be populated as a string");
+    assert!(
+        url_73.starts_with("https://issue.invalid/"),
+        "issue.url must use RFC 2606 issue.invalid fallback for Zod GitHubIssueRef, got: {url_73:?}"
+    );
+    let encoded_73 = format!("triage%3A{project_id}%3A73");
+
+    let (st, sess_73) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "workKey": "issue:73",
+            "status": "running",
+            "title": "#73 Active work"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sid_73 = sess_73["sessionId"].as_str().expect("sid 73").to_string();
+
+    let (st, conflict_resp) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/automations/triage/{encoded_73}/accept"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "conflict_resp={conflict_resp}");
+    assert_eq!(conflict_resp["start"]["status"], "conflict");
+    assert_eq!(conflict_resp["start"]["existing"]["id"], sid_73);
+
+    let (st, join_resp) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/automations/triage/{encoded_73}/accept"),
+        Some(json!({ "conflict": { "action": "join", "sessionId": sid_73 } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "join_resp={join_resp}");
+    assert_eq!(join_resp["start"]["status"], "joined");
+    assert_eq!(join_resp["start"]["sessionId"], sid_73);
+
+    let (st, report_74) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/automations/triage/report",
+        Some(json!({
+            "projectId": project_id,
+            "issueNumber": 74,
+            "title": "Encoded skip conflict"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "report_74={report_74}");
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": project_id,
+            "role": "agent",
+            "workKey": "issue:74",
+            "status": "running",
+            "title": "#74 Active work"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let encoded_74 = format!("triage%3A{project_id}%3A74");
+    let (st, conflict_74) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/automations/triage/{encoded_74}/accept"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "conflict_74={conflict_74}");
+    assert_eq!(conflict_74["start"]["status"], "conflict");
+
+    let (st, skip_74) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/automations/triage/{encoded_74}/accept"),
+        Some(json!({ "conflict": { "action": "skip" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "skip_74={skip_74}");
+    assert_eq!(skip_74["start"]["status"], "skipped");
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/automations/triage/report",
+        Some(json!({
+            "projectId": project_id,
+            "issueNumber": 75,
+            "title": "Encoded decline"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let encoded_75 = format!("triage%3A{project_id}%3A75");
+    let (st, decline_75) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/automations/triage/{encoded_75}/decline"),
+        Some(json!({ "reason": "defer to backlog" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "decline_75={decline_75}");
+    assert_eq!(decline_75["item"]["status"], "dismissed");
+    assert!(decline_75["start"].is_null());
+
+    for bad_id in ["%ZZ", "%FF", "%20", "a%2Fb", "a..b", "a%2E%2Eb"] {
+        let (st, err_resp) = http_req(
+            port,
+            token,
+            Method::POST,
+            &format!("/api/automations/triage/{bad_id}/accept"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for bad_id={bad_id}, got {err_resp}"
+        );
+        assert_eq!(err_resp["error"]["code"], "invalid_request");
+    }
+    let (st_dotdot, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/automations/triage/%2E%2E/accept",
+        Some(json!({})),
+    )
+    .await;
+    assert!(
+        matches!(st_dotdot, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND),
+        "expected 400 or 404 for %2E%2E, got {st_dotdot}"
+    );
+
+    let (st, _) = http_req(port, token, Method::POST, "/api/shutdown", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK);
+    srv.wait().await.expect("server clean exit");
+    let _ = fs::remove_dir_all(&temp);
+}

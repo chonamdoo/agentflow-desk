@@ -379,7 +379,7 @@ fn prepare_chat_attachments(
                 ),
             ));
         }
-        let bytes = decode_base64_relaxed(encoded_body).ok_or_else(|| {
+        let mut bytes = decode_base64_relaxed(encoded_body).ok_or_else(|| {
             AttachmentError::new(
                 StatusCode::BAD_REQUEST,
                 "invalid_attachment_encoding",
@@ -403,6 +403,18 @@ fn prepare_chat_attachments(
                 ),
             ));
         }
+        let (verified_mime, ext, is_image) =
+            verify_mime_and_magic(declared_mime, raw_name, &mut bytes)?;
+        if bytes.len() > MAX_SINGLE_ATTACHMENT_BYTES {
+            return Err(AttachmentError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "attachment_too_large",
+                format!(
+                    "Single attachment exceeds maximum size of {} bytes",
+                    MAX_SINGLE_ATTACHMENT_BYTES
+                ),
+            ));
+        }
         total_bytes = total_bytes.saturating_add(bytes.len());
         if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
             return Err(AttachmentError::new(
@@ -414,8 +426,6 @@ fn prepare_chat_attachments(
                 ),
             ));
         }
-        let (verified_mime, ext, is_image) =
-            verify_mime_and_magic(declared_mime, raw_name, &bytes)?;
         let disk_safe_name = sanitize_attachment_name(raw_name, index + 1, ext);
         let display_name = sanitize_display_attachment_name(raw_name, &disk_safe_name);
         prepared.push(PreparedAttachment::Upload {
@@ -1027,7 +1037,7 @@ fn is_non_text_inferred_mime(mime: &str) -> bool {
 fn verify_mime_and_magic(
     declared_mime: &str,
     raw_name: &str,
-    bytes: &[u8],
+    bytes: &mut Vec<u8>,
 ) -> Result<(&'static str, &'static str, bool), AttachmentError> {
     let mut normalized = declared_mime
         .split(';')
@@ -1309,38 +1319,42 @@ fn verify_mime_and_magic(
         }
         "text/plain" | "text/x-log" => {
             let ext = infer_text_ext_from_name(raw_name).unwrap_or("txt");
-            ensure_utf8_text(bytes, "text/plain", ext)
+            ensure_utf8_text(bytes, "text/plain", ext, true)
         }
-        "text/markdown" | "text/x-markdown" => ensure_utf8_text(bytes, "text/markdown", "md"),
-        "text/csv" => ensure_utf8_text(bytes, "text/csv", "csv"),
-        "text/tab-separated-values" => ensure_utf8_text(bytes, "text/tab-separated-values", "tsv"),
+        "text/markdown" | "text/x-markdown" => ensure_utf8_text(bytes, "text/markdown", "md", true),
+        "text/csv" => ensure_utf8_text(bytes, "text/csv", "csv", true),
+        "text/tab-separated-values" => {
+            ensure_utf8_text(bytes, "text/tab-separated-values", "tsv", true)
+        }
         "application/json" | "text/json" => {
             let ext = infer_text_ext_from_name(raw_name).unwrap_or("json");
-            ensure_utf8_text(bytes, "application/json", ext)
+            ensure_utf8_text(bytes, "application/json", ext, true)
         }
         "application/x-ndjson" | "application/jsonl" => {
-            ensure_utf8_text(bytes, "application/x-ndjson", "jsonl")
+            ensure_utf8_text(bytes, "application/x-ndjson", "jsonl", true)
         }
-        "application/xml" | "text/xml" => ensure_utf8_text(bytes, "application/xml", "xml"),
+        "application/xml" | "text/xml" => ensure_utf8_text(bytes, "application/xml", "xml", true),
         "application/yaml" | "application/x-yaml" | "text/yaml" | "text/x-yaml" => {
             let ext = infer_text_ext_from_name(raw_name).unwrap_or("yaml");
-            ensure_utf8_text(bytes, "application/yaml", ext)
+            ensure_utf8_text(bytes, "application/yaml", ext, true)
         }
-        "application/toml" | "text/x-toml" => ensure_utf8_text(bytes, "application/toml", "toml"),
+        "application/toml" | "text/x-toml" => {
+            ensure_utf8_text(bytes, "application/toml", "toml", true)
+        }
         "application/javascript" | "text/javascript" => {
             let ext = infer_text_ext_from_name(raw_name).unwrap_or("js");
-            ensure_utf8_text(bytes, "application/javascript", ext)
+            ensure_utf8_text(bytes, "application/javascript", ext, true)
         }
         "application/typescript" | "text/typescript" => {
             let ext = infer_text_ext_from_name(raw_name).unwrap_or("ts");
-            ensure_utf8_text(bytes, "application/typescript", ext)
+            ensure_utf8_text(bytes, "application/typescript", ext, true)
         }
-        "image/svg+xml" => ensure_utf8_text(bytes, "image/svg+xml", "svg"),
-        "text/html" => ensure_utf8_text(bytes, "text/html", "html"),
-        "text/css" => ensure_utf8_text(bytes, "text/css", "css"),
+        "image/svg+xml" => ensure_utf8_text(bytes, "image/svg+xml", "svg", true),
+        "text/html" => ensure_utf8_text(bytes, "text/html", "html", true),
+        "text/css" => ensure_utf8_text(bytes, "text/css", "css", true),
         other if other.starts_with("text/") => {
             let ext = infer_text_ext_from_name(raw_name).unwrap_or("txt");
-            ensure_utf8_text(bytes, "text/plain", ext)
+            ensure_utf8_text(bytes, "text/plain", ext, true)
         }
         other
             if !other.starts_with("image/")
@@ -1356,7 +1370,7 @@ fn verify_mime_and_magic(
                     format!("Unsupported attachment MIME type: {declared_mime}"),
                 ));
             }
-            ensure_utf8_text(bytes, "text/plain", "txt")
+            ensure_utf8_text(bytes, "text/plain", "txt", false)
         }
         _ => Err(AttachmentError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -1366,11 +1380,54 @@ fn verify_mime_and_magic(
     }
 }
 
+fn decode_utf16_bom_to_utf8(bytes: &[u8]) -> Option<Result<Vec<u8>, AttachmentError>> {
+    let (little_endian, payload) = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        (true, rest)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        (false, rest)
+    } else {
+        return None;
+    };
+    if !payload.len().is_multiple_of(2) {
+        return Some(Err(AttachmentError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_attachment_type",
+            "UTF-16 text attachment has odd byte length",
+        )));
+    }
+    let units = payload.chunks_exact(2).map(|pair| {
+        if little_endian {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+        }
+    });
+    let mut out = String::with_capacity(payload.len());
+    for decoded in char::decode_utf16(units) {
+        match decoded {
+            Ok('\0') | Err(_) => {
+                return Some(Err(AttachmentError::new(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "unsupported_attachment_type",
+                    "Text attachment must be valid UTF-8 or UTF-16 without NUL characters",
+                )));
+            }
+            Ok(ch) => out.push(ch),
+        }
+    }
+    Some(Ok(out.into_bytes()))
+}
+
 fn ensure_utf8_text(
-    bytes: &[u8],
+    bytes: &mut Vec<u8>,
     mime: &'static str,
     ext: &'static str,
+    allow_utf16_bom: bool,
 ) -> Result<(&'static str, &'static str, bool), AttachmentError> {
+    if allow_utf16_bom && let Some(transcoded) = decode_utf16_bom_to_utf8(bytes) {
+        *bytes = transcoded?;
+        return Ok((mime, ext, false));
+    }
     if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
         return Err(AttachmentError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,

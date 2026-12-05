@@ -683,6 +683,10 @@ impl ThemePalette {
         rgba((self.ember << 8) | 0x4d)
     }
 
+    pub fn inline_code_bg(&self) -> Rgba {
+        transparent()
+    }
+
     pub fn agent_color(&self, index: usize) -> Rgba {
         rgb(self.agents[index % self.agents.len()])
     }
@@ -1375,6 +1379,49 @@ mod tests {
                     line.trim()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn inline_code_bg_is_transparent_and_not_ember_in_dark_and_light_themes() {
+        fn channel_lin(v: f32) -> f32 {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn rel_luminance(c: Rgba) -> f32 {
+            0.2126 * channel_lin(c.r) + 0.7152 * channel_lin(c.g) + 0.0722 * channel_lin(c.b)
+        }
+        fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
+            let la = rel_luminance(a);
+            let lb = rel_luminance(b);
+            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+            (hi + 0.05) / (lo + 0.05)
+        }
+
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = ThemePalette::for_mode(mode);
+            let code_bg = p.inline_code_bg();
+            let ember_tint = p.tint_bg(p.ember);
+            assert_eq!(code_bg.a, 0.0);
+            assert_ne!(code_bg, ember_tint);
+
+            let fg_vs_bg = contrast_ratio(rgb(p.ember), rgb(p.bg));
+            let fg_vs_bubble = contrast_ratio(rgb(p.ember), rgb(p.s2));
+            let min_ratio = match mode {
+                ThemeMode::Dark => 9.0,
+                ThemeMode::Light => 3.0,
+            };
+            assert!(
+                fg_vs_bg >= min_ratio,
+                "mode={mode:?} ember vs bg contrast {fg_vs_bg:.2} < {min_ratio}"
+            );
+            assert!(
+                fg_vs_bubble >= min_ratio,
+                "mode={mode:?} ember vs bubble contrast {fg_vs_bubble:.2} < {min_ratio}"
+            );
         }
     }
 }

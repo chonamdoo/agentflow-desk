@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -85,10 +85,29 @@ const EXECUTOR_ERROR_PREFIXES: [&str; 3] = [
     "failed to construct executor:",
     "executor error:",
 ];
+const GOOGLE_RPC_ERROR_STATUSES: [&str; 16] = [
+    "CANCELLED",
+    "UNKNOWN",
+    "INVALID_ARGUMENT",
+    "DEADLINE_EXCEEDED",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "ABORTED",
+    "OUT_OF_RANGE",
+    "UNIMPLEMENTED",
+    "INTERNAL",
+    "UNAVAILABLE",
+    "DATA_LOSS",
+    "UNAUTHENTICATED",
+];
 const USER_MESSAGE_MARKER: &str = "[User Message]\n";
-const NON_USER_CONTEXT_PREFIXES: [&str; 6] = [
+const NON_USER_CONTEXT_PREFIXES: [&str; 7] = [
     "[Role & Workspace Context]",
     "[Previous Conversation Handoff]",
+    "[Conversation Summary]",
     "[Shared Room Transcript]",
     "[Group Room Context]",
     "[Bot Instructions]",
@@ -1052,6 +1071,86 @@ fn permission_outcome(profile: ToolProfile, params: &Value) -> Value {
     permission_outcome_for_policy(profile, default_policy_for_profile(profile), params)
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then_some(&text[prefix.len()..])
+}
+
+fn starts_with_http_4xx_5xx(rest: &str) -> bool {
+    let bytes = rest.trim_start().as_bytes();
+    bytes.len() >= 3
+        && matches!(bytes[0], b'4' | b'5')
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+        && !bytes.get(3).is_some_and(u8::is_ascii_digit)
+}
+
+fn starts_with_google_rpc_error_status(rest: &str) -> bool {
+    GOOGLE_RPC_ERROR_STATUSES.iter().any(|status| {
+        let Some(after) = strip_prefix_ignore_ascii_case(rest, status) else {
+            return false;
+        };
+        if after
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return false;
+        }
+        strip_prefix_ignore_ascii_case(after.trim_start(), "(code ").is_some_and(|code_rest| {
+            code_rest
+                .trim_start()
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+        })
+    })
+}
+
+fn is_standalone_bare_request_failed_frame(rest: &str) -> bool {
+    if rest.contains('\n') {
+        return false;
+    }
+    if let Some(after) = strip_prefix_ignore_ascii_case(rest, "request failed with status ") {
+        let code_part = after.trim_start();
+        if !starts_with_http_4xx_5xx(code_part) {
+            return false;
+        }
+        let tail = code_part[3..].trim();
+        return tail.is_empty() || tail == "." || tail.starts_with(':');
+    }
+    if let Some(after) =
+        strip_prefix_ignore_ascii_case(rest, "request failed with empty body (code ")
+    {
+        let code_part = after.trim_start();
+        if !starts_with_http_4xx_5xx(code_part) {
+            return false;
+        }
+        let Some(after_paren) = code_part[3..].trim_start().strip_prefix(')') else {
+            return false;
+        };
+        let tail = after_paren.trim();
+        return tail.is_empty() || tail == "." || tail.starts_with(':');
+    }
+    false
+}
+
+fn starts_with_request_failed_label(rest: &str) -> bool {
+    if let Some(after) = strip_prefix_ignore_ascii_case(rest, "request failed (code ") {
+        return starts_with_http_4xx_5xx(after);
+    }
+    if let Some(after) = strip_prefix_ignore_ascii_case(rest, "request failed with status ") {
+        return starts_with_http_4xx_5xx(after);
+    }
+    if let Some(after) =
+        strip_prefix_ignore_ascii_case(rest, "request failed with empty body (code ")
+    {
+        return starts_with_http_4xx_5xx(after);
+    }
+    false
+}
+
 fn starts_with_executor_error_label(after_warning: &str) -> bool {
     let rest = after_warning
         .strip_prefix('\u{fe0f}')
@@ -1060,6 +1159,8 @@ fn starts_with_executor_error_label(after_warning: &str) -> bool {
     EXECUTOR_ERROR_PREFIXES
         .iter()
         .any(|prefix| starts_with_ignore_ascii_case(rest, prefix))
+        || starts_with_google_rpc_error_status(rest)
+        || starts_with_request_failed_label(rest)
 }
 
 fn has_closing_fence(rest: &str, fence_byte: u8, min_len: usize) -> bool {
@@ -1129,7 +1230,7 @@ fn in_code_ranges(ranges: &[(usize, usize)], idx: usize) -> bool {
         .any(|(start, end)| idx >= *start && idx < *end)
 }
 
-fn extract_executor_error_frame(text: &str) -> Option<String> {
+pub fn extract_executor_error_frame(text: &str) -> Option<String> {
     let warning_len = '\u{26a0}'.len_utf8();
     let code_ranges = markdown_code_ranges(text);
     for (idx, _) in text.rmatch_indices('\u{26a0}') {
@@ -1145,6 +1246,14 @@ fn extract_executor_error_frame(text: &str) -> Option<String> {
         if is_full_frame || is_trailing_frame {
             return Some(truncate_utf8_chars(tail, MAX_ACP_ERROR_CHARS).to_string());
         }
+    }
+    let leading_ws = text.len() - text.trim_start().len();
+    let trimmed = text.trim();
+    if !trimmed.is_empty()
+        && !in_code_ranges(&code_ranges, leading_ws)
+        && is_standalone_bare_request_failed_frame(trimmed)
+    {
+        return Some(truncate_utf8_chars(trimmed, MAX_ACP_ERROR_CHARS).to_string());
     }
     None
 }
@@ -1280,7 +1389,7 @@ fn escape_bare_slash_tokens(text: &str) -> String {
     out
 }
 
-fn guard_non_user_slash_commands(prompt: &str) -> String {
+pub fn guard_non_user_slash_commands(prompt: &str) -> String {
     if prompt.starts_with(USER_MESSAGE_MARKER) {
         return prompt.to_string();
     }
@@ -1397,11 +1506,16 @@ struct TurnState<F> {
     text_tail: String,
     text_truncated: bool,
     text_has_content: bool,
+    saw_tool_activity: bool,
+    post_tool_text_bytes: Vec<u8>,
+    post_tool_text_truncated: bool,
+    post_tool_text_has_content: bool,
     diagnostics: Vec<String>,
     tool_events: Vec<Value>,
     file_sink: Option<FileEvidenceSink>,
     evidence_sink: Option<TurnExecutionEvidenceSink>,
     seen_tool_calls: HashSet<String>,
+    tool_event_index_by_id: HashMap<String, usize>,
     usage: CliUsageSnapshot,
     sink: UsageSnapshotSink,
     saw_output: bool,
@@ -1442,11 +1556,16 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             text_tail: String::new(),
             text_truncated: false,
             text_has_content: false,
+            saw_tool_activity: false,
+            post_tool_text_bytes: Vec::new(),
+            post_tool_text_truncated: false,
+            post_tool_text_has_content: false,
             diagnostics: Vec::new(),
             tool_events: Vec::new(),
             file_sink: None,
             evidence_sink: None,
             seen_tool_calls: HashSet::new(),
+            tool_event_index_by_id: HashMap::new(),
             usage: CliUsageSnapshot::default(),
             sink,
             saw_output: false,
@@ -1775,6 +1894,9 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let Some(update) = params.get("update") else {
             return;
         };
+        if is_replay_notification(params, update) {
+            return;
+        }
         match update.get("sessionUpdate").and_then(Value::as_str) {
             Some("current_mode_update" | "config_option_update") => {
                 self.sync_setup(update);
@@ -1788,21 +1910,32 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 }
             }
             Some("tool_call" | "tool_call_update") => {
-                self.record_evidence(|ev| {
-                    ev.tool_use_count = ev.tool_use_count.saturating_add(1);
-                });
+                if self.capture_updates || self.prompt_dispatched {
+                    self.record_evidence(|ev| {
+                        ev.tool_use_count = ev.tool_use_count.saturating_add(1);
+                    });
+                }
                 if self.capture_updates {
                     self.absorb_tool_call(update);
                 }
             }
             Some("usage_update") => {
-                self.observe_acp_usage_tokens_from_update(update);
+                if self.capture_updates || self.prompt_dispatched {
+                    self.observe_acp_usage_tokens_from_update(update);
+                }
                 if self.capture_updates {
                     self.absorb_usage_update(update);
                 }
             }
             _ => {}
         }
+    }
+
+    fn reset_post_tool_text_segment(&mut self) {
+        self.saw_tool_activity = true;
+        self.post_tool_text_bytes.clear();
+        self.post_tool_text_truncated = false;
+        self.post_tool_text_has_content = false;
     }
 
     fn absorb_message_chunk(&mut self, update: &Value) {
@@ -1824,6 +1957,16 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     MAX_CLI_STDOUT_BYTES,
                     text.as_bytes(),
                 );
+                if self.saw_tool_activity {
+                    self.post_tool_text_has_content =
+                        self.post_tool_text_has_content || !text.trim().is_empty();
+                    append_capped_chunk(
+                        &mut self.post_tool_text_bytes,
+                        &mut self.post_tool_text_truncated,
+                        MAX_CLI_STDOUT_BYTES,
+                        text.as_bytes(),
+                    );
+                }
                 appended = true;
             }
         }
@@ -1844,14 +1987,20 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         if let Some(files) = &self.file_sink {
             files.lock().expect("file evidence").acp(update);
         }
-        if self.seen_tool_calls.len() >= MAX_SEEN_TOOL_CALLS {
-            return;
-        }
         let Some(raw_id) = update.get("toolCallId").and_then(Value::as_str) else {
             return;
         };
         let bounded_id = truncate_utf8_chars(raw_id, MAX_TOOL_CALL_ID_CHARS);
         if self.seen_tool_calls.contains(bounded_id) {
+            if let Some(&idx) = self.tool_event_index_by_id.get(bounded_id)
+                && let Some(entry) = self.tool_events.get_mut(idx)
+                && apply_tool_call_update_fields(entry, update)
+            {
+                self.emit_output_progress();
+            }
+            return;
+        }
+        if self.seen_tool_calls.len() >= MAX_SEEN_TOOL_CALLS {
             return;
         }
         if self
@@ -1876,8 +2025,18 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         {
             detail = path.to_string();
         }
+        self.reset_post_tool_text_segment();
         self.seen_tool_calls.insert(bounded_id.to_string());
+        let prev_len = self.tool_events.len();
         push_activity_event(&mut self.tool_events, "tool", name, &detail);
+        if self.tool_events.len() > prev_len {
+            let idx = self.tool_events.len() - 1;
+            self.tool_event_index_by_id
+                .insert(bounded_id.to_string(), idx);
+            if let Some(entry) = self.tool_events.get_mut(idx) {
+                let _ = apply_tool_call_update_fields(entry, update);
+            }
+        }
         self.emit_output_progress();
     }
 
@@ -1955,6 +2114,13 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 let machine_fallback = !self.text_has_content;
                 let text = if machine_fallback {
                     String::new()
+                } else if self.saw_tool_activity && self.post_tool_text_has_content {
+                    finalize_capped_stream_bytes(
+                        &self.post_tool_text_bytes,
+                        MAX_CLI_STDOUT_BYTES,
+                        self.post_tool_text_truncated,
+                        "stdout",
+                    )
                 } else {
                     finalize_capped_stream_bytes(
                         &self.text_bytes,
@@ -1976,6 +2142,55 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             }
         }
     }
+}
+
+fn is_replay_notification(params: &Value, update: &Value) -> bool {
+    params
+        .pointer("/_meta/isReplay")
+        .or_else(|| update.pointer("/_meta/isReplay"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn extract_tool_call_exit_code(update: &Value) -> Option<i64> {
+    update
+        .get("exitCode")
+        .or_else(|| update.get("exit_code"))
+        .or_else(|| update.pointer("/rawOutput/exitCode"))
+        .or_else(|| update.pointer("/rawOutput/exit_code"))
+        .or_else(|| update.pointer("/result/exitCode"))
+        .or_else(|| update.pointer("/result/exit_code"))
+        .or_else(|| update.pointer("/_meta/exitCode"))
+        .or_else(|| update.pointer("/_meta/exit_code"))
+        .and_then(Value::as_i64)
+}
+
+fn apply_tool_call_update_fields(entry: &mut Value, update: &Value) -> bool {
+    let Some(obj) = entry.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(status) = update
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let bounded = truncate_utf8_chars(status, 64);
+        if obj.get("status").and_then(Value::as_str) != Some(bounded) {
+            obj.insert("status".to_string(), Value::String(bounded.to_string()));
+            changed = true;
+        }
+    }
+    if let Some(exit_code) = extract_tool_call_exit_code(update)
+        && (obj.get("exitCode").and_then(Value::as_i64) != Some(exit_code)
+            || obj.get("exit_code").and_then(Value::as_i64) != Some(exit_code))
+    {
+        obj.insert("exitCode".to_string(), Value::from(exit_code));
+        obj.insert("exit_code".to_string(), Value::from(exit_code));
+        changed = true;
+    }
+    changed
 }
 
 async fn read_bounded_line<R: AsyncRead + Unpin>(
@@ -6788,5 +7003,360 @@ done
             &req,
         );
         assert_eq!(outcome["optionId"], "reject");
+    }
+
+    #[tokio::test]
+    async fn p0_3_replay_notifications_during_load_and_is_replay_do_not_poison_evidence() {
+        let evidence = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(true)));
+        let (client, agent) = tokio::io::duplex(1 << 16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let mut out = String::new();
+                match method {
+                    "initialize" => {
+                        out.push_str(&format!(
+                            "{}\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": { "loadSession": true }
+                                }
+                            })
+                        ));
+                    }
+                    "session/load" => {
+                        out.push_str(&format!(
+                            "{}\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "hist-1",
+                                    "update": {
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": "hist-tc-1",
+                                        "title": "Run shell",
+                                        "kind": "execute"
+                                    }
+                                }
+                            })
+                        ));
+                        out.push_str(&format!(
+                            "{}\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "hist-1",
+                                    "update": {
+                                        "sessionUpdate": "usage_update",
+                                        "usage": { "inputTokens": 9999, "outputTokens": 888 }
+                                    }
+                                }
+                            })
+                        ));
+                        out.push_str(&format!(
+                            "{}\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "sessionId": "hist-1" }
+                            })
+                        ));
+                    }
+                    "session/prompt" => {
+                        out.push_str(&format!(
+                            "{}\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "hist-1",
+                                    "_meta": { "isReplay": true },
+                                    "update": {
+                                        "sessionUpdate": "tool_call",
+                                        "toolCallId": "late-replay-tc",
+                                        "title": "Old edit",
+                                        "kind": "edit"
+                                    }
+                                }
+                            })
+                        ));
+                        out.push_str(&format!(
+                            "{}\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "hist-1",
+                                    "update": {
+                                        "sessionUpdate": "usage_update",
+                                        "_meta": { "isReplay": true },
+                                        "usage": { "inputTokens": 7777, "outputTokens": 666 }
+                                    }
+                                }
+                            })
+                        ));
+                        out.push_str(&format!(
+                            "{}\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "hist-1",
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": "clean reply" }
+                                    }
+                                }
+                            })
+                        ));
+                        out.push_str(&format!(
+                            "{}\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "stopReason": "end_turn" }
+                            })
+                        ));
+                    }
+                    _ => {
+                        out.push_str(&format!(
+                            "{}\n",
+                            json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                        ));
+                    }
+                }
+                agent_write.write_all(out.as_bytes()).await.expect("write");
+            }
+        });
+
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(30),
+            |_| {},
+        );
+        state.evidence_sink = Some(Arc::clone(&evidence));
+        let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
+        let mut turn_plan = plan(ToolProfile::WriteWorker);
+        turn_plan.resume_session_id = Some("hist-1".to_string());
+        let stop = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work")
+            .await
+            .expect("turn ok");
+        assert_eq!(stop, "end_turn");
+        drop(conn);
+        let _ = agent_task.await;
+
+        let ev = evidence.lock().expect("ev").clone();
+        assert_eq!(ev.tool_use_count, 0);
+        assert_eq!(ev.output_text_bytes, "clean reply".len() as u64);
+        assert_eq!(ev.usage.input_tokens, 0);
+        assert_eq!(ev.usage.output_tokens, 0);
+        let output = state.finish("end_turn").expect("output");
+        assert_eq!(output.parsed.text, "clean reply");
+        assert!(output.parsed.tool_events.is_empty());
+
+        let failed_load_ev = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(true)));
+        let mut load_state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(30),
+            |_| {},
+        );
+        load_state.session_id = Some("hist-fail".to_string());
+        load_state.evidence_sink = Some(Arc::clone(&failed_load_ev));
+        load_state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": "hist-fail",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "hist-tc-fail",
+                    "title": "Old tool",
+                    "kind": "execute"
+                }
+            }),
+        );
+        load_state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": "hist-fail",
+                "update": {
+                    "sessionUpdate": "usage_update",
+                    "usage": { "inputTokens": 4321, "outputTokens": 123 }
+                }
+            }),
+        );
+        assert!(failed_load_ev.lock().expect("ev").is_side_effect_free());
+    }
+
+    #[test]
+    fn b1_extract_executor_error_frame_detects_rpc_statuses_and_request_failures() {
+        for frame in [
+            "⚠ NOT_FOUND (code 404): model not found",
+            "⚠ INVALID_ARGUMENT (code 400): bad request",
+            "⚠ UNAUTHENTICATED (code 401): invalid api key",
+            "⚠ PERMISSION_DENIED (code 403): forbidden",
+            "⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded",
+            "⚠ INTERNAL (code 500): backend failure",
+            "⚠ UNAVAILABLE (code 503): service unavailable",
+            "⚠ DEADLINE_EXCEEDED (code 504): request timed out",
+            "⚠ request failed (code 503): upstream error",
+            "⚠ request failed with status 502",
+            "⚠ request failed with empty body (code 500)",
+            "request failed with status 503",
+            "request failed with empty body (code 502)",
+        ] {
+            assert!(
+                extract_executor_error_frame(frame).is_some(),
+                "expected error frame match for {frame}"
+            );
+        }
+
+        for safe in [
+            "```\n⚠ RESOURCE_EXHAUSTED (code 429): example\n```\n정상 응답입니다.",
+            "인라인 `⚠ UNAVAILABLE (code 503)` 예시입니다.",
+            "앞 문단 ⚠ INTERNAL (code 500): 예시\n\n둘째 문단 정상 답변입니다.",
+            "```\nrequest failed with status 502\n```\n정상 답변입니다.",
+            "⚠ request failed (code 200): ok status should not match",
+            "Request failed with status 404 because the route was wrong; I fixed it.",
+            "Here is what happened.\n\nRequest failed with status 502",
+        ] {
+            assert!(
+                extract_executor_error_frame(safe).is_none(),
+                "expected safe text not to match: {safe}"
+            );
+        }
+    }
+
+    #[test]
+    fn b2_guard_non_user_slash_commands_handles_conversation_summary_prefix() {
+        let prompt = "[Conversation Summary]\nDiscussed /plan and /review flow.\n\n[User Message]\nPlease run /review now.";
+        let guarded = guard_non_user_slash_commands(prompt);
+        assert!(guarded.contains("`/plan`"));
+        assert!(guarded.contains("`/review` flow."));
+        assert!(guarded.ends_with("[User Message]\nPlease run /review now."));
+    }
+
+    #[test]
+    fn b3_post_tool_text_segment_and_tool_call_update_status_exit_code() {
+        let mut state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        state.session_id = Some("s-b3".to_string());
+        state.capture_updates = true;
+
+        state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": "s-b3",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Let me inspect the repository first." }
+                }
+            }),
+        );
+        state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": "s-b3",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-1",
+                    "title": "Run tests",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "rawInput": { "command": "cargo test" }
+                }
+            }),
+        );
+        state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": "s-b3",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-1",
+                    "status": "failed",
+                    "rawOutput": { "exitCode": 101 }
+                }
+            }),
+        );
+        state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": "s-b3",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Tests failed with exit code 101." }
+                }
+            }),
+        );
+        state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": "s-b3",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-1",
+                    "status": "failed",
+                    "rawOutput": { "exitCode": 101 }
+                }
+            }),
+        );
+
+        let output = state.finish("end_turn").expect("output");
+        assert_eq!(output.parsed.text, "Tests failed with exit code 101.");
+        assert_eq!(output.parsed.tool_events.len(), 1);
+        assert_eq!(output.parsed.tool_events[0]["status"], "failed");
+        assert_eq!(output.parsed.tool_events[0]["exitCode"], 101);
+        assert_eq!(output.parsed.tool_events[0]["exit_code"], 101);
+
+        let mut fallback_state = TurnState::new(
+            ToolProfile::WriteWorker,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(1),
+            |_| {},
+        );
+        fallback_state.session_id = Some("s-b3-fb".to_string());
+        fallback_state.capture_updates = true;
+        fallback_state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": "s-b3-fb",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Only pre-tool text." }
+                }
+            }),
+        );
+        fallback_state.handle_notification(
+            "session/update",
+            &json!({
+                "sessionId": "s-b3-fb",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-fb",
+                    "title": "Read file",
+                    "kind": "read"
+                }
+            }),
+        );
+        let fb_out = fallback_state.finish("end_turn").expect("fallback output");
+        assert_eq!(fb_out.parsed.text, "Only pre-tool text.");
     }
 }

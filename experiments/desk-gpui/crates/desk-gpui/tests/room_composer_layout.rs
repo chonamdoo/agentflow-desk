@@ -1011,6 +1011,124 @@ fn measure_running_room_composer_stop_and_send_matrix(
     }
 }
 
+fn measure_room_reply_picker_popover_overflow(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let palette = ThemePalette::for_mode(ThemeMode::Dark);
+    let viewport_h = 600.0_f32;
+    let viewport_w = 480.0_f32;
+    for bot_count in [0usize, 3, 12, 24] {
+        let mut bots = Vec::with_capacity(bot_count);
+        let mut members = Vec::with_capacity(bot_count);
+        for ix in 0..bot_count {
+            let bot_id = format!("bot-{ix:02}");
+            bots.push(BotListItemView {
+                bot_id: bot_id.clone(),
+                slug: format!("worker-{ix:02}"),
+                execution_mode: None,
+                name: format!("참여 봇 {ix:02} · 전략 및 코드 검토 담당"),
+                role: "검토".to_string(),
+                origin_template_id: None,
+                conversation_id: None,
+                avatar_seed: None,
+                state: "active".to_string(),
+                autonomy_level: 2,
+                approval_mode: None,
+                write_mode: Some("workspace_write".to_string()),
+                exec_tier: 2,
+                policy_epoch: 1,
+                soul_sha256: None,
+                instructions_md: None,
+                is_primary: ix == 0,
+            });
+            members.push(RoomMemberRef::Id(bot_id));
+        }
+        let room = RoomSummary {
+            room_id: "room-overflow".to_string(),
+            name: "대규모 봇 룸".to_string(),
+            mode: "group".to_string(),
+            state: "IDLE".to_string(),
+            members,
+            ..Default::default()
+        };
+        let probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+        let bots_pane = cx.new(|cx| {
+            let mut pane = BotsPane::new(cx, noop_callbacks());
+            pane.layout_probe = Some(Arc::clone(&probe));
+            pane.set_bots(bots, None, cx);
+            pane
+        });
+        let popover_bounds: Arc<Mutex<Option<Bounds<Pixels>>>> = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&popover_bounds);
+        let popover = bots_pane.update(cx, |pane, cx| {
+            pane.build_room_reply_picker_popover(&room, palette, cx)
+        });
+        let wrapper = div()
+            .w(px(viewport_w))
+            .h(px(viewport_h))
+            .flex()
+            .items_start()
+            .justify_start()
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(b) = children.first().copied()
+                    && let Ok(mut slot) = capture.lock()
+                {
+                    *slot = Some(b);
+                }
+            })
+            .child(popover)
+            .into_any_element();
+        prepaint_sized(wrapper, viewport_w, viewport_h, window, cx);
+        let measured = popover_bounds
+            .lock()
+            .expect("read popover bounds")
+            .unwrap_or_default();
+        let map = probe.lock().expect("read popover probe").clone();
+        let auto_opt = map.get("room-reply-opt-auto").copied().unwrap_or_default();
+        let all_opt = map.get("room-reply-opt-all").copied().unwrap_or_default();
+        let members_box = map.get("room-reply-picker-members").copied();
+        let pw = px_f(measured.size.width);
+        let ph = px_f(measured.size.height);
+        let members_h = members_box.map(|b| px_f(b.size.height)).unwrap_or(0.0);
+        println!(
+            "MEASURED|room_reply_picker_popover|bots={bot_count}|size={pw:.1}x{ph:.1}|auto_h={:.1}|all_h={:.1}|members_h={members_h:.1}",
+            px_f(auto_opt.size.height),
+            px_f(all_opt.size.height),
+        );
+        let tag = format!("room_reply_picker_popover(bots={bot_count})");
+        if ph <= 40.0 {
+            failures.push(format!("{tag}: collapsed height {ph:.1}"));
+        }
+        if ph > 420.0 {
+            failures.push(format!("{tag}: overflowed bounded height {ph:.1}px > 420.0px"));
+        }
+        check_inside(&tag, "auto_opt", auto_opt, measured, failures);
+        check_inside(&tag, "all_opt", all_opt, measured, failures);
+        if rects_overlap(auto_opt, all_opt) {
+            failures.push(format!("{tag}: auto_opt overlaps all_opt"));
+        }
+        if bot_count > 0 {
+            match members_box {
+                Some(members_bounds) => {
+                    check_inside(&tag, "members_scroll", members_bounds, measured, failures);
+                    if px_f(members_bounds.size.height) > 256.0 + EPS {
+                        failures.push(format!(
+                            "{tag}: members scroll height {:.1} exceeded 256px max_h",
+                            px_f(members_bounds.size.height),
+                        ));
+                    }
+                    if rects_overlap(all_opt, members_bounds) {
+                        failures.push(format!("{tag}: all_opt overlaps members_scroll"));
+                    }
+                }
+                None => failures.push(format!("{tag}: members scroll container not measured")),
+            }
+        }
+    }
+}
+
 struct RoomComposerAuditRoot;
 
 impl Render for RoomComposerAuditRoot {
@@ -1023,6 +1141,7 @@ impl Render for RoomComposerAuditRoot {
                     verify_coretext_wrapped_drag_selection(window, &mut failures);
                     verify_stop_unification_callbacks(cx, &mut failures);
                     measure_running_room_composer_stop_and_send_matrix(window, cx, &mut failures);
+                    measure_room_reply_picker_popover_overflow(window, cx, &mut failures);
                 }));
                 if outcome.is_err() {
                     eprintln!("FAIL: panic during room_composer_layout measurement");

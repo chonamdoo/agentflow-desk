@@ -1575,4 +1575,58 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
       ).toBeTruthy();
     });
   });
+
+  it("bounds group room reply-target member list with scroll while keeping auto and all pinned", () => {
+    const baseBot = SAMPLE_BOTS[0] as BotRosterItem;
+    const manyBots: BotRosterItem[] = Array.from({ length: 18 }, (_, i) => ({
+      ...baseBot,
+      botId: `bot-member-${i + 1}`,
+      name: `Member Bot ${i + 1}`,
+    }));
+    const bigRoom: BotRoomSummary = {
+      roomId: "room-many-members",
+      name: "대규모 협업 방",
+      memberCount: manyBots.length,
+      members: manyBots.map((b) => b.botId),
+      activeChainStatus: "idle",
+    };
+
+    render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={manyBots}
+          rooms={[bigRoom]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-many-members"
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const trigger = screen.getByRole("button", { name: /자동/ });
+    fireEvent.click(trigger);
+
+    const menu = screen.getByTestId("room-reply-target-menu");
+    const workspace = screen.getByTestId("bot-workspace");
+    let ancestor: HTMLElement | null = menu.parentElement;
+    while (ancestor) {
+      expect(ancestor.className).not.toContain("overflow-hidden");
+      if (ancestor === workspace) break;
+      ancestor = ancestor.parentElement;
+    }
+    const membersContainer = within(menu).getByTestId("room-reply-target-members");
+    expect(membersContainer.className).toContain("max-h-64");
+    expect(membersContainer.className).toContain("overflow-y-auto");
+    expect(membersContainer.contains(within(menu).getByTestId("room-reply-option-auto"))).toBe(
+      false,
+    );
+    expect(membersContainer.contains(within(menu).getByTestId("room-reply-option-all"))).toBe(
+      false,
+    );
+    expect(
+      within(membersContainer).getByTestId("room-reply-option-bot-bot-member-18"),
+    ).toBeTruthy();
+  });
 });

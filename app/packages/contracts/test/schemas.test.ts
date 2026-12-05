@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   AGENT_EVENT_TYPES,
@@ -631,11 +630,9 @@ describe("ui websocket", () => {
 });
 
 describe("version", () => {
-  it("matches the published codeden package version", () => {
-    const pkgUrl = new URL("../../../apps/cli/package.json", import.meta.url);
-    const pkg = JSON.parse(readFileSync(pkgUrl, "utf8")) as { version: string };
-    expect(CODEDEN_VERSION).toBe(pkg.version);
-    expect(SOURCE_VERSION).toBe(pkg.version);
+  it("matches the semantic source version", () => {
+    expect(SOURCE_VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(CODEDEN_VERSION).toBe(SOURCE_VERSION);
   });
 });
 

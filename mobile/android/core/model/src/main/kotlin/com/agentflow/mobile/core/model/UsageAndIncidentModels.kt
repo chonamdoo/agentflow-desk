@@ -8,6 +8,7 @@ data class LimitWindowRow(
     val level: LimitLevel,
     val resetsAtEpochMs: Long?,
     val stale: Boolean,
+    val key: String = "",
 )
 
 enum class BudgetLevel(val labelKo: String) {

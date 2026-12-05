@@ -6,7 +6,7 @@ import SwiftUI
 import XCTest
 
 final class MarkdownAndRoomAwaitingReplyTests: XCTestCase {
-    func testInlineParsesOnlyBoldAndCode() {
+    func testInlineParsesBoldCodeAndLinks() {
         XCTAssertEqual(MarkdownInlineParser.spans("앞 **굵게** 그리고 `code()` 끝"), [
             MarkdownInlineSpan(text: "앞 "),
             MarkdownInlineSpan(text: "굵게", isBold: true),
@@ -16,13 +16,35 @@ final class MarkdownAndRoomAwaitingReplyTests: XCTestCase {
         ])
         XCTAssertEqual(
             MarkdownInlineParser.spans("*기울임* [링크](https://x.y) ~~취소~~ \\*"),
-            [MarkdownInlineSpan(text: "*기울임* [링크](https://x.y) ~~취소~~ \\*")]
+            [
+                MarkdownInlineSpan(text: "*기울임* "),
+                MarkdownInlineSpan(text: "링크", linkURL: URL(string: "https://x.y")),
+                MarkdownInlineSpan(text: " ~~취소~~ \\*")
+            ]
+        )
+        XCTAssertEqual(
+            MarkdownInlineParser.spans(
+                "참고 **[위키](https://en.wikipedia.org/wiki/Swift_(language))** 및 [파일](Sources/App.swift) [main.rs](main.rs:42) [app.ts](app.ts:10:4) `[코드](https://a.b)` [위험](javascript:alert(1))"
+            ),
+            [
+                MarkdownInlineSpan(text: "참고 "),
+                MarkdownInlineSpan(
+                    text: "위키",
+                    isBold: true,
+                    linkURL: URL(string: "https://en.wikipedia.org/wiki/Swift_(language)")
+                ),
+                MarkdownInlineSpan(text: " 및 파일 main.rs app.ts "),
+                MarkdownInlineSpan(text: "[코드](https://a.b)", isCode: true),
+                MarkdownInlineSpan(text: " [위험](javascript:alert(1))")
+            ]
         )
     }
 
     func testInlineUnclosedMarkersStayLiteral() {
         XCTAssertEqual(MarkdownInlineParser.spans("**닫히지 않은 굵게"), [MarkdownInlineSpan(text: "**닫히지 않은 굵게")])
         XCTAssertEqual(MarkdownInlineParser.spans("`열린 코드"), [MarkdownInlineSpan(text: "`열린 코드")])
+        XCTAssertEqual(MarkdownInlineParser.spans("[닫히지 않은](https://x.y"), [MarkdownInlineSpan(text: "[닫히지 않은](https://x.y")])
+        XCTAssertEqual(MarkdownInlineParser.spans("[](https://x.y) [빈대상]()"), [MarkdownInlineSpan(text: "[](https://x.y) [빈대상]()")])
         XCTAssertEqual(MarkdownInlineParser.spans("첫 줄\n  둘째 줄"), [MarkdownInlineSpan(text: "첫 줄\n  둘째 줄")])
     }
 
@@ -42,18 +64,21 @@ final class MarkdownAndRoomAwaitingReplyTests: XCTestCase {
     func testAttributedStringCarriesBoldCodeAndMentionStyles() {
         let palette = AgentFlowPalette.dark
         let attributed = MarkdownInlineParser.attributed(
-            MarkdownInlineParser.spans("**굵게** `코드` @봇", highlightsMentions: true),
+            MarkdownInlineParser.spans("**굵게** `코드` @봇 [문서](https://example.com/docs)", highlightsMentions: true),
             palette: palette
         )
-        XCTAssertEqual(String(attributed.characters), "굵게 코드 @봇")
+        XCTAssertEqual(String(attributed.characters), "굵게 코드 @봇 문서")
         let runs = attributed.runs.map { (String(attributed[$0.range].characters), $0) }
         let bold = runs.first { $0.0 == "굵게" }?.1
         let code = runs.first { $0.0 == "코드" }?.1
         let mention = runs.first { $0.0 == "@봇" }?.1
+        let link = runs.first { $0.0 == "문서" }?.1
         XCTAssertEqual(bold?.inlinePresentationIntent, .stronglyEmphasized)
         XCTAssertEqual(code?.inlinePresentationIntent, .code)
         XCTAssertEqual(code?[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self], palette.s2)
         XCTAssertEqual(mention?[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self], palette.running)
+        XCTAssertEqual(link?.link, URL(string: "https://example.com/docs"))
+        XCTAssertEqual(link?[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self], palette.running)
     }
 
     func testBlocksHeadingsIncludingIndentedAndListsWithAllMarkers() {

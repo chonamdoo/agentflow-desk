@@ -15,8 +15,47 @@ const PERSISTABLE_RIGHT_TABS: ReadonlySet<RightTab> = new Set([
 
 export const SIDEBAR = { min: 220, max: 420, default: 268, rail: 56 } as const;
 export const RIGHT = { min: 340, max: 900, default: 460 } as const;
+const MIN_CHAT_WIDTH = 320;
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
+
+export type RightPanelLayout =
+  | { mode: "sheet" }
+  | { mode: "inline"; width: number; maxWidth: number };
+
+export function resolveRightPanelLayout({
+  viewportWidth,
+  inlineSidebar,
+  sidebarCollapsed,
+  sidebarWidth,
+  requestedRightWidth,
+  sheetPanels,
+}: {
+  viewportWidth: number;
+  inlineSidebar: boolean;
+  sidebarCollapsed: boolean;
+  sidebarWidth: number;
+  requestedRightWidth: number;
+  sheetPanels: boolean;
+}): RightPanelLayout {
+  if (sheetPanels) return { mode: "sheet" };
+  const effectiveSidebarWidth = !inlineSidebar ? 0 : sidebarCollapsed ? SIDEBAR.rail : sidebarWidth;
+  if (viewportWidth > 0) {
+    const maxInlineWidth = Math.floor(viewportWidth - effectiveSidebarWidth - MIN_CHAT_WIDTH);
+    if (maxInlineWidth < RIGHT.min) return { mode: "sheet" };
+    const maxWidth = Math.min(RIGHT.max, maxInlineWidth);
+    return {
+      mode: "inline",
+      width: clamp(requestedRightWidth, RIGHT.min, maxWidth),
+      maxWidth,
+    };
+  }
+  return {
+    mode: "inline",
+    width: clamp(requestedRightWidth, RIGHT.min, RIGHT.max),
+    maxWidth: RIGHT.max,
+  };
+}
 
 interface LayoutState {
   sidebarWidth: number;

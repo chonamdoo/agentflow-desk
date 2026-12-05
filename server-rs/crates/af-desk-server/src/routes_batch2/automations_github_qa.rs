@@ -791,44 +791,101 @@ async fn handle_triage_route(
         });
     }
     if let Some(rest) = path.strip_prefix("/automations/triage/")
-        && let Some(item_id) = rest.strip_suffix("/accept")
-        && !item_id.is_empty()
-        && !item_id.contains('/')
         && *method == Method::POST
     {
-        let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let id = item_id.to_string();
-        let data_dir = ctx.data_dir.to_path_buf();
-        let res = run_db(ctx.db, move |db| {
-            let project_id = db
-                .get_inbox_item(&id)
-                .ok()
-                .and_then(|item| item.project_id);
-            let resolved = af_desk_db::resolve_session_body_with_enabled_provider(
-                db,
-                &data_dir,
-                "task",
-                project_id.as_deref(),
-                None,
-                &body,
-            )?;
-            db.accept_triage_inbox_item(&id, &resolved)
-        })
-        .await;
-        return Some(match res {
-            Ok((mut val, seq)) => {
-                if let Some(obj) = val.as_object_mut() {
-                    obj.entry("seq").or_insert_with(|| json!(seq));
+        if let Some(raw_item_id) = rest.strip_suffix("/accept")
+            && !raw_item_id.contains('/')
+        {
+            let id = match decode_triage_item_id(raw_item_id) {
+                Ok(decoded) => decoded,
+                Err(msg) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
                 }
-                json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
-            }
-            Err(err) => db_error_response(err, &b1),
-        });
+            };
+            let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let data_dir = ctx.data_dir.to_path_buf();
+            let res = run_db(ctx.db, move |db| {
+                let project_id = db
+                    .get_inbox_item(&id)
+                    .ok()
+                    .and_then(|item| item.project_id);
+                let resolved = af_desk_db::resolve_session_body_with_enabled_provider(
+                    db,
+                    &data_dir,
+                    "task",
+                    project_id.as_deref(),
+                    None,
+                    &body,
+                )?;
+                db.accept_triage_inbox_item(&id, &resolved)
+            })
+            .await;
+            return Some(match res {
+                Ok((mut val, seq)) => {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.entry("seq").or_insert_with(|| json!(seq));
+                    }
+                    json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
+        if let Some(raw_item_id) = rest.strip_suffix("/decline")
+            && !raw_item_id.contains('/')
+        {
+            let id = match decode_triage_item_id(raw_item_id) {
+                Ok(decoded) => decoded,
+                Err(msg) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                Ok(v) => v,
+                Err(r) => return Some(*r),
+            };
+            let res = run_db(ctx.db, move |db| db.decline_triage_inbox_item(&id, &body)).await;
+            return Some(match res {
+                Ok((mut val, seq)) => {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.entry("seq").or_insert_with(|| json!(seq));
+                    }
+                    json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(err) => db_error_response(err, &b1),
+            });
+        }
     }
     None
+}
+
+fn decode_triage_item_id(raw: &str) -> Result<String, &'static str> {
+    let decoded = crate::auth::decode_uri_component_strict(raw.as_bytes())
+        .map_err(|()| "Invalid percent-encoding in triage item id")?;
+    if decoded.trim().is_empty()
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+        || decoded == "."
+        || decoded.contains("..")
+    {
+        return Err("Invalid triage item id");
+    }
+    Ok(decoded)
 }
 
 fn automation_matches_bot(auto: &af_desk_db::AutomationRecord, bot_id: &str) -> bool {

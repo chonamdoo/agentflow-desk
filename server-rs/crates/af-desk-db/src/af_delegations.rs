@@ -83,6 +83,22 @@ pub fn is_terminal_af_delegation_status(status: &str) -> bool {
     )
 }
 
+fn is_reconcilable_poll_timeout_failure(
+    existing: &AfDelegationRecord,
+    next_status: &str,
+    run_done_sha: Option<&str>,
+) -> bool {
+    existing.status == AF_DELEGATION_STATUS_FAILED
+        && existing.run_done_event_sha256.is_none()
+        && existing
+            .receipt_json
+            .as_ref()
+            .and_then(|v| v.get("reason").and_then(Value::as_str))
+            == Some("delegation_poll_timeout")
+        && next_status == AF_DELEGATION_STATUS_DONE_VERIFIED
+        && run_done_sha.is_some()
+}
+
 fn map_af_delegation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AfDelegationRecord> {
     let receipt_raw: Option<String> = r.get(14)?;
     let receipt_json = receipt_raw
@@ -269,7 +285,12 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let existing = load_af_delegation_by_id(tx, &input.delegation_id)?;
-                if is_terminal_af_delegation_status(&existing.status) {
+                let allow_timeout_reconcile = is_reconcilable_poll_timeout_failure(
+                    &existing,
+                    status,
+                    run_done_sha.as_deref(),
+                );
+                if is_terminal_af_delegation_status(&existing.status) && !allow_timeout_reconcile {
                     return Ok((existing, false));
                 }
                 let next_af_run_id = af_run_id.or(existing.af_run_id);
@@ -292,7 +313,8 @@ impl DeskDb {
                          tamper_verdict_sha256 = ?5,
                          receipt_json = ?6
                      WHERE delegation_id = ?7
-                       AND status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')",
+                       AND (status NOT IN ('DONE_VERIFIED', 'FAILED', 'CANCELLED')
+                            OR (?8 != 0 AND status = 'FAILED'))",
                     params![
                         next_af_run_id,
                         status,
@@ -301,6 +323,7 @@ impl DeskDb {
                         next_tamper_sha,
                         next_receipt_raw,
                         input.delegation_id,
+                        i64::from(allow_timeout_reconcile),
                     ],
                 )?;
                 let updated = load_af_delegation_by_id(tx, &input.delegation_id)?;

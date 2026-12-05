@@ -626,9 +626,13 @@ pub(crate) fn mentions_estopped_bot(prompt: &str, bots: &[Value]) -> bool {
 }
 
 const KOREAN_PARTICLES: &[&str] = &[
-    "에게", "에서", "으로", "한테", "이랑", "을", "를", "이", "가", "은", "는", "에", "로", "와",
-    "과", "도", "만", "께", "의", "랑",
+    "님에게", "님께", "님은", "님이", "에게", "에서", "으로", "한테", "이랑", "님", "씨", "야",
+    "아", "을", "를", "이", "가", "은", "는", "에", "로", "와", "과", "도", "만", "께", "의", "랑",
 ];
+
+pub(crate) fn is_mention_prefix_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '(' | '[' | '"' | '\'' | '“' | '‘' | '「' | '『')
+}
 
 pub(crate) fn strip_mention_boundary(after: &str) -> Option<&str> {
     if after.chars().next().is_none_or(mention_boundary) {
@@ -689,7 +693,7 @@ fn mask_mention_non_text_ranges(prompt: &str) -> Vec<bool> {
     masked
 }
 
-fn strip_prefix_case_insensitive<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+pub(crate) fn strip_prefix_case_insensitive<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
     let mut h_chars = haystack.char_indices();
     let mut n_chars = needle.chars();
     let mut last_end = 0usize;
@@ -735,7 +739,7 @@ fn match_bot_mention<'a>(
             continue;
         }
         let before = &prompt[..index];
-        if before.ends_with(|ch: char| !ch.is_whitespace()) {
+        if before.ends_with(|ch: char| !is_mention_prefix_boundary(ch)) {
             continue;
         }
         let suffix = &prompt[index + 1..];
@@ -5840,10 +5844,16 @@ mod tests {
             resolve_mentioned_bot("@deep-drill—원자료 확인", &bots),
             Some((&bots[1], "—원자료 확인".to_string()))
         );
+        assert_eq!(
+            resolve_mentioned_bot("(@deep-drill) 원자료 확인", &bots),
+            Some((&bots[1], "() 원자료 확인".to_string()))
+        );
         for unmatched in [
             "user@deep-drill.com",
             "user@example.com",
-            "(@deep-drill",
+            "a.b@deep-drill",
+            "a_b@deep-drill",
+            "a-b@deep-drill",
             "@deep-driller",
             "@deep-drill_test",
             "@archived",
@@ -6102,6 +6112,7 @@ mod tests {
                 "--output-format",
                 "stream-json",
                 "--verbose",
+                "--include-partial-messages",
                 "--strict-mcp-config",
                 "--disable-slash-commands",
                 "--no-chrome",

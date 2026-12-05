@@ -26,8 +26,8 @@ use crate::agy_routing::{
 use crate::bot_chat_runner::{
     bot_progress_label, build_bot_identity_prompt, build_deep_drill_pass1_role_prompt,
     collect_pinned_skill_events_from_db, extract_rewritten_prompt, is_deep_drill_bot,
-    resolve_bot_provider, strip_mention_boundary, strip_rewritten_prompt_tags,
-    tool_profile_for_bot,
+    is_mention_prefix_boundary, resolve_bot_provider, strip_mention_boundary,
+    strip_prefix_case_insensitive, strip_rewritten_prompt_tags, tool_profile_for_bot,
 };
 use crate::chat_attachments::SavedChatAttachment;
 use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
@@ -626,7 +626,7 @@ fn mask_non_mention_regions(prompt: &str) -> String {
     String::from_utf8(masked).unwrap_or_else(|_| prompt.to_string())
 }
 
-fn resolve_room_mentioned_bots<'a>(
+pub fn resolve_room_mentioned_bots<'a>(
     prompt: &str,
     member_bots: &'a [Value],
 ) -> (Vec<&'a Value>, String) {
@@ -648,7 +648,7 @@ fn resolve_room_mentioned_bots<'a>(
             }
         }
     }
-    candidates.sort_by_key(|(_, name)| std::cmp::Reverse(name.len()));
+    candidates.sort_by_key(|(_, name)| std::cmp::Reverse(name.chars().count()));
 
     let mut matched_bots: Vec<&Value> = Vec::new();
     let mut seen_ids: HashSet<&str> = HashSet::new();
@@ -658,14 +658,14 @@ fn resolve_room_mentioned_bots<'a>(
     while let Some(rel_at) = masked[cursor..].find('@') {
         let index = cursor + rel_at;
         let before_masked = &masked[..index];
-        if before_masked.ends_with(|ch: char| !ch.is_whitespace()) {
+        if before_masked.ends_with(|ch: char| !is_mention_prefix_boundary(ch)) {
             cleaned.push_str(&prompt[cursor..index + 1]);
             cursor = index + 1;
             continue;
         }
         let suffix_masked = &masked[index + 1..];
         if let Some((bot, consumed_len)) = candidates.iter().find_map(|(bot, name)| {
-            let after = suffix_masked.strip_prefix(name.as_str())?;
+            let after = strip_prefix_case_insensitive(suffix_masked, name.as_str())?;
             let after_boundary = strip_mention_boundary(after)?;
             let consumed = suffix_masked.len() - after_boundary.len();
             Some((*bot, consumed))

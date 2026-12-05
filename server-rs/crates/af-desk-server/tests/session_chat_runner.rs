@@ -712,6 +712,7 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
             "--output-format",
             "stream-json",
             "--verbose",
+            "--include-partial-messages",
             "--strict-mcp-config",
             "--disable-slash-commands",
             "--no-chrome",

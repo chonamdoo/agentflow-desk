@@ -1,5 +1,5 @@
 import { CODEDEN_VERSION } from "@codeden/contracts";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate, useRouter } from "@tanstack/react-router";
 import {
   AppWindow,
   Bell,
@@ -228,13 +228,22 @@ const SECTIONS: { id: string; labelKey: MessageKey; icon: LucideIcon; render: ()
 export function SettingsPage({ section }: { section: string }) {
   const active = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
   const navigate = useNavigate();
+  const router = useRouter({ warn: false });
   const { t } = useI18n();
+  const handleBack = () => {
+    if (router?.history?.canGoBack()) {
+      router.history.back();
+      return;
+    }
+    void navigate({ to: "/" });
+  };
   return (
     <>
       <PageHeader
         icon={<Settings2 />}
         title={t("settings.title")}
         meta={active ? t(active.labelKey) : undefined}
+        onBack={handleBack}
       />
       <div className="shrink-0 border-b border-border px-4 py-2 md:hidden">
         <select

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use af_desk_db::project_brief_read::ProjectQaReadAccess;
+use af_desk_db::project_config::{diagnose_project_config, project_config_schema_summary};
 use af_desk_db::qa_summary_read::ScopedQaQueryStats;
 use af_desk_db::{DbError, DeskDb};
 use af_skill_bundle::qa_summary::QaRequestSummary;
@@ -74,6 +75,10 @@ pub const INCOMPLETE_ITEMS_SCHEMA_VERSION: &str = "afdesk.incomplete-items/1";
 
 /// Schema identifier emitted by `get_af_runs`.
 pub const AF_RUNS_SCHEMA_VERSION: &str = "afdesk.af-runs/1";
+
+pub const RESOURCE_PROJECT_CONFIG_SCHEMA_URI: &str = "afdesk://projects/config-schema";
+pub const RESOURCE_PROJECT_CONFIG_DIAGNOSTICS_TEMPLATE: &str =
+    "afdesk://projects/{projectId}/config-diagnostics";
 
 /// Default B-class staleness threshold in seconds (24 hours) for project brief sources.
 pub const DEFAULT_BRIEF_STALE_AFTER_SECS: i64 = 24 * 60 * 60;
@@ -1358,6 +1363,35 @@ pub fn readonly_brief_tool_definitions() -> Vec<Value> {
     ]
 }
 
+pub fn readonly_brief_resource_definitions() -> Vec<Value> {
+    vec![json!({
+        "uri": RESOURCE_PROJECT_CONFIG_SCHEMA_URI,
+        "name": "project_config_schema",
+        "title": "Project config schema",
+        "description": "Documented .codeden/project.json schema summary and canonical example.",
+        "mimeType": "application/json",
+    })]
+}
+
+pub fn readonly_brief_resource_templates() -> Vec<Value> {
+    vec![json!({
+        "uriTemplate": RESOURCE_PROJECT_CONFIG_DIAGNOSTICS_TEMPLATE,
+        "name": "project_config_diagnostics",
+        "title": "Project config diagnostics",
+        "description": "Read-only .codeden/project.json validation diagnostics and schema summary for a scoped project.",
+        "mimeType": "application/json",
+    })]
+}
+
+fn parse_project_config_diagnostics_uri(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("afdesk://projects/")?;
+    let project_id = rest.strip_suffix("/config-diagnostics")?.trim();
+    if project_id.is_empty() || project_id.len() > MAX_PROJECT_ID_LEN || project_id.contains('/') {
+        return None;
+    }
+    Some(project_id.to_string())
+}
+
 fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
     match args.keys().find(|key| !allowed.contains(&key.as_str())) {
         Some(key) => Err(format!("unknown argument `{key}`")),
@@ -1882,6 +1916,11 @@ impl ReadOnlyShared {
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": readonly_brief_tool_definitions() })),
             "tools/call" => self.call_tool(params).await,
+            "resources/list" => Ok(json!({ "resources": readonly_brief_resource_definitions() })),
+            "resources/templates/list" => {
+                Ok(json!({ "resourceTemplates": readonly_brief_resource_templates() }))
+            }
+            "resources/read" => self.read_resource(params).await,
             other => Err((
                 JSONRPC_METHOD_NOT_FOUND,
                 format!("Method not found: {other}"),
@@ -1896,13 +1935,124 @@ impl ReadOnlyShared {
             .unwrap_or(LATEST_PROTOCOL_VERSION);
         json!({
             "protocolVersion": version,
-            "capabilities": { "tools": { "listChanged": false } },
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": false, "listChanged": false },
+            },
             "serverInfo": {
                 "name": READONLY_BRIEF_SERVER_NAME,
                 "title": "AgentFlow Desk read-only project brief",
                 "version": env!("CARGO_PKG_VERSION"),
             },
         })
+    }
+
+    async fn read_resource(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let started = Instant::now();
+        let Some(uri) = params.get("uri").and_then(Value::as_str).map(str::trim) else {
+            return Err((JSONRPC_INVALID_PARAMS, "`uri` must be a non-empty string".to_string()));
+        };
+        if uri.is_empty() {
+            return Err((JSONRPC_INVALID_PARAMS, "`uri` must be a non-empty string".to_string()));
+        }
+        if let Err((code, message)) = self.reserve_call_slot() {
+            self.record_audit(ReadOnlyMcpCallRecord {
+                tool_name: "resources/read".to_string(),
+                project_id: None,
+                outcome: code.to_string(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                source_statuses: BTreeMap::new(),
+            });
+            return Err((JSONRPC_INVALID_REQUEST, message.to_string()));
+        }
+        if uri == RESOURCE_PROJECT_CONFIG_SCHEMA_URI {
+            let safe = redact_mcp_output(project_config_schema_summary());
+            let text = serde_json::to_string(&safe).unwrap_or_else(|_| "{}".to_string());
+            self.record_audit(ReadOnlyMcpCallRecord {
+                tool_name: "resources/read".to_string(),
+                project_id: None,
+                outcome: "ok".to_string(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                source_statuses: BTreeMap::new(),
+            });
+            return Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": text,
+                }]
+            }));
+        }
+        let Some(project_id) = parse_project_config_diagnostics_uri(uri) else {
+            self.record_audit(ReadOnlyMcpCallRecord {
+                tool_name: "resources/read".to_string(),
+                project_id: None,
+                outcome: "unknown_resource".to_string(),
+                duration_ms: started.elapsed().as_millis() as u64,
+                source_statuses: BTreeMap::new(),
+            });
+            return Err((JSONRPC_INVALID_PARAMS, format!("Unknown resource URI: {uri}")));
+        };
+        let project = match self
+            .backend
+            .check_project_readable(&self.bot_id, &project_id)
+            .await
+        {
+            Ok(Some(target)) => target,
+            Ok(None) => {
+                self.record_audit(ReadOnlyMcpCallRecord {
+                    tool_name: "resources/read".to_string(),
+                    project_id: Some(project_id),
+                    outcome: "project_not_readable".to_string(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    source_statuses: BTreeMap::new(),
+                });
+                return Err((
+                    JSONRPC_INVALID_PARAMS,
+                    "Project is unregistered, archived, or outside bot project.read scope"
+                        .to_string(),
+                ));
+            }
+            Err(err) => {
+                self.record_audit(ReadOnlyMcpCallRecord {
+                    tool_name: "resources/read".to_string(),
+                    project_id: Some(project_id),
+                    outcome: "backend_error".to_string(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    source_statuses: BTreeMap::new(),
+                });
+                return Err((JSONRPC_INVALID_REQUEST, err.message));
+            }
+        };
+        let project_path = project.path.clone();
+        let diag = tokio::task::spawn_blocking(move || diagnose_project_config(&project_path))
+            .await
+            .map_err(|err| (JSONRPC_INVALID_REQUEST, err.to_string()))?;
+        let payload = redact_mcp_output(json!({
+            "projectId": project.id,
+            "exists": diag.exists,
+            "path": diag.path,
+            "valid": diag.valid,
+            "errors": diag.errors,
+            "warnings": diag.warnings,
+            "config": diag.config,
+            "schema": project_config_schema_summary(),
+        }));
+        let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        self.record_audit(ReadOnlyMcpCallRecord {
+            tool_name: "resources/read".to_string(),
+            project_id: Some(project.id),
+            outcome: "ok".to_string(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            source_statuses: BTreeMap::new(),
+        });
+        Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "application/json",
+                "text": text,
+            }]
+        }))
     }
 
     async fn call_tool(&self, params: &Value) -> Result<Value, (i64, String)> {

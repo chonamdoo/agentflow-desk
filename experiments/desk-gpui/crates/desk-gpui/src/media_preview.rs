@@ -24,6 +24,9 @@ pub const MAX_CACHED_DECODED_BYTES: usize = 128 * 1024 * 1024;
 pub const INLINE_THUMB_CARD_WIDTH_PX: f32 = 196.0;
 pub const INLINE_THUMB_STAGE_HEIGHT_PX: f32 = 124.0;
 pub const IMAGE_PREVIEW_PANE_WIDTH_PX: f32 = 440.0;
+pub const MIN_CHAT_COLUMN_WIDTH_PX: f32 = 320.0;
+pub const MIN_RIGHT_DRAWER_SIDE_WIDTH_PX: f32 = 260.0;
+pub const COMPACT_RIGHT_DRAWER_HEIGHT_RATIO: f32 = 0.38;
 
 const FAILED_ENTRY_TTL: Duration = Duration::from_secs(5);
 const ALLOWED_IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
@@ -773,6 +776,68 @@ impl ImagePreviewGallery {
             return;
         }
         self.active_index = index.min(self.items.len() - 1);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RightDrawerLayout {
+    Side { width_px: f32 },
+    Stacked { height_ratio: f32 },
+}
+
+pub fn available_workspace_width(viewport_width: f32, sidebar_width: f32) -> f32 {
+    (viewport_width - sidebar_width).max(0.0)
+}
+
+pub fn resolve_right_drawer_layout(
+    available_width: f32,
+    preferred_width: f32,
+) -> RightDrawerLayout {
+    let max_drawer_width = available_width - MIN_CHAT_COLUMN_WIDTH_PX;
+    let clamped = preferred_width.min(max_drawer_width);
+    if clamped < MIN_RIGHT_DRAWER_SIDE_WIDTH_PX {
+        RightDrawerLayout::Stacked {
+            height_ratio: COMPACT_RIGHT_DRAWER_HEIGHT_RATIO,
+        }
+    } else {
+        RightDrawerLayout::Side { width_px: clamped }
+    }
+}
+
+pub fn right_drawer_container(
+    center: Div,
+    drawer_slot: AnyElement,
+    layout: RightDrawerLayout,
+) -> Div {
+    match layout {
+        RightDrawerLayout::Side { .. } => div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(center)
+            .child(drawer_slot),
+        RightDrawerLayout::Stacked { .. } => div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(center),
+            )
+            .child(drawer_slot),
     }
 }
 
@@ -1863,5 +1928,77 @@ http://127.0.0.1:9999/ignored
         assert!(has_forbidden_path_component(Path::new(
             "/Users/alice/.agentflow-desk/chat-attachments/.hidden/shot.png"
         )));
+    }
+
+    #[test]
+    fn clamps_or_stacks_right_drawer_by_available_viewport_width() {
+        const SIDEBAR_W: f32 = 260.0;
+        const DIFF_W: f32 = 380.0;
+
+        let narrow_avail = available_workspace_width(760.0, SIDEBAR_W);
+        assert_eq!(narrow_avail, 500.0);
+        assert_eq!(
+            resolve_right_drawer_layout(narrow_avail, DIFF_W),
+            RightDrawerLayout::Stacked {
+                height_ratio: COMPACT_RIGHT_DRAWER_HEIGHT_RATIO,
+            }
+        );
+        assert_eq!(
+            resolve_right_drawer_layout(narrow_avail, IMAGE_PREVIEW_PANE_WIDTH_PX),
+            RightDrawerLayout::Stacked {
+                height_ratio: COMPACT_RIGHT_DRAWER_HEIGHT_RATIO,
+            }
+        );
+
+        let narrow_no_sidebar = available_workspace_width(760.0, 0.0);
+        assert_eq!(
+            resolve_right_drawer_layout(narrow_no_sidebar, DIFF_W),
+            RightDrawerLayout::Side { width_px: DIFF_W }
+        );
+        assert_eq!(
+            resolve_right_drawer_layout(narrow_no_sidebar, IMAGE_PREVIEW_PANE_WIDTH_PX),
+            RightDrawerLayout::Side {
+                width_px: IMAGE_PREVIEW_PANE_WIDTH_PX,
+            }
+        );
+
+        let medium_avail = available_workspace_width(900.0, SIDEBAR_W);
+        assert_eq!(medium_avail, 640.0);
+        assert_eq!(
+            resolve_right_drawer_layout(medium_avail, DIFF_W),
+            RightDrawerLayout::Side { width_px: 320.0 }
+        );
+        assert_eq!(
+            resolve_right_drawer_layout(medium_avail, IMAGE_PREVIEW_PANE_WIDTH_PX),
+            RightDrawerLayout::Side { width_px: 320.0 }
+        );
+        assert!(medium_avail - 320.0 >= MIN_CHAT_COLUMN_WIDTH_PX);
+
+        let wide_avail = available_workspace_width(1440.0, SIDEBAR_W);
+        assert_eq!(wide_avail, 1180.0);
+        assert_eq!(
+            resolve_right_drawer_layout(wide_avail, DIFF_W),
+            RightDrawerLayout::Side { width_px: DIFF_W }
+        );
+        assert_eq!(
+            resolve_right_drawer_layout(wide_avail, IMAGE_PREVIEW_PANE_WIDTH_PX),
+            RightDrawerLayout::Side {
+                width_px: IMAGE_PREVIEW_PANE_WIDTH_PX,
+            }
+        );
+        assert!(wide_avail - IMAGE_PREVIEW_PANE_WIDTH_PX >= MIN_CHAT_COLUMN_WIDTH_PX);
+
+        assert_eq!(
+            resolve_right_drawer_layout(available_workspace_width(840.0, SIDEBAR_W), DIFF_W),
+            RightDrawerLayout::Side {
+                width_px: MIN_RIGHT_DRAWER_SIDE_WIDTH_PX,
+            }
+        );
+        assert_eq!(
+            resolve_right_drawer_layout(available_workspace_width(839.0, SIDEBAR_W), DIFF_W),
+            RightDrawerLayout::Stacked {
+                height_ratio: COMPACT_RIGHT_DRAWER_HEIGHT_RATIO,
+            }
+        );
     }
 }

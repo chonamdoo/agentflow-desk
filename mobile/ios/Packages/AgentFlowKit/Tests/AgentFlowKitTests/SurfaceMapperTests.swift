@@ -1,5 +1,6 @@
 import AgentFlowAGUI
 import AgentFlowDomain
+@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 @testable import AgentFlowData
@@ -115,6 +116,43 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertEqual(usage.budgets[1].scopeName, "전체 프로젝트")
         XCTAssertEqual(usage.budgets[1].state, .exceeded)
         XCTAssertEqual(usage.budgets[1].fraction, 1)
+    }
+
+    func testUsageLimitsPreserveMultiAccountIdentityAndLabels() throws {
+        let report = try decode(UsageReportDTO.self, """
+        {"timezone":"UTC","days":["2026-11-20"],"totals":{"costUsd":5},"series":{},"billing":{"claude":"subscription"}}
+        """)
+        let limits = try decode(UsageLimitsDTO.self, """
+        {"windows":[
+          {"provider":"claude","accountId":"acct-personal","accountLabel":"개인","windowId":"5h","label":"5시간 창","status":"ok","usedPercent":25.0},
+          {"provider":"claude","accountId":"acct-work","windowId":"5h","label":"5시간 창","status":"warning","usedPercent":88.0},
+          {"provider":"codex","accountId":"   ","windowId":"5h","label":"5시간 창","status":"ok","usedPercent":10.0},
+          {"provider":"codex","windowId":"weekly","label":"주간 창","status":"ok","usedPercent":null}
+        ]}
+        """)
+        let budgets = try decode(UsageBudgetsDTO.self, #"{"budgets":[]}"#)
+        let usage = SurfaceMapper.usage(report: report, limits: limits, budgets: budgets, projectNames: [:])
+
+        XCTAssertEqual(usage.limits.map(\.id), [
+            "claude:acct-personal:5h",
+            "claude:acct-work:5h",
+            "codex:default:5h",
+            "codex:default:weekly"
+        ])
+        XCTAssertTrue(usage.limits[0].label.contains("개인"))
+        XCTAssertTrue(usage.limits[1].label.contains("acct-work"))
+        XCTAssertEqual(usage.limits[2].label, "Codex · 5시간 창")
+        XCTAssertEqual(usage.limits[3].label, "Codex · 주간 창")
+
+        let unknownPresentation = UsageView.limitPresentation(for: usage.limits[3])
+        XCTAssertEqual(unknownPresentation.trailing, "미확인")
+        XCTAssertNil(unknownPresentation.fraction)
+        XCTAssertTrue(unknownPresentation.isNeutral)
+
+        let knownPresentation = UsageView.limitPresentation(for: usage.limits[1])
+        XCTAssertEqual(knownPresentation.trailing, "88%")
+        XCTAssertEqual(knownPresentation.fraction, 0.88)
+        XCTAssertFalse(knownPresentation.isNeutral)
     }
 
     func testIncidentsRoomsDevicesAndAfActDecode() throws {

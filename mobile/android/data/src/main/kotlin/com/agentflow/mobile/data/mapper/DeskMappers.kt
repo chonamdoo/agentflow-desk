@@ -1248,18 +1248,38 @@ object DeskMappers {
             isApiEquivalent = subscription,
             dailyCostUsd = lastCosts,
             dailyLabels = lastDays.map(::shortSlashDate),
-            windows = limits?.windows.orEmpty().map { window ->
-                LimitWindowRow(
-                    label = window.label.ifBlank { "${window.provider} · ${window.windowId}" },
-                    usedPercent = window.usedPercent?.toInt(),
-                    level = when (window.status) {
-                        "limited" -> LimitLevel.LIMITED
-                        "warning" -> LimitLevel.WARNING
-                        else -> LimitLevel.OK
-                    },
-                    resetsAtEpochMs = parseInstantMs(window.resetsAt),
-                    stale = window.stale,
-                )
+            windows = run {
+                val rawWindows = limits?.windows.orEmpty()
+                val accountsByProvider = rawWindows
+                    .groupBy { it.provider }
+                    .mapValues { (_, list) ->
+                        list.map { it.accountId?.trim().takeUnless { id -> id.isNullOrEmpty() } ?: "default" }.toSet()
+                    }
+                rawWindows.map { window ->
+                    val resolvedAccountId = window.accountId?.trim().takeUnless { it.isNullOrEmpty() } ?: "default"
+                    val baseLabel = window.label.ifBlank { "${window.provider} · ${window.windowId}" }
+                    val multiAccount = (accountsByProvider[window.provider]?.size ?: 0) > 1
+                    val explicitAccountId = resolvedAccountId != "default" && !resolvedAccountId.startsWith("default:")
+                    val accountTag = window.accountLabel?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: resolvedAccountId.takeIf { multiAccount || explicitAccountId }
+                    val fullLabel = if (accountTag != null && !baseLabel.contains(accountTag)) {
+                        "$accountTag · $baseLabel"
+                    } else {
+                        baseLabel
+                    }
+                    LimitWindowRow(
+                        label = fullLabel,
+                        usedPercent = window.usedPercent?.toInt(),
+                        level = when (window.status) {
+                            "limited" -> LimitLevel.LIMITED
+                            "warning" -> LimitLevel.WARNING
+                            else -> LimitLevel.OK
+                        },
+                        resetsAtEpochMs = parseInstantMs(window.resetsAt),
+                        stale = window.stale,
+                        key = "${window.provider}:$resolvedAccountId:${window.windowId}",
+                    )
+                }
             },
             budgets = budgets?.budgets.orEmpty().filter { it.budget.enabled }.map { status ->
                 BudgetRow(

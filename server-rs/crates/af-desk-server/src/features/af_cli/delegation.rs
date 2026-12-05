@@ -27,6 +27,7 @@ const DEFAULT_DELEGATION_POLL_MS: u64 = 2_000;
 const MIN_DELEGATION_POLL_MS: u64 = 20;
 const MAX_DELEGATION_POLL_MS: u64 = 30_000;
 const DEFAULT_DELEGATION_MAX_WAIT_MS: u64 = 4 * 60 * 60 * 1_000;
+const MAX_CONSECUTIVE_UNOBSERVABLE_POLLS: u32 = 5;
 
 #[derive(Debug, Clone)]
 pub enum DelegationOrigin {
@@ -751,25 +752,22 @@ pub async fn start_af_delegation(
     })
     .await;
 
-    let fail_pending = |reason_code: &'static str, detail: String| {
-        let upd = UpdateAfDelegationStatusInput {
-            delegation_id: pending_record.delegation_id.clone(),
-            status: AF_DELEGATION_STATUS_FAILED.to_string(),
-            af_run_id: None,
-            run_done_event_sha256: None,
-            tamper_verdict_sha256: None,
-            receipt_json: Some(merge_origin_into_receipt(
-                json!({
-                    "origin": origin_str,
-                    "projectId": project.id,
-                    "projectName": project.name,
-                    "fallbackReasonCode": reason_code,
-                    "reason": detail,
-                }),
-                &params.origin,
-            )),
-        };
-        upd
+    let fail_pending = |reason_code: &'static str, detail: String| UpdateAfDelegationStatusInput {
+        delegation_id: pending_record.delegation_id.clone(),
+        status: AF_DELEGATION_STATUS_FAILED.to_string(),
+        af_run_id: None,
+        run_done_event_sha256: None,
+        tamper_verdict_sha256: None,
+        receipt_json: Some(merge_origin_into_receipt(
+            json!({
+                "origin": origin_str,
+                "projectId": project.id,
+                "projectName": project.name,
+                "fallbackReasonCode": reason_code,
+                "reason": detail,
+            }),
+            &params.origin,
+        )),
     };
 
     let start_out = match invoke_res {
@@ -939,21 +937,21 @@ pub async fn abort_af_delegation_best_effort(
     .await;
 }
 
-struct AfDelegationPollContext {
-    db: Arc<DeskDb>,
-    realtime: Arc<Batch4State>,
-    data_dir: PathBuf,
-    project_id: String,
-    project_name: String,
-    project_path: PathBuf,
-    delegation_id: String,
-    request_id: String,
-    af_run_id: String,
-    initial_status: String,
-    initial_branch: Option<String>,
-    initial_worktree: Option<String>,
-    origin: DelegationOrigin,
-    shutdown_rx: Option<watch::Receiver<bool>>,
+pub struct AfDelegationPollContext {
+    pub db: Arc<DeskDb>,
+    pub realtime: Arc<Batch4State>,
+    pub data_dir: PathBuf,
+    pub project_id: String,
+    pub project_name: String,
+    pub project_path: PathBuf,
+    pub delegation_id: String,
+    pub request_id: String,
+    pub af_run_id: String,
+    pub initial_status: String,
+    pub initial_branch: Option<String>,
+    pub initial_worktree: Option<String>,
+    pub origin: DelegationOrigin,
+    pub shutdown_rx: Option<watch::Receiver<bool>>,
 }
 
 fn reconstruct_delegation_origin(rec: &af_desk_db::AfDelegationRecord) -> DelegationOrigin {
@@ -1177,53 +1175,84 @@ fn spawn_af_delegation_poller_with_delay(
         }
         let poll_interval = delegation_poll_interval();
         let max_wait = delegation_max_wait();
-        let started = Instant::now();
-        let mut last_non_terminal = ctx.initial_status.clone();
+        poll_af_delegation_until_terminal(ctx, poll_interval, max_wait).await;
+    });
+}
 
-        loop {
-            if ctx
-                .shutdown_rx
-                .as_ref()
-                .is_some_and(|rx| *rx.borrow())
-            {
-                return;
-            }
-            let del_id = ctx.delegation_id.clone();
-            if let Ok(current) = run_db(&ctx.db, move |d| d.get_af_delegation(&del_id)).await
-                && is_terminal_af_delegation_status(&current.status)
-            {
-                return;
-            }
+/// Polls an `af` delegation until the underlying `af` run reaches a terminal ledger state or server shutdown, pausing the active wait clock during `NeedsYou` and never falsely finalizing live runs as `FAILED`.
+pub async fn poll_af_delegation_until_terminal(
+    mut ctx: AfDelegationPollContext,
+    poll_interval: Duration,
+    max_wait: Duration,
+) {
+    let mut active_wait_elapsed = Duration::ZERO;
+    let mut last_clock_tick = Instant::now();
+    let mut last_non_terminal = ctx.initial_status.clone();
+    let mut wait_cap_recorded = false;
+    let mut consecutive_unobservable: u32 = 0;
+    let mut unobservable_since: Option<Instant> = None;
+    let mut last_unobservable_reason: &'static str = "af_status_unavailable";
+    let slow_poll_interval = poll_interval
+        .saturating_mul(4)
+        .min(Duration::from_millis(MAX_DELEGATION_POLL_MS));
 
-            let status_argv = vec![
-                "status".to_string(),
-                "--board".to_string(),
-                "--run".to_string(),
-                ctx.af_run_id.clone(),
-            ];
-            let status_res = invoke_af_with_options(AfInvokeOptions {
-                home_dir: &ctx.data_dir,
-                cwd: &ctx.project_path,
-                argv: &status_argv,
-                kind: AfCallKind::Read,
-                human: false,
-                timeout_override: None,
-                kill_grace_override: None,
-                state_root_override: None,
-                publish_credential: None,
-            })
-            .await;
+    loop {
+        if ctx
+            .shutdown_rx
+            .as_ref()
+            .is_some_and(|rx| *rx.borrow())
+        {
+            return;
+        }
+        let del_id = ctx.delegation_id.clone();
+        if let Ok(current) = run_db(&ctx.db, move |d| d.get_af_delegation(&del_id)).await
+            && is_terminal_af_delegation_status(&current.status)
+        {
+            return;
+        }
 
-            if let Ok(out) = status_res
-                && !out.timed_out
-                && out.code == Some(0)
-                && let Some(polled) =
-                    parse_af_status_board_for_run(&out.stdout, &ctx.af_run_id, &ctx.request_id)
+        let now = Instant::now();
+        let tick_delta = now.saturating_duration_since(last_clock_tick);
+        last_clock_tick = now;
+        if last_non_terminal != AF_DELEGATION_STATUS_NEEDS_YOU {
+            active_wait_elapsed = active_wait_elapsed.saturating_add(tick_delta);
+        }
+
+        let status_argv = vec![
+            "status".to_string(),
+            "--board".to_string(),
+            "--run".to_string(),
+            ctx.af_run_id.clone(),
+        ];
+        let status_res = invoke_af_with_options(AfInvokeOptions {
+            home_dir: &ctx.data_dir,
+            cwd: &ctx.project_path,
+            argv: &status_argv,
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: None,
+        })
+        .await;
+
+        let mut observed_live_status = false;
+        if let Ok(out) = status_res
+            && !out.timed_out
+            && out.code == Some(0)
+        {
+            if let Some(polled) =
+                parse_af_status_board_for_run(&out.stdout, &ctx.af_run_id, &ctx.request_id)
             {
+                consecutive_unobservable = 0;
+                unobservable_since = None;
                 match polled {
                     PolledAfRunStatus::Running => {
+                        observed_live_status = true;
                         if last_non_terminal != AF_DELEGATION_STATUS_RUNNING {
                             last_non_terminal = AF_DELEGATION_STATUS_RUNNING.to_string();
+                            last_clock_tick = Instant::now();
                             let upd = UpdateAfDelegationStatusInput {
                                 delegation_id: ctx.delegation_id.clone(),
                                 status: AF_DELEGATION_STATUS_RUNNING.to_string(),
@@ -1232,12 +1261,16 @@ fn spawn_af_delegation_poller_with_delay(
                                 tamper_verdict_sha256: None,
                                 receipt_json: None,
                             };
-                            let _ = run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd))
-                                .await;
+                            let _ =
+                                run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await;
                             sync_db_events_and_notify(&ctx.db, &ctx.realtime).await;
                         }
                     }
                     PolledAfRunStatus::NeedsYou => {
+                        observed_live_status = true;
+                        active_wait_elapsed = Duration::ZERO;
+                        last_clock_tick = Instant::now();
+                        wait_cap_recorded = false;
                         if last_non_terminal != AF_DELEGATION_STATUS_NEEDS_YOU {
                             last_non_terminal = AF_DELEGATION_STATUS_NEEDS_YOU.to_string();
                             let upd = UpdateAfDelegationStatusInput {
@@ -1248,8 +1281,8 @@ fn spawn_af_delegation_poller_with_delay(
                                 tamper_verdict_sha256: None,
                                 receipt_json: None,
                             };
-                            let _ = run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd))
-                                .await;
+                            let _ =
+                                run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await;
                             sync_db_events_and_notify(&ctx.db, &ctx.realtime).await;
                         }
                     }
@@ -1435,19 +1468,58 @@ fn spawn_af_delegation_poller_with_delay(
                         return;
                     }
                 }
+            } else {
+                consecutive_unobservable = consecutive_unobservable.saturating_add(1);
+                unobservable_since.get_or_insert_with(Instant::now);
+                last_unobservable_reason = "af_run_missing";
             }
+        } else {
+            consecutive_unobservable = consecutive_unobservable.saturating_add(1);
+            unobservable_since.get_or_insert_with(Instant::now);
+            last_unobservable_reason = "af_status_unavailable";
+        }
 
-            if started.elapsed() >= max_wait {
-                let final_status = PolledAfRunStatus::Failed {
-                    reason: Some("delegation_poll_timeout".to_string()),
-                    branch: ctx.initial_branch.clone(),
-                    worktree: ctx.initial_worktree.clone(),
-                };
+        if !observed_live_status
+            && unobservable_since.is_some_and(|since| since.elapsed() >= max_wait)
+            && consecutive_unobservable >= MAX_CONSECUTIVE_UNOBSERVABLE_POLLS
+        {
+            let final_status = PolledAfRunStatus::Failed {
+                reason: Some(last_unobservable_reason.to_string()),
+                branch: ctx.initial_branch.clone(),
+                worktree: ctx.initial_worktree.clone(),
+            };
+            let receipt = merge_origin_into_receipt(
+                json!({
+                    "afRunId": ctx.af_run_id,
+                    "terminalStatus": "failed",
+                    "reason": last_unobservable_reason,
+                    "projectId": ctx.project_id,
+                    "projectName": ctx.project_name,
+                    "branch": ctx.initial_branch,
+                    "worktree": ctx.initial_worktree,
+                }),
+                &ctx.origin,
+            );
+            finalize_delegation(
+                &ctx,
+                AF_DELEGATION_STATUS_FAILED,
+                None,
+                receipt,
+                &final_status,
+            )
+            .await;
+            return;
+        }
+
+        let next_sleep = if last_non_terminal != AF_DELEGATION_STATUS_NEEDS_YOU
+            && active_wait_elapsed >= max_wait
+        {
+            if observed_live_status && !wait_cap_recorded {
+                wait_cap_recorded = true;
                 let receipt = merge_origin_into_receipt(
                     json!({
                         "afRunId": ctx.af_run_id,
-                        "terminalStatus": "failed",
-                        "reason": "delegation_poll_timeout",
+                        "pollWaitExceeded": true,
                         "projectId": ctx.project_id,
                         "projectName": ctx.project_name,
                         "branch": ctx.initial_branch,
@@ -1455,21 +1527,25 @@ fn spawn_af_delegation_poller_with_delay(
                     }),
                     &ctx.origin,
                 );
-                finalize_delegation(
-                    &ctx,
-                    AF_DELEGATION_STATUS_FAILED,
-                    None,
-                    receipt,
-                    &final_status,
-                )
-                .await;
-                return;
+                let upd = UpdateAfDelegationStatusInput {
+                    delegation_id: ctx.delegation_id.clone(),
+                    status: last_non_terminal.clone(),
+                    af_run_id: Some(ctx.af_run_id.clone()),
+                    run_done_event_sha256: None,
+                    tamper_verdict_sha256: None,
+                    receipt_json: Some(receipt),
+                };
+                let _ = run_db(&ctx.db, move |d| d.update_af_delegation_status(&upd)).await;
+                sync_db_events_and_notify(&ctx.db, &ctx.realtime).await;
             }
-            if sleep_or_shutdown(poll_interval, &mut ctx.shutdown_rx).await {
-                return;
-            }
+            slow_poll_interval
+        } else {
+            poll_interval
+        };
+        if sleep_or_shutdown(next_sleep, &mut ctx.shutdown_rx).await {
+            return;
         }
-    });
+    }
 }
 
 async fn finalize_delegation(

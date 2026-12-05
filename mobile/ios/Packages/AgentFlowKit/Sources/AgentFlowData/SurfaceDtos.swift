@@ -103,6 +103,8 @@ public struct UsageReportDTO: Decodable, Sendable {
 public struct UsageLimitsDTO: Decodable, Sendable {
     public struct Window: Decodable, Sendable {
         public let provider: String
+        public let accountId: String?
+        public let accountLabel: String?
         public let windowId: String
         public let label: String
         public let status: String
@@ -895,10 +897,33 @@ enum SurfaceMapper {
         let labels = Array(report.days.suffix(14))
         let billing = (report.billing ?? [:]).values
         let subscription = !billing.isEmpty && billing.allSatisfy { $0 == "subscription" }
+        func normalizedAccountId(_ raw: String?) -> String {
+            let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (trimmed?.isEmpty == false ? trimmed : nil) ?? "default"
+        }
+        var accountIdsByProvider: [String: Set<String>] = [:]
+        for window in limits.windows {
+            accountIdsByProvider[window.provider, default: []].insert(normalizedAccountId(window.accountId))
+        }
         let windows = limits.windows.map { window -> UsageLimitWindow in
-            UsageLimitWindow(
-                id: "\(window.provider):\(window.windowId)",
-                label: "\(window.provider.capitalized) · \(window.label)",
+            let resolvedAccountId = normalizedAccountId(window.accountId)
+            let providerTitle = window.provider.capitalized
+            let trimmedAccountLabel = window.accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let multiAccount = (accountIdsByProvider[window.provider]?.count ?? 0) > 1
+            let isExplicitAccountId = resolvedAccountId != "default" && !resolvedAccountId.hasPrefix("default:")
+            let headerPrefix: String
+            if let accountLabel = trimmedAccountLabel, !accountLabel.isEmpty {
+                headerPrefix = accountLabel.hasPrefix(providerTitle)
+                    ? accountLabel
+                    : "\(providerTitle) · \(accountLabel)"
+            } else if multiAccount || isExplicitAccountId {
+                headerPrefix = "\(providerTitle) · \(resolvedAccountId)"
+            } else {
+                headerPrefix = providerTitle
+            }
+            return UsageLimitWindow(
+                id: "\(window.provider):\(resolvedAccountId):\(window.windowId)",
+                label: "\(headerPrefix) · \(window.label)",
                 status: UsageLimitWindow.Status(rawValue: window.status) ?? .ok,
                 usedPercent: window.usedPercent.map { Int($0.rounded()) },
                 resetsAt: window.resetsAt?.date

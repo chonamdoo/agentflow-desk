@@ -335,15 +335,12 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        if let Err(err) = ctx.validate_session_create_effort(&body) {
-            return Some(db_error_response(err, &b1));
-        }
         if let Err(att_err) = validate_chat_attachments(&body) {
             return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let body_create = body.clone();
-        let created_res = run_db(ctx.db, move |db| {
+        let resolved_res = run_db(ctx.db, move |db| {
             let project_id = body_create
                 .get("projectId")
                 .and_then(Value::as_str)
@@ -356,17 +353,36 @@ pub async fn handle(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_role);
-            let resolved = resolve_session_body_with_enabled_provider(
+            resolve_session_body_with_enabled_provider(
                 db,
                 &data_dir,
                 role,
                 project_id,
                 None,
                 &body_create,
-            )?;
-            db.create_session(&resolved)
+            )
         })
         .await;
+        let mut resolved = match resolved_res {
+            Ok(v) => v,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        let normalized_effort = match ctx.validate_session_create_effort(&resolved) {
+            Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(norm)) => Some(norm),
+            Ok(_) => None,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        if let Some(norm) = normalized_effort
+            && let Some(obj) = resolved.as_object_mut()
+        {
+            obj.insert("effort".to_string(), Value::String(norm.clone()));
+            if let Some(input_obj) = obj.get_mut("input").and_then(Value::as_object_mut)
+                && input_obj.contains_key("effort")
+            {
+                input_obj.insert("effort".to_string(), Value::String(norm));
+            }
+        }
+        let created_res = run_db(ctx.db, move |db| db.create_session(&resolved)).await;
         let (mut session, mut seq) = match created_res {
             Ok(pair) => pair,
             Err(err) => return Some(db_error_response(err, &b1)),
@@ -398,10 +414,7 @@ pub async fn handle(
                     ));
                 }
             };
-            let prompt = match extract_prompt_text(&sanitized_body) {
-                Some(p) => p,
-                None => String::new(),
-            };
+            let prompt = extract_prompt_text(&sanitized_body).unwrap_or_default();
             let lock = ctx.state.session_lock(&session.id);
             let _guard = lock.lock().await;
             let sid_c = session.id.clone();
@@ -499,10 +512,83 @@ pub async fn handle(
         }
 
         if sub.is_none() && *method == Method::PATCH {
-            let body = match ctx.parse_json() {
+            let mut body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let touches_effort_or_target = body.get("effort").is_some()
+                || body.get("provider").is_some()
+                || body.get("model").is_some();
+            if touches_effort_or_target {
+                let requested_provider = match body.get("provider") {
+                    None => None,
+                    Some(Value::String(raw_p)) => match normalize_session_provider_id(raw_p) {
+                        Some(norm) => Some(norm),
+                        None => {
+                            return Some(db_error_response(
+                                DbError::InvalidInput {
+                                    code: "unknown_provider",
+                                    message: format!("Unknown provider: {}", raw_p.trim()),
+                                },
+                                &b1,
+                            ));
+                        }
+                    },
+                    Some(_) => {
+                        return Some(db_error_response(
+                            DbError::InvalidInput {
+                                code: "unknown_provider",
+                                message: "Field 'provider' must be a known provider ID string"
+                                    .to_string(),
+                            },
+                            &b1,
+                        ));
+                    }
+                };
+                let sid_pre = sid.clone();
+                let current = match run_db(ctx.db, move |db| db.get_session(&sid_pre)).await {
+                    Ok(s) => s,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                let eff_provider = requested_provider.unwrap_or_else(|| {
+                    normalize_session_provider_id(&current.provider)
+                        .unwrap_or_else(|| current.provider.clone())
+                });
+                let eff_model = match body.get("model") {
+                    Some(Value::Null) => None,
+                    Some(Value::String(raw_m)) => {
+                        let trimmed = raw_m.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    }
+                    _ => current.model.clone(),
+                };
+                if let Some(raw_effort) = body.get("effort") {
+                    if !raw_effort.is_null() {
+                        match ctx.validate_default_turn_effort(
+                            &body,
+                            &eff_provider,
+                            eff_model.as_deref(),
+                        ) {
+                            Ok(af_desk_db::write_sessions::TurnEffortPatch::Set(norm)) => {
+                                if let Some(obj) = body.as_object_mut() {
+                                    obj.insert("effort".to_string(), Value::String(norm));
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => return Some(db_error_response(err, &b1)),
+                        }
+                    }
+                } else if let Some(existing_effort) = current.effort.as_deref() {
+                    let probe = json!({ "effort": existing_effort });
+                    if ctx
+                        .validate_default_turn_effort(&probe, &eff_provider, eff_model.as_deref())
+                        .is_err()
+                        && let Some(obj) = body.as_object_mut()
+                    {
+                        obj.insert("effort".to_string(), Value::Null);
+                    }
+                }
+            }
             let disabled = read_disabled_providers(ctx.data_dir);
             let res = run_db(ctx.db, move |db| {
                 if let Some(Value::String(raw_provider)) = body.get("provider")
@@ -681,21 +767,32 @@ pub async fn handle(
                         .as_deref()
                         .and_then(|pid| db.get_project(pid).ok())
                         .map(|project| PathBuf::from(project.path));
-                    let shared_worktree = session
+                    let (shared_worktree, worktree_peer_ids) = match session
                         .worktree_path
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(|p| db.has_other_live_session_in_worktree(&sid_c, p))
-                        .transpose()?
-                        .unwrap_or(false);
-                    Ok((session, seq, approved_repo, shared_worktree))
+                    {
+                        Some(p) => {
+                            let shared = db.has_other_live_session_in_worktree(&sid_c, p)?;
+                            let peers = if archive && !shared && session.worktree_removed_at.is_none()
+                            {
+                                db.find_sessions_referencing_worktree(&sid_c, p)?
+                            } else {
+                                Vec::new()
+                            };
+                            (shared, peers)
+                        }
+                        None => (false, Vec::new()),
+                    };
+                    Ok((session, seq, approved_repo, shared_worktree, worktree_peer_ids))
                 })
                 .await;
-                let (mut session, seq, approved_repo, shared_worktree) = match res {
-                    Ok(tuple) => tuple,
-                    Err(err) => return Some(db_error_response(err, &b1)),
-                };
+                let (mut session, seq, approved_repo, shared_worktree, worktree_peer_ids) =
+                    match res {
+                        Ok(tuple) => tuple,
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    };
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                 let worktree_result = if archive
                     && session.worktree_removed_at.is_none()
@@ -709,7 +806,7 @@ pub async fn handle(
                         WorktreeRemovalOutcome {
                             status: "kept_changes",
                             message: Some(
-                                "Another active session is using this worktree, so it was kept"
+                                "Another session still references this worktree, so it was kept"
                                     .to_string(),
                             ),
                         }
@@ -721,8 +818,14 @@ pub async fn handle(
                         .await;
                         if outcome.status == "removed" {
                             let sid_mark = sid.clone();
+                            let wt_mark = wt_path.to_string();
+                            let peer_ids_mark = worktree_peer_ids;
                             if let Ok(updated) = run_db(ctx.db, move |db| {
-                                db.mark_session_worktree_removed(&sid_mark)
+                                db.mark_worktree_removed_for_path(
+                                    &sid_mark,
+                                    &wt_mark,
+                                    &peer_ids_mark,
+                                )
                             })
                             .await
                             {

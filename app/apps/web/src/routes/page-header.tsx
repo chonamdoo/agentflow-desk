@@ -1,5 +1,7 @@
+import { ArrowLeft } from "lucide-react";
 import type { ReactNode } from "react";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
+import { Button } from "@/components/ui/button";
 
 export function PageHeader({
   icon,
@@ -7,12 +9,14 @@ export function PageHeader({
   badges,
   meta,
   actions,
+  onBack,
 }: {
   icon?: ReactNode;
   title: ReactNode;
   badges?: ReactNode;
   meta?: ReactNode;
   actions?: ReactNode;
+  onBack?: () => void;
 }) {
   return (
     <header
@@ -20,6 +24,19 @@ export function PageHeader({
       className="ph min-h-[52px] shrink-0 flex-wrap gap-y-1 bg-[color-mix(in_oklch,var(--bg)_82%,transparent)] px-4 py-1.5 backdrop-blur-md sm:h-[52px] sm:flex-nowrap sm:px-6 sm:py-0"
     >
       <MobileNavButton />
+      {onBack && (
+        <Button
+          type="button"
+          size="icon-sm"
+          variant="ghost"
+          onClick={onBack}
+          aria-label="Back"
+          title="Back"
+          data-testid="page-header-back"
+        >
+          <ArrowLeft />
+        </Button>
+      )}
       {icon && <span className="pi shrink-0 text-fg3 [&_svg]:size-[18px]">{icon}</span>}
       <h1 className="t min-w-[5rem] flex-1 truncate t-title text-fg sm:flex-none">{title}</h1>
       {badges && <div className="flex shrink-0 items-center gap-1.5">{badges}</div>}

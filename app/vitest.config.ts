@@ -1,7 +1,5 @@
-import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { availableParallelism, cpus, tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { configDefaults, defineConfig } from "vitest/config";
 
 /**
@@ -48,34 +46,6 @@ const RUNNER_PROCESS_TESTS = [
   "test/sessions.test.ts",
   "test/pty.test.ts",
 ];
-const SERVER_PROCESS_TESTS = [
-  "test/runner-lifecycle.test.ts",
-  "test/runner-e2e.test.ts",
-  "test/runner-link-process.test.ts",
-  "test/opencode-e2e.test.ts",
-  "test/restart-recovery.test.ts",
-  "test/browser.test.ts",
-  "test/browser-native.test.ts",
-  "test/rust-api-shadow-wave0.test.ts",
-];
-
-/**
- * Server suites that start a real runner process with the Fake provider: they call
- * `startHarness` (`apps/server/test/support/harness.ts`) or `startServer` without
- * `runner: false`. Found by reading the test files, so a new suite lands here on its own.
- */
-const SERVER_ROOT = fileURLToPath(new URL("./apps/server/", import.meta.url));
-const SERVER_RUNNER_TESTS = readdirSync(join(SERVER_ROOT, "test"))
-  .filter((file) => file.endsWith(".test.ts"))
-  .map((file) => `test/${file}`)
-  .filter((file) => !SERVER_PROCESS_TESTS.includes(file))
-  .filter((file) => {
-    const source = readFileSync(join(SERVER_ROOT, file), "utf8");
-    return (
-      source.includes("startHarness(") ||
-      (source.includes("startServer(") && !source.includes("runner: false"))
-    );
-  });
 /** Runner suites that build git worktrees and checkpoints, many per test. */
 const RUNNER_WORKTREE_TESTS = [
   "test/workspace.test.ts",
@@ -106,41 +76,10 @@ const PROCESS_HEAVY = { testTimeout: 120_000, hookTimeout: 120_000 };
  */
 const SPAWNS_PROCESSES = { testTimeout: 40_000, hookTimeout: 60_000 };
 
-/**
- * Suites whose clock moves hours ahead must not depend on the time of day CI runs at (#379). A
- * sample of the factory, budget and digest suites runs again with the system clock started just
- * before and just after local midnight (`CODEDEN_TEST_CLOCK`, `apps/server/test/support/
- * clock-setup.ts`). The factory test env runs its own clock from a fixed instant; the rest must
- * hold at any time of day. In-process suites only (a runner process keeps the real clock), and
- * none that pin their own clock (`vi.setSystemTime`).
- */
-const CLOCK_SAMPLE = [
-  "test/factory-loop.test.ts",
-  "test/factory-policy.test.ts",
-  "test/factory-scout.test.ts",
-  "test/factory-reviewer-fallback.test.ts",
-  "test/factory-stalls.test.ts",
-  "test/factory-conflicts.test.ts",
-  "test/factory-unattended.test.ts",
-  "test/factory-run-failed-inbox.test.ts",
-  "test/orchestration-digest.test.ts",
-];
-const AROUND_MIDNIGHT = ["23:50", "00:05"].map((at) => ({
-  extends: "./apps/server/vitest.config.ts",
-  test: {
-    name: `@codeden/server (clock ${at})`,
-    root: "apps/server",
-    include: CLOCK_SAMPLE,
-    env: { CODEDEN_TEST_CLOCK: at },
-    ...SPAWNS_PROCESSES,
-  },
-}));
-
 /** The fast suites: `pnpm test`, CI and the release run these. */
 const FAST = [
   "packages/*",
   "apps/web",
-  "apps/cli",
   {
     test: { name: "scripts", root: "scripts", include: ["**/*.test.mjs"], ...SPAWNS_PROCESSES },
   },
@@ -160,25 +99,6 @@ const FAST = [
       ...PROCESS_HEAVY,
     },
   },
-  {
-    extends: "./apps/server/vitest.config.ts",
-    test: {
-      name: "@codeden/server",
-      root: "apps/server",
-      exclude: [...configDefaults.exclude, ...SERVER_PROCESS_TESTS, ...SERVER_RUNNER_TESTS],
-      ...SPAWNS_PROCESSES,
-    },
-  },
-  {
-    extends: "./apps/server/vitest.config.ts",
-    test: {
-      name: "@codeden/server (runner)",
-      root: "apps/server",
-      include: SERVER_RUNNER_TESTS,
-      ...PROCESS_HEAVY,
-    },
-  },
-  ...AROUND_MIDNIGHT,
 ];
 
 /**
@@ -192,15 +112,6 @@ const SLOW = [
       name: "@codeden/runner (processes)",
       root: "apps/runner",
       include: RUNNER_PROCESS_TESTS,
-      fileParallelism: false,
-    },
-  },
-  {
-    extends: "./apps/server/vitest.config.ts",
-    test: {
-      name: "@codeden/server (processes)",
-      root: "apps/server",
-      include: SERVER_PROCESS_TESTS,
       fileParallelism: false,
     },
   },

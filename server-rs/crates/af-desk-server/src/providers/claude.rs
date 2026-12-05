@@ -984,6 +984,7 @@ impl TurnLauncher for ClaudeAdapter {
         args.push("--output-format".to_string());
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
+        args.push("--include-partial-messages".to_string());
         args.extend(
             CLAUDE_SESSION_ISOLATION_ARGS
                 .iter()
@@ -2179,5 +2180,83 @@ mod tests {
         assert_eq!(snap.api_request_count(), Some(3));
         assert_eq!(snap.last_context_tokens(), Some(18_000));
         assert_eq!(snap.peak_context_tokens(), Some(45_000));
+    }
+
+    #[test]
+    fn claude_launch_includes_partial_messages_for_deep_drill_and_session_turns() {
+        use crate::providers::{
+            AccountRuntimeEnv, BotTurnContext, BotWriteMode, EffectiveInstructions, IsolationScope,
+            ResolvedPermission, SupportedProvider, TurnInstructions, TurnLauncher, TurnRequest,
+        };
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+
+        let instructions = TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+        let account_env = AccountRuntimeEnv::default();
+
+        let deep_drill_pass1 = super::ClaudeAdapter.launch(&TurnRequest {
+            prompt: "deep drill topic",
+            resume_token: None,
+            model: Some("claude-opus-5-5"),
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: ResolvedPermission::for_bot_turn(
+                ToolProfile::NoTools,
+                BotWriteMode::ReadOnly,
+                BotTurnContext::DeepDrillPass1,
+            ),
+            isolation: IsolationScope::Bot,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
+        });
+        let pass1_args = &deep_drill_pass1.spawn_spec().args;
+        assert!(
+            pass1_args
+                .windows(2)
+                .any(|w| w == ["--output-format", "stream-json"]),
+            "expected stream-json output format: {pass1_args:?}"
+        );
+        assert!(
+            pass1_args.iter().any(|a| a == "--verbose"),
+            "expected --verbose: {pass1_args:?}"
+        );
+        assert!(
+            pass1_args.iter().any(|a| a == "--include-partial-messages"),
+            "expected --include-partial-messages on Deep Drill Pass 1 to stream progress during long thinking: {pass1_args:?}"
+        );
+
+        let session_turn = SupportedProvider::Claude.launch(&TurnRequest {
+            prompt: "analyze codebase",
+            resume_token: None,
+            model: Some("claude-opus-5-5"),
+            effort: Some("high"),
+            instructions: &instructions,
+            handoff_context: None,
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::Supervised,
+                false,
+            ),
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
+        });
+        let session_args = &session_turn.spawn_spec().args;
+        assert!(
+            session_args
+                .iter()
+                .any(|a| a == "--include-partial-messages"),
+            "expected --include-partial-messages on Claude session turns: {session_args:?}"
+        );
     }
 }

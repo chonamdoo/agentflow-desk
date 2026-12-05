@@ -20,6 +20,9 @@ import com.agentflow.mobile.core.network.dto.AfWaitingDto
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.IncidentDraftDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
+import com.agentflow.mobile.core.network.dto.RateLimitsDto
+import com.agentflow.mobile.core.network.dto.UsageReportDto
+import kotlinx.serialization.json.Json
 import java.time.ZoneOffset
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -249,5 +252,33 @@ class DeskMappersTest {
                 assertFalse("Forbidden token ${regex.pattern} found in '$text'", regex.containsMatchIn(text))
             }
         }
+    }
+
+    @Test
+    fun mapUsagePreservesMultiAccountIdentityAndLabels() {
+        val json = Json { ignoreUnknownKeys = true }
+        val limits = json.decodeFromString(
+            RateLimitsDto.serializer(),
+            """
+            {"windows":[
+              {"provider":"claude","accountId":"acct-personal","accountLabel":"개인","windowId":"5h","label":"5시간 창","status":"ok","usedPercent":25.0},
+              {"provider":"claude","accountId":"acct-work","windowId":"5h","label":"5시간 창","status":"warning","usedPercent":88.0},
+              {"provider":"codex","windowId":"weekly","label":"주간 창","status":"ok","usedPercent":null}
+            ]}
+            """.trimIndent(),
+        )
+        val snapshot = DeskMappers.mapUsage(
+            report = UsageReportDto(timezone = "UTC", days = listOf("2026-11-20")),
+            limits = limits,
+            budgets = null,
+        )
+        assertEquals(3, snapshot.windows.size)
+        assertEquals(
+            listOf("claude:acct-personal:5h", "claude:acct-work:5h", "codex:default:weekly"),
+            snapshot.windows.map { it.key },
+        )
+        assertTrue(snapshot.windows[0].label.contains("개인"))
+        assertTrue(snapshot.windows[1].label.contains("acct-work"))
+        assertEquals("주간 창", snapshot.windows[2].label)
     }
 }

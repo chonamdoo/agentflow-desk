@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "pnpm --parallel --filter @codeden/server --filter @codeden/web run dev",
+    "dev": "pnpm --filter @codeden/web run dev",
     "build": "pnpm -r --filter=!codeden-monorepo run build",
     "typecheck": "pnpm -r run typecheck",
     "lint": "biome check . && node scripts/lint-af-boundaries.mjs && node scripts/lint-electron-boundaries.mjs && node scripts/lint-renderer-memory.mjs && node scripts/lint-single-core.mjs && node scripts/lint-bot-walls.mjs && node scripts/lint-anti-slop.mjs",
@@ -17,8 +17,6 @@
     "lint:renderer": "node scripts/lint-renderer-memory.mjs",
     "lint:single-core": "node scripts/lint-single-core.mjs",
     "lint:bot-walls": "node scripts/lint-bot-walls.mjs",
-    "scorecard:layer4": "node scripts/run-layer4-scorecard.mjs",
-    "bench:memory": "node scripts/bench-desk-memory.mjs",
     "bench:bots-memory": "node scripts/bench-bots-memory-scenarios.mjs",
     "format": "biome check --write .",
     "test": "vitest run",
@@ -28,7 +26,6 @@
     "desktop:dev": "sh ../experiments/desk-gpui/scripts/launch-real-desk.sh",
     "desktop:build": "sh ../experiments/desk-gpui/scripts/bundle-macos-app.sh",
     "desktop:dist": "sh ../experiments/desk-gpui/scripts/bundle-macos-app.sh",
-    "db:generate": "pnpm --filter @codeden/server run db:generate",
     "changelog:preview": "node scripts/release/bump-version.mjs patch --dry-run"
   },
   "devDependencies": {

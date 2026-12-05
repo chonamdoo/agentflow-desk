@@ -19,6 +19,8 @@ pub struct RegisterArtifactParams<'a> {
     pub session_id: Option<&'a str>,
 }
 
+pub type QueuedSessionTurnWithAttachments = (String, String, String, Vec<Value>);
+
 pub struct CompleteSessionTurnParams<'a> {
     pub session_id: &'a str,
     pub thread_id: &'a str,
@@ -40,8 +42,84 @@ pub fn is_resume_poisoning_failure_code(error_code: Option<&str>) -> bool {
                 | "cli_wait_failed"
                 | "cli_startup_timeout"
                 | "session_not_found"
+                | "context_full"
         )
     )
+}
+
+fn normalize_worktree_path_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn worktree_path_matches_with_symlink_aliases(
+    candidate: &str,
+    norm_target: &str,
+    target_canon: Option<&std::path::Path>,
+    target_basename: Option<&std::ffi::OsStr>,
+) -> bool {
+    let Some(kc) = normalize_worktree_path_key(candidate) else {
+        return false;
+    };
+    if kc == norm_target {
+        return true;
+    }
+    let Some(canon_target) = target_canon else {
+        return false;
+    };
+    let candidate_path = std::path::Path::new(&kc);
+    if target_basename.is_some()
+        && candidate_path.file_name() != target_basename
+        && !candidate_path
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return false;
+    }
+    std::fs::canonicalize(candidate_path).is_ok_and(|cc| cc == canon_target)
+}
+
+fn worktree_path_matches_precomputed(
+    candidate: &str,
+    norm_target: &str,
+    target_canon: Option<&std::path::Path>,
+    target_basename: Option<&std::ffi::OsStr>,
+) -> bool {
+    let Some(kc) = normalize_worktree_path_key(candidate) else {
+        return false;
+    };
+    if kc == norm_target {
+        return true;
+    }
+    let Some(canon_target) = target_canon else {
+        return false;
+    };
+    if target_basename.is_some() && std::path::Path::new(&kc).file_name() != target_basename {
+        return false;
+    }
+    std::fs::canonicalize(&kc).is_ok_and(|cc| cc == canon_target)
+}
+
+fn worktree_paths_match(a: &str, b: &str) -> bool {
+    let (Some(ka), Some(kb)) = (normalize_worktree_path_key(a), normalize_worktree_path_key(b))
+    else {
+        return false;
+    };
+    if ka == kb {
+        return true;
+    }
+    match (std::fs::canonicalize(&ka), std::fs::canonicalize(&kb)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
 }
 
 /// Returns `true` when a stored session `cwd` is blank or the relative `"."` placeholder that should defer to the session's project path.
@@ -671,9 +749,16 @@ pub(crate) fn create_session_on_conn(
         .and_then(Value::as_str)
         .unwrap_or("idle")
         .to_string();
+    let requested_worktree = input
+        .get("worktreePath")
+        .or_else(|| input.get("worktree_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let requested_cwd = input.get("cwd").and_then(Value::as_str).unwrap_or("");
     let project_path = match (
-        is_placeholder_session_cwd(requested_cwd),
+        requested_worktree.is_none() && is_placeholder_session_cwd(requested_cwd),
         project_id.as_deref(),
     ) {
         (true, Some(pid)) => tx
@@ -685,7 +770,11 @@ pub(crate) fn create_session_on_conn(
             .optional()?,
         _ => None,
     };
-    let cwd = resolve_session_cwd_from_project(None, requested_cwd, project_path.as_deref());
+    let cwd = resolve_session_cwd_from_project(
+        requested_worktree.as_deref(),
+        requested_cwd,
+        project_path.as_deref(),
+    );
     let plan_mode = input
         .get("planMode")
         .and_then(Value::as_bool)
@@ -713,8 +802,8 @@ pub(crate) fn create_session_on_conn(
     tx.execute(
         "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
          purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
-         cwd, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22)",
+         cwd, worktree_path, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18, ?19, ?20, ?21, ?22, ?23)",
         params![
             id,
             project_id,
@@ -731,6 +820,7 @@ pub(crate) fn create_session_on_conn(
             autonomy,
             status,
             cwd,
+            requested_worktree,
             root_thread_id,
             now,
             i64::from(plan_mode),
@@ -886,6 +976,14 @@ impl DeskDb {
                         now
                     ],
                 )?;
+                if clear_resume {
+                    let anchor_key = format!("session_resume_anchor:{sid}");
+                    let account_key = format!("session_resume_account:{sid}");
+                    tx.execute(
+                        "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                        params![anchor_key, account_key],
+                    )?;
+                }
                 let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
                     tx,
@@ -971,30 +1069,213 @@ impl DeskDb {
         })
     }
 
-    /// Returns `true` when another non-archived session still references `worktree_path`.
+    /// Finds other sessions with `worktree_removed_at IS NULL` referencing `worktree_path` (including symlink aliases while the directory still exists on disk).
+    pub fn find_sessions_referencing_worktree(
+        &self,
+        session_id: &str,
+        worktree_path: &str,
+    ) -> Result<Vec<String>, DbError> {
+        let sid = session_id.to_string();
+        let Some(target) = normalize_worktree_path_key(worktree_path) else {
+            return Ok(Vec::new());
+        };
+        let target_canon = std::fs::canonicalize(&target).ok();
+        let target_basename = target_canon
+            .as_deref()
+            .and_then(std::path::Path::file_name)
+            .or_else(|| std::path::Path::new(&target).file_name())
+            .map(ToOwned::to_owned);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, worktree_path, cwd FROM sessions \
+                 WHERE id != ?1 \
+                   AND worktree_removed_at IS NULL \
+                   AND (TRIM(COALESCE(worktree_path, '')) != '' OR TRIM(COALESCE(cwd, '')) != '')",
+            )?;
+            let mut rows = stmt.query([&sid])?;
+            let mut peer_ids = Vec::new();
+            while let Some(row) = rows.next()? {
+                let peer_id: String = row.get(0)?;
+                let wt_col: Option<String> = row.get(1)?;
+                let cwd_col: String = row.get(2)?;
+                let matched = wt_col.as_deref().is_some_and(|p| {
+                    worktree_path_matches_with_symlink_aliases(
+                        p,
+                        &target,
+                        target_canon.as_deref(),
+                        target_basename.as_deref(),
+                    )
+                }) || worktree_path_matches_with_symlink_aliases(
+                    &cwd_col,
+                    &target,
+                    target_canon.as_deref(),
+                    target_basename.as_deref(),
+                );
+                if matched {
+                    peer_ids.push(peer_id);
+                }
+            }
+            Ok(peer_ids)
+        })
+    }
+
+    /// Marks `worktree_removed_at` on `session_id`, any pre-resolved peer session IDs, and any other sessions lexically referencing `worktree_path`.
+    pub fn mark_worktree_removed_for_path(
+        &self,
+        session_id: &str,
+        worktree_path: &str,
+        pre_resolved_peer_ids: &[String],
+    ) -> Result<SessionRecord, DbError> {
+        let sid = session_id.to_string();
+        let target = normalize_worktree_path_key(worktree_path);
+        let target_canon = target
+            .as_deref()
+            .and_then(|t| std::fs::canonicalize(t).ok());
+        let target_basename = target
+            .as_deref()
+            .and_then(|t| std::path::Path::new(t).file_name().map(ToOwned::to_owned));
+        let pre_resolved = pre_resolved_peer_ids.to_vec();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let changed = tx.execute(
+                    "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
+                     updated_at = ?2 WHERE id = ?1",
+                    params![sid, now],
+                )?;
+                if changed == 0 {
+                    return Err(DbError::NotFound {
+                        code: "session_not_found",
+                        message: format!("Session {sid} not found"),
+                    });
+                }
+                let mut peer_ids: Vec<String> = Vec::new();
+                for pid in &pre_resolved {
+                    if pid != &sid && !peer_ids.contains(pid) {
+                        peer_ids.push(pid.clone());
+                    }
+                }
+                if let Some(ref norm_target) = target {
+                    let mut stmt = tx.prepare(
+                        "SELECT id, worktree_path, cwd FROM sessions \
+                         WHERE id != ?1 \
+                           AND worktree_removed_at IS NULL \
+                           AND (TRIM(COALESCE(worktree_path, '')) != '' OR TRIM(COALESCE(cwd, '')) != '')",
+                    )?;
+                    let mut rows = stmt.query([&sid])?;
+                    while let Some(row) = rows.next()? {
+                        let peer_id: String = row.get(0)?;
+                        let wt_col: Option<String> = row.get(1)?;
+                        let cwd_col: String = row.get(2)?;
+                        let matched = wt_col.as_deref().is_some_and(|p| {
+                            worktree_path_matches_precomputed(
+                                p,
+                                norm_target,
+                                target_canon.as_deref(),
+                                target_basename.as_deref(),
+                            )
+                        }) || worktree_path_matches_precomputed(
+                            &cwd_col,
+                            norm_target,
+                            target_canon.as_deref(),
+                            target_basename.as_deref(),
+                        );
+                        if matched && !peer_ids.contains(&peer_id) {
+                            peer_ids.push(peer_id);
+                        }
+                    }
+                }
+                for peer_id in peer_ids {
+                    let updated_peer = tx.execute(
+                        "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
+                         updated_at = ?2 WHERE id = ?1 AND worktree_removed_at IS NULL",
+                        params![peer_id, now],
+                    )?;
+                    if updated_peer > 0 {
+                        let peer_updated = get_session_on_conn(tx, &peer_id)?;
+                        append_event_on_conn(
+                            tx,
+                            Some(&peer_id),
+                            "session.updated",
+                            &json!({ "session": peer_updated }),
+                        )?;
+                    }
+                }
+                let updated = get_session_on_conn(tx, &sid)?;
+                append_event_on_conn(
+                    tx,
+                    Some(&sid),
+                    "session.updated",
+                    &json!({ "session": updated }),
+                )?;
+                Ok(updated)
+            })
+        })
+    }
+
+    /// Returns `true` when another live (`archived_at IS NULL`) session with `worktree_removed_at IS NULL` still references `worktree_path` via `worktree_path` or `cwd`.
     pub fn has_other_live_session_in_worktree(
         &self,
         session_id: &str,
         worktree_path: &str,
     ) -> Result<bool, DbError> {
         let sid = session_id.to_string();
-        let wt = worktree_path.trim().to_string();
-        if wt.is_empty() {
+        let Some(target) = normalize_worktree_path_key(worktree_path) else {
             return Ok(false);
-        }
+        };
+        let target_canon = std::fs::canonicalize(&target).ok();
+        let target_basename = target_canon
+            .as_deref()
+            .and_then(std::path::Path::file_name)
+            .or_else(|| std::path::Path::new(&target).file_name())
+            .map(ToOwned::to_owned);
         self.with_conn(|conn| {
-            let shared: bool = conn.query_row(
+            let direct_match: bool = conn.query_row(
                 "SELECT EXISTS( \
                  SELECT 1 FROM sessions \
                  WHERE id != ?1 \
                    AND archived_at IS NULL \
                    AND worktree_removed_at IS NULL \
-                   AND TRIM(COALESCE(worktree_path, '')) = ?2 \
+                   AND (RTRIM(TRIM(COALESCE(worktree_path, '')), '/\\') = ?2 \
+                        OR RTRIM(TRIM(COALESCE(cwd, '')), '/\\') = ?2) \
                  )",
-                params![sid, wt],
+                params![sid, target],
                 |r| r.get(0),
             )?;
-            Ok(shared)
+            if direct_match {
+                return Ok(true);
+            }
+            let Some(ref canon_target) = target_canon else {
+                return Ok(false);
+            };
+            let mut stmt = conn.prepare(
+                "SELECT worktree_path, cwd FROM sessions \
+                 WHERE id != ?1 \
+                   AND archived_at IS NULL \
+                   AND worktree_removed_at IS NULL \
+                   AND (TRIM(COALESCE(worktree_path, '')) != '' OR TRIM(COALESCE(cwd, '')) != '')",
+            )?;
+            let mut rows = stmt.query([&sid])?;
+            while let Some(row) = rows.next()? {
+                let wt_col: Option<String> = row.get(0)?;
+                let cwd_col: String = row.get(1)?;
+                if wt_col.as_deref().is_some_and(|p| {
+                    worktree_path_matches_with_symlink_aliases(
+                        p,
+                        &target,
+                        Some(canon_target.as_path()),
+                        target_basename.as_deref(),
+                    )
+                }) || worktree_path_matches_with_symlink_aliases(
+                    &cwd_col,
+                    &target,
+                    Some(canon_target.as_path()),
+                    target_basename.as_deref(),
+                ) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     }
 
@@ -1153,8 +1434,14 @@ impl DeskDb {
                         params![sid, now],
                     )?;
                     tx.execute(
-                        "UPDATE sessions SET status = 'idle', updated_at = ?2 WHERE id = ?1",
+                        "UPDATE sessions SET status = 'idle', resume_token = NULL, updated_at = ?2 WHERE id = ?1",
                         params![sid, now],
+                    )?;
+                    let anchor_key = format!("session_resume_anchor:{sid}");
+                    let account_key = format!("session_resume_account:{sid}");
+                    tx.execute(
+                        "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                        params![anchor_key, account_key],
                     )?;
                     let eff_thread_id = last_open_turn
                         .as_ref()
@@ -1466,7 +1753,7 @@ impl DeskDb {
     pub fn next_queued_session_turn_with_attachments(
         &self,
         session_id: &str,
-    ) -> Result<Option<(String, String, String, Vec<Value>)>, DbError> {
+    ) -> Result<Option<QueuedSessionTurnWithAttachments>, DbError> {
         fn prompt_and_attachments_from_item_json(raw: &str) -> Option<(String, Vec<Value>)> {
             let item: Value = serde_json::from_str(raw).ok()?;
             let attachments = item
@@ -1976,6 +2263,14 @@ impl DeskDb {
                      WHERE id = ?1",
                     params![sid, now, clear_resume],
                 )?;
+                if clear_resume != 0 {
+                    let anchor_key = format!("session_resume_anchor:{sid}");
+                    let account_key = format!("session_resume_account:{sid}");
+                    tx.execute(
+                        "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                        params![anchor_key, account_key],
+                    )?;
+                }
                 let updated = get_session_on_conn(tx, &sid)?;
                 append_event_on_conn(
                     tx,
@@ -2032,7 +2327,11 @@ impl DeskDb {
                     params![sid, now],
                 )?;
                 let anchor_key = format!("session_resume_anchor:{sid}");
-                tx.execute("DELETE FROM desk_flags WHERE key = ?1", [&anchor_key])?;
+                let account_key = format!("session_resume_account:{sid}");
+                tx.execute(
+                    "DELETE FROM desk_flags WHERE key IN (?1, ?2)",
+                    params![anchor_key, account_key],
+                )?;
                 if changed > 0 {
                     let updated = get_session_on_conn(tx, &sid)?;
                     append_event_on_conn(
@@ -2190,6 +2489,89 @@ impl DeskDb {
         })
     }
 
+    /// Records which provider account issued `resume_token` for `session_id` so floating sessions never reuse tokens across isolated account profiles.
+    pub fn set_session_resume_account_id(
+        &self,
+        session_id: &str,
+        resume_token: &str,
+        account_id: Option<&str>,
+    ) -> Result<(), DbError> {
+        let token = resume_token.trim();
+        if token.is_empty() {
+            return Ok(());
+        }
+        let key = format!("session_resume_account:{session_id}");
+        let norm_account = account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let payload = json!({
+            "resumeToken": token,
+            "accountId": norm_account,
+        })
+        .to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![key, payload, now],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Returns the account binding recorded for `session_id`'s current `resume_token` (`Some(account_id_opt)` when known, `None` when unknown).
+    pub fn get_session_resume_account_id(
+        &self,
+        session_id: &str,
+        resume_token: &str,
+    ) -> Result<Option<Option<String>>, DbError> {
+        let token = resume_token.trim();
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let key = format!("session_resume_account:{session_id}");
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                    [&key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(val) = raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                && val.get("resumeToken").and_then(Value::as_str) == Some(token)
+            {
+                let acct = val
+                    .get("accountId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                return Ok(Some(acct));
+            }
+            let legacy_acct: Option<String> = conn
+                .query_row(
+                    "SELECT account_id FROM usage_ledger \
+                     WHERE session_id = ?1 AND account_id IS NOT NULL AND TRIM(account_id) != '' \
+                     ORDER BY updated_at DESC, ts DESC, rowid DESC \
+                     LIMIT 1",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(legacy_acct.map(|acct| {
+                let trimmed = acct.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }))
+        })
+    }
+
     pub fn resume_session_recovery(&self, session_id: &str) -> Result<Value, DbError> {
         let sid = session_id.to_string();
         let now = now_iso();
@@ -2294,6 +2676,26 @@ impl DeskDb {
             };
         let start_meta =
             crate::settings::with_autonomy_explicit_meta(raw_body_meta, autonomy_explicit);
+        let propagated_worktree = if source.worktree_removed_at.is_none() {
+            source
+                .worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
+        let propagated_cwd = if source.worktree_removed_at.is_some()
+            && source
+                .worktree_path
+                .as_deref()
+                .is_some_and(|wt| worktree_paths_match(wt, &source.cwd))
+        {
+            String::new()
+        } else {
+            source.cwd.clone()
+        };
         let input = json!({
             "projectId": source.project_id,
             "role": source.role,
@@ -2308,7 +2710,8 @@ impl DeskDb {
             "autonomy": autonomy,
             "startMeta": start_meta,
             "status": "idle",
-            "cwd": source.cwd,
+            "cwd": propagated_cwd,
+            "worktreePath": propagated_worktree,
             "forkedFrom": source_id,
             "accountId": source.account_id
         });
@@ -3455,7 +3858,21 @@ mod tests {
         db.set_session_archived(&s2.id, true).expect("archive s2");
         assert!(
             !db.has_other_live_session_in_worktree(&s1.id, "/tmp/wt-shared")
-                .expect("archived peer should not block removal")
+                .expect("archived peer should not block removal by last live session")
+        );
+        db.mark_worktree_removed_for_path(&s1.id, "/tmp/wt-shared", &[])
+            .expect("mark worktree removed across co-owners");
+        assert!(
+            db.get_session(&s1.id)
+                .expect("s1")
+                .worktree_removed_at
+                .is_some()
+        );
+        assert!(
+            db.get_session(&s2.id)
+                .expect("s2")
+                .worktree_removed_at
+                .is_some()
         );
     }
 

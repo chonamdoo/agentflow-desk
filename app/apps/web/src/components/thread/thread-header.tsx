@@ -42,8 +42,8 @@ import { MARKDOWN_HINT, useSessionActions } from "@/lib/session-actions";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
-import { useViewport } from "@/lib/viewport";
-import { useLayoutStore } from "@/stores/layout";
+import { useViewport, useWindowWidth } from "@/lib/viewport";
+import { resolveRightPanelLayout, useLayoutStore } from "@/stores/layout";
 import { EverydayPromoteMenu } from "./promote-everyday";
 import { SessionGithubBadges } from "./session-github-badges";
 
@@ -111,9 +111,18 @@ function ForkedFromChip({ origin, className }: { origin: ForkOrigin; className?:
 export function ThreadHeader({ session, running }: { session: Session; running: boolean }) {
   const project = useProject(session.projectId);
   const layout = useLayoutStore();
-  const { sheetPanels } = useViewport();
+  const viewport = useViewport();
+  const viewportWidth = useWindowWidth();
   const { t } = useI18n();
-  const panelOpen = sheetPanels ? layout.rightSheetOpen : layout.rightOpen;
+  const rightPanelLayout = resolveRightPanelLayout({
+    viewportWidth,
+    inlineSidebar: !viewport.drawerNav,
+    sidebarCollapsed: viewport.railNav || layout.sidebarCollapsed,
+    sidebarWidth: layout.sidebarWidth,
+    requestedRightWidth: layout.rightWidth,
+    sheetPanels: viewport.sheetPanels,
+  });
+  const panelOpen = rightPanelLayout.mode === "sheet" ? layout.rightSheetOpen : layout.rightOpen;
   // Stop, archive and unarchive are shared with the sidebar's session row menu.
   const actions = useSessionActions(session);
   // The orchestrator and the PMs start over instead of being archived (§8.1).

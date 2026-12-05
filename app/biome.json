@@ -38,10 +38,7 @@
   },
   "overrides": [
     {
-      "includes": [
-        "apps/runner/test/mcp-server-test.test.ts",
-        "apps/server/test/agent-config-mcp-test.test.ts"
-      ],
+      "includes": ["apps/runner/test/mcp-server-test.test.ts"],
       "linter": {
         "rules": { "suspicious": { "noTemplateCurlyInString": "off" } }
       }

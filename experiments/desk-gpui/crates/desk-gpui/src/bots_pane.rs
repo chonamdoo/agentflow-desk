@@ -2377,6 +2377,8 @@ pub struct BotsPane {
     raw_subagent_configs_by_bot: HashMap<String, BotSubagentConfig>,
     subagent_configs_by_bot: HashMap<String, BotSubagentConfig>,
     subagent_editor_open_by_bot: HashSet<String>,
+    subagent_refreshing_providers: HashSet<String>,
+    subagent_auto_refreshed_providers: HashSet<String>,
     mention_candidates: Vec<BotMentionCandidate>,
     mention_active_index: usize,
     mention_dismissed_start: Option<usize>,
@@ -2553,6 +2555,8 @@ impl BotsPane {
             raw_subagent_configs_by_bot: HashMap::new(),
             subagent_configs_by_bot: HashMap::new(),
             subagent_editor_open_by_bot: HashSet::new(),
+            subagent_refreshing_providers: HashSet::new(),
+            subagent_auto_refreshed_providers: HashSet::new(),
             mention_candidates: Vec::new(),
             mention_active_index: 0,
             mention_dismissed_start: None,
@@ -4009,18 +4013,38 @@ impl BotsPane {
         }
     }
 
-    fn build_room_reply_picker_popover(
+    pub fn build_room_reply_picker_popover(
         &self,
         room: &RoomSummary,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        const ROOM_REPLY_PICKER_MEMBER_LIST_MAX_H_PX: f32 = 256.0;
         let active_target = self.effective_room_reply_target(room);
         let room_id = room.room_id.clone();
         let member_ids = room.member_bot_ids();
+        let has_members = !member_ids.is_empty();
 
         let tb_out = self.room_reply_picker_trigger_bounds.clone();
+        let popover_probe = self.layout_probe.clone();
         let mut popover = div()
+            .when_some(popover_probe, |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        if let Some(b) = children.first().copied() {
+                            map.insert("room-reply-opt-auto", b);
+                        }
+                        if let Some(b) = children.get(1).copied() {
+                            map.insert("room-reply-opt-all", b);
+                        }
+                        if has_members
+                            && let Some(b) = children.last().copied()
+                        {
+                            map.insert("room-reply-picker-members", b);
+                        }
+                    }
+                })
+            })
             .id("room-reply-picker-popover")
             .occlude()
             .w(px(248.0))
@@ -4054,6 +4078,7 @@ impl BotsPane {
         popover = popover.child(
             div()
                 .id("room-reply-opt-auto")
+                .flex_shrink_0()
                 .w_full()
                 .px(px(10.0))
                 .py(px(7.0))
@@ -4102,6 +4127,7 @@ impl BotsPane {
         popover = popover.child(
             div()
                 .id("room-reply-opt-all")
+                .flex_shrink_0()
                 .w_full()
                 .px(px(10.0))
                 .py(px(7.0))
@@ -4145,83 +4171,100 @@ impl BotsPane {
                 }),
         );
 
-        if !member_ids.is_empty() {
+        if has_members {
             popover = popover.child(
                 div()
+                    .flex_shrink_0()
                     .w_full()
                     .h(px(1.0))
                     .my(px(4.0))
                     .bg(rgba(palette.line)),
             );
-        }
 
-        for (idx, member_id) in member_ids.into_iter().enumerate() {
-            let bot_view = self.bots.iter().find(|b| b.bot_id == member_id);
-            let title = bot_view
-                .map(|b| display_bot_title(b).to_string())
-                .unwrap_or_else(|| member_id.clone());
-            let avatar = resolve_bot_avatar(
-                bot_view.and_then(|b| b.avatar_seed.as_deref()),
-                &member_id,
-                palette.agents.len(),
-            );
-            let selected = matches!(
-                active_target.as_ref(),
-                Some(RoomReplyTarget::Bot { bot_id }) if bot_id == &member_id
-            );
-            let rid_member = room_id.clone();
-            let target_bot_id = member_id.clone();
-            let row_bg = if selected { palette.s2 } else { palette.s1 };
+            let mut members_list = div().w_full().flex().flex_col().gap(px(2.0));
+            for (idx, member_id) in member_ids.into_iter().enumerate() {
+                let bot_view = self.bots.iter().find(|b| b.bot_id == member_id);
+                let title = bot_view
+                    .map(|b| display_bot_title(b).to_string())
+                    .unwrap_or_else(|| member_id.clone());
+                let avatar = resolve_bot_avatar(
+                    bot_view.and_then(|b| b.avatar_seed.as_deref()),
+                    &member_id,
+                    palette.agents.len(),
+                );
+                let selected = matches!(
+                    active_target.as_ref(),
+                    Some(RoomReplyTarget::Bot { bot_id }) if bot_id == &member_id
+                );
+                let rid_member = room_id.clone();
+                let target_bot_id = member_id.clone();
+                let row_bg = if selected { palette.s2 } else { palette.s1 };
+                members_list = members_list.child(
+                    div()
+                        .id(("room-reply-opt-bot", idx))
+                        .flex_shrink_0()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(6.5))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(row_bg))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.set_room_reply_target(
+                                &rid_member,
+                                Some(RoomReplyTarget::Bot {
+                                    bot_id: target_bot_id.clone(),
+                                }),
+                                cx,
+                            );
+                            this.focus_handle.focus(window);
+                        }))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .overflow_hidden()
+                                .child(render_resolved_bot_avatar(
+                                    &avatar, palette, None, 18.0, row_bg,
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(px(type_scale::UI))
+                                        .font_weight(if selected {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(rgb(palette.fg))
+                                        .child(title),
+                                ),
+                        )
+                        .when(selected, |d| {
+                            d.child(icon_svg(IconName::Check, 12.0, Hsla::from(rgb(palette.ember))))
+                        }),
+                );
+            }
+
             popover = popover.child(
                 div()
-                    .id(("room-reply-opt-bot", idx))
+                    .id("room-reply-picker-members")
+                    .block()
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(6.5))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(row_bg))
-                    .hover(|s| s.bg(rgb(palette.s2)))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_room_reply_target(
-                            &rid_member,
-                            Some(RoomReplyTarget::Bot {
-                                bot_id: target_bot_id.clone(),
-                            }),
-                            cx,
-                        );
-                        this.focus_handle.focus(window);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .overflow_hidden()
-                            .child(render_resolved_bot_avatar(
-                                &avatar, palette, None, 18.0, row_bg,
-                            ))
-                            .child(
-                                div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_size(px(type_scale::UI))
-                                    .font_weight(if selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(rgb(palette.fg))
-                                    .child(title),
-                            ),
-                    )
-                    .when(selected, |d| {
-                        d.child(icon_svg(IconName::Check, 12.0, Hsla::from(rgb(palette.ember))))
-                    }),
+                    .min_h_0()
+                    .max_h(px(ROOM_REPLY_PICKER_MEMBER_LIST_MAX_H_PX))
+                    .overflow_y_scroll()
+                    .child(members_list),
             );
         }
 
@@ -5156,8 +5199,16 @@ impl BotsPane {
     }
 
     pub fn set_picker_providers(&mut self, providers: Vec<PickerProvider>, cx: &mut Context<Self>) {
-        if self.picker_providers != providers {
+        let changed = self.picker_providers != providers;
+        if changed {
             self.picker_providers = providers;
+        }
+        let cleared = retain_pending_subagent_refresh_providers(
+            &self.registry,
+            &self.picker_providers,
+            &mut self.subagent_refreshing_providers,
+        );
+        if changed || cleared {
             cx.notify();
         }
     }
@@ -5190,7 +5241,54 @@ impl BotsPane {
         self.inspector_open = true;
         self.inspector_tab = BotsInspectorTab::Overview;
         self.subagent_editor_open_by_bot.insert(bot_id.to_string());
+        self.maybe_auto_refresh_subagent_slots_for_bot(bot_id, cx);
         cx.notify();
+    }
+
+    fn trigger_subagent_model_refresh(
+        &mut self,
+        provider_id: &str,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(canonical) = begin_subagent_model_refresh(
+            &self.registry,
+            &mut self.subagent_refreshing_providers,
+            &mut self.subagent_auto_refreshed_providers,
+            provider_id,
+            force,
+        ) else {
+            return;
+        };
+        if let Some(refresh) = &self.on_refresh_models {
+            refresh(canonical);
+        }
+        cx.notify();
+    }
+
+    fn maybe_auto_refresh_subagent_models(&mut self, harness: &str, cx: &mut Context<Self>) {
+        let providers = self.effective_subagent_providers();
+        if let Some(pid) =
+            pending_subagent_model_refresh_provider_id(&self.registry, &providers, harness)
+        {
+            self.trigger_subagent_model_refresh(&pid, false, cx);
+        }
+    }
+
+    fn maybe_auto_refresh_subagent_slots_for_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        let harnesses: Vec<String> = self
+            .subagent_configs_by_bot
+            .get(bot_id)
+            .map(|cfg| cfg.sub_agents.iter().map(|s| s.harness.clone()).collect())
+            .unwrap_or_default();
+        for harness in harnesses {
+            self.maybe_auto_refresh_subagent_models(&harness, cx);
+        }
+    }
+
+    fn is_subagent_provider_refreshing(&self, harness: &str) -> bool {
+        let canonical = self.registry.normalize_or_raw(harness).to_ascii_lowercase();
+        self.subagent_refreshing_providers.contains(&canonical)
     }
 
     fn effective_subagent_providers(&self) -> Vec<PickerProvider> {
@@ -8995,8 +9093,6 @@ impl BotsPane {
                                 if streaming_msg_id == Some(msg.message_id.as_str()) {
                                     return div().into_any_element();
                                 }
-                                let copied =
-                                    pane.copied_item_id.as_deref() == Some(msg.message_id.as_str());
                                 let has_later_user_message =
                                     all_msgs.get(msg_ix + 1..).is_some_and(|rest| {
                                         rest.iter().any(|later| {
@@ -9011,7 +9107,6 @@ impl BotsPane {
                                     active_bot,
                                     title,
                                     msg,
-                                    copied,
                                     has_later_user_message,
                                     can_submit_a2ui,
                                     row_palette,
@@ -13061,6 +13156,10 @@ impl BotsPane {
                                 if !this.subagent_editor_open_by_bot.remove(&bot_id_toggle) {
                                     this.subagent_editor_open_by_bot
                                         .insert(bot_id_toggle.clone());
+                                    this.maybe_auto_refresh_subagent_slots_for_bot(
+                                        &bot_id_toggle,
+                                        cx,
+                                    );
                                 }
                                 cx.notify();
                             }))
@@ -13167,6 +13266,7 @@ impl BotsPane {
                                 });
                             }
                         });
+                        this.maybe_auto_refresh_subagent_slots_for_bot(&bid, cx);
                     }))
                     .child(label),
             );
@@ -13281,9 +13381,16 @@ impl BotsPane {
         );
 
         for (slot_ix, spec) in config.sub_agents.iter().enumerate() {
+            let spec_norm = self
+                .registry
+                .normalize_or_raw(&spec.harness)
+                .to_ascii_lowercase();
             let mut slot_prov = div().w_full().min_w_0().flex().flex_wrap().gap(px(4.0));
             for (p_ix, prov) in providers.iter().enumerate() {
-                let active = spec.harness.eq_ignore_ascii_case(&prov.id);
+                let active = self
+                    .registry
+                    .normalize_or_raw(&prov.id)
+                    .eq_ignore_ascii_case(&spec_norm);
                 let bid = bot.bot_id.clone();
                 let pid = prov.id.clone();
                 let first_model = prov.models.first().map(|m| m.id.clone());
@@ -13315,27 +13422,86 @@ impl BotsPane {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let next_h = pid.clone();
+                            let refresh_h = pid.clone();
                             let next_m = first_model.clone();
                             this.mutate_bot_subagent_config(&bid, cx, |cfg, _| {
                                 if let Some(slot) = cfg.sub_agents.get_mut(slot_ix) {
                                     switch_subagent_slot_harness(slot, next_h, next_m);
                                 }
                             });
+                            this.maybe_auto_refresh_subagent_models(&refresh_h, cx);
                         }))
                         .child(prov.display_name.clone()),
                 );
             }
 
-            let models = providers
-                .iter()
-                .find(|p| p.id.eq_ignore_ascii_case(&spec.harness))
+            let selected_provider = find_subagent_provider(&self.registry, &providers, &spec.harness);
+            let models = selected_provider
                 .map(|p| p.models.as_slice())
                 .unwrap_or(&[]);
+            let models_refreshing = self.is_subagent_provider_refreshing(&spec.harness);
+            let models_notice = subagent_models_status_notice(selected_provider, models_refreshing);
+            let refresh_pid = selected_provider
+                .map(|p| p.id.clone())
+                .unwrap_or_else(|| spec_norm.clone());
             let mut slot_models = div().w_full().min_w_0().flex().flex_wrap().gap(px(4.0));
+            let default_model_active = spec.model.is_none();
+            let bid_def = bot.bot_id.clone();
+            slot_models = slot_models.child(
+                div()
+                    .id(("bots-insp-slot-model-default", slot_ix))
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(radius::SM))
+                    .bg(if default_model_active {
+                        rgb(palette.s2)
+                    } else {
+                        crate::theme::transparent()
+                    })
+                    .border_1()
+                    .border_color(if default_model_active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(10.0))
+                    .text_color(if default_model_active {
+                        rgb(palette.fg)
+                    } else {
+                        rgb(palette.fg3)
+                    })
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let registry = this.registry.clone();
+                        this.mutate_bot_subagent_config(&bid_def, cx, |cfg, catalog| {
+                            if let Some(slot) = cfg.sub_agents.get_mut(slot_ix) {
+                                slot.model = None;
+                                let prov = find_subagent_provider(&registry, catalog, &slot.harness);
+                                let allowed = subagent_effort_choices_for_slot(
+                                    &registry,
+                                    prov,
+                                    &slot.harness,
+                                    None,
+                                );
+                                if slot.effort.as_deref().is_some_and(|eff| {
+                                    !allowed
+                                        .iter()
+                                        .any(|(wire, _)| wire.as_deref() == Some(eff))
+                                }) {
+                                    slot.effort = None;
+                                }
+                            }
+                        });
+                    }))
+                    .child("기본"),
+            );
             for (m_ix, model) in models.iter().enumerate() {
                 let active = spec.model.as_deref() == Some(model.id.as_str());
                 let bid = bot.bot_id.clone();
                 let mid = model.id.clone();
+                let model_efforts = model.efforts.clone();
                 slot_models = slot_models.child(
                     div()
                         .id(("bots-insp-slot-model", slot_ix * 32 + m_ix))
@@ -13364,9 +13530,16 @@ impl BotsPane {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let m = mid.clone();
+                            let allowed = model_efforts.clone();
                             this.mutate_bot_subagent_config(&bid, cx, |cfg, _| {
                                 if let Some(slot) = cfg.sub_agents.get_mut(slot_ix) {
                                     slot.model = Some(m);
+                                    if slot.effort.as_deref().is_some_and(|eff| {
+                                        allowed.is_empty()
+                                            || !allowed.iter().any(|candidate| candidate == eff)
+                                    }) {
+                                        slot.effort = None;
+                                    }
                                 }
                             });
                         }))
@@ -13374,18 +13547,16 @@ impl BotsPane {
                 );
             }
 
+            let effort_choices = subagent_effort_choices_for_slot(
+                &self.registry,
+                selected_provider,
+                &spec.harness,
+                spec.model.as_deref(),
+            );
+            let show_effort_row = !effort_choices.is_empty();
             let mut slot_efforts = div().w_full().min_w_0().flex().flex_wrap().gap(px(4.0));
-            for (e_ix, (wire, label)) in [
-                (None, "기본"),
-                (Some("low"), "낮음"),
-                (Some("medium"), "중간"),
-                (Some("high"), "높음"),
-                (Some("xhigh"), "최고"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let active = spec.effort.as_deref() == wire;
+            for (e_ix, (wire, label)) in effort_choices.into_iter().enumerate() {
+                let active = spec.effort.as_deref() == wire.as_deref();
                 let bid = bot.bot_id.clone();
                 slot_efforts = slot_efforts.child(
                     div()
@@ -13414,9 +13585,10 @@ impl BotsPane {
                         .whitespace_nowrap()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            let next_effort = wire.clone();
                             this.mutate_bot_subagent_config(&bid, cx, |cfg, _| {
                                 if let Some(slot) = cfg.sub_agents.get_mut(slot_ix) {
-                                    slot.effort = wire.map(str::to_string);
+                                    slot.effort = next_effort;
                                 }
                             });
                         }))
@@ -13425,6 +13597,67 @@ impl BotsPane {
             }
 
             let bid_remove = bot.bot_id.clone();
+            let slot_models_block = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(10.0))
+                                .text_color(rgb(palette.fg3))
+                                .child("모델"),
+                        )
+                        .when(!refresh_pid.is_empty(), |row| {
+                            let pid_refresh = refresh_pid.clone();
+                            row.child(
+                                div()
+                                    .id(("bots-insp-slot-refresh-models", slot_ix))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
+                                    .border_1()
+                                    .border_color(rgba(palette.line))
+                                    .text_size(px(9.5))
+                                    .text_color(rgb(palette.fg2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.trigger_subagent_model_refresh(
+                                            &pid_refresh,
+                                            true,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(if models_refreshing {
+                                        "불러오는 중..."
+                                    } else {
+                                        "모델 새로고침"
+                                    }),
+                            )
+                        }),
+                )
+                .child(slot_models)
+                .when_some(models_notice, |section, msg| {
+                    section.child(
+                        div()
+                            .w_full()
+                            .text_size(px(10.0))
+                            .text_color(rgb(palette.fg3))
+                            .child(msg),
+                    )
+                });
             card = card.child(
                 div()
                     .w_full()
@@ -13475,8 +13708,10 @@ impl BotsPane {
                             ),
                     )
                     .child(slot_prov)
-                    .child(slot_models)
-                    .child(slot_efforts),
+                    .child(slot_models_block)
+                    .when(show_effort_row, |slot_card| {
+                        slot_card.child(slot_efforts)
+                    }),
             );
         }
 
@@ -13499,6 +13734,7 @@ impl BotsPane {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let registry = this.registry.clone();
+                        let mut added_harness: Option<String> = None;
                         this.mutate_bot_subagent_config(&bid_add, cx, |cfg, catalog| {
                             if cfg.sub_agents.len() >= 3 {
                                 return;
@@ -13512,12 +13748,16 @@ impl BotsPane {
                             let Some(prov) = eligible.get(next_ix % eligible.len()) else {
                                 return;
                             };
+                            added_harness = Some(prov.id.clone());
                             cfg.sub_agents.push(BotSubagentSpec {
                                 harness: prov.id.clone(),
                                 model: prov.models.first().map(|m| m.id.clone()),
                                 ..Default::default()
                             });
                         });
+                        if let Some(harness) = added_harness {
+                            this.maybe_auto_refresh_subagent_models(&harness, cx);
+                        }
                     }))
                     .child("+ 서브 에이전트 추가"),
             );
@@ -16691,7 +16931,168 @@ fn normalize_subagent_config_for_mode(
             .sub_agents
             .retain(|spec| is_auto_poolable_subagent_harness(registry, &spec.harness));
     }
+    for spec in &mut normalized.sub_agents {
+        if registry
+            .resolve(&spec.harness)
+            .is_some_and(|desc| !desc.capabilities.reasoning_effort)
+        {
+            spec.effort = None;
+        }
+    }
     normalized
+}
+
+fn find_subagent_provider<'a>(
+    registry: &ProviderRegistry,
+    providers: &'a [PickerProvider],
+    harness: &str,
+) -> Option<&'a PickerProvider> {
+    let target = registry.normalize_or_raw(harness).to_ascii_lowercase();
+    providers.iter().find(|p| {
+        registry
+            .normalize_or_raw(&p.id)
+            .eq_ignore_ascii_case(&target)
+    })
+}
+
+fn begin_subagent_model_refresh(
+    registry: &ProviderRegistry,
+    refreshing: &mut HashSet<String>,
+    auto_refreshed: &mut HashSet<String>,
+    provider_id: &str,
+    force: bool,
+) -> Option<String> {
+    let canonical = registry.normalize_or_raw(provider_id).to_ascii_lowercase();
+    if canonical.is_empty() {
+        return None;
+    }
+    if refreshing.contains(&canonical) {
+        return None;
+    }
+    if !force && auto_refreshed.contains(&canonical) {
+        return None;
+    }
+    auto_refreshed.insert(canonical.clone());
+    refreshing.insert(canonical.clone());
+    Some(canonical)
+}
+
+fn retain_pending_subagent_refresh_providers(
+    registry: &ProviderRegistry,
+    providers: &[PickerProvider],
+    refreshing: &mut HashSet<String>,
+) -> bool {
+    let before = refreshing.len();
+    refreshing.retain(|pid| {
+        find_subagent_provider(registry, providers, pid).is_some_and(|p| {
+            p.models.is_empty()
+                && !matches!(p.discovery_status.as_deref(), Some("live" | "failed"))
+        })
+    });
+    refreshing.len() != before
+}
+
+fn pending_subagent_model_refresh_provider_id(
+    registry: &ProviderRegistry,
+    providers: &[PickerProvider],
+    harness: &str,
+) -> Option<String> {
+    let prov = find_subagent_provider(registry, providers, harness)?;
+    if !prov.models.is_empty() {
+        return None;
+    }
+    if prov.discovery_status.as_deref() == Some("failed") {
+        return None;
+    }
+    let is_manual_refresh = registry
+        .resolve(&prov.id)
+        .is_some_and(|desc| desc.model_refresh == desk_protocol::ModelRefreshDto::Manual);
+    if prov.discovery_status.as_deref() == Some("pending") || is_manual_refresh {
+        Some(prov.id.clone())
+    } else {
+        None
+    }
+}
+
+fn subagent_models_status_notice(
+    provider: Option<&PickerProvider>,
+    refreshing: bool,
+) -> Option<String> {
+    if provider.is_some_and(|p| !p.models.is_empty()) {
+        return None;
+    }
+    if refreshing {
+        return Some("모델 목록을 불러오는 중...".to_string());
+    }
+    if let Some(prov) = provider {
+        if prov.discovery_status.as_deref() == Some("failed") {
+            return Some(prov.discovery_error.clone().unwrap_or_else(|| {
+                "모델 목록을 불러오지 못했습니다. '모델 새로고침'을 눌러 주세요.".to_string()
+            }));
+        }
+        if prov.discovery_status.as_deref() == Some("pending") {
+            return Some(
+                "모델 목록이 아직 로드되지 않았습니다. '모델 새로고침'을 눌러 주세요.".to_string(),
+            );
+        }
+        if let Some(err) = &prov.discovery_error {
+            return Some(err.clone());
+        }
+    }
+    Some("사용 가능한 모델 목록이 없습니다. '모델 새로고침'을 눌러 주세요.".to_string())
+}
+
+fn subagent_effort_choices_for_slot(
+    registry: &ProviderRegistry,
+    provider: Option<&PickerProvider>,
+    harness: &str,
+    model: Option<&str>,
+) -> Vec<(Option<String>, String)> {
+    let supports_effort = provider
+        .map(|p| p.supports_effort)
+        .or_else(|| registry.resolve(harness).map(|d| d.capabilities.reasoning_effort))
+        .unwrap_or(true);
+    if !supports_effort {
+        return Vec::new();
+    }
+    if let Some(prov) = provider {
+        if let Some(target) = model.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(matched) = prov
+                .models
+                .iter()
+                .find(|m| m.id == target || m.resolved_id.as_deref() == Some(target))
+        {
+            if matched.efforts.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(matched.efforts.len() + 1);
+            out.push((None, "기본".to_string()));
+            for effort in &matched.efforts {
+                out.push((Some(effort.clone()), effort_label_ko(effort)));
+            }
+            return out;
+        }
+        if let Some(default_model) = prov
+            .models
+            .iter()
+            .find(|m| m.is_default && !m.efforts.is_empty())
+            .or_else(|| prov.models.iter().find(|m| !m.efforts.is_empty()))
+        {
+            let mut out = Vec::with_capacity(default_model.efforts.len() + 1);
+            out.push((None, "기본".to_string()));
+            for effort in &default_model.efforts {
+                out.push((Some(effort.clone()), effort_label_ko(effort)));
+            }
+            return out;
+        }
+    }
+    vec![
+        (None, "기본".to_string()),
+        (Some("low".to_string()), "낮음".to_string()),
+        (Some("medium".to_string()), "중간".to_string()),
+        (Some("high".to_string()), "높음".to_string()),
+        (Some("xhigh".to_string()), "최고".to_string()),
+    ]
 }
 
 fn filter_subagent_providers_for_mode(
@@ -17780,7 +18181,6 @@ fn render_chat_message_bubble(
     bot: &BotListItemView,
     bot_title: &str,
     msg: &BotChatMessageView,
-    copied: bool,
     has_later_user_message: bool,
     can_submit_a2ui: bool,
     palette: &'static ThemePalette,
@@ -17815,41 +18215,9 @@ fn render_chat_message_bubble(
         let has_mentions = parse_mention_segments(user_content, &mention_names)
             .iter()
             .any(|seg| matches!(seg, MentionSegment::Mention(_)));
-        let copy_id = msg.message_id.clone();
-        let copy_content = user_content.to_string();
-        let pane_for_copy = pane_entity.clone();
         let ctx_id = msg.message_id.clone();
         let ctx_content = user_content.to_string();
         let pane_for_ctx = pane_entity.clone();
-
-        let mut footer = div()
-            .flex_shrink_0()
-            .mt(px(4.0))
-            .pr(px(4.0))
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(render_copy_chip(
-                ("bots-user-msg-copy", ix),
-                copied,
-                palette,
-                move |_, cx| {
-                    let id = copy_id.clone();
-                    let body = copy_content.clone();
-                    pane_for_copy.update(cx, |this, cx| {
-                        this.copy_text_with_feedback(id, body, cx);
-                    });
-                },
-            ));
-        if let Some(ts) = msg.created_label.clone() {
-            footer = footer.child(
-                div()
-                    .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.0))
-                    .text_color(rgb(palette.fg4))
-                    .child(ts),
-            );
-        }
 
         let user_link_open = Some(on_open_loopback_url.clone());
         let user_workspace_root = workspace_root.map(Path::to_path_buf);
@@ -17924,7 +18292,19 @@ fn render_chat_message_bubble(
                 Some(on_open_loopback_url.clone()),
             ));
         }
-        return user_row.child(footer);
+        if let Some(ts) = msg.created_label.clone() {
+            user_row = user_row.child(
+                div()
+                    .flex_shrink_0()
+                    .mt(px(4.0))
+                    .pr(px(4.0))
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .text_size(px(10.0))
+                    .text_color(rgb(palette.fg4))
+                    .child(ts),
+            );
+        }
+        return user_row;
     }
 
     let cleaned_assistant_content = clean_bot_response(&msg.content);
@@ -17935,9 +18315,6 @@ fn render_chat_message_bubble(
     } else {
         prose_only_content
     };
-    let copy_id = msg.message_id.clone();
-    let copy_content = effective_prose.clone();
-    let pane_for_copy = pane_entity.clone();
     let ctx_id = msg.message_id.clone();
     let ctx_content = effective_prose.clone();
     let pane_for_ctx = pane_entity.clone();
@@ -18162,35 +18539,23 @@ fn render_chat_message_bubble(
         ));
     }
 
-    let mut footer = div()
-        .flex_shrink_0()
-        .pt(px(2.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(render_copy_chip(
-            ("bots-asst-msg-copy", ix),
-            copied,
-            palette,
-            move |_, cx| {
-                let id = copy_id.clone();
-                let body = copy_content.clone();
-                pane_for_copy.update(cx, |this, cx| {
-                    this.copy_text_with_feedback(id, body, cx);
-                });
-            },
-        ));
     if let Some(ts) = msg.created_label.clone() {
-        footer = footer.child(
+        body = body.child(
             div()
-                .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.0))
-                .text_color(rgb(palette.fg4))
-                .child(ts),
+                .flex_shrink_0()
+                .pt(px(2.0))
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(
+                    div()
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(px(10.0))
+                        .text_color(rgb(palette.fg4))
+                        .child(ts),
+                ),
         );
     }
-    body = body.child(footer);
 
     div()
         .id(("bots-chat-msg", ix))
@@ -22092,6 +22457,166 @@ mod tests {
             .map(|s| s.harness.as_str())
             .collect();
         assert_eq!(restored_harnesses, vec!["claude", "codex"]);
+    }
+
+    #[test]
+    fn subagent_inspector_agy_strips_effort_and_matches_alias_models() {
+        let agy_desc = desk_protocol::ProviderDescriptorDto {
+            id: "agy".to_string(),
+            display_name: "Antigravity".to_string(),
+            aliases: vec!["antigravity".to_string()],
+            enabled: true,
+            setup_label: "Antigravity (agy)".to_string(),
+            setup_subtitle: String::new(),
+            login_command: None,
+            login_deferred_to_session: true,
+            manual_refresh_only: true,
+            model_refresh: desk_protocol::ModelRefreshDto::Manual,
+            capabilities: desk_protocol::ProviderCapabilitiesDto {
+                reasoning_effort: false,
+                routing_tools: true,
+                auto_fallback: false,
+                af_coding_delegation: false,
+            },
+            cli_sync_supported: false,
+            cli_sync_path: None,
+            config_root: None,
+        };
+        let claude_desc = desk_protocol::ProviderDescriptorDto {
+            id: "claude".to_string(),
+            display_name: "Claude".to_string(),
+            aliases: vec!["claude-code".to_string()],
+            enabled: true,
+            setup_label: "Claude Code".to_string(),
+            setup_subtitle: String::new(),
+            login_command: None,
+            login_deferred_to_session: false,
+            manual_refresh_only: false,
+            model_refresh: desk_protocol::ModelRefreshDto::Background,
+            capabilities: desk_protocol::ProviderCapabilitiesDto {
+                reasoning_effort: true,
+                routing_tools: true,
+                auto_fallback: true,
+                af_coding_delegation: true,
+            },
+            cli_sync_supported: false,
+            cli_sync_path: None,
+            config_root: None,
+        };
+        let registry = ProviderRegistry::new(vec![claude_desc, agy_desc]);
+        let raw_cfg = BotSubagentConfig {
+            mode: "manual".to_string(),
+            max_concurrency: 2,
+            failover_on_limit: true,
+            sub_agents: vec![
+                BotSubagentSpec {
+                    harness: "antigravity".to_string(),
+                    model: Some("gemini-4-neon-high".to_string()),
+                    effort: Some("high".to_string()),
+                    ..Default::default()
+                },
+                BotSubagentSpec {
+                    harness: "claude".to_string(),
+                    model: Some("claude-opus-4-6".to_string()),
+                    effort: Some("high".to_string()),
+                    ..Default::default()
+                },
+            ],
+        };
+        let normalized = normalize_subagent_config_for_mode(&registry, &raw_cfg);
+        assert_eq!(normalized.sub_agents[0].effort, None);
+        assert_eq!(normalized.sub_agents[1].effort.as_deref(), Some("high"));
+
+        let pending_providers = vec![PickerProvider {
+            id: "agy".to_string(),
+            display_name: "Antigravity".to_string(),
+            supports_effort: false,
+            discovery_status: Some("pending".to_string()),
+            discovery_error: None,
+            models: Vec::new(),
+        }];
+        assert_eq!(
+            pending_subagent_model_refresh_provider_id(&registry, &pending_providers, "antigravity")
+                .as_deref(),
+            Some("agy")
+        );
+        assert_eq!(
+            subagent_models_status_notice(pending_providers.first(), true).as_deref(),
+            Some("모델 목록을 불러오는 중...")
+        );
+
+        let live_providers = vec![PickerProvider {
+            id: "agy".to_string(),
+            display_name: "Antigravity".to_string(),
+            supports_effort: false,
+            discovery_status: Some("live".to_string()),
+            discovery_error: None,
+            models: vec![crate::model_picker::PickerModelOption {
+                id: "gemini-4-neon-high".to_string(),
+                label: "Gemini 4 Neon (High)".to_string(),
+                resolved_id: None,
+                description: None,
+                efforts: Vec::new(),
+                default_effort: None,
+                is_default: true,
+            }],
+        }];
+        let matched = find_subagent_provider(&registry, &live_providers, "antigravity")
+            .expect("alias matches agy");
+        assert_eq!(matched.models.len(), 1);
+        assert_eq!(matched.models[0].id, "gemini-4-neon-high");
+        assert_eq!(
+            pending_subagent_model_refresh_provider_id(&registry, &live_providers, "agy"),
+            None
+        );
+        assert_eq!(subagent_models_status_notice(Some(matched), false), None);
+        assert!(
+            subagent_effort_choices_for_slot(
+                &registry,
+                Some(matched),
+                "antigravity",
+                Some("gemini-4-neon-high"),
+            )
+            .is_empty()
+        );
+
+        let mut refreshing = HashSet::new();
+        let mut auto_refreshed = HashSet::new();
+        assert_eq!(
+            begin_subagent_model_refresh(
+                &registry,
+                &mut refreshing,
+                &mut auto_refreshed,
+                "antigravity",
+                true,
+            )
+            .as_deref(),
+            Some("agy")
+        );
+        assert_eq!(
+            begin_subagent_model_refresh(
+                &registry,
+                &mut refreshing,
+                &mut auto_refreshed,
+                "agy",
+                true,
+            ),
+            None
+        );
+        assert!(retain_pending_subagent_refresh_providers(
+            &registry,
+            &live_providers,
+            &mut refreshing,
+        ));
+        assert!(refreshing.is_empty());
+
+        refreshing.insert("agy".to_string());
+        assert!(retain_pending_subagent_refresh_providers(
+            &registry,
+            &[],
+            &mut refreshing,
+        ));
+        assert!(refreshing.is_empty());
     }
 
     #[test]

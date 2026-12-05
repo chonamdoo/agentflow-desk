@@ -23,8 +23,9 @@ use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
 use crate::media_preview::{
     ChatImageRef, IMAGE_PREVIEW_PANE_WIDTH_PX, INLINE_THUMB_CARD_WIDTH_PX, ImagePreviewGallery,
-    ImagePreviewPanelCallbacks, MediaGalleryBoundsObserver, render_chat_image_gallery_observed,
-    render_image_preview_panel,
+    ImagePreviewPanelCallbacks, MIN_CHAT_COLUMN_WIDTH_PX, MediaGalleryBoundsObserver,
+    RightDrawerLayout, available_workspace_width, render_chat_image_gallery_observed,
+    render_image_preview_panel, resolve_right_drawer_layout, right_drawer_container,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 
@@ -330,9 +331,153 @@ fn run_all_checks(window: &mut Window, cx: &mut App, fixture: &TempFixture) -> V
             }
             Err(err) => failures.push(format!("right_panel/{theme_name}: {err}")),
         }
+
+        measure_right_drawer_responsive_matrix(
+            window,
+            cx,
+            &fixture.images,
+            palette,
+            theme_name,
+            &mut failures,
+        );
     }
 
     failures
+}
+
+fn measure_right_drawer_responsive_matrix(
+    window: &mut Window,
+    cx: &mut App,
+    images: &[ChatImageRef],
+    palette: &'static ThemePalette,
+    theme_name: &str,
+    failures: &mut Vec<String>,
+) {
+    const SIDEBAR_W: f32 = 260.0;
+    const DIFF_W: f32 = 380.0;
+    const WORKSPACE_H: f32 = 760.0;
+    let Some(gallery) = ImagePreviewGallery::new(images.to_vec(), 0) else {
+        failures.push("responsive_drawer: empty gallery fixture".to_string());
+        return;
+    };
+
+    for viewport_w in [760.0_f32, 900.0, 1440.0] {
+        let workspace_w = available_workspace_width(viewport_w, SIDEBAR_W);
+        for (kind, preferred_w) in [("diff", DIFF_W), ("image", IMAGE_PREVIEW_PANE_WIDTH_PX)] {
+            let layout = resolve_right_drawer_layout(workspace_w, preferred_w);
+            let panel = render_image_preview_panel(
+                &gallery,
+                palette,
+                ImagePreviewPanelCallbacks {
+                    on_prev: Arc::new(|| {}),
+                    on_next: Arc::new(|| {}),
+                    on_select: Arc::new(|_| {}),
+                    on_close: Arc::new(|| {}),
+                },
+            );
+            let drawer_slot = match layout {
+                RightDrawerLayout::Side { width_px } => div()
+                    .w(px(width_px))
+                    .h_full()
+                    .min_h_0()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(panel)
+                    .into_any_element(),
+                RightDrawerLayout::Stacked { height_ratio } => div()
+                    .w_full()
+                    .h(gpui::relative(height_ratio))
+                    .min_h_0()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(panel)
+                    .into_any_element(),
+            };
+            let center = div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden();
+            let slots: Rc<RefCell<Vec<Bounds<Pixels>>>> = Rc::new(RefCell::new(Vec::new()));
+            let cap = Rc::clone(&slots);
+            let container = right_drawer_container(center, drawer_slot, layout)
+                .on_children_prepainted(move |children, _, _| {
+                    *cap.borrow_mut() = children;
+                });
+            let mut root = div()
+                .w(px(workspace_w))
+                .h(px(WORKSPACE_H))
+                .flex()
+                .flex_col()
+                .child(container)
+                .into_any_element();
+            root.prepaint_as_root(
+                point(px(0.0), px(0.0)),
+                size(
+                    AvailableSpace::Definite(px(workspace_w)),
+                    AvailableSpace::Definite(px(WORKSPACE_H)),
+                ),
+                window,
+                cx,
+            );
+            let measured = slots.borrow();
+            if measured.len() != 2 {
+                failures.push(format!(
+                    "responsive_drawer/{theme_name}/{kind}@{viewport_w}: expected 2 slots, got {}",
+                    measured.len()
+                ));
+                continue;
+            }
+            let chat = measured[0];
+            let drawer = measured[1];
+            let cw = f32::from(chat.size.width);
+            let ch = f32::from(chat.size.height);
+            let dw = f32::from(drawer.size.width);
+            let dh = f32::from(drawer.size.height);
+            println!(
+                "DRAWER  {kind:6} {theme_name:5} vp={viewport_w:6.1} avail={workspace_w:6.1} chat={cw:5.1}x{ch:5.1} drawer={dw:5.1}x{dh:5.1}"
+            );
+            if cw < MIN_CHAT_COLUMN_WIDTH_PX - 1.0 {
+                failures.push(format!(
+                    "responsive_drawer/{theme_name}/{kind}@{viewport_w}: chat width {cw:.1} < {MIN_CHAT_COLUMN_WIDTH_PX}"
+                ));
+            }
+            if ch < 240.0 || dh < 160.0 {
+                failures.push(format!(
+                    "responsive_drawer/{theme_name}/{kind}@{viewport_w}: collapsed height chat={ch:.1} drawer={dh:.1}"
+                ));
+            }
+            if f32::from(drawer.right()) > workspace_w + 1.0
+                || f32::from(drawer.bottom()) > WORKSPACE_H + 1.0
+            {
+                failures.push(format!(
+                    "responsive_drawer/{theme_name}/{kind}@{viewport_w}: drawer overflowed workspace"
+                ));
+            }
+            match layout {
+                RightDrawerLayout::Side { width_px } => {
+                    if (dw - width_px).abs() > 1.0 || f32::from(drawer.left()) < cw - 1.0 {
+                        failures.push(format!(
+                            "responsive_drawer/{theme_name}/{kind}@{viewport_w}: side layout mismatch dw={dw:.1} expected={width_px:.1}"
+                        ));
+                    }
+                }
+                RightDrawerLayout::Stacked { height_ratio } => {
+                    let expected_dh = WORKSPACE_H * height_ratio;
+                    if (dw - workspace_w).abs() > 1.0
+                        || (cw - workspace_w).abs() > 1.0
+                        || (dh - expected_dh).abs() > 2.0
+                        || f32::from(drawer.top()) < ch - 1.0
+                    {
+                        failures.push(format!(
+                            "responsive_drawer/{theme_name}/{kind}@{viewport_w}: stacked layout mismatch chat={cw:.1}x{ch:.1} drawer={dw:.1}x{dh:.1}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
 }
 
 struct ProbeRoot {

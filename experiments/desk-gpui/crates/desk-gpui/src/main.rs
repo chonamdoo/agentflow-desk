@@ -145,8 +145,9 @@ use crate::mcp_marketplace_pane::{
     McpMarketplaceCallbacks, McpMarketplacePane, McpMarketplaceSearchPaste,
 };
 use crate::media_preview::{
-    ActiveRightPanel, IMAGE_PREVIEW_PANE_WIDTH_PX, ImagePreviewPanelCallbacks, RightPanelSlotState,
-    render_image_preview_panel,
+    ActiveRightPanel, IMAGE_PREVIEW_PANE_WIDTH_PX, ImagePreviewPanelCallbacks, RightDrawerLayout,
+    RightPanelSlotState, available_workspace_width, render_image_preview_panel,
+    resolve_right_drawer_layout, right_drawer_container,
 };
 use crate::mobile_pairing_view::{MobilePairingCallbacks, MobilePairingView, RevokeDeviceUpdate};
 use crate::model_picker::{
@@ -276,6 +277,50 @@ const SIDEBAR_WIDTH_PX: f32 = 260.0;
 const TOP_HEADER_HEIGHT_PX: f32 = 52.0;
 const STATUS_BAR_HEIGHT_PX: f32 = 30.0;
 const DIFF_PANE_WIDTH_PX: f32 = 380.0;
+
+fn wrap_animated_right_drawer(
+    center: gpui::Div,
+    panel: gpui::AnyElement,
+    layout: RightDrawerLayout,
+    palette: &'static ThemePalette,
+    side_anim_id: &'static str,
+    stacked_anim_id: &'static str,
+    side_start_ratio: f32,
+) -> gpui::Div {
+    let drawer_slot = match layout {
+        RightDrawerLayout::Side { width_px } => div()
+            .h_full()
+            .min_h_0()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(panel)
+            .with_animation(
+                side_anim_id,
+                Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
+                move |this, delta| {
+                    let factor = side_start_ratio + (1.0 - side_start_ratio) * delta;
+                    this.w(px(width_px * factor)).opacity(0.35 + 0.65 * delta)
+                },
+            )
+            .into_any_element(),
+        RightDrawerLayout::Stacked { height_ratio } => div()
+            .w_full()
+            .h(gpui::relative(height_ratio))
+            .min_h_0()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .border_t_1()
+            .border_color(crate::theme::panel_border(palette, false))
+            .child(panel)
+            .with_animation(
+                stacked_anim_id,
+                Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
+                |this, delta| this.opacity(0.35 + 0.65 * delta),
+            )
+            .into_any_element(),
+    };
+    right_drawer_container(center, drawer_slot, layout)
+}
 const MAX_SESSION_USAGE_CACHE_ENTRIES: usize = 64;
 const MAX_AF_COMPOSITIONS_CACHE_ENTRIES: usize = 24;
 const MAX_QA_VERDICTS_CACHE_ENTRIES: usize = 128;
@@ -2983,6 +3028,7 @@ impl DeskApp {
         let backend_for_create_room_preset = backend.clone();
         let backend_for_save_instructions = backend.clone();
         let backend_for_modal_subagents = backend.clone();
+        let backend_for_add_bot_refresh_models = backend.clone();
         let backend_for_load_tpl = backend.clone();
         let backend_for_preview_tpl = backend.clone();
         let backend_for_preview_link = backend.clone();
@@ -3011,6 +3057,9 @@ impl DeskApp {
             }));
             modal.set_on_save_subagent_config(Arc::new(move |bot_id, config| {
                 backend_for_modal_subagents.patch_bot_subagent_config(bot_id, config);
+            }));
+            modal.set_on_refresh_models(Arc::new(move |pid| {
+                backend_for_add_bot_refresh_models.refresh_provider_models(pid);
             }));
             modal.set_on_create_room(Arc::new(move |req| {
                 backend_for_create_room.create_room(req);
@@ -14290,12 +14339,14 @@ impl DeskApp {
                         cx.notify();
                     }),
                 );
-                let width = viewport_width
-                    - if self.show_sidebar {
+                let width = available_workspace_width(
+                    viewport_width,
+                    if self.show_sidebar {
                         SIDEBAR_WIDTH_PX
                     } else {
                         0.0
-                    };
+                    },
+                );
                 return workflow_progress::with_drawer(center, panel, width);
             }
         }
@@ -14319,33 +14370,29 @@ impl DeskApp {
             self.workflow_drawer = WorkflowDrawer::Closed;
         }
 
-        let mut row = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_row()
-            .overflow_hidden()
-            .child(center);
+        let workspace_width = available_workspace_width(
+            viewport_width,
+            if self.show_sidebar {
+                SIDEBAR_WIDTH_PX
+            } else {
+                0.0
+            },
+        );
 
         if show_diff_drawer {
-            row = row.child(
-                div()
-                    .h_full()
-                    .min_h_0()
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .child(self.diff_pane.clone())
-                    .with_animation(
-                        "diff-drawer-slide",
-                        Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
-                        |this, delta| {
-                            this.w(px(DIFF_PANE_WIDTH_PX * (0.72 + 0.28 * delta)))
-                                .opacity(0.35 + 0.65 * delta)
-                        },
-                    ),
+            let layout = resolve_right_drawer_layout(workspace_width, DIFF_PANE_WIDTH_PX);
+            return wrap_animated_right_drawer(
+                center,
+                self.diff_pane.clone().into_any_element(),
+                layout,
+                palette,
+                "diff-drawer-slide",
+                "diff-drawer-stacked-fade",
+                0.72,
             );
-        } else if active_right_panel == ActiveRightPanel::ImagePreview
+        }
+
+        if active_right_panel == ActiveRightPanel::ImagePreview
             && let Some(gallery) = &self.right_panel.image_preview
         {
             let prev_tx = self.backend.ui_tx.clone();
@@ -14370,25 +14417,26 @@ impl DeskApp {
                     }),
                 },
             );
-            row = row.child(
-                div()
-                    .h_full()
-                    .min_h_0()
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .child(preview_panel)
-                    .with_animation(
-                        "image-preview-drawer-slide",
-                        Animation::new(motion::DUR_3).with_easing(motion::spring_ease_out),
-                        |this, delta| {
-                            this.w(px(IMAGE_PREVIEW_PANE_WIDTH_PX * (0.76 + 0.24 * delta)))
-                                .opacity(0.35 + 0.65 * delta)
-                        },
-                    ),
+            let layout = resolve_right_drawer_layout(workspace_width, IMAGE_PREVIEW_PANE_WIDTH_PX);
+            return wrap_animated_right_drawer(
+                center,
+                preview_panel.into_any_element(),
+                layout,
+                palette,
+                "image-preview-drawer-slide",
+                "image-preview-drawer-stacked-fade",
+                0.76,
             );
         }
 
-        row
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(center)
     }
 
     fn total_working_count(&self) -> usize {
