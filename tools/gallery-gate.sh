@@ -27,6 +27,18 @@ while [ "$#" -gt 0 ]; do
   shift 2
 done
 
+case "$THEME" in
+  "" | dark | light) ;;
+  *)
+    echo "gallery-gate: --theme must be dark or light, got '$THEME'" >&2
+    exit 2
+    ;;
+esac
+if [ -n "$VIEWPORT" ] && ! printf '%s\n' "$VIEWPORT" | grep -Eqx '[0-9]+(\.[0-9]+)?x[0-9]+(\.[0-9]+)?'; then
+  echo "gallery-gate: --viewport must be <W>x<H>, got '$VIEWPORT'" >&2
+  exit 2
+fi
+
 set -- --gallery check --only "$ONLY"
 if [ -n "$VIEWPORT" ]; then
   set -- "$@" --viewport "$VIEWPORT"

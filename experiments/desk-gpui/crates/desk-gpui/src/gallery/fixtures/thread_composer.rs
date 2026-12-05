@@ -98,6 +98,11 @@ fn session(
         pane.displayed_session_id = Some(SESSION_ID.into());
         pane.session_status = "idle".into();
         prepare(&mut pane, &sent, cx);
+        if pane.loading {
+            panic!(
+                "the thread pane is still in the loading state; the fixture must show the composer"
+            );
+        }
         pane
     });
     Box::new(move || pane.clone().into_any_element())

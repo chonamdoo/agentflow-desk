@@ -11,7 +11,7 @@ use crate::text::{first_added_in_span, is_word_end, is_word_start, split_top_lev
 
 mod gallery_pending;
 
-use gallery_pending::check_gallery_pending_list;
+pub use gallery_pending::check_gallery_pending_list;
 
 pub struct RuleContext {
     pub allow_legacy_ts: bool,
@@ -37,8 +37,6 @@ pub fn check_file_diff(
     if added_lines.is_empty() {
         return;
     }
-
-    check_gallery_pending_list(file_diff, violations);
 
     let file_name = Path::new(path)
         .file_name()

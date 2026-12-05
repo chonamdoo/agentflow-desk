@@ -129,7 +129,7 @@ mod tests {
     fn render_code_markers_are_detected() {
         assert!(has_render_code("impl Render for Pane {}"));
         assert!(has_render_code("impl<T> Render for Pane<T> {}"));
-        assert!(has_render_code("impl\n    Render for Pane {}"));
+        assert!(has_render_code("impl Render\n    for Pane {}"));
         assert!(has_render_code("impl RenderOnce for Chip {}"));
         assert!(has_render_code("pub fn render_row() {}"));
         assert!(has_render_code("pub fn progress() -> Div {\n    div()\n}"));

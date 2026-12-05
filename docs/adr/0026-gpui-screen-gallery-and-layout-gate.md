@@ -38,7 +38,7 @@
 |---|---|---|
 | 타입 | `CenterMode`, `ProjectTab`, `SettingsTab`, `ScreenId`를 와일드카드 없는 `match`로 받는다. 아직 등록하지 않은 모드는 빈 목록으로 명시하고 실행 때 `pending`으로 센다 | `cargo build --features gallery` |
 | 정적(게이트) | 그리는 코드(`fn render`, `Render for`, `RenderOnce for`, `div()`. 줄바꿈은 무시하고 찾는다)가 있는 `src/` 파일은 어떤 항목의 `sources`에 오르거나 `src/gallery/unregistered-sources.txt`(대기 목록)에 있어야 한다. 등록된 파일이 대기 목록에 남아 있거나, 대기 목록의 파일에 그리는 코드가 없거나, 한 파일이 두 번 적혀 있어도 실패한다 | `desk-gpui --gallery static`(`tools/gallery-gate.sh`가 부른다) |
-| 정적(모든 PR) | `af-adr-lint`의 `gallery-pending-shrink-only`가 대기 목록에 더한 줄을 막는다. 줄을 지우는 것만 된다. 파일을 새로 만들 때만 49줄까지 받는다(이 PR이 처음 만든 크기) | `sh tools/lint-diff.sh --staged`, CI 2단계(`--base origin/main`) |
+| 정적(모든 PR) | `af-adr-lint`의 `gallery-pending-shrink-only`가 대기 목록에 더한 줄을 막는다. 줄을 지우는 것만 된다. 목록을 지우거나, 이름을 바꾸거나, 바이너리 diff로 바꾸는 것도 막는다. 새로 만드는 것은 같은 diff가 `src/gallery/registry.rs`를 새로 만들 때, 곧 기준 커밋에 갤러리가 없을 때만 49줄까지 받는다. 그래서 갤러리가 main에 들어간 뒤에는 지웠다가 다시 만드는 길이 없다 | `sh tools/lint-diff.sh --staged`, CI 2단계(`--base origin/main`) |
 | 실행 | 그린 트리의 요소 id와 소스의 `.id(...)` 집합 대조 | G4 |
 
 - 지금 강제되는 것은 두 가지다. 대기 목록은 커지지 않는다(모든 PR). 그리는 파일을 새로 만들고 등록하지 않으면 게이트에서 걸린다(macOS 수동 실행).
@@ -66,6 +66,8 @@
 | `project.header` | `chat`, `long-branch`, `no-project` | `project_header_bar.rs` |
 | `settings.general` | `typical` | `settings_pane.rs` |
 | `modal.add-bot` | `picker`, `picker-dense`(24개) | `add_bot_modal/mod.rs`, `ui_components.rs` |
+
+- `Busy` 분류의 항목은 G1에 없다. 스레드 컴포저의 `sending` 상태는 전송 중 타이머가 지금 시각을 찍고 1초마다 다시 그려 결과가 실행마다 달라질 수 있어 뺐고, 시계를 고정하는 G2에서 다시 올린다.
 
 ## 3. 부류 (ADR-0002 §2.3)
 

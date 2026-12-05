@@ -387,7 +387,7 @@ FAIL L09 shared-inset  thread.composer/unsent-drafts@900x640/dark
 | 4 | T1-a | `design_tokens.rs`, `space`의 반 칸, `border::HAIRLINE`, `legacy` 모듈, codemod 도구(`af-desk-tools`의 새 bin, `--report`로 값 × 쓰임새 분류). 도구만 넣고 적용은 다음부터 | `cargo run --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-token-codemod -- --report` | T0-b |
 | 5 | T1-b… | 파일별 이전(순서는 §7.0). **값을 바꾸지 않는 치환만** 한다. 상수 대입이라 배치가 같다. 파일 하나나 작은 묶음에 PR 하나 | 그 파일의 기준선 수가 0이 된 diff, 기존 레이아웃 시험 16개 통과, G3가 있으면 "바뀐 화면 0" | T1-a |
 | 6 | G1 | `gallery` feature, 등록부, 러너(패널 단계), 5크기 × 2테마, 정적 층, `ADR-0026`. 정적 층은 게이트에서 돌고, ubuntu CI에는 대기 목록 증가 금지 규칙만 들어간다(전체 정적 검사의 CI 배선은 G6). 결함이 잦았던 화면 5개부터: 봇 대화, 스레드 컴포저(복구 패널 포함), 프로젝트 헤더, 설정 일반, 봇 추가 모달 | `sh tools/gallery-gate.sh --only '*'`가 항목 수와 실행 시간을 출력(M6 실측). 갤러리를 지운 사본에서 제품 빌드 통과 | S0, GPUI 스웜의 main 반영 |
-| 7 | G2 | 트리 수집(D 또는 C), 노드 모델, L01~L03과 selftest. 관측 모드로 건수만 보고 | `--gallery selftest` 전부 검출. 같은 커밋 두 번의 JSON 동일 | G1 |
+| 7 | G2 | 트리 수집(D 또는 C), 노드 모델, L01~L03과 selftest. 관측 모드로 건수만 보고. G1에서 타이머 때문에 뺀 스레드 컴포저 `sending`(Busy) 상태를 고정 시계와 함께 다시 올린다 | `--gallery selftest` 전부 검출. 같은 커밋 두 번의 JSON 동일 | G1 |
 | 8 | G3 | 좌표 비교(기준 커밋 대조, 캐시), 시트 v1(와이어프레임) | 여백 하나를 바꾼 변이 커밋에서 그 화면만 "바뀜" | G2 |
 | 9 | G4 | 전 화면 등록(`unreached-ids.txt` 0줄 후 삭제), 창 단계, L04~L13 강제, L14 관측 | 게이트 `pass`, selftest 전부 검출 | G3 |
 | 10 | G5 | 픽셀 캡처, 시트 v2, 승인 기록(§5.5에서 고른 안) | 색 하나를 바꾼 변이에서 `needs-approval`과 digest | S0의 캡처 결과, G3 |
