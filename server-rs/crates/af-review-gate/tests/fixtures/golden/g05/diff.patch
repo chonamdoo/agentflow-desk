@@ -1,0 +1,8 @@
+diff --git a/src/target.rs b/src/target.rs
+new file mode 100644
+--- /dev/null
++++ b/src/target.rs
+@@ -0,0 +1,3 @@
++let a = 10;
++let b = 20;
++let c = 30;
