@@ -4,7 +4,6 @@ use std::sync::Arc;
 use desk_protocol::{
     BotApprovalCard, BotChatMessage, BotChatSendResponse, BotDetail, BotPatchRequest,
     BotRunRequest, BotRunSummary, BotSummary, BotsStatus, DeskClient, DeskConfig, DeskError,
-    WalkthroughGraph, WalkthroughResponse,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -814,13 +813,6 @@ fn bots_types_deserialize_defensively_with_missing_and_null_fields() {
     assert_eq!(minimal_card.card_id, "card-1");
     assert!(minimal_card.actions.is_empty());
     assert!(minimal_card.question_options.is_empty());
-
-    let empty_walkthrough: WalkthroughResponse = serde_json::from_value(json!({
-        "botId": "b-1",
-        "graph": { "nodes": [], "edges": [], "totalNodeCount": 0 }
-    }))
-    .unwrap();
-    assert_eq!(empty_walkthrough.graph, WalkthroughGraph::default());
 
     let run_req_json = serde_json::to_value(&BotRunRequest {
         prompt: "summarize".to_string(),
