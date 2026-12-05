@@ -5,6 +5,10 @@ version = 4
 [[package]]
 name = "af-adr-lint"
 version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "af-arch-lint"
@@ -75,6 +79,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "af-factory-core"
+version = "0.1.0"
+dependencies = [
+ "af-review-gate",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

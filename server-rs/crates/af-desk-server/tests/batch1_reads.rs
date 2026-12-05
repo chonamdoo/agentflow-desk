@@ -610,3 +610,371 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn session_commands_reads_session_working_directory_and_worktree() {
+    let root = temp_dir("session-commands");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let proj_dir = root.join("proj");
+    let sub_cwd = proj_dir.join("packages").join("app");
+    let wt_dir = root.join("worktree-s-wt");
+    let empty_cwd = root.join("empty-cwd");
+    let missing_wt_dir = root.join("missing-worktree");
+    let outside_secret = root.join("outside-command.md");
+
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(proj_dir.join(".claude/commands")).expect("mkdir proj commands");
+    fs::create_dir_all(sub_cwd.join(".claude/commands/frontend")).expect("mkdir sub commands");
+    fs::create_dir_all(wt_dir.join(".claude/commands")).expect("mkdir wt commands");
+    fs::create_dir_all(&empty_cwd).expect("mkdir empty cwd");
+
+    fs::write(
+        proj_dir.join(".claude/commands/proj-only.md"),
+        "---\ndescription: \"Project root command\"\n---\nBody line\n",
+    )
+    .expect("write proj cmd");
+    fs::write(
+        sub_cwd.join(".claude/commands/sub-only.md"),
+        "# Subdir heading description\nDetails here\n",
+    )
+    .expect("write sub cmd");
+    fs::write(
+        sub_cwd.join(".claude/commands/frontend/fix-issue.md"),
+        "---\ndescription: Fix UI issue\nargument-hint: \"[issue-number]\"\n---\nPrompt body\n",
+    )
+    .expect("write nested sub cmd");
+    fs::write(
+        sub_cwd.join(".claude/commands/bad name.md"),
+        "Should be skipped because name contains whitespace\n",
+    )
+    .expect("write bad name cmd");
+    fs::write(
+        wt_dir.join(".claude/commands/wt-only.md"),
+        "Worktree command description\n",
+    )
+    .expect("write wt cmd");
+    fs::write(&outside_secret, "Leaked outside command\n").expect("write outside");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        &outside_secret,
+        wt_dir.join(".claude/commands/escaped-link.md"),
+    )
+    .expect("symlink outside");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-sc".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: "inst-sc".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir.clone(),
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+
+    if let Some(db) = state.db.as_ref() {
+        let proj_str = proj_dir.display().to_string();
+        let sub_str = sub_cwd.display().to_string();
+        let wt_str = wt_dir.display().to_string();
+        let empty_str = empty_cwd.display().to_string();
+        let missing_wt_str = missing_wt_dir.display().to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p-sc', 'local', 'Cmd Demo', 'cmd-demo', ?1, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+                [&proj_str],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-sub', 'p-sc', 'agent', '{\"kind\":\"human\"}', 'Subdir', 'wk-sub', '{\"kind\":\"repo\"}', 'claude', 'assisted', 'idle', ?1, '2026-11-28T00:01:00Z', '2026-11-28T00:01:00Z')",
+                [&sub_str],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, worktree_path, created_at, updated_at)
+                 VALUES ('s-wt', 'p-sc', 'agent', '{\"kind\":\"human\"}', 'Worktree', 'wk-wt', '{\"kind\":\"worktree\"}', 'claude', 'assisted', 'idle', ?1, ?2, '2026-11-28T00:02:00Z', '2026-11-28T00:02:00Z')",
+                [&proj_str, &wt_str],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-empty', 'p-sc', 'agent', '{\"kind\":\"human\"}', 'Empty', 'wk-empty', '{\"kind\":\"repo\"}', 'codex', 'assisted', 'idle', ?1, '2026-11-28T00:03:00Z', '2026-11-28T00:03:00Z')",
+                [&empty_str],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, worktree_path, created_at, updated_at)
+                 VALUES ('s-missing-wt', 'p-sc', 'agent', '{\"kind\":\"human\"}', 'MissingWt', 'wk-miss', '{\"kind\":\"worktree\"}', 'claude', 'assisted', 'idle', ?1, ?2, '2026-11-28T00:04:00Z', '2026-11-28T00:04:00Z')",
+                [&proj_str, &missing_wt_str],
+            )?;
+            Ok(())
+        })
+        .expect("seed session commands db");
+    }
+
+    let signals = af_desk_server::server::ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = af_desk_server::server::serve_with_signals(listener, srv_state, signals).await;
+    });
+
+    let (st, _, raw_sub) = send_get(port, "/api/sessions/s-sub/commands", true).await;
+    assert_eq!(st, StatusCode::OK);
+    let sub_cmds: Value = serde_json::from_slice(&raw_sub).expect("sub commands json");
+    let sub_arr = sub_cmds.as_array().expect("SlashCommandList array");
+    let sub_names: Vec<&str> = sub_arr
+        .iter()
+        .filter_map(|v| v.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(sub_names, vec!["frontend:fix-issue", "sub-only"]);
+    assert_eq!(sub_arr[0]["description"], "Fix UI issue");
+    assert_eq!(sub_arr[0]["kind"], "command");
+    assert_eq!(sub_arr[0]["provider"], "claude");
+    assert_eq!(sub_arr[0]["argumentHint"], "[issue-number]");
+    assert_eq!(sub_arr[1]["description"], "Subdir heading description");
+    assert_eq!(sub_arr[1]["kind"], "command");
+    assert_eq!(sub_arr[1]["provider"], "claude");
+    assert!(sub_arr[1].get("argumentHint").is_none());
+
+    let (st, _, raw_wt) = send_get(port, "/api/sessions/s-wt/commands", true).await;
+    assert_eq!(st, StatusCode::OK);
+    let wt_cmds: Value = serde_json::from_slice(&raw_wt).expect("wt commands json");
+    let wt_arr = wt_cmds.as_array().expect("SlashCommandList array");
+    let wt_names: Vec<&str> = wt_arr
+        .iter()
+        .filter_map(|v| v.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(wt_names, vec!["wt-only"]);
+    assert_eq!(wt_arr[0]["description"], "Worktree command description");
+    assert_eq!(wt_arr[0]["kind"], "command");
+    assert_eq!(wt_arr[0]["provider"], "claude");
+
+    let (st, _, raw_empty) = send_get(port, "/api/sessions/s-empty/commands", true).await;
+    assert_eq!(st, StatusCode::OK);
+    let empty_cmds: Value = serde_json::from_slice(&raw_empty).expect("empty commands json");
+    assert_eq!(empty_cmds, serde_json::json!([]));
+
+    let (st, _, raw_proj) =
+        send_get(port, "/api/projects/p-sc/commands?provider=claude", true).await;
+    assert_eq!(st, StatusCode::OK);
+    let proj_cmds: Value = serde_json::from_slice(&raw_proj).expect("proj commands json");
+    let proj_arr = proj_cmds.as_array().expect("SlashCommandList array");
+    let proj_names: Vec<&str> = proj_arr
+        .iter()
+        .filter_map(|v| v.get("name").and_then(Value::as_str))
+        .collect();
+    assert_eq!(proj_names, vec!["proj-only"]);
+    assert_eq!(proj_arr[0]["description"], "Project root command");
+    assert_eq!(proj_arr[0]["kind"], "command");
+    assert_eq!(proj_arr[0]["provider"], "claude");
+
+    let (st, _, raw_missing_wt) = send_get(port, "/api/sessions/s-missing-wt/commands", true).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let missing_wt_err: Value = serde_json::from_slice(&raw_missing_wt).expect("missing wt err");
+    assert_eq!(missing_wt_err["error"]["code"], "worktree_missing");
+
+    let (st, _, _) = send_get(port, "/api/sessions/no-such-session/commands", true).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    let (st, _, _) = send_get(port, "/api/sessions/s-sub/commands", false).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    srv_task.abort();
+    state.release_lock();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn session_commands_provider_quotes_and_one_line_description() {
+    let root = temp_dir("session-commands-r1");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let proj_dir = root.join("proj");
+    let cmd_dir = proj_dir.join(".claude/commands");
+
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&cmd_dir).expect("mkdir commands");
+
+    let long_x = "x".repeat(250);
+    let exact_200 = "y".repeat(200);
+    let space_cut_src = format!("{}   tail", "a".repeat(198));
+    let long_body_line = "z".repeat(220);
+
+    fs::write(
+        cmd_dir.join("inner-quote.md"),
+        "---\ndescription: Run \"build\"\n---\nBody\n",
+    )
+    .expect("write inner-quote");
+    fs::write(
+        cmd_dir.join("quoted.md"),
+        "---\ndescription: \"quoted\"\n---\nBody\n",
+    )
+    .expect("write quoted");
+    fs::write(
+        cmd_dir.join("single-quoted.md"),
+        "---\ndescription: 'single quoted'\n---\nBody\n",
+    )
+    .expect("write single-quoted");
+    fs::write(
+        cmd_dir.join("mismatched-quote.md"),
+        "---\ndescription: \"mismatched'\n---\nBody\n",
+    )
+    .expect("write mismatched-quote");
+    fs::write(
+        cmd_dir.join("multiline-fm.md"),
+        "---\ndescription: |\n  First multiline line\n  Second multiline line\nargument-hint: \"<target>\"\n---\nBody ignored\n",
+    )
+    .expect("write multiline-fm");
+    fs::write(
+        cmd_dir.join("long-desc.md"),
+        format!("---\ndescription: {long_x}\n---\nBody\n"),
+    )
+    .expect("write long-desc");
+    fs::write(
+        cmd_dir.join("long-space-cut.md"),
+        format!("---\ndescription: {space_cut_src}\n---\nBody\n"),
+    )
+    .expect("write long-space-cut");
+    fs::write(
+        cmd_dir.join("exact-200.md"),
+        format!("---\ndescription: {exact_200}\n---\nBody\n"),
+    )
+    .expect("write exact-200");
+    fs::write(
+        cmd_dir.join("multiline-body-long.md"),
+        format!("# {long_body_line}\nSecond body line\n"),
+    )
+    .expect("write multiline-body-long");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-sc-r1".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: "inst-sc-r1".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir.clone(),
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+
+    if let Some(db) = state.db.as_ref() {
+        let proj_str = proj_dir.display().to_string();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO projects (id, kind, name, slug, path, created_at, updated_at)
+                 VALUES ('p-r1', 'local', 'Cmd R1', 'cmd-r1', ?1, '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z')",
+                [&proj_str],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-codex', 'p-r1', 'agent', '{\"kind\":\"human\"}', 'Codex', 'wk-codex', '{\"kind\":\"repo\"}', 'codex', 'assisted', 'idle', ?1, '2026-11-28T00:01:00Z', '2026-11-28T00:01:00Z')",
+                [&proj_str],
+            )?;
+            conn.execute(
+                "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, autonomy, status, cwd, created_at, updated_at)
+                 VALUES ('s-agy', 'p-r1', 'agent', '{\"kind\":\"human\"}', 'Agy', 'wk-agy', '{\"kind\":\"repo\"}', 'agy', 'assisted', 'idle', ?1, '2026-11-28T00:02:00Z', '2026-11-28T00:02:00Z')",
+                [&proj_str],
+            )?;
+            Ok(())
+        })
+        .expect("seed r1 session commands db");
+    }
+
+    let signals = af_desk_server::server::ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = af_desk_server::server::serve_with_signals(listener, srv_state, signals).await;
+    });
+
+    for path in [
+        "/api/sessions/s-codex/commands",
+        "/api/sessions/s-agy/commands",
+        "/api/projects/p-r1/commands?provider=codex",
+    ] {
+        let (st, _, raw) = send_get(port, path, true).await;
+        assert_eq!(st, StatusCode::OK, "path={path}");
+        let parsed: Value = serde_json::from_slice(&raw).expect("commands json");
+        let arr = parsed.as_array().expect("SlashCommandList array");
+        assert_eq!(arr.len(), 9, "path={path}");
+        for entry in arr {
+            assert_eq!(entry["kind"], "command", "path={path}");
+            assert_eq!(entry["provider"], "claude", "path={path}");
+            let desc = entry["description"].as_str().expect("description string");
+            assert!(!desc.contains('\n'), "multiline description for {entry}");
+            assert!(!desc.contains('\r'), "cr in description for {entry}");
+            assert!(
+                desc.chars().count() <= 200,
+                "description exceeds 200 chars for {entry}"
+            );
+        }
+
+        let by_name = |name: &str| -> &Value {
+            arr.iter()
+                .find(|v| v["name"] == name)
+                .unwrap_or_else(|| panic!("missing command {name}"))
+        };
+
+        assert_eq!(by_name("inner-quote")["description"], "Run \"build\"");
+        assert_eq!(by_name("quoted")["description"], "quoted");
+        assert_eq!(by_name("single-quoted")["description"], "single quoted");
+        assert_eq!(by_name("mismatched-quote")["description"], "\"mismatched'");
+        assert_eq!(
+            by_name("multiline-fm")["description"],
+            "First multiline line"
+        );
+        assert_eq!(by_name("multiline-fm")["argumentHint"], "<target>");
+        assert_eq!(
+            by_name("long-desc")["description"],
+            format!("{}…", "x".repeat(199))
+        );
+        assert_eq!(
+            by_name("long-space-cut")["description"],
+            format!("{}…", "a".repeat(198))
+        );
+        assert_eq!(by_name("exact-200")["description"], exact_200);
+        assert_eq!(
+            by_name("multiline-body-long")["description"],
+            format!("{}…", "z".repeat(199))
+        );
+    }
+
+    srv_task.abort();
+    state.release_lock();
+    let _ = fs::remove_dir_all(&root);
+}
