@@ -15,7 +15,9 @@ const F1: [&str; 21] = [
     "run", "att", "intent", "want", "ck", "pc", "guard", "worker", "sup", "hosted", "gate",
     "stray", "frozen", "lock", "res", "host", "launch", "oc", "adm", "dc", "rk",
 ];
-const INIT1: State1 = [L, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+const INIT1: State1 = [
+    L, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+];
 
 #[derive(Clone, Copy)]
 struct Cfg1 {
@@ -132,7 +134,27 @@ fn members1(s: &State1) -> i32 {
 }
 
 fn needs_cleanup1(s: &State1) -> bool {
-    let [run, _, intent, _, _, _, _, _, _, _, _, _, frozen, _, res, _, _, oc, ..] = *s;
+    let [
+        run,
+        _,
+        intent,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        frozen,
+        _,
+        res,
+        _,
+        _,
+        oc,
+        ..,
+    ] = *s;
     let mem = members1(s) + oc;
     if intent == 1 && (run == L || run == P || mem != 0 || res != 0 || frozen != 0) {
         return true;
@@ -230,14 +252,7 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
         t[3] = 2;
         env("user:일시정지(범위 밖에서 af pause)".to_string(), t);
     }
-    if run == P
-        && pc == 0
-        && lock == 0
-        && intent == 0
-        && att < MAXATT
-        && mem == 0
-        && frozen == 0
-    {
+    if run == P && pc == 0 && lock == 0 && intent == 0 && att < MAXATT && mem == 0 && frozen == 0 {
         let mut t = *s;
         t[0] = L;
         t[1] = att + 1;
@@ -265,7 +280,8 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
                     t[8] = 1;
                     t[13] = 4;
                     env(
-                        "gate:검사 통과, 자식이 잎에 가입(승인 전) [실행 요청 중복 남음]".to_string(),
+                        "gate:검사 통과, 자식이 잎에 가입(승인 전) [실행 요청 중복 남음]"
+                            .to_string(),
                         t,
                     );
                 } else {
@@ -468,7 +484,10 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
             } else {
                 let mut t = *s;
                 t[11] = 1;
-                env("worker:setsid 로 벗어난 자식 fork(잎에는 남음)".to_string(), t);
+                env(
+                    "worker:setsid 로 벗어난 자식 fork(잎에는 남음)".to_string(),
+                    t,
+                );
             }
         }
         let mut t = *s;
@@ -515,7 +534,10 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
     if run == L && oc == 0 && lock == 0 {
         let mut t = *s;
         t[17] = 1;
-        env("outside:af continue 가 job 을 적고 provision 시작".to_string(), t);
+        env(
+            "outside:af continue 가 job 을 적고 provision 시작".to_string(),
+            t,
+        );
     }
     let oc_runs = oc == 1 && (can_run || !c.control_leaf);
     if oc == 1 {
@@ -578,7 +600,10 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
         if run == P && mem > 0 {
             let mut t = *s;
             t[20] = 1;
-            env("조정 A:paused 를 읽고 범위 종료를 하려다 멈춤".to_string(), t);
+            env(
+                "조정 A:paused 를 읽고 범위 종료를 하려다 멈춤".to_string(),
+                t,
+            );
         }
         if run == L && sup == 0 && (worker != 0 || stray != 0) {
             let mut t = *s;
@@ -641,8 +666,7 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
         let mut t = *s;
         t[6] = 3;
         env(
-            "변이:워커 잎 안의 af 호출이 감시자를 뗌(잎 안이라 아무것도 끝내지 못한다)"
-                .to_string(),
+            "변이:워커 잎 안의 af 호출이 감시자를 뗌(잎 안이라 아무것도 끝내지 못한다)".to_string(),
             t,
         );
     }
@@ -732,7 +756,10 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
                         t[13] = 0;
                     }
                     t[5] = 5;
-                    prog("abort:(cgroup 없음) 워커 프로세스 그룹만 종료".to_string(), t);
+                    prog(
+                        "abort:(cgroup 없음) 워커 프로세스 그룹만 종료".to_string(),
+                        t,
+                    );
                 }
             } else if pc == 5 {
                 if lock == 0 {
@@ -951,7 +978,8 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
         }
     }
 
-    if !o.borrow()
+    if !o
+        .borrow()
         .iter()
         .any(|st| st.kind == StepKind::Prog && matches!(&st.target, Outcome::State(t) if t != s))
     {
@@ -1035,7 +1063,10 @@ fn sink_checks1(s: &State1) -> Vec<&'static str> {
     if want == 2 && run != P {
         bad.push("L1p");
     }
-    if run == L && intent == 0 && host == 1 && want == 0
+    if run == L
+        && intent == 0
+        && host == 1
+        && want == 0
         && !(worker == 1 && hosted == 1 && frozen == 0 && lock != 1 && lock != 3 && lock != 4)
     {
         bad.push("L2");
@@ -1100,7 +1131,10 @@ fn trans2(s: &State2, c: &Cfg2) -> Vec<Step<State2>> {
     if hold == 0 && hp == 0 {
         let mut t1 = *s;
         t1[8] = 1;
-        env("user:프로젝트 일시정지(af hold --pause 시작)".to_string(), t1);
+        env(
+            "user:프로젝트 일시정지(af hold --pause 시작)".to_string(),
+            t1,
+        );
         let mut t2 = *s;
         t2[8] = 2;
         env("user:프로젝트 취소(af hold --cancel 시작)".to_string(), t2);
@@ -1173,7 +1207,12 @@ fn trans2(s: &State2, c: &Cfg2) -> Vec<Step<State2>> {
     let mut td = *s;
     td[7] = 1 - d;
     env(
-        if d != 0 { "crash:daemon" } else { "restart:daemon" }.to_string(),
+        if d != 0 {
+            "crash:daemon"
+        } else {
+            "restart:daemon"
+        }
+        .to_string(),
         td,
     );
     if c.reconcile_anyone || d == 1 {
@@ -1357,7 +1396,10 @@ fn trans3(s: &State3, c: &Cfg3) -> Vec<Step<State3>> {
         }
         let mut tc1 = *s;
         tc1[nm_ix] = 0;
-        env(format!("crash:starter({nm}). worktree·journal 은 남는다"), tc1);
+        env(
+            format!("crash:starter({nm}). worktree·journal 은 남는다"),
+            tc1,
+        );
         if ph == 2 {
             let mut tc2 = *s;
             tc2[nm_ix] = 0;
@@ -1630,7 +1672,22 @@ fn trans3(s: &State3, c: &Cfg3) -> Vec<Step<State3>> {
 }
 
 fn sinks3(s: &State3) -> Vec<&'static str> {
-    let [_r1, r2, sa, sb, sc, cp, _ct, _cx, cd, _retry, j1, j2, _g1, _g2] = *s;
+    let [
+        _r1,
+        r2,
+        sa,
+        sb,
+        sc,
+        cp,
+        _ct,
+        _cx,
+        cd,
+        _retry,
+        j1,
+        j2,
+        _g1,
+        _g2,
+    ] = *s;
     let mut bad = Vec::new();
     if cp != 0 {
         bad.push("C");
@@ -1788,7 +1845,21 @@ fn card12(run: i32, vis: i32) -> i32 {
 }
 
 fn trans12(s: &State12, c: &Cfg12) -> Vec<Step<State12>> {
-    let [run, vis, dur, mem, cmd, srv, link, wire, b, k, want, boot, r2] = *s;
+    let [
+        run,
+        vis,
+        dur,
+        mem,
+        cmd,
+        srv,
+        link,
+        wire,
+        b,
+        k,
+        want,
+        boot,
+        r2,
+    ] = *s;
     let o = std::cell::RefCell::new(Vec::new());
     let reach = link == 1 && srv == 1;
 
@@ -1903,7 +1974,10 @@ fn trans12(s: &State12, c: &Cfg12) -> Vec<Step<State12>> {
         if wire >= 3 {
             t[7] = 0;
         }
-        env("fault:V 의 Desk 서버가 죽음(가던 응답은 유실)".to_string(), t);
+        env(
+            "fault:V 의 Desk 서버가 죽음(가던 응답은 유실)".to_string(),
+            t,
+        );
     }
     if srv == 0 {
         let mut t = *s;
@@ -1933,14 +2007,14 @@ fn trans12(s: &State12, c: &Cfg12) -> Vec<Step<State12>> {
             let mut t = *s;
             t[12] = 2;
             t[7] = if b == 1 { 3 } else { 0 };
-            prog("V:--origin 이 가장 최근 요청(다음 run)을 찾아 취소".to_string(), t);
+            prog(
+                "V:--origin 이 가장 최근 요청(다음 run)을 찾아 취소".to_string(),
+                t,
+            );
         } else if run == A {
             let mut t = *s;
             t[7] = if b == 1 { 3 } else { 0 };
-            prog(
-                "V:요청 도착, 이미 run.aborted → 종료 코드 0".to_string(),
-                t,
-            );
+            prog("V:요청 도착, 이미 run.aborted → 종료 코드 0".to_string(), t);
         } else if run == D && vis == 1 {
             let mut t = *s;
             t[7] = if b == 1 { 7 } else { 0 };
@@ -1968,7 +2042,13 @@ fn trans12(s: &State12, c: &Cfg12) -> Vec<Step<State12>> {
         prog("V:같은 gate 아래에서 디렉터리 fsync (접수)".to_string(), t);
     }
     if cmd == 3 {
-        let resp = |code: i32| if reach && b == 1 && wire == 0 { code } else { wire };
+        let resp = |code: i32| {
+            if reach && b == 1 && wire == 0 {
+                code
+            } else {
+                wire
+            }
+        };
         if run == L {
             let mut t = *s;
             t[3] = 0;
@@ -2134,7 +2214,21 @@ fn check12(name: &str, c: &Cfg12, must: &[&str], show: bool) -> bool {
         show,
         trans12,
         move |s: &State12| {
-            let [run, vis, dur, mem, cmd, srv, link, _wire, b, k, want, _boot, _r2] = *s;
+            let [
+                run,
+                vis,
+                dur,
+                mem,
+                cmd,
+                srv,
+                link,
+                _wire,
+                b,
+                k,
+                want,
+                _boot,
+                _r2,
+            ] = *s;
             let mut bad = Vec::new();
             if vis == 1 && (mem != 0 || run == L || cmd != 0 || dur == 0) {
                 bad.push("R3");
@@ -2162,16 +2256,16 @@ fn check12(name: &str, c: &Cfg12, must: &[&str], show: bool) -> bool {
         .into_iter()
         .map(|n| n.split('(').next().unwrap_or("").to_string())
         .collect();
-    let missing: Vec<&str> = must
-        .iter()
-        .copied()
-        .filter(|m| !got.contains(*m))
-        .collect();
+    let missing: Vec<&str> = must.iter().copied().filter(|m| !got.contains(*m)).collect();
     if !must.is_empty() {
         println!(
             "    기대 성질 {}: {}",
             must.join(","),
-            if missing.is_empty() { "나옴" } else { "!! 안 나옴" }
+            if missing.is_empty() {
+                "나옴"
+            } else {
+                "!! 안 나옴"
+            }
         );
     }
     ok && missing.is_empty()
@@ -3405,7 +3499,14 @@ fn main() -> ExitCode {
     println!();
     allok &= main15(tr);
     println!();
-    println!("결과: {}", if allok { "기대대로" } else { "기대와 다른 항목 있음" });
+    println!(
+        "결과: {}",
+        if allok {
+            "기대대로"
+        } else {
+            "기대와 다른 항목 있음"
+        }
+    );
     if allok {
         ExitCode::SUCCESS
     } else {
