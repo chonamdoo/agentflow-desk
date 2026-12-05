@@ -9,6 +9,7 @@ unsafe_code = "forbid"
 
 [features]
 gallery = []
+gallery-observe = ["gallery"]
 
 [dependencies]
 desk-protocol = { path = "../desk-protocol" }

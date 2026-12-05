@@ -3,12 +3,12 @@ import { type InboxItem, type InboxItemKind, inboxWaitsOnYou } from "@codeden/co
 export type InboxFilter = "all" | "asks" | "reviews" | "problems";
 
 export interface InboxGroup {
-  id: InboxItemKind;
+  id: Exclude<InboxItemKind, "attach_stalled">;
   title: string;
   items: InboxItem[];
 }
 
-const GROUPS: { id: InboxItemKind; title: string; filter: Exclude<InboxFilter, "all"> }[] = [
+const GROUPS: { id: InboxGroup["id"]; title: string; filter: Exclude<InboxFilter, "all"> }[] = [
   { id: "approval", title: "Approvals", filter: "asks" },
   { id: "question", title: "Questions", filter: "asks" },
   { id: "spec_approval", title: "Specs to approve", filter: "asks" },

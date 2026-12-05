@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  AfStateSchema,
   AGENT_EVENT_TYPES,
   AgentEvent,
   Automation,
@@ -15,6 +16,7 @@ import {
   EventEnvelope,
   HealthResponse,
   InboxItem,
+  InboxItemKind,
   InboxSettlement,
   Item,
   inboxAttempts,
@@ -626,6 +628,115 @@ describe("ui websocket", () => {
         lastError: null,
       },
     });
+  });
+});
+
+describe("af attach contracts", () => {
+  const attach = {
+    running: true,
+    host_id: "host-1",
+    reason: null,
+    active_runs: ["run-1"],
+    blocked: [
+      {
+        project: "p1",
+        card: "card-a",
+        run: "run-2",
+        code: "stalled",
+        until: null,
+        count: 5,
+        inbox_id: "af:p1:card-a:attach_stalled",
+      },
+      {
+        project: "p1",
+        card: "card-b",
+        run: null,
+        code: "backed_off",
+        until: "2026-12-06T10:00:00Z",
+        count: 3,
+        inbox_id: "af:p1:card-b:attach_failed",
+      },
+      {
+        project: "p1",
+        card: "card-c",
+        run: "run-3",
+        code: "future_code",
+        until: null,
+        count: null,
+        inbox_id: null,
+      },
+    ],
+  };
+
+  it("keeps attach on the af state and on Snapshot.af", () => {
+    const parsed = roundTrip(AfStateSchema, { cards: [], runs: [], attach });
+    expect(parsed.attach).toEqual(attach);
+    const stopped = {
+      running: false,
+      host_id: null,
+      reason: "not_started",
+      active_runs: [],
+      blocked: [],
+    };
+    expect(AfStateSchema.parse({ attach: stopped }).attach).toEqual(stopped);
+    expect(AfStateSchema.parse({}).attach).toBeUndefined();
+
+    const snapshot = roundTrip(Snapshot, {
+      seq: 1,
+      serverVersion: CODEDEN_VERSION,
+      generatedAt: ts,
+      settings: defaultSettings(),
+      projects: [],
+      sessions: [],
+      inbox: [],
+      automations: [],
+      af: { attach },
+      runner: {
+        state: "connected",
+        runnerId: "r",
+        version: "0.0.0",
+        providers: [],
+        lastError: null,
+      },
+    });
+    expect(snapshot.af?.attach).toEqual(attach);
+  });
+
+  it("rejects attach shapes that break the snake_case contract", () => {
+    const camel = { running: true, hostId: "h", reason: null, activeRuns: [], blocked: [] };
+    expect(AfStateSchema.safeParse({ attach: camel }).success).toBe(false);
+    const first = { ...attach.blocked[0], inbox_id: "af:p1:card-a:attach_stalled" };
+    const { inbox_id: _drop, ...noInboxId } = first;
+    expect(AfStateSchema.safeParse({ attach: { ...attach, blocked: [noInboxId] } }).success).toBe(
+      false,
+    );
+    expect(
+      AfStateSchema.safeParse({ attach: { ...attach, blocked: [{ ...first, until: "soon" }] } })
+        .success,
+    ).toBe(false);
+    expect(
+      AfStateSchema.safeParse({ attach: { ...attach, blocked: [{ ...first, count: -1 }] } })
+        .success,
+    ).toBe(false);
+  });
+
+  it("accepts attach_stalled and rejects unknown inbox kinds", () => {
+    expect(InboxItemKind.parse("attach_stalled")).toBe("attach_stalled");
+    expect(InboxItemKind.safeParse("attach_paused").success).toBe(false);
+    const stalled = {
+      ...sampleInboxItem,
+      id: "af:p1:card-a:attach_stalled",
+      kind: "attach_stalled",
+      priority: "high",
+      notify: "needs_you",
+    };
+    roundTrip(InboxItem, stalled);
+    roundTrip(ServerToClientMessage, {
+      type: "inbox",
+      items: [stalled],
+      afInboxVersion: { serverId: "server-1", revision: 3 },
+    });
+    expect(InboxItem.safeParse({ ...stalled, kind: "attach_paused" }).success).toBe(false);
   });
 });
 

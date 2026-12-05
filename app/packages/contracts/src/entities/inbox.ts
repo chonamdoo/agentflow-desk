@@ -36,6 +36,7 @@ export const InboxItemKind = z.enum([
    */
   "setup_change",
   "attach_failed",
+  "attach_stalled",
 ]);
 export type InboxItemKind = z.infer<typeof InboxItemKind>;
 

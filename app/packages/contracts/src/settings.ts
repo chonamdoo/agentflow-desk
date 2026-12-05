@@ -84,6 +84,7 @@ export const AfAttachBackoffSettings = z.object({
   fastExitThresholdMs: z.int().nonnegative().default(10_000),
   maxFastExits: z.int().nonnegative().default(3),
   backoffMs: z.int().nonnegative().default(300_000),
+  maxStalledTurns: z.int().min(0).max(100).default(5),
 });
 export type AfAttachBackoffSettings = z.infer<typeof AfAttachBackoffSettings>;
 

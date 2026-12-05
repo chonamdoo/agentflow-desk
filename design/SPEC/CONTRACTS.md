@@ -653,6 +653,27 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 `card_state == "IDLE"`이고 `host`가 이 데스크톱의 호스트 id(§15.3)인 카드에 호스트(서버 또는 러너)가 `af scope exec`로 워커를 붙인다. 거부는 건너뛴다. 대상의 원본은 제어 원장이다(`start.requested.host`, `host.claimed`). 서버 DB에 두지 않는다.
 
+- **되풀이 제한과 정체 상한 (B, `ADR-0002` §2.3).** 값은 호스트 설정 `settings.af.attach`에만 둔다. 게이트, 중단, 조정은 이 값을 읽지 않는다. 세는 값과 멈춤은 서버 메모리에만 있고 서버를 다시 띄우면 다시 센다.
+
+  | 키 | 기본 | 범위 | 뜻 |
+  |---|---|---|---|
+  | `fastExitThresholdMs` | 10000 | 0 이상의 정수 | 이 시간 안에 끝난 워커를 빠른 종료로 센다 |
+  | `maxFastExits` | 3 | 0 이상의 정수 | 같은 카드에서 빠른 종료가 이만큼 이어지면 쉰다 |
+  | `backoffMs` | 300000 | 0 이상의 정수 | 쉬는 시간 |
+  | `maxStalledTurns` | 5 | 0 이상 100 이하의 정수 | 같은 카드에서 워커가 이만큼 이어서 끝났는데 `(attempt, waiting.kind, card_state)`가 그대로면 붙이기를 멈춘다 |
+
+  앞의 셋 가운데 하나라도 0이면 되풀이 제한이, `maxStalledTurns`가 0이면 정체 상한이 꺼진다. `AFDESK_B_OFF=1`이면 둘 다 꺼진다. 서버는 `PATCH /api/settings`에서 범위를 벗어난 값을 400 `invalid_settings_patch`로 거절하고, 저장된 값의 형식이 틀리면 그 키만 기본값으로 본다. 정체로 멈춘 카드는 그 세 값 가운데 하나가 바뀌거나, 사람이 "다시 붙이기"를 누르거나, 서버가 다시 뜨면 풀린다.
+- **붙이기 상태 `attach`.** `GET /api/af/state`와 `GET /api/snapshot`의 `af` 객체에 호스트가 더하는 키다. `af-board/1`의 필드가 아니고 투영 DB에 두지 않는다. 표기는 그 객체의 다른 키처럼 snake_case다. 이 계약을 구현한 서버는 항상 싣는다.
+
+  ```jsonc
+  "attach": { "running": true, "host_id": "…"|null, "reason": null|"…", "active_runs": ["<run>"],
+              "blocked": [ { "project": "…", "card": "…", "run": "…"|null, "code": "…",
+                             "until": "<RFC 3339>"|null, "count": 5|null, "inbox_id": "af:…"|null } ] }
+  ```
+
+  `reason`: `not_started`(이 서버에 루프가 없다), `host_not_normal`, `host_id_unavailable`, `attach_state_unavailable`. `blocked[].code`: `no_scope`, `unsupported`, `needs_interactive_session`, `provider_not_locked`, `backed_off`(되풀이 제한. `until`과 `count`가 있다), `stalled`(정체 상한. `count`가 있다). 클라이언트는 모르는 값을 "붙이지 못함"으로 보인다. WS 전용 프레임은 없다.
+- **"다시 붙이기" (`POST /api/af/attach/retry`).** 본문 `{"project","card"}`. 그 카드의 되풀이 제한과 정체 멈춤을 서버 메모리에서 지우고 루프를 깨운다. 다음 바퀴가 평소 규칙과 게이트로 붙인다. `af`를 부르지 않고 원장, 제어 원장, 서버 DB에 쓰지 않으며 `af-calls.jsonl`에 남지 않는다. 그래서 §7.2 변환표와 §7.5 P1의 조작에 들지 않는다. 응답 200 `{"ok":true,"cleared":[…]}`(`"backoff"`, `"stalled"` 가운데 지운 것. 없으면 빈 배열). `project`나 `card`가 없으면 400 `invalid_request`, boot-hold면 409 `host_boot_hold`, 루프가 없거나 돌지 않으면 409 `attach_loop_not_running`.
+
 ### 7.4 세션 입출력
 
 메시지, steer, interrupt, 도구 승인 질문의 응답, 메시지 큐는 CodeDen 그대로다. af를 부르지 않는다.
@@ -1135,6 +1156,21 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - 금지 이름은 §9. 서버 DB 파일(`<home>/agentflow.db`, 레거시 계약 명칭 `desk.db` 및 레거시 `codeden.db` 읽기 폴백 보존; `server-rs/crates/af-desk-db`가 관리: 열기 `src/migrate.rs`의 `DeskDb::open`, SQL 마이그레이션 `server-rs/crates/af-desk-db/migrations/`)은 UI·세션 테이블과 비코딩 P4 봇 도메인 테이블을 단일 스키마로 수용하며, 백업·복원 안전 정화는 §26.4를 따른다(이 DB를 지우거나 복원해도 `af` 코딩 원장과 `<home>/projection.db` 진실은 변하지 않는다).
 - **지속 대화 저장 경계 (`ADR-0005` `DC1`).** `<home>/agentflow.db` 단일 Drizzle 스키마에 지속 대화 식별자, 메시지, 재전송 방지 키 및 원본 작업 참조를 보존할 수 있다. 기존 세션 기록은 참조로 재사용한다. 평문 응답은 메시지로 종결하며 `bot_run`, 산출물 행, `deliverable.sealed`를 생성하지 않는다(`required = 0` 가짜 보고서도 금지). 코딩 상태·승인 답·완료의 사본을 두지 않는다.
 
+### 20.3 서버 메모리의 계산 INBOX (B)
+
+- af 출처의 INBOX 항목은 서버 DB에 행을 만들지 않고 읽을 때 계산해 합친다(`M1.md` C12). id는 `af:`로 시작하고, 서버는 `af:`로 시작하는 id의 DB 행을 만들지 않는다. Rust 서버가 지금 계산하는 것은 붙이기 루프의 두 종류다. 둘 다 B 장치의 표시이고 `AFDESK_B_OFF=1`이면 0건이다.
+
+  | `kind` | `id` | 보이는 동안 | `notify` | `resolution.af` |
+  |---|---|---|---|---|
+  | `attach_failed` | `af:<project>:<card key>:attach_failed` | 그 카드가 되풀이 제한으로 쉬는 동안 | `failure` | `{project, cardKey, run, exitCode, stderrTail, backoffUntil}` |
+  | `attach_stalled` | `af:<project>:<card key>:attach_stalled` | 그 카드가 정체 상한으로 멈춘 동안 | `needs_you` | `{project, cardKey, run, attempt, waitingKind, cardState, turns}` |
+
+  둘 다 `status: "open"`, `priority: "high"`이고, 가장 최근 board에서 그 카드가 `IDLE`, 같은 run, 호스트가 자기일 때만 보인다. `stderrTail`은 `af-redact`를 지난 로그의 끝 2,000자 이하다.
+- **읽기.** `GET /api/inbox`(`status`가 없거나 `open`일 때. `projectId`가 있으면 그 프로젝트의 것만), `GET /api/inbox/counts`, `GET /api/inbox/:id`, `GET /api/snapshot`의 `inbox`에 합친다. DB 항목 뒤에 계산 항목을 id 오름차순으로 붙인다.
+- **알림.** 계산 항목이 생기거나 바뀌거나 없어지면 WS로 `{"type":"inbox","items":[…],"afInboxVersion":{"serverId","revision"}}`를 보낸다. `items`는 스냅숏의 `inbox`와 같은 전체 목록이다. `serverId`는 서버 프로세스가 뜰 때 만든 값이고 `revision`은 계산 조각을 내보낼 때마다(스냅숏 응답 포함) 1씩 는다. 사건 로그에 적지 않는다.
+- **바꾸는 요청.** id가 `af:`로 시작하면 `POST /api/inbox/:id/resolve`와 `retry`는 409 `af_inbox_read_only`이고 문구에 쓸 조작을 적는다(붙이기 항목은 §7.3의 "다시 붙이기"). `POST /api/inbox/dismiss`와 `restore`는 그 id를 건너뛰고 응답의 `skippedAfIds`에 적는다.
+- 이 계층을 지워도, 서버 DB를 지워도, 서버를 다시 띄워도 원장과 board는 같다. 서버를 다시 띄우면 계산 항목은 없어지고 루프가 다시 센다.
+
 ## 21. 등급 C·D의 계약 (M4)
 
 | | 등급 A | 등급 C(cgroup 없는 Linux) | 등급 D(macOS) |
@@ -1427,6 +1463,14 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-06, 설계 결정 (붙이기 상태 필드, 계산 INBOX, 정체 상한 설정, A3)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§7.3`에 되풀이 제한과 정체 상한의 설정 키 넷(`settings.af.attach`, `maxStalledTurns` 추가), 끄는 조건, Rust의 검증을 적었다 | D6(정체 상한, 호스트 설정)의 키와 범위가 계약에 없었고 Rust는 `af.attach`를 검사하지 않았다(`SPEC/notes/af-attach-a3-contracts.md` §4) | `af-desk-db`, `af-desk-server`, `app/packages/contracts` |
+| 2 | `§7.3`에 `GET /api/af/state`와 스냅숏 `af`의 `attach` 키(snake_case, `blocked[]`)를 더했다 | 왜 붙지 않는지를 화면이 읽을 필드가 없었다. 내부 구조체는 표기가 달라 그대로 실을 수 없었다(같은 문서 §2) | `af-desk-server`, `app/packages/contracts`, `desk-protocol` |
+| 3 | `§20.3`을 더했다: 계산 INBOX의 두 종류(`attach_failed`, 새 `attach_stalled`), 읽기 경로의 합치기, WS `inbox` 프레임과 `afInboxVersion`, `af:` 항목에 대한 409 `af_inbox_read_only`와 `skippedAfIds`. `§7.3`에 `af`를 부르지 않는 "다시 붙이기" 경로를 더하고 P1의 조작이 아님을 적었다 | `M1.md` C11·C12가 정한 계산 항목을 Rust 서버가 낼 길이 없었고, 정체를 사람이 푸는 경로가 없었다(같은 문서 §3). 중단 절차는 바꾸지 않았다 | `af-desk-server`, `app/packages/contracts`, `app/apps/web`, `desk-protocol`, `desk-gpui`, `mobile` |
 
 ### 2026-12-05, 설계 결정 (Desk 서버 기능 표지, U1, ADR-0027)
 

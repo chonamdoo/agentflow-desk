@@ -62,6 +62,12 @@ screens! {
         frame: Center,
         required: [Typical, Blocked],
     },
+    ThreadWorkingCard => {
+        key: "thread.working-card",
+        entries: fixtures::thread_working_card::ENTRIES,
+        frame: Center,
+        required: [Typical, Busy],
+    },
     ProjectHeader => {
         key: "project.header",
         entries: fixtures::project_header::ENTRIES,
@@ -169,9 +175,20 @@ pub struct GalleryEntry {
     pub viewports: ViewportSet,
     pub themes: ThemeSet,
     pub sources: &'static [&'static str],
+    pub expect: Option<fn() -> Vec<String>>,
+    pub min_nodes: Option<usize>,
 }
 
+pub const TYPICAL_MIN_NODES: usize = 20;
+
 impl GalleryEntry {
+    pub fn node_floor(&self) -> usize {
+        self.min_nodes.unwrap_or(match self.class {
+            StateClass::Typical => TYPICAL_MIN_NODES,
+            _ => 1,
+        })
+    }
+
     pub fn name(&self) -> String {
         format!("{}/{}", self.screen.key(), self.state)
     }
@@ -232,7 +249,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
 });
 
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
-    Chat => [ThreadComposer],
+    Chat => [ThreadComposer, ThreadWorkingCard],
     TasksPr => [],
     Qa => [],
 });
@@ -328,8 +345,8 @@ mod tests {
     use gpui::{IntoElement, div};
 
     use super::{
-        FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
-        class_gaps, entry_gaps, gaps_over,
+        FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, TYPICAL_MIN_NODES, ThemeSet,
+        ViewportSet, class_gaps, entry_gaps, gaps_over,
     };
 
     fn blank(_: &mut FixtureCx) -> GalleryView {
@@ -350,6 +367,8 @@ mod tests {
             viewports: ViewportSet::DEFAULT,
             themes: ThemeSet::DEFAULT,
             sources,
+            expect: None,
+            min_nodes: None,
         }
     }
 
@@ -372,6 +391,19 @@ mod tests {
             ScreenId::BotsChat => &[StateClass::Dense],
             _ => &[],
         }
+    }
+
+    #[test]
+    fn node_floor_defaults_by_class_and_honours_the_entry() {
+        let typical = entry(ScreenId::BotsChat, "typical", StateClass::Typical, SRC);
+        let busy = entry(ScreenId::BotsChat, "busy", StateClass::Busy, SRC);
+        let pinned = GalleryEntry {
+            min_nodes: Some(5),
+            ..entry(ScreenId::BotsChat, "pinned", StateClass::Typical, SRC)
+        };
+        assert_eq!(typical.node_floor(), TYPICAL_MIN_NODES);
+        assert_eq!(busy.node_floor(), 1);
+        assert_eq!(pinned.node_floor(), 5);
     }
 
     #[test]

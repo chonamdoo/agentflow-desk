@@ -156,38 +156,63 @@ describe("Settings.af.attach", () => {
       fastExitThresholdMs: 10_000,
       maxFastExits: 3,
       backoffMs: 300_000,
+      maxStalledTurns: 5,
     });
     expect(Settings.parse({ worktrees: { cleanup: false } }).af.attach).toEqual({
       fastExitThresholdMs: 10_000,
       maxFastExits: 3,
       backoffMs: 300_000,
+      maxStalledTurns: 5,
     });
     expect(Settings.parse({ af: { attach: { maxFastExits: 5 } } }).af.attach).toEqual({
       fastExitThresholdMs: 10_000,
       maxFastExits: 5,
       backoffMs: 300_000,
+      maxStalledTurns: 5,
     });
   });
 
   it("round-trips custom and zero values and rejects negative or non-integer values", () => {
-    const custom = { fastExitThresholdMs: 2_500, maxFastExits: 2, backoffMs: 60_000 };
+    const custom = {
+      fastExitThresholdMs: 2_500,
+      maxFastExits: 2,
+      backoffMs: 60_000,
+      maxStalledTurns: 7,
+    };
     const parsed = Settings.parse({ af: { attach: custom } });
     expect(parsed.af.attach).toEqual(custom);
     expect(Settings.parse(JSON.parse(JSON.stringify(parsed)))).toEqual(parsed);
 
     const disabled = Settings.parse({
-      af: { attach: { fastExitThresholdMs: 0, maxFastExits: 0, backoffMs: 0 } },
+      af: { attach: { fastExitThresholdMs: 0, maxFastExits: 0, backoffMs: 0, maxStalledTurns: 0 } },
     });
     expect(disabled.af.attach).toEqual({
       fastExitThresholdMs: 0,
       maxFastExits: 0,
       backoffMs: 0,
+      maxStalledTurns: 0,
     });
 
     expect(Settings.safeParse({ af: { attach: { fastExitThresholdMs: -1 } } }).success).toBe(false);
     expect(Settings.safeParse({ af: { attach: { maxFastExits: -1 } } }).success).toBe(false);
     expect(Settings.safeParse({ af: { attach: { backoffMs: -100 } } }).success).toBe(false);
     expect(Settings.safeParse({ af: { attach: { maxFastExits: 1.5 } } }).success).toBe(false);
+  });
+
+  it("defaults maxStalledTurns to 5 and bounds it to integers 0..100", () => {
+    expect(Settings.parse({}).af.attach.maxStalledTurns).toBe(5);
+    expect(
+      Settings.parse({ af: { attach: { maxStalledTurns: 0 } } }).af.attach.maxStalledTurns,
+    ).toBe(0);
+    expect(
+      Settings.parse({ af: { attach: { maxStalledTurns: 100 } } }).af.attach.maxStalledTurns,
+    ).toBe(100);
+    expect(
+      Settings.parse({ af: { attach: { maxStalledTurns: 1 } } }).af.attach.maxStalledTurns,
+    ).toBe(1);
+    for (const bad of [101, -1, 1.5, "5"]) {
+      expect(Settings.safeParse({ af: { attach: { maxStalledTurns: bad } } }).success).toBe(false);
+    }
   });
 });
 
