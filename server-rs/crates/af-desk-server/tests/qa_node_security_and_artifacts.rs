@@ -39,7 +39,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 async fn send_raw_request(
@@ -269,7 +269,8 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(unregistered_node["error"]["code"], "qa_node_unauthorized");
 
-    let (st, unauth) = send_json_auth(port, "POST", "/api/qa-node/claim", None, Some(&json!({}))).await;
+    let (st, unauth) =
+        send_json_auth(port, "POST", "/api/qa-node/claim", None, Some(&json!({}))).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED, "unauth must fail: {unauth}");
 
     let cookie_header = format!("codeden_token_{port}={TEST_TOKEN}");
@@ -295,9 +296,19 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
         pair_session(port, "mobile:readonly", None, &[], &[], "ReadonlyPhone").await;
 
     for tok in [&mobile_std_token, &mobile_ro_token] {
-        let (st, resp) =
-            send_json_auth(port, "POST", "/api/qa-node/claim", Some(tok), Some(&json!({}))).await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "mobile token must be denied: {resp}");
+        let (st, resp) = send_json_auth(
+            port,
+            "POST",
+            "/api/qa-node/claim",
+            Some(tok),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "mobile token must be denied: {resp}"
+        );
         assert_eq!(resp["error"]["code"], "forbidden");
     }
 
@@ -425,8 +436,15 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
     );
     assert_eq!(wider_plat_err["error"]["code"], "qa_node_scope_mismatch");
 
-    let (_, token_empty_allowlist, _) =
-        pair_session(port, "qa:node", Some("node-empty"), &[], &["android"], "MacQA-Empty").await;
+    let (_, token_empty_allowlist, _) = pair_session(
+        port,
+        "qa:node",
+        Some("node-empty"),
+        &[],
+        &["android"],
+        "MacQA-Empty",
+    )
+    .await;
 
     let (sess_a, token_a, node_a) = pair_session(
         port,
@@ -503,7 +521,11 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
         Some(&json!({ "nodeId": "node-beta" })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "spoofed heartbeat must 403: {spoof_hb}");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "spoofed heartbeat must 403: {spoof_hb}"
+    );
     assert_eq!(spoof_hb["error"]["code"], "qa_node_identity_mismatch");
 
     let (st, spoof_claim) = send_json_auth(
@@ -514,7 +536,11 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
         Some(&json!({ "nodeId": "node-beta" })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "spoofed claim must 403: {spoof_claim}");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "spoofed claim must 403: {spoof_claim}"
+    );
     assert_eq!(spoof_claim["error"]["code"], "qa_node_identity_mismatch");
 
     let (st, created) = send_json_auth(
@@ -581,7 +607,10 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
-    assert_eq!(hijack_start_spoof["error"]["code"], "qa_node_identity_mismatch");
+    assert_eq!(
+        hijack_start_spoof["error"]["code"],
+        "qa_node_identity_mismatch"
+    );
 
     let (st, hijack_start_implicit) = send_json_auth(
         port,
@@ -592,7 +621,10 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
-    assert_eq!(hijack_start_implicit["error"]["code"], "lease_owner_mismatch");
+    assert_eq!(
+        hijack_start_implicit["error"]["code"],
+        "lease_owner_mismatch"
+    );
 
     let (st, hijack_art) = send_raw_request(
         port,
@@ -657,7 +689,10 @@ async fn qa_node_scope_isolation_and_spoofing_rejected() {
         StatusCode::FORBIDDEN,
         "node-alpha cannot overwrite reported verdict without leaseId: {hijack_report_no_lease}"
     );
-    assert_eq!(hijack_report_no_lease["error"]["code"], "lease_owner_mismatch");
+    assert_eq!(
+        hijack_report_no_lease["error"]["code"],
+        "lease_owner_mismatch"
+    );
 
     let (st, hijack_report_flat_no_lease) = send_json_auth(
         port,
@@ -863,7 +898,10 @@ async fn qa_artifact_upload_enforces_disk_guard_atomic_idempotency_and_traversal
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(entries, vec!["shot-1.png".to_string()]);
-    assert_eq!(fs::read(art_dir.join("shot-1.png")).expect("read"), VALID_PNG_A);
+    assert_eq!(
+        fs::read(art_dir.join("shot-1.png")).expect("read"),
+        VALID_PNG_A
+    );
 
     let (st, same_put) = send_raw_request(
         port,
@@ -875,7 +913,11 @@ async fn qa_artifact_upload_enforces_disk_guard_atomic_idempotency_and_traversal
         VALID_PNG_A.to_vec(),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "idempotent re-upload must 200: {same_put}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "idempotent re-upload must 200: {same_put}"
+    );
     assert_eq!(same_put["sha256"], first_sha);
     assert_eq!(same_put["idempotent"], true);
 
@@ -936,7 +978,11 @@ async fn qa_artifact_upload_enforces_disk_guard_atomic_idempotency_and_traversal
         st == StatusCode::BAD_REQUEST || st == StatusCode::NOT_FOUND,
         "dotdot traversal must be rejected: {st} {dotdot_resp}"
     );
-    assert!(!data_dir.join("qa-artifacts/req-art-1/android/1/evil.png").exists());
+    assert!(
+        !data_dir
+            .join("qa-artifacts/req-art-1/android/1/evil.png")
+            .exists()
+    );
     assert!(!data_dir.join("qa-artifacts/evil.png").exists());
 
     let (r1, r2) = tokio::join!(

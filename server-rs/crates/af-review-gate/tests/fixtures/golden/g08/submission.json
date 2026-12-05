@@ -1,0 +1,24 @@
+{
+  "reviewer": {
+    "provider": "local",
+    "model": "deterministic-fixture",
+    "session": "s-golden"
+  },
+  "head_sha": "sha-r4",
+  "round": 4,
+  "verdict": "approve",
+  "coverage": [
+    {
+      "path": "src/loop.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    }
+  ],
+  "findings": [],
+  "responses": [],
+  "escalate": null,
+  "requested_at": null,
+  "submitted_at": null,
+  "raw_sha256": "raw-sha-r4"
+}

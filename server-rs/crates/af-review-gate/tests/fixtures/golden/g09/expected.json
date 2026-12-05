@@ -1,0 +1,5 @@
+{
+  "decision": "accept",
+  "tier": "standard",
+  "collision_check_deferred_per_spec_6_1": true
+}

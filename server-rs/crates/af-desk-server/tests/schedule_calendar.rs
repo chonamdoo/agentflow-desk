@@ -37,7 +37,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 #[cfg(unix)]
@@ -171,8 +171,7 @@ async fn schedule_calendar_http_merges_historical_runs_projected_occurrences_and
     let server = spawn_test_server(&root, Some(fake_cli)).await;
     let port = server.port();
 
-    let (unauth_status, _) =
-        send_request(port, "GET", "/api/schedules/calendar", None, None).await;
+    let (unauth_status, _) = send_request(port, "GET", "/api/schedules/calendar", None, None).await;
     assert_eq!(unauth_status, StatusCode::UNAUTHORIZED);
 
     let (st, bot_resp) = send_request(
@@ -254,7 +253,10 @@ async fn schedule_calendar_http_merges_historical_runs_projected_occurrences_and
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let daily_rid = rt1["routineId"].as_str().expect("daily routineId").to_string();
+    let daily_rid = rt1["routineId"]
+        .as_str()
+        .expect("daily routineId")
+        .to_string();
 
     let (st, rt2) = send_request(
         port,
@@ -273,7 +275,10 @@ async fn schedule_calendar_http_merges_historical_runs_projected_occurrences_and
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let paused_rid = rt2["routineId"].as_str().expect("paused routineId").to_string();
+    let paused_rid = rt2["routineId"]
+        .as_str()
+        .expect("paused routineId")
+        .to_string();
 
     let (st, run_resp) = send_request(
         port,
@@ -323,19 +328,19 @@ async fn schedule_calendar_http_merges_historical_runs_projected_occurrences_and
 
     let occurrences = cal["occurrences"].as_array().expect("occurrences array");
     assert!(
-        occurrences
-            .iter()
-            .any(|o| o["runId"] == run_id && o["status"] == "running" && o["title"] == "아침 브리핑")
+        occurrences.iter().any(|o| o["runId"] == run_id
+            && o["status"] == "running"
+            && o["title"] == "아침 브리핑")
     );
     assert!(
-        occurrences
-            .iter()
-            .any(|o| o["routineId"] == daily_rid && o["status"] == "upcoming" && o["runId"].is_null())
+        occurrences.iter().any(|o| o["routineId"] == daily_rid
+            && o["status"] == "upcoming"
+            && o["runId"].is_null())
     );
     assert!(
-        occurrences
-            .iter()
-            .any(|o| o["routineId"] == paused_rid && o["status"] == "paused" && o["runId"].is_null())
+        occurrences.iter().any(|o| o["routineId"] == paused_rid
+            && o["status"] == "paused"
+            && o["runId"].is_null())
     );
     let mut prev_ts = i64::MIN;
     for occ in occurrences {
@@ -383,7 +388,10 @@ fn scheduler_tick_enforces_estop_paused_and_overlap_guard() {
             }),
         )
         .expect("create active routine");
-    let active_rid = active_rt["routineId"].as_str().expect("active rid").to_string();
+    let active_rid = active_rt["routineId"]
+        .as_str()
+        .expect("active rid")
+        .to_string();
 
     db.create_bot_routine(
         &bot_id,
@@ -404,7 +412,11 @@ fn scheduler_tick_enforces_estop_paused_and_overlap_guard() {
     db.set_estop(true).expect("enable estop");
     let estop_started = run_scheduler_tick_sync(&db, &mut state, t0 + 5_000).expect("estop tick");
     assert_eq!(estop_started, 0);
-    assert!(db.list_all_bot_routine_runs(0, i64::MAX, 50).expect("runs").is_empty());
+    assert!(
+        db.list_all_bot_routine_runs(0, i64::MAX, 50)
+            .expect("runs")
+            .is_empty()
+    );
 
     db.set_estop(false).expect("disable estop");
     let t1 = t0 + 900_000;
@@ -502,7 +514,10 @@ async fn routine_run_now_executes_fake_cli_completes_run_records_chat_and_allows
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let routine_id = rt_resp["routineId"].as_str().expect("routineId").to_string();
+    let routine_id = rt_resp["routineId"]
+        .as_str()
+        .expect("routineId")
+        .to_string();
 
     let now = now_millis();
     let cal_path = format!(
@@ -551,12 +566,10 @@ async fn routine_run_now_executes_fake_cli_completes_run_records_chat_and_allows
     assert_eq!(st, StatusCode::OK);
     let messages = msgs_resp["messages"].as_array().expect("messages");
     assert!(
-        messages
-            .iter()
-            .any(|m| m["role"] == "user"
-                && m["content"]
-                    .as_str()
-                    .is_some_and(|c| c.contains("Verify nightly metrics and report anomalies"))),
+        messages.iter().any(|m| m["role"] == "user"
+            && m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Verify nightly metrics and report anomalies"))),
         "expected user prompt message in bot chat"
     );
     assert!(
@@ -708,7 +721,10 @@ async fn routine_run_failure_and_empty_prompt_fallback_clear_active_guard() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let routine_id = rt_resp["routineId"].as_str().expect("routineId").to_string();
+    let routine_id = rt_resp["routineId"]
+        .as_str()
+        .expect("routineId")
+        .to_string();
 
     let (st, run1_resp) = send_request(
         port,

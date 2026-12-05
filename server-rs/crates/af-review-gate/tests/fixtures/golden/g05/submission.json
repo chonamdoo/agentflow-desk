@@ -1,0 +1,43 @@
+{
+  "reviewer": {
+    "provider": "local",
+    "model": "deterministic-fixture",
+    "session": "s-golden"
+  },
+  "head_sha": "head-g5-r2",
+  "round": 2,
+  "verdict": "approve",
+  "coverage": [
+    {
+      "path": "src/target.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    }
+  ],
+  "findings": [],
+  "responses": [
+    {
+      "finding_id": "reply-a",
+      "accepted": true,
+      "outcome": "fixed",
+      "reason_sha256": null
+    },
+    {
+      "finding_id": "reply-b",
+      "accepted": true,
+      "outcome": "fixed",
+      "reason_sha256": null
+    },
+    {
+      "finding_id": "reply-c",
+      "accepted": true,
+      "outcome": "fixed",
+      "reason_sha256": null
+    }
+  ],
+  "escalate": null,
+  "requested_at": null,
+  "submitted_at": null,
+  "raw_sha256": "raw-head-g5-r2"
+}

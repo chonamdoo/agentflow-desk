@@ -27,8 +27,8 @@ use desk_protocol::{
 };
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, EntityInputHandler,
-    IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas,
-    div, point, px, size,
+    IntoElement, ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions,
+    canvas, div, point, px, size,
 };
 use serde_json::json;
 use tokio::runtime::Runtime;
@@ -313,7 +313,10 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         failures.push("vision_required error was not classified as VisionRequired".to_string());
     }
     if formatted.message.contains("http error") || formatted.message.contains('{') {
-        failures.push(format!("raw JSON leaked into error banner: {}", formatted.message));
+        failures.push(format!(
+            "raw JSON leaked into error banner: {}",
+            formatted.message
+        ));
     }
 
     pane.update(cx, |p, cx| {
@@ -334,7 +337,8 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         );
     });
     if pane.read(cx).error_banner().is_some() {
-        failures.push("project switch via set_context did not clear stale error banner".to_string());
+        failures
+            .push("project switch via set_context did not clear stale error banner".to_string());
     }
 
     pane.update(cx, |p, cx| {
@@ -387,7 +391,8 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
         failures.push("apply_vision_template overwrote existing user Vision content".to_string());
     }
     if analyze_vision_markdown(&merged_vision).filled_sections != 5 {
-        failures.push("apply_vision_template did not reach 5/5 sections on partial doc".to_string());
+        failures
+            .push("apply_vision_template did not reach 5/5 sections on partial doc".to_string());
     }
 
     let long_korean_doc = "# Goals\n- ".to_string()
@@ -428,7 +433,9 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
     });
     let _ = measure_direct_children(empty_hit_div, 720.0, window, cx);
     let empty_origin = pane
-        .update(cx, |p, cx| p.bounds_for_range(0..0, Bounds::default(), window, cx))
+        .update(cx, |p, cx| {
+            p.bounds_for_range(0..0, Bounds::default(), window, cx)
+        })
         .expect("empty vision caret bounds")
         .origin;
     let empty_hit = pane.update(cx, |p, cx| {
@@ -455,7 +462,9 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
     });
     let _ = measure_direct_children(ko_hit_div, 720.0, window, cx);
     let ko_origin = pane
-        .update(cx, |p, cx| p.bounds_for_range(0..0, Bounds::default(), window, cx))
+        .update(cx, |p, cx| {
+            p.bounds_for_range(0..0, Bounds::default(), window, cx)
+        })
         .expect("korean vision caret bounds")
         .origin;
     let ko_start = pane.update(cx, |p, cx| {
@@ -502,7 +511,9 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
     });
     let _ = measure_direct_children(nl_hit_div, 720.0, window, cx);
     let nl_origin = pane
-        .update(cx, |p, cx| p.bounds_for_range(0..0, Bounds::default(), window, cx))
+        .update(cx, |p, cx| {
+            p.bounds_for_range(0..0, Bounds::default(), window, cx)
+        })
         .expect("trailing newline caret bounds")
         .origin;
     let nl_line1_end = pane.update(cx, |p, cx| {
@@ -577,7 +588,8 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 );
             }
 
-            let err_banner = pane.update(cx, |p, cx| p.render_error_banner(&formatted, palette, cx));
+            let err_banner =
+                pane.update(cx, |p, cx| p.render_error_banner(&formatted, palette, cx));
             let (err_outer, err_children) = measure_direct_children(err_banner, width, window, cx);
             check_symmetric_padding(
                 &format!("error_banner/{theme:?}@{width:.0}"),
@@ -591,8 +603,9 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 check_vertical_crush(&tag, *child, &mut failures);
             }
 
-            let err_actions =
-                pane.update(cx, |p, cx| p.render_error_banner_actions(&formatted, palette, cx));
+            let err_actions = pane.update(cx, |p, cx| {
+                p.render_error_banner_actions(&formatted, palette, cx)
+            });
             let (_, err_buttons) = measure_direct_children(err_actions, 320.0, window, cx);
             if err_buttons.len() != 2 {
                 failures.push(format!(
@@ -618,7 +631,10 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
             );
             let (_, ft_parts) = measure_direct_children(factory_title_group, 320.0, window, cx);
             if ft_parts.len() != 2 {
-                failures.push(format!("expected 2 factory title+pill items, got {}", ft_parts.len()));
+                failures.push(format!(
+                    "expected 2 factory title+pill items, got {}",
+                    ft_parts.len()
+                ));
             } else {
                 check_heading_or_button(
                     &format!("factory_heading/{theme:?}@{width:.0}"),
@@ -762,7 +778,10 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
             let mode_div = pane.update(cx, |p, cx| p.render_autonomy_chips(palette, cx));
             let (_, mode_chips) = measure_direct_children(mode_div, content_w - 32.0, window, cx);
             if mode_chips.len() != 4 {
-                failures.push(format!("expected 4 autonomy chips, got {}", mode_chips.len()));
+                failures.push(format!(
+                    "expected 4 autonomy chips, got {}",
+                    mode_chips.len()
+                ));
             }
             for (ix, chip) in mode_chips.iter().enumerate() {
                 check_heading_or_button(
@@ -929,6 +948,7 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                         held: Vec::new(),
                         digests: Vec::new(),
                         lessons: Vec::new(),
+                        worker: None,
                     }),
                     Some(FactoryScorecard {
                         project_id: "p1".to_string(),
@@ -971,8 +991,7 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
             }
 
             pane.update(cx, |p, cx| p.set_tab(FactoryIncidentsTab::Incidents, cx));
-            let inc_pop_div =
-                pane.update(cx, |p, cx| p.render_incidents_tab(window, palette, cx));
+            let inc_pop_div = pane.update(cx, |p, cx| p.render_incidents_tab(window, palette, cx));
             let (inc_pop_outer, inc_pop_children) =
                 measure_direct_children(inc_pop_div, content_w, window, cx);
             for (ix, child) in inc_pop_children.iter().enumerate() {

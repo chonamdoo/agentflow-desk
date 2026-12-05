@@ -165,7 +165,11 @@ impl TurnLauncher for AgyAdapter {
         let fallback_prompt_with_attachments =
             append_attachments_prompt_block(request.prompt, available_handoff, request.attachments);
         let plan = AcpTurnPlan {
-            prompt: frame_prompt(&prompt_with_attachments, prefixed_role_prompt, handoff_context),
+            prompt: frame_prompt(
+                &prompt_with_attachments,
+                prefixed_role_prompt,
+                handoff_context,
+            ),
             fallback_prompt: clean_resume.map(|_| {
                 frame_prompt(
                     &fallback_prompt_with_attachments,
@@ -225,7 +229,7 @@ impl TurnLauncher for AgyAdapter {
                 env,
                 env_remove,
             },
-            plan,
+            plan: Box::new(plan),
         }
     }
 }

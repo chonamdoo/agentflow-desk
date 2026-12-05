@@ -48,10 +48,7 @@ impl Fixture {
                 lock_home,
                 data_dir: Some(data_dir.clone()),
                 web_dir: None,
-                migrations_dir: Some(
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../../app/apps/server/drizzle"),
-                ),
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
                 version: "progress-test".to_string(),
                 instance_id: "progress-test".to_string(),
                 attach_port: None,
@@ -178,19 +175,32 @@ esac
 }
 
 fn assert_no_secret_or_json_leak(label: &str) {
-    assert!(!label.contains(SECRET_MARKER), "secret leaked into label: {label}");
+    assert!(
+        !label.contains(SECRET_MARKER),
+        "secret leaked into label: {label}"
+    );
     assert!(!label.contains('{'), "raw JSON leaked into label: {label}");
-    assert!(!label.contains("thread_id"), "raw CLI field leaked into label: {label}");
+    assert!(
+        !label.contains("thread_id"),
+        "raw CLI field leaked into label: {label}"
+    );
 }
 
 #[tokio::test]
 async fn normal_session_turn_emits_ephemeral_turn_progress_with_monotonic_seq() {
     let fixture = Fixture::start().await;
     let (status, session) = fixture
-        .request(Method::POST, "/api/sessions", json!({ "provider": "codex" }))
+        .request(
+            Method::POST,
+            "/api/sessions",
+            json!({ "provider": "codex" }),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{session}");
-    let session_id = session["sessionId"].as_str().expect("sessionId").to_string();
+    let session_id = session["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
 
     let (mut ws, mut last_seq) = fixture.ws().await;
     let (status, turn_resp) = fixture
@@ -292,7 +302,11 @@ async fn normal_session_turn_emits_ephemeral_turn_progress_with_monotonic_seq() 
         .await
         .expect("send catchup subscribe");
     let replayed_completed = tokio::time::timeout(TIMEOUT, async {
-        let frame = catchup_ws.next().await.expect("catchup frame").expect("ws ok");
+        let frame = catchup_ws
+            .next()
+            .await
+            .expect("catchup frame")
+            .expect("ws ok");
         let body: Value = serde_json::from_str(frame.to_text().expect("text")).expect("json");
         body["events"]
             .as_array()
@@ -330,10 +344,17 @@ async fn deep_drill_session_handoff_emits_both_turn_and_bot_progress_without_db_
     assert_eq!(status, StatusCode::CREATED, "{created_bot}");
 
     let (status, session) = fixture
-        .request(Method::POST, "/api/sessions", json!({ "provider": "codex" }))
+        .request(
+            Method::POST,
+            "/api/sessions",
+            json!({ "provider": "codex" }),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{session}");
-    let session_id = session["sessionId"].as_str().expect("sessionId").to_string();
+    let session_id = session["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
 
     let (mut ws, mut last_seq) = fixture.ws().await;
     let (status, turn_resp) = fixture
@@ -387,8 +408,14 @@ async fn deep_drill_session_handoff_emits_both_turn_and_bot_progress_without_db_
         .iter()
         .filter(|p| p["phase"] == "pass2")
         .collect();
-    assert!(turn_pass1.len() >= 2, "expected pass1 heartbeats on turn progress");
-    assert!(turn_pass2.len() >= 2, "expected pass2 heartbeats on turn progress");
+    assert!(
+        turn_pass1.len() >= 2,
+        "expected pass1 heartbeats on turn progress"
+    );
+    assert!(
+        turn_pass2.len() >= 2,
+        "expected pass2 heartbeats on turn progress"
+    );
     for payload in &turn_pass1 {
         assert_eq!(payload["sessionId"], session_id);
         assert_eq!(payload["turnId"], turn_id);
@@ -416,8 +443,14 @@ async fn deep_drill_session_handoff_emits_both_turn_and_bot_progress_without_db_
         .iter()
         .filter(|p| p["phase"] == "pass2")
         .collect();
-    assert!(bot_pass1.len() >= 2, "expected pass1 heartbeats on bot progress");
-    assert!(bot_pass2.len() >= 2, "expected pass2 heartbeats on bot progress");
+    assert!(
+        bot_pass1.len() >= 2,
+        "expected pass1 heartbeats on bot progress"
+    );
+    assert!(
+        bot_pass2.len() >= 2,
+        "expected pass2 heartbeats on bot progress"
+    );
     for payload in &bot_pass1 {
         assert_eq!(payload["botId"], "drill-progress-id");
         assert_eq!(payload["conversationId"], "conv-drill-progress-id");
@@ -517,10 +550,17 @@ async fn single_pass_bot_direct_and_session_handoff_emit_single_progress_events(
     }
 
     let (status, session) = fixture
-        .request(Method::POST, "/api/sessions", json!({ "provider": "codex" }))
+        .request(
+            Method::POST,
+            "/api/sessions",
+            json!({ "provider": "codex" }),
+        )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{session}");
-    let session_id = session["sessionId"].as_str().expect("sessionId").to_string();
+    let session_id = session["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
     let (status, turn_resp) = fixture
         .request(
             Method::POST,
@@ -543,9 +583,7 @@ async fn single_pass_bot_direct_and_session_handoff_emit_single_progress_events(
                 assert!(seq >= last_seq, "seq regressed: {seq} < {last_seq}");
                 last_seq = seq;
 
-                if event["type"] == "agent.turn.progress"
-                    && event["payload"]["turnId"] == turn_id
-                {
+                if event["type"] == "agent.turn.progress" && event["payload"]["turnId"] == turn_id {
                     collected.push(event["payload"].clone());
                 } else if event["type"] == "agent.turn.completed"
                     && event["sessionId"] == session_id
@@ -626,10 +664,17 @@ async fn duplicate_bots_auto_number_and_route_mentions_to_the_numbered_bot() {
     assert_eq!(bot3["bot"]["slug"], "deep-drill-3");
 
     let (st_sess, session) = fixture
-        .request(Method::POST, "/api/sessions", json!({ "provider": "codex" }))
+        .request(
+            Method::POST,
+            "/api/sessions",
+            json!({ "provider": "codex" }),
+        )
         .await;
     assert_eq!(st_sess, StatusCode::CREATED, "{session}");
-    let session_id = session["sessionId"].as_str().expect("sessionId").to_string();
+    let session_id = session["sessionId"]
+        .as_str()
+        .expect("sessionId")
+        .to_string();
 
     let (mut ws, _) = fixture.ws().await;
     let (st_msg, _) = fixture
