@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::routes_batch2::automations_github_qa::validate_ssrf_remote_image_url;
+use af_desk_server::routes_batch2::automations_github_qa::{
+    MAX_REMOTE_IMAGE_BYTES, validate_ssrf_remote_image_url,
+};
 use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
@@ -467,20 +469,6 @@ async fn batch2_control_crud_af_compositions_secrets_ssrf_and_qa() {
     assert!(validate_ssrf_remote_image_url("http://169.254.169.254/latest").is_err());
     assert!(validate_ssrf_remote_image_url("http://localhost:8080/a.png").is_err());
     assert!(validate_ssrf_remote_image_url("file:///etc/passwd").is_err());
-    let (st, body) = send_req(
-        port,
-        "POST",
-        "/api/remote-image",
-        Some(&json!({ "url": "https://93.184.216.34/pic.png" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(body["error"]["code"], "capability_unavailable");
-    assert_eq!(body["error"]["capability"], "images.remote_fetch");
-    let (st, body) = send_req(port, "GET", "/api/remote-image/grant-1", None).await;
-    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(body["error"]["code"], "capability_unavailable");
-    assert_eq!(body["error"]["capability"], "images.remote_fetch");
 
     let (st, _) = send_req(port, "POST", "/api/auth/ws-ticket", Some(&json!({}))).await;
     assert_eq!(st, StatusCode::OK);
@@ -1118,4 +1106,396 @@ async fn github_dispatch_precedes_qa_for_qa_requests_github_approve() {
     srv_task.abort();
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
+}
+
+const REMOTE_IMAGE_PUBLIC_HOST: &str = "203.0.113.10";
+const REMOTE_IMAGE_PNG: &[u8] = b"\x89PNG\r\n\x1a\nremote-image-test-bytes";
+
+async fn send_raw(
+    port: u16,
+    method: &str,
+    path: &str,
+    json_body: Option<&Value>,
+) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = match json_body {
+        Some(v) => bytes::Bytes::from(serde_json::to_vec(v).expect("encode")),
+        None => bytes::Bytes::new(),
+    };
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TEST_TOKEN}"));
+    if json_body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let resp = sender
+        .send_request(builder.body(Full::new(bytes)).expect("req"))
+        .await
+        .expect("send");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes()
+        .to_vec();
+    (status, headers, raw)
+}
+
+fn remote_image_upstream_reply(path: &str, port: u16) -> Vec<u8> {
+    let redirect = |location: String| {
+        format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .into_bytes()
+    };
+    let ok = |content_type: Option<&str>, body: &[u8], with_length: bool| {
+        let mut head = "HTTP/1.1 200 OK\r\nConnection: close\r\n".to_string();
+        if let Some(ct) = content_type {
+            head.push_str(&format!("Content-Type: {ct}\r\n"));
+        }
+        if with_length {
+            head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        head.push_str("\r\n");
+        let mut out = head.into_bytes();
+        out.extend_from_slice(body);
+        out
+    };
+    let oversized = vec![0u8; MAX_REMOTE_IMAGE_BYTES + 1];
+    match path.split('?').next().unwrap_or_default() {
+        "/ok.png" => ok(Some("image/png"), REMOTE_IMAGE_PNG, true),
+        "/early-hints.png" => {
+            let mut out =
+                b"HTTP/1.1 103 Early Hints\r\nLink: </ok.png>; rel=preload\r\n\r\n".to_vec();
+            out.extend(ok(Some("image/png"), REMOTE_IMAGE_PNG, true));
+            out
+        }
+        "/redirect-ok" => redirect("/ok.png".to_string()),
+        "/redirect-loopback" => redirect(format!("http://127.0.0.1:{port}/ok.png")),
+        "/redirect-private" => redirect(format!("http://10.0.0.7:{port}/ok.png")),
+        "/redirect-metadata" => redirect("http://169.254.169.254/latest/meta-data".to_string()),
+        "/redirect-localhost" => redirect(format!("http://localhost:{port}/ok.png")),
+        "/loop" => redirect("/loop".to_string()),
+        "/big.png" => ok(Some("image/png"), &oversized, true),
+        "/big-stream.png" => ok(Some("image/png"), &oversized, false),
+        "/page.html" => ok(Some("text/html; charset=utf-8"), b"<html></html>", true),
+        "/untyped" => ok(None, REMOTE_IMAGE_PNG, true),
+        _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    }
+}
+
+async fn spawn_remote_image_upstream() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream");
+    let port = listener.local_addr().expect("upstream addr").port();
+    let hits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let recorded = Arc::clone(&recorded);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf).into_owned();
+                let path = head
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                recorded.lock().expect("hits").push(path.clone());
+                let _ = stream
+                    .write_all(&remote_image_upstream_reply(&path, port))
+                    .await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (port, hits)
+}
+
+async fn fetch_remote_image_via_grant(
+    port: u16,
+    url: &str,
+) -> (StatusCode, http::HeaderMap, Vec<u8>) {
+    let (st, grant) = send_req(
+        port,
+        "POST",
+        "/api/remote-image",
+        Some(&json!({ "url": url })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{url}: {grant}");
+    let id = grant["id"].as_str().expect("grant id").to_string();
+    send_raw(port, "GET", &format!("/api/remote-image/{id}"), None).await
+}
+
+fn error_code(bytes: &[u8]) -> String {
+    serde_json::from_slice::<Value>(bytes).unwrap_or(Value::Null)["error"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn hit_count(hits: &std::sync::Mutex<Vec<String>>, path: &str) -> usize {
+    hits.lock()
+        .expect("hits")
+        .iter()
+        .filter(|p| *p == path)
+        .count()
+}
+
+#[tokio::test]
+async fn remote_image_fetch_requires_single_use_grant_and_blocks_private_hosts() {
+    let root = temp_dir("remote-image");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-b2".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: "inst-b2-remote-image".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+    let signals = ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_with_signals(listener, srv_state, signals).await;
+    });
+
+    let (up_port, hits) = spawn_remote_image_upstream().await;
+    let up_addr: std::net::SocketAddr = format!("127.0.0.1:{up_port}").parse().expect("addr");
+    state.batch2_state.set_test_remote_image_connect_override(
+        &format!("{REMOTE_IMAGE_PUBLIC_HOST}:{up_port}"),
+        Some(up_addr),
+    );
+    let public = |path: &str| format!("http://{REMOTE_IMAGE_PUBLIC_HOST}:{up_port}{path}");
+
+    for blocked in [
+        format!("http://127.0.0.1:{up_port}/ok.png"),
+        format!("http://localhost:{up_port}/ok.png"),
+        format!("http://[::1]:{up_port}/ok.png"),
+        format!("http://10.0.0.7:{up_port}/ok.png"),
+        format!("http://192.168.1.20:{up_port}/ok.png"),
+        "http://169.254.169.254/latest/meta-data".to_string(),
+        format!("http://[::ffff:127.0.0.1]:{up_port}/ok.png"),
+        "file:///etc/passwd".to_string(),
+    ] {
+        let (st, body) = send_req(
+            port,
+            "POST",
+            "/api/remote-image",
+            Some(&json!({ "url": blocked })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{blocked}: {body}");
+        assert_eq!(body["error"]["code"], "ssrf_blocked", "{blocked}: {body}");
+    }
+    assert!(hits.lock().expect("hits").is_empty());
+
+    let (st, _, body) =
+        send_raw(port, "GET", "/api/remote-image/never-issued-grant-id", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "image_not_found");
+    let (st, _, _) = send_raw(
+        port,
+        "GET",
+        &format!("/api/remote-image?url={}", public("/ok.png")),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert!(hits.lock().expect("hits").is_empty());
+
+    let (st, grant) = send_req(
+        port,
+        "POST",
+        "/api/remote-image",
+        Some(&json!({ "url": public("/ok.png") })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{grant}");
+    let id = grant["id"].as_str().expect("grant id").to_string();
+    assert!(
+        (16..=64).contains(&id.len())
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "{id}"
+    );
+    let expires_at =
+        chrono::DateTime::parse_from_rfc3339(grant["expiresAt"].as_str().expect("expiresAt"))
+            .expect("expiresAt is RFC 3339");
+    assert!(expires_at > chrono::Utc::now());
+    assert!(hits.lock().expect("hits").is_empty());
+
+    let (st, headers, body) = send_raw(port, "GET", &format!("/api/remote-image/{id}"), None).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, REMOTE_IMAGE_PNG);
+    assert_eq!(headers["content-type"], "image/png");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(
+        headers["content-security-policy"],
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+    );
+    assert_eq!(hit_count(&hits, "/ok.png"), 1);
+    let (st, _, body) = send_raw(port, "GET", &format!("/api/remote-image/{id}"), None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "image_not_found");
+    assert_eq!(hit_count(&hits, "/ok.png"), 1);
+
+    let bracketed = "/ok.png?filter[w]=800";
+    let (st, _, body) = fetch_remote_image_via_grant(port, &public(bracketed)).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, REMOTE_IMAGE_PNG);
+    assert_eq!(hit_count(&hits, bracketed), 1);
+
+    let (st, _, body) = fetch_remote_image_via_grant(port, &public("/early-hints.png")).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, REMOTE_IMAGE_PNG);
+
+    let rebinding_host = "203.0.113.11";
+    state.batch2_state.set_test_remote_image_resolution(
+        &format!("{rebinding_host}:{up_port}"),
+        Some(vec![up_addr]),
+    );
+    let (st, _, body) = fetch_remote_image_via_grant(
+        port,
+        &format!("http://{rebinding_host}:{up_port}/rebound.png"),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(error_code(&body), "ssrf_blocked");
+    assert_eq!(hit_count(&hits, "/rebound.png"), 0);
+
+    let (st, _, body) = fetch_remote_image_via_grant(port, &public("/redirect-ok")).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, REMOTE_IMAGE_PNG);
+    assert_eq!(hit_count(&hits, "/ok.png"), 2);
+
+    for path in [
+        "/redirect-loopback",
+        "/redirect-private",
+        "/redirect-metadata",
+        "/redirect-localhost",
+    ] {
+        let (st, _, body) = fetch_remote_image_via_grant(port, &public(path)).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(error_code(&body), "ssrf_blocked", "{path}");
+        assert_eq!(hit_count(&hits, path), 1, "{path}");
+    }
+    assert_eq!(hit_count(&hits, "/ok.png"), 2);
+
+    let (st, _, body) = fetch_remote_image_via_grant(port, &public("/loop")).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(error_code(&body), "fetch_failed");
+    assert_eq!(hit_count(&hits, "/loop"), 4);
+
+    for path in ["/big.png", "/big-stream.png"] {
+        let (st, _, body) = fetch_remote_image_via_grant(port, &public(path)).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        assert_eq!(error_code(&body), "too_large", "{path}");
+    }
+
+    for path in ["/page.html", "/untyped"] {
+        let (st, _, body) = fetch_remote_image_via_grant(port, &public(path)).await;
+        assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}");
+        assert_eq!(error_code(&body), "not_an_image", "{path}");
+    }
+
+    let (st, _, body) = fetch_remote_image_via_grant(port, &public("/missing.png")).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert_eq!(error_code(&body), "fetch_failed");
+
+    srv_task.abort();
+    state.release_lock();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn remote_image_url_guard_blocks_reserved_ranges() {
+    for blocked in [
+        "http://0.1.2.3/a.png",
+        "http://0.255.255.255/a.png",
+        "http://198.18.0.1/a.png",
+        "http://198.19.255.254/a.png",
+        "http://240.0.0.1/a.png",
+        "http://254.1.2.3/a.png",
+        "http://[64:ff9b::808:808]/a.png",
+        "http://[64:ff9b::7f00:1]/a.png",
+        "http://[64:ff9b:1::808:808]/a.png",
+        "http://[64:ff9b:1:ffff::1]/a.png",
+        "http://[2002:808:808::1]/a.png",
+        "http://[2002:7f00:1::1]/a.png",
+    ] {
+        assert!(
+            validate_ssrf_remote_image_url(blocked).is_err(),
+            "{blocked} must be blocked"
+        );
+    }
+    for allowed in [
+        "http://1.0.0.1/a.png",
+        "http://198.17.255.254/a.png",
+        "http://198.20.0.1/a.png",
+        "http://203.0.113.10/a.png",
+        "http://[64:ff9c::808:808]/a.png",
+        "http://[64:ff9b:2::808:808]/a.png",
+        "http://[2001:4860::8888]/a.png",
+        "http://[2003::1]/a.png",
+    ] {
+        assert!(
+            validate_ssrf_remote_image_url(allowed).is_ok(),
+            "{allowed} must stay allowed"
+        );
+    }
 }

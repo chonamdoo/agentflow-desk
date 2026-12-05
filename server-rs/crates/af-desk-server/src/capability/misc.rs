@@ -1,5 +1,5 @@
 use super::{
-    Capability, Row, Verb, disabled, missing_dependency, not_built, oncall_repro,
+    Capability, Row, Verb, available, disabled, missing_dependency, not_built, oncall_repro,
     qa_headless_browser, qa_mobile_tooling, route,
 };
 
@@ -22,11 +22,8 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::ImagesRemoteFetch,
-        routes: &[
-            route(Verb::Get, "/api/remote-image/**"),
-            route(Verb::Post, "/api/remote-image"),
-        ],
-        state: not_built,
+        routes: &[],
+        state: available,
     },
     Row {
         capability: Capability::ImagesConnectionTest,
