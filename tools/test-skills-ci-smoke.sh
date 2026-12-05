@@ -208,6 +208,11 @@ if [[ "${MCP_EC}" -ne 1 ]]; then
   exit 1
 fi
 
+command -v jq >/dev/null 2>&1 || {
+  echo "ERROR: jq is required to build the skills lock fixtures for smoke steps 5-8; install jq and rerun" >&2
+  exit 1
+}
+
 MPUD='.skills[] | select(.id == "multi-platform-ui-design") | .releases[]'
 UNREVOKED_BASE="${TMP_DIR}/unrevoked-base.lock.json"
 jq "(${MPUD} | select(.version == \"1.0.0\") | .revoked) = false" "${REPO_LOCK}" > "${UNREVOKED_BASE}"
