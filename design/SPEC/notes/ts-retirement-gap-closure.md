@@ -332,3 +332,10 @@ F3 ──┴─ P6 (cli.rs: 병렬 작업·A1과 차례를 정한다)      공�
 | U9 | 4차 기능은 1차에 전부 표지로 닫아 출하하고 기능마다 따로 정한다 |
 | U10 | 푸시 알림은 1차에 표지로 닫는다 |
 | U11 | 실제 `af`·실제 도우미 확인은 사람이 하고 출력을 F3·P9a의 PR에 붙인다 |
+
+### 8.1 추가 결정 (2026-12-05, 사용자)
+
+| # | 결정 |
+|---|---|
+| U12 | `af gc`는 코어에 `gc --run <run>`을 구현한다(af 저장소). 계약 `CONTRACTS.md` §16.3과 `M1.md` §4의 `gc --run`은 그대로 둔다. 코어에 들어가기 전까지 Desk의 `POST /api/af/gc`는 `capability_unavailable`(`af.gc_run`, `core_missing`)로 닫는다 |
+| U13 | `CONTRACTS.md` §26.3에 "봇·세션 토큰은 `estop`을 해제할 수 없다"를 더한다. MCP `desk.bots.estop`의 해제는 설치 토큰만 허용한다 |

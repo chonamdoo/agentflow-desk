@@ -252,3 +252,16 @@ af scope exec --run <run> --role worker [--task <attempt.task>] --attempt <attem
 - `CONTRACTS.md:639`의 "러너가"를 "호스트(서버 또는 러너)가"로. `:603`의 `scopeExecArgv` 옆에 감독자를 띄우는 호출(`spawn_af_supervised`)이 기한 없이 도는 예외임을 한 줄로.
 - `design/SPEC/notes/dark-factory-rust-loop.md`의 H4와 R1에 이 문서를 가리키는 줄, C3의 범위를 공장 루프의 호출로.
 - `docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`에 §2.10의 삭제 조건.
+
+## 7. 결정 기록 (2026-12-05, 사용자)
+
+사용자는 §6의 권장안대로 진행하라고 지시했다.
+
+| # | 결정 |
+|---|---|
+| D1 | (가) `CONTRACTS.md:1235`의 위임 호출에 `--host <호스트 id>`를 더한다. 루프가 켜져 있든 아니든 Desk가 시작하는 run에 붙인다 |
+| D2 | (가) 1차는 서버 재시작 시 워커가 끊기는 것을 받아들이고, `M1.md:293`의 시험 줄을 "다시 뜬 뒤 같은 카드에 다시 붙인다"로 고친다 |
+| D3 | (가) origin별 억제(§2.9). `bot:`·`room:`은 E-STOP, `issue:`는 공장 kill switch를 본다. 이미 도는 워커와 사람이 시작한 카드는 그대로다. §26.3에 한 줄을 더한다 |
+| D4 | (가) 1차는 `exec_args`가 비대화형 권한 방식을 정한 카드만 붙이고, 나머지는 `needs_interactive_session`으로 보인다. "전송 인자는 `exec_args` 규칙의 밖"을 §15.2에 더한다 |
+| D5 | 수동 라이브 확인(§4.3)은 사람이 하고 출력을 A2의 PR에 붙인다 |
+| D6 | (가) 정체 상한을 넣는다. 기본 5턴, 호스트 설정 |
