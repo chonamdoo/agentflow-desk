@@ -1,15 +1,14 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Mutex;
 
 use af_factory_core::{
     AbortCause, BoardRunObs, CiSnapshot, InboxKind, InboxPriority, IssueRef, LocalDay, PrObs,
     PrRef, RunDesired, Timestamp, WaitingKind,
 };
-use chrono::{DateTime, FixedOffset, Local, Utc};
+use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -207,6 +206,29 @@ impl PrSnapshot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DoneSha {
+    Known {
+        sha: String,
+    },
+    #[default]
+    Unknown,
+}
+
+impl DoneSha {
+    pub fn known(sha: impl Into<String>) -> Self {
+        Self::Known { sha: sha.into() }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Known { sha } => Some(sha.as_str()),
+            Self::Unknown => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardRunEntry {
     pub run: RunId,
@@ -214,10 +236,17 @@ pub struct BoardRunEntry {
     pub request_id: Option<String>,
     pub desired: RunDesired,
     pub waiting: WaitingKind,
-    pub card_state: Option<String>,
-    pub failed: bool,
-    pub done_sha: Option<String>,
-    pub reason: Option<String>,
+    pub card_state: String,
+    pub done_sha: DoneSha,
+}
+
+impl BoardRunEntry {
+    pub fn is_unfinished(&self) -> bool {
+        matches!(
+            self.desired,
+            RunDesired::Live | RunDesired::Paused | RunDesired::Held
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,8 +261,9 @@ pub struct BoardRequestEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardPrEntry {
     pub run: RunId,
-    pub sha: Option<String>,
+    pub sha: String,
     pub url: String,
+    pub number: u64,
     pub merged: bool,
 }
 
@@ -252,24 +282,23 @@ impl BoardSnapshot {
         origin: Option<&str>,
         request_id: Option<&str>,
     ) -> Option<&BoardRunEntry> {
-        if let Some(target_run) = run
-            && let Some(found) = self.runs.iter().find(|entry| &entry.run == target_run)
-        {
-            return Some(found);
+        if let Some(target_run) = run {
+            return self.runs.iter().find(|entry| &entry.run == target_run);
         }
-        if let Some(target_req) = request_id
-            && let Some(found) = self
+        if let Some(target_req) = request_id {
+            return self
                 .runs
                 .iter()
-                .find(|entry| entry.request_id.as_deref() == Some(target_req))
-        {
-            return Some(found);
+                .find(|entry| entry.request_id.as_deref() == Some(target_req));
         }
         if let Some(target_origin) = origin {
             return self
                 .runs
                 .iter()
-                .find(|entry| entry.origin.as_deref() == Some(target_origin));
+                .enumerate()
+                .filter(|(_, entry)| entry.origin.as_deref() == Some(target_origin))
+                .max_by_key(|(idx, entry)| (entry.is_unfinished(), *idx))
+                .map(|(_, entry)| entry);
         }
         None
     }
@@ -292,8 +321,9 @@ impl BoardSnapshot {
             waiting: entry.waiting,
             done_sha: entry
                 .done_sha
-                .clone()
-                .or_else(|| pr.and_then(|p| p.sha.clone())),
+                .as_str()
+                .map(ToString::to_string)
+                .or_else(|| pr.map(|p| p.sha.clone())),
             pr_url: pr.map(|p| p.url.clone()),
             pr_merged: pr.is_some_and(|p| p.merged),
         })
@@ -301,9 +331,16 @@ impl BoardSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CostAmount {
+    Known { usd: f64 },
+    Unknown { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CostSnapshot {
     pub since: Timestamp,
-    pub total_usd: f64,
+    pub total: CostAmount,
     #[serde(default)]
     pub by_run_usd: BTreeMap<String, f64>,
 }
@@ -312,8 +349,33 @@ impl CostSnapshot {
     pub fn zero(since: Timestamp) -> Self {
         Self {
             since,
-            total_usd: 0.0,
+            total: CostAmount::Known { usd: 0.0 },
             by_run_usd: BTreeMap::new(),
+        }
+    }
+
+    pub fn known(since: Timestamp, usd: f64, by_run_usd: BTreeMap<String, f64>) -> Self {
+        Self {
+            since,
+            total: CostAmount::Known { usd },
+            by_run_usd,
+        }
+    }
+
+    pub fn unknown(since: Timestamp, reason: impl Into<String>) -> Self {
+        Self {
+            since,
+            total: CostAmount::Unknown {
+                reason: reason.into(),
+            },
+            by_run_usd: BTreeMap::new(),
+        }
+    }
+
+    pub fn known_total_usd(&self) -> Option<f64> {
+        match self.total {
+            CostAmount::Known { usd } => Some(usd),
+            CostAmount::Unknown { .. } => None,
         }
     }
 }
@@ -471,759 +533,783 @@ impl FactoryClock for SystemClock {
     }
 }
 
-#[derive(Debug, Clone)]
-struct FakeClockState {
-    now: Timestamp,
-    utc_offset_seconds: i32,
-    explicit_day: Option<LocalDay>,
-}
+#[cfg(any(test, feature = "test-support"))]
+mod fakes {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::Mutex;
 
-pub struct FakeClock {
-    state: Mutex<FakeClockState>,
-}
+    use af_factory_core::{AbortCause, CiSnapshot, InboxKind, LocalDay, Timestamp};
+    use chrono::{DateTime, FixedOffset, Utc};
 
-impl FakeClock {
-    pub fn new(now: Timestamp) -> Self {
-        Self::with_utc_offset(now, 0)
+    use super::{
+        AbortOutcome, AfPort, BoardSnapshot, CostSnapshot, FactoryClock, GithubPort, InboxNotice,
+        InboxPort, IssueSnapshot, PortError, PortFuture, PrSnapshot, ProjectRef, PublishOutcome,
+        RepoRef, RunId, StartOutcome, StartRequest,
+    };
+
+    #[derive(Debug, Clone)]
+    struct FakeClockState {
+        now: Timestamp,
+        utc_offset_seconds: i32,
+        explicit_day: Option<LocalDay>,
     }
 
-    pub fn with_utc_offset(now: Timestamp, utc_offset_seconds: i32) -> Self {
-        Self {
-            state: Mutex::new(FakeClockState {
-                now,
-                utc_offset_seconds,
-                explicit_day: None,
-            }),
+    pub struct FakeClock {
+        state: Mutex<FakeClockState>,
+    }
+
+    impl FakeClock {
+        pub fn new(now: Timestamp) -> Self {
+            Self::with_utc_offset(now, 0)
+        }
+
+        pub fn with_utc_offset(now: Timestamp, utc_offset_seconds: i32) -> Self {
+            Self {
+                state: Mutex::new(FakeClockState {
+                    now,
+                    utc_offset_seconds,
+                    explicit_day: None,
+                }),
+            }
+        }
+
+        pub fn advance(&self, seconds: i64) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.now = guard.now.saturating_add(seconds);
+            guard.explicit_day = None;
+        }
+
+        pub fn set_now(&self, now: Timestamp) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.now = now;
+            guard.explicit_day = None;
+        }
+
+        pub fn set_local_day(&self, day: impl Into<String>) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.explicit_day = Some(LocalDay::new(day));
         }
     }
 
-    pub fn advance(&self, seconds: i64) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.now = guard.now.saturating_add(seconds);
-        guard.explicit_day = None;
-    }
-
-    pub fn set_now(&self, now: Timestamp) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.now = now;
-        guard.explicit_day = None;
-    }
-
-    pub fn set_local_day(&self, day: impl Into<String>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.explicit_day = Some(LocalDay::new(day));
-    }
-}
-
-impl FactoryClock for FakeClock {
-    fn now(&self) -> Timestamp {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.now
-    }
-
-    fn local_day(&self) -> LocalDay {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(day) = &guard.explicit_day {
-            return day.clone();
-        }
-        let offset = FixedOffset::east_opt(guard.utc_offset_seconds)
-            .unwrap_or_else(|| FixedOffset::east_opt(0).expect("zero offset is valid"));
-        let dt = DateTime::<Utc>::from_timestamp(guard.now, 0)
-            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
-            .with_timezone(&offset);
-        LocalDay::new(dt.format("%Y-%m-%d").to_string())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GithubCall {
-    ViewerLogin,
-    ListIssues {
-        repo: RepoRef,
-        since: Timestamp,
-    },
-    Issue {
-        repo: RepoRef,
-        number: u64,
-    },
-    PrStatus {
-        repo: RepoRef,
-        number: u64,
-    },
-    BranchCi {
-        repo: RepoRef,
-        branch: String,
-        sha: String,
-    },
-}
-
-struct FakeGithubState {
-    viewer_login: Result<String, PortError>,
-    issues: BTreeMap<(String, u64), IssueSnapshot>,
-    prs: BTreeMap<(String, u64), PrSnapshot>,
-    branch_ci: BTreeMap<(String, String, String), CiSnapshot>,
-    list_issues_error: Option<PortError>,
-    issue_error: Option<PortError>,
-    pr_status_error: Option<PortError>,
-    branch_ci_error: Option<PortError>,
-    calls: Vec<GithubCall>,
-}
-
-pub struct FakeGithub {
-    state: Mutex<FakeGithubState>,
-}
-
-impl FakeGithub {
-    pub fn new(viewer_login: impl Into<String>) -> Self {
-        Self {
-            state: Mutex::new(FakeGithubState {
-                viewer_login: Ok(viewer_login.into()),
-                issues: BTreeMap::new(),
-                prs: BTreeMap::new(),
-                branch_ci: BTreeMap::new(),
-                list_issues_error: None,
-                issue_error: None,
-                pr_status_error: None,
-                branch_ci_error: None,
-                calls: Vec::new(),
-            }),
-        }
-    }
-
-    pub fn unauthenticated(reason: impl Into<String>) -> Self {
-        let fake = Self::new("");
-        fake.set_viewer_login(Err(PortError::GhUnauthenticated(reason.into())));
-        fake
-    }
-
-    pub fn set_viewer_login(&self, result: Result<String, PortError>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.viewer_login = result;
-    }
-
-    pub fn upsert_issue(&self, repo: &RepoRef, issue: IssueSnapshot) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.issues.insert((repo.slug(), issue.number), issue);
-    }
-
-    pub fn upsert_pr(&self, repo: &RepoRef, pr: PrSnapshot) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.prs.insert((repo.slug(), pr.number), pr);
-    }
-
-    pub fn set_branch_ci(
-        &self,
-        repo: &RepoRef,
-        branch: impl Into<String>,
-        sha: impl Into<String>,
-        ci: CiSnapshot,
-    ) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .branch_ci
-            .insert((repo.slug(), branch.into(), sha.into()), ci);
-    }
-
-    pub fn set_list_issues_error(&self, err: Option<PortError>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.list_issues_error = err;
-    }
-
-    pub fn set_issue_error(&self, err: Option<PortError>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.issue_error = err;
-    }
-
-    pub fn set_pr_status_error(&self, err: Option<PortError>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.pr_status_error = err;
-    }
-
-    pub fn set_branch_ci_error(&self, err: Option<PortError>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.branch_ci_error = err;
-    }
-
-    pub fn calls(&self) -> Vec<GithubCall> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.calls.clone()
-    }
-
-    pub fn clear_calls(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.calls.clear();
-    }
-}
-
-impl GithubPort for FakeGithub {
-    fn viewer_login(&self) -> PortFuture<'_, Result<String, PortError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.calls.push(GithubCall::ViewerLogin);
-            guard.viewer_login.clone()
-        })
-    }
-
-    fn list_issues<'a>(
-        &'a self,
-        repo: &'a RepoRef,
-        since: Timestamp,
-    ) -> PortFuture<'a, Result<Vec<IssueSnapshot>, PortError>> {
-        Box::pin(async move {
-            repo.validate()?;
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.calls.push(GithubCall::ListIssues {
-                repo: repo.clone(),
-                since,
-            });
-            if let Some(err) = &guard.list_issues_error {
-                return Err(err.clone());
-            }
-            let slug = repo.slug();
-            let mut result: Vec<IssueSnapshot> = guard
-                .issues
-                .iter()
-                .filter(|((r, _), issue)| {
-                    r == &slug && (issue.updated_at >= since || issue.created_at >= since)
-                })
-                .map(|(_, issue)| issue.clone())
-                .collect();
-            result.sort_by_key(|issue| issue.number);
-            Ok(result)
-        })
-    }
-
-    fn issue<'a>(
-        &'a self,
-        repo: &'a RepoRef,
-        number: u64,
-    ) -> PortFuture<'a, Result<IssueSnapshot, PortError>> {
-        Box::pin(async move {
-            repo.validate()?;
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.calls.push(GithubCall::Issue {
-                repo: repo.clone(),
-                number,
-            });
-            if let Some(err) = &guard.issue_error {
-                return Err(err.clone());
-            }
-            guard
-                .issues
-                .get(&(repo.slug(), number))
-                .cloned()
-                .ok_or_else(|| PortError::NotFound(format!("issue {}#{}", repo.slug(), number)))
-        })
-    }
-
-    fn pr_status<'a>(
-        &'a self,
-        repo: &'a RepoRef,
-        number: u64,
-    ) -> PortFuture<'a, Result<PrSnapshot, PortError>> {
-        Box::pin(async move {
-            repo.validate()?;
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.calls.push(GithubCall::PrStatus {
-                repo: repo.clone(),
-                number,
-            });
-            if let Some(err) = &guard.pr_status_error {
-                return Err(err.clone());
-            }
-            guard
-                .prs
-                .get(&(repo.slug(), number))
-                .cloned()
-                .ok_or_else(|| PortError::NotFound(format!("pr {}#{}", repo.slug(), number)))
-        })
-    }
-
-    fn branch_ci<'a>(
-        &'a self,
-        repo: &'a RepoRef,
-        branch: &'a str,
-        sha: &'a str,
-    ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
-        Box::pin(async move {
-            repo.validate()?;
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.calls.push(GithubCall::BranchCi {
-                repo: repo.clone(),
-                branch: branch.to_string(),
-                sha: sha.to_string(),
-            });
-            if let Some(err) = &guard.branch_ci_error {
-                return Err(err.clone());
-            }
-            Ok(guard
-                .branch_ci
-                .get(&(repo.slug(), branch.to_string(), sha.to_string()))
-                .cloned()
-                .unwrap_or_default())
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AfCallRecord {
-    Board {
-        project_id: String,
-    },
-    CostSince {
-        project_id: String,
-        since: Timestamp,
-    },
-    Start {
-        project_id: String,
-        request: StartRequest,
-    },
-    Publish {
-        project_id: String,
-        run: RunId,
-    },
-    Abort {
-        project_id: String,
-        run: RunId,
-        cause: AbortCause,
-    },
-    Diff {
-        project_id: String,
-        base: String,
-        head_sha: String,
-    },
-}
-
-struct FakeAfState {
-    boards: BTreeMap<String, Result<BoardSnapshot, PortError>>,
-    costs: BTreeMap<String, Result<CostSnapshot, PortError>>,
-    start_queue: VecDeque<Result<StartOutcome, PortError>>,
-    start_by_request_id: BTreeMap<String, RunId>,
-    next_run_seq: u64,
-    publish_outcomes: BTreeMap<String, Result<PublishOutcome, PortError>>,
-    abort_outcomes: BTreeMap<String, Result<AbortOutcome, PortError>>,
-    diffs: BTreeMap<(String, String, String), Result<String, PortError>>,
-    calls: Vec<AfCallRecord>,
-}
-
-pub struct FakeAf {
-    state: Mutex<FakeAfState>,
-}
-
-impl Default for FakeAf {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FakeAf {
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(FakeAfState {
-                boards: BTreeMap::new(),
-                costs: BTreeMap::new(),
-                start_queue: VecDeque::new(),
-                start_by_request_id: BTreeMap::new(),
-                next_run_seq: 0,
-                publish_outcomes: BTreeMap::new(),
-                abort_outcomes: BTreeMap::new(),
-                diffs: BTreeMap::new(),
-                calls: Vec::new(),
-            }),
-        }
-    }
-
-    pub fn set_board(
-        &self,
-        project_id: impl Into<String>,
-        board: Result<BoardSnapshot, PortError>,
-    ) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.boards.insert(project_id.into(), board);
-    }
-
-    pub fn set_cost(&self, project_id: impl Into<String>, cost: Result<CostSnapshot, PortError>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.costs.insert(project_id.into(), cost);
-    }
-
-    pub fn enqueue_start(&self, outcome: Result<StartOutcome, PortError>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.start_queue.push_back(outcome);
-    }
-
-    pub fn set_publish(&self, run: &RunId, outcome: Result<PublishOutcome, PortError>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.publish_outcomes.insert(run.0.clone(), outcome);
-    }
-
-    pub fn set_abort(&self, run: &RunId, outcome: Result<AbortOutcome, PortError>) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.abort_outcomes.insert(run.0.clone(), outcome);
-    }
-
-    pub fn set_diff(
-        &self,
-        project_id: impl Into<String>,
-        base: impl Into<String>,
-        head_sha: impl Into<String>,
-        diff: Result<String, PortError>,
-    ) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .diffs
-            .insert((project_id.into(), base.into(), head_sha.into()), diff);
-    }
-
-    pub fn calls(&self) -> Vec<AfCallRecord> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.calls.clone()
-    }
-
-    pub fn clear_calls(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.calls.clear();
-    }
-}
-
-impl AfPort for FakeAf {
-    fn board<'a>(
-        &'a self,
-        project: &'a ProjectRef,
-    ) -> PortFuture<'a, Result<BoardSnapshot, PortError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.calls.push(AfCallRecord::Board {
-                project_id: project.project_id.clone(),
-            });
-            guard
-                .boards
-                .get(&project.project_id)
-                .cloned()
-                .unwrap_or_else(|| Ok(BoardSnapshot::default()))
-        })
-    }
-
-    fn cost_since<'a>(
-        &'a self,
-        project: &'a ProjectRef,
-        since: Timestamp,
-    ) -> PortFuture<'a, Result<CostSnapshot, PortError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.calls.push(AfCallRecord::CostSince {
-                project_id: project.project_id.clone(),
-                since,
-            });
-            guard
-                .costs
-                .get(&project.project_id)
-                .cloned()
-                .unwrap_or_else(|| Ok(CostSnapshot::zero(since)))
-        })
-    }
-
-    fn start<'a>(
-        &'a self,
-        project: &'a ProjectRef,
-        req: StartRequest,
-    ) -> PortFuture<'a, Result<StartOutcome, PortError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let request_id = req.request_id.clone();
-            guard.calls.push(AfCallRecord::Start {
-                project_id: project.project_id.clone(),
-                request: req,
-            });
-            if let Some(scripted) = guard.start_queue.pop_front() {
-                if let Ok(StartOutcome::Accepted { ref run }) = scripted {
-                    guard.start_by_request_id.insert(request_id, run.clone());
-                }
-                return scripted;
-            }
-            if let Some(existing) = guard.start_by_request_id.get(&request_id).cloned() {
-                return Ok(StartOutcome::Accepted { run: existing });
-            }
-            guard.next_run_seq = guard.next_run_seq.saturating_add(1);
-            let run = RunId::new(format!("fake-run-{}", guard.next_run_seq));
-            guard.start_by_request_id.insert(request_id, run.clone());
-            Ok(StartOutcome::Accepted { run })
-        })
-    }
-
-    fn publish<'a>(
-        &'a self,
-        project: &'a ProjectRef,
-        run: &'a RunId,
-    ) -> PortFuture<'a, Result<PublishOutcome, PortError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.calls.push(AfCallRecord::Publish {
-                project_id: project.project_id.clone(),
-                run: run.clone(),
-            });
-            guard
-                .publish_outcomes
-                .get(&run.0)
-                .cloned()
-                .unwrap_or_else(|| Err(PortError::NotFound(format!("publish for run {}", run.0))))
-        })
-    }
-
-    fn abort<'a>(
-        &'a self,
-        project: &'a ProjectRef,
-        run: &'a RunId,
-        cause: AbortCause,
-    ) -> PortFuture<'a, Result<AbortOutcome, PortError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.calls.push(AfCallRecord::Abort {
-                project_id: project.project_id.clone(),
-                run: run.clone(),
-                cause,
-            });
-            guard
-                .abort_outcomes
-                .get(&run.0)
-                .cloned()
-                .unwrap_or(Ok(AbortOutcome::Converged))
-        })
-    }
-
-    fn diff<'a>(
-        &'a self,
-        project: &'a ProjectRef,
-        base: &'a str,
-        head_sha: &'a str,
-    ) -> PortFuture<'a, Result<String, PortError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.calls.push(AfCallRecord::Diff {
-                project_id: project.project_id.clone(),
-                base: base.to_string(),
-                head_sha: head_sha.to_string(),
-            });
-            guard
-                .diffs
-                .get(&(
-                    project.project_id.clone(),
-                    base.to_string(),
-                    head_sha.to_string(),
-                ))
-                .cloned()
-                .unwrap_or_else(|| {
-                    Err(PortError::NotFound(format!(
-                        "diff {} {}...{}",
-                        project.project_id, base, head_sha
-                    )))
-                })
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InboxCall {
-    Raise(InboxNotice),
-    Resolve { project_id: String, item_id: String },
-}
-
-struct FakeInboxState {
-    open: BTreeMap<(String, String), InboxNotice>,
-    calls: Vec<InboxCall>,
-}
-
-pub struct FakeInbox {
-    state: Mutex<FakeInboxState>,
-}
-
-impl Default for FakeInbox {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl FakeInbox {
-    pub fn new() -> Self {
-        Self {
-            state: Mutex::new(FakeInboxState {
-                open: BTreeMap::new(),
-                calls: Vec::new(),
-            }),
-        }
-    }
-
-    pub fn calls(&self) -> Vec<InboxCall> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.calls.clone()
-    }
-
-    pub fn open_notices(&self) -> Vec<InboxNotice> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.open.values().cloned().collect()
-    }
-}
-
-impl InboxPort for FakeInbox {
-    fn raise<'a>(&'a self, notice: InboxNotice) -> PortFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let key = (notice.project_id.clone(), notice.item_id.clone());
-            guard.calls.push(InboxCall::Raise(notice.clone()));
-            guard.open.insert(key, notice);
-            Ok(())
-        })
-    }
-
-    fn resolve<'a>(
-        &'a self,
-        project_id: &'a str,
-        item_id: &'a str,
-    ) -> PortFuture<'a, Result<(), PortError>> {
-        Box::pin(async move {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.calls.push(InboxCall::Resolve {
-                project_id: project_id.to_string(),
-                item_id: item_id.to_string(),
-            });
-            guard
-                .open
-                .remove(&(project_id.to_string(), item_id.to_string()));
-            Ok(())
-        })
-    }
-
-    fn open_kind<'a>(
-        &'a self,
-        project_id: &'a str,
-        item_id: &'a str,
-    ) -> PortFuture<'a, Result<Option<InboxKind>, PortError>> {
-        Box::pin(async move {
+    impl FactoryClock for FakeClock {
+        fn now(&self) -> Timestamp {
             let guard = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Ok(guard
-                .open
-                .get(&(project_id.to_string(), item_id.to_string()))
-                .map(|notice| notice.kind.clone()))
-        })
+            guard.now
+        }
+
+        fn local_day(&self) -> LocalDay {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(day) = &guard.explicit_day {
+                return day.clone();
+            }
+            let offset = FixedOffset::east_opt(guard.utc_offset_seconds)
+                .unwrap_or_else(|| FixedOffset::east_opt(0).expect("zero offset is valid"));
+            let dt = DateTime::<Utc>::from_timestamp(guard.now, 0)
+                .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+                .with_timezone(&offset);
+            LocalDay::new(dt.format("%Y-%m-%d").to_string())
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum GithubCall {
+        ViewerLogin,
+        ListIssues {
+            repo: RepoRef,
+            since: Timestamp,
+        },
+        Issue {
+            repo: RepoRef,
+            number: u64,
+        },
+        PrStatus {
+            repo: RepoRef,
+            number: u64,
+        },
+        BranchCi {
+            repo: RepoRef,
+            branch: String,
+            sha: String,
+        },
+    }
+
+    struct FakeGithubState {
+        viewer_login: Result<String, PortError>,
+        issues: BTreeMap<(String, u64), IssueSnapshot>,
+        prs: BTreeMap<(String, u64), PrSnapshot>,
+        branch_ci: BTreeMap<(String, String, String), CiSnapshot>,
+        list_issues_error: Option<PortError>,
+        issue_error: Option<PortError>,
+        pr_status_error: Option<PortError>,
+        branch_ci_error: Option<PortError>,
+        calls: Vec<GithubCall>,
+    }
+
+    pub struct FakeGithub {
+        state: Mutex<FakeGithubState>,
+    }
+
+    impl FakeGithub {
+        pub fn new(viewer_login: impl Into<String>) -> Self {
+            Self {
+                state: Mutex::new(FakeGithubState {
+                    viewer_login: Ok(viewer_login.into()),
+                    issues: BTreeMap::new(),
+                    prs: BTreeMap::new(),
+                    branch_ci: BTreeMap::new(),
+                    list_issues_error: None,
+                    issue_error: None,
+                    pr_status_error: None,
+                    branch_ci_error: None,
+                    calls: Vec::new(),
+                }),
+            }
+        }
+
+        pub fn unauthenticated(reason: impl Into<String>) -> Self {
+            let fake = Self::new("");
+            fake.set_viewer_login(Err(PortError::GhUnauthenticated(reason.into())));
+            fake
+        }
+
+        pub fn set_viewer_login(&self, result: Result<String, PortError>) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.viewer_login = result;
+        }
+
+        pub fn upsert_issue(&self, repo: &RepoRef, issue: IssueSnapshot) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.issues.insert((repo.slug(), issue.number), issue);
+        }
+
+        pub fn upsert_pr(&self, repo: &RepoRef, pr: PrSnapshot) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.prs.insert((repo.slug(), pr.number), pr);
+        }
+
+        pub fn set_branch_ci(
+            &self,
+            repo: &RepoRef,
+            branch: impl Into<String>,
+            sha: impl Into<String>,
+            ci: CiSnapshot,
+        ) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .branch_ci
+                .insert((repo.slug(), branch.into(), sha.into()), ci);
+        }
+
+        pub fn set_list_issues_error(&self, err: Option<PortError>) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.list_issues_error = err;
+        }
+
+        pub fn set_issue_error(&self, err: Option<PortError>) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.issue_error = err;
+        }
+
+        pub fn set_pr_status_error(&self, err: Option<PortError>) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.pr_status_error = err;
+        }
+
+        pub fn set_branch_ci_error(&self, err: Option<PortError>) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.branch_ci_error = err;
+        }
+
+        pub fn calls(&self) -> Vec<GithubCall> {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.calls.clone()
+        }
+
+        pub fn clear_calls(&self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.calls.clear();
+        }
+    }
+
+    impl GithubPort for FakeGithub {
+        fn viewer_login(&self) -> PortFuture<'_, Result<String, PortError>> {
+            Box::pin(async move {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(GithubCall::ViewerLogin);
+                guard.viewer_login.clone()
+            })
+        }
+
+        fn list_issues<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            since: Timestamp,
+        ) -> PortFuture<'a, Result<Vec<IssueSnapshot>, PortError>> {
+            Box::pin(async move {
+                repo.validate()?;
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(GithubCall::ListIssues {
+                    repo: repo.clone(),
+                    since,
+                });
+                if let Some(err) = &guard.list_issues_error {
+                    return Err(err.clone());
+                }
+                let slug = repo.slug();
+                let mut result: Vec<IssueSnapshot> = guard
+                    .issues
+                    .iter()
+                    .filter(|((r, _), issue)| {
+                        r == &slug && (issue.updated_at >= since || issue.created_at >= since)
+                    })
+                    .map(|(_, issue)| issue.clone())
+                    .collect();
+                result.sort_by_key(|issue| issue.number);
+                Ok(result)
+            })
+        }
+
+        fn issue<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            number: u64,
+        ) -> PortFuture<'a, Result<IssueSnapshot, PortError>> {
+            Box::pin(async move {
+                repo.validate()?;
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(GithubCall::Issue {
+                    repo: repo.clone(),
+                    number,
+                });
+                if let Some(err) = &guard.issue_error {
+                    return Err(err.clone());
+                }
+                guard
+                    .issues
+                    .get(&(repo.slug(), number))
+                    .cloned()
+                    .ok_or_else(|| PortError::NotFound(format!("issue {}#{}", repo.slug(), number)))
+            })
+        }
+
+        fn pr_status<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            number: u64,
+        ) -> PortFuture<'a, Result<PrSnapshot, PortError>> {
+            Box::pin(async move {
+                repo.validate()?;
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(GithubCall::PrStatus {
+                    repo: repo.clone(),
+                    number,
+                });
+                if let Some(err) = &guard.pr_status_error {
+                    return Err(err.clone());
+                }
+                guard
+                    .prs
+                    .get(&(repo.slug(), number))
+                    .cloned()
+                    .ok_or_else(|| PortError::NotFound(format!("pr {}#{}", repo.slug(), number)))
+            })
+        }
+
+        fn branch_ci<'a>(
+            &'a self,
+            repo: &'a RepoRef,
+            branch: &'a str,
+            sha: &'a str,
+        ) -> PortFuture<'a, Result<CiSnapshot, PortError>> {
+            Box::pin(async move {
+                repo.validate()?;
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(GithubCall::BranchCi {
+                    repo: repo.clone(),
+                    branch: branch.to_string(),
+                    sha: sha.to_string(),
+                });
+                if let Some(err) = &guard.branch_ci_error {
+                    return Err(err.clone());
+                }
+                Ok(guard
+                    .branch_ci
+                    .get(&(repo.slug(), branch.to_string(), sha.to_string()))
+                    .cloned()
+                    .unwrap_or_default())
+            })
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum AfCallRecord {
+        Board {
+            project_id: String,
+        },
+        CostSince {
+            project_id: String,
+            since: Timestamp,
+        },
+        Start {
+            project_id: String,
+            request: StartRequest,
+        },
+        Publish {
+            project_id: String,
+            run: RunId,
+        },
+        Abort {
+            project_id: String,
+            run: RunId,
+            cause: AbortCause,
+        },
+        Diff {
+            project_id: String,
+            base: String,
+            head_sha: String,
+        },
+    }
+
+    struct FakeAfState {
+        boards: BTreeMap<String, Result<BoardSnapshot, PortError>>,
+        costs: BTreeMap<String, Result<CostSnapshot, PortError>>,
+        start_queue: VecDeque<Result<StartOutcome, PortError>>,
+        start_by_request_id: BTreeMap<String, RunId>,
+        next_run_seq: u64,
+        publish_outcomes: BTreeMap<String, Result<PublishOutcome, PortError>>,
+        abort_outcomes: BTreeMap<String, Result<AbortOutcome, PortError>>,
+        diffs: BTreeMap<(String, String, String), Result<String, PortError>>,
+        calls: Vec<AfCallRecord>,
+    }
+
+    pub struct FakeAf {
+        state: Mutex<FakeAfState>,
+    }
+
+    impl Default for FakeAf {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl FakeAf {
+        pub fn new() -> Self {
+            Self {
+                state: Mutex::new(FakeAfState {
+                    boards: BTreeMap::new(),
+                    costs: BTreeMap::new(),
+                    start_queue: VecDeque::new(),
+                    start_by_request_id: BTreeMap::new(),
+                    next_run_seq: 0,
+                    publish_outcomes: BTreeMap::new(),
+                    abort_outcomes: BTreeMap::new(),
+                    diffs: BTreeMap::new(),
+                    calls: Vec::new(),
+                }),
+            }
+        }
+
+        pub fn set_board(
+            &self,
+            project_id: impl Into<String>,
+            board: Result<BoardSnapshot, PortError>,
+        ) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.boards.insert(project_id.into(), board);
+        }
+
+        pub fn set_cost(
+            &self,
+            project_id: impl Into<String>,
+            cost: Result<CostSnapshot, PortError>,
+        ) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.costs.insert(project_id.into(), cost);
+        }
+
+        pub fn enqueue_start(&self, outcome: Result<StartOutcome, PortError>) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.start_queue.push_back(outcome);
+        }
+
+        pub fn set_publish(&self, run: &RunId, outcome: Result<PublishOutcome, PortError>) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.publish_outcomes.insert(run.0.clone(), outcome);
+        }
+
+        pub fn set_abort(&self, run: &RunId, outcome: Result<AbortOutcome, PortError>) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.abort_outcomes.insert(run.0.clone(), outcome);
+        }
+
+        pub fn set_diff(
+            &self,
+            project_id: impl Into<String>,
+            base: impl Into<String>,
+            head_sha: impl Into<String>,
+            diff: Result<String, PortError>,
+        ) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .diffs
+                .insert((project_id.into(), base.into(), head_sha.into()), diff);
+        }
+
+        pub fn calls(&self) -> Vec<AfCallRecord> {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.calls.clone()
+        }
+
+        pub fn clear_calls(&self) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.calls.clear();
+        }
+    }
+
+    impl AfPort for FakeAf {
+        fn board<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+        ) -> PortFuture<'a, Result<BoardSnapshot, PortError>> {
+            Box::pin(async move {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(AfCallRecord::Board {
+                    project_id: project.project_id.clone(),
+                });
+                guard
+                    .boards
+                    .get(&project.project_id)
+                    .cloned()
+                    .unwrap_or_else(|| Ok(BoardSnapshot::default()))
+            })
+        }
+
+        fn cost_since<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            since: Timestamp,
+        ) -> PortFuture<'a, Result<CostSnapshot, PortError>> {
+            Box::pin(async move {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(AfCallRecord::CostSince {
+                    project_id: project.project_id.clone(),
+                    since,
+                });
+                guard
+                    .costs
+                    .get(&project.project_id)
+                    .cloned()
+                    .unwrap_or_else(|| Ok(CostSnapshot::zero(since)))
+            })
+        }
+
+        fn start<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            req: StartRequest,
+        ) -> PortFuture<'a, Result<StartOutcome, PortError>> {
+            Box::pin(async move {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let request_id = req.request_id.clone();
+                guard.calls.push(AfCallRecord::Start {
+                    project_id: project.project_id.clone(),
+                    request: req,
+                });
+                if let Some(scripted) = guard.start_queue.pop_front() {
+                    if let Ok(StartOutcome::Accepted { ref run }) = scripted {
+                        guard.start_by_request_id.insert(request_id, run.clone());
+                    }
+                    return scripted;
+                }
+                if let Some(existing) = guard.start_by_request_id.get(&request_id).cloned() {
+                    return Ok(StartOutcome::Accepted { run: existing });
+                }
+                guard.next_run_seq = guard.next_run_seq.saturating_add(1);
+                let run = RunId::new(format!("fake-run-{}", guard.next_run_seq));
+                guard.start_by_request_id.insert(request_id, run.clone());
+                Ok(StartOutcome::Accepted { run })
+            })
+        }
+
+        fn publish<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            run: &'a RunId,
+        ) -> PortFuture<'a, Result<PublishOutcome, PortError>> {
+            Box::pin(async move {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(AfCallRecord::Publish {
+                    project_id: project.project_id.clone(),
+                    run: run.clone(),
+                });
+                guard
+                    .publish_outcomes
+                    .get(&run.0)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Err(PortError::NotFound(format!("publish for run {}", run.0)))
+                    })
+            })
+        }
+
+        fn abort<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            run: &'a RunId,
+            cause: AbortCause,
+        ) -> PortFuture<'a, Result<AbortOutcome, PortError>> {
+            Box::pin(async move {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(AfCallRecord::Abort {
+                    project_id: project.project_id.clone(),
+                    run: run.clone(),
+                    cause,
+                });
+                guard
+                    .abort_outcomes
+                    .get(&run.0)
+                    .cloned()
+                    .unwrap_or(Ok(AbortOutcome::Converged))
+            })
+        }
+
+        fn diff<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            base: &'a str,
+            head_sha: &'a str,
+        ) -> PortFuture<'a, Result<String, PortError>> {
+            Box::pin(async move {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(AfCallRecord::Diff {
+                    project_id: project.project_id.clone(),
+                    base: base.to_string(),
+                    head_sha: head_sha.to_string(),
+                });
+                guard
+                    .diffs
+                    .get(&(
+                        project.project_id.clone(),
+                        base.to_string(),
+                        head_sha.to_string(),
+                    ))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        Err(PortError::NotFound(format!(
+                            "diff {} {}...{}",
+                            project.project_id, base, head_sha
+                        )))
+                    })
+            })
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum InboxCall {
+        Raise(InboxNotice),
+        Resolve { project_id: String, item_id: String },
+    }
+
+    struct FakeInboxState {
+        open: BTreeMap<(String, String), InboxNotice>,
+        calls: Vec<InboxCall>,
+    }
+
+    pub struct FakeInbox {
+        state: Mutex<FakeInboxState>,
+    }
+
+    impl Default for FakeInbox {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl FakeInbox {
+        pub fn new() -> Self {
+            Self {
+                state: Mutex::new(FakeInboxState {
+                    open: BTreeMap::new(),
+                    calls: Vec::new(),
+                }),
+            }
+        }
+
+        pub fn calls(&self) -> Vec<InboxCall> {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.calls.clone()
+        }
+
+        pub fn open_notices(&self) -> Vec<InboxNotice> {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.open.values().cloned().collect()
+        }
+    }
+
+    impl InboxPort for FakeInbox {
+        fn raise<'a>(&'a self, notice: InboxNotice) -> PortFuture<'a, Result<(), PortError>> {
+            Box::pin(async move {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let key = (notice.project_id.clone(), notice.item_id.clone());
+                guard.calls.push(InboxCall::Raise(notice.clone()));
+                guard.open.insert(key, notice);
+                Ok(())
+            })
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            project_id: &'a str,
+            item_id: &'a str,
+        ) -> PortFuture<'a, Result<(), PortError>> {
+            Box::pin(async move {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(InboxCall::Resolve {
+                    project_id: project_id.to_string(),
+                    item_id: item_id.to_string(),
+                });
+                guard
+                    .open
+                    .remove(&(project_id.to_string(), item_id.to_string()));
+                Ok(())
+            })
+        }
+
+        fn open_kind<'a>(
+            &'a self,
+            project_id: &'a str,
+            item_id: &'a str,
+        ) -> PortFuture<'a, Result<Option<InboxKind>, PortError>> {
+            Box::pin(async move {
+                let guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                Ok(guard
+                    .open
+                    .get(&(project_id.to_string(), item_id.to_string()))
+                    .map(|notice| notice.kind.clone()))
+            })
+        }
     }
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub use fakes::{AfCallRecord, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall, InboxCall};
 
 #[cfg(test)]
 #[path = "ports_tests.rs"]

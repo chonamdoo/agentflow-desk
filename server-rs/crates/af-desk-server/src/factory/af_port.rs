@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -8,24 +7,26 @@ use af_factory_core::{
     AbortCause, PrRef, RunDesired, Timestamp, WaitingKind, is_transient_start_code,
 };
 use af_redact::redact_text_secrets_untruncated_json;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
 
 use crate::factory::ports::{
     AbortOutcome, AfPort, BoardPrEntry, BoardRequestEntry, BoardRunEntry, BoardSnapshot,
-    CostSnapshot, PortError, PortFuture, ProjectRef, PublishOutcome, RunId, StartOutcome,
+    CostSnapshot, DoneSha, PortError, PortFuture, ProjectRef, PublishOutcome, RunId, StartOutcome,
     StartRequest,
 };
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeError, AfInvokeOptions, AfInvokeResult, build_af_op_argv,
-    invoke_af_with_options,
+    desk_host_id_with_state_root, invoke_af_with_options, with_host_arg,
 };
 use crate::features::af_cli::delegation::parse_af_start_output;
-use crate::publish_credential::{PublishCredentialHandle, strip_publish_credential_env};
+use crate::publish_credential::{
+    PublishCredentialHandle, strip_publish_credential_env_with_isolation,
+};
 
 const DEFAULT_GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(30);
-const SUMMARY_ENRICH_TIMEOUT: Duration = Duration::from_secs(5);
+pub const COST_UNCONFIRMED_REASON: &str = "cost_field_unconfirmed_until_s8";
 
 #[derive(Clone)]
 pub struct AfInvokerPort {
@@ -65,14 +66,8 @@ impl AfInvokerPort {
         project: &ProjectRef,
         argv: &[String],
         kind: AfCallKind,
-        allow_publish_credential: bool,
         timeout_override: Option<Duration>,
     ) -> Result<AfInvokeResult, PortError> {
-        let publish_credential = if allow_publish_credential {
-            self.publish_credential.as_deref()
-        } else {
-            None
-        };
         invoke_af_with_options(AfInvokeOptions {
             home_dir: &self.home_dir,
             cwd: &project.repo_path,
@@ -82,7 +77,7 @@ impl AfInvokerPort {
             timeout_override: timeout_override.or(self.timeout_override),
             kill_grace_override: None,
             state_root_override: self.state_root_override.as_deref(),
-            publish_credential,
+            publish_credential: self.publish_credential.as_deref(),
         })
         .await
         .map_err(map_invoke_error)
@@ -129,7 +124,12 @@ fn validate_git_ref(value: &str, field: &str) -> Result<String, PortError> {
     Ok(clean)
 }
 
-fn summarize_error_output(stderr: &str, stdout: &str, fallback: &str) -> String {
+fn summarize_error_output(
+    stderr: &str,
+    stdout: &str,
+    fallback: &str,
+    cred: Option<&PublishCredentialHandle>,
+) -> String {
     let raw = if !stderr.trim().is_empty() {
         stderr.trim()
     } else if !stdout.trim().is_empty() {
@@ -137,7 +137,11 @@ fn summarize_error_output(stderr: &str, stdout: &str, fallback: &str) -> String 
     } else {
         fallback
     };
-    let redacted = redact_text_secrets_untruncated_json(raw);
+    let cred_redacted = match cred {
+        Some(handle) => handle.redact(raw),
+        None => raw.to_string(),
+    };
+    let redacted = redact_text_secrets_untruncated_json(&cred_redacted);
     redacted
         .lines()
         .next()
@@ -146,9 +150,9 @@ fn summarize_error_output(stderr: &str, stdout: &str, fallback: &str) -> String 
         .to_string()
 }
 
-fn last_json_object(stdout: &str) -> Option<Value> {
+fn last_json_object(text: &str) -> Option<Value> {
     let mut found: Option<Value> = None;
-    for line in stdout.lines() {
+    for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -162,7 +166,7 @@ fn last_json_object(stdout: &str) -> Option<Value> {
     if found.is_some() {
         return found;
     }
-    serde_json::from_str::<Value>(stdout.trim())
+    serde_json::from_str::<Value>(text.trim())
         .ok()
         .filter(Value::is_object)
 }
@@ -181,19 +185,63 @@ fn non_empty_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
     None
 }
 
-fn extract_refusal_code(stdout: &str, stderr: &str, exit_code: Option<i32>) -> String {
-    if let Some(obj) = last_json_object(stdout)
-        && let Some(raw) = non_empty_str(&obj, &["refused", "code", "error", "reason", "cause"])
-    {
-        let normalized = raw.strip_prefix("refused:").unwrap_or(raw).trim();
-        if !normalized.is_empty() {
-            return normalized.to_string();
+fn is_valid_refusal_code(candidate: &str) -> bool {
+    let mut bytes = candidate.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() {
+        return false;
+    }
+    if candidate == "start" {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+fn extract_refusal_code_from_json(text: &str) -> Option<String> {
+    let obj = last_json_object(text)?;
+    let raw = non_empty_str(&obj, &["refused", "code", "error"])?;
+    let normalized = raw.strip_prefix("refused:").unwrap_or(raw).trim();
+    (!normalized.is_empty()).then(|| normalized.to_string())
+}
+
+fn extract_refusal_code_from_stderr(stderr: &str) -> Option<String> {
+    let first_line = stderr.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let (had_af_prefix, rest) = match first_line.strip_prefix("af:") {
+        Some(after) => (true, after.trim()),
+        None => (false, first_line),
+    };
+    if let Some((head, _)) = rest.split_once(':') {
+        let candidate = head.trim();
+        let candidate = candidate
+            .strip_prefix("refused:")
+            .unwrap_or(candidate)
+            .trim();
+        if is_valid_refusal_code(candidate) {
+            return Some(candidate.to_string());
         }
+    }
+    if had_af_prefix && is_valid_refusal_code(rest) {
+        return Some(rest.to_string());
+    }
+    None
+}
+
+fn extract_refusal_code(stdout: &str, stderr: &str, exit_code: Option<i32>) -> String {
+    if let Some(code) = extract_refusal_code_from_json(stdout) {
+        return code;
+    }
+    if let Some(code) = extract_refusal_code_from_json(stderr) {
+        return code;
+    }
+    if let Some(code) = extract_refusal_code_from_stderr(stderr) {
+        return code;
     }
     if exit_code == Some(3) {
         return "busy".to_string();
     }
-    let summary = summarize_error_output(stderr, stdout, "refused");
+    let summary = summarize_error_output(stderr, stdout, "refused", None);
     if summary.is_empty() {
         "refused".to_string()
     } else {
@@ -222,46 +270,67 @@ pub fn classify_start_result(out: &AfInvokeResult) -> Result<StartOutcome, PortE
     }
     Err(PortError::CommandFailed {
         code: out.code,
-        message: summarize_error_output(&out.stderr, &out.stdout, "af start failed"),
+        message: summarize_error_output(&out.stderr, &out.stdout, "af start failed", None),
     })
 }
 
-fn parse_waiting_kind(run_obj: &Value) -> WaitingKind {
-    if let Some(kind) = run_obj
-        .pointer("/waiting/kind")
+fn require_non_empty_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<&'a str, PortError> {
+    obj.get(key)
         .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-    {
-        return match kind.as_str() {
-            "human" => WaitingKind::Human,
-            "provider_backoff" => WaitingKind::ProviderBackoff,
-            "ci" => WaitingKind::Ci,
-            "controller" => WaitingKind::Controller,
-            _ => WaitingKind::None,
-        };
-    }
-    if let Some(waiting_on) = non_empty_str(run_obj, &["waiting_on", "waitingOn"]) {
-        if waiting_on.eq_ignore_ascii_case("none") {
-            return WaitingKind::None;
-        }
-        return WaitingKind::Human;
-    }
-    WaitingKind::None
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| PortError::ParseError(format!("{ctx} missing non-empty '{key}'")))
 }
 
-fn parse_run_desired(run_obj: &Value) -> Result<(RunDesired, bool), PortError> {
-    let raw = non_empty_str(run_obj, &["desired"])
-        .unwrap_or("live")
-        .to_ascii_lowercase();
-    let card_state_failed = non_empty_str(run_obj, &["card_state", "cardState"])
-        .is_some_and(|s| s.eq_ignore_ascii_case("FAILED"));
-    match raw.as_str() {
-        "live" => Ok((RunDesired::Live, card_state_failed)),
-        "paused" => Ok((RunDesired::Paused, card_state_failed)),
-        "held" => Ok((RunDesired::Held, card_state_failed)),
-        "aborted" | "cancelled" | "canceled" => Ok((RunDesired::Aborted, card_state_failed)),
-        "done" => Ok((RunDesired::Done, false)),
-        "failed" => Ok((RunDesired::Aborted, true)),
+fn optional_nullable_str(
+    obj: &Map<String, Value>,
+    key: &str,
+    ctx: &str,
+) -> Result<Option<String>, PortError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Some(_) => Err(PortError::ParseError(format!(
+            "{ctx} field '{key}' must be a string or null"
+        ))),
+    }
+}
+
+fn parse_waiting_kind(run_obj: &Map<String, Value>) -> Result<WaitingKind, PortError> {
+    let waiting = run_obj
+        .get("waiting")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            PortError::ParseError("board run entry missing 'waiting' object".to_string())
+        })?;
+    let kind = require_non_empty_str(waiting, "kind", "board run waiting")?;
+    match kind {
+        "none" => Ok(WaitingKind::None),
+        "human" => Ok(WaitingKind::Human),
+        "provider_backoff" => Ok(WaitingKind::ProviderBackoff),
+        "ci" => Ok(WaitingKind::Ci),
+        "controller" => Ok(WaitingKind::Controller),
+        other => Err(PortError::ParseError(format!(
+            "unknown board waiting.kind '{other}'"
+        ))),
+    }
+}
+
+fn parse_run_desired(run_obj: &Map<String, Value>) -> Result<RunDesired, PortError> {
+    let raw = require_non_empty_str(run_obj, "desired", "board run")?;
+    match raw {
+        "live" => Ok(RunDesired::Live),
+        "paused" => Ok(RunDesired::Paused),
+        "held" => Ok(RunDesired::Held),
+        "aborted" => Ok(RunDesired::Aborted),
+        "done" => Ok(RunDesired::Done),
         other => Err(PortError::ParseError(format!(
             "unknown board desired state '{other}'"
         ))),
@@ -276,95 +345,105 @@ pub fn parse_board_snapshot(stdout: &str) -> Result<BoardSnapshot, PortError> {
             "af board JSON must be an object".to_string(),
         ));
     };
-    if let Some(schema) = obj.get("schema").and_then(Value::as_str)
-        && !schema.starts_with("af-board/")
-    {
+    let schema = require_non_empty_str(obj, "schema", "af board")?;
+    if schema != "af-board/1" {
         return Err(PortError::ParseError(format!(
             "unexpected af board schema '{schema}'"
         )));
     }
 
-    let mut runs = Vec::new();
-    if let Some(items) = obj.get("runs").and_then(Value::as_array) {
-        for item in items {
-            let run_id = non_empty_str(item, &["run", "run_id", "runId", "af_run_id", "afRunId"])
-                .ok_or_else(|| {
-                PortError::ParseError("board run entry missing run id".to_string())
+    let raw_runs = obj
+        .get("runs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| PortError::ParseError("af board missing 'runs' array".to_string()))?;
+    let mut runs = Vec::with_capacity(raw_runs.len());
+    for item in raw_runs {
+        let entry = item.as_object().ok_or_else(|| {
+            PortError::ParseError("board run entry must be an object".to_string())
+        })?;
+        let run_id = require_non_empty_str(entry, "run", "board run")?;
+        let desired = parse_run_desired(entry)?;
+        let waiting = parse_waiting_kind(entry)?;
+        let card_state = require_non_empty_str(entry, "card_state", "board run")?;
+        runs.push(BoardRunEntry {
+            run: RunId::new(run_id),
+            origin: optional_nullable_str(entry, "origin", "board run")?,
+            request_id: optional_nullable_str(entry, "request_id", "board run")?,
+            desired,
+            waiting,
+            card_state: card_state.to_string(),
+            done_sha: DoneSha::Unknown,
+        });
+    }
+
+    let raw_requests = obj
+        .get("requests")
+        .and_then(Value::as_array)
+        .ok_or_else(|| PortError::ParseError("af board missing 'requests' array".to_string()))?;
+    let mut requests = Vec::with_capacity(raw_requests.len());
+    for item in raw_requests {
+        let entry = item.as_object().ok_or_else(|| {
+            PortError::ParseError("board request entry must be an object".to_string())
+        })?;
+        let request_id = require_non_empty_str(entry, "request_id", "board request")?;
+        let state = require_non_empty_str(entry, "state", "board request")?;
+        if !matches!(state, "queued" | "cancelled") {
+            return Err(PortError::ParseError(format!(
+                "unknown board request state '{state}'"
+            )));
+        }
+        requests.push(BoardRequestEntry {
+            request_id: request_id.to_string(),
+            origin: optional_nullable_str(entry, "origin", "board request")?,
+            run: optional_nullable_str(entry, "run", "board request")?.map(RunId::new),
+            state: state.to_string(),
+            refused: optional_nullable_str(entry, "refused", "board request")?,
+        });
+    }
+
+    let raw_prs = obj
+        .get("prs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| PortError::ParseError("af board missing 'prs' array".to_string()))?;
+    let mut prs = Vec::with_capacity(raw_prs.len());
+    for item in raw_prs {
+        let entry = item
+            .as_object()
+            .ok_or_else(|| PortError::ParseError("board pr entry must be an object".to_string()))?;
+        let run_id = require_non_empty_str(entry, "run", "board pr")?;
+        let sha = require_non_empty_str(entry, "sha", "board pr")?;
+        let url = require_non_empty_str(entry, "url", "board pr")?;
+        let number = entry
+            .get("number")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                PortError::ParseError("board pr missing positive 'number'".to_string())
             })?;
-            let (desired, failed) = parse_run_desired(item)?;
-            let waiting = parse_waiting_kind(item);
-            let done_sha = item
-                .pointer("/summary/sha")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| non_empty_str(item, &["summarySha", "summary_sha", "done_sha", "sha"]))
-                .map(ToString::to_string);
-            runs.push(BoardRunEntry {
-                run: RunId::new(run_id),
-                origin: non_empty_str(item, &["origin"]).map(ToString::to_string),
-                request_id: non_empty_str(item, &["request_id", "requestId"])
-                    .map(ToString::to_string),
-                desired,
-                waiting,
-                card_state: non_empty_str(item, &["card_state", "cardState"])
-                    .map(ToString::to_string),
-                failed,
-                done_sha,
-                reason: non_empty_str(item, &["reason", "cause", "error"]).map(ToString::to_string),
-            });
-        }
+        let merged = entry
+            .get("merged")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                PortError::ParseError("board pr missing boolean 'merged'".to_string())
+            })?;
+        prs.push(BoardPrEntry {
+            run: RunId::new(run_id),
+            sha: sha.to_string(),
+            url: url.to_string(),
+            number,
+            merged,
+        });
     }
 
-    let mut requests = Vec::new();
-    if let Some(items) = obj.get("requests").and_then(Value::as_array) {
-        for item in items {
-            let Some(request_id) = non_empty_str(item, &["request_id", "requestId"]) else {
-                continue;
-            };
-            let state = non_empty_str(item, &["state"])
-                .unwrap_or("queued")
-                .to_ascii_lowercase();
-            let refused = non_empty_str(item, &["refused"])
-                .map(ToString::to_string)
-                .or_else(|| {
-                    non_empty_str(item, &["cause"])
-                        .and_then(|c| c.strip_prefix("refused:"))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                });
-            requests.push(BoardRequestEntry {
-                request_id: request_id.to_string(),
-                origin: non_empty_str(item, &["origin"]).map(ToString::to_string),
-                run: non_empty_str(item, &["run", "run_id", "runId"]).map(RunId::new),
-                state,
-                refused,
-            });
+    let on_hold = match obj.get("control") {
+        None => false,
+        Some(control) => {
+            let control_obj = control.as_object().ok_or_else(|| {
+                PortError::ParseError("af board 'control' field must be an object".to_string())
+            })?;
+            control_obj.get("hold").is_some_and(|hold| !hold.is_null())
         }
-    }
-
-    let mut prs = Vec::new();
-    if let Some(items) = obj.get("prs").and_then(Value::as_array) {
-        for item in items {
-            let Some(run_id) = non_empty_str(item, &["run", "run_id", "runId"]) else {
-                continue;
-            };
-            let Some(url) = non_empty_str(item, &["url", "pr_url", "prUrl"]) else {
-                continue;
-            };
-            prs.push(BoardPrEntry {
-                run: RunId::new(run_id),
-                sha: non_empty_str(item, &["sha", "head_sha", "headSha"]).map(ToString::to_string),
-                url: url.to_string(),
-                merged: item.get("merged").and_then(Value::as_bool).unwrap_or(false),
-            });
-        }
-    }
-
-    let on_hold = root
-        .pointer("/control/hold")
-        .is_some_and(|hold| !hold.is_null());
+    };
 
     Ok(BoardSnapshot {
         runs,
@@ -374,58 +453,37 @@ pub fn parse_board_snapshot(stdout: &str) -> Result<BoardSnapshot, PortError> {
     })
 }
 
-fn parse_summary_sha(stdout: &str) -> Option<String> {
-    let val: Value = serde_json::from_str(stdout.trim()).ok()?;
-    val.pointer("/summary/sha")
-        .or_else(|| val.get("sha"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-}
-
-fn parse_pr_number_from_url(url: &str) -> Option<u64> {
-    let trimmed = url.trim().trim_end_matches('/');
-    let (_, tail) = trimmed.rsplit_once("/pull/")?;
-    let digits = tail.split(['/', '?', '#']).next()?;
-    digits.parse::<u64>().ok().filter(|n| *n > 0)
-}
-
 pub fn parse_publish_outcome(stdout: &str) -> Result<PublishOutcome, PortError> {
-    let obj = last_json_object(stdout).ok_or_else(|| {
+    let val = last_json_object(stdout).ok_or_else(|| {
         PortError::ParseError("af publish stdout did not contain a JSON object".to_string())
     })?;
-    let nested = obj.get("pr").filter(|v| v.is_object()).unwrap_or(&obj);
-    let url = non_empty_str(nested, &["url", "pr_url", "prUrl"])
-        .or_else(|| non_empty_str(&obj, &["url", "pr_url", "prUrl"]))
-        .ok_or_else(|| PortError::ParseError("af publish JSON missing url".to_string()))?
-        .to_string();
-    let number = nested
+    let obj = val
+        .as_object()
+        .ok_or_else(|| PortError::ParseError("af publish JSON must be an object".to_string()))?;
+    let url = require_non_empty_str(obj, "url", "af publish")?.to_string();
+    let number = obj
         .get("number")
-        .or_else(|| obj.get("number"))
-        .or_else(|| obj.get("pr_number"))
-        .or_else(|| obj.get("prNumber"))
         .and_then(Value::as_u64)
         .filter(|n| *n > 0)
-        .or_else(|| parse_pr_number_from_url(&url))
-        .ok_or_else(|| PortError::ParseError("af publish JSON missing PR number".to_string()))?;
-    let head_sha = non_empty_str(nested, &["head_sha", "headSha", "sha"])
-        .or_else(|| non_empty_str(&obj, &["head_sha", "headSha", "sha"]))
-        .ok_or_else(|| PortError::ParseError("af publish JSON missing head_sha".to_string()))?
-        .to_string();
-    let already = obj
-        .get("already")
-        .or_else(|| obj.get("already_opened"))
-        .or_else(|| obj.get("alreadyOpened"))
-        .or_else(|| obj.get("existing"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .ok_or_else(|| {
+            PortError::ParseError("af publish JSON missing positive 'number'".to_string())
+        })?;
+    let head_sha = require_non_empty_str(obj, "sha", "af publish")?.to_string();
+    let already_opened = match obj.get("already_opened") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(PortError::ParseError(
+                "af publish 'already_opened' must be a boolean".to_string(),
+            ));
+        }
+    };
     let pr = PrRef {
         number,
         url,
         head_sha,
     };
-    if already {
+    if already_opened {
         Ok(PublishOutcome::AlreadyOpened { pr })
     } else {
         Ok(PublishOutcome::Opened { pr })
@@ -438,7 +496,7 @@ pub fn classify_abort_result(out: &AfInvokeResult) -> Result<AbortOutcome, PortE
     }
     if out.code == Some(0) {
         if let Some(obj) = last_json_object(&out.stdout)
-            && non_empty_str(&obj, &["already"]).is_some_and(|v| v.eq_ignore_ascii_case("done"))
+            && non_empty_str(&obj, &["already"]).is_some_and(|v| v == "done")
         {
             return Ok(AbortOutcome::AlreadyDone);
         }
@@ -449,68 +507,37 @@ pub fn classify_abort_result(out: &AfInvokeResult) -> Result<AbortOutcome, PortE
     }
     Err(PortError::CommandFailed {
         code: out.code,
-        message: summarize_error_output(&out.stderr, &out.stdout, "af abort failed"),
+        message: summarize_error_output(&out.stderr, &out.stdout, "af abort failed", None),
     })
-}
-
-fn extract_non_negative_usd(val: &Value) -> Option<f64> {
-    val.as_f64().filter(|n| n.is_finite() && *n >= 0.0)
 }
 
 pub fn parse_cost_snapshot(stdout: &str, since: Timestamp) -> Result<CostSnapshot, PortError> {
     let root: Value = serde_json::from_str(stdout.trim())
         .map_err(|err| PortError::ParseError(format!("invalid af cost JSON: {err}")))?;
-    if !root.is_object() {
+    let obj = root
+        .as_object()
+        .ok_or_else(|| PortError::ParseError("af cost JSON must be an object".to_string()))?;
+    let format = require_non_empty_str(obj, "format", "af cost")?;
+    if format != "af-cost/1" {
+        return Err(PortError::ParseError(format!(
+            "unexpected af cost format '{format}'"
+        )));
+    }
+    let summary = obj
+        .get("summary")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            PortError::ParseError("af cost JSON missing 'summary' object".to_string())
+        })?;
+    if let Some(usd_val) = summary.get("usd")
+        && !usd_val.is_null()
+        && !usd_val.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0)
+    {
         return Err(PortError::ParseError(
-            "af cost JSON must be an object".to_string(),
+            "af cost summary.usd must be a non-negative finite number or null".to_string(),
         ));
     }
-    let total_usd = [
-        "/total_usd",
-        "/totalUsd",
-        "/cost_usd",
-        "/costUsd",
-        "/totals/cost_usd",
-        "/totals/total_usd",
-        "/totals/usd",
-    ]
-    .iter()
-    .find_map(|ptr| root.pointer(ptr).and_then(extract_non_negative_usd))
-    .ok_or_else(|| {
-        PortError::ParseError("af cost JSON missing valid non-negative USD total".to_string())
-    })?;
-
-    let mut by_run_usd = BTreeMap::new();
-    if let Some(map) = root
-        .get("by_run_usd")
-        .or_else(|| root.get("by_run"))
-        .and_then(Value::as_object)
-    {
-        for (run_id, amount) in map {
-            if let Some(usd) = extract_non_negative_usd(amount) {
-                by_run_usd.insert(run_id.clone(), usd);
-            }
-        }
-    }
-    if let Some(runs) = root.get("runs").and_then(Value::as_array) {
-        for entry in runs {
-            let Some(run_id) = non_empty_str(entry, &["run", "run_id", "runId"]) else {
-                continue;
-            };
-            let usd = ["cost_usd", "total_usd", "usd", "costUsd", "totalUsd"]
-                .iter()
-                .find_map(|key| entry.get(*key).and_then(extract_non_negative_usd));
-            if let Some(amount) = usd {
-                by_run_usd.insert(run_id.to_string(), amount);
-            }
-        }
-    }
-
-    Ok(CostSnapshot {
-        since,
-        total_usd,
-        by_run_usd,
-    })
+    Ok(CostSnapshot::unknown(since, COST_UNCONFIRMED_REASON))
 }
 
 impl AfPort for AfInvokerPort {
@@ -520,9 +547,7 @@ impl AfPort for AfInvokerPort {
     ) -> PortFuture<'a, Result<BoardSnapshot, PortError>> {
         Box::pin(async move {
             let argv = vec!["status".to_string(), "--board".to_string()];
-            let out = self
-                .invoke(project, &argv, AfCallKind::Read, false, None)
-                .await?;
+            let out = self.invoke(project, &argv, AfCallKind::Read, None).await?;
             if out.timed_out {
                 return Err(PortError::TimedOut(
                     "af status --board timed out".to_string(),
@@ -535,35 +560,11 @@ impl AfPort for AfInvokerPort {
                         &out.stderr,
                         &out.stdout,
                         "af status --board failed",
+                        self.publish_credential.as_deref(),
                     ),
                 });
             }
-            let mut snapshot = parse_board_snapshot(&out.stdout)?;
-            for entry in &mut snapshot.runs {
-                if entry.desired == RunDesired::Done && entry.done_sha.is_none() {
-                    let summary_argv = vec![
-                        "status".to_string(),
-                        "--run".to_string(),
-                        entry.run.0.clone(),
-                        "--summary".to_string(),
-                    ];
-                    if let Ok(sum_out) = self
-                        .invoke(
-                            project,
-                            &summary_argv,
-                            AfCallKind::Read,
-                            false,
-                            Some(SUMMARY_ENRICH_TIMEOUT),
-                        )
-                        .await
-                        && !sum_out.timed_out
-                        && sum_out.code == Some(0)
-                    {
-                        entry.done_sha = parse_summary_sha(&sum_out.stdout);
-                    }
-                }
-            }
-            Ok(snapshot)
+            parse_board_snapshot(&out.stdout)
         })
     }
 
@@ -579,18 +580,21 @@ impl AfPort for AfInvokerPort {
             let argv = vec![
                 "cost".to_string(),
                 "--since".to_string(),
-                since_dt.to_rfc3339(),
+                since_dt.to_rfc3339_opts(SecondsFormat::Secs, true),
             ];
-            let out = self
-                .invoke(project, &argv, AfCallKind::Read, false, None)
-                .await?;
+            let out = self.invoke(project, &argv, AfCallKind::Read, None).await?;
             if out.timed_out {
                 return Err(PortError::TimedOut("af cost timed out".to_string()));
             }
             if out.code != Some(0) {
                 return Err(PortError::CommandFailed {
                     code: out.code,
-                    message: summarize_error_output(&out.stderr, &out.stdout, "af cost failed"),
+                    message: summarize_error_output(
+                        &out.stderr,
+                        &out.stdout,
+                        "af cost failed",
+                        self.publish_credential.as_deref(),
+                    ),
                 });
             }
             parse_cost_snapshot(&out.stdout, since)
@@ -639,9 +643,22 @@ impl AfPort for AfInvokerPort {
                     PortError::InvalidInput("unsupported af operation 'start'".to_string())
                 })?;
 
-            let out = self
-                .invoke(project, &argv, AfCallKind::Write, false, None)
-                .await?;
+            let Some(host_id) = desk_host_id_with_state_root(
+                &self.home_dir,
+                &project.repo_path,
+                self.state_root_override.as_deref(),
+                self.publish_credential.as_deref(),
+            )
+            .await
+            else {
+                return Err(PortError::AfUnavailable {
+                    code: "host_id_unavailable".to_string(),
+                    message: "failed to resolve host id via `af host id`".to_string(),
+                });
+            };
+            let argv = with_host_arg(argv, &host_id);
+
+            let out = self.invoke(project, &argv, AfCallKind::Write, None).await?;
             classify_start_result(&out)
         })
     }
@@ -660,16 +677,19 @@ impl AfPort for AfInvokerPort {
                     PortError::InvalidInput("unsupported af operation 'publish'".to_string())
                 })?;
 
-            let out = self
-                .invoke(project, &argv, AfCallKind::Write, true, None)
-                .await?;
+            let out = self.invoke(project, &argv, AfCallKind::Write, None).await?;
             if out.timed_out {
                 return Err(PortError::TimedOut("af publish timed out".to_string()));
             }
             if out.code != Some(0) {
                 return Err(PortError::CommandFailed {
                     code: out.code,
-                    message: summarize_error_output(&out.stderr, &out.stdout, "af publish failed"),
+                    message: summarize_error_output(
+                        &out.stderr,
+                        &out.stdout,
+                        "af publish failed",
+                        self.publish_credential.as_deref(),
+                    ),
                 });
             }
             parse_publish_outcome(&out.stdout)
@@ -695,9 +715,7 @@ impl AfPort for AfInvokerPort {
                 "--cause".to_string(),
                 cause_str.to_string(),
             ];
-            let out = self
-                .invoke(project, &argv, AfCallKind::Write, false, None)
-                .await?;
+            let out = self.invoke(project, &argv, AfCallKind::Write, None).await?;
             classify_abort_result(&out)
         })
     }
@@ -713,7 +731,10 @@ impl AfPort for AfInvokerPort {
             let clean_head = validate_git_ref(head_sha, "head_sha")?;
             let range = format!("{clean_base}...{clean_head}");
             let mut cmd = Command::new("git");
-            strip_publish_credential_env(&mut cmd);
+            strip_publish_credential_env_with_isolation(
+                &mut cmd,
+                self.publish_credential.is_some(),
+            );
             cmd.arg("-C")
                 .arg(&project.repo_path)
                 .args(["diff", "--patch", "--no-color", &range])
@@ -743,7 +764,12 @@ impl AfPort for AfInvokerPort {
             if !output.status.success() {
                 return Err(PortError::CommandFailed {
                     code: output.status.code(),
-                    message: summarize_error_output(&stderr, &stdout, "git diff failed"),
+                    message: summarize_error_output(
+                        &stderr,
+                        &stdout,
+                        "git diff failed",
+                        self.publish_credential.as_deref(),
+                    ),
                 });
             }
             Ok(stdout)

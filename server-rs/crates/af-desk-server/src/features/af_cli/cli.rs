@@ -1669,11 +1669,20 @@ pub async fn desk_host_id(
     cwd: &Path,
     publish_credential: Option<&PublishCredentialHandle>,
 ) -> Option<String> {
-    let (af_bin_env, state_root_env) = read_effective_af_env(home_dir, None).ok()?;
+    desk_host_id_with_state_root(home_dir, cwd, None, publish_credential).await
+}
+
+pub async fn desk_host_id_with_state_root(
+    home_dir: &Path,
+    cwd: &Path,
+    state_root_override: Option<&Path>,
+    publish_credential: Option<&PublishCredentialHandle>,
+) -> Option<String> {
+    let (af_bin_env, state_root_env) = read_effective_af_env(home_dir, state_root_override).ok()?;
     let launch = resolve_af_launch(
         home_dir,
         cwd,
-        None,
+        state_root_override,
         af_bin_env.as_deref(),
         state_root_env.as_deref(),
         publish_credential.is_some(),
@@ -1697,7 +1706,7 @@ pub async fn desk_host_id(
             human: false,
             timeout_override: None,
             kill_grace_override: None,
-            state_root_override: None,
+            state_root_override,
             publish_credential,
         },
         launch,

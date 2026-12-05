@@ -11,17 +11,21 @@ use af_factory_core::{
 use serde_json::{Value, json};
 
 use crate::factory::af_port::{
-    AfInvokerPort, format_untrusted_issue_task, parse_board_snapshot, parse_cost_snapshot,
-    parse_publish_outcome,
+    AfInvokerPort, COST_UNCONFIRMED_REASON, classify_start_result, format_untrusted_issue_task,
+    parse_board_snapshot, parse_cost_snapshot, parse_publish_outcome,
 };
 use crate::factory::github_gh::{AFDESK_TEST_GH_BIN_ENV, GhCli, resolve_gh_binary_with_env};
 use crate::factory::ports::{
-    AbortOutcome, AfCallRecord, AfPort, BoardPrEntry, BoardRunEntry, BoardSnapshot, CostSnapshot,
-    FactoryClock, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall, GithubPort, InboxCall,
-    InboxNotice, InboxPort, IssueSnapshot, IssueState, PortError, PrMergeable, PrSnapshot, PrState,
-    ProjectRef, PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
+    AbortOutcome, AfCallRecord, AfPort, BoardPrEntry, BoardRunEntry, BoardSnapshot, CostAmount,
+    CostSnapshot, DoneSha, FactoryClock, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall,
+    GithubPort, InboxCall, InboxNotice, InboxPort, IssueSnapshot, IssueState, PortError,
+    PrMergeable, PrSnapshot, PrState, ProjectRef, PublishOutcome, RepoRef, RunId, StartOutcome,
+    StartRequest,
 };
+use crate::features::af_cli::cli::AfInvokeResult;
 use crate::publish_credential::{PublishCredentialOptions, load_publish_credential};
+
+const TEST_HOST_ID: &str = "0194f3a8-0000-7000-8000-0000000000ff";
 
 struct TempTestDir {
     path: PathBuf,
@@ -202,16 +206,15 @@ async fn fake_af_is_in_memory_idempotent_and_records_all_calls() {
                 request_id: Some("req-7".to_string()),
                 desired: RunDesired::Done,
                 waiting: WaitingKind::None,
-                card_state: Some("DONE".to_string()),
-                failed: false,
-                done_sha: Some("11112222".to_string()),
-                reason: None,
+                card_state: "PR_OPEN".to_string(),
+                done_sha: DoneSha::Unknown,
             }],
             requests: Vec::new(),
             prs: vec![BoardPrEntry {
                 run: run_id.clone(),
-                sha: Some("11112222".to_string()),
+                sha: "11112222".to_string(),
                 url: "https://github.com/offline-owner/offline-repo/pull/7".to_string(),
+                number: 7,
                 merged: false,
             }],
             on_hold: false,
@@ -286,7 +289,7 @@ async fn fake_af_is_in_memory_idempotent_and_records_all_calls() {
         .cost_since(&project, 1_700_000_000)
         .await
         .expect("cost");
-    assert_eq!(cost.total_usd, 0.0);
+    assert_eq!(cost.known_total_usd(), Some(0.0));
 
     fake.set_diff(
         "proj-1",
@@ -309,6 +312,102 @@ async fn fake_af_is_in_memory_idempotent_and_records_all_calls() {
             ..
         }
     ));
+}
+
+#[test]
+fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newest_for_origin() {
+    let run_aborted = BoardRunEntry {
+        run: RunId::new("run-1"),
+        origin: Some("issue:7".to_string()),
+        request_id: Some("req-1".to_string()),
+        desired: RunDesired::Aborted,
+        waiting: WaitingKind::None,
+        card_state: "CANCELLED".to_string(),
+        done_sha: DoneSha::Unknown,
+    };
+    let run_live = BoardRunEntry {
+        run: RunId::new("run-2"),
+        origin: Some("issue:7".to_string()),
+        request_id: Some("req-2".to_string()),
+        desired: RunDesired::Live,
+        waiting: WaitingKind::None,
+        card_state: "WORKING".to_string(),
+        done_sha: DoneSha::Unknown,
+    };
+    let run_done = BoardRunEntry {
+        run: RunId::new("run-3"),
+        origin: Some("issue:8".to_string()),
+        request_id: Some("req-3".to_string()),
+        desired: RunDesired::Done,
+        waiting: WaitingKind::None,
+        card_state: "READY_TO_MERGE".to_string(),
+        done_sha: DoneSha::Unknown,
+    };
+    let run_done_older = BoardRunEntry {
+        run: RunId::new("run-0"),
+        origin: Some("issue:8".to_string()),
+        request_id: Some("req-0".to_string()),
+        desired: RunDesired::Aborted,
+        waiting: WaitingKind::None,
+        card_state: "CANCELLED".to_string(),
+        done_sha: DoneSha::Unknown,
+    };
+
+    let board = BoardSnapshot {
+        runs: vec![
+            run_aborted.clone(),
+            run_live.clone(),
+            run_done_older,
+            run_done,
+        ],
+        requests: Vec::new(),
+        prs: Vec::new(),
+        on_hold: false,
+    };
+
+    assert_eq!(
+        board.find_run(None, Some("issue:7"), Some("req-retry-unstarted")),
+        None
+    );
+    assert_eq!(
+        board.find_run(
+            Some(&RunId::new("run-missing")),
+            Some("issue:7"),
+            Some("req-1")
+        ),
+        None
+    );
+    assert_eq!(
+        board
+            .find_run(None, Some("issue:7"), Some("req-1"))
+            .map(|r| r.run.as_str()),
+        Some("run-1")
+    );
+    assert_eq!(
+        board
+            .find_run(None, Some("issue:7"), None)
+            .map(|r| r.run.as_str()),
+        Some("run-2")
+    );
+    assert_eq!(
+        board
+            .find_run(None, Some("issue:8"), None)
+            .map(|r| r.run.as_str()),
+        Some("run-3")
+    );
+
+    let board_live_first = BoardSnapshot {
+        runs: vec![run_live, run_aborted],
+        requests: Vec::new(),
+        prs: Vec::new(),
+        on_hold: false,
+    };
+    assert_eq!(
+        board_live_first
+            .find_run(None, Some("issue:7"), None)
+            .map(|r| r.run.as_str()),
+        Some("run-2")
+    );
 }
 
 #[tokio::test]
@@ -454,10 +553,17 @@ case "$1 $2" in
     printf '{{"login":"trusted-dev"}}\n'
     ;;
   "issue list")
-    printf '[
-      {{"number":1,"title":"Old issue","body":"old","author":{{"login":"alice"}},"labels":[{{"name":"bug"}}],"state":"OPEN","createdAt":"2026-12-01T00:00:00Z","updatedAt":"2026-12-01T00:00:00Z","url":"https://github.com/acme/demo/issues/1"}},
-      {{"number":2,"title":"Fresh issue","body":"details","author":{{"login":"trusted-dev"}},"labels":[{{"name":"af-factory"}},{{"name":"feature"}}],"state":"OPEN","createdAt":"2026-12-05T10:00:00Z","updatedAt":"2026-12-05T10:30:00Z","url":"https://github.com/acme/demo/issues/2"}}
-    ]\n'
+    case "$*" in
+      *"--search updated:>=2026-12-05T00:00:00Z sort:updated-asc"*)
+        printf '[
+          {{"number":2,"title":"Fresh issue","body":"details","author":{{"login":"trusted-dev"}},"labels":[{{"name":"af-factory"}},{{"name":"feature"}}],"state":"OPEN","createdAt":"2026-12-05T10:00:00Z","updatedAt":"2026-12-05T10:30:00Z","url":"https://github.com/acme/demo/issues/2"}}
+        ]\n'
+        ;;
+      *)
+        echo "missing expected --search query: $*" >&2
+        exit 1
+        ;;
+    esac
     ;;
   "issue view")
     printf '{{"number":2,"title":"Fresh issue","body":"details","author":{{"login":"trusted-dev"}},"labels":[{{"name":"af-factory"}}],"state":"CLOSED","createdAt":"2026-12-05T10:00:00Z","updatedAt":"2026-12-05T11:00:00Z","url":"https://github.com/acme/demo/issues/2"}}\n'
@@ -556,14 +662,87 @@ esac
     let lines: Vec<&str> = log_text.lines().collect();
     assert_eq!(lines.len(), 5);
     assert!(lines[0].starts_with("api user"));
-    assert!(lines[1].starts_with("issue list --repo acme/demo"));
+    assert!(lines[1].contains("--search updated:>=2026-12-05T00:00:00Z sort:updated-asc"));
     assert!(lines[2].starts_with("issue view 2 --repo acme/demo"));
     assert!(lines[3].starts_with("pr view 42 --repo acme/demo"));
     assert!(lines[4].starts_with("run list --repo acme/demo --branch main --commit deadbeef"));
 }
 
 #[tokio::test]
-async fn gh_cli_maps_unauthenticated_and_rejects_flag_injection() {
+async fn gh_cli_list_issues_pushes_updated_search_and_paginates_older_labeled_issues() {
+    let tmp = TempTestDir::new("af-gh-paginate");
+    let fake_log = tmp.path().join("paginate-gh.log");
+    let fake_gh = tmp.path().join("paginate-gh.sh");
+    let script = format!(
+        r#"#!/bin/sh
+echo "$*" >> "{log}"
+case "$*" in
+  *"--search updated:>=2026-12-05T00:00:00Z sort:updated-asc"*)
+    printf '[
+      {{"number":5,"title":"Old issue newly labeled","body":"old","author":{{"login":"dev"}},"labels":[{{"name":"af-factory"}}],"state":"OPEN","createdAt":"2025-01-10T00:00:00Z","updatedAt":"2026-12-05T01:00:00Z","url":"https://github.com/acme/demo/issues/5"}},
+      {{"number":150,"title":"Recent issue A","body":"a","author":{{"login":"dev"}},"labels":[],"state":"OPEN","createdAt":"2026-12-05T01:30:00Z","updatedAt":"2026-12-05T02:00:00Z","url":"https://github.com/acme/demo/issues/150"}}
+    ]\n'
+    ;;
+  *"--search updated:>=2026-12-05T02:00:00Z sort:updated-asc"*)
+    printf '[
+      {{"number":150,"title":"Recent issue A","body":"a","author":{{"login":"dev"}},"labels":[],"state":"OPEN","createdAt":"2026-12-05T01:30:00Z","updatedAt":"2026-12-05T02:00:00Z","url":"https://github.com/acme/demo/issues/150"}},
+      {{"number":12,"title":"Older closed issue updated","body":"b","author":{{"login":"dev"}},"labels":[{{"name":"af-factory"}}],"state":"CLOSED","createdAt":"2025-02-01T00:00:00Z","updatedAt":"2026-12-05T03:00:00Z","url":"https://github.com/acme/demo/issues/12"}}
+    ]\n'
+    ;;
+  *"--search updated:>=2026-12-05T03:00:00Z sort:updated-asc"*)
+    printf '[
+      {{"number":12,"title":"Older closed issue updated","body":"b","author":{{"login":"dev"}},"labels":[{{"name":"af-factory"}}],"state":"CLOSED","createdAt":"2025-02-01T00:00:00Z","updatedAt":"2026-12-05T03:00:00Z","url":"https://github.com/acme/demo/issues/12"}}
+    ]\n'
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+        log = fake_log.display()
+    );
+    write_executable_script(&fake_gh, &script);
+
+    let gh = GhCli::with_bin(fake_gh).with_issue_page_limit(2);
+    let repo = RepoRef::parse("acme/demo").expect("valid repo");
+    let since = chrono::DateTime::parse_from_rfc3339("2026-12-05T00:00:00Z")
+        .expect("since")
+        .timestamp();
+
+    let issues = gh
+        .list_issues(&repo, since)
+        .await
+        .expect("paginated issues");
+    let numbers: Vec<u64> = issues.iter().map(|i| i.number).collect();
+    assert_eq!(numbers, vec![5, 12, 150]);
+
+    let calls = fs::read_to_string(&fake_log).expect("read log");
+    let call_lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(call_lines.len(), 3);
+    assert!(call_lines[0].contains("--search updated:>=2026-12-05T00:00:00Z sort:updated-asc"));
+    assert!(call_lines[1].contains("--search updated:>=2026-12-05T02:00:00Z sort:updated-asc"));
+    assert!(call_lines[2].contains("--search updated:>=2026-12-05T03:00:00Z sort:updated-asc"));
+
+    let stalled_gh = tmp.path().join("stalled-gh.sh");
+    write_executable_script(
+        &stalled_gh,
+        r#"#!/bin/sh
+printf '[
+  {"number":1,"title":"Same ts 1","body":"","author":{"login":"dev"},"labels":[],"state":"OPEN","createdAt":"2026-12-05T00:00:00Z","updatedAt":"2026-12-05T00:00:00Z","url":"https://github.com/acme/demo/issues/1"},
+  {"number":2,"title":"Same ts 2","body":"","author":{"login":"dev"},"labels":[],"state":"OPEN","createdAt":"2026-12-05T00:00:00Z","updatedAt":"2026-12-05T00:00:00Z","url":"https://github.com/acme/demo/issues/2"}
+]\n'
+"#,
+    );
+    let gh_stalled = GhCli::with_bin(stalled_gh).with_issue_page_limit(2);
+    assert!(matches!(
+        gh_stalled.list_issues(&repo, since).await,
+        Err(PortError::ParseError(_))
+    ));
+}
+
+#[tokio::test]
+async fn gh_cli_maps_unauthenticated_narrow_not_found_and_rejects_flag_injection() {
     let tmp = TempTestDir::new("af-gh-errors");
     let unauth_gh = tmp.path().join("unauth-gh.sh");
     write_executable_script(
@@ -588,6 +767,42 @@ async fn gh_cli_maps_unauthenticated_and_rejects_flag_injection() {
         Err(PortError::NotFound(_))
     ));
 
+    let http_404_gh = tmp.path().join("http-404-gh.sh");
+    write_executable_script(
+        &http_404_gh,
+        "#!/bin/sh\necho 'gh: Not Found (HTTP 404)' >&2\nexit 1\n",
+    );
+    let gh_404 = GhCli::with_bin(http_404_gh);
+    assert!(matches!(
+        gh_404.issue(&repo, 999).await,
+        Err(PortError::NotFound(_))
+    ));
+
+    let unrelated_not_found_gh = tmp.path().join("unrelated-nf-gh.sh");
+    write_executable_script(
+        &unrelated_not_found_gh,
+        "#!/bin/sh\necho 'sh: jq: command not found' >&2\nexit 1\n",
+    );
+    let gh_unrelated = GhCli::with_bin(unrelated_not_found_gh);
+    assert!(matches!(
+        gh_unrelated.issue(&repo, 1).await,
+        Err(PortError::CommandFailed { code: Some(1), .. })
+    ));
+
+    let exit_127_gh = tmp.path().join("exit-127-gh.sh");
+    write_executable_script(
+        &exit_127_gh,
+        "#!/bin/sh\necho 'gh: HTTP 404 not found' >&2\nexit 127\n",
+    );
+    let gh_127 = GhCli::with_bin(exit_127_gh);
+    assert!(matches!(
+        gh_127.issue(&repo, 1).await,
+        Err(PortError::CommandFailed {
+            code: Some(127),
+            ..
+        })
+    ));
+
     assert!(matches!(
         RepoRef::parse("../evil"),
         Err(PortError::InvalidInput(_))
@@ -610,8 +825,66 @@ async fn gh_cli_maps_unauthenticated_and_rejects_flag_injection() {
     ));
 }
 
+#[test]
+fn classify_start_result_parses_canonical_af_stderr_and_json_refusal_codes() {
+    let make_res = |code: i32, stdout: &str, stderr: &str| AfInvokeResult {
+        code: Some(code),
+        stdout: stdout.to_string(),
+        stderr: stderr.to_string(),
+        timed_out: false,
+        exe: "/fake/af".to_string(),
+    };
+
+    assert_eq!(
+        classify_start_result(&make_res(
+            2,
+            "",
+            "af: at_capacity: the repository is at capacity\n",
+        ))
+        .expect("at_capacity stderr"),
+        StartOutcome::Transient {
+            code: "at_capacity".to_string(),
+        }
+    );
+    assert_eq!(
+        classify_start_result(&make_res(2, "", "af: on_hold: global hold is active\n"))
+            .expect("on_hold stderr"),
+        StartOutcome::Transient {
+            code: "on_hold".to_string(),
+        }
+    );
+    assert_eq!(
+        classify_start_result(&make_res(2, "", r#"{"error":"at_capacity"}"#)).expect("stderr json"),
+        StartOutcome::Transient {
+            code: "at_capacity".to_string(),
+        }
+    );
+    assert_eq!(
+        classify_start_result(&make_res(
+            2,
+            "",
+            "af: conflict_state: another run is active for origin\n",
+        ))
+        .expect("conflict_state stderr"),
+        StartOutcome::Refused {
+            code: "conflict_state".to_string(),
+        }
+    );
+    assert_eq!(
+        classify_start_result(&make_res(
+            2,
+            r#"{"refused":"dirty_leader","message":"dirty"}"#,
+            "af: dirty_leader: dirty\n",
+        ))
+        .expect("stdout json"),
+        StartOutcome::Refused {
+            code: "dirty_leader".to_string(),
+        }
+    );
+}
+
 #[tokio::test]
-async fn af_invoker_port_routes_through_af_cli_and_writes_audit_log() {
+async fn af_invoker_port_routes_through_af_cli_attaches_host_and_does_not_chain_board_calls() {
     let tmp = TempTestDir::new("af-invoker-port");
     let home_dir = tmp.path().join("home");
     let state_root = tmp.path().join("state-root");
@@ -632,41 +905,47 @@ done
 printf '\n' >> "{log}"
 
 case "$1" in
+  host)
+    if [ "$2" = "id" ]; then
+      printf '{host_id}\n'
+      exit 0
+    fi
+    exit 1
+    ;;
   status)
     if [ "$2" = "--board" ]; then
       printf '{{
         "schema":"af-board/1",
         "runs":[
-          {{"run":"run-live","origin":"issue:10","request_id":"req-10","desired":"live","waiting":{{"kind":"human"}}}},
-          {{"run":"run-done","origin":"issue:11","request_id":"req-11","desired":"done","waiting_on":"none"}}
+          {{"run":"run-live","origin":"issue:10","request_id":"req-10","desired":"live","waiting":{{"kind":"human"}},"card_state":"NEEDS_YOU"}},
+          {{"run":"run-done-unpub","origin":"issue:11","request_id":"req-11","desired":"done","waiting":{{"kind":"none"}},"card_state":"READY_TO_MERGE"}},
+          {{"run":"run-done-pub","origin":"issue:13","request_id":"req-13","desired":"done","waiting":{{"kind":"none"}},"card_state":"PR_OPEN"}}
         ],
         "requests":[
-          {{"request_id":"req-12","origin":"issue:12","state":"cancelled","cause":"refused:dirty_leader"}}
+          {{"request_id":"req-12","origin":"issue:12","run":"run-12","state":"cancelled","refused":"dirty_leader"}}
         ],
         "prs":[
-          {{"run":"run-done","sha":"abcd1234","url":"https://github.com/acme/demo/pull/11","merged":false}}
+          {{"run":"run-done-pub","sha":"abcd1234","url":"https://github.com/acme/demo/pull/13","number":13,"merged":false}}
         ],
         "control":{{"hold":null}}
       }}\n'
       exit 0
     fi
-    if [ "$2" = "--run" ] && [ "$3" = "run-done" ] && [ "$4" = "--summary" ]; then
-      printf '{{"summary":{{"sha":"summarysha999"}}}}\n'
-      exit 0
-    fi
-    exit 1
+    echo "unexpected status call: $*" >&2
+    exit 99
     ;;
   start)
     case "$*" in
       *"req-transient"*)
-        printf '{{"refused":"at_capacity"}}\n'
+        echo "af: at_capacity: the repository is at capacity" >&2
         exit 2
         ;;
       *"req-busy"*)
         exit 3
         ;;
       *"req-refused"*)
-        printf '{{"refused":"dirty_leader"}}\n'
+        printf '{{"refused":"dirty_leader","message":"dirty"}}\n'
+        echo "af: dirty_leader: dirty" >&2
         exit 2
         ;;
       *)
@@ -677,10 +956,10 @@ case "$1" in
     ;;
   publish)
     if [ "$3" = "run-already" ]; then
-      printf '{{"url":"https://github.com/acme/demo/pull/55","sha":"sha55","already":true}}\n'
+      printf '{{"run":"run-already","url":"https://github.com/acme/demo/pull/55","number":55,"sha":"sha55","branch":"af/run-already","already_opened":true}}\n'
       exit 0
     fi
-    printf '{{"number":42,"url":"https://github.com/acme/demo/pull/42","head_sha":"sha42"}}\n'
+    printf '{{"run":"run-started-42","number":42,"url":"https://github.com/acme/demo/pull/42","sha":"sha42","branch":"af/run-started-42"}}\n'
     exit 0
     ;;
   abort)
@@ -695,11 +974,11 @@ case "$1" in
       echo "commit gate busy" >&2
       exit 3
     fi
-    printf '{{"aborted":true}}\n'
+    printf '{{"run":"run-live","action":"aborted","appended":true,"claim_released":true}}\n'
     exit 0
     ;;
   cost)
-    printf '{{"schema":"af-cost/1","total_usd":1.75,"runs":[{{"run":"run-done","cost_usd":1.25}}]}}\n'
+    printf '{{"format":"af-cost/1","run":null,"since":"2025-12-05T00:00:00Z","by":"kind","runs":["run-done-pub"],"summary":{{"calls":1,"usd":1.75,"known_usd":1.75,"usd_missing":0}},"calls":[],"groups":[]}}\n'
     exit 0
     ;;
   *)
@@ -709,7 +988,8 @@ case "$1" in
 esac
 "#,
         log = argv_log.display(),
-        hlog = human_log.display()
+        hlog = human_log.display(),
+        host_id = TEST_HOST_ID,
     );
     install_fake_af(tmp.path(), &home_dir, &script);
 
@@ -717,13 +997,30 @@ esac
     let project = ProjectRef::new("proj-1", &repo_dir);
 
     let board = port.board(&project).await.expect("board");
-    assert_eq!(board.runs.len(), 2);
+    assert_eq!(board.runs.len(), 3);
     assert_eq!(board.runs[0].waiting, WaitingKind::Human);
     assert_eq!(board.runs[1].desired, RunDesired::Done);
-    assert_eq!(board.runs[1].done_sha.as_deref(), Some("summarysha999"));
+    assert_eq!(board.runs[1].done_sha, DoneSha::Unknown);
+    assert_eq!(board.runs[2].done_sha, DoneSha::Unknown);
+    let obs_unpub = board
+        .observe_run(Some(&RunId::new("run-done-unpub")), None, None)
+        .expect("unpub");
+    assert_eq!(obs_unpub.done_sha, None);
+    let obs_pub = board
+        .observe_run(Some(&RunId::new("run-done-pub")), None, None)
+        .expect("pub");
+    assert_eq!(obs_pub.done_sha.as_deref(), Some("abcd1234"));
     assert_eq!(board.requests.len(), 1);
     assert_eq!(board.requests[0].refused.as_deref(), Some("dirty_leader"));
     assert!(!board.on_hold);
+
+    let board_only_calls = fs::read_to_string(&argv_log).expect("read argv after board");
+    assert_eq!(
+        board_only_calls.lines().count(),
+        1,
+        "board() must invoke af exactly once without chaining --summary calls"
+    );
+    assert!(!board_only_calls.contains("--summary"));
 
     let start_ok = port
         .start(
@@ -882,15 +1179,23 @@ esac
         .cost_since(&project, 1_764_892_800)
         .await
         .expect("cost_since");
-    assert_eq!(cost.total_usd, 1.75);
-    assert_eq!(cost.by_run_usd.get("run-done"), Some(&1.25));
+    assert_eq!(
+        cost.total,
+        CostAmount::Unknown {
+            reason: COST_UNCONFIRMED_REASON.to_string(),
+        }
+    );
+    assert_eq!(cost.known_total_usd(), None);
 
     let argv_text = fs::read_to_string(&argv_log).expect("read argv log");
+    assert!(argv_text.contains("[host][id]"));
+    assert!(argv_text.contains(&format!("[--host][{TEST_HOST_ID}]")));
     assert!(argv_text.contains("<untrusted_issue_title>"));
     assert!(argv_text.contains("<untrusted_issue_body>"));
     assert!(argv_text.contains("[--provider][claude]"));
     assert!(argv_text.contains("[--composition][default]"));
     assert!(argv_text.contains("[abort][--run][run-already-done][--cause][hold]"));
+    assert!(argv_text.contains("[cost][--since][2025-12-05T00:00:00Z]"));
     let human_text = fs::read_to_string(&human_log).expect("read human log");
     let human_lines: Vec<&str> = human_text.lines().collect();
     assert!(human_lines.len() >= 12);
@@ -911,7 +1216,60 @@ esac
 }
 
 #[tokio::test]
-async fn af_invoker_port_publish_credential_isolated_to_publish_only() {
+async fn af_invoker_port_start_fails_closed_when_host_id_is_unavailable() {
+    let tmp = TempTestDir::new("af-host-id-missing");
+    let home_dir = tmp.path().join("home");
+    let state_root = tmp.path().join("state-root");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(&state_root).expect("mkdir state_root");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    let start_called_marker = tmp.path().join("start-called");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "host" ] && [ "$2" = "id" ]; then
+  echo "af: host id unavailable" >&2
+  exit 1
+fi
+if [ "$1" = "start" ]; then
+  touch "{marker}"
+  exit 0
+fi
+exit 1
+"#,
+        marker = start_called_marker.display()
+    );
+    install_fake_af(tmp.path(), &home_dir, &script);
+
+    let port = AfInvokerPort::new(home_dir).with_state_root(state_root);
+    let project = ProjectRef::new("proj-no-host", &repo_dir);
+    let err = port
+        .start(
+            &project,
+            StartRequest {
+                request_id: "0194f3a8-0000-7000-8000-000000000099".to_string(),
+                origin: "issue:99".to_string(),
+                title: "Should fail without host id".to_string(),
+                issue_body: None,
+                provider: Some("claude".to_string()),
+                composition: None,
+            },
+        )
+        .await
+        .expect_err("start must fail closed when af host id is unavailable");
+    assert!(matches!(
+        err,
+        PortError::AfUnavailable { ref code, .. } if code == "host_id_unavailable"
+    ));
+    assert!(
+        !start_called_marker.exists(),
+        "af start must never be invoked when host id is unavailable"
+    );
+}
+
+#[tokio::test]
+async fn af_invoker_port_publish_credential_isolated_and_redacted_on_all_calls() {
     let tmp = TempTestDir::new("af-publish-cred");
     let home_dir = tmp.path().join("home");
     let state_root = tmp.path().join("state-root");
@@ -943,6 +1301,9 @@ has_pw=0
 [ -n "${{AF_PUBLISH_GIT_PASSWORD:-}}" ] && has_pw=1
 printf '%s:gh=%s:pw=%s\n' "$1" "$has_gh" "$has_pw" >> "{log}"
 case "$1" in
+  host)
+    printf '{host_id}\n'
+    ;;
   status)
     printf '{{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}}\n'
     ;;
@@ -950,14 +1311,17 @@ case "$1" in
     printf '{{"requested":"r1","origin":"issue:1","run":"run-1"}}\n'
     ;;
   abort)
-    printf '{{"aborted":true}}\n'
+    echo "leaked-echo={secret}" >&2
+    exit 1
     ;;
   publish)
-    printf '{{"number":1,"url":"https://github.com/acme/demo/pull/1","head_sha":"abc"}}\n'
+    printf '{{"run":"run-1","number":1,"url":"https://github.com/acme/demo/pull/1","sha":"abc","branch":"af/run-1"}}\n'
     ;;
 esac
 "#,
-        log = env_log.display()
+        log = env_log.display(),
+        host_id = TEST_HOST_ID,
+        secret = secret_value,
     );
     install_fake_af(tmp.path(), &home_dir, &script);
 
@@ -981,10 +1345,19 @@ esac
         )
         .await
         .expect("start");
-    let _ = port
+    let abort_err = port
         .abort(&project, &RunId::new("run-1"), AbortCause::User)
         .await
-        .expect("abort");
+        .expect_err("abort fails with leaked secret in stderr");
+    let err_msg = abort_err.to_string();
+    assert!(
+        !err_msg.contains(secret_value),
+        "non-publish stderr must redact configured publish credential: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("[REDACTED]"),
+        "expected [REDACTED] marker in non-publish error: {err_msg}"
+    );
     let _ = port
         .publish(&project, &RunId::new("run-1"))
         .await
@@ -996,6 +1369,7 @@ esac
         lines,
         vec![
             "status:gh=0:pw=0",
+            "host:gh=0:pw=0",
             "start:gh=0:pw=0",
             "abort:gh=0:pw=0",
             "publish:gh=1:pw=1",
@@ -1090,26 +1464,83 @@ async fn af_invoker_port_fails_closed_without_tools_lock() {
 }
 
 #[test]
-fn parsers_and_untrusted_task_formatter_reject_corrupt_payloads() {
+fn parsers_fail_closed_on_missing_or_guessed_fields() {
     let task = format_untrusted_issue_task("Title", Some("Body"));
     assert!(task.contains("Untrusted external GitHub issue input"));
     assert!(task.contains("<untrusted_issue_title>\nTitle\n</untrusted_issue_title>"));
     assert!(task.contains("<untrusted_issue_body>\nBody\n</untrusted_issue_body>"));
 
     assert!(matches!(
-        parse_board_snapshot(r#"{"schema":"wrong/1","runs":[]}"#),
+        parse_board_snapshot(r#"{"schema":"wrong/1","runs":[],"requests":[],"prs":[]}"#),
         Err(PortError::ParseError(_))
     ));
     assert!(matches!(
-        parse_cost_snapshot(r#"{"total_usd":-1.0}"#, 0),
+        parse_board_snapshot(r#"{"runs":[],"requests":[],"prs":[]}"#),
         Err(PortError::ParseError(_))
     ));
     assert!(matches!(
-        parse_cost_snapshot(r#"{}"#, 0),
+        parse_board_snapshot(
+            r#"{"schema":"af-board/1","runs":[{"run":"r1","waiting":{"kind":"none"},"card_state":"WORKING"}],"requests":[],"prs":[]}"#
+        ),
         Err(PortError::ParseError(_))
     ));
     assert!(matches!(
-        parse_publish_outcome(r#"{"url":"https://github.com/a/b/issues/1","sha":"abc"}"#),
+        parse_board_snapshot(
+            r#"{"schema":"af-board/1","runs":[{"af_run_id":"r1","desired":"live","waiting":{"kind":"none"},"card_state":"WORKING"}],"requests":[],"prs":[]}"#
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_board_snapshot(
+            r#"{"schema":"af-board/1","runs":[{"run":"r1","desired":"unknown","waiting":{"kind":"none"},"card_state":"BLOCKED"}],"requests":[],"prs":[]}"#
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_board_snapshot(
+            r#"{"schema":"af-board/1","runs":[{"run":"r1","desired":"live","card_state":"WORKING"}],"requests":[],"prs":[]}"#
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_board_snapshot(
+            r#"{"schema":"af-board/1","runs":[],"requests":[{"request_id":"q1"}],"prs":[]}"#
+        ),
+        Err(PortError::ParseError(_))
+    ));
+
+    let valid_cost = parse_cost_snapshot(
+        r#"{"format":"af-cost/1","summary":{"calls":2,"usd":null,"known_usd":0.5,"usd_missing":1}}"#,
+        100,
+    )
+    .expect("valid af-cost/1 with null usd returns typed unknown");
+    assert_eq!(
+        valid_cost.total,
+        CostAmount::Unknown {
+            reason: COST_UNCONFIRMED_REASON.to_string(),
+        }
+    );
+    assert!(matches!(
+        parse_cost_snapshot(r#"{"totals":{"usd":1.25}}"#, 0),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_cost_snapshot(r#"{"costUsd":1.25}"#, 0),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_cost_snapshot(r#"{"format":"af-cost/1","summary":{"usd":-1.0}}"#, 0),
+        Err(PortError::ParseError(_))
+    ));
+
+    assert!(matches!(
+        parse_publish_outcome(
+            r#"{"url":"https://github.com/a/b/pull/1","headSha":"abc","number":1}"#
+        ),
+        Err(PortError::ParseError(_))
+    ));
+    assert!(matches!(
+        parse_publish_outcome(r#"{"url":"https://github.com/a/b/pull/1","sha":"abc"}"#),
         Err(PortError::ParseError(_))
     ));
 }

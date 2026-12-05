@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -5,7 +6,7 @@ use std::time::Duration;
 
 use af_factory_core::{CiCheckConclusion, CiCheckRun, CiSnapshot, Timestamp};
 use af_redact::redact_text_secrets_untruncated_json;
-use chrono::DateTime;
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
 use tokio::process::Command;
 
@@ -18,6 +19,8 @@ use crate::publish_credential::strip_publish_credential_env;
 pub const AFDESK_TEST_GH_BIN_ENV: &str = "AFDESK_TEST_GH_BIN";
 
 const DEFAULT_GH_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_ISSUE_PAGE_LIMIT: usize = 100;
+const MAX_ISSUE_PAGES: usize = 100;
 const ISSUE_JSON_FIELDS: &str = "number,title,body,author,labels,state,createdAt,updatedAt,url";
 const PR_JSON_FIELDS: &str = "number,url,state,headRefOid,mergeable,statusCheckRollup";
 const RUN_JSON_FIELDS: &str = "name,status,conclusion,headSha";
@@ -29,6 +32,7 @@ pub struct GhCli {
     path_env_override: Option<Option<String>>,
     system_dirs: Vec<PathBuf>,
     timeout: Duration,
+    issue_page_limit: usize,
 }
 
 impl Default for GhCli {
@@ -48,6 +52,7 @@ impl GhCli {
                 PathBuf::from("/usr/local/bin"),
             ],
             timeout: DEFAULT_GH_TIMEOUT,
+            issue_page_limit: DEFAULT_ISSUE_PAGE_LIMIT,
         }
     }
 
@@ -58,6 +63,7 @@ impl GhCli {
             path_env_override: None,
             system_dirs: Vec::new(),
             timeout: DEFAULT_GH_TIMEOUT,
+            issue_page_limit: DEFAULT_ISSUE_PAGE_LIMIT,
         }
     }
 
@@ -72,11 +78,18 @@ impl GhCli {
             path_env_override: Some(path_env),
             system_dirs,
             timeout: DEFAULT_GH_TIMEOUT,
+            issue_page_limit: DEFAULT_ISSUE_PAGE_LIMIT,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_issue_page_limit(mut self, limit: usize) -> Self {
+        self.issue_page_limit = limit.max(1);
         self
     }
 
@@ -141,7 +154,7 @@ impl GhCli {
             if is_gh_unauthenticated(code, &stderr, &stdout) {
                 return Err(PortError::GhUnauthenticated(detail));
             }
-            if is_gh_not_found(&stderr, &stdout) {
+            if is_gh_not_found(code, &stderr, &stdout) {
                 return Err(PortError::NotFound(detail));
             }
             return Err(PortError::CommandFailed {
@@ -255,17 +268,26 @@ fn is_gh_unauthenticated(code: Option<i32>, stderr: &str, stdout: &str) -> bool 
     .any(|needle| combined.contains(needle))
 }
 
-fn is_gh_not_found(stderr: &str, stdout: &str) -> bool {
+fn is_gh_not_found(code: Option<i32>, stderr: &str, stdout: &str) -> bool {
+    if code != Some(1) {
+        return false;
+    }
     let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
     [
-        "not found",
         "could not resolve to an issue",
         "could not resolve to a pullrequest",
+        "could not resolve to a repository",
         "no pull requests found",
         "http 404",
     ]
     .iter()
     .any(|needle| combined.contains(needle))
+}
+
+fn format_gh_search_timestamp(ts: Timestamp) -> Result<String, PortError> {
+    let dt = DateTime::<Utc>::from_timestamp(ts, 0)
+        .ok_or_else(|| PortError::InvalidInput(format!("invalid issue since timestamp: {ts}")))?;
+    Ok(dt.to_rfc3339_opts(SecondsFormat::Secs, true))
 }
 
 fn validate_safe_cli_value(value: &str, field: &str) -> Result<String, PortError> {
@@ -552,31 +574,71 @@ impl GithubPort for GhCli {
     ) -> PortFuture<'a, Result<Vec<IssueSnapshot>, PortError>> {
         Box::pin(async move {
             repo.validate()?;
-            let args = vec![
-                "issue".to_string(),
-                "list".to_string(),
-                "--repo".to_string(),
-                repo.slug(),
-                "--state".to_string(),
-                "all".to_string(),
-                "--limit".to_string(),
-                "100".to_string(),
-                "--json".to_string(),
-                ISSUE_JSON_FIELDS.to_string(),
-            ];
-            let stdout = self.run_gh(&args).await?;
-            let items: Vec<Value> = serde_json::from_str(stdout.trim()).map_err(|err| {
-                PortError::ParseError(format!("invalid gh issue list JSON: {err}"))
-            })?;
-            let mut out = Vec::with_capacity(items.len());
-            for item in &items {
-                let parsed = parse_issue_snapshot(item)?;
-                if parsed.updated_at >= since || parsed.created_at >= since {
-                    out.push(parsed);
+            let page_limit = self.issue_page_limit.max(1);
+            let mut cursor = since;
+            let mut by_number: BTreeMap<u64, IssueSnapshot> = BTreeMap::new();
+
+            for page in 0..MAX_ISSUE_PAGES {
+                let cursor_rfc3339 = format_gh_search_timestamp(cursor)?;
+                let search_query = format!("updated:>={cursor_rfc3339} sort:updated-asc");
+                let args = vec![
+                    "issue".to_string(),
+                    "list".to_string(),
+                    "--repo".to_string(),
+                    repo.slug(),
+                    "--state".to_string(),
+                    "all".to_string(),
+                    "--search".to_string(),
+                    search_query,
+                    "--limit".to_string(),
+                    page_limit.to_string(),
+                    "--json".to_string(),
+                    ISSUE_JSON_FIELDS.to_string(),
+                ];
+                let stdout = self.run_gh(&args).await?;
+                let items: Vec<Value> = serde_json::from_str(stdout.trim()).map_err(|err| {
+                    PortError::ParseError(format!("invalid gh issue list JSON: {err}"))
+                })?;
+
+                let mut max_updated: Option<Timestamp> = None;
+                for item in &items {
+                    let parsed = parse_issue_snapshot(item)?;
+                    max_updated = Some(
+                        max_updated.map_or(parsed.updated_at, |cur| cur.max(parsed.updated_at)),
+                    );
+                    by_number.insert(parsed.number, parsed);
                 }
+
+                if items.len() < page_limit {
+                    let out: Vec<IssueSnapshot> = by_number
+                        .into_values()
+                        .filter(|issue| issue.updated_at >= since || issue.created_at >= since)
+                        .collect();
+                    return Ok(out);
+                }
+
+                if page + 1 >= MAX_ISSUE_PAGES {
+                    return Err(PortError::ParseError(
+                        "gh issue list pagination exceeded maximum page budget".to_string(),
+                    ));
+                }
+
+                let Some(next_cursor) = max_updated else {
+                    return Err(PortError::ParseError(
+                        "gh issue list returned full page without timestamps".to_string(),
+                    ));
+                };
+                if next_cursor <= cursor {
+                    return Err(PortError::ParseError(format!(
+                        "gh issue list pagination stalled at updatedAt {cursor_rfc3339}"
+                    )));
+                }
+                cursor = next_cursor;
             }
-            out.sort_by_key(|issue| issue.number);
-            Ok(out)
+
+            Err(PortError::ParseError(
+                "gh issue list pagination did not terminate".to_string(),
+            ))
         })
     }
 
