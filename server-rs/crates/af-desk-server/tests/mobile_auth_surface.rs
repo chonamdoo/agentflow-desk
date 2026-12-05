@@ -137,12 +137,21 @@ struct PairedDevice {
 }
 
 async fn pair_device(port: u16, device_id: &str, public_key: Option<&str>) -> PairedDevice {
+    pair_device_with_scope(port, device_id, public_key, "mobile:standard").await
+}
+
+async fn pair_device_with_scope(
+    port: u16,
+    device_id: &str,
+    public_key: Option<&str>,
+    scope: &str,
+) -> PairedDevice {
     let (st, issued) = send_http(
         port,
         "POST",
         "/api/network/mobile-pair",
         Some(TEST_TOKEN),
-        Some(&json!({ "allowLoopback": true })),
+        Some(&json!({ "allowLoopback": true, "scope": scope })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "issue pair code failed: {issued}");
@@ -459,6 +468,148 @@ async fn t7_mobile_session_registers_key_only_on_its_own_record() {
     )
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{unknown}");
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn f1_mobile_session_cannot_revoke_another_device() {
+    let server = TestServer::start("f1-other").await;
+    let port = server.port();
+    let phone_a = pair_device(port, "dev-phone-a", None).await;
+    let phone_b = pair_device(port, "dev-phone-b", None).await;
+    let other = format!("/api/mobile/devices/{}", phone_b.session_id);
+
+    let (st, refused) = send_http(port, "DELETE", &other, Some(&phone_a.token), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "cross-device revoke: {refused}");
+    assert_eq!(refused["error"]["code"], "forbidden");
+
+    let (st, refused) = send_with_authorization(
+        port,
+        "DELETE",
+        &other,
+        Some(obs_text_bearer(&phone_a.token)),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "obs-text bearer: {refused}");
+
+    let (st, _) = send_http(port, "GET", "/api/snapshot", Some(&phone_b.token), None).await;
+    assert_eq!(st, StatusCode::OK, "phone b session must survive");
+
+    let (st, own) = send_http(
+        port,
+        "DELETE",
+        &format!("/api/mobile/devices/{}", phone_a.session_id),
+        Some(&phone_a.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "own revoke by id: {own}");
+    assert_eq!(own["revoked"], true);
+
+    let (st, by_owner) = send_http(port, "DELETE", &other, Some(TEST_TOKEN), None).await;
+    assert_eq!(st, StatusCode::OK, "owner revoke: {by_owner}");
+    assert_eq!(by_owner["revoked"], true);
+    let (st, _) = send_http(port, "GET", "/api/snapshot", Some(&phone_b.token), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "phone b revoked by owner");
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn f1_current_alias_revokes_only_the_callers_session() {
+    let server = TestServer::start("f1-current").await;
+    let port = server.port();
+    let phone_a = pair_device(port, "dev-phone-a", None).await;
+    let phone_b = pair_device(port, "dev-phone-b", None).await;
+
+    let (st, owner_current) = send_http(
+        port,
+        "DELETE",
+        "/api/mobile/devices/current",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "owner current: {owner_current}"
+    );
+    assert_eq!(owner_current["error"]["code"], "device_id_required");
+
+    let (st, revoked) = send_http(
+        port,
+        "DELETE",
+        "/api/mobile/devices/current",
+        Some(&phone_a.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "current revoke: {revoked}");
+    assert_eq!(revoked["revoked"], true);
+    assert_eq!(revoked["id"], phone_a.session_id.as_str());
+
+    let (st, _) = send_http(port, "GET", "/api/snapshot", Some(&phone_a.token), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "phone a must be signed out");
+    let (st, _) = send_http(port, "GET", "/api/snapshot", Some(&phone_b.token), None).await;
+    assert_eq!(st, StatusCode::OK, "phone b session must survive");
+
+    let (st, list) = send_http(port, "GET", "/api/mobile/devices", Some(TEST_TOKEN), None).await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let ids: Vec<&str> = list["devices"]
+        .as_array()
+        .expect("devices array")
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec![phone_b.session_id.as_str()]);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn f1_readonly_session_disconnects_itself_but_nothing_else() {
+    let server = TestServer::start("f1-readonly").await;
+    let port = server.port();
+    let viewer = pair_device_with_scope(port, "dev-viewer", None, "mobile:readonly").await;
+    let phone_b = pair_device(port, "dev-phone-b", None).await;
+
+    let (st, refused) = send_http(
+        port,
+        "POST",
+        "/api/mobile/push-token",
+        Some(&viewer.token),
+        Some(&json!({ "platform": "apns", "token": "t" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "readonly write: {refused}");
+
+    for path in [
+        format!("/api/mobile/devices/{}", phone_b.session_id),
+        format!("/api/network/devices/{}", phone_b.session_id),
+        "/api/network/devices".to_string(),
+    ] {
+        let (st, refused) = send_http(port, "DELETE", &path, Some(&viewer.token), None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {refused}");
+    }
+    let (st, _) = send_http(port, "GET", "/api/snapshot", Some(&phone_b.token), None).await;
+    assert_eq!(st, StatusCode::OK, "phone b session must survive");
+
+    let (st, revoked) = send_http(
+        port,
+        "DELETE",
+        "/api/mobile/devices/current",
+        Some(&viewer.token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "readonly current revoke: {revoked}");
+    assert_eq!(revoked["revoked"], true);
+    assert_eq!(revoked["id"], viewer.session_id.as_str());
+    let (st, _) = send_http(port, "GET", "/api/snapshot", Some(&viewer.token), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "viewer must be signed out");
 
     server.stop().await;
 }
