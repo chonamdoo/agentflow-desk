@@ -1,8 +1,10 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use af_desk_db::CreateQaRequestOutcome;
 use af_desk_db::write::{QaArtifactInput, new_uuid, sha256_lower_hex, write_json_atomic};
@@ -12,6 +14,8 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 use url::{Host, Url};
 
 use crate::artifact_security::{
@@ -33,6 +37,23 @@ pub const MAX_QA_TOTAL_ARTIFACTS_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const QA_ARTIFACT_MAX_FILE_ENV: &str = "AFDESK_QA_ARTIFACT_MAX_FILE_BYTES";
 const QA_ARTIFACT_MAX_JOB_ENV: &str = "AFDESK_QA_ARTIFACT_MAX_JOB_BYTES";
 const QA_ARTIFACT_MAX_TOTAL_ENV: &str = "AFDESK_QA_ARTIFACT_MAX_TOTAL_BYTES";
+
+pub const MAX_REMOTE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_REMOTE_IMAGE_URL_LEN: usize = 2_048;
+const MAX_REMOTE_IMAGE_REDIRECTS: usize = 3;
+const MAX_REMOTE_IMAGE_HEADER_BYTES: usize = 16 * 1024;
+const REMOTE_IMAGE_TIMEOUT_SECS: u64 = 15;
+const REMOTE_IMAGE_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+    "image/bmp",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+    "image/svg+xml",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QaNodeCaller {
@@ -637,6 +658,14 @@ pub async fn handle(
             }
             Err(err) => db_error_response(err, &b1),
         });
+    }
+    if path == "/remote-image" && *method == Method::POST {
+        return Some(handle_remote_image_grant(ctx));
+    }
+    if let Some(id) = path.strip_prefix("/remote-image/")
+        && *method == Method::GET
+    {
+        return Some(handle_remote_image_fetch(id, ctx).await);
     }
     None
 }
@@ -2007,4 +2036,331 @@ pub fn validate_ssrf_remote_image_url(raw: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+struct RemoteImageFailure {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl RemoteImageFailure {
+    fn blocked(message: String) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "ssrf_blocked",
+            message,
+        }
+    }
+
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            code: "fetch_failed",
+            message: message.into(),
+        }
+    }
+
+    fn too_large() -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: "too_large",
+            message: "The image is too large".to_string(),
+        }
+    }
+}
+
+struct RemoteImageResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl RemoteImageResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+fn handle_remote_image_grant(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let body = match parse_json_body(ctx.body, ctx) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let Some(url_str) = body
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty() && u.len() <= MAX_REMOTE_IMAGE_URL_LEN)
+    else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "url must be an http or https URL of at most 2048 characters",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    if let Err(msg) = validate_ssrf_remote_image_url(url_str) {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "ssrf_blocked",
+            &msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let (id, expires_at) = ctx.state.issue_remote_image_grant(url_str.to_string());
+    json_response_opts(
+        StatusCode::OK,
+        &json!({ "id": id, "expiresAt": expires_at }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+async fn handle_remote_image_fetch(id: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let Some(url_str) = ctx.state.take_remote_image_grant(id) else {
+        return json_error_opts(
+            StatusCode::NOT_FOUND,
+            "image_not_found",
+            "This image link has expired; load the image again",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    match fetch_remote_image(&url_str, ctx).await {
+        Ok((content_type, bytes)) => {
+            let response = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, content_type)
+                .header(CONTENT_LENGTH, bytes.len())
+                .header(CONTENT_DISPOSITION, "inline")
+                .header(CACHE_CONTROL, "private, max-age=3600")
+                .header(http::header::REFERRER_POLICY, "no-referrer")
+                .body(Full::new(Bytes::from(bytes)))
+                .expect("remote image headers are valid");
+            with_sandboxed_artifact_headers(response)
+        }
+        Err(failure) => json_error_opts(
+            failure.status,
+            failure.code,
+            &failure.message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+    }
+}
+
+async fn fetch_remote_image(
+    url: &str,
+    ctx: &Batch2Context<'_>,
+) -> Result<(String, Vec<u8>), RemoteImageFailure> {
+    let mut target = url.to_string();
+    let mut redirects = 0usize;
+    loop {
+        let checked = target.clone();
+        tokio::task::spawn_blocking(move || validate_ssrf_remote_image_url(&checked))
+            .await
+            .map_err(|_| RemoteImageFailure::failed("The image check did not finish"))?
+            .map_err(RemoteImageFailure::blocked)?;
+        let parsed = Url::parse(&target).map_err(|_| RemoteImageFailure::failed("Invalid URL"))?;
+        let connect_addr = remote_image_connect_addr(&parsed, ctx).await?;
+        let response = run_remote_image_request(&parsed, connect_addr).await?;
+        if (300..400).contains(&response.status)
+            && let Some(location) = response.header("location")
+        {
+            if redirects >= MAX_REMOTE_IMAGE_REDIRECTS {
+                return Err(RemoteImageFailure::failed(
+                    "The image redirected too many times",
+                ));
+            }
+            redirects += 1;
+            target = parsed
+                .join(location)
+                .map_err(|_| RemoteImageFailure::failed("The image redirected to an invalid URL"))?
+                .to_string();
+            continue;
+        }
+        return read_remote_image(response);
+    }
+}
+
+async fn remote_image_connect_addr(
+    parsed: &Url,
+    ctx: &Batch2Context<'_>,
+) -> Result<SocketAddr, RemoteImageFailure> {
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| RemoteImageFailure::blocked("URL missing host".to_string()))?;
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| RemoteImageFailure::blocked("URL missing port".to_string()))?;
+    if let Some(addr) = ctx
+        .state
+        .remote_image_connect_override(&format!("{host}:{port}"))
+    {
+        return Ok(addr);
+    }
+    let candidates: Vec<SocketAddr> = match parsed.host() {
+        Some(Host::Ipv4(v4)) => vec![SocketAddr::new(IpAddr::V4(v4), port)],
+        Some(Host::Ipv6(v6)) => vec![SocketAddr::new(IpAddr::V6(v6), port)],
+        _ => tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| RemoteImageFailure::failed(format!("Couldn't resolve {host}")))?
+        .map_err(|_| RemoteImageFailure::failed(format!("Couldn't resolve {host}")))?
+        .collect(),
+    };
+    if candidates.iter().any(|sa| is_forbidden_ip(sa.ip())) {
+        return Err(RemoteImageFailure::blocked(format!(
+            "{host} is not on the public internet"
+        )));
+    }
+    candidates
+        .into_iter()
+        .next()
+        .ok_or_else(|| RemoteImageFailure::failed(format!("Couldn't resolve {host}")))
+}
+
+async fn run_remote_image_request(
+    parsed: &Url,
+    connect_addr: SocketAddr,
+) -> Result<RemoteImageResponse, RemoteImageFailure> {
+    let host = parsed.host_str().unwrap_or_default();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let connect_ip = match connect_addr.ip() {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    let mut cmd = Command::new("curl");
+    cmd.env_clear();
+    if let Some(path_env) = std::env::var_os("PATH") {
+        cmd.env("PATH", path_env);
+    }
+    cmd.arg("-q")
+        .arg("--noproxy")
+        .arg("*")
+        .arg("--proto")
+        .arg("=http,https")
+        .arg("--proto-redir")
+        .arg("=none")
+        .arg("--max-redirs")
+        .arg("0")
+        .arg("--request")
+        .arg("GET")
+        .arg("--max-time")
+        .arg(REMOTE_IMAGE_TIMEOUT_SECS.to_string())
+        .arg("--max-filesize")
+        .arg(MAX_REMOTE_IMAGE_BYTES.to_string())
+        .arg("--connect-to")
+        .arg(format!(
+            "{host}:{port}:{connect_ip}:{}",
+            connect_addr.port()
+        ))
+        .arg("-sS")
+        .arg("--dump-header")
+        .arg("-")
+        .arg("-H")
+        .arg("Accept: image/*")
+        .arg("-H")
+        .arg("User-Agent: AgentFlow-Desk/1.0")
+        .arg("--")
+        .arg(parsed.as_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| RemoteImageFailure::failed("The image download could not start"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| RemoteImageFailure::failed("The image download could not start"))?;
+    let limit = MAX_REMOTE_IMAGE_HEADER_BYTES + MAX_REMOTE_IMAGE_BYTES + 1;
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(
+        Duration::from_secs(REMOTE_IMAGE_TIMEOUT_SECS + 5),
+        stdout.take(limit as u64).read_to_end(&mut buf),
+    )
+    .await;
+    if buf.len() >= limit {
+        let _ = child.kill().await;
+        return Err(RemoteImageFailure::too_large());
+    }
+    if !matches!(read, Ok(Ok(_))) {
+        let _ = child.kill().await;
+        return Err(RemoteImageFailure::failed("The image timed out"));
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|_| RemoteImageFailure::failed("The image download was cut off"))?;
+    match status.code() {
+        Some(0) => {}
+        Some(63) => return Err(RemoteImageFailure::too_large()),
+        Some(28) => return Err(RemoteImageFailure::failed("The image timed out")),
+        _ => return Err(RemoteImageFailure::failed(format!("Couldn't reach {host}"))),
+    }
+    parse_remote_image_response(buf)
+}
+
+fn parse_remote_image_response(buf: Vec<u8>) -> Result<RemoteImageResponse, RemoteImageFailure> {
+    let header_end = buf
+        .windows(4)
+        .take(MAX_REMOTE_IMAGE_HEADER_BYTES)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| RemoteImageFailure::failed("The image's server sent no headers"))?;
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| RemoteImageFailure::failed("The image's server sent no status"))?;
+    let headers = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    Ok(RemoteImageResponse {
+        status,
+        headers,
+        body: buf[header_end + 4..].to_vec(),
+    })
+}
+
+fn read_remote_image(
+    response: RemoteImageResponse,
+) -> Result<(String, Vec<u8>), RemoteImageFailure> {
+    if response.status != 200 {
+        return Err(RemoteImageFailure::failed(format!(
+            "The image's server answered {}",
+            response.status
+        )));
+    }
+    let content_type = response
+        .header("content-type")
+        .and_then(|v| v.split(';').next())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !REMOTE_IMAGE_TYPES.contains(&content_type.as_str()) {
+        return Err(RemoteImageFailure {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code: "not_an_image",
+            message: "That URL isn't an image".to_string(),
+        });
+    }
+    let declared = response
+        .header("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if declared > MAX_REMOTE_IMAGE_BYTES || response.body.len() > MAX_REMOTE_IMAGE_BYTES {
+        return Err(RemoteImageFailure::too_large());
+    }
+    Ok((content_type, response.body))
 }

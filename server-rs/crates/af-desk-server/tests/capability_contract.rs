@@ -70,6 +70,11 @@ const EXPECTED_IDS: &[&str] = &[
 
 const RUNTIME_PROBED_IDS: &[&str] = &["qa.headless_browser", "qa.mobile_tooling", "oncall.repro"];
 
+const BUILT_PROBES: &[(&str, &str, &str)] = &[
+    ("GET", "/api/remote-image/cap-probe", "images.remote_fetch"),
+    ("POST", "/api/remote-image", "images.remote_fetch"),
+];
+
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
     (
         "POST",
@@ -285,12 +290,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "GET",
-        "/api/remote-image/a/b",
-        "images.remote_fetch",
-        "not_built",
-    ),
-    (
-        "GET",
         "/api/bots/library/",
         "bots.library_index",
         "not_built",
@@ -299,12 +298,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "POST",
         "/api/mcp-marketplace/installs/inst-1/test",
         "mcp_marketplace.install_test",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/remote-image",
-        "images.remote_fetch",
         "not_built",
     ),
     ("POST", "/api/af/gc", "af.gc_run", "missing_dependency"),
@@ -675,6 +668,10 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
         if RUNTIME_PROBED_IDS.contains(&id) && item["state"] == "available" {
             continue;
         }
+        if BUILT_PROBES.iter().any(|(_, _, built)| *built == id) {
+            assert_eq!(*item, json!({ "state": "available" }), "{id}");
+            continue;
+        }
         assert_eq!(
             item["state"], "unavailable",
             "{id} is expected to start unavailable"
@@ -697,6 +694,16 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
         }
     }
     assert!(checked >= FAKE_SUCCESS_PROBES.len(), "{checked}");
+
+    for (method, path, capability) in BUILT_PROBES {
+        assert!(rows().any(|row| row.capability.id() == *capability));
+        let (_, body) = request(h.port(), Some(TOKEN), method, path).await;
+        assert_ne!(
+            body["error"]["code"], "capability_unavailable",
+            "{method} {path}: {body}"
+        );
+        assert!(body["error"].get("capability").is_none(), "{body}");
+    }
 
     let browser_reason = items["workbench.browser"]["reason"]
         .as_str()

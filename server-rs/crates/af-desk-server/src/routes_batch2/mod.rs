@@ -137,6 +137,7 @@ pub struct VerifiedMobileSession {
 #[derive(Default)]
 pub struct Batch2State {
     pub remote_image_grants: Mutex<HashMap<String, (String, Instant)>>,
+    remote_image_connect_overrides: Mutex<HashMap<String, std::net::SocketAddr>>,
     pub ws_tickets: Mutex<HashMap<String, Instant>>,
     pub diagnostics: Mutex<DiagnosticsState>,
     pub setup_status_cache: crate::setup_status::SetupStatusCache,
@@ -146,14 +147,16 @@ pub struct Batch2State {
 }
 
 impl Batch2State {
-    pub fn issue_remote_image_grant(&self, url: String) -> String {
+    pub fn issue_remote_image_grant(&self, url: String) -> (String, String) {
         let id = new_uuid();
         let now = Instant::now();
+        let expires_at = (Utc::now() + chrono::Duration::seconds(GRANT_TTL.as_secs() as i64))
+            .to_rfc3339_opts(SecondsFormat::Millis, true);
         if let Ok(mut map) = self.remote_image_grants.lock() {
             map.retain(|_, (_, exp)| *exp > now);
             map.insert(id.clone(), (url, now + GRANT_TTL));
         }
-        id
+        (id, expires_at)
     }
 
     pub fn take_remote_image_grant(&self, id: &str) -> Option<String> {
@@ -161,6 +164,34 @@ impl Batch2State {
         let mut map = self.remote_image_grants.lock().ok()?;
         map.retain(|_, (_, exp)| *exp > now);
         map.remove(id).map(|(url, _)| url)
+    }
+
+    pub fn set_test_remote_image_connect_override(
+        &self,
+        authority: &str,
+        addr: Option<std::net::SocketAddr>,
+    ) {
+        if let Ok(mut map) = self.remote_image_connect_overrides.lock() {
+            match addr {
+                Some(addr) => {
+                    map.insert(authority.to_string(), addr);
+                }
+                None => {
+                    map.remove(authority);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn remote_image_connect_override(
+        &self,
+        authority: &str,
+    ) -> Option<std::net::SocketAddr> {
+        self.remote_image_connect_overrides
+            .lock()
+            .ok()?
+            .get(authority)
+            .copied()
     }
 
     pub fn issue_ws_ticket(&self) -> String {
