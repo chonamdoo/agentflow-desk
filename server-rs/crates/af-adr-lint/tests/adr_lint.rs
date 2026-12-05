@@ -2158,6 +2158,178 @@ fn gpui_direct_design_value_flags_each_pattern_class() {
             "P3",
             "fn f() -> Rgba { Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } }",
         ),
+        (
+            "P2",
+            "const BLACK: u32 = 0x000000;\nfn f() -> Rgba { rgb(BLACK) }",
+        ),
+        (
+            "P2",
+            "const CLEAR: u32 = 0;\nfn f() -> Rgba { rgba(CLEAR) }",
+        ),
+        (
+            "P1",
+            "fn f() -> Pixels { px('a: { break 'a [14.0, 12.0][0]; }) }",
+        ),
+        (
+            "P3",
+            "fn f() -> Option<Rgba> { Some(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) }",
+        ),
+        (
+            "P3",
+            "fn f() -> (Hsla, u8) { (Hsla { h: 0.1, s: 0.2, l: 0.3, a: 1.0 }, 2) }",
+        ),
+        (
+            "P3",
+            "fn f(n: u8, palette: &ThemePalette) -> Rgba { match n { 1 => Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }, _ => palette.bg } }",
+        ),
+        (
+            "P3",
+            "fn f(n: u8, palette: &ThemePalette) -> (Rgba, u8) { match n { 1 => (Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }, 2), _ => (palette.bg, 0) } }",
+        ),
+        (
+            "P3",
+            "fn f() -> Vec<Rgba> { vec![Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }] }",
+        ),
+        (
+            "P3",
+            "fn f(palette: &ThemePalette) -> Theme { Theme { accent: Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }, bg: palette.bg } }",
+        ),
+        (
+            "P3",
+            "fn f(n: u8, palette: &ThemePalette) -> Theme { match n { 1 => Theme { accent: Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }, bg: palette.bg }, _ => palette.theme } }",
+        ),
+        (
+            "P3",
+            "fn f(x: bool) -> bool { is_dark(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) || x }",
+        ),
+        (
+            "P3",
+            "fn f(c: Rgba, other: bool) -> bool { c == Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } || other }",
+        ),
+        (
+            "P3",
+            "fn f(n: u8, c: bool) { match n { 1 => paint(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }), _ => {} } if c {} }",
+        ),
+        (
+            "P3",
+            "fn f(map: &mut Map) { map[Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }] = 1; }",
+        ),
+        (
+            "P3",
+            "fn f(t: &mut Table) { t[idx(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })] = 1; }",
+        ),
+        (
+            "P3",
+            "fn f() { *slot_mut(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) = 1; }",
+        ),
+        (
+            "P3",
+            "fn f(c: Rgba) -> u8 { match c { x if x == Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } => 1, _ => 0 } }",
+        ),
+        (
+            "P3",
+            "fn f(c: Rgba) -> u8 { match c { x if ok(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) => 1, _ => 0 } }",
+        ),
+        (
+            "P3",
+            "fn f(n: u8, mut c: Rgba, d: bool) { match n { 1 => c = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }, _ => {} } if d {} }",
+        ),
+        (
+            "P3",
+            "fn f(y: u8) { foo(|x| Rgba { r: x, g: 0.0, b: 0.0, a: 1.0 }, y) }",
+        ),
+        (
+            "P3",
+            "fn f() -> bool { check(0, Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } || false) }",
+        ),
+        (
+            "P3",
+            "fn f(c: Rgba, flag: bool) -> u8 { match c { x if flag || Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } => 1, _ => 0 } }",
+        ),
+        (
+            "P3",
+            "fn f(c: Rgba) -> u8 { match c { paint(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) => 1, _ => 0 } }",
+        ),
+        (
+            "P3",
+            "fn f(c: Rgba, a: bool) -> u8 { match c { x if if a { false } else { Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } } => 1, _ => 0 } }",
+        ),
+        (
+            "P3",
+            "fn f(x: Rgba) -> bool { Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } == x }",
+        ),
+        (
+            "P3",
+            "fn f(n: u8, d: Rgba) -> Rgba { match n { | 1 => Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }, _ => d } }",
+        ),
+        (
+            "P3",
+            "fn f(n: u8) -> Option<Rgba> { match n { | 1 => Some(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }), _ => None } }",
+        ),
+        (
+            "P3",
+            "fn f(n: u8, d: Rgba) -> Rgba { match n { | 1 => Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }, 2 | 3 => d, _ => d } }",
+        ),
+        (
+            "P3",
+            "fn f(m: &mut Map, y: u8) { (m[Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }], y) = (1, 2); }",
+        ),
+        (
+            "P3",
+            "fn f(m: &mut Map) { [m[Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }]] = [1]; }",
+        ),
+        (
+            "P3",
+            "fn f(x: Rgba) -> bool { matches!(Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }, x) }",
+        ),
+        (
+            "P3",
+            "fn f() -> Rgba { Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } if_dark }",
+        ),
+        (
+            "P3",
+            "fn f(x: Rgba) -> bool { matches!(x, _ if x == Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) }",
+        ),
+        (
+            "P3",
+            "fn f(x: Option<Rgba>) -> bool { matches!(x, Some(y) if y == Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) }",
+        ),
+        (
+            "P3",
+            "fn f(x: Rgba) -> bool { matches!(x, _ if Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } == x) }",
+        ),
+        (
+            "P3",
+            "fn f(x: Rgba) { assert!(matches!(x, _ if x == Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })) }",
+        ),
+        (
+            "P3",
+            "fn f(x: Rgba) -> bool { matches!(x, y if true || Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } == y) }",
+        ),
+        (
+            "P3",
+            "fn f(x: Rgba) -> bool { matches!(x, _ if [Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }][0] == x) }",
+        ),
+        (
+            "P3",
+            "fn f(c: Rgba) -> bool { matches!(c, x if Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }.a > x.a) }",
+        ),
+        (
+            "P3",
+            "fn f(c: Rgba) -> u8 { match c { x[0] Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } => 1 } }",
+        ),
+        (
+            "P3",
+            "fn f() { for (Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }, i) inside {} }",
+        ),
+        (
+            "P2",
+            "const BG: u32 = if MODE == 0x112233 { theme::A } else { theme::B };\nfn f() -> Rgba { rgb(BG) }",
+        ),
+        (
+            "P2",
+            "const BLACK: u32 = 0x000000;\nfn f(c: u32, palette: &ThemePalette) -> Rgba { rgb(if c == BLACK { palette.a } else { palette.b }) }",
+        ),
         ("P4", "fn f() -> Div { div().p_2() }"),
         ("P4", "fn f() -> Div { div().px_3p5() }"),
         ("P4", "fn f() -> Div { div().pt_0p5() }"),
@@ -2234,6 +2406,82 @@ fn gpui_direct_design_value_allows_tokens_variables_and_closed_exceptions() {
         "fn f(swatch: &Swatch) -> u32 { swatch.rgba(255) }",
         "fn f(base: *const u8) -> Div { let raw: *const ui::Raw = base.add(4); div().p(px(ui::space::S2U)) }",
         "trait Limits {\n    const MAX: usize;\n    const LIMIT: usize = 10;\n    fn w() -> Div { div().w(px(Self::MAX)) }\n}",
+        "fn f(n: u32, palette: &ThemePalette) -> Rgba { rgb(if n > 0 { palette.a } else { palette.b }) }",
+        "fn f(tier: u8, palette: &ThemePalette) -> Rgba { rgb(match tier { 1 => palette.accent, _ => palette.s2 }) }",
+        "fn f(n: u8, palette: &ThemePalette) -> Rgba { rgb(match n { 0..3 => palette.a, _ => palette.b }) }",
+        "const MAX_RETRIES: usize = 3;\nfn f(retries: usize, palette: &ThemePalette) -> Rgba { rgb(if retries >= MAX_RETRIES { palette.failed } else { palette.fg }) }",
+        "const HEADER_LEN: usize = 16;\nfn size(buf: [u8; HEADER_LEN]) -> usize { buf.len() }",
+        "fn size(buf: [u8; 4 * 4]) -> usize { buf.len() }",
+        "fn rgba(buf: [u8; 2 * 2]) -> Rgba { Rgba::from(buf) }",
+        "pub(crate) fn px(values: [f32; 2 * 2]) -> Pixels { Pixels::default() }",
+        "fn f(opt_color: Option<Rgba>) -> f32 { if let Some(Rgba { r, g, b, a }) = opt_color { r + g + b + a } else { 0.0 } }",
+        "fn f(pair: (Hsla, u8)) -> f32 { let (Hsla { h, s, l, a }, _) = pair; h + s + l + a }",
+        "fn f(c: Rgba) -> f32 { match c { Rgba { a, .. } if a > 0.5 => a, _ => 0.0 } }",
+        "fn f(c: Option<Rgba>) -> f32 { match c { Some(Rgba { a, .. }) if a > 0.5 => a, _ => 0.0 } }",
+        "fn f(colors: &[(Rgba, u8)]) -> f32 { colors.iter().map(|(Rgba { r, .. }, _)| r).sum() }",
+        "fn f([Hsla { h, .. }, _]: [Hsla; 2]) -> f32 { h }",
+        "const NONE: f32 = 0.0;\nfn f() -> Div { div().p(px(NONE)) }",
+        "fn f(nested: Option<Option<Rgba>>) -> f32 { if let Some(Some(Rgba { a, .. })) = nested { a } else { 0.0 } }",
+        "const ACCENT: u32 = theme::ACCENT_HEX;\nfn f() -> Rgba { rgb(ACCENT) }",
+        "fn f(theme: Theme) -> f32 { let Theme { accent: Rgba { r, .. }, .. } = theme; r }",
+        "fn f(t: Theme) -> f32 { let Theme { accent: Rgba { r, .. } } = t; r }",
+        "fn f(t: Option<Theme>) -> f32 { if let Some(Theme { accent: Rgba { r, .. }, .. }) = t { r } else { 0.0 } }",
+        "fn f(apply: impl Fn()) -> f32 { apply(|Rgba { r, .. }, _| r) }",
+        "fn f(apply: impl Fn()) -> f32 { apply(move |Rgba { r, .. }, _| r) }",
+        "fn f(a: u8, zip: impl Fn()) -> f32 { zip(a, |Rgba { r, .. }, _| r) }",
+        "fn f() -> f32 { let g = |Rgba { r, .. }, _: u8| r; 0.0 }",
+        "fn f() -> f32 { let g = |Rgba { r, .. }: Rgba| r; 0.0 }",
+        "fn f() -> f32 { |Rgba { r, .. }, _: u8| r; 0.0 }",
+        "fn f() -> f32 { let a = 1; |Rgba { r, .. }, _: u8| r; 0.0 }",
+        "fn f(colors: Vec<Rgba>) { for Rgba { r, .. } in colors {} }",
+        "fn f(colors: Vec<(Rgba, u8)>) { for (Rgba { r, .. }, i) in colors {} }",
+        "fn f(c: &Rgba) -> f32 { let &Rgba { r, .. } = c; r }",
+        "fn f(c: &mut Rgba) -> f32 { let &mut Rgba { r, .. } = c; r }",
+        "fn f(n: u32, palette: &ThemePalette) -> Rgba { rgb(if n > 255 { palette.a } else { palette.b }) }",
+        "const BG: u32 = theme::COLORS[0];\nfn f() -> Rgba { rgb(BG) }",
+        "const BG: u32 = if LEVEL > 0 { theme::A } else { theme::B };\nfn f() -> Rgba { rgb(BG) }",
+        "const W: f32 = theme::WIDTHS[2];\nfn f() -> Pixels { px(W) }",
+        "const STEPS: [f32; 4] = [space::S1U; 4];\nfn f() -> Pixels { px(STEPS[1]) }",
+        "const W: f32 = if LEVEL > 2 { space::S2U } else { space::S3U };\nfn f() -> Pixels { px(W) }",
+        "fn f(a: u8, Rgba { r, .. }: Rgba) -> f32 { r }",
+        "fn f(c: Rgba) -> f32 { let Rgba { r, .. }: Rgba = c; r }",
+        "fn f(c: Rgba) -> f32 { match c { _ if false => 0.0, Rgba { a, .. } => a } }",
+        "fn f(c: Rgba) -> f32 { match c { _ if false => {} Rgba { a, .. } => a } }",
+        "fn f(c: Option<Rgba>) -> f32 { match c { None | Some(Rgba { a, .. }) => a } }",
+        "fn f(c: Rgba) -> f32 { match c { Rgba { a, .. } | Rgba { r: a, .. } => a } }",
+        "fn f(c: Rgba) -> f32 { match c { c @ Rgba { a, .. } => a } }",
+        "fn f() -> f32 { let g = |Rgba { r, .. }| r; 0.0 }",
+        "fn f(c: Option<Rgba>) -> f32 { if let Option::Some(Rgba { a, .. }) = c { a } else { 0.0 } }",
+        "fn f(c: gpui::Rgba) -> f32 { let gpui::Rgba { r, .. } = c; r }",
+        "fn f(c: Rgba) -> f32 { let r; Rgba { r, .. } = c; r }",
+        "fn f(p: (u8, Theme)) -> f32 { let (_, Theme { accent: Rgba { r, .. } }) = p; r }",
+        "fn f(t: Theme) -> f32 { match t { Theme { accent: Rgba { r, .. } } => r } }",
+        "fn f(t: Theme) -> f32 { match t { _ if false => {} Theme { accent: Rgba { r, .. } } => r } }",
+        "fn f(t: Theme) -> f32 { match t { t @ Theme { accent: Rgba { r, .. } } => r } }",
+        "fn f() -> f32 { let g = |Theme { accent: Rgba { r, .. } }| r; 0.0 }",
+        "fn f(t: &Theme) -> f32 { let &Theme { accent: Rgba { r, .. } } = t; r }",
+        "fn f(&&Theme { accent: Rgba { r, .. } }: &&Theme) -> f32 { r }",
+        "const _: () = assert!(LIMIT >= 2 * 3 + 1);\nfn f() -> Pixels { px((0..3).map(|_| space::S1U).sum::<f32>()) }",
+        "fn f() -> impl Fn(Rgba, u8) -> f32 { return |Rgba { r, .. }, _| r; }",
+        "fn f(n: u8, g: Handler) -> Handler { match n { 0 => |Rgba { r, .. }, _| r, _ => g } }",
+        "fn f() { let fs = [|Rgba { r, .. }, _: u8| r]; }",
+        "fn f() -> Handler { Handler { on_color: |Rgba { r, .. }, _: u8| r } }",
+        "fn f(o: Outer) -> f32 { let Outer { theme: Theme { accent: Rgba { r, .. } } } = o; r }",
+        "fn f(ts: Vec<Theme>) { for Theme { accent: Rgba { r, .. } } in ts {} }",
+        "fn f(ts: [Theme; 1]) -> f32 { let [Theme { accent: Rgba { r, .. } }] = ts; r }",
+        "fn f(t: Theme) -> f32 { let r; Theme { accent: Rgba { r, .. } } = t; r }",
+        "fn f(c: Option<Rgba>) -> f32 { match c { Some(Rgba { a, .. } | Rgba { r: a, .. }) => a, None => 0.0 } }",
+        "fn f(c: Rgba) -> f32 { if let Rgba { a, .. } | Rgba { r: a, .. } = c { a } else { 0.0 } }",
+        "fn f(c: [Rgba; 1]) -> f32 { let [Rgba { r, .. } | Rgba { g: r, .. }] = c; r }",
+        "fn f(cs: Vec<Option<Rgba>>) { for Some(Rgba { r, .. }) | None in cs {} }",
+        "fn f(c: Rgba) -> bool { matches!(c, Rgba { a, .. }) }",
+        "fn f(c: Option<Rgba>) -> bool { matches!(c, Some(Rgba { .. })) }",
+        "fn f(c: Rgba) { assert!(matches!(c, Rgba { .. })) }",
+        "fn f(c: Rgba) -> bool { matches!(c, Rgba { .. },) }",
+        "fn f(c: Rgba) -> bool { matches!(c, motif @ Rgba { .. }) }",
+        "fn f(c: Rgba) -> f32 { match c { ref c @ Rgba { a, .. } => a } }",
+        "fn f(c: Rgba) -> f32 { match c { #[allow(unused)] Rgba { a, .. } => a } }",
+        "fn f(c: Rgba) -> f32 { match c { | Rgba { a, .. } => a } }",
     ] {
         let found = direct_design_values(GPUI_PANE, body);
         assert!(
@@ -2271,10 +2519,6 @@ fn gpui_direct_design_value_names_each_design_and_color_call() {
         ),
         ("px", "fn f(base: u32) -> Pixels { px((base << 4) as f32) }"),
         ("px", "fn f(base: u32) -> Pixels { px((base >> 1) as f32) }"),
-        (
-            "rgb",
-            "fn f(n: u32, palette: &ThemePalette) -> Rgba { rgb(if n > 1 { palette.a } else { palette.b }) }",
-        ),
         (
             "px",
             "fn f() -> Pixels { px({ let mut v = space::S4U; v >>= 2; v }) }",
@@ -2345,6 +2589,60 @@ fn gpui_direct_design_value_names_each_design_and_color_call() {
 
     let colors = direct_design_values(GPUI_PANE, "fn f() -> Hsla { hsla(0.5, 0.2, 0.3, 1.0) }");
     assert_eq!(colors.len(), 1, "one finding per color call: {colors:?}");
+
+    for (literal, body) in [
+        (
+            "0x112233",
+            "fn f(n: u32) -> Rgba { rgb(if n > 1 { 0x112233 } else { 0x445566 }) }",
+        ),
+        (
+            "0x445566",
+            "fn f(tier: u8, palette: &ThemePalette) -> Rgba { rgb(match tier { 1 => 0x445566, _ => palette.s2 }) }",
+        ),
+        (
+            "0x778899",
+            "fn f(n: u32) -> Rgba { rgb(if n == 2 || n < 3 { 0x778899 } else { 0x112233 }) }",
+        ),
+        (
+            "0x112233",
+            "fn f() -> Rgba { rgb((0x112233..0x112234).start) }",
+        ),
+        (
+            "0x112233",
+            "fn f(v: u32, palette: &ThemePalette) -> Rgba { rgb(match v { c @ 0x112233 => c, _ => palette.bg }) }",
+        ),
+        (
+            "0x112233",
+            "fn f(x: u32, palette: &ThemePalette) -> Rgba { rgb(if x == 0x112233 { x } else { palette.fg }) }",
+        ),
+        (
+            "0x112233",
+            "fn f() -> Rgba { rgb(const_hex::<0x112233>()) }",
+        ),
+        (
+            "0x112233",
+            "fn f(c: u32) -> Rgba { rgb(match c { 0x112233 => c, _ => c }) }",
+        ),
+        (
+            "256",
+            "fn f(n: u32, palette: &ThemePalette) -> Rgba { rgb(if n > 256 { palette.a } else { palette.b }) }",
+        ),
+        (
+            "2f32",
+            "fn f(t: f32, palette: &ThemePalette) -> Rgba { rgb(if t > 2f32 { palette.a } else { palette.b }) }",
+        ),
+        (
+            "0.2",
+            "const A: f32 = 1.0;\nfn f(h: f32) -> Hsla { hsla(h, 0.2, 0.3, A) }",
+        ),
+    ] {
+        let found = direct_design_values(GPUI_PANE, body);
+        assert_eq!(found.len(), 1, "one finding per color call: {found:?}");
+        assert!(
+            found[0].message.contains(&format!("`{literal}`")),
+            "expected the color literal {literal} for {body:?}, got {found:?}"
+        );
+    }
 }
 
 #[test]
@@ -2355,6 +2653,7 @@ fn gpui_direct_design_value_semantic_tokens_reference_scales_only() {
         "pub mod stack {\n    pub const GAP: f32 = 13.0;\n}",
         "pub mod stack {\n    pub const GAP: usize = 1 << 4;\n}",
         "pub mod surface {\n    pub fn row_insets(compact: bool) -> [f32; 2] { if compact { return [14.0, 12.0]; } [space::S4U, space::S3U] }\n}",
+        "pub mod surface {\n    pub fn row_insets() -> [f32; 2] { 'a: { break 'a [14.0, 12.0]; } }\n}",
     ] {
         let found = direct_design_values(tokens, body);
         assert!(
@@ -2559,6 +2858,39 @@ fn gpui_direct_design_value_triggers_on_call_and_definition_lines() {
     assert_eq!(opening_const_call.len(), 1, "{opening_const_call:?}");
     assert_eq!(opening_const_call[0].line, 4);
     assert!(opening_const_call[0].message.starts_with("P2"));
+
+    let initializer_only = direct_design_values_for_edit(
+        "    space::S3U;",
+        "    13.0;",
+        2,
+        "const PAD: f32 =\n    13.0;\nfn f() -> Div {\n    div().p(px(PAD))\n}\n",
+    );
+    assert_eq!(initializer_only.len(), 1, "{initializer_only:?}");
+    assert_eq!(initializer_only[0].line, 4);
+    assert!(initializer_only[0].message.starts_with("P2"));
+
+    let keyword_only = direct_design_values_for_edit(
+        "const PAD_OLD: f32 =",
+        "const PAD: f32 =",
+        1,
+        "const PAD: f32 =\n    13.0;\nfn f() -> Div {\n    div().p(px(PAD))\n}\n",
+    );
+    assert_eq!(keyword_only.len(), 1, "{keyword_only:?}");
+    assert_eq!(keyword_only[0].line, 4);
+
+    let color_initializer_only = direct_design_values_for_edit(
+        "    0x112233;",
+        "    0x000000;",
+        2,
+        "const BLACK: u32 =\n    0x000000;\nfn f() -> Rgba {\n    rgb(BLACK)\n}\n",
+    );
+    assert_eq!(
+        color_initializer_only.len(),
+        1,
+        "{color_initializer_only:?}"
+    );
+    assert_eq!(color_initializer_only[0].line, 4);
+    assert!(color_initializer_only[0].message.starts_with("P2"));
 
     let untouched = direct_design_values_for_edit(
         "fn f() -> Div {",
