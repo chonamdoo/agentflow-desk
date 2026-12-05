@@ -20,7 +20,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use desk_protocol::{FactoryProjectState, FactoryWorkerStatus};
+use desk_protocol::{FactoryLoopRecord, FactoryProjectState, FactoryWorkerStatus};
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement,
     ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
@@ -31,7 +31,7 @@ use tokio::runtime::Runtime;
 
 use crate::factory_incidents_pane::{
     FACTORY_WORKER_DETACHED_KO, FactoryIncidentsPane, FactoryIncidentsTab,
-    factory_worker_status_line_ko,
+    factory_control_success_ko, factory_worker_status_line_ko,
 };
 use crate::theme::{ThemeMode, ThemePalette, space, type_scale};
 use crate::ui_components::factory_stop::FactoryStopControl;
@@ -225,9 +225,64 @@ fn layout_checks(window: &mut Window, cx: &mut App, failures: &mut Vec<String>) 
     }
 }
 
+fn control_message_checks(failures: &mut Vec<String>) {
+    let cases = [
+        (
+            "factory/tick",
+            json!({
+                "ok": true,
+                "projectId": "p1",
+                "state": "idle",
+                "action": "tick",
+                "executed": false,
+                "reason": "no_autonomous_worker_attached",
+                "worker": { "attached": false, "reason": "no_autonomous_worker_attached" },
+                "loop": { "executed": false, "reason": "no_autonomous_worker_attached" },
+                "updatedAt": "2026-12-05T00:00:00Z"
+            }),
+            "작업자가 연결되지 않아 다음 단계를 실행하지 않았습니다.",
+        ),
+        (
+            "factory/scout",
+            json!({
+                "ok": true,
+                "projectId": "p1",
+                "state": "idle",
+                "action": "scout",
+                "executed": false,
+                "reason": "scout_not_implemented",
+                "loop": { "executed": false, "reason": "scout_not_implemented" },
+                "updatedAt": "2026-12-05T00:00:00Z"
+            }),
+            "할 일 찾기는 아직 지원하지 않아 실행하지 않았습니다.",
+        ),
+        (
+            "factory/tick",
+            json!({ "projectId": "p1", "state": "idle", "loop": { "executed": true } }),
+            "다음 단계를 실행했습니다.",
+        ),
+        (
+            "factory/resume",
+            json!({ "projectId": "p1", "state": "idle", "loop": { "executed": false } }),
+            "자동 실행을 다시 시작했습니다.",
+        ),
+    ];
+    for (action, body, expected) in cases {
+        let record: FactoryLoopRecord =
+            serde_json::from_value(body).expect("parse factory control response");
+        let message = factory_control_success_ko(action, &record);
+        if message != expected {
+            failures.push(format!(
+                "{action} control message {message:?} != {expected:?}"
+            ));
+        }
+    }
+}
+
 fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
     let mut failures = Vec::new();
     protocol_checks(&mut failures);
+    control_message_checks(&mut failures);
     layout_checks(window, cx, &mut failures);
     failures
 }

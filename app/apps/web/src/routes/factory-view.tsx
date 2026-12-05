@@ -198,7 +198,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
   if (factoryError instanceof FactoryNotConnectedError)
     return (
       <Frame>
-        <FactoryNotConnectedNotice className="m-6" />
+        <FactoryNotConnectedNotice backToProjectId={projectId} className="m-6" />
       </Frame>
     );
   if (!f || !pipeline)

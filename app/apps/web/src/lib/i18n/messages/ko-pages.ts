@@ -534,4 +534,6 @@ export const koPages: Record<keyof typeof enPages, string> = {
     "LLM 호출 0회로 루틴 실행 기록을 점검하고 불필요한 반복 호출을 찾아 주세요.",
   "bots.pack.eggbot.starter2":
     "최근 토큰 사용량과 큰 CSV 처리 기록을 분석해 절감 방안을 정리해 주세요.",
+  "factory.notConnected.title": "이 서버에서는 공장이 아직 연결되지 않았어요",
+  "factory.notConnected.back": "프로젝트로 돌아가기",
 };

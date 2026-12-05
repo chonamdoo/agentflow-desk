@@ -149,9 +149,11 @@ function detachedWorkerReason(v: unknown): string | null {
 }
 
 function parseFactoryStatus(v: unknown): FactoryStatus {
+  const status = FactoryStatus.safeParse(v);
+  if (status.success) return status.data;
   const reason = detachedWorkerReason(v);
   if (reason !== null) throw new FactoryNotConnectedError(reason);
-  return FactoryStatus.parse(v);
+  throw status.error;
 }
 
 const globalStopSetting = GlobalKillSwitchResponse.transform(({ killSwitch, revision }) => ({
@@ -219,8 +221,8 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       const legacy = FactoryLoop.safeParse(ack);
       return legacy.success ? legacy.data : parseProjectSwitch(ack, id, false);
     },
-    tick: (id) => post(`${p(id)}/factory/tick`, {}, (v) => FactoryStatus.parse(v)),
-    runScout: (id) => post(`${p(id)}/factory/scout`, {}, (v) => FactoryStatus.parse(v)),
+    tick: (id) => post(`${p(id)}/factory/tick`, {}, parseFactoryStatus),
+    runScout: (id) => post(`${p(id)}/factory/scout`, {}, parseFactoryStatus),
     digest: (id) => post(`${p(id)}/factory/digest`, {}, (v) => FactoryDigest.parse(v)),
     admit: (id, req) => post(`${p(id)}/factory/admit`, req, item),
     setType: (id, req) => post(`${p(id)}/factory/set-type`, req, item),

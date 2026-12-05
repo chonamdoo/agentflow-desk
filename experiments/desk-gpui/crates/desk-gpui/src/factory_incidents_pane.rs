@@ -3,9 +3,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use desk_protocol::{
-    DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryProjectState,
-    FactoryScorecard, FactoryWorkerStatus, IncidentRecordEntry, IncidentsStoreResponse,
-    ProjectVisionResponse,
+    DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryLoopRecord,
+    FactoryProjectState, FactoryScorecard, FactoryWorkerStatus, IncidentRecordEntry,
+    IncidentsStoreResponse, ProjectVisionResponse,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -797,7 +797,20 @@ pub(crate) fn reconcile_vision_save_success(
     }
 }
 
-fn factory_control_success_ko(action: &str) -> String {
+pub fn factory_control_success_ko(action: &str, response: &FactoryLoopRecord) -> String {
+    let executed = response.loop_data.get("executed").and_then(Value::as_bool);
+    if matches!(action, "factory/tick" | "factory/scout") && executed == Some(false) {
+        let reason = response.loop_data.get("reason").and_then(Value::as_str);
+        return match reason {
+            Some("no_autonomous_worker_attached") => {
+                "작업자가 연결되지 않아 다음 단계를 실행하지 않았습니다.".to_string()
+            }
+            Some("scout_not_implemented") => {
+                "할 일 찾기는 아직 지원하지 않아 실행하지 않았습니다.".to_string()
+            }
+            _ => "요청을 받았지만 실행하지 않았습니다.".to_string(),
+        };
+    }
     match action {
         "factory/tick" => "다음 단계를 실행했습니다.".to_string(),
         "factory/scout" => "할 일 찾기를 실행했습니다.".to_string(),
@@ -1382,9 +1395,10 @@ impl FactoryIncidentsPane {
                 let _ = this.update(cx, |pane, cx| {
                     pane.busy = false;
                     match res {
-                        Ok(_loop_rec) => {
+                        Ok(loop_rec) => {
                             pane.error_message = None;
-                            pane.status_message = Some(factory_control_success_ko(action));
+                            pane.status_message =
+                                Some(factory_control_success_ko(action, &loop_rec));
                             pane.reload(cx);
                         }
                         Err(err) => pane.record_error(&err, cx),
