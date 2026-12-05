@@ -5,6 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use af_review_gate::breaker::{
+    BreakerEvent, BreakerGuards, BreakerState, evaluate_breaker, parse_breaker_events_json,
+};
 use af_review_gate::eligibility::{
     EligibilityGuards, EligibilityInput, HumanSlotEvidence, MergeEligibility, evaluate_eligibility,
     parse_principal,
@@ -16,6 +19,7 @@ use af_review_gate::judge::{GateDecision, GateGuards, judge};
 use af_review_gate::manifest::{
     MANIFEST_SCHEMA, ManifestBuildInput, ReviewManifest, build_manifest,
 };
+use af_review_gate::metrics::{compute_metrics, parse_metrics_input_json};
 use af_review_gate::policy::DEFAULT_POLICY_REL_PATH;
 use af_review_gate::rounds::{RoundStage, RoundState};
 use af_review_gate::submission::{
@@ -35,6 +39,8 @@ fn main() -> ExitCode {
         "judge" => cmd_judge(&args[1..]),
         "tier" => cmd_tier(&args[1..]),
         "eligibility" => cmd_eligibility(&args[1..]),
+        "metrics" => cmd_metrics(&args[1..]),
+        "breaker" => cmd_breaker(&args[1..]),
         other => {
             eprintln!("af-review-gate: unknown subcommand '{other}'");
             print_usage();
@@ -513,6 +519,7 @@ fn cmd_eligibility(args: &[String]) -> ExitCode {
     let mut repo_root: Option<PathBuf> = None;
     let mut base_ref: Option<String> = None;
     let mut breaker_open = false;
+    let mut breaker_events_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
 
     let mut i = 0usize;
@@ -639,6 +646,14 @@ fn cmd_eligibility(args: &[String]) -> ExitCode {
             "--breaker-open" => {
                 breaker_open = true;
                 i += 1;
+            }
+            "--breaker-events" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eligibility: --breaker-events requires a path");
+                    return ExitCode::from(2);
+                };
+                breaker_events_path = Some(PathBuf::from(val));
+                i += 2;
             }
             "--out" => {
                 let Some(val) = args.get(i + 1) else {
@@ -776,6 +791,36 @@ fn cmd_eligibility(args: &[String]) -> ExitCode {
         &TierGuards::default(),
     );
 
+    let mut effective_breaker_open = breaker_open;
+    let mut breaker_causes = Vec::new();
+    let mut breaker_inputs_sha256 = None;
+    let mut breaker_trip_id = None;
+    if let Some(events_path) = breaker_events_path.as_ref() {
+        let events = match read_breaker_events_file(events_path, "eligibility") {
+            Ok(ev) => ev,
+            Err(code) => return code,
+        };
+        let breaker_report = evaluate_breaker(
+            &events,
+            &loaded_policy.policy.breaker,
+            loaded_policy.policy.breaker_ack.as_deref(),
+            &BreakerGuards::default(),
+        );
+        breaker_inputs_sha256 = Some(breaker_report.inputs_sha256.clone());
+        breaker_trip_id = breaker_report.trip_id.clone();
+        if breaker_report.is_open() {
+            effective_breaker_open = true;
+            breaker_causes = breaker_report.cause_summaries();
+        } else if breaker_open {
+            breaker_causes.push("CLI: explicit --breaker-open".to_string());
+        }
+    } else if breaker_open {
+        breaker_causes.push("CLI: explicit --breaker-open".to_string());
+    } else {
+        effective_breaker_open = true;
+        breaker_causes.push("R21: --breaker-events not supplied (fail-closed)".to_string());
+    }
+
     let input = EligibilityInput {
         manifest_sha256: manifest.canonical_sha256(),
         manifest_policy_sha256: manifest.policy_sha256.clone(),
@@ -785,8 +830,10 @@ fn cmd_eligibility(args: &[String]) -> ExitCode {
         requested_by,
         human_slot_evidence,
         gate_report,
-        breaker_open,
-        breaker_causes: Vec::new(),
+        breaker_open: effective_breaker_open,
+        breaker_causes,
+        breaker_inputs_sha256,
+        breaker_trip_id,
         allow_standard_human_requested: false,
         trusted_requesters: loaded_policy.policy.trusted_requesters.clone(),
     };
@@ -801,6 +848,176 @@ fn cmd_eligibility(args: &[String]) -> ExitCode {
         MergeEligibility::Auto => ExitCode::SUCCESS,
         MergeEligibility::HumanOnly => ExitCode::from(3),
     }
+}
+
+fn cmd_metrics(args: &[String]) -> ExitCode {
+    let mut input_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate metrics: --input requires a path");
+                    return ExitCode::from(2);
+                };
+                input_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate metrics: --out requires a path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("af-review-gate metrics: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(input_path) = input_path else {
+        eprintln!("af-review-gate metrics: --input is required");
+        return ExitCode::from(2);
+    };
+
+    let raw = match fs::read_to_string(&input_path) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!(
+                "af-review-gate metrics: failed to read input {}: {err}",
+                input_path.display()
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    let input = match parse_metrics_input_json(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("af-review-gate metrics: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let report = compute_metrics(&input);
+    write_json_output(&report, out_path.as_ref())
+}
+
+fn cmd_breaker(args: &[String]) -> ExitCode {
+    let mut events_path: Option<PathBuf> = None;
+    let mut repo_root: Option<PathBuf> = None;
+    let mut base_ref: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--events" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate breaker: --events requires a path");
+                    return ExitCode::from(2);
+                };
+                events_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--repo-root" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate breaker: --repo-root requires a path");
+                    return ExitCode::from(2);
+                };
+                repo_root = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate breaker: --base requires a git ref");
+                    return ExitCode::from(2);
+                };
+                base_ref = Some(val.clone());
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate breaker: --out requires a path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("af-review-gate breaker: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(events_path) = events_path else {
+        eprintln!("af-review-gate breaker: --events is required");
+        return ExitCode::from(2);
+    };
+    let Some(repo_root) = repo_root else {
+        eprintln!("af-review-gate breaker: --repo-root is required");
+        return ExitCode::from(2);
+    };
+    let Some(base_ref) = base_ref else {
+        eprintln!("af-review-gate breaker: --base is required");
+        return ExitCode::from(2);
+    };
+
+    let base_sha = match resolve_commit_sha(&repo_root, &base_ref) {
+        Ok(sha) => sha,
+        Err(err) => {
+            eprintln!("af-review-gate breaker: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let loaded = match load_policy_from_base_blob(&repo_root, &base_sha, DEFAULT_POLICY_REL_PATH) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("af-review-gate breaker: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let events = match read_breaker_events_file(&events_path, "breaker") {
+        Ok(ev) => ev,
+        Err(code) => return code,
+    };
+
+    let report = evaluate_breaker(
+        &events,
+        &loaded.policy.breaker,
+        loaded.policy.breaker_ack.as_deref(),
+        &BreakerGuards::default(),
+    );
+    let write_code = write_json_output(&report, out_path.as_ref());
+    if write_code != ExitCode::SUCCESS {
+        return write_code;
+    }
+
+    match report.state {
+        BreakerState::Closed => ExitCode::SUCCESS,
+        BreakerState::Open => ExitCode::from(3),
+    }
+}
+
+fn read_breaker_events_file(path: &Path, cmd: &str) -> Result<Vec<BreakerEvent>, ExitCode> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        eprintln!(
+            "af-review-gate {cmd}: failed to read breaker events {}: {err}",
+            path.display()
+        );
+        ExitCode::from(2)
+    })?;
+    parse_breaker_events_json(&raw).map_err(|err| {
+        eprintln!("af-review-gate {cmd}: {err}");
+        ExitCode::from(2)
+    })
 }
 
 fn read_manifest_file(path: &Path, cmd: &str) -> Result<ReviewManifest, ExitCode> {
@@ -1057,6 +1274,10 @@ fn print_usage() {
         "  af-review-gate tier --manifest <json> --repo-root <dir> [--base <ref>] [--submission <path>] [--out <json>]"
     );
     eprintln!(
-        "  af-review-gate eligibility --manifest <json> --submission <path> --repo-root <dir> --current-head <ref> --requested-by <principal> [--round-state <json>] [--human-slot-principal <p> --human-slot-record-ref <ref> --human-slot-head <ref>] [--base <ref>] [--breaker-open] [--out <json>]"
+        "  af-review-gate eligibility --manifest <json> --submission <path> --repo-root <dir> --current-head <ref> --requested-by <principal> [--round-state <json>] [--human-slot-principal <p> --human-slot-record-ref <ref> --human-slot-head <ref>] [--base <ref>] [--breaker-open] [--breaker-events <json>] [--out <json>]"
+    );
+    eprintln!("  af-review-gate metrics --input <json> [--out <json>]");
+    eprintln!(
+        "  af-review-gate breaker --events <json> --repo-root <dir> --base <ref> [--out <json>]"
     );
 }

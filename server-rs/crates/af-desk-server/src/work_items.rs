@@ -17,13 +17,13 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use crate::event_hub::sync_db_events_and_notify;
 use crate::features::realtime::mcp_endpoint::McpCaller;
 use crate::prompt_compaction::LiveOpenItemRef;
 use crate::providers::{SessionWorkItemsMcpAttachment, SupportedProvider};
 use crate::readonly_brief_mcp::TempMcpConfigFile;
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
-use crate::routes_batch4::sync_db_events_and_notify;
 use crate::routes_wave0::json_response_opts;
 use crate::session_runner::CliUsageSnapshot;
 

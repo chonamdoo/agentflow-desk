@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
     JsonStreamIngestor, ProviderCli, StreamingUsageTracker, TurnHandles, bind_api_key_env_for_spec,
@@ -41,7 +42,6 @@ use crate::providers::{
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
-use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
     FileEvidenceSink, InvocationTrace, ParsedCliOutput, ProviderCliOutput, ToolProfile,
@@ -626,8 +626,34 @@ pub(crate) fn mentions_estopped_bot(prompt: &str, bots: &[Value]) -> bool {
 }
 
 const KOREAN_PARTICLES: &[&str] = &[
-    "님에게", "님께", "님은", "님이", "에게", "에서", "으로", "한테", "이랑", "님", "씨", "야",
-    "아", "을", "를", "이", "가", "은", "는", "에", "로", "와", "과", "도", "만", "께", "의", "랑",
+    "님에게",
+    "님께",
+    "님은",
+    "님이",
+    "에게",
+    "에서",
+    "으로",
+    "한테",
+    "이랑",
+    "님",
+    "씨",
+    "야",
+    "아",
+    "을",
+    "를",
+    "이",
+    "가",
+    "은",
+    "는",
+    "에",
+    "로",
+    "와",
+    "과",
+    "도",
+    "만",
+    "께",
+    "의",
+    "랑",
 ];
 
 pub(crate) fn is_mention_prefix_boundary(ch: char) -> bool {
@@ -693,7 +719,10 @@ fn mask_mention_non_text_ranges(prompt: &str) -> Vec<bool> {
     masked
 }
 
-pub(crate) fn strip_prefix_case_insensitive<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+pub(crate) fn strip_prefix_case_insensitive<'a>(
+    haystack: &'a str,
+    needle: &str,
+) -> Option<&'a str> {
     let mut h_chars = haystack.char_indices();
     let mut n_chars = needle.chars();
     let mut last_end = 0usize;
@@ -1820,7 +1849,7 @@ pub fn try_build_bot_pass_invocation(
                 args: spawn.args,
                 env: spawn.env,
                 env_remove: spawn.env_remove,
-                acp_turn: Some(plan),
+                acp_turn: Some(*plan),
             },
         });
     }
@@ -2168,8 +2197,7 @@ impl BotCliTurn {
     async fn resolve_for_bot(
         runtime: &BotChatRuntime,
         bot: &Value,
-        cwd: &Path,
-        is_bound_project: bool,
+        (cwd, is_bound_project): (&Path, bool),
         context: Option<String>,
         trace: InvocationTrace,
         origin: &BotChatOrigin,
@@ -2281,8 +2309,7 @@ impl BotCliTurn {
         Self::resolve_for_bot(
             runtime,
             &turn.bot,
-            cwd.as_path(),
-            is_bound_project,
+            (cwd.as_path(), is_bound_project),
             context,
             turn.trace.clone(),
             &turn.origin,
@@ -2308,8 +2335,7 @@ impl BotCliTurn {
         Self::resolve_for_bot(
             runtime,
             &turn.bot,
-            cwd.as_path(),
-            is_bound_project,
+            (cwd.as_path(), is_bound_project),
             None,
             turn.trace.clone(),
             &turn.origin,
@@ -2397,8 +2423,7 @@ impl BotCliTurn {
             pass,
             tool_profile,
             subagent_roster,
-            None,
-            None,
+            (None, None),
             on_progress,
         )
         .await
@@ -2410,8 +2435,7 @@ impl BotCliTurn {
         pass: BotPassParams<'_>,
         tool_profile: ToolProfile,
         subagent_roster: Option<&[ResolvedSubagentSlot]>,
-        model_override: Option<Option<&str>>,
-        context_override: Option<&str>,
+        (model_override, context_override): (Option<Option<&str>>, Option<&str>),
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<BotPassOutput, (CliTurnError, TurnExecutionEvidence)> {
         let effective_model = model_override.unwrap_or(self.model.as_deref());
@@ -2479,60 +2503,55 @@ impl BotCliTurn {
                 }
             }
         }
-        let effective_permission = ResolvedPermission::for_bot_turn(
-            tool_profile,
-            self.write_mode,
-            pass.pass_context,
-        );
-        let staged_ro_attachments =
-            if effective_permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite
-                && (!self.attachments.is_empty() || !self.extra_readable_dirs.is_empty())
+        let effective_permission =
+            ResolvedPermission::for_bot_turn(tool_profile, self.write_mode, pass.pass_context);
+        let staged_ro_attachments = if effective_permission.policy()
+            == TurnPermissionPolicy::BotWorkspaceWrite
+            && (!self.attachments.is_empty() || !self.extra_readable_dirs.is_empty())
+        {
+            let att_clone = self.attachments.clone();
+            let dir_clone = self.extra_readable_dirs.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::workspace_isolation::StagedReadOnlyAttachments::stage_for_turn(
+                    &att_clone, &dir_clone,
+                )
+            })
+            .await
             {
-                let att_clone = self.attachments.clone();
-                let dir_clone = self.extra_readable_dirs.clone();
-                match tokio::task::spawn_blocking(move || {
-                    crate::workspace_isolation::StagedReadOnlyAttachments::stage_for_turn(
-                        &att_clone,
-                        &dir_clone,
-                    )
-                })
-                .await
-                {
-                    Ok(Ok(staged)) => staged,
-                    Ok(Err(err)) => {
-                        return Err((
-                            CliTurnError::new(
-                                "attachment_staging_failed",
-                                format!("첨부 파일 읽기 전용 격리에 실패했습니다: {err}"),
-                            ),
-                            snapshot_evidence(&evidence_sink),
-                        ));
-                    }
-                    Err(err) => {
-                        return Err((
-                            CliTurnError::new(
-                                "attachment_staging_failed",
-                                format!("첨부 파일 읽기 전용 격리 작업이 실패했습니다: {err}"),
-                            ),
-                            snapshot_evidence(&evidence_sink),
-                        ));
-                    }
+                Ok(Ok(staged)) => staged,
+                Ok(Err(err)) => {
+                    return Err((
+                        CliTurnError::new(
+                            "attachment_staging_failed",
+                            format!("첨부 파일 읽기 전용 격리에 실패했습니다: {err}"),
+                        ),
+                        snapshot_evidence(&evidence_sink),
+                    ));
                 }
-            } else {
-                None
-            };
+                Err(err) => {
+                    return Err((
+                        CliTurnError::new(
+                            "attachment_staging_failed",
+                            format!("첨부 파일 읽기 전용 격리 작업이 실패했습니다: {err}"),
+                        ),
+                        snapshot_evidence(&evidence_sink),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let (launch_attachments, launch_extra_dirs): (
             &[crate::chat_attachments::SavedChatAttachment],
             &[PathBuf],
-        ) =
-            if effective_permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
-                match staged_ro_attachments.as_ref() {
-                    Some(staged) => (staged.attachments(), staged.readable_dirs()),
-                    None => (&[], &[]),
-                }
-            } else {
-                (&self.attachments, &self.extra_readable_dirs)
-            };
+        ) = if effective_permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite {
+            match staged_ro_attachments.as_ref() {
+                Some(staged) => (staged.attachments(), staged.readable_dirs()),
+                None => (&[], &[]),
+            }
+        } else {
+            (&self.attachments, &self.extra_readable_dirs)
+        };
         let (exec_transport, readonly_mcp_session) =
             if let Ok(provider) = SupportedProvider::from_id(&self.provider) {
                 let session =
@@ -3051,8 +3070,7 @@ async fn run_delegated_bot_turn(
     let cli = BotCliTurn::resolve_for_bot(
         runtime,
         mentioned_bot,
-        delegated_cwd.as_path(),
-        false,
+        (delegated_cwd.as_path(), false),
         None,
         trace.clone(),
         &BotChatOrigin::Routine,
@@ -4109,7 +4127,10 @@ fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec
     let mut dirs = crate::chat_attachments::collect_attachment_parent_dirs(&turn.attachments);
     let candidate = match &turn.origin {
         BotChatOrigin::Session { session_id, .. } => {
-            crate::chat_attachments::session_attachments_dir_if_exists(&runtime.data_dir, session_id)
+            crate::chat_attachments::session_attachments_dir_if_exists(
+                &runtime.data_dir,
+                session_id,
+            )
         }
         BotChatOrigin::Direct | BotChatOrigin::Routine => {
             crate::chat_attachments::bot_conversation_attachments_dir_if_exists(
@@ -4127,10 +4148,7 @@ fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec
     dirs
 }
 
-fn turn_cwd(
-    runtime: &BotChatRuntime,
-    turn: &BotChatTurn,
-) -> Result<(PathBuf, bool), CliTurnError> {
+fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<(PathBuf, bool), CliTurnError> {
     match &turn.origin {
         BotChatOrigin::Direct | BotChatOrigin::Routine => {
             if let Some(cwd) = turn.direct_cwd.clone() {
@@ -4312,8 +4330,7 @@ async fn run_pass_with_failover_and_evidence(
                 },
                 req.tool_profile,
                 req.subagent_roster,
-                Some(None),
-                retry_context.as_deref(),
+                (Some(None), retry_context.as_deref()),
                 |signal| {
                     emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
                 },
@@ -4378,8 +4395,10 @@ async fn run_pass_with_failover_and_evidence(
                     },
                     req.tool_profile,
                     req.subagent_roster,
-                    Some(Some(fallback_model.as_str())),
-                    retry_context.as_deref(),
+                    (
+                        Some(Some(fallback_model.as_str())),
+                        retry_context.as_deref(),
+                    ),
                     |signal| {
                         emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
                     },
@@ -5000,11 +5019,8 @@ fn build_binding_hash_for_cli(
 ) -> Option<String> {
     let provider = SupportedProvider::from_id(&cli.provider).ok()?;
     let isolation_args = provider.isolation_binding_args(IsolationScope::Bot);
-    let effective_permission = ResolvedPermission::for_bot_turn(
-        cli.tool_profile,
-        cli.write_mode,
-        cli.bot_turn_context,
-    );
+    let effective_permission =
+        ResolvedPermission::for_bot_turn(cli.tool_profile, cli.write_mode, cli.bot_turn_context);
     Some(compute_bot_resume_binding_hash(&BotResumeBindingInput {
         provider: provider.id(),
         account: cli.account_id.as_deref(),
@@ -5156,32 +5172,30 @@ async fn run_bot_passes(
 
             let can_resume_isolated = SupportedProvider::from_id(&cli.provider)
                 .is_ok_and(SupportedProvider::supports_isolated_bot_resume);
-            let candidate_token = if can_resume_isolated
-                && !turn.is_deep_drill()
-                && merged_extra.is_none()
-            {
-                let expected_hash = single_base_instructions.as_ref().and_then(|base_inst| {
-                    build_binding_hash_for_cli(
-                        &cli,
-                        base_inst,
-                        execution_mode,
-                        turn.user_seq - 1,
-                        afdesk_ro_enabled,
-                    )
-                });
-                match (
-                    lease.resume_token.as_deref(),
-                    lease.resume_binding_hash.as_deref(),
-                    expected_hash.as_deref(),
-                ) {
-                    (Some(tok), Some(stored), Some(expected)) if stored == expected => {
-                        Some(tok.to_owned())
+            let candidate_token =
+                if can_resume_isolated && !turn.is_deep_drill() && merged_extra.is_none() {
+                    let expected_hash = single_base_instructions.as_ref().and_then(|base_inst| {
+                        build_binding_hash_for_cli(
+                            &cli,
+                            base_inst,
+                            execution_mode,
+                            turn.user_seq - 1,
+                            afdesk_ro_enabled,
+                        )
+                    });
+                    match (
+                        lease.resume_token.as_deref(),
+                        lease.resume_binding_hash.as_deref(),
+                        expected_hash.as_deref(),
+                    ) {
+                        (Some(tok), Some(stored), Some(expected)) if stored == expected => {
+                            Some(tok.to_owned())
+                        }
+                        _ => None,
                     }
-                    _ => None,
-                }
-            } else {
-                None
-            };
+                } else {
+                    None
+                };
 
             let bot_id_for_dec = turn.bot_id().to_owned();
             let conv_id_for_dec = turn.conversation_id.clone();
@@ -6687,8 +6701,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             bot: role_bot,
             ..turn
         };
-        let role_target =
-            find_direct_delegation_target(&role_turn, &bots).expect("no estop error");
+        let role_target = find_direct_delegation_target(&role_turn, &bots).expect("no estop error");
         assert!(role_target.is_none());
 
         let prompt_turn = BotChatTurn {
@@ -6701,7 +6714,10 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(prompt_target.0["botId"], "drill-id");
         assert_eq!(prompt_target.1, "B2B SaaS 온보딩 시장 조사");
 
-        let code_masked = resolve_mentioned_bot("Check `@딥드릴` and https://example.com/@딥드릴 only", &bots);
+        let code_masked = resolve_mentioned_bot(
+            "Check `@딥드릴` and https://example.com/@딥드릴 only",
+            &bots,
+        );
         assert!(code_masked.is_none());
         let fenced_masked = resolve_mentioned_bot("```\n@딥드릴 inside fence\n```", &bots);
         assert!(fenced_masked.is_none());
@@ -8069,8 +8085,7 @@ done
         let direct_cli = BotCliTurn::resolve_for_bot(
             &runtime,
             &bot,
-            &data_dir,
-            false,
+            (&data_dir, false),
             None,
             trace.clone(),
             &BotChatOrigin::Direct,
@@ -8092,8 +8107,7 @@ done
         let project_cli = BotCliTurn::resolve_for_bot(
             &runtime,
             &bot,
-            &project_dir,
-            true,
+            (&project_dir, true),
             None,
             trace,
             &BotChatOrigin::Session {
@@ -8201,7 +8215,9 @@ done
         let state = Arc::new(Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
         let runtime = BotChatRuntime {
-            db: Arc::new(DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db2")),
+            db: Arc::new(
+                DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db2"),
+            ),
             state,
             realtime,
             data_dir: data_dir.clone(),
@@ -8218,8 +8234,8 @@ done
             fs::write(&tampered_bot, b"not-a-dir").expect("block bot dir");
             let mut bad_turn = turn_default.clone_for_subagent();
             bad_turn.bot["botId"] = json!("tampered-bot");
-            let err = turn_cwd(&runtime, &bad_turn)
-                .expect_err("tampered bot workspace must fail closed");
+            let err =
+                turn_cwd(&runtime, &bad_turn).expect_err("tampered bot workspace must fail closed");
             assert_eq!(err.code, "bot_workspace_unavailable");
             let _ = fs::remove_file(&tampered_bot);
         }

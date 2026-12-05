@@ -16,6 +16,7 @@ use af_desk_server::bot_chat_runner::{
     should_reseed_bot_resume, should_retry_bot_session_not_found,
 };
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::event_hub::Batch4State;
 use af_desk_server::providers::claude::CLAUDE_SESSION_NOT_FOUND_SIGNATURES;
 use af_desk_server::providers::codex::CODEX_SESSION_NOT_FOUND_SIGNATURES;
 use af_desk_server::providers::drivers::{
@@ -26,7 +27,6 @@ use af_desk_server::providers::{
     TurnExecutionEvidence,
 };
 use af_desk_server::routes_batch3::Batch3State;
-use af_desk_server::routes_batch4::Batch4State;
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::session_runner::{CliUsageSnapshot, ToolProfile};
 use bytes::Bytes;

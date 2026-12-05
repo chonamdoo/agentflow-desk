@@ -19,9 +19,9 @@ use crate::chat_attachments::{
     register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
     rehydrate_saved_attachments_from_body, validate_chat_attachments,
 };
+use crate::event_hub::sync_db_events_and_notify;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
-use crate::routes_batch4::sync_db_events_and_notify;
 use crate::routes_wave0::json_response_opts;
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn, spawn_session_turn};
 
@@ -127,11 +127,18 @@ async fn dispatch_session_turn_action(
     };
     let effort_patch = if !is_control && selection.is_none() {
         let has_effort = raw_body.get("effort").is_some()
-            || raw_body.get("input").and_then(|v| v.get("effort")).is_some();
+            || raw_body
+                .get("input")
+                .and_then(|v| v.get("effort"))
+                .is_some();
         if has_effort {
             let sid_lookup = sid.clone();
             let current = run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await?;
-            ctx.validate_default_turn_effort(&raw_body, &current.provider, current.model.as_deref())?
+            ctx.validate_default_turn_effort(
+                &raw_body,
+                &current.provider,
+                current.model.as_deref(),
+            )?
         } else {
             af_desk_db::write_sessions::TurnEffortPatch::Unchanged
         }
@@ -198,10 +205,7 @@ async fn dispatch_session_turn_action_locked(
         )?;
         let is_duplicate = val.get("duplicate").and_then(Value::as_bool) == Some(true);
         if !is_duplicate && !saved_attachments.is_empty() {
-            let project_id = db
-                .get_session(&sid_c)
-                .ok()
-                .and_then(|s| s.project_id);
+            let project_id = db.get_session(&sid_c).ok().and_then(|s| s.project_id);
             register_saved_attachments_as_artifacts_on_db(
                 db,
                 &data_dir_for_db,
@@ -230,7 +234,10 @@ async fn dispatch_session_turn_action_locked(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            Ok((val, Some((session, thread_id, turn_id, prompt, attachments))))
+            Ok((
+                val,
+                Some((session, thread_id, turn_id, prompt, attachments)),
+            ))
         } else {
             Ok((val, None))
         }
@@ -435,7 +442,11 @@ pub async fn handle(
                     );
                 }
                 let attachments = if saved_attachments.is_empty() {
-                    rehydrate_saved_attachments_from_body(&sanitized_body, &data_dir_for_db, Some(db))
+                    rehydrate_saved_attachments_from_body(
+                        &sanitized_body,
+                        &data_dir_for_db,
+                        Some(db),
+                    )
                 } else {
                     saved_attachments
                 };
@@ -658,7 +669,10 @@ pub async fn handle(
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
-                        Ok((val, Some((session, thread_id, turn_id, prompt, attachments))))
+                        Ok((
+                            val,
+                            Some((session, thread_id, turn_id, prompt, attachments)),
+                        ))
                     } else if let Some((thread_id, turn_id, prompt, raw_attachments)) =
                         db.next_queued_session_turn_with_attachments(&sid_c)?
                     {
@@ -668,7 +682,10 @@ pub async fn handle(
                             &data_dir_for_rec,
                             Some(db),
                         );
-                        Ok((val, Some((session, thread_id, turn_id, prompt, attachments))))
+                        Ok((
+                            val,
+                            Some((session, thread_id, turn_id, prompt, attachments)),
+                        ))
                     } else {
                         Ok((val, None))
                     }
@@ -775,17 +792,23 @@ pub async fn handle(
                     {
                         Some(p) => {
                             let shared = db.has_other_live_session_in_worktree(&sid_c, p)?;
-                            let peers = if archive && !shared && session.worktree_removed_at.is_none()
-                            {
-                                db.find_sessions_referencing_worktree(&sid_c, p)?
-                            } else {
-                                Vec::new()
-                            };
+                            let peers =
+                                if archive && !shared && session.worktree_removed_at.is_none() {
+                                    db.find_sessions_referencing_worktree(&sid_c, p)?
+                                } else {
+                                    Vec::new()
+                                };
                             (shared, peers)
                         }
                         None => (false, Vec::new()),
                     };
-                    Ok((session, seq, approved_repo, shared_worktree, worktree_peer_ids))
+                    Ok((
+                        session,
+                        seq,
+                        approved_repo,
+                        shared_worktree,
+                        worktree_peer_ids,
+                    ))
                 })
                 .await;
                 let (mut session, seq, approved_repo, shared_worktree, worktree_peer_ids) =
@@ -1022,7 +1045,10 @@ async fn handle_queue(
         };
         let steer_body = json!({ "input": peeked.input });
         let effort_patch = if steer_body.get("effort").is_some()
-            || steer_body.get("input").and_then(|v| v.get("effort")).is_some()
+            || steer_body
+                .get("input")
+                .and_then(|v| v.get("effort"))
+                .is_some()
         {
             let sid_lookup = sid.clone();
             let current = match run_db(ctx.db, move |db| db.get_session(&sid_lookup)).await {
@@ -1792,10 +1818,10 @@ mod tests {
 
         use crate::auth::IngressMode;
         use crate::config::HostMode;
+        use crate::event_hub::Batch4State;
         use crate::model_discovery::ModelDiscoveryCache;
         use crate::routes_batch2::Batch2State;
         use crate::routes_batch3::{Batch3Context, Batch3State};
-        use crate::routes_batch4::Batch4State;
         use crate::routes_wave0::HostRuntimeState;
 
         let migrations =

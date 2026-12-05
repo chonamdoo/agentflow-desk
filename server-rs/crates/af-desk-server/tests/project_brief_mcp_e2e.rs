@@ -16,6 +16,7 @@ use af_desk_server::bot_chat_runner::{
     run_bot_turn_with_semaphore, shared_bot_turn_semaphore,
 };
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::event_hub::Batch4State;
 use af_desk_server::providers::{
     AccountRuntimeEnv, CodexCodeModeExperiment, IsolationScope, ReadOnlyMcpAttachment,
     ResolvedPermission, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
@@ -33,7 +34,6 @@ use af_desk_server::readonly_brief_mcp::{
     persist_readonly_brief_turn_audit, readonly_brief_tool_definitions,
 };
 use af_desk_server::routes_batch3::Batch3State;
-use af_desk_server::routes_batch4::Batch4State;
 use af_desk_server::server::spawn_server;
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -47,8 +47,7 @@ use tokio::net::TcpStream;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const ANDROID_RESULT_SHA: &str =
-    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ANDROID_RESULT_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const PAYLOAD_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SEALED_SHA: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const ARTIFACT_SHA: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
@@ -382,7 +381,9 @@ fn validate_json_schema(schema: &Value, instance: &Value, path: &str) -> Result<
     if let Some(enum_vals) = schema_obj.get("enum").and_then(Value::as_array)
         && !enum_vals.iter().any(|candidate| candidate == instance)
     {
-        return Err(format!("{path}: value {instance} not in enum {enum_vals:?}"));
+        return Err(format!(
+            "{path}: value {instance} not in enum {enum_vals:?}"
+        ));
     }
 
     if let Some(type_decl) = schema_obj.get("type") {
@@ -468,7 +469,11 @@ fn validate_json_schema(schema: &Value, instance: &Value, path: &str) -> Result<
 }
 
 fn parse_error_payload(result: &Value) -> Value {
-    assert_eq!(result["isError"], json!(true), "expected isError=true: {result}");
+    assert_eq!(
+        result["isError"],
+        json!(true),
+        "expected isError=true: {result}"
+    );
     assert!(
         result.get("structuredContent").is_none(),
         "error responses must omit structuredContent to satisfy outputSchema: {result}"
@@ -526,7 +531,8 @@ impl ProjectBriefBackend for CountingBackend {
         project_id: &'a str,
         af_run_ids: &'a [String],
     ) -> BoxBackendFuture<'a, Result<BTreeMap<String, SealedAfRunReceipt>, SourceError>> {
-        self.inner.list_sealed_af_run_receipts(project_id, af_run_ids)
+        self.inner
+            .list_sealed_af_run_receipts(project_id, af_run_ids)
     }
 
     fn read_af_board<'a>(
@@ -553,7 +559,10 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
         json!({ "protocolVersion": "2025-11-25" }),
     )
     .await;
-    assert_eq!(init["result"]["serverInfo"]["name"], READONLY_BRIEF_SERVER_NAME);
+    assert_eq!(
+        init["result"]["serverInfo"]["name"],
+        READONLY_BRIEF_SERVER_NAME
+    );
 
     let listed = rpc_call(&server, 2, "tools/list", json!({})).await;
     let tools = listed["result"]["tools"].as_array().expect("tools array");
@@ -595,8 +604,12 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
     let brief_result = &brief_resp["result"];
     assert_eq!(brief_result["isError"], json!(false));
     let brief_structured = &brief_result["structuredContent"];
-    validate_json_schema(&output_schemas[TOOL_GET_PROJECT_BRIEF], brief_structured, "brief")
-        .expect("get_project_brief outputSchema conformance");
+    validate_json_schema(
+        &output_schemas[TOOL_GET_PROJECT_BRIEF],
+        brief_structured,
+        "brief",
+    )
+    .expect("get_project_brief outputSchema conformance");
     let brief_text_parsed: Value = serde_json::from_str(
         brief_result["content"][0]["text"]
             .as_str()
@@ -630,7 +643,10 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
         brief_structured["sources"]["qa"]["data"]["latest"]["isAfRunDone"],
         json!(false)
     );
-    assert_eq!(brief_structured["derived"]["qaAllRequiredPass"], json!(false));
+    assert_eq!(
+        brief_structured["derived"]["qaAllRequiredPass"],
+        json!(false)
+    );
     assert_eq!(brief_structured["derived"]["incompleteCount"], json!(1));
     assert_eq!(brief_structured["derived"]["verifiedDoneRuns"], json!(0));
     assert_eq!(brief_structured["derived"]["unverifiedRuns"], json!(1));
@@ -756,7 +772,10 @@ async fn fixed_fixture_brief_and_individual_tools_match_schema_and_semantics() {
     assert_eq!(audit[0].tool_name, TOOL_GET_PROJECT_BRIEF);
     assert_eq!(audit[0].outcome, "ok");
     assert_eq!(audit[0].source_statuses.get("qa"), Some(&SourceStatus::Ok));
-    assert_eq!(audit[0].source_statuses.get("work"), Some(&SourceStatus::Ok));
+    assert_eq!(
+        audit[0].source_statuses.get("work"),
+        Some(&SourceStatus::Ok)
+    );
     assert_eq!(
         audit[0].source_statuses.get("afCore"),
         Some(&SourceStatus::Ok)
@@ -923,7 +942,10 @@ async fn cross_project_rejection_and_qa_read_partial_degradation() {
     let sc = &partial["result"]["structuredContent"];
     assert_eq!(sc["sources"]["qa"]["status"], "error");
     assert_eq!(sc["sources"]["qa"]["error"]["code"], "qa_read_forbidden");
-    assert_eq!(sc["sources"]["qa"]["data"]["stats"]["attemptsQueries"], json!(0));
+    assert_eq!(
+        sc["sources"]["qa"]["data"]["stats"]["attemptsQueries"],
+        json!(0)
+    );
     assert_eq!(sc["sources"]["work"]["status"], "ok");
     assert_eq!(sc["sources"]["afCore"]["status"], "ok");
     assert_eq!(sc["derived"]["qaAllRequiredPass"], json!(false));
@@ -961,12 +983,10 @@ async fn partial_failure_preserves_healthy_sources_and_marks_only_af_core() {
     assert_eq!(err_sc["derived"]["incompleteCount"], json!(1));
 
     let bad_json_fixture = FixtureEnv::setup("af-bad-json", 0, Some("not-valid-json{{{"));
-    let bad_json_server = ReadOnlyBriefMcpServer::start(
-        bad_json_fixture.bot_id.clone(),
-        bad_json_fixture.backend(),
-    )
-    .await
-    .expect("start server");
+    let bad_json_server =
+        ReadOnlyBriefMcpServer::start(bad_json_fixture.bot_id.clone(), bad_json_fixture.backend())
+            .await
+            .expect("start server");
     bad_json_server.open();
 
     let bad_resp = rpc_call(
@@ -1041,7 +1061,15 @@ async fn zero_side_effects_on_db_tables_and_af_calls_log_and_redaction() {
         .collect();
     assert!(!lines.is_empty());
     let write_verbs = [
-        "start", "abort", "merge", "publish", "pause", "resume", "hold", "approve", "decide",
+        "start",
+        "abort",
+        "merge",
+        "publish",
+        "pause",
+        "resume",
+        "hold",
+        "approve",
+        "decide",
         "reconcile",
     ];
     for entry in &lines {
@@ -1073,7 +1101,10 @@ async fn auth_hardening_turn_lifecycle_and_six_call_cap() {
         server.port(),
         "POST",
         "/wrong",
-        &[("host", valid_host.clone()), ("authorization", valid_auth.clone())],
+        &[
+            ("host", valid_host.clone()),
+            ("authorization", valid_auth.clone()),
+        ],
         ping_body.clone(),
     )
     .await;
@@ -1123,7 +1154,10 @@ async fn auth_hardening_turn_lifecycle_and_six_call_cap() {
         server.port(),
         "GET",
         "/mcp",
-        &[("host", valid_host.clone()), ("authorization", valid_auth.clone())],
+        &[
+            ("host", valid_host.clone()),
+            ("authorization", valid_auth.clone()),
+        ],
         Vec::new(),
     )
     .await;
@@ -1147,7 +1181,10 @@ async fn auth_hardening_turn_lifecycle_and_six_call_cap() {
         server.port(),
         "POST",
         "/mcp",
-        &[("host", valid_host.clone()), ("authorization", valid_auth.clone())],
+        &[
+            ("host", valid_host.clone()),
+            ("authorization", valid_auth.clone()),
+        ],
         b"{not-json".to_vec(),
     )
     .await;
@@ -1158,7 +1195,10 @@ async fn auth_hardening_turn_lifecycle_and_six_call_cap() {
         server.port(),
         "POST",
         "/mcp",
-        &[("host", valid_host.clone()), ("authorization", valid_auth.clone())],
+        &[
+            ("host", valid_host.clone()),
+            ("authorization", valid_auth.clone()),
+        ],
         oversized,
     )
     .await;
@@ -1175,9 +1215,12 @@ async fn auth_hardening_turn_lifecycle_and_six_call_cap() {
         .await
         .expect("write incomplete");
     let mut raw_resp = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(8), slow_stream.read_to_end(&mut raw_resp))
-        .await
-        .expect("timeout response");
+    let _ = tokio::time::timeout(
+        Duration::from_secs(8),
+        slow_stream.read_to_end(&mut raw_resp),
+    )
+    .await
+    .expect("timeout response");
     let status_line = String::from_utf8_lossy(&raw_resp);
     assert!(
         status_line.starts_with(&format!(
@@ -1395,7 +1438,10 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
     });
     let codex_spec = codex_default.spawn_spec();
     assert_eq!(
-        codex_spec.env.get(READONLY_BRIEF_TOKEN_ENV_VAR).map(String::as_str),
+        codex_spec
+            .env
+            .get(READONLY_BRIEF_TOKEN_ENV_VAR)
+            .map(String::as_str),
         Some(token)
     );
     assert!(
@@ -1436,12 +1482,21 @@ fn provider_argv_isolation_raii_cleanup_and_codex_codemode_flag() {
     let tools_pos = codex_spec
         .args
         .iter()
-        .position(|a| a.starts_with(&format!("mcp_servers.{READONLY_BRIEF_SERVER_NAME}.enabled_tools=")))
+        .position(|a| {
+            a.starts_with(&format!(
+                "mcp_servers.{READONLY_BRIEF_SERVER_NAME}.enabled_tools="
+            ))
+        })
         .expect("codex mcp enabled_tools");
     assert!(url_pos < sep_pos);
     assert!(tok_pos < sep_pos);
     assert!(tools_pos < sep_pos);
-    assert!(!codex_spec.args.iter().any(|a| a == "code_mode" || a == "code_mode_only"));
+    assert!(
+        !codex_spec
+            .args
+            .iter()
+            .any(|a| a == "code_mode" || a == "code_mode_only")
+    );
 
     let mut codemode_attachment = attachment.clone();
     codemode_attachment.codex_code_mode = Some(CodexCodeModeExperiment::CodeMode);
@@ -1791,18 +1846,12 @@ sys.stdout.write(json.dumps({{"type": "result", "result": "claude brief ok", "se
             .iter()
             .find(|e| e["provider"] == expected_provider && e.get("brief").is_some())
             .unwrap_or_else(|| panic!("missing brief call for {expected_provider}: {entries:?}"));
-        assert_eq!(
-            brief_entry["brief"]["schema"],
-            PROJECT_BRIEF_SCHEMA_VERSION
-        );
+        assert_eq!(brief_entry["brief"]["schema"], PROJECT_BRIEF_SCHEMA_VERSION);
         assert_eq!(
             brief_entry["brief"]["derived"]["qaAllRequiredPass"],
             json!(false)
         );
-        assert_eq!(
-            brief_entry["brief"]["derived"]["incompleteCount"],
-            json!(1)
-        );
+        assert_eq!(brief_entry["brief"]["derived"]["incompleteCount"], json!(1));
         assert_eq!(
             brief_entry["brief"]["derived"]["verifiedDoneRuns"],
             json!(0)
@@ -1960,8 +2009,9 @@ async fn mixed_done_sealed_unverified_and_in_progress_runs_classify_three_ways()
 async fn shared_turn_budget_enforces_six_call_cap_across_failover_passes_and_records_evidence() {
     let fixture = FixtureEnv::setup("failover-budget", 0, None);
     let budget = TurnReadOnlyCallBudget::default_budget();
-    let evidence_sink: TurnExecutionEvidenceSink =
-        Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(false)));
+    let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
+        TurnExecutionEvidence::for_turn(false),
+    ));
 
     let pass1 = ReadOnlyBriefMcpServer::start_with_budget(
         fixture.bot_id.clone(),
@@ -2101,8 +2151,12 @@ async fn shared_contract_snapshot_matches_live_rust_tools_and_output_schemas() {
     for (idx, tool_name) in READONLY_BRIEF_TOOLS.iter().enumerate() {
         let out_schema = &defs_by_name[*tool_name]["outputSchema"];
         let mut snapshot_fixture = snapshot["fixtures"][*tool_name].clone();
-        validate_json_schema(out_schema, &snapshot_fixture, &format!("snapshot.{tool_name}"))
-            .expect("snapshot fixture conforms to Rust outputSchema");
+        validate_json_schema(
+            out_schema,
+            &snapshot_fixture,
+            &format!("snapshot.{tool_name}"),
+        )
+        .expect("snapshot fixture conforms to Rust outputSchema");
 
         let live_resp = rpc_call(
             &server,
@@ -2150,14 +2204,9 @@ fn persist_readonly_brief_turn_audit_records_zero_call_turns_and_surfaces_io_err
     let blocked_dir = temp_dir("audit-persist-err");
     fs::create_dir_all(blocked_dir.join(READONLY_BRIEF_AUDIT_LOG_FILE))
         .expect("create blocking directory at audit log path");
-    let err = persist_readonly_brief_turn_audit(
-        &blocked_dir,
-        "room",
-        "room:r1:run1:hop1",
-        "bot-pm",
-        &[],
-    )
-    .expect_err("unwritable audit path must return Err instead of silently succeeding");
+    let err =
+        persist_readonly_brief_turn_audit(&blocked_dir, "room", "room:r1:run1:hop1", "bot-pm", &[])
+            .expect_err("unwritable audit path must return Err instead of silently succeeding");
     assert!(
         !err.to_string().is_empty(),
         "I/O error must include diagnostic message"
@@ -2383,7 +2432,11 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
         ("room-audit-single", "bot-room-single", "ROOM_SINGLE_CALL"),
         ("room-audit-zero", "bot-room-zero", "ROOM_ZERO_CALL"),
         ("room-audit-deep", "bot-room-deep", "ROOM_DEEP_DRILL"),
-        ("room-audit-ineligible", "bot-room-ineligible", "ROOM_INELIGIBLE"),
+        (
+            "room-audit-ineligible",
+            "bot-room-ineligible",
+            "ROOM_INELIGIBLE",
+        ),
     ] {
         let (st, created_room) = send_authed_api_request(
             port,
@@ -2609,7 +2662,11 @@ sys.stdout.write(json.dumps({"type": "item.completed", "item": {"type": "agent_m
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).expect("parse bot_chat audit line"))
         .collect();
-    assert_eq!(entries.len(), 1, "expected exactly 1 bot_chat audit line: {entries:?}");
+    assert_eq!(
+        entries.len(),
+        1,
+        "expected exactly 1 bot_chat audit line: {entries:?}"
+    );
     assert_eq!(entries[0]["source"], "bot_chat");
     assert_eq!(entries[0]["botId"], fixture.bot_id);
     assert_eq!(entries[0]["subtoolCallsServer"], json!(0));
