@@ -18,7 +18,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 lock_sha() { shasum -a 256 "$LOCK" | cut -d' ' -f1; }
-front_name() { lsappinfo info -only name "$(lsappinfo front)" 2>/dev/null | sed -n 's/^"\(.*\)" ASN.*/\1/p' | head -n1; }
+front_pid() { lsappinfo info -only pid "$(lsappinfo front)" 2>/dev/null | sed -n 's/.*pid = \([0-9][0-9]*\).*/\1/p' | head -n1; }
 
 RESULTS="$RUN/results.txt"
 : > "$RESULTS"
@@ -28,8 +28,10 @@ LOCK_BEFORE=$(lock_sha)
 
 PATCHED=$(sh "$ROOT/tools/gallery/apply-gpui-observe.sh" "$T/gpui-observe" 2> "$RUN/apply.err")
 APPLY_RC=$?
-if [ ! -f "$SPIKE/Cargo.lock" ]; then
+SEED_STAMP="$T/spike-lock-seed.sha"
+if [ ! -f "$SPIKE/Cargo.lock" ] || [ "$(cat "$SEED_STAMP" 2>/dev/null)" != "$LOCK_BEFORE" ]; then
   cp "$LOCK" "$SPIKE/Cargo.lock"
+  printf '%s\n' "$LOCK_BEFORE" > "$SEED_STAMP"
 fi
 BUILD_RC=1
 if [ "$APPLY_RC" -eq 0 ]; then
@@ -37,7 +39,7 @@ if [ "$APPLY_RC" -eq 0 ]; then
     --config "patch.crates-io.gpui.path=\"$PATCHED\"" > "$RUN/spike-build.log" 2>&1
   BUILD_RC=$?
 fi
-PATCH_LINES=$(grep -c '^+[^+]' "$ROOT/tools/gallery/gpui-observe.patch")
+PATCH_LINES=$(( $(grep -c '^+' "$ROOT/tools/gallery/gpui-observe.patch") - $(grep -c '^+++ ' "$ROOT/tools/gallery/gpui-observe.patch") ))
 PATCH_FILES=$(grep -c '^diff --git' "$ROOT/tools/gallery/gpui-observe.patch")
 
 if [ "$BUILD_RC" -ne 0 ]; then
@@ -86,43 +88,51 @@ else
     record D3 FAIL "tree JSON differs between runs (rc=$T1/$T2)"
   fi
 
-  FRONT_BEFORE=$(front_name)
   "$BIN" --pixels "$RUN/pix-1" > "$RUN/pix-1.log" 2>&1
   P1=$?
   GALLERY_SPIKE_HOLD_MS=3000 "$BIN" --pixels "$RUN/pix-2" > "$RUN/pix-2.log" 2>&1 &
   SPID=$!
-  i=0
-  while [ $i -lt 100 ] && ! grep -q '^hold pid=' "$RUN/pix-2.log" 2>/dev/null; do
-    sleep 0.1
-    i=$((i + 1))
-  done
-  FRONT_DURING=$(front_name)
-  WIN_ALL=-1
-  WIN_ON=-1
-  if command -v swift > /dev/null 2>&1; then
-    swift "$ROOT/tools/gallery/window-id.swift" "$SPID" > "$RUN/windows.txt" 2>&1
-    WIN_ALL=$(grep -c '^window ' "$RUN/windows.txt")
-    WIN_ON=$(grep -c 'onscreen=true' "$RUN/windows.txt")
-    WID=$(awk -F'[ =]' '/^window/ { print $3; exit }' "$RUN/windows.txt")
-    if [ -n "${GALLERY_SPIKE_TRY_SCREENCAPTURE:-}" ] && [ -n "$WID" ]; then
-      screencapture -x -o -l "$WID" "$RUN/screencapture.png" > "$RUN/screencapture.log" 2>&1
-      echo "rc=$?" >> "$RUN/screencapture.log"
+  : > "$RUN/front-pids.txt"
+  : > "$RUN/windows.txt"
+  HELD=no
+  SWIFT_RC=missing
+  while kill -0 "$SPID" 2> /dev/null; do
+    FP=$(front_pid)
+    echo "${FP:-none}" >> "$RUN/front-pids.txt"
+    if [ "$HELD" = no ] && grep -q '^hold pid=' "$RUN/pix-2.log" 2> /dev/null; then
+      HELD=yes
+      if command -v swift > /dev/null 2>&1; then
+        swift "$ROOT/tools/gallery/window-id.swift" "$SPID" > "$RUN/windows.txt" 2>&1
+        SWIFT_RC=$?
+      fi
     fi
-  fi
+    sleep 0.1
+  done
   wait "$SPID"
   P2=$?
-  FRONT_AFTER=$(front_name)
+  SAMPLES=$(wc -l < "$RUN/front-pids.txt" | tr -d ' ')
+  NONE=$(grep -c '^none$' "$RUN/front-pids.txt")
+  STOLEN=$(grep -c "^$SPID\$" "$RUN/front-pids.txt")
+  WIN_ALL=$(grep -c '^window ' "$RUN/windows.txt")
+  WIN_ON=$(grep -c 'onscreen=true' "$RUN/windows.txt")
 
   if [ "$P1" -eq 0 ] && [ "$P2" -eq 0 ]; then
-    TOTAL=$(wc -l < "$RUN/pix-1/manifest.txt" | tr -d ' ')
-    SAMEPX=$(awk 'NR == FNR { a[$1] = $4; next } a[$1] == $4 { n++ } END { print n + 0 }' "$RUN/pix-1/manifest.txt" "$RUN/pix-2/manifest.txt")
+    set -- $(awk 'NR == FNR { if ($1 in a) dup++; a[$1] = $4; n1++; next }
+      { n2++; if ($1 in b) dup++; b[$1] = 1; if (!($1 in a)) miss++; else if (a[$1] == $4) same++ }
+      END { print n1 + 0, n2 + 0, same + 0, miss + 0, dup + 0 }' "$RUN/pix-1/manifest.txt" "$RUN/pix-2/manifest.txt")
+    N1=$1 N2=$2 SAMEPX=$3 MISS=$4 DUP=$5
+    INSIDE=$(cat "$RUN/pix-1/manifest.txt" "$RUN/pix-2/manifest.txt" | awk '{
+      split($1, k, "@"); split(k[2], wh, "/"); split(wh[1], d, "x");
+      m = $6; sub("mouse=", "", m); split(m, xy, ",");
+      if (m == "" || (xy[1] >= 0 && xy[1] <= d[1] && xy[2] >= 0 && xy[2] <= d[2])) n++ } END { print n + 0 }')
     UNIQUE=$(awk '{ print $4 }' "$RUN/pix-1/manifest.txt" | sort -u | wc -l | tr -d ' ')
     MINPAINT=$(sed -n 's/.*painted=\([0-9]*\).*/\1/p' "$RUN/pix-1/manifest.txt" | sort -n | head -n1)
     SIZE1=$(awk 'NR == 1 { print $2 " " $3 }' "$RUN/pix-1/manifest.txt")
-    if [ "$TOTAL" -ge 40 ] && [ $((SAMEPX * 100)) -ge $((TOTAL * 99)) ] && [ "$UNIQUE" -gt 1 ] && [ "${MINPAINT:-0}" -gt 0 ]; then
-      record P1 PASS "P-b Metal readback: identical frames $SAMEPX/$TOTAL across two processes; distinct hashes=$UNIQUE; min painted px=$MINPAINT; first=$SIZE1"
+    if [ "$N1" -ge 40 ] && [ "$N1" -eq "$N2" ] && [ "$MISS" -eq 0 ] && [ "$DUP" -eq 0 ] \
+      && [ $((SAMEPX * 100)) -ge $((N1 * 99)) ] && [ "$UNIQUE" -gt 1 ] && [ "${MINPAINT:-0}" -gt 0 ] && [ "$INSIDE" -eq 0 ]; then
+      record P1 PASS "P-b Metal readback: identical frames $SAMEPX/$N1 across two processes (same key set, no duplicates); distinct hashes=$UNIQUE; min painted px=$MINPAINT; cursor inside window in 0/$((N1 + N2)) captures; first=$SIZE1"
     else
-      record P1 FAIL "identical=$SAMEPX/$TOTAL distinct=$UNIQUE min_painted=${MINPAINT:-0}"
+      record P1 FAIL "identical=$SAMEPX lines=$N1/$N2 missing=$MISS dup=$DUP distinct=$UNIQUE min_painted=${MINPAINT:-0} cursor_inside=$INSIDE"
     fi
     MS=$(sed -n 's/^pixels: captures=\([0-9]*\) elapsed_ms=\([0-9]*\).*/\2/p' "$RUN/pix-1.log")
     N=$(sed -n 's/^pixels: captures=\([0-9]*\).*/\1/p' "$RUN/pix-1.log")
@@ -136,36 +146,38 @@ else
     record P2 FAIL "pixel runs rc=$P1/$P2"
   fi
 
-  STOLE=no
-  for f in "$FRONT_BEFORE" "$FRONT_DURING" "$FRONT_AFTER"; do
-    case "$f" in gallery-spike*) STOLE=yes ;; esac
-  done
-  if [ "$WIN_ON" -lt 0 ]; then
-    record P3 UNVERIFIED "swift not found; front app before/during/after: '$FRONT_BEFORE'/'$FRONT_DURING'/'$FRONT_AFTER'"
-  elif [ "$WIN_ON" -eq 0 ] && [ "$STOLE" = no ] && [ "$P2" -eq 0 ]; then
-    record P3 PASS "during capture: spike windows in CGWindowList=$WIN_ALL onscreen=$WIN_ON; front app before/during/after: '$FRONT_BEFORE'/'$FRONT_DURING'/'$FRONT_AFTER'"
+  if [ "$SWIFT_RC" = missing ] && [ "$HELD" = yes ]; then
+    record P3 UNVERIFIED "swift not found; front-app pid samples=$SAMPLES spike_frontmost=$STOLEN none=$NONE"
+  elif [ "$P2" -eq 0 ] && [ "$HELD" = yes ] && [ "$SWIFT_RC" = 0 ] && [ "$WIN_ALL" -ge 1 ] && [ "$WIN_ON" -eq 0 ] \
+    && [ "$SAMPLES" -ge 10 ] && [ "$NONE" -eq 0 ] && [ "$STOLEN" -eq 0 ]; then
+    record P3 PASS "while holding a hidden capture window: spike entries in CGWindowList=$WIN_ALL onscreen=$WIN_ON; front-app pid sampled $SAMPLES times over the whole run, spike pid frontmost 0 times"
   else
-    record P3 FAIL "onscreen windows=$WIN_ON front app before/during/after: '$FRONT_BEFORE'/'$FRONT_DURING'/'$FRONT_AFTER'"
+    record P3 FAIL "rc=$P2 held=$HELD swift_rc=$SWIFT_RC windows=$WIN_ALL onscreen=$WIN_ON samples=$SAMPLES none=$NONE spike_frontmost=$STOLEN"
   fi
 fi
 
 record P4 UNVERIFIED "CI candidate runner (GitHub macOS / self-hosted) not run from this machine"
 
 cargo build --locked --manifest-path "$PRODUCT/Cargo.toml" \
-  --config "patch.crates-io.gpui.path=\"$T/gpui-observe\"" --target-dir "$T/patched-product-target" \
+  --config "patch.crates-io.gpui.path=\"${PATCHED:-$T/gpui-observe}\"" --target-dir "$T/patched-product-target" \
   > "$RUN/direct-locked.log" 2>&1
 DIRECT_RC=$?
 cargo build --locked --manifest-path "$PRODUCT/Cargo.toml" --target-dir "$T/product-target" \
   > "$RUN/product-build.log" 2>&1
 PROD_RC=$?
 LOCK_AFTER=$(lock_sha)
-if [ "$BUILD_RC" -eq 0 ] && [ "$PROD_RC" -eq 0 ] && [ "$LOCK_BEFORE" = "$LOCK_AFTER" ]; then
-  record D4 PASS "separate manifest + --config patch + --target-dir: product Cargo.lock sha256 ${LOCK_BEFORE%"${LOCK_BEFORE#????????????????}"} unchanged, product cargo build --locked rc=0; patch on product manifest itself with --locked rc=$DIRECT_RC (refused, lock untouched)"
+if grep -q 'cannot update the lock file' "$RUN/direct-locked.log"; then
+  REFUSED=yes
 else
-  record D4 FAIL "spike_build_rc=$BUILD_RC product_locked_rc=$PROD_RC lock_before=$LOCK_BEFORE lock_after=$LOCK_AFTER"
+  REFUSED=no
+fi
+if [ "$BUILD_RC" -eq 0 ] && [ "$PROD_RC" -eq 0 ] && [ "$LOCK_BEFORE" = "$LOCK_AFTER" ] && [ "$DIRECT_RC" -ne 0 ] && [ "$REFUSED" = yes ]; then
+  record D4 PASS "separate manifest + --config patch + --target-dir: product Cargo.lock sha256 ${LOCK_BEFORE%"${LOCK_BEFORE#????????????????}"} unchanged, product cargo build --locked rc=0; same patch on the product manifest with --locked rc=$DIRECT_RC (cannot update the lock file), lock unchanged"
+else
+  record D4 FAIL "spike_build_rc=$BUILD_RC product_locked_rc=$PROD_RC direct_rc=$DIRECT_RC direct_refused=$REFUSED lock_before=$LOCK_BEFORE lock_after=$LOCK_AFTER"
 fi
 
-echo "gallery-spike S0 (gpui 0.2.2 + observe patch: $PATCH_FILES files, +$PATCH_LINES lines; macOS $(sw_vers -productVersion))"
+echo "gallery-spike S0 (gpui 0.2.2 + observe patch: $PATCH_FILES files, $PATCH_LINES added lines incl. blank; macOS $(sw_vers -productVersion))"
 FAILS=0
 for c in D1 D2 D3 D4 P1 P2 P3 P4; do
   line=$(grep "^$c|" "$RESULTS" | head -n1)

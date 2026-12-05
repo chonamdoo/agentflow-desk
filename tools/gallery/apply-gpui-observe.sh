@@ -36,7 +36,8 @@ if [ -z "$SRC" ]; then
   exit 2
 fi
 
-STAMP=$(shasum -a 256 "$PATCH" | cut -d' ' -f1)
+SRC_ID=$(cd "$SRC" && find . -type f ! -name '.cargo-ok' | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -d' ' -f1)
+STAMP="$(shasum -a 256 "$PATCH" | cut -d' ' -f1) $SRC_ID"
 if [ -f "$DEST/.observe-stamp" ] && [ "$(cat "$DEST/.observe-stamp")" = "$STAMP" ]; then
   echo "$DEST"
   exit 0

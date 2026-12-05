@@ -1,31 +1,23 @@
 diff --git a/gpui-0.2.2/src/element.rs b/gpui-0.2.2/src/element.rs
-index a3fc6269f..4e0fd0e61 100644
+index a3fc6269f..13094c88b 100644
 --- a/gpui-0.2.2/src/element.rs
 +++ b/gpui-0.2.2/src/element.rs
 @@ -416,6 +416,15 @@ impl<E: Element> Drawable<E> {
                  }
  
                  let bounds = window.layout_bounds(layout_id);
-+                if crate::observe::active() {
++                let _observe = crate::observe::active().then(|| {
 +                    crate::observe::enter(
 +                        type_name::<E>(),
 +                        self.element.id(),
 +                        self.element.source_location(),
 +                        bounds,
 +                        window.content_mask().bounds,
-+                    );
-+                }
++                    )
++                });
                  let node_id = window.next_frame.dispatch_tree.push_node();
                  let prepaint = self.element.prepaint(
                      global_id.as_ref(),
-@@ -426,6 +435,7 @@ impl<E: Element> Drawable<E> {
-                     cx,
-                 );
-                 window.next_frame.dispatch_tree.pop_node();
-+                crate::observe::exit();
- 
-                 if global_id.is_some() {
-                     window.element_id_stack.pop();
 diff --git a/gpui-0.2.2/src/elements/div.rs b/gpui-0.2.2/src/elements/div.rs
 index 4d4e17691..0a25afd94 100644
 --- a/gpui-0.2.2/src/elements/div.rs
@@ -65,10 +57,10 @@ index 805dbbdfe..4b9754765 100644
  pub mod prelude;
 diff --git b/gpui-0.2.2/src/observe.rs b/gpui-0.2.2/src/observe.rs
 new file mode 100644
-index 000000000..4674d3639
+index 000000000..74eb6339a
 --- /dev/null
 +++ b/gpui-0.2.2/src/observe.rs
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,216 @@
 +use crate::{AbsoluteLength, Bounds, ElementId, Pixels, Style, Window, px};
 +use std::cell::RefCell;
 +
@@ -130,7 +122,7 @@ index 000000000..4674d3639
 +    source: Option<&'static core::panic::Location<'static>>,
 +    bounds: Bounds<Pixels>,
 +    clip: Bounds<Pixels>,
-+) {
++) -> ObserveScope {
 +    RECORDER.with(|r| {
 +        if let Some(rec) = r.borrow_mut().as_mut() {
 +            let index = rec.nodes.len();
@@ -148,14 +140,35 @@ index 000000000..4674d3639
 +            rec.stack.push(index);
 +        }
 +    });
++    ObserveScope
 +}
 +
-+pub(crate) fn exit() {
++pub(crate) struct ObserveScope;
++
++impl Drop for ObserveScope {
++    fn drop(&mut self) {
++        RECORDER.with(|r| {
++            if let Some(rec) = r.borrow_mut().as_mut() {
++                rec.stack.pop();
++            }
++        });
++    }
++}
++
++fn containing_width(own: Bounds<Pixels>) -> Pixels {
 +    RECORDER.with(|r| {
-+        if let Some(rec) = r.borrow_mut().as_mut() {
-+            rec.stack.pop();
-+        }
-+    });
++        r.borrow()
++            .as_ref()
++            .and_then(|rec| {
++                let current = *rec.stack.last()?;
++                let parent = &rec.nodes[rec.nodes[current].parent?];
++                let inset = parent.style.as_ref().map_or(0., |s| {
++                    s.padding[1] + s.padding[3] + s.border[1] + s.border[3]
++                });
++                Some(parent.bounds.size.width - px(inset))
++            })
++            .unwrap_or(own.size.width)
++    })
 +}
 +
 +fn with_current(f: impl FnOnce(&mut ObservedNode)) {
@@ -172,10 +185,24 @@ index 000000000..4674d3639
 +    if !active() {
 +        return;
 +    }
-+    let base = AbsoluteLength::Pixels(bounds.size.width);
++    let base = AbsoluteLength::Pixels(containing_width(bounds));
 +    let p = &style.padding;
 +    let b = &style.border_widths;
 +    let c = &style.corner_radii;
++    let padding: [f32; 4] = [
++        p.top.to_pixels(base, rem_size).into(),
++        p.right.to_pixels(base, rem_size).into(),
++        p.bottom.to_pixels(base, rem_size).into(),
++        p.left.to_pixels(base, rem_size).into(),
++    ];
++    let border: [f32; 4] = [
++        b.top.to_pixels(rem_size).into(),
++        b.right.to_pixels(rem_size).into(),
++        b.bottom.to_pixels(rem_size).into(),
++        b.left.to_pixels(rem_size).into(),
++    ];
++    let inner_w = f32::from(bounds.size.width) - padding[1] - padding[3] - border[1] - border[3];
++    let inner_h = f32::from(bounds.size.height) - padding[0] - padding[2] - border[0] - border[2];
 +    let observed = ObservedStyle {
 +        display: format!("{:?}", style.display),
 +        position: format!("{:?}", style.position),
@@ -184,21 +211,19 @@ index 000000000..4674d3639
 +            format!("{:?}", style.overflow.x),
 +            format!("{:?}", style.overflow.y),
 +        ),
-+        padding: [
-+            p.top.to_pixels(base, rem_size).into(),
-+            p.right.to_pixels(base, rem_size).into(),
-+            p.bottom.to_pixels(base, rem_size).into(),
-+            p.left.to_pixels(base, rem_size).into(),
-+        ],
-+        border: [
-+            b.top.to_pixels(rem_size).into(),
-+            b.right.to_pixels(rem_size).into(),
-+            b.bottom.to_pixels(rem_size).into(),
-+            b.left.to_pixels(rem_size).into(),
-+        ],
++        padding,
++        border,
 +        gap: (
-+            style.gap.width.to_pixels(base, rem_size).into(),
-+            style.gap.height.to_pixels(base, rem_size).into(),
++            style
++                .gap
++                .width
++                .to_pixels(AbsoluteLength::Pixels(px(inner_w.max(0.))), rem_size)
++                .into(),
++            style
++                .gap
++                .height
++                .to_pixels(AbsoluteLength::Pixels(px(inner_h.max(0.))), rem_size)
++                .into(),
 +        ),
 +        radius: [
 +            c.top_left.to_pixels(rem_size).into(),
@@ -253,7 +278,7 @@ index 000000000..4674d3639
 +    }
 +}
 diff --git a/gpui-0.2.2/src/platform/mac/metal_renderer.rs b/gpui-0.2.2/src/platform/mac/metal_renderer.rs
-index 9e5d6ec5f..d20fd7c31 100644
+index 9e5d6ec5f..f9e740fa1 100644
 --- a/gpui-0.2.2/src/platform/mac/metal_renderer.rs
 +++ b/gpui-0.2.2/src/platform/mac/metal_renderer.rs
 @@ -371,7 +371,7 @@ impl MetalRenderer {
@@ -265,7 +290,7 @@ index 9e5d6ec5f..d20fd7c31 100644
  
              match command_buffer {
                  Ok(command_buffer) => {
-@@ -416,11 +416,50 @@ impl MetalRenderer {
+@@ -416,11 +416,78 @@ impl MetalRenderer {
          }
      }
  
@@ -287,24 +312,52 @@ index 9e5d6ec5f..d20fd7c31 100644
 +            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
 +        descriptor.set_storage_mode(metal::MTLStorageMode::Managed);
 +        let texture = self.device.new_texture(&descriptor);
-+        let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
-+        let result = self.draw_primitives(scene, &mut instance_buffer, &texture, device_size);
-+        let image = result.ok().map(|command_buffer| {
-+            let blit = command_buffer.new_blit_command_encoder();
-+            blit.synchronize_resource(&texture);
-+            blit.end_encoding();
-+            command_buffer.commit();
-+            command_buffer.wait_until_completed();
-+            let mut bytes = vec![0u8; (width * height * 4) as usize];
-+            texture.get_bytes(
-+                bytes.as_mut_ptr() as *mut std::ffi::c_void,
-+                width * 4,
-+                metal::MTLRegion::new_2d(0, 0, width, height),
-+                0,
-+            );
-+            (width as u32, height as u32, bytes)
-+        });
-+        self.instance_buffer_pool.lock().release(instance_buffer);
++        let layer_size = self.layer.drawable_size();
++        let layer_size: Size<DevicePixels> = size(
++            (layer_size.width.ceil() as i32).into(),
++            (layer_size.height.ceil() as i32).into(),
++        );
++        let intermediate_size = self
++            .path_intermediate_texture
++            .as_ref()
++            .map(|t| (t.width(), t.height()));
++        let resized = intermediate_size != Some((width, height));
++        if resized {
++            self.update_path_intermediate_textures(device_size);
++        }
++        let image = loop {
++            let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
++            match self.draw_primitives(scene, &mut instance_buffer, &texture, device_size) {
++                Ok(command_buffer) => {
++                    let blit = command_buffer.new_blit_command_encoder();
++                    blit.synchronize_resource(&texture);
++                    blit.end_encoding();
++                    command_buffer.commit();
++                    command_buffer.wait_until_completed();
++                    self.instance_buffer_pool.lock().release(instance_buffer);
++                    let mut bytes = vec![0u8; (width * height * 4) as usize];
++                    texture.get_bytes(
++                        bytes.as_mut_ptr() as *mut std::ffi::c_void,
++                        width * 4,
++                        metal::MTLRegion::new_2d(0, 0, width, height),
++                        0,
++                    );
++                    break Some((width as u32, height as u32, bytes));
++                }
++                Err(err) => {
++                    log::error!("observe_render_image: {err}. retrying with larger instance buffer");
++                    let mut instance_buffer_pool = self.instance_buffer_pool.lock();
++                    let buffer_size = instance_buffer_pool.buffer_size;
++                    if buffer_size >= 256 * 1024 * 1024 {
++                        break None;
++                    }
++                    instance_buffer_pool.reset(buffer_size * 2);
++                }
++            }
++        };
++        if resized {
++            self.update_path_intermediate_textures(layer_size);
++        }
 +        image
 +    }
 +
@@ -317,7 +370,7 @@ index 9e5d6ec5f..d20fd7c31 100644
          viewport_size: Size<DevicePixels>,
      ) -> Result<metal::CommandBuffer> {
          let command_queue = self.command_queue.clone();
-@@ -1158,7 +1197,7 @@ impl MetalRenderer {
+@@ -1158,7 +1225,7 @@ impl MetalRenderer {
  
  fn new_command_encoder<'a>(
      command_buffer: &'a metal::CommandBufferRef,
@@ -326,7 +379,7 @@ index 9e5d6ec5f..d20fd7c31 100644
      viewport_size: Size<DevicePixels>,
      configure_color_attachment: impl Fn(&RenderPassColorAttachmentDescriptorRef),
  ) -> &'a metal::RenderCommandEncoderRef {
-@@ -1167,7 +1206,7 @@ fn new_command_encoder<'a>(
+@@ -1167,7 +1234,7 @@ fn new_command_encoder<'a>(
          .color_attachments()
          .object_at(0)
          .unwrap();

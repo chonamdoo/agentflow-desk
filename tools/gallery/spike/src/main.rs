@@ -21,6 +21,7 @@ use gpui::{
 use serde_json::{Value, json};
 
 const SIDEBAR_WIDTH_PX: f32 = 260.0;
+const FAR_ORIGIN: (f32, f32) = (-20000.0, -20000.0);
 const VIEWPORTS: [(f32, f32); 5] = [
     (900.0, 640.0),
     (1024.0, 700.0),
@@ -355,11 +356,15 @@ struct PixelState {
     out_dir: String,
     manifest: Vec<String>,
     started: Instant,
+    origin: (f32, f32),
+    cursor: Option<(f32, f32)>,
+    hover_at: Option<(f32, f32)>,
 }
 
 struct PixelRoot {
     job: PixelJob,
     state: Rc<RefCell<PixelState>>,
+    armed: Rc<std::cell::Cell<bool>>,
 }
 
 impl Render for PixelRoot {
@@ -367,7 +372,7 @@ impl Render for PixelRoot {
         let palette = theme::ThemePalette::for_mode(self.job.mode);
         let state = self.state.clone();
         let job = self.job;
-        let armed = Rc::new(std::cell::Cell::new(true));
+        let armed = self.armed.clone();
         div()
             .size_full()
             .bg(gpui::rgb(palette.surface_card))
@@ -417,10 +422,16 @@ fn capture(job: PixelJob, state: Rc<RefCell<PixelState>>, window: &mut Window, c
             let file = format!("{}/{}.bgra", st.out_dir, key.replace(['/', '@'], "_"));
             let _ = std::fs::write(&file, &bytes);
         }
+        let mouse = window.mouse_position();
+        let (mx, my) = (f32::from(mouse.x), f32::from(mouse.y));
+        let origin = st.origin;
+        st.cursor = Some((mx + origin.0, my + origin.1));
         st.manifest.push(format!(
-            "{key} {w}x{h} scale={} fnv64={:016x} painted={painted}",
+            "{key} {w}x{h} scale={} fnv64={:016x} painted={painted} mouse={mx:.1},{my:.1} origin={:.0},{:.0}",
             window.scale_factor(),
-            fnv64(&bytes)
+            fnv64(&bytes),
+            origin.0,
+            origin.1
         ));
     }
     if state.borrow().next == 1
@@ -454,9 +465,15 @@ fn open_next(state: Rc<RefCell<PixelState>>, cx: &mut App) {
         }
         let job = st.jobs[st.next];
         st.next += 1;
-        job
+        st.origin = match (st.hover_at, st.cursor) {
+            (Some((tx, ty)), Some((cx, cy))) => ((cx - tx).round(), (cy - ty).round()),
+            (Some(_), None) => (0.0, 0.0),
+            (None, _) => FAR_ORIGIN,
+        };
+        (job, st.origin)
     };
-    let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(job.win_w), px(job.win_h)));
+    let (job, origin) = job;
+    let bounds = Bounds::new(point(px(origin.0), px(origin.1)), size(px(job.win_w), px(job.win_h)));
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -464,7 +481,13 @@ fn open_next(state: Rc<RefCell<PixelState>>, cx: &mut App) {
             focus: false,
             ..Default::default()
         },
-        move |_, cx| cx.new(|_| PixelRoot { job, state }),
+        move |_, cx| {
+            cx.new(|_| PixelRoot {
+                job,
+                state,
+                armed: Rc::new(std::cell::Cell::new(true)),
+            })
+        },
     );
     if let Err(err) = opened {
         eprintln!("FAIL: failed to open hidden window: {err}");
@@ -487,6 +510,12 @@ fn main() {
             out_dir,
             manifest: Vec::new(),
             started: Instant::now(),
+            origin: FAR_ORIGIN,
+            cursor: None,
+            hover_at: std::env::var("GALLERY_SPIKE_HOVER_AT").ok().and_then(|v| {
+                let (x, y) = v.split_once(',')?;
+                Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+            }),
         }));
         Application::new()
             .with_assets(icons::DeskAssets)
@@ -495,7 +524,10 @@ fn main() {
     }
     let out = first.unwrap_or_else(|| "gallery-spike-tree.json".to_string());
     Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1440.0), px(900.0)));
+        let bounds = Bounds::new(
+            point(px(FAR_ORIGIN.0), px(FAR_ORIGIN.1)),
+            size(px(1440.0), px(900.0)),
+        );
         if let Err(err) = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
