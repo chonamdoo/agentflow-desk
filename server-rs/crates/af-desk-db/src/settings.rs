@@ -16,6 +16,7 @@ pub const AF_ATTACH_DEFAULT_MAX_FAST_EXITS: u64 = 3;
 pub const AF_ATTACH_DEFAULT_BACKOFF_MS: u64 = 300_000;
 pub const AF_ATTACH_DEFAULT_MAX_STALLED_TURNS: u64 = 5;
 pub const AF_ATTACH_MAX_STALLED_TURNS_LIMIT: u64 = 100;
+pub const AF_ATTACH_SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,14 +47,17 @@ pub fn read_af_attach_settings(settings: &Value) -> AfAttachSettingsData {
     let fast_exit_threshold_ms = section
         .and_then(|obj| obj.get("fastExitThresholdMs"))
         .and_then(Value::as_u64)
+        .filter(|value| *value <= AF_ATTACH_SAFE_INTEGER_MAX)
         .unwrap_or(AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS);
     let max_fast_exits = section
         .and_then(|obj| obj.get("maxFastExits"))
         .and_then(Value::as_u64)
+        .filter(|value| *value <= AF_ATTACH_SAFE_INTEGER_MAX)
         .unwrap_or(AF_ATTACH_DEFAULT_MAX_FAST_EXITS);
     let backoff_ms = section
         .and_then(|obj| obj.get("backoffMs"))
         .and_then(Value::as_u64)
+        .filter(|value| *value <= AF_ATTACH_SAFE_INTEGER_MAX)
         .unwrap_or(AF_ATTACH_DEFAULT_BACKOFF_MS);
     let max_stalled_turns = section
         .and_then(|obj| obj.get("maxStalledTurns"))
@@ -114,9 +118,8 @@ fn validate_af_attach_int_field(
             },
         });
     };
-    if let Some(max) = max_inclusive
-        && parsed > max
-    {
+    let max = max_inclusive.unwrap_or(AF_ATTACH_SAFE_INTEGER_MAX);
+    if parsed > max {
         return Err(DbError::InvalidInput {
             code: "invalid_settings_patch",
             message: format!("af.attach.{key} must be an integer between 0 and {max}"),
@@ -1922,6 +1925,46 @@ mod tests {
         assert_eq!(legacy_large["af"]["progress"]["maxRetries"], json!(7));
         assert_eq!(legacy_large["af"]["attach"]["unknownExtra"], json!("keep"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn af_attach_legacy_keys_stay_within_safe_integer() {
+        let dir = temp_dir("af-attach-safe-int");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        for legacy_key in ["fastExitThresholdMs", "maxFastExits", "backoffMs"] {
+            let mut ok = Map::new();
+            ok.insert(legacy_key.to_string(), json!(AF_ATTACH_SAFE_INTEGER_MAX));
+            db.patch_settings_json(&dir, &json!({ "af": { "attach": ok } }))
+                .expect("safe integer max is accepted");
+
+            let mut too_big = Map::new();
+            too_big.insert(
+                legacy_key.to_string(),
+                json!(AF_ATTACH_SAFE_INTEGER_MAX + 1),
+            );
+            let err = db
+                .patch_settings_json(&dir, &json!({ "af": { "attach": too_big } }))
+                .expect_err("above safe integer must fail");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                }
+            ));
+        }
+
+        let stored = json!({ "af": { "attach": {
+            "fastExitThresholdMs": AF_ATTACH_SAFE_INTEGER_MAX + 1,
+            "maxFastExits": AF_ATTACH_SAFE_INTEGER_MAX + 1,
+            "backoffMs": AF_ATTACH_SAFE_INTEGER_MAX + 1
+        } } });
+        assert_eq!(
+            read_af_attach_settings(&stored),
+            AfAttachSettingsData::default()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
