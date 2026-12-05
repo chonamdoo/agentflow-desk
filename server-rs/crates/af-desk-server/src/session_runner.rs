@@ -8494,7 +8494,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             stderr,
             usage,
             claude_terminal: terminal,
-            codex_terminal: _,
+            stream_terminal: _,
         } = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             crate::providers::drivers::collect_child_output_with_limits(

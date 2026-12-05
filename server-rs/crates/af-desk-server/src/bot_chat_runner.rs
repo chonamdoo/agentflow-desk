@@ -437,6 +437,20 @@ impl JsonStreamIngestor for LegacySubagentIngestor {
             }
         }
     }
+
+    fn tracks_stream_terminal(&self) -> bool {
+        true
+    }
+
+    fn stream_terminal_text(&self, val: &Value) -> Option<String> {
+        legacy_subagent_terminal_text(val)
+    }
+}
+
+fn legacy_subagent_terminal_text(val: &Value) -> Option<String> {
+    non_empty_trimmed(val.get("result"))
+        .or_else(|| non_empty_trimmed(val.get("response")))
+        .or_else(|| non_empty_trimmed(val.get("text")))
 }
 
 fn legacy_subagent_is_cli_error(stdout: &str) -> bool {
@@ -549,9 +563,17 @@ where
         fallback_tracker.feed_bytes(out.stdout.as_bytes());
         fallback_tracker.finish()
     });
-    if out.status.success() && !legacy_subagent_is_cli_error(&out.stdout) {
-        let parsed =
+    let failed = if out.stdout_truncated {
+        out.stream_terminal.pending_error.is_some()
+    } else {
+        legacy_subagent_is_cli_error(&out.stdout)
+    };
+    if out.status.success() && !failed {
+        let mut parsed =
             parse_legacy_subagent_output(&out.stdout, out.stdout_truncated, out.streamed_files);
+        if out.stdout_truncated {
+            parsed.text = out.stream_terminal.text.clone().unwrap_or_default();
+        }
         let machine_fallback =
             parsed.text == out.stdout.trim() && !parse_json_objects_rev(&out.stdout).is_empty();
         return Ok(ProviderCliOutput {
@@ -561,9 +583,13 @@ where
             routing_call: None,
         });
     }
+    let error_output = match out.stream_terminal.pending_error.as_deref() {
+        Some(record) if out.stdout_truncated => record,
+        _ => out.stdout.as_str(),
+    };
     let mut err = classify_cli_turn_error(
         provider_label,
-        &out.stdout,
+        error_output,
         &String::from_utf8_lossy(&out.stderr_bytes),
         out.status.code(),
     );
@@ -8330,5 +8356,93 @@ done
             "실행 실패 · 결과를 안전하게 저장할 수 없습니다."
         );
         assert_eq!(assistant["toolEvents"], json!([]));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod legacy_stream_terminal_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    const PAST_STDOUT_CAP: &str = r#"pad=$(printf '%01024d' 0)
+i=0
+while [ "$i" -lt 1100 ]; do
+  printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"pad-%s","name":"Read","input":{"path":"%s"}}]}}\n' "$i" "$pad"
+  i=$((i + 1))
+done
+"#;
+
+    async fn run_fake_cursor(body: &str) -> Result<ProviderCliOutput, CliTurnError> {
+        let dir = std::env::temp_dir().join(format!("af-cursor-terminal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bin = dir.join("fake-cursor");
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}")).expect("write fake cursor");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake cursor");
+        let cli = ProviderCli {
+            binary: bin,
+            path: std::env::var("PATH").unwrap_or_default(),
+            cwd: dir.clone(),
+        };
+        let spawn = ProcessSpec {
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+        };
+        let output = run_legacy_readonly_subagent_one_shot(
+            &cli,
+            &spawn,
+            LegacySubagentHarness::Cursor,
+            TurnHandles {
+                provider_label: "cursor",
+                heartbeat_interval: Duration::from_millis(200),
+                usage_sink: None,
+                file_sink: None,
+                activity_sink: None,
+                cancel_rx: None,
+            },
+            |_| {},
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        output
+    }
+
+    #[tokio::test]
+    async fn legacy_truncated_stream_keeps_final_result_after_cap() {
+        let body = format!(
+            r#"printf '%s\n' '{{"type":"result","subtype":"success","result":"early"}}'
+{PAST_STDOUT_CAP}printf '%s\n' '{{"type":"result","subtype":"success","result":"cursor final"}}'
+"#
+        );
+        let output = run_fake_cursor(&body).await.expect("turn succeeds");
+        assert_eq!(output.parsed.text, "cursor final");
+    }
+
+    #[tokio::test]
+    async fn legacy_is_error_result_after_cap_fails_even_on_exit_zero() {
+        let body = format!(
+            r#"printf '%s\n' '{{"type":"result","subtype":"success","result":"early"}}'
+{PAST_STDOUT_CAP}printf '%s\n' '{{"type":"result","is_error":true,"result":"rate limited"}}'
+"#
+        );
+        let Err(err) = run_fake_cursor(&body).await else {
+            panic!("an is_error result after the cap must fail the turn");
+        };
+        assert_ne!(err.code, "empty_cli_response");
+    }
+
+    #[tokio::test]
+    async fn legacy_dropped_final_result_after_cap_does_not_fall_back_to_stale_result() {
+        let body = format!(
+            r#"printf '%s\n' '{{"type":"result","subtype":"success","result":"early"}}'
+{PAST_STDOUT_CAP}printf '%s\n' '{{"type":"result","subtype":"success","result":"cursor final'
+"#
+        );
+        let output = run_fake_cursor(&body)
+            .await
+            .expect("exit zero without error");
+        assert_eq!(output.parsed.text, "");
     }
 }

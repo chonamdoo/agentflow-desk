@@ -715,6 +715,14 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         .to_string();
     let long_snap = fx.wait_session_idle(&long_sid, 1).await;
     assert_eq!(long_snap["turns"][0]["status"], "completed");
+    let long_texts: Vec<&str> = long_snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|rec| rec["item"]["kind"] == "assistant_message")
+        .filter_map(|rec| rec["item"]["text"].as_str())
+        .collect();
+    assert_eq!(long_texts, vec!["long output ok"], "{long_snap}");
     let (status, long_usage) = fx
         .request(
             Method::GET,

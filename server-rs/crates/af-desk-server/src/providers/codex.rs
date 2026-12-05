@@ -14,7 +14,7 @@ use crate::model_discovery::{
 };
 use crate::providers::drivers::{
     extract_codex_item_text, frame_prompt, is_safe_effort_token, json_f64, json_i64,
-    non_empty_trimmed,
+    json_object_has_error_signal, non_empty_trimmed,
 };
 use crate::providers::{
     AccountEnvSpec, ApiKeyEnv, BotRouting, Capabilities, CliSyncSpec, CodexCodeModeExperiment,
@@ -657,6 +657,9 @@ pub(crate) fn codex_object_has_assistant_message(val: &Value) -> bool {
 }
 
 pub(crate) fn codex_assistant_message_text(val: &Value) -> Option<String> {
+    if json_object_has_error_signal(val) {
+        return None;
+    }
     if val.get("type").and_then(Value::as_str) == Some("item.completed")
         && let Some(item) = val.get("item")
         && matches!(
@@ -1042,6 +1045,33 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn codex_assistant_message_text_ignores_records_with_error_signals() {
+        assert_eq!(
+            codex_assistant_message_text(&json!({
+                "type": "item.completed",
+                "item": { "type": "agent_message", "text": "final answer" }
+            }))
+            .as_deref(),
+            Some("final answer")
+        );
+        assert_eq!(
+            codex_assistant_message_text(&json!({
+                "type": "result",
+                "is_error": true,
+                "result": "usage limit reached"
+            })),
+            None
+        );
+        assert_eq!(
+            codex_assistant_message_text(&json!({
+                "type": "turn.failed",
+                "last_agent_message": "partial"
+            })),
+            None
+        );
+    }
 
     #[test]
     fn ingest_codex_extracts_last_context_alongside_total_token_usage() {
