@@ -601,11 +601,11 @@ af --remote <별칭> <동사> [인자…]
 
 착수 전 설계 게이트는 6판에서 모두 닫았다. M1 이후의 레코드, 동사, 스키마는 §15–§25에 있다. §1–§6, §8, §11–§14는 M0의 계약이다. 7판에서 그 가운데 바뀐 곳은 `M0.md` §9의 변경 기록에 패키지별로 적었다.
 
-- **네이티브 데스크톱 클라이언트 목표 (#135).** 네이티브 데스크톱 클라이언트 목표는 **Rust + GPUI(`experiments/desk-gpui`)**다. Electron 포크(`app/apps/desktop`)든 Rust + GPUI 클라이언트든 헤드리스 호스트에 붙을 때 동일한 계약을 따른다: `ssh-attach` 원격 진입(§7.6), 모델 12 화면 표시 규칙 및 취소 대상 고정(§7.2·§8), 그리고 로컬 `af` 미호출(`zero-local-af`: 클라이언트는 로컬에서 `af`를 실행하지 않고 원격 Desk 서버의 단일 호출기만 경유한다).
+- **네이티브 데스크톱 클라이언트 목표 (#135).** 네이티브 데스크톱 클라이언트 목표는 **Rust + GPUI(`experiments/desk-gpui`)**다. Rust + GPUI 클라이언트는 헤드리스 호스트에 붙을 때 다음 계약을 따른다(Electron 포크 `app/apps/desktop`은 `c23a631e8`에서 제거): `ssh-attach` 원격 진입(§7.6), 모델 12 화면 표시 규칙 및 취소 대상 고정(§7.2·§8), 그리고 로컬 `af` 미호출(`zero-local-af`: 클라이언트는 로컬에서 `af`를 실행하지 않고 원격 Desk 서버의 단일 호출기만 경유한다).
 
 ### 7.1 호출기
 
-호스트에서 `af`를 실행하는 단일 spawner는 Wave 4 레거시 TS 서버 은퇴와 함께 `server-rs`(`af-desk-server`)로 일원화한다(`docs/adr/0006-end-codeden-upstream-and-strangler-rust-api-migration.md`). 아래 §7.1 요건(`tools.lock.json`의 `af.path`, `AGENT_FLOW_STATE_ROOT` 해석, `AF_HUMAN_SURFACE=1`, `<home>/af-calls.jsonl` 기록, 기한 및 `publish` 자격 경계)이 `server-rs`에 배선 완료되면 `server-rs`(`af-desk-server`)만이 유일한 `af` spawner가 되며, TypeScript `apps/server/src/af/invoke.ts`는 Wave 4 은퇴 전까지 레거시 Strangler 폴백 전용으로만 유지한다(어느 모드에서도 두 spawner가 동시에 승인된 쓰기 경로가 될 수 없다).
+호스트에서 `af`를 실행하는 단일 spawner는 `server-rs`(`af-desk-server`)다. Wave 4 레거시 TS 서버 은퇴는 `1c2b7368e`에서 끝났다(`docs/adr/0006-end-codeden-upstream-and-strangler-rust-api-migration.md`). 아래 §7.1 요건(`tools.lock.json`의 `af.path`, `AGENT_FLOW_STATE_ROOT` 해석, `AF_HUMAN_SURFACE=1`, `<home>/af-calls.jsonl` 기록, 기한 및 `publish` 자격 경계)은 호출기 `server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`(`invoke_af_with_env`)가 진다. TypeScript `apps/server/src/af/invoke.ts`는 삭제됐다. 두 spawner가 동시에 승인된 쓰기 경로가 될 수 없다는 규칙은 그대로다.
 
 ```ts
 export interface AfCall { argv: string[]; cwd: string; kind: "read" | "write"; timeoutMs?: number;
@@ -627,7 +627,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 ### 7.2 변환표
 
-`apps/server/src/af/routes-table.ts`. 화면 조작 하나에 af 호출 하나다. 조작 목록은 `M1.md` §4. 응답은 af의 종료 코드와 표준 출력을 그대로 담는다. 데스크톱이 결과를 해석해 다른 af 호출을 잇지 않는다. 승인·결정·spec 조작의 인자는 화면이 만들지 않고 `af-board/1`의 `actions[].argv`를 그대로 쓴다(§19).
+`server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`(`build_af_op_argv`). 화면 조작 하나에 af 호출 하나다. 조작 목록은 `M1.md` §4. 응답은 af의 종료 코드와 표준 출력을 그대로 담는다. 데스크톱이 결과를 해석해 다른 af 호출을 잇지 않는다. 승인·결정·spec 조작의 인자는 화면이 만들지 않고 `af-board/1`의 `actions[].argv`를 그대로 쓴다(§19).
 
 - **화면의 표시 규칙과 취소 대상 고정 (모델 12, #135).**
   1. **카드는 `card_state` 그대로 그린다.** 종료 코드 `0`으로 카드를 `CANCELLED`로 바꾸지 않는다(이미 완료된 run에도 `0` + `{"already":"done"}`이 온다).
@@ -680,7 +680,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 | 진입 | 바인딩 | 누가 | 인증 | 되는 것 | 안 되는 것 |
 |---|---|---|---|---|---|
 | `local` (주 리스너) | `127.0.0.1:4317` | VM 안의 프로세스(CLI, 러너의 MCP) | 설치 토큰 | 전부 | — |
-| `ssh-attach` (새로, `headlessHost` 전용) | `127.0.0.1:4327` | SSH 포워드로 들어온 데스크톱 클라이언트(Electron 또는 Rust + GPUI `experiments/desk-gpui`) | **기기 세션 쿠키**(범위 `desktop:attach`). 설치 토큰은 **거절** | 웹 UI, API, 이벤트 WebSocket, Tailscale 진입 켜기와 페어링 | `/mcp`(404), 러너, `/api/shutdown`, `/api/secrets`, LAN 접속 설정(`PUT /api/network`, 비밀번호), `/api/files`·`/api/directories` |
+| `ssh-attach` (새로, `headlessHost` 전용) | `127.0.0.1:4327` | SSH 포워드로 들어온 데스크톱 클라이언트(Rust + GPUI `experiments/desk-gpui`) | **기기 세션 쿠키**(범위 `desktop:attach`). 설치 토큰은 **거절** | 웹 UI, API, 이벤트 WebSocket, Tailscale 진입 켜기와 페어링 | `/mcp`(404), 러너, `/api/shutdown`, `/api/secrets`, LAN 접속 설정(`PUT /api/network`, 비밀번호), `/api/files`·`/api/directories` |
 | `tailscale-remote` + 모바일 세션 | `127.0.0.1:<임시포트>` ← `tailscale serve` | 폰 네이티브 앱 | bearer 세션(`Host == boundHost`) | 기존 모바일 기능 + QA 요청 조회·승인(§27.2) | 기존 거절 목록 + `/api/qa-node/*` |
 | `tailscale-remote` + `qa:node` 세션 (새로) | 같은 리스너 | Mac의 QA 노드 | bearer 세션(범위 `qa:node`) | `/api/qa-node/*`, `GET /api/health` | 그 밖 전부(WebSocket ticket 포함) |
 | `desk-skills` (옵트인 `--listen-local`) | 루프백 IP 리터럴의 `<포트>`만(비루프백 거절) | Desk 동기화기(`af-skills-sync`) | bearer 토큰: 서버는 `DESK_SKILLS_TOKEN`, 동기화기는 `<home>/skills-sync.json`의 `tokenEnv`가 가리키는 환경 변수. `Host` 루프백, `Origin` 거절, `MCP-Protocol-Version: 2026-07-28`·`Mcp-Method`·`Mcp-Name` 대조 | `server/discover`, `skills/list`, `skills/get`, `resources/read`, `resources/list`, `ping`(읽기 전용) | QA 조회·실행, 게시·삭제, Desk DB, 봇 토큰, 그 밖의 모든 메서드 |
@@ -724,13 +724,13 @@ card_state(req, run):
 
 ## 10. watch의 줄
 
-`af status --watch --events`의 기본 이벤트 레코드 형식은 지금 그대로다(`af:af-cli/src/watch.rs:129-155`). 호스트 투영기(`projector.ts`)는 이벤트 본문으로 카드 상태를 재구성하지 않으며(`projection.db`와 보드 상태는 항상 `af status --board` / `--all --board`에서만 읽는다), 줄이 오면 보드를 다시 읽고 회전 인계용 커서 메타(`watch_seq`·종료 stderr의 `--cursor`)만 추출한다.
+`af status --watch --events`의 기본 이벤트 레코드 형식은 지금 그대로다(`af:af-cli/src/watch.rs:129-155`). 호스트 투영기(`projector.ts`, `1c2b7368e`에서 삭제. Rust 대응 [미확인])는 이벤트 본문으로 카드 상태를 재구성하지 않으며(`projection.db`와 보드 상태는 항상 `af status --board` / `--all --board`에서만 읽는다), 줄이 오면 보드를 다시 읽고 회전 인계용 커서 메타(`watch_seq`·종료 stderr의 `--cursor`)만 추출한다.
 
 - **커서 형식과 인계 (Wave 0.2, `M-11`).** `af status --watch --events [--since-seq <u64>] [--cursor <v1:...>]`는 선택적 단조 커서 플래그를 받는다(생략 시 스트림 시작부터 읽는 기존 동작과 하위 호환; 잘못된 형식·범위 초과·`65,536 B` 초과 `--cursor`는 `watch.rs` `parse_cursor`/`run_all_with_sink`가 종료 코드 `2`로 거부).
   - **단일 run watch (`--run <run> --watch --events`):** 해당 단일 run의 `ledger.jsonl`만 추적하며 기존 줄 형식을 바꾸지 않는다(`watch_seq` 미부착). `--since-seq <u64>`(및 `--after-seq`와의 최댓값)로 그 run 원장의 영속 레코드 `seq` 이후부터 이어받는다. 밀린 이벤트를 전부 출력한 **뒤에** 종결 여부를 검사하므로, 종결된 run은 `run.done`을 포함한 모든 이벤트를 출력하고 즉시 종료 코드 `0`으로 끝난다(단일 run 이벤트가 1,000건을 넘어 종료 코드 `1`로 끊기면 stderr의 `--after-seq <seq>`로 종료 코드 `0`이 될 때까지 이어받는다).
   - **전역 watch (`--all --watch --events`):** `<state>/control.jsonl`과 등록된 모든 프로젝트의 run 원장을 추적하며, 내보내는 각 이벤트 JSON 객체에 누적 순번 필드 `"watch_seq": <u64>`를 덧붙인다. 1,000줄 상한(`MAX_EVENTS_DEFAULT`) 도달 시 `format_max_events_error`가 stderr로 `watch_seq`와 영속 위치 기반 복합 커서 `v1:<stream_seq>:<global_seq>[;<project_id>/<run_id>=<seq>,...]`(`stream_seq` = 누적 출력 `watch_seq`, `global_seq` = `<state>/control.jsonl` tail `seq`, `project_id/run_id=seq` = 종결된 run을 포함해 정렬된 `BTreeMap` 순서의 각 run 원장 tail `seq`)를 출력하고 종료 코드 `1`로 끝난다. 커서가 `65,536 B`를 넘어 생략될 때의 대체 경로인 `--since-seq <u64>`는 `run_all_with_sink`가 출력 스트림 앞부분 `watch_seq <= since_seq` 이벤트를 미출력으로 건너뛰며 내부 `cursor.runs`를 전진시킨다. 3,600초 시간 만료 종료 시에는 `watch_seq`를 포함한 타임아웃 줄을 stderr에 내고 종료 코드 `1`로 끝난다. 저장소 제어 원장 변화는 이벤트 수신 시 호출하는 `af status --all --board` 전체 스냅숏으로 수렴한다.
   - **플래그 우선순위:** `--all` watch에 `--cursor`와 `--since-seq`가 함께 주어지면 `--cursor`가 우선한다(`--since-seq`는 `--cursor`가 없을 때만 적용).
-- **회전과 재기동 백오프 (Wave 0.2, `M-11`).** 호스트 투영기(`projector.ts`)는 `watch`가 종료 코드 1로 끝났을 때 상호 배타적인 두 규칙을 적용한다(여기서 "커서 전진"은 `global_seq` 또는 하나 이상의 `(project_id, run_id)` 영속 `seq`가 증가했거나 직전 영속 위치 이후 새 이벤트 `>= 1`건이 출력된 경우만 뜻한다):
+- **회전과 재기동 백오프 (Wave 0.2, `M-11`).** 호스트 투영기(`projector.ts`, `1c2b7368e`에서 삭제. Rust 대응 [미확인])는 `watch`가 종료 코드 1로 끝났을 때 상호 배타적인 두 규칙을 적용한다(여기서 "커서 전진"은 `global_seq` 또는 하나 이상의 `(project_id, run_id)` 영속 `seq`가 증가했거나 직전 영속 위치 이후 새 이벤트 `>= 1`건이 출력된 경우만 뜻한다):
   1. **정상 회전(즉시 재시작):** 커서가 전진했거나 3,600초 시간 창(`TIMEOUT_DEFAULT_S`)이 만료되어 종료한 경우, 직전 종료에서 새 `--cursor`를 받았으면 그 `--cursor`로, 타임아웃 등 새 커서가 없고 기존에 `--cursor`로 시작했던 프로세스면 마지막 `--cursor`로, 커서 없이 시작했거나 `65,536 B` 초과로 커서가 생략된 경우에만 `--since-seq <watch_seq>`로 바로 다시 띄운다.
   2. **무진전 회전(지수 백오프):** 커서가 전진하지 않았고 **그리고** 경과 시간이 3,600초 미만인 채 종료 코드 1이면(첫 회부터 즉시 적용) `0ms` 즉시 재기동하지 않고 지수 백오프(초기 `1,000 ms`, 배수 `2×`, 상한 `60,000 ms`; 커서가 전진하면 `0`으로 리셋)를 적용한다.
 
@@ -872,17 +872,19 @@ card_state(req, run):
 - **필요한 승인 수.** 고정된 바닥이 `single`이면 1, 아니면 `max(min_approvals, 2)`. 승인은 지금처럼 센다: 리뷰 노드의 지금 invocation 창에서 같은 `sha`·`tree_hash`의 `evidence.review`를 `reviewer`(프로바이더 실행 파일)별 최신 판정으로 모으고, `unavailable`은 승인에 넣지 않는다(`af:af-core/src/next.rs`의 리뷰 결정). `request-changes`가 하나라도 있으면 바닥과 무관하게 재작업이다. 그래프의 `min_approvals`와 등록 검사 V10(`min_approvals < 2` 거부)은 그대로다.
 - **바닥을 읽는 곳.** 기준 코드에서 2를 박아 둔 곳을 모두 고정된 바닥의 필요한 승인 수(`required`)로 바꾼다. 하나라도 빠지면 `single` 바닥에 리뷰어 하나인 run(시나리오 B)이 `run.done`에 닿지 못한다.
 
-  | 곳(`af:` 기준 `7860e265`) | 지금 | 바뀜 |
+  | 곳(`af:` 기준 `53c92c3a`. 2026-12-05에 다시 확인했다. `7860e265`와 비교해 줄 번호만 바뀌었고 뜻은 같다) | 지금 | 바뀜 |
   |---|---|---|
   | `crates/af-cli/src/review.rs:756` `job()`의 `min` | `min_approvals.max(2)` | `required` |
   | `crates/af-cli/src/review.rs:1546` 풀 검사 | `slots.len() < min`이면 `min`개의 `unavailable:pool_below_min` | 위의 `min`을 따른다(코드 변경 없음) |
-  | `crates/af-core/src/next.rs:749` 재시도 전 예산 승인 | `admission(…, min_approvals.max(2))` | `admission(…, required)` |
-  | `crates/af-core/src/next.rs:2217` 리뷰 노드의 결정 | `min_approvals.max(2)` | `required` |
-  | `crates/af-core/src/next.rs:2400` `done_step` | `approvals.len() < 2`면 `missing: ["review"]` | `approvals.len() < required` |
-  | `crates/af-cli/src/start.rs:5172` 시작 출력 `reviewers.required`와 `W-REVIEW` 배너(`:5178`의 `pool.len() >= 2`, `:5186-5207`의 "of 2 required") | 2 | 다음 run에 고정될 바닥의 `required`(문구만, 판정 없음) |
-  | `crates/af-cli/src/doctor.rs:758`·`:776` `host.reviewers` | `pool.len() >= 2`, "of 2 required" | 그 프로젝트의 지금 바닥의 `required`(문구만) |
+  | `crates/af-core/src/next.rs:713` 재시도 전 예산 승인 | `admission(…, min_approvals.max(2))` | `admission(…, required)` |
+  | `crates/af-core/src/next.rs:2173` 리뷰 노드의 결정 | `min_approvals.max(2)` | `required` |
+  | `crates/af-core/src/next.rs:2226` 리뷰 노드의 `unavailable` 상한 | 창 안의 `unavailable`이 `unavailable >= 2`면 `ReviewUnavailable`로 막는다(주석: 쓸 수 없는 판정은 회차를 쓰지 않고 한 번 재시도한다) | 그대로 2(코드 변경 없음). 승인 수가 아니라 대략의 재시도 상한이다. `unavailable`은 리뷰어를 가리지 않고 창 안의 전부를 세기 때문이다. `single` 바닥에 리뷰어 하나면 `unavailable` 한 번은 다시 띄우고 두 번째에 막는다. 풀이 비어 `review.rs:1546`이 `min`(= 1)개의 `unavailable:no_reviewer`(샌드박스가 없으면 `unavailable:no_sandbox_backend`)를 쓰면 막히기 전에 아무도 띄우지 않는 바퀴가 한 번 더 돈다(모델 호출 없음) |
+  | `crates/af-core/src/next.rs:2356` `done_step` | `approvals.len() < 2`면 `missing: ["review"]` | `approvals.len() < required` |
+  | `crates/af-cli/src/start.rs:4831` 시작 출력 `reviewers.required`와 `W-REVIEW` 배너(`:4837`의 `pool.len() >= 2`, `:4845-4866`의 "of 2 required") | 2 | 다음 run에 고정될 바닥의 `required`(문구만, 판정 없음) |
+  | `crates/af-cli/src/doctor.rs:780`·`:798` `host.reviewers` | `pool.len() >= 2`, "of 2 required" | 그 프로젝트의 지금 바닥의 `required`(문구만) |
+  | `crates/af-core/src/render.rs:1526` 리뷰 노드 프롬프트의 `## Facts` | `- reviews: {approvals} approval(s) of 2` | 고정된 바닥의 `required`(문구만, 판정 없음) |
 
-  바뀌지 않는 곳: `crates/af-core/src/graph.rs:1918`의 V10(그래프 값은 그대로 2 이상), `crates/af-cli/src/review.rs:1569`의 예산 승인(띄울 슬롯 수 `slots.len()`을 센다. 바닥은 하한이라 독립 단위가 둘이면 둘 다 띄운다), `crates/af-cli/src/start.rs:2838`의 `reviewers.max(2)`(재작업 프롬프트에 넣을 리뷰 묶음의 자리를 잡는 렌더 하한이다. 승인 수가 아니고, 크게 잡을 뿐이라 리뷰어 하나에서도 막지 않는다).
+  바뀌지 않는 곳: `crates/af-core/src/graph.rs:1791`의 V10(그래프 값은 그대로 2 이상), `crates/af-cli/src/review.rs:1569`의 예산 승인(띄울 슬롯 수 `slots.len()`을 센다. 바닥은 하한이라 독립 단위가 둘이면 둘 다 띄운다), `crates/af-cli/src/start.rs:2515`의 `reviewers.max(2)`(재작업 프롬프트에 넣을 리뷰 묶음의 자리를 잡는 렌더 하한이다. 승인 수가 아니고, 크게 잡을 뿐이라 리뷰어 하나에서도 막지 않는다).
 - **독립 단위.** 같은 프로바이더의 모델 둘이나 계정 둘은 독립 리뷰어 하나다. 승인 둘로 세지 않는다. 실행 파일의 동일성은 기준 코드의 `distinct()`(경로, (dev, inode), sha256)가 정한다.
 - **바닥은 하한이다.** 바닥이 `single`이어도 독립 단위가 둘이면 둘 다 띄운다. `unavailable`, 인증 실패, 시간 초과, 유출, 장애는 승인이 아니고, 띄우지 못한 슬롯을 다른 리뷰어가 대신하지 않는다. 실행 중의 구독·로그인 상태로 필요한 승인 수가 낮아지지 않는다.
 - **달성한 독립성**은 새 레코드 없이, 리뷰 노드가 `approve`로 끝날 때 `next()`가 채택한 approve 사실에서 계산한다(§19의 `review.independence`).
@@ -957,7 +959,7 @@ af review set [--project <id|경로>] --slot <provider>[:<model>[:<effort>]]… 
 - `project list`의 출력은 JSON 객체 하나다: `{"projects":[{"id","path","kit":{"version","capabilities","differs_from_machine"},"max_live_runs"}]}`.
 - `project set --review-floor`(`afdesk/6`): 사람만 부를 수 있다(§5.3). 범위 안에서 부르면 2(`forbidden_in_leaf`·`forbidden_role`), 사람이 아닌 주체는 거부하고 쓰지 않는다. 전체 제어 원장에 `project.config{id, max_live_runs, review_floor}`를 적는다(§15.2). 한 옵션만 줘도 다른 값은 가장 최근 `project.config`의 값(`max_live_runs`가 없으면 2, `review_floor`가 없었으면 적지 않는다)을 옮겨 적는다. 이미 시작한 run에는 닿지 않는다(genesis 고정).
 - `review show --json`(`afdesk/6`): 읽기 전용이다. lock을 잡지 않고, 모델을 부르지 않고, 원장에 쓰지 않는다. 표준 출력은 JSON 하나: `{"units":[{"provider","pinned","version","launcher","credential":"env"|"seeded_login"|"host_session"|"none"}],"backend","floor","required","declared":{"slots":[…],"max_parallel"},"profile":"<id>"}`. `units`는 `distinct()`를 지난 고정된 프로바이더 실행 파일이다. `credential`은 인증 수단이 **있는지**만 본다(환경 변수가 설정됐는지, 복사할 로그인 파일이 있는지). 내용을 읽거나 내보내지 않는다. 이 출력은 안내이고 승인의 근거는 원장의 `evidence.review`뿐이다.
-- `review set`(`afdesk/6`): 다음 `af start`가 고정할 스택(`af stack check`와 같은 선택)마다, 그 스택 프로필의 개인 덮어쓰기 `.agent-flow/profiles/<프로필>.local.yaml`에서 `execution.reviewers`와 `review.max_parallel`만 바꾼다. 여러 스택이 같은 프로필이면 그 파일은 한 번 쓴다. 나머지 바이트와 주석은 남긴다. 기준 코드는 고정한 스택들이 같은 `execution` 절로 해석되지 않으면 run을 만들지 않으므로(`af:crates/af-cli/src/start.rs`의 `run_sections_agree`, `stack_conflict`), 한 스택만 바꾸면 다음 `af start`가 막힌다. 그래서 먼저 모든 파일의 새 바이트를 만들고, 그것으로 스택마다 프로필을 다시 해석해 (1) 쓴 값이 해석 결과에 보이는지(그 스택의 `<프로필>@<스택>.local.yaml`이 같은 키를 덮지 않는지), (2) 모든 스택의 `execution` 절과 `review.max_parallel`이 같은지 본다. 둘 다 맞을 때만 파일마다 원자적 rename으로 쓴다. 파일 사이에서 끊기면 다음 `af start`는 `stack_conflict`로 아무것도 만들지 않고, 같은 `review set`을 다시 부르면 맞춰진다. `--slot`이 하나도 없음, 실행기가 없는 프로바이더, 같은 프로바이더 두 번, 1보다 작거나 슬롯 수보다 큰 `--max-parallel`, (1) 또는 (2)가 틀림은 2로 거부하고 아무것도 쓰지 않는다. 범위 안에서 부르면 2(`forbidden_in_leaf`·`forbidden_role`, §5.3). 원장과 제어 원장에는 쓰지 않는다. 리뷰어 설정의 범위는 프로젝트다(워크플로별 리뷰어는 없다). `af start`는 리뷰어 플래그를 받지 않는다(§3.4 그대로).
+- `review set`(`afdesk/6`): `--profile` 없이 부른 다음 `af start`가 고정할 스택(`af stack check`와 같은 선택. 둘 다 `af:crates/af-cli/src/start.rs`의 `pin_stacks`를 프로필 인자 없이 부르고 `AGENT_FLOW_PROFILE`은 읽는다)마다, 그 스택 프로필의 개인 덮어쓰기 `.agent-flow/profiles/<프로필>.local.yaml`에서 `execution.reviewers`와 `review.max_parallel`만 바꾼다. 여러 스택이 같은 프로필이면 그 파일은 한 번 쓴다. 나머지 바이트와 주석은 남긴다. 기준 코드는 고정한 스택들이 같은 `execution` 절로 해석되지 않으면 run을 만들지 않으므로(`af:crates/af-cli/src/start.rs`의 `run_sections_agree`, `stack_conflict`), 한 스택만 바꾸면 다음 `af start`가 막힌다. 그래서 먼저 모든 파일의 새 바이트를 만들고, 그것으로 스택마다 프로필을 다시 해석해 (1) 쓴 값이 해석 결과에 보이는지(그 스택의 `<프로필>@<스택>.local.yaml`이 같은 키를 덮지 않는지), (2) 모든 스택의 `execution` 절과 `review.max_parallel`이 같은지 본다. 둘 다 맞을 때만 파일마다 원자적 rename으로 쓴다. 파일 사이에서 끊기면 다음 `af start`는 `stack_conflict`로 아무것도 만들지 않고, 같은 `review set`을 다시 부르면 맞춰진다. 단, `--max-parallel`만 바꾼 호출이 끊기면 `execution` 절이 스택마다 그대로라 `run_sections_agree`(`RUN_SECTIONS = ["branching", "pr", "execution"]`, `af:crates/af-cli/src/start.rs:1877`)가 막지 않는다. 그때 다음 `af start`는 run을 만들고 첫 스택 프로필의 `review.max_parallel`을 고정한다(§4.5). 능력 보조라 판정과 원장에는 영향이 없고, 같은 `review set`을 다시 부르면 맞춰진다. `af start --profile <id>`는 팀 선언이 `allow_override`에 `explicit`을 둘 때 그 스택을 선택에 더하거나 같은 id의 스택을 바꾸고, 팀 선언이 없고 `AGENT_FLOW_PROFILE`도 없으면 그 스택 하나만 고른다(`start.rs`의 `declared_selection`). 그래서 `--profile`로 시작한 run은 `review set`이 쓰지 않은 프로필을 고정할 수 있고, 그 run의 리뷰어는 그 프로필의 지금 덮어쓰기를 따른다. `review set`은 `--profile`을 받지 않는다. `--slot`이 하나도 없음, 실행기가 없는 프로바이더, 같은 프로바이더 두 번, 1보다 작거나 슬롯 수보다 큰 `--max-parallel`, (1) 또는 (2)가 틀림은 2로 거부하고 아무것도 쓰지 않는다. 범위 안에서 부르면 2(`forbidden_in_leaf`·`forbidden_role`, §5.3). 원장과 제어 원장에는 쓰지 않는다. 리뷰어 설정의 범위는 프로젝트다(워크플로별 리뷰어는 없다). `af start`는 리뷰어 플래그를 받지 않는다(§3.4 그대로).
 - `gc`: `desired`가 `aborted`나 `done`이고 조정이 수렴한(`cleanup.pending`이 빈) run만. 아니면 2. 지금 코드의 워크트리 정리 경로를 부른다.
 
 ### 16.4 `af status --all` (M1)
@@ -1045,7 +1047,7 @@ af merge --run <run> --observed
 
 ### 18.4 역할을 깨우는 길과 출처 (M2, 호스트)
 
-PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`apps/server/src/af/wake.ts`의 `wakeRole(role, project, event)`). 사건마다 출처를 붙인다.
+PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`apps/server/src/af/wake.ts`의 `wakeRole(role, project, event)`. TS 파일은 `1c2b7368e`에서 삭제됐고 Rust 대응은 [미확인]). 사건마다 출처를 붙인다.
 
 | `provenance` / 도구 | 사건 / 동작 | 그 턴에서 허용되는가 |
 |---|---|---|
@@ -1128,7 +1130,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - 더하는 것은 `sessions`의 표시용 열 셋뿐이다: `af_run TEXT`, `af_task TEXT`, `af_attempt INTEGER`.
 - **이 DB를 지워도 af 카드의 동작은 같다.** 붙이기 루프의 대상(§7.3), 대기열의 입력(§15.2의 `start_args`)은 제어 원장에 있다. 사라지는 것은 대화 기록과 화면 설정이다.
 - **af 세션의 프로세스 사건(종료, 충돌)은 세션을 `failed`로 바꾸지 않고 INBOX 행을 만들지 않는다**(§7.5의 P3). 화면의 상태는 투영의 `card_state`뿐이다.
-- 금지 이름은 §9. 서버 DB 파일(`<home>/agentflow.db`, 레거시 계약 명칭 `desk.db` 및 레거시 `codeden.db` 읽기 폴백 보존; `apps/server/src/db/client.ts` Drizzle 관리)은 UI·세션 테이블과 비코딩 P4 봇 도메인 테이블을 단일 스키마로 수용하며, 백업·복원 안전 정화는 §26.4를 따른다(이 DB를 지우거나 복원해도 `af` 코딩 원장과 `<home>/projection.db` 진실은 변하지 않는다).
+- 금지 이름은 §9. 서버 DB 파일(`<home>/agentflow.db`, 레거시 계약 명칭 `desk.db` 및 레거시 `codeden.db` 읽기 폴백 보존; `server-rs/crates/af-desk-db`가 관리: 열기 `src/migrate.rs`의 `DeskDb::open`, SQL 마이그레이션 `server-rs/crates/af-desk-db/migrations/`)은 UI·세션 테이블과 비코딩 P4 봇 도메인 테이블을 단일 스키마로 수용하며, 백업·복원 안전 정화는 §26.4를 따른다(이 DB를 지우거나 복원해도 `af` 코딩 원장과 `<home>/projection.db` 진실은 변하지 않는다).
 - **지속 대화 저장 경계 (`ADR-0005` `DC1`).** `<home>/agentflow.db` 단일 Drizzle 스키마에 지속 대화 식별자, 메시지, 재전송 방지 키 및 원본 작업 참조를 보존할 수 있다. 기존 세션 기록은 참조로 재사용한다. 평문 응답은 메시지로 종결하며 `bot_run`, 산출물 행, `deliverable.sealed`를 생성하지 않는다(`required = 0` 가짜 보고서도 금지). 코딩 상태·승인 답·완료의 사본을 두지 않는다.
 
 ## 21. 등급 C·D의 계약 (M4)
@@ -1268,7 +1270,7 @@ gates:
 
 ### 26.1 단일 코어 경계와 완료 진실 분리 (`F-01`)
 
-- **코딩 실행 완료 단일성(`AGENTS.md` §3).** 저장소와 `.agent-flow/` 원장(`ledger.jsonl`, `control.jsonl`, `abort.intent`, `commit.gate`)을 바꾸는 것은 `af` 동사뿐이며, 코딩 run의 유일한 완료 진실은 `af` run 원장의 `run.done`이다(§2.1, §2.4, §8). `docs/adr/0006-end-codeden-upstream-and-strangler-rust-api-migration.md`에 따른 Wave 4 이관 완료 후 §7.1 요건(`tools.lock.json` `af.path`, `AGENT_FLOW_STATE_ROOT`, `AF_HUMAN_SURFACE=1`, `<home>/af-calls.jsonl`, 기한)이 배선된 `server-rs`(`af-desk-server`)가 Desk의 유일한 `af` spawner이며, TypeScript `apps/server/src/af/invoke.ts`는 Wave 4 은퇴 기간 동안 레거시 전용으로만 유지한다(`apps/server/src/af/control-bridge.ts`는 `invoke.ts`를 주입받아 호출할 뿐 별도 spawner를 두지 않는다). Desk 호스트 코드는 `.agent-flow/*/ledger.jsonl`을 직접 파싱하지 않고 오직 단일 `af` spawner가 실행한 `af` CLI 읽기 출력만 소비한다. P4.5 비코딩 워크플로우(`p45-workflows.ts` / `WorkflowRunner`)는 코딩 커스텀 YAML 조합을 실행·대체하지 않으며, 모든 코딩 위임은 계속 `af_delegate` → `af start` 경로만 사용한다(ADR-0007).
+- **코딩 실행 완료 단일성(`AGENTS.md` §3).** 저장소와 `.agent-flow/` 원장(`ledger.jsonl`, `control.jsonl`, `abort.intent`, `commit.gate`)을 바꾸는 것은 `af` 동사뿐이며, 코딩 run의 유일한 완료 진실은 `af` run 원장의 `run.done`이다(§2.1, §2.4, §8). `docs/adr/0006-end-codeden-upstream-and-strangler-rust-api-migration.md`에 따른 Wave 4 이관 완료 후 §7.1 요건(`tools.lock.json` `af.path`, `AGENT_FLOW_STATE_ROOT`, `AF_HUMAN_SURFACE=1`, `<home>/af-calls.jsonl`, 기한)이 배선된 `server-rs`(`af-desk-server`)가 Desk의 유일한 `af` spawner다(호출기 `server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`). TypeScript `apps/server/src/af/invoke.ts`와 `control-bridge.ts`는 `1c2b7368e`에서 삭제됐다. Desk 호스트 코드는 `.agent-flow/*/ledger.jsonl`을 직접 파싱하지 않고 오직 단일 `af` spawner가 실행한 `af` CLI 읽기 출력만 소비한다. P4.5 비코딩 워크플로우(`p45-workflows.ts` / `WorkflowRunner`)는 코딩 커스텀 YAML 조합을 실행·대체하지 않으며, 모든 코딩 위임은 계속 `af_delegate` → `af start` 경로만 사용한다(ADR-0007).
 - **샌드박스·저장소 비접촉 경계.** Desk 봇 런타임과 봇 샌드박스(Tier 1/2)는 `.agent-flow/`에 쓰기 파일 디스크립터를 열지 않으며, `af`가 관리하는 저장소 작업 트리를 봇 워크스페이스(`<home>/bots/<bot_id>/workspace`)에 쓰기 가능으로 마운트하지 않는다. 봇 샌드박스 안에서는 `af`/`afx` 실행 파일 호출을 금지한다.
 - **비코딩 봇 산출물 영수증(`deliverable.sealed` / `SEALED`).** 리서치·브라우저·스튜디오·인박스·캘린더·재무·운영 등 비코딩 봇 작업(`bot_runs.domain`, 코딩 값 금지)은 서버 DB(`<home>/agentflow.db`, 레거시 명칭 `desk.db`)의 `bot_runs`·`bot_run_events`·`bot_run_steps`·`bot_deliverables`에 기록된다. `bot_run_events`의 신규 정본 기록은 `<home>/agentflow.db` 전용 `bot.*`/`deliverable.*` 이름 공간을 쓰며(`af` 원장 `run.*`과 섞이지 않음), 해시 체인의 정본 계산식은 5-튜플 `SHA-256(UTF-8(JSON.stringify([prevSha256, seq, type, payloadJson, at])))`다. 컷오버 이전 과거 행인 TS `run.state_changed`(TS 5-튜플 해시)와 Rust `run.started`(`server-rs` `write_bots.rs`가 기록한 `seq=1`·`prev_sha256=GENESIS_EVENT_SHA256` payload-only `SHA-256(UTF-8(payloadJson))` 해시)는 기존 행을 재작성하지 않고 **읽기 전용 하위 호환**으로 검증·조회한다. 비코딩 산출물의 완료 영수증 정본 이벤트는 **`deliverable.sealed`**(영수증 상태 **`SEALED`**; 초기 초안의 `receipt.sealed`와 동일 개념이며 정본 명칭을 `deliverable.sealed`로 통일한다)뿐이며, 모델의 완료 문장은 상태 전이 입력이 아니다.
 - **비교차 투영 금지.** `deliverable.sealed` / `SEALED` 및 `bot_runs.state = 'DONE'`은 비코딩 Desk 도메인 전용 영수증이며, 결코 `af` 게이트 입력·`af` 원장 레코드·코딩 카드의 `DONE`/`READY_TO_MERGE`로 투영될 수 없다.
@@ -1280,14 +1282,14 @@ gates:
 ### 26.2 Outer-Loop 코딩 위임과 승인 CAS (`M-01`, `M-02`, `M-03`, `M-04`, `M-06`, `M-08`)
 
 - **닫힌 `ActionClass` 집합과 강제 부작용·상태 가드(`M-06`, `ADR-0005` `DC2`).** 닫힌 `ActionClass` 12종은 `read_local`, `read_remote_verified`, `read_remote`, `draft_local`, `write_scoped`, `write_external`, `send`, `financial`, `destructive`, `bot_contact`, `credential_fill`, `af_delegate`다. L0는 모델 호출 전체를 선차단하지 않으며, 호스트는 제안된 도구 호출마다 닫힌 `ActionClass`와 현재 정책(`decide()`)을 적용한다. 행동 확인은 해당 행동을 `WAITING_APPROVAL`에 두고 단일 SQLite 트랜잭션에서 1회 CAS 소비(`bot_approvals`) 후 실제 실행을 재개한다(대기 중에도 독립 대화 턴은 허용하되 대기 중인 run의 새 스텝은 금지). `bot_run_steps`에서 `kind = 'af_delegate'` 또는 부작용 8종(`write_scoped`, `write_external`, `send`, `financial`, `destructive`, `bot_contact`, `credential_fill`, `af_delegate`)은 호출자 입력과 무관하게 `side_effect = 1`을 강제한다. `startStep`은 `kind = 'precheck'`는 `PRECHECK`, `kind = 'validate'`는 `VERIFYING`, 실행 스텝(`llm_turn`, `tool`, `af_delegate`, `wait`)은 `RUNNING`일 때만 허용하며 `WAITING_APPROVAL`·`WAITING_HUMAN_WALL`·`WAITING_DELEGATION`·`NEEDS_YOU` 및 종결 상태에서는 거부한다.
-- **위임 제출 경로·`origin` 분리·멱등성·원문 승인 결속(`M-04`, `M-08`).** 위임 승인 `payloadSha256`은 UTF-8 문자열 3-튜플 `JSON.stringify([repoId, rawTask, rawAcceptance])`의 무손실 SHA-256으로 계산한다(정규화 해시는 반복 실패 탐지 전용; `--composition`/`--model`/`--effort`/`--managed` 옵션이 추가되어도 3-튜플 승인 해시는 변경하지 않는다). `bot_approvals`의 `af_delegate` 승인 소비는 반드시 현재 위임의 `run_id === req.runId`(및 저장된 `action_id`가 있을 때 `action_id === req.stepId`)에 결속 검증한 뒤 수행한다. 위임 제출은 `apps/server/src/af/invoke.ts`를 통해 `cwd = <repoPath>`에서 기존 `af start --composition <name> [--provider claude|codex] [--model worker=<model>] [--effort worker=<level>] [--managed] --request-id <uuid> --origin bot:<stepId> <task>` 경로(미지정 시 기본 `--composition core-stage1@1`, `--provider`는 `claude | codex` 한정(ADR-0002 C-2), `--effort worker=...`는 `--model worker=...` 동반 필수, `orchestrate@1`·`--model worker=...`는 `--managed` 필수, §1 `origin` 규칙 `^[a-z]+:[A-Za-z0-9_-]{1,64}$`, §3.4 멱등성·§15.2 제어 원장·§16.7 동시 실행 상한·§25.2 대상 지정 적용)로만 호출한다. `stepId`는 모든 봇과 봇 run에 걸쳐 **전역 고유**(UUID/ULID 등 `^[A-Za-z0-9_-]{1,64}$`, `<= 64`자)여야 하므로 같은 봇의 다른 위임이나 `estop` 이후 새 위임이 §3.4 4단계 `conflict_state`에 걸리지 않는다. `--request-id`는 `@codeden/contracts/bots`에 정의한 고정 네임스페이스 상수(`AF_DELEGATION_REQUEST_ID_NAMESPACE`)와 UTF-8 `botRunId + ":" + stepId`로 생성한 결정적 RFC 9562 UUIDv5(36자 소문자 `8-4-4-4-12`)를 `<home>/desk.db`에 먼저 영속한 뒤 직후 `desk_flags.estop`을 재확인한다. 생성된 코딩 run은 §8 `card_state`에 `bot:<stepId>` origin 카드로 투영되며, 인간 승인·병합은 기존 `af-board/1` `actions[].argv` 경로(§7.2, §19)만 사용한다.
-- **위임 완료 검증과 정본 `AfRunReceipt`(`M-01`, `M-02`, `F-07`).** `af_delegate` 스텝의 `DONE_VERIFIED` 및 `type = 'af_run'` 산출물 봉인은 캐시가 아닌 새 `af` CLI 읽기(`invoke.ts` 경유)에서 다음 세 조건을 모두 확인할 때만 허용한다:
+- **위임 제출 경로·`origin` 분리·멱등성·원문 승인 결속(`M-04`, `M-08`).** 위임 승인 `payloadSha256`은 UTF-8 문자열 3-튜플 `JSON.stringify([repoId, rawTask, rawAcceptance])`의 무손실 SHA-256으로 계산한다(정규화 해시는 반복 실패 탐지 전용; `--composition`/`--model`/`--effort`/`--managed` 옵션이 추가되어도 3-튜플 승인 해시는 변경하지 않는다). `bot_approvals`의 `af_delegate` 승인 소비는 반드시 현재 위임의 `run_id === req.runId`(및 저장된 `action_id`가 있을 때 `action_id === req.stepId`)에 결속 검증한 뒤 수행한다. 위임 제출은 호출기 `server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`를 통해 `cwd = <repoPath>`에서 기존 `af start --composition <name> [--provider claude|codex] [--model worker=<model>] [--effort worker=<level>] [--managed] --request-id <uuid> --origin bot:<stepId> <task>` 경로(미지정 시 기본 `--composition core-stage1@1`, `--provider`는 `claude | codex` 한정(ADR-0002 C-2), `--effort worker=...`는 `--model worker=...` 동반 필수, `orchestrate@1`·`--model worker=...`는 `--managed` 필수, §1 `origin` 규칙 `^[a-z]+:[A-Za-z0-9_-]{1,64}$`, §3.4 멱등성·§15.2 제어 원장·§16.7 동시 실행 상한·§25.2 대상 지정 적용)로만 호출한다. `stepId`는 모든 봇과 봇 run에 걸쳐 **전역 고유**(UUID/ULID 등 `^[A-Za-z0-9_-]{1,64}$`, `<= 64`자)여야 하므로 같은 봇의 다른 위임이나 `estop` 이후 새 위임이 §3.4 4단계 `conflict_state`에 걸리지 않는다. `--request-id`는 `@codeden/contracts/bots`에 정의한 고정 네임스페이스 상수(`AF_DELEGATION_REQUEST_ID_NAMESPACE`)와 UTF-8 `botRunId + ":" + stepId`로 생성한 결정적 RFC 9562 UUIDv5(36자 소문자 `8-4-4-4-12`)를 `<home>/desk.db`에 먼저 영속한 뒤 직후 `desk_flags.estop`을 재확인한다. 생성된 코딩 run은 §8 `card_state`에 `bot:<stepId>` origin 카드로 투영되며, 인간 승인·병합은 기존 `af-board/1` `actions[].argv` 경로(§7.2, §19)만 사용한다.
+- **위임 완료 검증과 정본 `AfRunReceipt`(`M-01`, `M-02`, `F-07`).** `af_delegate` 스텝의 `DONE_VERIFIED` 및 `type = 'af_run'` 산출물 봉인은 캐시가 아닌 새 `af` CLI 읽기(`server-rs/crates/af-desk-server/src/features/af_cli/cli.rs` 경유)에서 다음 세 조건을 모두 확인할 때만 허용한다:
   1. §3.7·§19·§25.2의 `af status --project <repoId> --board --run <afRunId>`와 `af status --project <repoId> --run <afRunId> --summary`를 호출해 반환된 최상위 `project.id`(§19)가 `record.repoId`와 일치하고, `runs[0].run === record.afRunId`, `runs[0].desired === "done"`이며, `.summary.sha`(40자 소문자 hex `headCommitSha`)와 `.summary.verify` 배열이 존재함을 확인한다.
   2. 종결된 run에 대해 기존 단일 run watch 명령 `af status --project <repoId> --run <afRunId> --watch --events`(§10·§25.2: `watch_seq` 미부착)를 호출한다. 1,000건 상한으로 종료 코드 `1`이 나오면 stderr의 `--after-seq <seq>`로 종료 코드 `0`이 될 때까지 이어 호출해 `run.done` 이벤트 JSON 줄 원문(개행 제외)을 추출한다.
-  3. Desk `test-tamper-gate.ts`의 판정 결과가 **`passed === true`**여야 한다(공개 `humanOverride` 불리언 금지, `F-13`; Desk 코딩 위임 diff의 lockfile 규칙 `missing_lockfile_update`·`unpinned_dependency_range`에 한해 예외를 허용하더라도 `(approvalId, ownerId, decidedAt, baseCommit, headCommit, ruleVersion, payloadSha256, policyEpoch)`에 결속된 1회용 CAS `bot_approvals` 소비를 통과해 `passed === true`를 얻어야 하며, `deleted_test_file`·`skipped_or_disabled_test`·`protected_profile_or_hook_edit` 및 Rust Core `af` `evidence.integrity`는 결코 우회 불가).
+  3. Desk `test-tamper-gate.ts`(`1c2b7368e`에서 삭제. Rust 판정기 [미확인], 판정 해시 저장 칸은 `af-desk-db/src/af_delegations.rs`의 `tamper_verdict_sha256`)의 판정 결과가 **`passed === true`**여야 한다(공개 `humanOverride` 불리언 금지, `F-13`; Desk 코딩 위임 diff의 lockfile 규칙 `missing_lockfile_update`·`unpinned_dependency_range`에 한해 예외를 허용하더라도 `(approvalId, ownerId, decidedAt, baseCommit, headCommit, ruleVersion, payloadSha256, policyEpoch)`에 결속된 1회용 CAS `bot_approvals` 소비를 통과해 `passed === true`를 얻어야 하며, `deleted_test_file`·`skipped_or_disabled_test`·`protected_profile_or_hook_edit` 및 Rust Core `af` `evidence.integrity`는 결코 우회 불가).
   정본 `AfRunReceipt` 필수 8필드(`@codeden/contracts/bots` 단일 정의)는 비어 있지 않은 문자열 식별자 3필드(`stepId`, `afRunId`, `repoId`), 40자 소문자 hex `headCommitSha`, 64자 소문자 hex 4필드다:
   - `runDoneEventSha256`: 2단계에서 추출한 `run.done` JSON 줄 원문(개행 제외)의 UTF-8 SHA-256.
-  - `tamperVerdictSha256`: `test-tamper-gate.ts`의 결정적 `resultSha256` — 고정 키 순서 `{ ruleVersion, baseCommit, headCommit, passed, inspectedFiles, violations, ownerOverride }` 직렬화의 UTF-8 SHA-256(`baseCommit`/`headCommit`/`ownerOverride` 미지정 시 JSON `null`; `ownerOverride` 존재 시 고정 키 순서 `{ approvalId, ownerId, decidedAt, reason }`; `inspectedFiles`는 UTF-16 코드 단위 오름차순 정렬; `violations`는 고정 키 순서 `{ ruleId, file, line, message, snippet }` 원소를 `(file [UTF-16], line [숫자 오름차순], ruleId [UTF-16], message [UTF-16], snippet [UTF-16])` 순으로 정렬).
+  - `tamperVerdictSha256`: `test-tamper-gate.ts`(위 3과 같이 Rust 판정기 [미확인])의 결정적 `resultSha256` — 고정 키 순서 `{ ruleVersion, baseCommit, headCommit, passed, inspectedFiles, violations, ownerOverride }` 직렬화의 UTF-8 SHA-256(`baseCommit`/`headCommit`/`ownerOverride` 미지정 시 JSON `null`; `ownerOverride` 존재 시 고정 키 순서 `{ approvalId, ownerId, decidedAt, reason }`; `inspectedFiles`는 UTF-16 코드 단위 오름차순 정렬; `violations`는 고정 키 순서 `{ ruleId, file, line, message, snippet }` 원소를 `(file [UTF-16], line [숫자 오름차순], ruleId [UTF-16], message [UTF-16], snippet [UTF-16])` 순으로 정렬).
   - `scopeExecOutputSha256`: 1단계 `--summary` 응답의 `.summary.verify` 배열에 대한 `JSON.stringify(summary.verify)` UTF-8 SHA-256.
   - `compositeArtifactSha256`: `SHA-256(UTF-8(JSON.stringify([afRunId, headCommitSha, runDoneEventSha256, scopeExecOutputSha256])))`.
   `bot_deliverables.artifact_sha256`(`type = 'af_run'`)은 8필드 고정 배열 튜플 `JSON.stringify([stepId, afRunId, repoId, headCommitSha, runDoneEventSha256, tamperVerdictSha256, scopeExecOutputSha256, compositeArtifactSha256])`의 UTF-8 SHA-256으로 계산해 `stepId`·`repoId`·`tamperVerdictSha256` 전부가 결정적으로 `sealed_sha256`에 결속되게 한다.
@@ -1303,7 +1305,7 @@ gates:
 
 ### 26.4 서버 DB(`<home>/agentflow.db`) Drizzle 통합과 백업·복원 안전 정화 (`F-04`, `M-05`, `F-26`, `C-1`)
 
-- **단일 Drizzle 스키마와 트랜잭션(`F-04`, `ADR-0005` `DC1`).** 비코딩 봇 도메인의 영속 테이블(P4 코어·런타임·지속 대화·룸·메모리·위임·트리거·티켓)은 `apps/server/src/db/schema.ts`와 Drizzle 마이그레이션으로 통합 관리하며, 운영 DB에 Drizzle 밖의 `CREATE TABLE IF NOT EXISTS` 자동 생성이나 다중 `DatabaseSync` 핸들 중첩 `BEGIN IMMEDIATE`를 두지 않는다(단일 핸들 + `SAVEPOINT` 지원 코디네이터). 지속 대화 식별자·메시지·재전송 방지 키·원본 작업 참조는 이 단일 스키마에 보존하고 기존 세션 기록은 참조로 재사용하되, 코딩 상태·승인 답·완료의 사본을 두지 않는다.
+- **단일 Drizzle 스키마와 트랜잭션(`F-04`, `ADR-0005` `DC1`).** 비코딩 봇 도메인의 영속 테이블(P4 코어·런타임·지속 대화·룸·메모리·위임·트리거·티켓)은 SQL 마이그레이션(`server-rs/crates/af-desk-db/migrations/`, 적용기 `af-desk-db/src/migrate.rs`)으로 통합 관리하며, 운영 DB에 Drizzle 밖의 `CREATE TABLE IF NOT EXISTS` 자동 생성이나 다중 `DatabaseSync` 핸들 중첩 `BEGIN IMMEDIATE`를 두지 않는다(단일 핸들 + `SAVEPOINT` 지원 코디네이터). 지속 대화 식별자·메시지·재전송 방지 키·원본 작업 참조는 이 단일 스키마에 보존하고 기존 세션 기록은 참조로 재사용하되, 코딩 상태·승인 답·완료의 사본을 두지 않는다.
 - **온라인 백업 및 민감 상태 제외(`F-26`).** `<home>/agentflow.db`(레거시 계약 명칭 `desk.db` 및 레거시 `codeden.db` 읽기·백업 복원 호환 유지) 백업은 실행 중 파일 복사가 아닌 SQLite 온라인 일관 스냅샷(`VACUUM INTO`)으로 생성하며, 기본값(`!includeVault`)에서는 `vault/`와 Chromium 쿠키·세션·`*-wal`/`*-shm` 파일을 명시적으로 제외하고 암호문구 최소 길이(`>= 12` Unicode 코드포인트)를 강제한다.
 - **복원 시 `<home>/agentflow.db` 원자적 정화 및 교체(`M-05`, `C-1`).** Desk 서버는 **살아 있는 동안 내내** `<home>/desk.server.lock`의 상호배제 잠금(커널 `flock`/`LockFileEx` 또는 PID 검증 배타 잠금)을 보유한다. 복원은 같은 `<home>/desk.server.lock` 배타 잠금을 획득해 **열린 서버 프로세스·DB 연결이 0임을 증명한 상태**에서만 수행하며, 스테이징 디렉터리는 원자적 `rename()`을 위해 `<home>/agentflow.db`와 **동일 파일시스템**에 둔다. 기존 운영 `<home>/agentflow.db`(또는 레거시 `codeden.db`)가 있으면 먼저 `PRAGMA wal_checkpoint(TRUNCATE)`로 WAL(특히 WAL에만 있을 수 있는 `estop=1`)을 본 파일에 플러시한 뒤 `live_epoch = MAX(bots.policy_epoch)`, `live_estop`, `live_estop_epoch`를 읽고 닫는다(빈 `<home>`이면 `0`). 이어 스테이징 `agentflow.db`(레거시 아카이브의 `codeden.db`/`desk.db` 엔트리 매핑 수용)를 열어 단일 `BEGIN IMMEDIATE` 트랜잭션 안에서 다음 다섯 항목을 모두 커밋하고 `PRAGMA wal_checkpoint(TRUNCATE)` → 닫기 → 읽기 전용 재열람 검증 → 닫기 및 스테이징 측 임시 `-wal`/`-shm` 제거에 성공한 뒤에만 기존 운영 `agentflow.db-wal`/`agentflow.db-shm`을 제거하고 `rename()` + 부모 디렉터리 `fsync`로 교체한 뒤 잠금을 해제한다(하나라도 실패하면 fail-closed 거부, 운영 경로 무변경):
   1. `desk_flags.estop = MAX(COALESCE(live_estop, 0), COALESCE(backup_estop, 0))` 및 `estop_epoch = MAX(COALESCE(live_estop_epoch, 0), COALESCE(backup_estop_epoch, 0)) + 1`로 비상정지 fail-closed 상태를 보존한다.
@@ -1323,7 +1325,7 @@ gates:
 
 ### 26.5 Opaque Fill 및 샌드박스 격리 경계 (`F-09`, `F-17`, `M-12`, `M-13`)
 
-- **Vault 키 보관·AAD 분리·단일 신뢰 경계(`F-09`).** AES-256-GCM 암호·복호 순수 라이브러리(`vault-crypto.ts`; 초기 P3-2 위치는 `apps/server/src/security/vault-crypto.ts`이며 Wave 7 배선 시 `lint-electron-boundaries` 준수를 위해 `apps/desktop`과 `apps/server`가 공유하는 워크스페이스 패키지 `packages/security/src/vault-crypto.ts`로 승격한다)의 저장 시점 복호화 AAD는 정적 `VaultAadBinding`(`[VAULT_MAGIC, hostId, ownerId, vaultId, origin, purpose]`)만 사용한다. 1회성 `(botId, botRunId, origin, urlSha256, elementSha256, policyEpoch, useId)` 결속은 `bot_approvals` CAS와 `VaultUses.claim`에서 원자적으로 검증한다. Vault 마스터 키 보관(OS 키체인 언래핑)·암호화/복호화·CDP `Input.insertText` 및 직후 `Buffer` 0-초기화는 Electron Main 단일 신뢰 실행기가 전담하며, Server는 암호문과 `VaultAadBinding` 메타데이터만 전달한다(IPC 평문·키 직렬화 0; Electron Main이 없는 헤드리스 모드에서는 `credential_fill`을 fail-closed 거부).
+- **Vault 키 보관·AAD 분리·단일 신뢰 경계(`F-09`).** (보류, 2026-12-05: 아래의 Electron 신뢰 경계는 Electron 셸이 `c23a631e8`에서 제거된 뒤에도 문구를 바꾸지 않았다. 봇 브라우저와 Opaque Fill은 1차에 기능 표지로 닫고 `credential_fill`은 계속 거절하며, 경계는 옮길 때 설계 변경 절차로 다시 정한다. `design/SPEC/notes/ts-retirement-gap-closure.md` U6.) AES-256-GCM 암호·복호 순수 라이브러리(`vault-crypto.ts`; 초기 P3-2 위치는 `apps/server/src/security/vault-crypto.ts`이며 Wave 7 배선 시 `lint-electron-boundaries` 준수를 위해 `apps/desktop`과 `apps/server`가 공유하는 워크스페이스 패키지 `packages/security/src/vault-crypto.ts`로 승격한다)의 저장 시점 복호화 AAD는 정적 `VaultAadBinding`(`[VAULT_MAGIC, hostId, ownerId, vaultId, origin, purpose]`)만 사용한다. 1회성 `(botId, botRunId, origin, urlSha256, elementSha256, policyEpoch, useId)` 결속은 `bot_approvals` CAS와 `VaultUses.claim`에서 원자적으로 검증한다. Vault 마스터 키 보관(OS 키체인 언래핑)·암호화/복호화·CDP `Input.insertText` 및 직후 `Buffer` 0-초기화는 Electron Main 단일 신뢰 실행기가 전담하며, Server는 암호문과 `VaultAadBinding` 메타데이터만 전달한다(IPC 평문·키 직렬화 0; Electron Main이 없는 헤드리스 모드에서는 `credential_fill`을 fail-closed 거부).
 - **Fail-closed 입력·스크린샷·중첩 저장소 보호(`F-17`, `M-12`, `M-13`).** `InputArbiter` 부팅 기본 소유자는 `"none"`이다. 민감 필드가 활성화된 페이지의 스크린샷 마스킹은 프레임별 `liveBoxes`와 `dpr`을 필수 요구한다(누락 시 전송 거부). 중첩된 `.git`·`.agent-flow` 쓰기 차단은 macOS Seatbelt(정규식 재귀 차단), Linux `bwrap`(재귀 탐색 마스킹, 안전 마운트 불가 시 fail-closed 거부), Windows(AppContainer 거부 ACL 또는 `D5` Tier 2 전용) 전 플랫폼에서 동등하게 집행한다.
 - **호스트 읽기 전용 프로젝트 발견 도구 경계(`ADR-0005` `DC3`).** 호스트는 인증된 대화에 최소 등록 카탈로그(`list_registered_projects`)와 별도 열람권 범위 안의 읽기 전용 상태·파일 조회(`inspect_project_status`, `read_project_file`)를 제공할 수 있다. `read_project_file`은 열람권이 부여된 등록 프로젝트 루트 내부만 허용하며 절대경로·상위 디렉터리 탈출(`..`)·심볼릭 링크 탈출·`.git`·`.agent-flow`·시크릿 파일을 차단하고, 읽은 파일 내용은 출처가 있는 데이터(`I4`·`I5`)로 취급한다. 목록 조회·파일 열람·코딩 위임(`af_delegate`)은 독립된 권한이며, 카탈로그 조회나 `PolicySnapshot.allowedRepos`는 설치 capability·파일 열람권·위임권을 부여하지 않는다.
 
@@ -1343,12 +1345,12 @@ gates:
 
 ## 27. 모바일 QA (#135)
 
-모바일 QA는 Desk 서버 DB(`<home>/agentflow.db`, Drizzle 스키마 `schema-qa.ts`)와 Mac 실행기(`app-qa` CLI, P1에서는 `codeden qa-node`)가 담당하는 별도 도메인이다. `af` 원장·중단 프로토콜의 일부가 아니며 모델 13(`design/model/src/bin/qa_lease_model.rs`)이 임대·결과·취소 불변식을 검증한다.
+모바일 QA는 Desk 서버 DB(`<home>/agentflow.db`, 마이그레이션 `server-rs/crates/af-desk-db/migrations/20261126203756_qa_persistence`)와 Mac 실행기(`app-qa` CLI, P1에서는 `codeden qa-node`)가 담당하는 별도 도메인이다. `af` 원장·중단 프로토콜의 일부가 아니며 모델 13(`design/model/src/bin/qa_lease_model.rs`)이 임대·결과·취소 불변식을 검증한다.
 
 ### 27.1 단일 코어 비침범
 
 - **QA는 `af`의 입력이 아니다.** QA 결과(PASS 포함)는 `run.done`, 병합, 릴리스, 카드 완료를 승인하지 않는다(`isAfRunDone: false`).
-- **QA 코드는 `af`를 호출하지 않는다.** `apps/server/src/qa/**`와 `qa-evidence/**`는 호출기(`af/invoke`)나 control bridge를 import할 수 없다(lint 규칙 `no-af-import-from-qa`). 요청의 커밋 SHA는 서버가 가진 `af` 투영의 `prs[].sha`에서만 고르며, 연결 열쇠는 core의 `af_run` id다.
+- **QA 코드는 `af`를 호출하지 않는다.** QA 모듈(`af_desk_db::qa_nodes_leases`, `af_desk_server::qa_browser`)은 호출기(`af_desk_server::features::af_cli`)를 참조할 수 없다(`af-arch-lint` 규칙 `qa-not-import-af-invoker`, `.agent-flow/arch-rules.toml`). 요청의 커밋 SHA는 서버가 가진 `af` 투영의 `prs[].sha`에서만 고르며, 연결 열쇠는 core의 `af_run` id다.
 - **서버가 Mac에 명령을 밀지 않는다.** Mac QA 노드가 당겨서(pull) 실행하며, 서버가 주는 것은 등록된 `suite_id`와 커밋 SHA뿐이다.
 
 ### 27.2 요청, 승인, 인증
@@ -1404,6 +1406,18 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-05, 설계 변경 없음 (§15.2 바닥 표 보강과 `af` 인용 갱신, D-0 리뷰 후속 FU-D1)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§15.2` 바닥 표의 `af` 기준을 `7860e265`에서 `53c92c3a`로 옮기고 줄 번호를 고쳤다(뜻은 같다). 빠졌던 `next.rs:2226`(`unavailable >= 2`, 코드 변경 없음)과 `render.rs:1526`("of 2", 문구만)을 더했다. `§16.3`의 `review set`에 스택 선택이 `--profile` 없는 `af start`와 같다는 것, `--profile`로 시작한 run의 경우, `--max-parallel`만 바꾼 호출이 끊겼을 때 `stack_conflict`가 나지 않는 경우를 적었다 | D-0 리뷰 3회차의 nit 둘과 후속 분류(FU-D1). 새 규칙은 없다 | agentFlow D-0 구현, Desk 없음 |
+
+### 2026-12-05, 설계 변경 없음 (TS 서버 경로를 Rust 위치로 교체, 사용자 승인 D3)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§7`·`§7.1`·`§7.2`·`§7.6`·`§10`·`§18.4`·`§20.2`·`§26.1`·`§26.2`·`§26.4`·`§27`·`§27.1`의 삭제된 TS 경로(`invoke.ts`, `routes-table.ts`, `db/client.ts`, `db/schema.ts`, `schema-qa.ts`, `qa/**`)와 Electron 언급을 확인한 Rust 위치(`features/af_cli/cli.rs`, `af-desk-db` 마이그레이션·`migrate.rs`, `qa-not-import-af-invoker`)로 바꿨다. Rust 대응을 찾지 못한 `projector.ts`·`wake.ts`·`test-tamper-gate.ts`는 `[미확인]`으로 표시했고, `§26.5` Vault의 Electron 신뢰 경계는 U6에 따라 문구를 두고 보류 표시만 더했다 | `1c2b7368e`(TS 서버 은퇴)와 `c23a631e8`(Electron 셸 제거) 뒤 구현자가 없는 파일을 찾지 않게 하기 위함. 규칙의 뜻은 바꾸지 않았다 | 문서만 |
 
 ### 2026-12-05, 설계 변경 (구독 상태 연동 병렬 af 리뷰 D-0, `afdesk/6`, 사람 결정 H1–H9·Q1·Q2, 이슈 번호는 PR 발행 시 연결)
 
