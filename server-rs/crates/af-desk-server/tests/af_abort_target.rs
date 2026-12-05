@@ -59,7 +59,7 @@ impl Harness {
                exit 0\n\
              fi\n\
              printf '[%s]' \"$@\" >> \"{}\"\n\
-             printf '\\n' >> \"{}\"\n\
+             printf '{{human=%s}}\\n' \"${{AF_HUMAN_SURFACE:-}}\" >> \"{}\"\n\
              echo '{{\"ok\":true}}'\n",
             state_root.display(),
             args_log.display(),
@@ -171,7 +171,10 @@ async fn t11_abort_run_sends_abort_with_run() {
         .await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["code"], 0);
-    assert_eq!(h.recorded(), vec![format!("[abort][--run][{RUN_ID}]")]);
+    assert_eq!(
+        h.recorded(),
+        vec![format!("[abort][--run][{RUN_ID}]{{human=1}}")]
+    );
     h.finish();
 }
 
@@ -193,8 +196,8 @@ async fn t12_abort_sends_request_target_and_card_origin() {
     assert_eq!(
         h.recorded(),
         vec![
-            format!("[abort][--request][{REQUEST_ID}]"),
-            "[abort][--origin][card:c-77]".to_string(),
+            format!("[abort][--request][{REQUEST_ID}]{{human=1}}"),
+            "[abort][--origin][card:c-77]{human=1}".to_string(),
         ]
     );
     h.finish();
@@ -203,6 +206,7 @@ async fn t12_abort_sends_request_target_and_card_origin() {
 #[tokio::test]
 async fn t13_untargeted_abort_is_rejected_without_calling_af() {
     let h = Harness::start("t13").await;
+    let other_request = "6b3c1d2e-8f9a-4b0c-9d1e-2f3a4b5c6d7e";
     for (op, body, code) in [
         (
             "abort",
@@ -229,6 +233,52 @@ async fn t13_untargeted_abort_is_rejected_without_calling_af() {
             json!({ "project": h.repo, "request_id": REQUEST_ID, "card": "c-77" }),
             "abort_target_ambiguous",
         ),
+        (
+            "abort",
+            json!({ "project": h.repo, "request_id": REQUEST_ID, "requestId": other_request }),
+            "abort_target_ambiguous",
+        ),
+        (
+            "abort",
+            json!({ "project": h.repo, "card": "c-77", "run": RUN_ID }),
+            "abort_target_ambiguous",
+        ),
+        (
+            "abort",
+            json!({ "project": h.repo, "request_id": "not-a-uuid" }),
+            "invalid_request",
+        ),
+        (
+            "abort",
+            json!({ "project": h.repo, "card": "c-77\u{0}x" }),
+            "invalid_request",
+        ),
+        (
+            "abort",
+            json!({ "project": h.repo, "card": "card:c-77" }),
+            "invalid_request",
+        ),
+        (
+            "abort-run",
+            json!({ "project": h.repo, "run": "-x" }),
+            "invalid_request",
+        ),
+        (
+            "abort-run",
+            json!({ "project": h.repo, "run": format!("{RUN_ID}\u{0}") }),
+            "invalid_request",
+        ),
+        ("abort-run", json!({ "run": RUN_ID }), "invalid_request"),
+        (
+            "claim",
+            json!({ "project": " ", "card": "c-77" }),
+            "invalid_request",
+        ),
+        (
+            "close",
+            json!({ "project": h.repo, "run": "--end-workers" }),
+            "invalid_request",
+        ),
     ] {
         let (st, resp) = h.post(op, body.clone()).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{op} {body} -> {resp}");
@@ -243,11 +293,22 @@ async fn t13_untargeted_abort_is_rejected_without_calling_af() {
 }
 
 #[tokio::test]
-async fn t14_claim_gc_close_follow_m1_translation_table() {
+async fn t14_claim_close_follow_m1_and_gc_is_unavailable() {
     let h = Harness::start("t14").await;
+    let (st, resp) = h
+        .post("gc", json!({ "project": h.repo, "run": RUN_ID }))
+        .await;
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "{resp}");
+    assert_eq!(resp["error"]["code"], "capability_unavailable");
+    assert_eq!(resp["error"]["capability"], "af.gc_run");
+    assert_eq!(resp["error"]["reason"], "core_missing");
+    assert!(
+        !h.args_log.exists(),
+        "gc must not call af: {:?}",
+        h.recorded()
+    );
     for (op, body) in [
         ("claim", json!({ "project": h.repo, "card": "c-77" })),
-        ("gc", json!({ "project": h.repo, "run": RUN_ID })),
         ("close", json!({ "project": h.repo, "run": RUN_ID })),
     ] {
         let (st, resp) = h.post(op, body).await;
@@ -257,9 +318,8 @@ async fn t14_claim_gc_close_follow_m1_translation_table() {
     assert_eq!(
         h.recorded(),
         vec![
-            "[host][claim][--origin][card:c-77]".to_string(),
-            format!("[gc][--run][{RUN_ID}]"),
-            format!("[reconcile][--run][{RUN_ID}][--end-workers]"),
+            "[host][claim][--origin][card:c-77]{human=1}".to_string(),
+            format!("[reconcile][--run][{RUN_ID}][--end-workers]{{human=1}}"),
         ]
     );
     h.finish();
