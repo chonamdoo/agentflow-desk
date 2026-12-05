@@ -555,8 +555,8 @@ describe("AfWorkflowDialog and entry points", () => {
     );
   });
 
-  it("normalizes legacy min_approvals: 3 to 2 on load and save", async () => {
-    const legacyYaml = CUSTOM_YAML.replace("min_approvals: 2", "min_approvals: 3");
+  it("displays stored min_approvals: 3 read-only and sends identical text on check and save without lowering it", async () => {
+    const threeYaml = CUSTOM_YAML.replace("min_approvals: 2", "min_approvals: 3");
     const customItem = {
       id: "team-flow",
       selector: ".agent-flow/compositions/team-flow.yaml",
@@ -567,7 +567,7 @@ describe("AfWorkflowDialog and entry points", () => {
       summary: "4단계 사용자 정의 작업 흐름 (PR 완료)",
       disposition: "pr" as const,
       relPath: ".agent-flow/compositions/team-flow.yaml",
-      yaml: legacyYaml,
+      yaml: threeYaml,
       sha256: "b".repeat(64),
       valid: true,
       errors: [],
@@ -578,6 +578,10 @@ describe("AfWorkflowDialog and entry points", () => {
     vi.spyOn(client, "listAfCompositions").mockResolvedValue(
       makeListResponse({ customs: [customItem] }),
     );
+    const checkSpy = vi.spyOn(client, "checkAfComposition").mockResolvedValue({
+      ok: true,
+      errors: [],
+    });
     const saveSpy = vi.spyOn(client, "saveAfComposition").mockResolvedValue({
       id: "team-flow",
       selector: ".agent-flow/compositions/team-flow.yaml",
@@ -590,12 +594,135 @@ describe("AfWorkflowDialog and entry points", () => {
 
     const reviewRow = await screen.findByTestId("af-workflow-stage-review");
     fireEvent.click(within(reviewRow).getByRole("button", { name: /코드 리뷰/ }));
-    expect(screen.getByTestId("af-inspector-min-approvals").textContent?.trim()).toBe("2");
+    const display = screen.getByTestId("af-inspector-min-approvals");
+    expect(display.tagName).not.toBe("INPUT");
+    expect(display.tagName).not.toBe("SELECT");
+    expect(display.tagName).not.toBe("TEXTAREA");
+    expect(display.tagName).not.toBe("BUTTON");
+    expect(display.querySelector("input, button, select, textarea")).toBeNull();
+    expect(display.textContent?.trim()).toBe("3");
 
+    fireEvent.click(screen.getByTestId("af-workflow-check"));
+    await waitFor(() => expect(checkSpy).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByTestId("af-workflow-save"));
     await waitFor(() => expect(saveSpy).toHaveBeenCalledTimes(1));
-    const savedPayload = saveSpy.mock.calls[0]?.[2];
-    expect(savedPayload?.yaml).toContain("min_approvals: 2");
-    expect(savedPayload?.yaml).not.toContain("min_approvals: 3");
+
+    const checkedYaml = checkSpy.mock.calls[0]?.[1];
+    const savedYaml = saveSpy.mock.calls[0]?.[2]?.yaml;
+    expect(checkedYaml).toBe(threeYaml);
+    expect(savedYaml).toBe(threeYaml);
+    expect(savedYaml).toBe(checkedYaml);
+  });
+
+  it("displays 2 when min_approvals is absent, preserves block-style document byte-for-byte across check and save, and writes min_approvals: 2 for newly added review nodes", async () => {
+    const blockStyleYaml = [
+      "# header comment to preserve",
+      "id: team-flow",
+      "version: 1",
+      "kind: graph",
+      "description: initial description",
+      "model: top-level-model",
+      "entry: spec",
+      "nodes:",
+      "  spec:",
+      "    kind: spec",
+      "    phase: spec_pending",
+      "  work:",
+      "    kind: agent_step",
+      "    phase: executing",
+      "    model: node-work-model",
+      "    effort: high",
+      "    prompt_ref: prompts/work.md",
+      "  review:",
+      "    kind: review",
+      "    phase: verifying",
+      "    scope: run",
+      "    model: node-review-model",
+      "    effort: medium",
+      "  done:",
+      "    kind: done",
+      "    disposition: pr",
+      "routes:",
+      "  spec:",
+      "    baselined: work",
+      "  work:",
+      "    exited: review",
+      "  review:",
+      "    approve: done",
+      "    request-changes: work",
+      "",
+    ].join("\n");
+    const editedYaml = blockStyleYaml.replace(
+      "description: initial description",
+      "description: updated description",
+    );
+
+    const customItem = {
+      id: "team-flow",
+      selector: ".agent-flow/compositions/team-flow.yaml",
+      source: "custom" as const,
+      readOnly: false,
+      cloneable: true,
+      label: "team-flow",
+      summary: "4단계 사용자 정의 작업 흐름 (PR 완료)",
+      disposition: "pr" as const,
+      relPath: ".agent-flow/compositions/team-flow.yaml",
+      yaml: blockStyleYaml,
+      sha256: "b".repeat(64),
+      valid: true,
+      errors: [],
+      hasActiveRun: false,
+    };
+
+    const client = createMockClient();
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(
+      makeListResponse({ customs: [customItem] }),
+    );
+    const checkSpy = vi.spyOn(client, "checkAfComposition").mockResolvedValue({
+      ok: true,
+      errors: [],
+    });
+    const saveSpy = vi.spyOn(client, "saveAfComposition").mockResolvedValue({
+      id: "team-flow",
+      selector: ".agent-flow/compositions/team-flow.yaml",
+      relPath: ".agent-flow/compositions/team-flow.yaml",
+      sha256: "c".repeat(64),
+      check: { ok: true, errors: [] },
+    });
+
+    renderWithClient(<AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />, client);
+
+    const reviewRow = await screen.findByTestId("af-workflow-stage-review");
+    fireEvent.click(within(reviewRow).getByRole("button", { name: /코드 리뷰/ }));
+    const display = screen.getByTestId("af-inspector-min-approvals");
+    expect(display.tagName).not.toBe("INPUT");
+    expect(display.querySelector("input, button, select, textarea")).toBeNull();
+    expect(display.textContent?.trim()).toBe("2");
+
+    fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
+    const textarea = screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea");
+    fireEvent.change(textarea, { target: { value: editedYaml } });
+
+    fireEvent.click(screen.getByTestId("af-workflow-check"));
+    await waitFor(() => expect(checkSpy).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByTestId("af-workflow-save"));
+    await waitFor(() => expect(saveSpy).toHaveBeenCalledTimes(1));
+
+    const checkedYaml = checkSpy.mock.calls[0]?.[1];
+    const savedYaml = saveSpy.mock.calls[0]?.[2]?.yaml;
+    expect(checkedYaml).toBe(editedYaml);
+    expect(savedYaml).toBe(editedYaml);
+    expect(savedYaml).toBe(checkedYaml);
+
+    fireEvent.click(screen.getByTestId("af-workflow-tab-stages"));
+    fireEvent.change(screen.getByTestId("af-stage-add-kind"), { target: { value: "review" } });
+    fireEvent.click(screen.getByTestId("af-stage-add-btn"));
+    fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
+    const afterAddYaml = screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea").value;
+    const addedReviewLine = afterAddYaml
+      .split("\n")
+      .find((line) => line.trimStart().startsWith("review_2:"));
+    expect(addedReviewLine).toContain("kind: review");
+    expect(addedReviewLine).toContain("min_approvals: 2");
   });
 });

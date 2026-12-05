@@ -8,7 +8,7 @@ import {
 export const AF_MODEL_PRIORITY_SUMMARY =
   "이번 실행 선택 > 이 흐름의 기본 모델 > 프로젝트·호스트 기본값 > 프로필 리뷰어 설정 우선";
 
-export const FIXED_REVIEW_MIN_APPROVALS = 2;
+export const DEFAULT_REVIEW_MIN_APPROVALS = 2;
 
 export type AfStageRoundsMax = number | string;
 
@@ -230,7 +230,7 @@ export function defaultStageForKind(
     scope: option?.defaultScope ?? null,
     collector: kind === "plan" || kind === "agent_step",
     roundsMax: kind === "plan" || kind === "agent_step" ? defaultPolicyRoundsKey(kind) : null,
-    minApprovals: kind === "review" ? FIXED_REVIEW_MIN_APPROVALS : null,
+    minApprovals: kind === "review" ? DEFAULT_REVIEW_MIN_APPROVALS : null,
     promptRef: kind === "agent_step" ? "prompts/work.md" : null,
     disposition: kind === "done" ? "pr" : null,
     extraParams,
@@ -647,11 +647,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-type InternalAfWorkflowParseResult =
-  | { ok: true; doc: AfWorkflowDocument; normalizedMinApprovals: boolean }
-  | { ok: false; error: string; line?: number };
-
-function parseAfWorkflowYamlInternal(source: string): InternalAfWorkflowParseResult {
+export function parseAfWorkflowYaml(source: string): AfWorkflowParseResult {
   if (!source.trim()) {
     return { ok: false, error: "YAML 내용이 비어 있습니다.", line: 1 };
   }
@@ -732,7 +728,6 @@ function parseAfWorkflowYamlInternal(source: string): InternalAfWorkflowParseRes
   }
 
   const stages: AfWorkflowStage[] = [];
-  let normalizedMinApprovals = false;
   for (const [nodeName, rawNodeVal] of Object.entries(rawNodes)) {
     if (!isPlainRecord(rawNodeVal)) {
       return { ok: false, error: `단계 '${nodeName}'의 정의가 올바른 객체가 아닙니다.` };
@@ -745,13 +740,10 @@ function parseAfWorkflowYamlInternal(source: string): InternalAfWorkflowParseRes
       typeof rawNodeVal.rounds_max === "number" || typeof rawNodeVal.rounds_max === "string"
         ? rawNodeVal.rounds_max
         : null;
-    const hasRawMinApprovals =
-      rawNodeVal.min_approvals !== undefined && rawNodeVal.min_approvals !== null;
     const minApprovals =
-      stageKind === "review" || hasRawMinApprovals ? FIXED_REVIEW_MIN_APPROVALS : null;
-    if (minApprovals !== null && rawNodeVal.min_approvals !== FIXED_REVIEW_MIN_APPROVALS) {
-      normalizedMinApprovals = true;
-    }
+      typeof rawNodeVal.min_approvals === "number" && Number.isInteger(rawNodeVal.min_approvals)
+        ? rawNodeVal.min_approvals
+        : null;
     const promptRef = typeof rawNodeVal.prompt_ref === "string" ? rawNodeVal.prompt_ref : null;
     const disposition =
       rawNodeVal.disposition === "pr" || rawNodeVal.disposition === "report"
@@ -814,20 +806,7 @@ function parseAfWorkflowYamlInternal(source: string): InternalAfWorkflowParseRes
       stages,
       extraFields,
     },
-    normalizedMinApprovals,
   };
-}
-
-export function parseAfWorkflowYaml(source: string): AfWorkflowParseResult {
-  const result = parseAfWorkflowYamlInternal(source);
-  if (!result.ok) return result;
-  return { ok: true, doc: result.doc };
-}
-
-export function normalizeAfWorkflowMinApprovalsYaml(source: string): string {
-  const result = parseAfWorkflowYamlInternal(source);
-  if (!result.ok || !result.normalizedMinApprovals) return source;
-  return serializeAfWorkflowYaml(result.doc);
 }
 
 function needsYamlQuotes(value: string): boolean {
@@ -904,9 +883,7 @@ export function serializeAfWorkflowYaml(doc: AfWorkflowDocument): string {
       nodeEntries.push([pk, pv]);
     }
     if (stage.promptRef) nodeEntries.push(["prompt_ref", stage.promptRef]);
-    if (stage.kind === "review" || stage.minApprovals !== null) {
-      nodeEntries.push(["min_approvals", FIXED_REVIEW_MIN_APPROVALS]);
-    }
+    if (stage.minApprovals !== null) nodeEntries.push(["min_approvals", stage.minApprovals]);
     if (stage.disposition) nodeEntries.push(["disposition", stage.disposition]);
     if (stage.collector) {
       nodeEntries.push(["collector", true]);

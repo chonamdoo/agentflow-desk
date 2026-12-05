@@ -2,12 +2,12 @@ import { AF_BUILTIN_COMPOSITION_SEEDS } from "@codeden/contracts";
 import { describe, expect, it } from "vitest";
 import {
   applyCollectorToStage,
+  defaultStageForKind,
   formatBuiltinCompositionLabel,
   formatCompositionFinding,
   formatRouteKeyLabel,
   formatStageKindLabel,
   formatStartRefusal,
-  normalizeAfWorkflowMinApprovalsYaml,
   parseAfWorkflowYaml,
   pickCycleCollectorTarget,
   serializeAfWorkflowYaml,
@@ -157,9 +157,9 @@ describe("af-workflow-codec", () => {
     expect(formattedRefusal.title).toContain("프로젝트 엔진 업데이트");
   });
 
-  it("normalizes non-2 min_approvals to 2 on load and always serializes min_approvals: 2", () => {
-    const legacyYaml = [
-      "id: legacy-review",
+  it("preserves stored min_approvals values, keeps absent key unset, and defaults newly created review stages to 2", () => {
+    const customThreeYaml = [
+      "id: custom-review-three",
       "version: 1",
       "kind: graph",
       "entry: work",
@@ -173,29 +173,48 @@ describe("af-workflow-codec", () => {
       "",
     ].join("\n");
 
-    const parsed = parseAfWorkflowYaml(legacyYaml);
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) return;
+    const parsedThree = parseAfWorkflowYaml(customThreeYaml);
+    expect(parsedThree.ok).toBe(true);
+    if (!parsedThree.ok) return;
 
-    const reviewStage = parsed.doc.stages.find((stage) => stage.name === "review");
-    expect(reviewStage?.minApprovals).toBe(2);
+    const reviewStageThree = parsedThree.doc.stages.find((stage) => stage.name === "review");
+    expect(reviewStageThree?.minApprovals).toBe(3);
 
-    const serialized = serializeAfWorkflowYaml(parsed.doc);
-    expect(serialized).toContain("min_approvals: 2");
-    expect(serialized).not.toContain("min_approvals: 3");
+    const serializedThree = serializeAfWorkflowYaml(parsedThree.doc);
+    expect(serializedThree).toContain("min_approvals: 3");
+    expect(serializedThree).not.toContain("min_approvals: 2");
 
-    const mutatedDoc = {
-      ...parsed.doc,
-      stages: parsed.doc.stages.map((stage) =>
-        stage.name === "review" ? { ...stage, minApprovals: 3 } : stage,
-      ),
-    };
-    const serializedMutated = serializeAfWorkflowYaml(mutatedDoc);
-    expect(serializedMutated).toContain("min_approvals: 2");
-    expect(serializedMutated).not.toContain("min_approvals: 3");
+    const absentYaml = [
+      "id: custom-review-absent",
+      "version: 1",
+      "kind: graph",
+      "entry: work",
+      "nodes:",
+      "  work: {kind: agent_step, phase: executing}",
+      "  review: {kind: review, phase: verifying, scope: run}",
+      "  done: {kind: done, disposition: pr}",
+      "routes:",
+      "  work: {exited: review}",
+      "  review: {approve: done, request-changes: work}",
+      "",
+    ].join("\n");
 
-    const normalizedRaw = normalizeAfWorkflowMinApprovalsYaml(legacyYaml);
-    expect(normalizedRaw).toContain("min_approvals: 2");
-    expect(normalizedRaw).not.toContain("min_approvals: 3");
+    const parsedAbsent = parseAfWorkflowYaml(absentYaml);
+    expect(parsedAbsent.ok).toBe(true);
+    if (!parsedAbsent.ok) return;
+    const reviewStageAbsent = parsedAbsent.doc.stages.find((stage) => stage.name === "review");
+    expect(reviewStageAbsent?.minApprovals).toBeNull();
+
+    const createdReview = defaultStageForKind(
+      "review",
+      parsedAbsent.doc.stages.map((stage) => stage.name),
+    );
+    expect(createdReview.minApprovals).toBe(2);
+    const withNewReview = serializeAfWorkflowYaml({
+      ...parsedAbsent.doc,
+      stages: [...parsedAbsent.doc.stages, createdReview],
+    });
+    expect(withNewReview).toContain(`${createdReview.name}: {`);
+    expect(withNewReview).toContain("min_approvals: 2");
   });
 });

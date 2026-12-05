@@ -23,13 +23,12 @@ use crate::theme::{
 
 use super::af_workflow_codec::{
     ACTIVE_RUN_IMMUTABILITY_NOTICE_KO, AfStageKind, AfStepModelOverride, AfV2GraphDraft,
-    AfWorkflowModelDefault, BUILTIN_APPROVAL_LOCK_NOTICE_KO, EffectiveStepModel,
-    FIXED_REVIEW_MIN_APPROVALS, MODEL_PRIORITY_SUMMARY_KO, RoundsMaxValue,
-    YAML_INVALID_FORM_LOCK_KO, af_provider_display_name, af_provider_scope_hint_ko,
-    available_af_efforts_for_model, builtin_flow_label_ko, clamp_af_effort_for_model,
-    clone_template_yaml_with_id, fallback_builtin_template_yaml, format_finding_diagnostic_line,
-    format_finding_summary_ko, format_route_key_ko, format_route_target_ko,
-    lookup_workflow_default, normalize_af_provider_id, normalize_v2_min_approvals_yaml,
+    AfWorkflowModelDefault, BUILTIN_APPROVAL_LOCK_NOTICE_KO, DEFAULT_REVIEW_MIN_APPROVALS,
+    EffectiveStepModel, MODEL_PRIORITY_SUMMARY_KO, RoundsMaxValue, YAML_INVALID_FORM_LOCK_KO,
+    af_provider_display_name, af_provider_scope_hint_ko, available_af_efforts_for_model,
+    builtin_flow_label_ko, clamp_af_effort_for_model, clone_template_yaml_with_id,
+    fallback_builtin_template_yaml, format_finding_diagnostic_line, format_finding_summary_ko,
+    format_route_key_ko, format_route_target_ko, lookup_workflow_default, normalize_af_provider_id,
     normalize_workflow_default_key, parse_v2_composition_yaml, resolve_af_models_for_provider,
     resolve_effective_step_model_with_registry, serialize_v2_composition_yaml,
 };
@@ -39,15 +38,19 @@ const YAML_TEXT_PAD_X_PX: f32 = 10.0;
 const YAML_TOP_PAD_PX: f32 = 10.0;
 const YAML_LINE_HEIGHT_PX: f32 = 18.0;
 
-pub const FIXED_REVIEW_MIN_APPROVALS_LABEL_KO: &str = "최소 승인 수: 2명 (고정)";
-
-#[derive(Debug, Clone, Default)]
-pub struct ReviewApprovalsProbeData {
-    pub child_bounds: Vec<Bounds<Pixels>>,
-    pub interactive_hitbox_count: Option<usize>,
+pub fn review_min_approvals_display_value(min_approvals: Option<u32>) -> u32 {
+    min_approvals.unwrap_or(DEFAULT_REVIEW_MIN_APPROVALS)
 }
 
-pub type ReviewApprovalsProbe = std::sync::Arc<std::sync::Mutex<Option<ReviewApprovalsProbeData>>>;
+pub fn format_review_min_approvals_label_ko(min_approvals: Option<u32>) -> String {
+    format!(
+        "최소 승인 수: {}명 (고정)",
+        review_min_approvals_display_value(min_approvals)
+    )
+}
+
+pub type ReviewApprovalsProbe =
+    std::sync::Arc<std::sync::Mutex<Option<(Vec<Bounds<Pixels>>, Option<usize>, String)>>>;
 
 fn hitbox_id_seq(id: gpui::HitboxId) -> Option<u64> {
     let repr = format!("{id:?}");
@@ -60,6 +63,7 @@ fn hitbox_id_seq(id: gpui::HitboxId) -> Option<u64> {
 struct ReviewApprovalsProbeElement {
     child: gpui::AnyElement,
     child_bounds: std::rc::Rc<std::cell::RefCell<Vec<Bounds<Pixels>>>>,
+    label: String,
     probe: ReviewApprovalsProbe,
 }
 
@@ -110,10 +114,11 @@ impl gpui::Element for ReviewApprovalsProbeElement {
             _ => None,
         };
         if let Ok(mut slot) = self.probe.lock() {
-            *slot = Some(ReviewApprovalsProbeData {
-                child_bounds: self.child_bounds.borrow().clone(),
+            *slot = Some((
+                self.child_bounds.borrow().clone(),
                 interactive_hitbox_count,
-            });
+                self.label.clone(),
+            ));
         }
     }
 
@@ -1286,8 +1291,8 @@ impl AfWorkflowModalState {
             }
             node.scope = matches!(new_kind, AfStageKind::Verify | AfStageKind::Review)
                 .then(|| "run".to_string());
-            node.min_approvals =
-                matches!(new_kind, AfStageKind::Review).then_some(FIXED_REVIEW_MIN_APPROVALS);
+            node.min_approvals = matches!(new_kind, AfStageKind::Review)
+                .then(|| node.min_approvals.unwrap_or(DEFAULT_REVIEW_MIN_APPROVALS));
             node.disposition = matches!(new_kind, AfStageKind::Done).then(|| "pr".to_string());
             graph.ensure_default_routes_for(&node_id, &new_kind);
             self.sync_prompt_ref_from_selected();
@@ -1378,7 +1383,7 @@ impl AfWorkflowModalState {
                     .to_string(),
             );
         }
-        let yaml = normalize_v2_min_approvals_yaml(&self.current_yaml_for_io());
+        let yaml = self.current_yaml_for_io();
         if yaml.trim().is_empty() {
             return Err("저장할 YAML 내용이 비어 있습니다.".to_string());
         }
@@ -4572,7 +4577,10 @@ impl AfWorkflowModal {
                                 )
                             })
                             .when(sel.kind == AfStageKind::Review, |d| {
-                                d.child(self.render_review_min_approvals_display(palette))
+                                d.child(self.render_review_min_approvals_display(
+                                    palette,
+                                    sel.min_approvals,
+                                ))
                             }),
                     );
 
@@ -5382,7 +5390,12 @@ impl AfWorkflowModal {
         container
     }
 
-    fn render_review_min_approvals_display(&self, palette: &ThemePalette) -> gpui::AnyElement {
+    fn render_review_min_approvals_display(
+        &self,
+        palette: &ThemePalette,
+        min_approvals: Option<u32>,
+    ) -> gpui::AnyElement {
+        let label = format_review_min_approvals_label_ko(min_approvals);
         let child_bounds_slot = self
             .review_approvals_probe
             .as_ref()
@@ -5408,12 +5421,13 @@ impl AfWorkflowModal {
                     .line_height(px(type_scale::LH_XS2))
                     .text_color(rgb(palette.fg2))
                     .whitespace_nowrap()
-                    .child(FIXED_REVIEW_MIN_APPROVALS_LABEL_KO),
+                    .child(label.clone()),
             );
         match (self.review_approvals_probe.clone(), child_bounds_slot) {
             (Some(probe), Some(child_bounds)) => ReviewApprovalsProbeElement {
                 child: display.into_any_element(),
                 child_bounds,
+                label,
                 probe,
             }
             .into_any_element(),
@@ -6277,10 +6291,16 @@ mod tests {
     }
 
     #[test]
-    fn review_stage_min_approvals_is_fixed_at_two() {
-        assert_eq!(FIXED_REVIEW_MIN_APPROVALS, 2);
-        assert!(FIXED_REVIEW_MIN_APPROVALS_LABEL_KO.contains("최소 승인 수"));
-        assert!(FIXED_REVIEW_MIN_APPROVALS_LABEL_KO.contains('2'));
+    fn review_stage_min_approvals_displays_stored_or_default_two_and_writes_two_for_new_nodes() {
+        assert_eq!(DEFAULT_REVIEW_MIN_APPROVALS, 2);
+        assert_eq!(
+            format_review_min_approvals_label_ko(None),
+            "최소 승인 수: 2명 (고정)"
+        );
+        assert_eq!(
+            format_review_min_approvals_label_ko(Some(3)),
+            "최소 승인 수: 3명 (고정)"
+        );
 
         let mut state = AfWorkflowModalState {
             project_id: "proj-1".to_string(),
@@ -6297,7 +6317,24 @@ mod tests {
             .expect("review stage");
         assert_eq!(graph.nodes[review_idx].min_approvals, Some(2));
 
-        let verify_idx = graph
+        state.add_stage(AfStageKind::Review);
+        let added_review_line = state
+            .yaml_composer
+            .text()
+            .lines()
+            .take_while(|line| line.trim() != "routes:")
+            .find(|line| line.trim_start().starts_with("review_2:"))
+            .expect("serialized newly added review node line");
+        assert!(
+            added_review_line.contains("kind: review")
+                && added_review_line.contains("min_approvals: 2"),
+            "expected newly added review node to serialize min_approvals: 2, got: {added_review_line}"
+        );
+
+        let verify_idx = state
+            .parsed_graph
+            .as_ref()
+            .expect("parsed graph")
             .nodes
             .iter()
             .position(|n| n.kind == AfStageKind::Verify)
@@ -6338,9 +6375,9 @@ mod tests {
     }
 
     #[test]
-    fn custom_workflow_with_min_approvals_three_loads_as_two_and_saves_as_two() {
-        let legacy_yaml = "\
-id: legacy-review
+    fn custom_workflow_preserves_min_approvals_three_and_matches_check_and_save() {
+        let three_yaml = "\
+id: custom-review-three
 version: 1
 kind: graph
 entry: work
@@ -6352,17 +6389,17 @@ routes:
   work:   {exited: review}
   review: {approve: done, request-changes: work}
 ";
-        let legacy_item = AfCompositionItem {
-            id: "legacy-review".to_string(),
-            selector: ".agent-flow/compositions/legacy-review.yaml".to_string(),
+        let item = AfCompositionItem {
+            id: "custom-review-three".to_string(),
+            selector: ".agent-flow/compositions/custom-review-three.yaml".to_string(),
             source: AfCompositionSource::Custom,
             read_only: false,
             cloneable: true,
-            label: "legacy-review".to_string(),
-            summary: "legacy custom workflow".to_string(),
+            label: "custom-review-three".to_string(),
+            summary: "custom workflow with 3 approvals".to_string(),
             disposition: Some(desk_protocol::AfCompositionDisposition::Pr),
-            rel_path: Some(".agent-flow/compositions/legacy-review.yaml".to_string()),
-            yaml: Some(legacy_yaml.to_string()),
+            rel_path: Some(".agent-flow/compositions/custom-review-three.yaml".to_string()),
+            yaml: Some(three_yaml.to_string()),
             sha256: Some("b".repeat(64)),
             valid: true,
             digest_expanded: None,
@@ -6378,20 +6415,128 @@ routes:
             project_id: "proj-1".to_string(),
             ..Default::default()
         };
-        state.load_composition_item(&legacy_item);
+        state.load_composition_item(&item);
 
         let review_node = state
             .parsed_graph
             .as_ref()
-            .expect("parsed legacy graph")
+            .expect("parsed custom graph")
             .nodes
             .iter()
             .find(|n| n.id == "review")
             .expect("review node");
-        assert_eq!(review_node.min_approvals, Some(2));
+        assert_eq!(review_node.min_approvals, Some(3));
+        assert_eq!(
+            format_review_min_approvals_label_ko(review_node.min_approvals),
+            "최소 승인 수: 3명 (고정)"
+        );
 
+        let check_yaml = state.current_yaml_for_io();
         let (_, req) = state.begin_save().expect("save payload");
-        assert!(req.yaml.contains("min_approvals: 2"));
-        assert!(!req.yaml.contains("min_approvals: 3"));
+        assert_eq!(check_yaml, three_yaml);
+        assert_eq!(req.yaml, three_yaml);
+        assert_eq!(req.yaml, check_yaml);
+    }
+
+    #[test]
+    fn custom_block_style_workflow_with_absent_min_approvals_preserves_bytes_except_edited_field_across_check_and_save()
+     {
+        let block_yaml = "\
+# header comment to preserve
+id: team-block-flow
+version: 1
+kind: graph
+description: initial description
+model: top-level-model
+entry: spec
+nodes:
+  spec:
+    kind: spec
+    phase: spec_pending
+  work:
+    kind: agent_step
+    phase: executing
+    model: node-work-model
+    effort: high
+    prompt_ref: prompts/work.md
+  review:
+    kind: review
+    phase: verifying
+    scope: run
+    model: node-review-model
+    effort: medium
+  done:
+    kind: done
+    disposition: pr
+routes:
+  spec:
+    baselined: work
+  work:
+    exited: review
+  review:
+    approve: done
+    request-changes: work
+";
+        let edited_yaml = block_yaml.replace(
+            "description: initial description",
+            "description: updated description",
+        );
+        let item = AfCompositionItem {
+            id: "team-block-flow".to_string(),
+            selector: ".agent-flow/compositions/team-block-flow.yaml".to_string(),
+            source: AfCompositionSource::Custom,
+            read_only: false,
+            cloneable: true,
+            label: "team-block-flow".to_string(),
+            summary: "block style workflow".to_string(),
+            disposition: Some(desk_protocol::AfCompositionDisposition::Pr),
+            rel_path: Some(".agent-flow/compositions/team-block-flow.yaml".to_string()),
+            yaml: Some(block_yaml.to_string()),
+            sha256: Some("b".repeat(64)),
+            valid: true,
+            digest_expanded: None,
+            fuel_bound: None,
+            errors: Vec::new(),
+            nodes: None,
+            edges: None,
+            nodes_summary: None,
+            has_active_run: Some(false),
+        };
+
+        let mut state = AfWorkflowModalState {
+            project_id: "proj-1".to_string(),
+            ..Default::default()
+        };
+        state.load_composition_item(&item);
+
+        let review_node = state
+            .parsed_graph
+            .as_ref()
+            .expect("parsed block graph")
+            .nodes
+            .iter()
+            .find(|n| n.id == "review")
+            .expect("review node");
+        assert_eq!(review_node.min_approvals, None);
+        assert_eq!(
+            format_review_min_approvals_label_ko(review_node.min_approvals),
+            "최소 승인 수: 2명 (고정)"
+        );
+
+        state.switch_tab(AfWorkflowTab::YamlRaw);
+        state.yaml_composer.clear();
+        state
+            .yaml_composer
+            .replace_text_in_range(None, &edited_yaml);
+        state.yaml_edited_raw = true;
+        state.switch_tab(AfWorkflowTab::Stages);
+        assert_eq!(state.active_tab, AfWorkflowTab::Stages);
+        assert_eq!(state.yaml_parse_error, None);
+
+        let check_yaml = state.current_yaml_for_io();
+        let (_, req) = state.begin_save().expect("save payload");
+        assert_eq!(check_yaml, edited_yaml);
+        assert_eq!(req.yaml, edited_yaml);
+        assert_eq!(req.yaml, check_yaml);
     }
 }

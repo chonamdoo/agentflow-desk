@@ -11,7 +11,7 @@ pub const BUILTIN_APPROVAL_LOCK_NOTICE_KO: &str =
     "조사 보고서 확인과 사람 승인 단계는 내장 흐름 전용입니다.";
 pub const YAML_INVALID_FORM_LOCK_KO: &str =
     "YAML 원문에 문법 오류가 있어 단계 구성으로 덮어쓰지 않았습니다. 원문을 먼저 고쳐 주세요.";
-pub const FIXED_REVIEW_MIN_APPROVALS: u32 = 2;
+pub const DEFAULT_REVIEW_MIN_APPROVALS: u32 = 2;
 
 pub fn af_provider_scope_hint_ko(registry: &ProviderRegistry) -> String {
     let names: Vec<String> = registry
@@ -741,7 +741,7 @@ impl AfStageKind {
             workspace: matches!(self, Self::AgentStep).then(|| "integration".to_string()),
             prompt_ref: matches!(self, Self::AgentStep).then(|| "prompts/work.md".to_string()),
             scope: matches!(self, Self::Verify | Self::Review).then(|| "run".to_string()),
-            min_approvals: matches!(self, Self::Review).then_some(FIXED_REVIEW_MIN_APPROVALS),
+            min_approvals: matches!(self, Self::Review).then_some(DEFAULT_REVIEW_MIN_APPROVALS),
             disposition: matches!(self, Self::Done).then(|| "pr".to_string()),
             collector: matches!(self, Self::Plan | Self::AgentStep),
             rounds_max: match self {
@@ -1108,17 +1108,6 @@ pub fn clone_template_yaml_with_id(raw: &str, new_id: &str) -> String {
 }
 
 pub fn parse_v2_composition_yaml(raw: &str) -> Result<AfV2GraphDraft, String> {
-    parse_v2_composition_yaml_with_norm_flag(raw).map(|(draft, _)| draft)
-}
-
-pub fn normalize_v2_min_approvals_yaml(raw: &str) -> String {
-    match parse_v2_composition_yaml_with_norm_flag(raw) {
-        Ok((draft, true)) => serialize_v2_composition_yaml(&draft),
-        _ => raw.to_string(),
-    }
-}
-
-fn parse_v2_composition_yaml_with_norm_flag(raw: &str) -> Result<(AfV2GraphDraft, bool), String> {
     if raw.trim().is_empty() {
         return Err("YAML 내용이 비어 있습니다.".to_string());
     }
@@ -1133,7 +1122,6 @@ fn parse_v2_composition_yaml_with_norm_flag(raw: &str) -> Result<(AfV2GraphDraft
     let mut extra_top_lines = Vec::new();
     let mut nodes: Vec<AfV2NodeDraft> = Vec::new();
     let mut routes: Vec<(String, Vec<AfV2RouteEntry>)> = Vec::new();
-    let mut normalized_min_approvals = false;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Section {
@@ -1278,9 +1266,7 @@ fn parse_v2_composition_yaml_with_norm_flag(raw: &str) -> Result<(AfV2GraphDraft
                     let node_id = unquote_yaml_scalar(node_id)?;
                     if val.starts_with('{') {
                         let pairs = parse_flow_map(val, line_no + 1)?;
-                        let (node, normalized) =
-                            build_node_from_pairs(node_id, &pairs, line_no + 1)?;
-                        normalized_min_approvals |= normalized;
+                        let node = build_node_from_pairs(node_id, &pairs, line_no + 1)?;
                         nodes.push(node);
                         current_node_idx = Some(nodes.len() - 1);
                     } else if val.is_empty() {
@@ -1316,8 +1302,7 @@ fn parse_v2_composition_yaml_with_norm_flag(raw: &str) -> Result<(AfV2GraphDraft
                             line_no + 1
                         )
                     })?;
-                    normalized_min_approvals |=
-                        apply_node_field(&mut nodes[idx], fk, fv, line_no + 1)?;
+                    apply_node_field(&mut nodes[idx], fk, fv, line_no + 1)?;
                 }
             }
             Section::Routes => {
@@ -1436,27 +1421,17 @@ fn parse_v2_composition_yaml_with_norm_flag(raw: &str) -> Result<(AfV2GraphDraft
     }
     let entry = entry.unwrap_or_else(|| nodes[0].id.clone());
 
-    for node in &mut nodes {
-        if node.kind == AfStageKind::Review && node.min_approvals.is_none() {
-            node.min_approvals = Some(FIXED_REVIEW_MIN_APPROVALS);
-            normalized_min_approvals = true;
-        }
-    }
-
-    Ok((
-        AfV2GraphDraft {
-            header_comments,
-            id,
-            version,
-            kind,
-            description,
-            entry,
-            extra_top_lines,
-            nodes,
-            routes,
-        },
-        normalized_min_approvals,
-    ))
+    Ok(AfV2GraphDraft {
+        header_comments,
+        id,
+        version,
+        kind,
+        description,
+        entry,
+        extra_top_lines,
+        nodes,
+        routes,
+    })
 }
 
 pub fn serialize_v2_composition_yaml(draft: &AfV2GraphDraft) -> String {
@@ -1505,8 +1480,8 @@ pub fn serialize_v2_composition_yaml(draft: &AfV2GraphDraft) -> String {
         {
             fields.push(format!("scope: {}", format_yaml_scalar(scope)));
         }
-        if node.kind == AfStageKind::Review || node.min_approvals.is_some() {
-            fields.push(format!("min_approvals: {FIXED_REVIEW_MIN_APPROVALS}"));
+        if let Some(min_approvals) = node.min_approvals {
+            fields.push(format!("min_approvals: {min_approvals}"));
         }
         if let Some(disposition) = &node.disposition
             && !disposition.trim().is_empty()
@@ -1578,7 +1553,7 @@ fn build_node_from_pairs(
     id: String,
     pairs: &[(String, String)],
     line_num: usize,
-) -> Result<(AfV2NodeDraft, bool), String> {
+) -> Result<AfV2NodeDraft, String> {
     let mut node = AfV2NodeDraft {
         id,
         kind: AfStageKind::AgentStep,
@@ -1595,17 +1570,16 @@ fn build_node_from_pairs(
         extra_fields: Vec::new(),
     };
     let mut saw_kind = false;
-    let mut normalized_min_approvals = false;
     for (k, v) in pairs {
         if k == "kind" {
             saw_kind = true;
         }
-        normalized_min_approvals |= apply_node_field(&mut node, k, v, line_num)?;
+        apply_node_field(&mut node, k, v, line_num)?;
     }
     if !saw_kind {
         return Err(format!("{line_num}번째 줄의 단계에 kind 항목이 없습니다."));
     }
-    Ok((node, normalized_min_approvals))
+    Ok(node)
 }
 
 fn apply_node_field(
@@ -1613,9 +1587,8 @@ fn apply_node_field(
     key: &str,
     raw_val: &str,
     line_num: usize,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let val = raw_val.trim();
-    let mut normalized_min_approvals = false;
     match key {
         "kind" => node.kind = AfStageKind::from_wire(&unquote_yaml_scalar(val)?),
         "phase" => node.phase = Some(unquote_yaml_scalar(val)?),
@@ -1632,10 +1605,7 @@ fn apply_node_field(
             let parsed = unquote_yaml_scalar(val)?
                 .parse::<u32>()
                 .map_err(|_| format!("{line_num}번째 줄의 min_approvals 값이 숫자가 아닙니다."))?;
-            if parsed != FIXED_REVIEW_MIN_APPROVALS {
-                normalized_min_approvals = true;
-            }
-            node.min_approvals = Some(FIXED_REVIEW_MIN_APPROVALS);
+            node.min_approvals = Some(parsed);
         }
         "disposition" => node.disposition = Some(unquote_yaml_scalar(val)?),
         "collector" => {
@@ -1665,7 +1635,7 @@ fn apply_node_field(
             node.extra_fields.push((other.to_string(), val.to_string()));
         }
     }
-    Ok(normalized_min_approvals)
+    Ok(())
 }
 
 fn strip_yaml_comment(line: &str) -> &str {
@@ -2471,9 +2441,9 @@ edges:
     }
 
     #[test]
-    fn normalizes_non_two_min_approvals_on_load_and_save() {
-        let legacy_yaml = "\
-id: legacy-review
+    fn preserves_stored_min_approvals_keeps_absent_unset_and_defaults_new_review_nodes_to_two() {
+        let custom_three_yaml = "\
+id: custom-review-three
 version: 1
 kind: graph
 entry: work
@@ -2485,30 +2455,50 @@ routes:
   work:   {exited: review}
   review: {approve: done, request-changes: work}
 ";
-        let mut parsed = parse_v2_composition_yaml(legacy_yaml).expect("parse legacy yaml");
-        let review_node = parsed
+        let parsed_three =
+            parse_v2_composition_yaml(custom_three_yaml).expect("parse custom three yaml");
+        let review_node = parsed_three
             .nodes
             .iter()
             .find(|n| n.id == "review")
             .expect("review node");
-        assert_eq!(review_node.min_approvals, Some(2));
+        assert_eq!(review_node.min_approvals, Some(3));
 
-        let serialized = serialize_v2_composition_yaml(&parsed);
-        assert!(serialized.contains("min_approvals: 2"));
-        assert!(!serialized.contains("min_approvals: 3"));
+        let serialized_three = serialize_v2_composition_yaml(&parsed_three);
+        assert!(serialized_three.contains("min_approvals: 3"));
+        assert!(!serialized_three.contains("min_approvals: 2"));
 
-        parsed
+        let absent_yaml = "\
+id: custom-review-absent
+version: 1
+kind: graph
+entry: work
+nodes:
+  work:   {kind: agent_step, phase: executing}
+  review: {kind: review, phase: verifying, scope: run}
+  done:   {kind: done, disposition: pr}
+routes:
+  work:   {exited: review}
+  review: {approve: done, request-changes: work}
+";
+        let mut parsed_absent =
+            parse_v2_composition_yaml(absent_yaml).expect("parse absent min_approvals yaml");
+        let absent_review = parsed_absent
             .nodes
-            .iter_mut()
+            .iter()
             .find(|n| n.id == "review")
-            .expect("review node")
-            .min_approvals = Some(3);
-        let serialized_mutated = serialize_v2_composition_yaml(&parsed);
-        assert!(serialized_mutated.contains("min_approvals: 2"));
-        assert!(!serialized_mutated.contains("min_approvals: 3"));
+            .expect("review node");
+        assert_eq!(absent_review.min_approvals, None);
 
-        let normalized_raw = normalize_v2_min_approvals_yaml(legacy_yaml);
-        assert!(normalized_raw.contains("min_approvals: 2"));
-        assert!(!normalized_raw.contains("min_approvals: 3"));
+        let created = AfStageKind::Review.default_node_draft("review_2".to_string());
+        assert_eq!(created.min_approvals, Some(2));
+        parsed_absent.nodes.push(created);
+        let serialized_with_new = serialize_v2_composition_yaml(&parsed_absent);
+        let added_line = serialized_with_new
+            .lines()
+            .take_while(|line| line.trim() != "routes:")
+            .find(|line| line.trim_start().starts_with("review_2:"))
+            .expect("serialized new review node line");
+        assert!(added_line.contains("kind: review") && added_line.contains("min_approvals: 2"));
     }
 }
