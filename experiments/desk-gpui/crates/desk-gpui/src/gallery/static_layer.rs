@@ -6,13 +6,17 @@ use super::registry::all_entries;
 
 const PENDING_SOURCES: &str = include_str!("unregistered-sources.txt");
 const GALLERY_DIR: &str = "gallery/";
+const RENDER_MARKERS: [&str; 4] = ["fn render", " Render for ", " RenderOnce for ", "div()"];
 
 pub fn check() -> i32 {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let render_files = match render_files(&src_root) {
         Ok(files) => files,
         Err(err) => {
-            eprintln!("gallery static: FAIL cannot scan {}: {err}", src_root.display());
+            eprintln!(
+                "gallery static: FAIL cannot scan {}: {err}",
+                src_root.display()
+            );
             return 1;
         }
     };
@@ -107,7 +111,71 @@ fn render_files(src_root: &Path) -> std::io::Result<BTreeSet<String>> {
 }
 
 fn has_render_code(source: &str) -> bool {
-    source.lines().any(|line| {
-        line.contains("fn render") || (line.contains("impl") && line.contains(" Render for "))
-    })
+    let flat = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    RENDER_MARKERS.iter().any(|marker| flat.contains(marker))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{has_render_code, violations};
+
+    fn files(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn render_code_markers_are_detected() {
+        assert!(has_render_code("impl Render for Pane {}"));
+        assert!(has_render_code("impl<T> Render for Pane<T> {}"));
+        assert!(has_render_code("impl\n    Render for Pane {}"));
+        assert!(has_render_code("impl RenderOnce for Chip {}"));
+        assert!(has_render_code("pub fn render_row() {}"));
+        assert!(has_render_code("pub fn progress() -> Div {\n    div()\n}"));
+    }
+
+    #[test]
+    fn plain_code_is_not_render_code() {
+        assert!(!has_render_code(
+            "pub fn parse(input: &str) -> usize { input.len() }"
+        ));
+        assert!(!has_render_code("struct Renderer;"));
+    }
+
+    #[test]
+    fn registered_and_pending_files_pass() {
+        let render = files(&["a.rs", "b.rs"]);
+        let registered: BTreeSet<&str> = ["a.rs"].into_iter().collect();
+        assert!(violations(&render, &registered, &["b.rs"]).is_empty());
+    }
+
+    #[test]
+    fn unlisted_render_file_is_a_violation() {
+        let render = files(&["a.rs", "new.rs"]);
+        let registered: BTreeSet<&str> = ["a.rs"].into_iter().collect();
+        let found = violations(&render, &registered, &[]);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].starts_with("static-unregistered src/new.rs"));
+    }
+
+    #[test]
+    fn stale_duplicate_and_still_pending_entries_are_violations() {
+        let render = files(&["a.rs", "b.rs"]);
+        let registered: BTreeSet<&str> = ["a.rs", "gone.rs"].into_iter().collect();
+        let found = violations(&render, &registered, &["a.rs", "b.rs", "b.rs", "old.rs"]);
+        let kinds: Vec<&str> = found
+            .iter()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "static-duplicate",
+                "static-still-pending",
+                "static-stale-source",
+                "static-stale-pending",
+            ]
+        );
+    }
 }

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui::{AppContext, IntoElement, ParentElement, Styled, div};
+use gpui::{AppContext, IntoElement};
 
 use crate::add_bot_modal::{
     AddBotModal, AddBotModalMode, BOT_TEMPLATES, PickerBotEntry, PickerSelection,
@@ -8,8 +8,6 @@ use crate::add_bot_modal::{
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
 };
-use crate::theme::ThemePalette;
-use crate::ui_components::render_modal_scrim;
 
 const SOURCES: &[&str] = &["add_bot_modal/mod.rs", "ui_components.rs"];
 
@@ -44,7 +42,6 @@ fn picker_dense(fx: &mut FixtureCx) -> GalleryView {
 
 fn modal(fx: &mut FixtureCx, bot_count: usize) -> GalleryView {
     let theme = fx.theme;
-    let palette = ThemePalette::for_mode(theme);
     let bots = (0..bot_count).map(existing_bot).collect();
     let modal = fx.app.new(|cx| {
         let mut modal = AddBotModal::new(cx, Arc::new(|_| {}), Arc::new(|| {}));
@@ -54,13 +51,7 @@ fn modal(fx: &mut FixtureCx, bot_count: usize) -> GalleryView {
         modal.state.picker_selection = PickerSelection::Template(BOT_TEMPLATES[0].id);
         modal
     });
-    Box::new(move || {
-        div()
-            .size_full()
-            .relative()
-            .child(render_modal_scrim(palette, modal.clone()))
-            .into_any_element()
-    })
+    Box::new(move || modal.clone().into_any_element())
 }
 
 fn existing_bot(index: usize) -> PickerBotEntry {

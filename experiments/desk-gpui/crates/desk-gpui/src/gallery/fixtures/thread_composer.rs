@@ -24,15 +24,6 @@ pub const ENTRIES: &[GalleryEntry] = &[
     },
     GalleryEntry {
         screen: ScreenId::ThreadComposer,
-        state: "sending",
-        class: StateClass::Busy,
-        build: sending,
-        viewports: ViewportSet::DEFAULT,
-        themes: ThemeSet::DEFAULT,
-        sources: SOURCES,
-    },
-    GalleryEntry {
-        screen: ScreenId::ThreadComposer,
         state: "send-failed",
         class: StateClass::Blocked,
         build: send_failed,
@@ -43,7 +34,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
     GalleryEntry {
         screen: ScreenId::ThreadComposer,
         state: "earlier-draft",
-        class: StateClass::Blocked,
+        class: StateClass::Typical,
         build: earlier_draft,
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
@@ -60,29 +51,23 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
     })
 }
 
-fn sending(fx: &mut FixtureCx) -> GalleryView {
-    session(fx, |pane, _, cx| {
-        pane.composer
-            .replace_text_in_range(None, "배포 전 점검 목록을 만들어 주세요.");
-        pane.trigger_send(cx);
-    })
-}
-
 fn send_failed(fx: &mut FixtureCx) -> GalleryView {
     session(fx, |pane, sent, cx| {
         pane.composer
             .replace_text_in_range(None, "이 파일들의 변경 사항을 확인해 주세요.");
         pane.trigger_send(cx);
-        let taken = sent.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(intent) = taken {
-            pane.finish_send(
-                intent.id,
-                Err(SendFailure::Rejected(
-                    "메시지를 받지 못했어요. 첨부 파일을 확인한 뒤 다시 보내세요.".into(),
-                )),
-                cx,
-            );
-        }
+        let intent = sent
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .unwrap_or_else(|| panic!("trigger_send did not hand a SendIntent to on_send"));
+        pane.finish_send(
+            intent.id,
+            Err(SendFailure::Rejected(
+                "메시지를 받지 못했어요. 첨부 파일을 확인한 뒤 다시 보내세요.".into(),
+            )),
+            cx,
+        );
     })
 }
 
@@ -109,6 +94,7 @@ fn session(
     let pane = fx.app.new(|cx| {
         let mut pane = new_pane(cx, theme, sent.clone());
         pane.begin_session_load(SESSION_ID);
+        pane.set_items(SESSION_ID.into(), Vec::new());
         pane.displayed_session_id = Some(SESSION_ID.into());
         pane.session_status = "idle".into();
         prepare(&mut pane, &sent, cx);

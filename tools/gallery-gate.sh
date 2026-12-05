@@ -14,16 +14,26 @@ usage() {
 }
 
 ONLY='*'
-SELECT=""
+VIEWPORT=""
+THEME=""
 while [ "$#" -gt 0 ]; do
   [ "$#" -ge 2 ] || usage
   case "$1" in
     --only) ONLY=$2 ;;
-    --viewport | --theme) SELECT="$SELECT $1 $2" ;;
+    --viewport) VIEWPORT=$2 ;;
+    --theme) THEME=$2 ;;
     *) usage ;;
   esac
   shift 2
 done
+
+set -- --gallery check --only "$ONLY"
+if [ -n "$VIEWPORT" ]; then
+  set -- "$@" --viewport "$VIEWPORT"
+fi
+if [ -n "$THEME" ]; then
+  set -- "$@" --theme "$THEME"
+fi
 
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "gallery-gate: unavailable (needs macOS with a window session)" >&2
@@ -47,7 +57,7 @@ BUILD_S=$(($(date +%s) - BUILD_START))
 STATIC_RC=$?
 
 RUN_START=$(date +%s)
-"$BIN" --gallery check --only "$ONLY" $SELECT > "$OUT/check.log" 2>&1
+"$BIN" "$@" > "$OUT/check.log" 2>&1
 CHECK_RC=$?
 RUN_S=$(($(date +%s) - RUN_START))
 
@@ -64,8 +74,13 @@ ITEMS=$(sed -n 's/^gallery check: items=\([0-9]*\).*/\1/p' "$OUT/check.log")
 echo "gallery-gate: only='$ONLY' items=${ITEMS:-0} build_s=$BUILD_S run_s=$RUN_S static_rc=$STATIC_RC check_rc=$CHECK_RC lock_unchanged=$([ "$LOCK_RC" -eq 0 ] && echo yes || echo no) macOS=$(sw_vers -productVersion)"
 echo "logs: $OUT"
 
-if [ "$CHECK_RC" -eq 3 ]; then
-  echo "gallery-gate: unavailable (hidden window did not open). Not run is not pass." >&2
+if [ "$CHECK_RC" -eq 2 ]; then
+  sed -n '1,2p' "$OUT/check.log" >&2
+  echo "gallery-gate: FAIL invalid gallery arguments" >&2
+  exit 2
+fi
+if [ "$CHECK_RC" -eq 3 ] || { [ -z "$ITEMS" ] && ! grep -q '^FAIL ' "$OUT/check.log"; }; then
+  echo "gallery-gate: unavailable (the check ended without a result line, rc=$CHECK_RC). Not run is not pass." >&2
   exit 3
 fi
-[ "$STATIC_RC" -eq 0 ] && [ "$CHECK_RC" -eq 0 ] && [ "$LOCK_RC" -eq 0 ] && [ -n "$ITEMS" ] && [ "$ITEMS" -gt 0 ]
+[ "$STATIC_RC" -eq 0 ] && [ "$CHECK_RC" -eq 0 ] && [ "$LOCK_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ]

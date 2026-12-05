@@ -25,18 +25,24 @@
 ### 2.2 등록부와 실행
 
 - 항목 키는 `<screen>/<state>@<w>x<h>/<theme>`이다. 예: `thread.composer/send-failed@900x640/dark`.
-- 상태 분류 `StateClass`는 `Empty`, `Typical`, `Dense`, `LongText`, `Blocked`, `Busy`의 닫힌 집합이다. 화면마다 `required_classes`가 필요한 분류를 `match`로 돌려주고, 빠진 분류가 있으면 게이트가 실패한다.
+- 상태 분류 `StateClass`는 `Empty`, `Typical`, `Dense`, `LongText`, `Blocked`, `Busy`의 닫힌 집합이다. 모든 화면은 `Typical` 항목이 있어야 하고, 그 밖에 화면마다 `required_classes`가 돌려주는 분류도 있어야 한다. 빠진 분류나 같은 `<screen>/<state>`를 두 번 등록한 항목이 있으면 게이트가 실패한다.
+- 화면 목록(`ScreenId::ALL`)과 내비게이션 목록(`CENTER_MODES` 등)은 손으로 적지 않는다. 화면별 `match`와 같은 매크로 표에서 만든다. 그래서 `match`에 변형을 더하면 목록에도 들어간다.
 - 창 크기 기본값은 `900×640`, `1024×700`, `1120×720`, `1280×800`, `1440×900`(`docs/qa/regression-scenarios.md`), 테마 기본값은 다크·라이트 둘이다. 기본값보다 줄인 항목 수는 출력의 `reduced`로 센다.
-- 실행은 패널 단계다. 패널을 만들어 상태를 넣고 정해진 크기(본문 영역은 창 너비에서 사이드바 260px을 뺀 폭, 모달은 창 전체) 안에 `prepaint_as_root`로 두 번 배치한다. 창은 원점 `(-20000,-20000)`에 `show: false`, `focus: false`로 연다. 커서가 닿지 않아 호버가 생기지 않고 포커스를 빼앗지 않는다(설계 §10.1 P3, §10.9).
-- G1에서 항목마다 보는 것은 배치가 끝나고 루트 크기가 0이 아닌지다. 패닉, 루트 없음, 0 크기, 선택된 항목 0개는 모두 실패다. 요소 트리 규칙(L01~L14)은 G2부터 붙인다.
+- 실행은 패널 단계다. 패널을 만들어 상태를 넣고 정해진 크기(본문 영역은 창 너비에서 사이드바 260px을 뺀 폭, 모달은 창 전체에 덮개를 깐 자리) 안에 `prepaint_as_root`로 두 번 배치한다. 창은 원점 `(-20000,-20000)`에 `show: false`, `focus: false`로 연다. 커서가 닿지 않아 호버가 생기지 않고 포커스를 빼앗지 않는다(설계 §10.1 P3, §10.9).
+- 창은 크기마다 하나씩 그 크기로 새로 연다. gpui 0.2.2 macOS의 `Window::resize`는 크기 변경을 나중에 처리하므로(`platform/mac/window.rs`의 `resize`), 한 창에서 크기를 바꿔 가며 재면 앞 크기로 잰다. 항목마다 창의 실제 크기가 요청한 크기와 0.5px 안에서 같은지 보고, 다르면 `viewport-mismatch`로 실패한다.
+- G1에서 항목마다 보는 것은 배치가 끝난 측정 대상(본문 패널, 모달은 카드 자체)의 크기가 0이 아닌지다. 패닉, 측정 대상 없음, 0 크기, 선택된 항목 0개는 모두 실패다. 요소 트리 규칙(L01~L14)은 G2부터 붙인다.
 
 ### 2.3 등록 누락을 막는 층
 
 | 층 | 방법 | 명령 |
 |---|---|---|
 | 타입 | `CenterMode`, `ProjectTab`, `SettingsTab`, `ScreenId`를 와일드카드 없는 `match`로 받는다. 아직 등록하지 않은 모드는 빈 목록으로 명시하고 실행 때 `pending`으로 센다 | `cargo build --features gallery` |
-| 정적 | `fn render` 또는 `impl Render`가 있는 `src/` 파일은 어떤 항목의 `sources`에 오르거나 `src/gallery/unregistered-sources.txt`에 있어야 한다. 등록된 파일이 목록에 남아 있거나, 목록의 파일에 그리는 코드가 없으면 실패한다. 그래서 목록은 화면을 등록할수록 줄어든다 | `desk-gpui --gallery static` |
+| 정적(게이트) | 그리는 코드(`fn render`, `Render for`, `RenderOnce for`, `div()`. 줄바꿈은 무시하고 찾는다)가 있는 `src/` 파일은 어떤 항목의 `sources`에 오르거나 `src/gallery/unregistered-sources.txt`(대기 목록)에 있어야 한다. 등록된 파일이 대기 목록에 남아 있거나, 대기 목록의 파일에 그리는 코드가 없거나, 한 파일이 두 번 적혀 있어도 실패한다 | `desk-gpui --gallery static`(`tools/gallery-gate.sh`가 부른다) |
+| 정적(모든 PR) | `af-adr-lint`의 `gallery-pending-shrink-only`가 대기 목록에 더한 줄을 막는다. 줄을 지우는 것만 된다. 파일을 새로 만들 때만 49줄까지 받는다(이 PR이 처음 만든 크기) | `sh tools/lint-diff.sh --staged`, CI 2단계(`--base origin/main`) |
 | 실행 | 그린 트리의 요소 id와 소스의 `.id(...)` 집합 대조 | G4 |
+
+- 지금 강제되는 것은 두 가지다. 대기 목록은 커지지 않는다(모든 PR). 그리는 파일을 새로 만들고 등록하지 않으면 게이트에서 걸린다(macOS 수동 실행).
+- 새 그리는 파일의 미등록 검사는 아직 ubuntu CI에서 돌지 않는다. 그 검사는 등록부(`sources`)를 읽으려고 desk-gpui를 gpui와 함께 빌드해야 하기 때문이다. ubuntu CI 배선은 G6으로 넘긴다. `af-adr-lint` 안에서 등록부를 읽게 하려면 저장소 경로를 규칙에 넘기도록 `lib.rs`를 고쳐야 하는데, 같은 파일을 T0-b가 고치고 있어 이번에는 하지 않았다.
 
 ### 2.4 요소 트리 수집 (G2)
 
@@ -47,8 +53,8 @@
 ### 2.5 게이트
 
 - 로컬 명령: `sh tools/gallery-gate.sh [--only '<pattern>'] [--viewport <W>x<H>] [--theme dark|light]`. 정적 층과 실행을 차례로 돌리고 항목 수, 빌드·실행 시간, 잠금 파일 변화 여부를 한 줄로 낸다.
-- macOS가 아니거나 숨긴 창이 열리지 않으면 `unavailable`로 코드 3을 낸다. 실행하지 않은 것은 통과가 아니다.
-- G1 실측(2026-12-05, macOS 27.2.1, 배율 2, 디버그 빌드): 화면 5개, 항목 14개, 조합 140개를 그리는 데 약 1.0초, 프로세스 전체 약 1.1초. 설계 §0.1 M6의 목표(전체 규칙 3분)보다 짧다. 규칙이 붙는 G2 이후 다시 잰다.
+- macOS가 아니거나, 숨긴 창이 열리지 않거나, 검사가 결과 줄(`gallery check: items=…`) 없이 끝나면 `unavailable`로 코드 3을 낸다. macOS에서는 앱이 끝나면 프로세스가 코드 0으로 바로 끝나므로, 결과 줄이 없는 것을 게이트가 따로 본다. 실행하지 않은 것은 통과가 아니다.
+- G1 실측(2026-12-05, macOS 27.2.1, 배율 2, 디버그 빌드): 화면 5개, 항목 13개, 조합 130개를 그리는 데 약 1.1초, 프로세스 전체 약 1.2초. 설계 §0.1 M6의 목표(전체 규칙 3분)보다 짧다. 규칙이 붙는 G2 이후 다시 잰다.
 - 렌더가 필요한 게이트는 커밋 훅에 넣지 않는다. CI 배선(macOS 작업)은 G6에서 정한다.
 
 ### 2.6 G1에 오른 화면
@@ -56,7 +62,7 @@
 | 화면 | 상태 | `sources` |
 |---|---|---|
 | `bots.chat` | `typical`, `empty`, `dense`(30건), `long-text-ko` | `bots_pane.rs` |
-| `thread.composer` | `typical`, `sending`, `send-failed`(복구 패널), `earlier-draft`(이전 초안 칩) | `thread_pane.rs`, `send_recovery.rs` |
+| `thread.composer` | `typical`, `send-failed`(복구 패널), `earlier-draft`(이전 초안 칩) | `thread_pane.rs`, `send_recovery.rs` |
 | `project.header` | `chat`, `long-branch`, `no-project` | `project_header_bar.rs` |
 | `settings.general` | `typical` | `settings_pane.rs` |
 | `modal.add-bot` | `picker`, `picker-dense`(24개) | `add_bot_modal/mod.rs`, `ui_components.rs` |
@@ -65,7 +71,7 @@
 
 | 대상 | 부류 | 삭제 조건 (Unship Trigger) |
 |---|---|---|
-| `src/gallery/`(등록부, 픽스처, 실행기, 정적 층), feature `gallery`, `main.rs`의 모듈 선언과 CLI 분기, `tools/gallery-gate.sh`, `tools/gallery/`의 관측 패치·적용 스크립트·스파이크 | B (삭제 가능) | 아래 §4 |
+| `src/gallery/`(등록부, 픽스처, 실행기, 정적 층), feature `gallery`, `main.rs`의 모듈 선언과 CLI 분기, `tools/gallery-gate.sh`, `tools/gallery/`의 관측 패치·적용 스크립트·스파이크, `af-adr-lint`의 `rules/gallery_pending.rs` | B (삭제 가능) | 아래 §4. 갤러리를 지우면 `gallery_pending.rs`와 `rules.rs`의 호출 한 줄도 함께 지운다 |
 | `src/gallery/unregistered-sources.txt` | 임시 | 모든 그리는 파일이 등록되면 비우고 지운다(G4) |
 
 삭제 시험: `src/gallery/`, feature 줄, `main.rs`의 `cfg(feature = "gallery")` 두 곳, `tools/gallery/`의 패치 파일을 지운 사본에서 `cargo build --locked`가 통과해야 한다. G1 PR에서 실행했다.
@@ -81,3 +87,4 @@
 
 - G2: 관측 패치로 트리 수집(D1-b), 노드 모델, L01~L03과 selftest.
 - G3~G7: 기준 커밋 대조, 나머지 화면 등록과 창 단계, 픽셀 비교, macOS CI, 겹치는 손 assert 삭제(설계 §7.1).
+- G6: 새 그리는 파일의 미등록 검사(`--gallery static`)를 ubuntu CI에 붙인다(§2.3).

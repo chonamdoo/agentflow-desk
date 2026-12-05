@@ -19,9 +19,11 @@ features/qa/pane.rs
 features/workflows/af_start_modal.rs
 features/workflows/af_workflow_modal.rs
 features/workflows/workflow_modal.rs
+features/workflows/workflow_progress.rs
 genui_view.rs
 global_search_modal.rs
 health_studio.rs
+icons.rs
 inbox_pane.rs
 limit_switch_modal.rs
 main.rs
@@ -39,6 +41,7 @@ selectable_text.rs
 setup_view.rs
 studios_think_pane.rs
 task_pane.rs
+theme.rs
 turn_diff.rs
 ui_components/factory_stop.rs
 ui_components/self_improvement.rs

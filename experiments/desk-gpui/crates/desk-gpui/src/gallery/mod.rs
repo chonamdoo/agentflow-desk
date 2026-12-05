@@ -124,3 +124,72 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     }
     pattern[p..].iter().all(|c| *c == '*')
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, glob_match, parse};
+    use crate::theme::ThemeMode;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn glob_matches_wildcards() {
+        assert!(glob_match("*", "bots.chat/typical"));
+        assert!(glob_match("bots.chat/*", "bots.chat/typical"));
+        assert!(glob_match("*/long-*", "project.header/long-branch"));
+        assert!(glob_match(
+            "thread.composer/send-failed",
+            "thread.composer/send-failed"
+        ));
+    }
+
+    #[test]
+    fn glob_rejects_non_matches() {
+        assert!(!glob_match("bots.chat/*", "thread.composer/typical"));
+        assert!(!glob_match("bots.chat", "bots.chat/typical"));
+        assert!(!glob_match("*/dense", "bots.chat/dense-ko"));
+        assert!(!glob_match("", "bots.chat"));
+    }
+
+    #[test]
+    fn parse_reads_command_and_selection() {
+        let Ok((command, selection)) = parse(&args(&[
+            "check",
+            "--only",
+            "bots.chat/*",
+            "--viewport",
+            "1024x700",
+            "--theme",
+            "light",
+        ])) else {
+            panic!("valid arguments were rejected");
+        };
+        assert!(matches!(command, Command::Check));
+        assert_eq!(selection.only.as_deref(), Some("bots.chat/*"));
+        let viewport = selection.viewport.map(|v| (v.width, v.height));
+        assert_eq!(viewport, Some((1024.0, 700.0)));
+        assert_eq!(selection.theme, Some(ThemeMode::Light));
+        assert!(matches!(parse(&args(&["list"])), Ok((Command::List, _))));
+        assert!(matches!(
+            parse(&args(&["static"])),
+            Ok((Command::Static, _))
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_bad_arguments() {
+        for bad in [
+            &[][..],
+            &["paint"][..],
+            &["check", "--only"][..],
+            &["check", "--viewport", "1024"][..],
+            &["check", "--viewport", "wide x700"][..],
+            &["check", "--theme", "blue"][..],
+            &["check", "--zoom", "2"][..],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "accepted {bad:?}");
+        }
+    }
+}
