@@ -59,12 +59,19 @@ jobs:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           base=""
+          no_base=""
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
             base="${PR_BASE_SHA}"
-          elif [[ "${GITHUB_EVENT_NAME}" == "push" && -n "${PUSH_BEFORE_SHA}" && ! "${PUSH_BEFORE_SHA}" =~ ^0+$ ]]; then
-            base="${PUSH_BEFORE_SHA}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            if [[ -n "${PUSH_BEFORE_SHA}" && ! "${PUSH_BEFORE_SHA}" =~ ^0+$ ]]; then
+              base="${PUSH_BEFORE_SHA}"
+            else
+              base="$(git rev-parse --verify -q 'HEAD^1' || true)"
+              [[ -n "${base}" ]] || no_base="1"
+            fi
           fi
           echo "sha=${base}" >> "${GITHUB_OUTPUT}"
+          echo "none=${no_base}" >> "${GITHUB_OUTPUT}"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned master
@@ -106,14 +113,18 @@ jobs:
         env:
           BASE_SHA: ${{ steps.base.outputs.sha }}
         run: |
-          git show "${BASE_SHA}:skills/skills.lock.json" > "${RUNNER_TEMP}/base-skills.lock.json"
+          if ! git show "${BASE_SHA}:skills/skills.lock.json" > "${RUNNER_TEMP}/base-skills.lock.json"; then
+            git fetch --no-tags origin "${BASE_SHA}"
+            git show "${BASE_SHA}:skills/skills.lock.json" > "${RUNNER_TEMP}/base-skills.lock.json"
+          fi
           cargo build --locked --manifest-path server-rs/Cargo.toml -p af-skill-bundle --bin af-skills
           ./server-rs/target/debug/af-skills verify --repo-root . --lock skills/skills.lock.json --base-lock "${RUNNER_TEMP}/base-skills.lock.json"
 
       - name: Run Skills & MCP Overlap CI Gate
         env:
           BASE_SHA: ${{ steps.base.outputs.sha }}
-        run: bash tools/check-skills-ci.sh --require-skillevaluator ${BASE_SHA:+--base-ref "${BASE_SHA}"}
+          NO_BASE: ${{ steps.base.outputs.none }}
+        run: bash tools/check-skills-ci.sh --require-skillevaluator ${BASE_SHA:+--base-ref "${BASE_SHA}"} ${NO_BASE:+--no-base}
 
       - name: Run Skills CI Smoke Tests
         run: bash tools/test-skills-ci-smoke.sh

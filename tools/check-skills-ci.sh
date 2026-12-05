@@ -8,6 +8,7 @@ SKILLS_ROOT="${REPO_ROOT}/skills/desk"
 SKILLS_LOCK="${REPO_ROOT}/skills/skills.lock.json"
 BASE_REF="origin/main"
 BASE_LOCK=""
+NO_BASE=0
 THRESHOLD="0.55"
 ALLOWLIST_PATH=""
 REQUIRE_SKILLEVALUATOR=0
@@ -23,8 +24,10 @@ Usage: tools/check-skills-ci.sh [OPTIONS]
 Options:
   --skills-root <dir>          Skills directory to inspect (default: skills/desk)
   --skills-lock <file>         Skills lock whose revoked releases leave overlap pairs and skip tier1 (default: skills/skills.lock.json)
-  --base-ref <rev>             Git revision whose skills/skills.lock.json is the base lock (default: origin/main)
+  --base-ref <rev>             Git revision whose skills/skills.lock.json is the base lock (default: origin/main);
+                               a revision that resolves to HEAD counts as no base
   --base-lock <file>           Base lock file; overrides --base-ref
+  --no-base                    No base lock: skip the base comparison and run tier1 on every revoked release
   --threshold <float>          Description similarity threshold in (0, 1] (default: 0.55)
   --allowlist <file>           Optional overlap allowlist JSON (default: skills/overlap-allowlist.json if present)
   --mcp-catalog <file>         Additional MCP tool catalog JSON to check (repeatable)
@@ -57,6 +60,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "Missing value for --base-lock" >&2; exit 2; }
       BASE_LOCK="$2"
       shift 2
+      ;;
+    --no-base)
+      NO_BASE=1
+      shift
       ;;
     --threshold)
       [[ $# -ge 2 ]] || { echo "Missing value for --threshold" >&2; exit 2; }
@@ -153,15 +160,36 @@ if [[ ! -x "${AF_SKILLS_BIN}" ]]; then
   exit 1
 fi
 
-if [[ -z "${BASE_LOCK}" ]]; then
-  BASE_LOCK="${TMP_DIR}/base-skills.lock.json"
-  if ! git -C "${REPO_ROOT}" show "${BASE_REF}:skills/skills.lock.json" > "${BASE_LOCK}"; then
-    echo "ERROR: cannot read skills/skills.lock.json at base ref ${BASE_REF}" >&2
+if [[ "${NO_BASE}" -eq 0 && -z "${BASE_LOCK}" ]]; then
+  BASE_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --verify -q "${BASE_REF}^{commit}" || true)"
+  if [[ -z "${BASE_COMMIT}" ]]; then
+    git -C "${REPO_ROOT}" fetch --no-tags origin "${BASE_REF}" || true
+    BASE_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --verify -q "${BASE_REF}^{commit}" || true)"
+  fi
+  if [[ -z "${BASE_COMMIT}" ]]; then
+    echo "ERROR: cannot resolve base ref ${BASE_REF}" >&2
     exit 1
   fi
+  if [[ "${BASE_COMMIT}" == "$(git -C "${REPO_ROOT}" rev-parse HEAD)" ]]; then
+    echo "==> Base ref ${BASE_REF} resolves to HEAD; treating it as no base"
+    NO_BASE=1
+  else
+    BASE_LOCK="${TMP_DIR}/base-skills.lock.json"
+    if ! git -C "${REPO_ROOT}" show "${BASE_COMMIT}:skills/skills.lock.json" > "${BASE_LOCK}"; then
+      echo "ERROR: cannot read skills/skills.lock.json at base ref ${BASE_REF} (${BASE_COMMIT})" >&2
+      exit 1
+    fi
+  fi
 fi
-echo "==> [1.5/4] Verifying skills lock against base lock (${BASE_LOCK})"
-"${AF_SKILLS_BIN}" verify --repo-root "${REPO_ROOT}" --lock "${SKILLS_LOCK}" --base-lock "${BASE_LOCK}"
+if [[ "${NO_BASE}" -eq 1 ]]; then
+  BASE_LOCK="${TMP_DIR}/empty-base-skills.lock.json"
+  printf '{"schema":1,"skills":[]}\n' > "${BASE_LOCK}"
+  echo "==> [1.5/4] No base lock: verifying skills lock digests only; tier1 skips no revoked release"
+  "${AF_SKILLS_BIN}" verify --repo-root "${REPO_ROOT}" --lock "${SKILLS_LOCK}"
+else
+  echo "==> [1.5/4] Verifying skills lock against base lock (${BASE_LOCK})"
+  "${AF_SKILLS_BIN}" verify --repo-root "${REPO_ROOT}" --lock "${SKILLS_LOCK}" --base-lock "${BASE_LOCK}"
+fi
 
 ALLOWLIST_ARGS=()
 if [[ -n "${ALLOWLIST_PATH}" ]]; then
