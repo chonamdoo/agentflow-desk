@@ -2701,7 +2701,7 @@ fn qa_artifact_too_large_response(
 }
 
 fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
-    ProbeCtx::new(Some(&state.computer_use)).with_qa_browser(state.qa_browser.as_deref())
+    ProbeCtx::new(Some(&*state.computer_use)).with_qa_browser(state.qa_browser.as_deref())
 }
 
 fn is_boot_hold_blocked(
