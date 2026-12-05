@@ -486,7 +486,7 @@ fn validate_git_ref_arg(value: &str, flag: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
         .current_dir(repo_root)
         .args(args)
