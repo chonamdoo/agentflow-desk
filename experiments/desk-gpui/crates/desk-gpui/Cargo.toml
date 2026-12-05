@@ -7,6 +7,9 @@ license.workspace = true
 [lints.rust]
 unsafe_code = "forbid"
 
+[features]
+gallery = []
+
 [dependencies]
 desk-protocol = { path = "../desk-protocol" }
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }

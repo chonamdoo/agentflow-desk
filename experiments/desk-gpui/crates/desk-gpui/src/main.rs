@@ -21,6 +21,8 @@ mod diff_pane;
 mod factory_incidents_pane;
 mod failover_toast;
 mod features;
+#[cfg(feature = "gallery")]
+mod gallery;
 mod genui_view;
 mod global_search_modal;
 mod health_studio;
@@ -15724,6 +15726,10 @@ fn current_hms() -> String {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "gallery")]
+    if let Some(code) = gallery::dispatch(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     let app_started_at = Instant::now();
     let mut args = Args::parse();
     args.validate_mode()?;

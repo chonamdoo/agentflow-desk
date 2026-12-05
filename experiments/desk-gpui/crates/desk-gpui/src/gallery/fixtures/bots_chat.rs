@@ -1,0 +1,216 @@
+use std::sync::Arc;
+use std::time::Instant;
+
+use desk_protocol::BotMessagePhase;
+use gpui::{AppContext, IntoElement};
+
+use crate::bots_pane::{
+    BotChatMessageView, BotListItemView, BotMessagesPageUpdate, BotsPane, BotsPaneCallbacks,
+};
+use crate::gallery::registry::{
+    FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
+};
+
+const SOURCES: &[&str] = &["bots_pane.rs"];
+const BOT_ID: &str = "bot-demo";
+const CONVERSATION_ID: &str = "conv-demo";
+
+pub const ENTRIES: &[GalleryEntry] = &[
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "typical",
+        class: StateClass::Typical,
+        build: typical,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "empty",
+        class: StateClass::Empty,
+        build: empty,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "dense",
+        class: StateClass::Dense,
+        build: dense,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+    },
+    GalleryEntry {
+        screen: ScreenId::BotsChat,
+        state: "long-text-ko",
+        class: StateClass::LongText,
+        build: long_text_ko,
+        viewports: ViewportSet::DEFAULT,
+        themes: ThemeSet::DEFAULT,
+        sources: SOURCES,
+    },
+];
+
+fn typical(fx: &mut FixtureCx) -> GalleryView {
+    chat(
+        fx,
+        vec![
+            message(1, "user", "오늘 배포 전에 확인할 항목을 정리해 주세요."),
+            message(
+                2,
+                "assistant",
+                "확인할 항목은 세 가지입니다. 변경 파일 목록, 실패한 시험, 그리고 열린 리뷰 의견입니다.",
+            ),
+            message(3, "user", "실패한 시험부터 보여 주세요."),
+        ],
+    )
+}
+
+fn empty(fx: &mut FixtureCx) -> GalleryView {
+    chat(fx, Vec::new())
+}
+
+fn dense(fx: &mut FixtureCx) -> GalleryView {
+    let messages = (1..=30)
+        .map(|seq| {
+            let role = if seq % 2 == 0 { "assistant" } else { "user" };
+            message(seq, role, &format!("대화 {seq}번째 메시지입니다."))
+        })
+        .collect();
+    chat(fx, messages)
+}
+
+fn long_text_ko(fx: &mut FixtureCx) -> GalleryView {
+    let paragraph = "변경 사항을 검토한 결과 레이아웃 계산이 창 너비에 따라 달라지는 부분이 있어 좁은 화면에서 줄바꿈이 여러 번 일어나는지 확인해야 합니다. ".repeat(4);
+    let unbroken = format!(
+        "경로: /Users/demo/project/{}",
+        "very-long-unbroken-segment-".repeat(8)
+    );
+    chat(
+        fx,
+        vec![
+            message(1, "user", &paragraph),
+            message(2, "assistant", &unbroken),
+            message(3, "assistant", &paragraph),
+        ],
+    )
+}
+
+fn message(seq: u64, role: &str, content: &str) -> BotChatMessageView {
+    BotChatMessageView {
+        message_id: format!("bm-{seq}"),
+        conversation_id: Some(CONVERSATION_ID.to_string()),
+        role: role.to_string(),
+        content: content.to_string(),
+        page_seq: Some(seq.to_string()),
+        content_revision: Some(1),
+        phase: BotMessagePhase::Done,
+        is_final: Some(true),
+        ..Default::default()
+    }
+}
+
+fn chat(fx: &mut FixtureCx, messages: Vec<BotChatMessageView>) -> GalleryView {
+    let theme = fx.theme;
+    let pane = fx.app.new(|cx| {
+        let mut pane = BotsPane::new(cx, noop_callbacks());
+        pane.set_theme(theme, cx);
+        pane.set_bots(vec![demo_bot()], Some(BOT_ID.to_string()), cx);
+        pane.select_bot_external(BOT_ID.to_string(), cx);
+        pane.on_load_bot_messages_page = Some(Arc::new(|_| {}));
+        pane.on_load_room_messages_page = Some(Arc::new(|_, _, _| {}));
+        let generation = pane.current_request_generation(BOT_ID);
+        pane.apply_bot_messages_page(
+            BOT_ID,
+            BotMessagesPageUpdate {
+                requested_at: Instant::now(),
+                request_generation: Some(generation),
+                requested_conversation_id: Some(CONVERSATION_ID.to_string()),
+                response_conversation_id: Some(CONVERSATION_ID.to_string()),
+                before_seq: None,
+                messages,
+                has_more: false,
+                next_before_seq: None,
+            },
+            cx,
+        );
+        pane
+    });
+    Box::new(move || pane.clone().into_any_element())
+}
+
+fn demo_bot() -> BotListItemView {
+    BotListItemView {
+        bot_id: BOT_ID.to_string(),
+        slug: "release-helper".to_string(),
+        execution_mode: None,
+        name: "배포 도우미".to_string(),
+        role: "개발".to_string(),
+        origin_template_id: None,
+        conversation_id: Some(CONVERSATION_ID.to_string()),
+        avatar_seed: None,
+        state: "idle".to_string(),
+        autonomy_level: 1,
+        approval_mode: None,
+        write_mode: None,
+        exec_tier: 1,
+        policy_epoch: 1,
+        soul_sha256: None,
+        instructions_md: None,
+        is_primary: true,
+    }
+}
+
+fn noop_callbacks() -> BotsPaneCallbacks {
+    BotsPaneCallbacks {
+        on_run_prompt: Arc::new(|_, _| {}),
+        on_toggle_state: Arc::new(|_, _| {}),
+        on_set_approval_mode: Arc::new(|_, _, _| {}),
+        on_toggle_estop: Arc::new(|_| {}),
+        on_refresh: Arc::new(|| {}),
+        on_resync_bot: Arc::new(|_| {}),
+        on_open_web_bots: Arc::new(|| {}),
+        on_open_confirm: Arc::new(|| {}),
+        on_open_new_session: Arc::new(|| {}),
+        on_submit_genui: Arc::new(|_, _, _| {}),
+        on_set_browser_capabilities: Arc::new(|_, _, _| {}),
+        on_resolve_browser_wall: Arc::new(|_, _, _| {}),
+        on_open_mcp_settings: Arc::new(|| {}),
+        on_open_routine_modal: Arc::new(|_, _| {}),
+        on_toggle_routine_paused: Arc::new(|_, _, _| {}),
+        on_delete_routine: Arc::new(|_, _| {}),
+        on_dry_run_routine: Arc::new(|_, _| {}),
+        on_open_workflow_modal: Arc::new(|_, _| {}),
+        on_dry_run_workflow: Arc::new(|_, _| {}),
+        on_run_workflow: Arc::new(|_, _| {}),
+        on_delete_workflow: Arc::new(|_, _| {}),
+        on_inspect_workflow_run: Arc::new(|_| {}),
+        on_cancel_workflow_run: Arc::new(|_, _| {}),
+        on_complete_workflow_handoff: Arc::new(|_, _, _, _| {}),
+        on_upsert_binding: Arc::new(|_, _, _, _| {}),
+        on_delete_binding: Arc::new(|_, _| {}),
+        on_approve_send_preview: Arc::new(|_| {}),
+        on_decide_bot_approval: Arc::new(|_, _| {}),
+        on_deny_bot_approval: Arc::new(|_| {}),
+        on_update_execution_mode: Arc::new(|_, _| {}),
+        on_edit_bot_instructions: Arc::new(|_, _| {}),
+        on_update_bot_avatar: Arc::new(|_, _| {}),
+        on_update_bot_model: Arc::new(|_, _, _| {}),
+        on_delete_bot: Arc::new(|_| {}),
+        on_open_connections: Arc::new(|| {}),
+        on_approve_qa_request: Arc::new(|_, _| {}),
+        on_discard_qa_request: Arc::new(|_| {}),
+        on_rerun_qa_job: Arc::new(|_, _| {}),
+        on_open_task_qa: Arc::new(|_| {}),
+        on_send_room_message: Arc::new(|_, _, _| {}),
+        on_advance_room: Arc::new(|_, _| {}),
+        on_halt_room: Arc::new(|_| {}),
+        on_update_room: Arc::new(|_, _| {}),
+        on_archive_room: Arc::new(|_| {}),
+        on_open_image_preview: Arc::new(|_, _| {}),
+        on_open_loopback_url: Arc::new(|_| {}),
+    }
+}

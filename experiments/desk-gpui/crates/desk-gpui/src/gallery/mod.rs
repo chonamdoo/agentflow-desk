@@ -1,0 +1,126 @@
+mod fixtures;
+mod registry;
+mod runner;
+mod static_layer;
+
+use crate::theme::ThemeMode;
+use registry::{GalleryEntry, Viewport};
+
+const USAGE: &str = "usage: desk-gpui --gallery <check|list|static> [--only <pattern>] [--viewport <W>x<H>] [--theme dark|light]";
+
+pub struct Selection {
+    pub only: Option<String>,
+    pub viewport: Option<Viewport>,
+    pub theme: Option<ThemeMode>,
+}
+
+impl Selection {
+    pub fn entry_matches(&self, entry: &GalleryEntry) -> bool {
+        let Some(pattern) = self.only.as_deref() else {
+            return true;
+        };
+        glob_match(pattern, &entry.name())
+            || (!pattern.contains('/') && glob_match(pattern, entry.screen.key()))
+    }
+
+    pub fn viewport_matches(&self, viewport: Viewport) -> bool {
+        self.viewport.is_none_or(|wanted| wanted == viewport)
+    }
+
+    pub fn theme_matches(&self, theme: ThemeMode) -> bool {
+        self.theme.is_none_or(|wanted| wanted == theme)
+    }
+}
+
+enum Command {
+    Check,
+    List,
+    Static,
+}
+
+pub fn dispatch(args: &[String]) -> Option<i32> {
+    let (first, rest) = args.split_first()?;
+    if first != "--gallery" {
+        return None;
+    }
+    Some(match parse(rest) {
+        Ok((Command::Check, selection)) => runner::check(selection),
+        Ok((Command::List, selection)) => runner::list(&selection),
+        Ok((Command::Static, _)) => static_layer::check(),
+        Err(message) => {
+            eprintln!("gallery: {message}");
+            eprintln!("{USAGE}");
+            2
+        }
+    })
+}
+
+fn parse(args: &[String]) -> Result<(Command, Selection), String> {
+    let mut iter = args.iter();
+    let command = match iter.next().map(String::as_str) {
+        Some("check") => Command::Check,
+        Some("list") => Command::List,
+        Some("static") => Command::Static,
+        Some(other) => return Err(format!("unknown command `{other}`")),
+        None => return Err("missing command".to_string()),
+    };
+    let mut selection = Selection {
+        only: None,
+        viewport: None,
+        theme: None,
+    };
+    while let Some(flag) = iter.next() {
+        let value = iter
+            .next()
+            .ok_or_else(|| format!("`{flag}` needs a value"))?;
+        match flag.as_str() {
+            "--only" => selection.only = Some(value.clone()),
+            "--viewport" => selection.viewport = Some(parse_viewport(value)?),
+            "--theme" => {
+                selection.theme = Some(match value.as_str() {
+                    "dark" => ThemeMode::Dark,
+                    "light" => ThemeMode::Light,
+                    other => return Err(format!("unknown theme `{other}`")),
+                })
+            }
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+    }
+    Ok((command, selection))
+}
+
+fn parse_viewport(value: &str) -> Result<Viewport, String> {
+    let (width, height) = value
+        .split_once('x')
+        .ok_or_else(|| format!("viewport `{value}` is not <W>x<H>"))?;
+    let width = width
+        .parse::<f32>()
+        .map_err(|_| format!("viewport width `{width}` is not a number"))?;
+    let height = height
+        .parse::<f32>()
+        .map_err(|_| format!("viewport height `{height}` is not a number"))?;
+    Ok(Viewport { width, height })
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut p, mut t) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, t));
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some((star_p, star_t)) = star {
+            p = star_p + 1;
+            t = star_t + 1;
+            star = Some((star_p, star_t + 1));
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
