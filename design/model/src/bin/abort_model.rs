@@ -2402,13 +2402,13 @@ fn main12(show: bool) -> bool {
     ok
 }
 
-type State15 = [i32; 22];
-const F15: [&str; 22] = [
+type State15 = [i32; 24];
+const F15: [&str; 24] = [
     "run", "intent", "want", "pc", "lock", "adopt", "r1", "r2", "joA", "xA1", "xA2", "oA1", "oA2",
-    "gA1", "gA2", "joB", "xB1", "xB2", "oB1", "oB2", "gB1", "gB2",
+    "gA1", "gA2", "joB", "xB1", "xB2", "oB1", "oB2", "gB1", "gB2", "w1", "w2",
 ];
 const INIT15: State15 = [
-    L, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    L, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 const OWN15: [usize; 2] = [8, 15];
 const WHO15: [&str; 2] = ["A", "B"];
@@ -2429,6 +2429,7 @@ struct Cfg15 {
     stop_on_fail: bool,
     inleaf_b: bool,
     inleaf_claim: bool,
+    inleaf_launch: bool,
 }
 
 impl Default for Cfg15 {
@@ -2448,6 +2449,7 @@ impl Default for Cfg15 {
             stop_on_fail: true,
             inleaf_b: false,
             inleaf_claim: true,
+            inleaf_launch: false,
         }
     }
 }
@@ -2478,6 +2480,8 @@ fn claims15(c: &Cfg15, j: usize) -> bool {
 
 fn members15(s: &State15) -> i32 {
     s[6] + s[7]
+        + s[22]
+        + s[23]
         + OWN15
             .iter()
             .map(|&b| {
@@ -2495,11 +2499,13 @@ fn others15(s: &State15, c: &Cfg15, me: usize, k: usize, with_inleaf: bool) -> b
         let x_seen = with_inleaf || !inleaf15(c, j);
         (b + 1 + k != me && x_seen && joined15(s[b + 1 + k]))
             || (b + 3 + k != me && joined15(s[b + 3 + k]))
-    })
+    }) || (with_inleaf && s[22 + k] == 1)
 }
 
 fn admitted15(s: &State15) -> i32 {
     s[6] + s[7]
+        + s[22]
+        + s[23]
         + OWN15
             .iter()
             .flat_map(|&b| [b + 1, b + 2, b + 3, b + 4])
@@ -2512,6 +2518,8 @@ fn kill_all15(s: &State15) -> State15 {
     t[4] = 0;
     t[6] = 0;
     t[7] = 0;
+    t[22] = 0;
+    t[23] = 0;
     for &b in &OWN15 {
         for i in b..b + 7 {
             t[i] = 0;
@@ -2590,6 +2598,14 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
         env(format!("crash:중단 명령(pc={pc})"), t);
     }
     for k in 0..2 {
+        if s[22 + k] == 1 {
+            let mut t = *s;
+            t[22 + k] = 0;
+            prog(
+                format!("워커 잎에 남은 리뷰어(프로바이더 {}):스스로 끝남", k + 1),
+                t,
+            );
+        }
         if s[6 + k] == 1 {
             let mut t = *s;
             t[6 + k] = 0;
@@ -2609,12 +2625,26 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
         if s[b] == 1 {
             env(
                 if inl {
-                    format!("crash:워커 잎 안의 job 주인 {w}(리뷰어는 PDEATHSIG 로 함께 죽음)")
+                    format!("crash:워커 잎 안의 job 주인 {w}, 리뷰어도 함께 끝남")
                 } else {
                     format!("crash:job 주인 {w}(af continue). 슬롯 실행기는 아직 살아 있다")
                 },
                 owner_gone15(s, c, j),
             );
+            if inl && (s[b + 1] == 3 || s[b + 2] == 3) {
+                let mut t = owner_gone15(s, c, j);
+                for k in 0..2 {
+                    if s[b + 1 + k] == 3 {
+                        t[22 + k] = 1;
+                    }
+                }
+                env(
+                    format!(
+                        "crash:워커 잎 안의 job 주인 {w}, setsid 한 리뷰어의 손자가 워커 잎에 살아남음"
+                    ),
+                    t,
+                );
+            }
         }
         for k in 0..2 {
             let slot = k as i32 + 1;
@@ -2638,7 +2668,18 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
                 t[6 + k] = 1;
                 env(
                     format!(
-                        "crash:{w} 의 슬롯 {slot} 실행기, 리뷰어는 잎에 살아남음(감독자가 죽은 잎)"
+                        "crash:{w} 의 슬롯 {slot} 실행기, 리뷰어는 잎에 살아남음(잎 정리 실패, 감독자가 죽은 잎)"
+                    ),
+                    t,
+                );
+            }
+            if x == 3 && inl {
+                let mut t = *s;
+                t[xi] = 5;
+                t[22 + k] = 1;
+                env(
+                    format!(
+                        "crash:워커 잎 안의 {w} 의 슬롯 {slot} 리뷰어, 손자가 워커 잎에 살아남음"
                     ),
                     t,
                 );
@@ -2677,7 +2718,7 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
                 t[6 + k] = 1;
                 env(
                     format!(
-                        "crash:{w} 의 슬롯 {slot} 고아 실행기, 리뷰어는 잎에 살아남음(감독자가 죽은 잎)"
+                        "crash:{w} 의 슬롯 {slot} 고아 실행기, 리뷰어는 잎에 살아남음(잎 정리 실패, 감독자가 죽은 잎)"
                     ),
                     t,
                 );
@@ -2751,7 +2792,7 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
         let w = WHO15[j];
         let inl = inleaf15(c, j);
         let own_free = s[b] == 0 && s[b + 3] == 0 && s[b + 4] == 0;
-        if !(own_free && adopt == 0 && can_go && lock == 0) {
+        if !(own_free && adopt == 0 && can_go && lock == 0) || (inl && !c.inleaf_launch) {
             continue;
         }
         let claim = claims15(c, j);
@@ -2833,7 +2874,9 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
         let some = xs.contains(&6);
         if !busy && failed {
             prog(
-                format!("job 주인 {w}:거부·죽은 슬롯이 있음 → 아무 사실도 채택하지 않고 끝남"),
+                format!(
+                    "job 주인 {w}:거부·인터럽트·잎 정리 실패로 끝난 슬롯이 있음 → 아무 사실도 채택하지 않고 끝남"
+                ),
                 owner_gone15(s, c, j),
             );
         }
@@ -3209,9 +3252,14 @@ fn main15(show: bool) -> bool {
         &[],
         true,
     );
-    ok &= check15("설계(B 는 워커 잎 안, max_parallel 2)", &inleaf, &[], true);
     ok &= check15(
-        "설계(B 는 워커 잎 안, max_parallel 1)",
+        "설계(B 는 워커 잎 안이라 리뷰어를 띄우지 않음, max_parallel 2)",
+        &inleaf,
+        &[],
+        true,
+    );
+    ok &= check15(
+        "설계(B 는 워커 잎 안이라 리뷰어를 띄우지 않음, max_parallel 1)",
         &Cfg15 {
             max_parallel: 1,
             ..inleaf
@@ -3230,7 +3278,7 @@ fn main15(show: bool) -> bool {
         true,
     );
     ok &= check15(
-        "슬롯 실행기의 PDEATHSIG 끔(같은 프로바이더 잎 검사가 덮는다)",
+        "슬롯 실행기의 PDEATHSIG 끔(run 소유와 2단계 소유 확인이 덮는다)",
         &Cfg15 {
             pdeathsig: false,
             ..Cfg15::default()
@@ -3252,7 +3300,7 @@ fn main15(show: bool) -> bool {
         max_parallel: 1,
         ..Cfg15::default()
     };
-    let muts: [(Cfg15, &str, &[&str]); 9] = [
+    let muts: [(Cfg15, &str, &[&str]); 10] = [
         (
             Cfg15 {
                 gate_recheck: [true, false],
@@ -3320,10 +3368,20 @@ fn main15(show: bool) -> bool {
         (
             Cfg15 {
                 max_parallel: 1,
+                inleaf_launch: true,
                 inleaf_claim: false,
                 ..inleaf
             },
-            "워커 잎 안의 af continue 가 소유를 적지 않음(max_parallel 1)",
+            "워커 잎 안의 af continue 가 리뷰어를 띄우고 소유도 적지 않음(max_parallel 1)",
+            &["I14"],
+        ),
+        (
+            Cfg15 {
+                max_parallel: 1,
+                inleaf_launch: true,
+                ..inleaf
+            },
+            "워커 잎 안의 af continue 가 소유를 적고 리뷰어를 띄움(max_parallel 1)",
             &["I14"],
         ),
     ];
