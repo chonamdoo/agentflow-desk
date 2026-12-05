@@ -203,6 +203,7 @@ fn render_group(
         .map(|item| (item.entry, item.viewport, item.theme))
         .collect();
     let mut failures = Vec::new();
+    let mut rendered = 0usize;
     for (entry, viewport, theme) in items {
         let item = Item {
             entry,
@@ -223,6 +224,7 @@ fn render_group(
             continue;
         }
         let subject = render_item(&item, window, cx);
+        rendered += 1;
         let elapsed = item_started.elapsed().as_millis();
         match subject {
             Some(bounds)
@@ -244,7 +246,7 @@ fn render_group(
         }
     }
     let mut state = run.borrow_mut();
-    state.rendered += state.groups[group].1.len();
+    state.rendered += rendered;
     state.failures.extend(failures);
     state.render_ms += started.elapsed().as_millis();
     state.scale = window.scale_factor();
