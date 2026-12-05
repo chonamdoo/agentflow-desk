@@ -68,8 +68,9 @@ const BORDER: [&str; 7] = [
 ];
 
 const GPUI_CRATE: &str = "gpui";
-const ITEM_KEYWORDS: [&str; 15] = [
+const ITEM_KEYWORDS: [&str; 16] = [
     "fn",
+    "let",
     "impl",
     "struct",
     "enum",
@@ -638,6 +639,22 @@ mod tests {
         let scan = scan_source(src, &table());
         let lines: Vec<usize> = scan.px_literals.iter().map(|s| s.line).collect();
         assert_eq!(lines, vec![8, 19, 25, 34]);
+    }
+
+    #[test]
+    fn test_only_tail_field_ends_before_the_unmatched_closer() {
+        let src = "fn build() -> Options {\n    Options {\n        width: 1.0,\n        #[cfg(test)]\n        probe: true\n    }\n}\nfn live() {\n    div().gap(px(8.0));\n}\n";
+        let scan = scan_source(src, &table());
+        let lines: Vec<usize> = scan.px_literals.iter().map(|s| s.line).collect();
+        assert_eq!(lines, vec![9]);
+    }
+
+    #[test]
+    fn test_only_let_statements_end_at_their_semicolon() {
+        let src = "fn live() {\n    #[cfg(test)]\n    let m: HashMap<u8, Pixels> = HashMap::from([(1, px(8.0))]);\n    div().gap(px(8.0));\n    #[cfg(test)]\n    let g = |a, b| px(8.0);\n    div().gap(px(8.0));\n}\n";
+        let scan = scan_source(src, &table());
+        let lines: Vec<usize> = scan.px_literals.iter().map(|s| s.line).collect();
+        assert_eq!(lines, vec![4, 7]);
     }
 
     #[test]
