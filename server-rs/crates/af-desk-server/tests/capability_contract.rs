@@ -60,8 +60,6 @@ const EXPECTED_IDS: &[&str] = &[
     "mcp_marketplace.preview",
     "setup.claude_sdk",
     "providers.history",
-    "bots.workspace_scan",
-    "bots.media_slots",
     "mcp_marketplace.install_test",
     "qa.headless_browser",
     "qa.mobile_tooling",
@@ -295,24 +293,6 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "GET",
         "/api/bots/library/",
         "bots.library_index",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/workspace/scan",
-        "bots.workspace_scan",
-        "not_built",
-    ),
-    (
-        "POST",
-        "/api/bots/media-slots",
-        "bots.media_slots",
-        "not_built",
-    ),
-    (
-        "GET",
-        "/api/bots/media-slots",
-        "bots.media_slots",
         "not_built",
     ),
     (

@@ -38,6 +38,7 @@ version = "0.1.0"
 dependencies = [
  "af-arch-lint",
  "af-desk-db",
+ "af-desk-server",
  "af-redact",
  "af-skill-bundle",
  "af-skills-sync",

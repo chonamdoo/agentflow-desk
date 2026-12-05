@@ -1173,3 +1173,82 @@ async fn ssh_attach_live_ws_closes_when_session_ttl_expires() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+async fn attach_ws_upgrade_with_delayed_body(
+    attach_port: u16,
+    cookie_pair: &str,
+    before_body: impl std::future::Future<Output = ()>,
+) -> (u16, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = TcpStream::connect(("127.0.0.1", attach_port))
+        .await
+        .expect("connect attach port");
+    let head = format!(
+        "GET /ws/browser HTTP/1.1\r\nHost: {FORWARD_HOST}\r\nOrigin: {FORWARD_ORIGIN}\r\nCookie: {cookie_pair}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nContent-Length: 2\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.expect("write head");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    before_body.await;
+    stream.write_all(b"{}").await.expect("write body");
+    let mut raw = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("response before timeout")
+            .expect("read");
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..read]);
+    }
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line in {text:?}"));
+    let body = text
+        .split_once("\r\n\r\n")
+        .and_then(|(_, body)| serde_json::from_str(body).ok())
+        .unwrap_or(Value::Null);
+    (status, body)
+}
+
+#[tokio::test]
+async fn ssh_attach_ws_revoked_mid_request_gets_401_before_capability_gate() {
+    let root = temp_dir("ws-revoke-gate");
+    let srv = spawn_server(
+        make_config(
+            &root.join("data"),
+            &root.join("lock"),
+            true,
+            HostMode::Normal,
+            "inst-ws-revoke-gate",
+            Some(0),
+            None,
+        ),
+        None,
+    )
+    .await
+    .expect("spawn server");
+
+    let (attach_port, _code, exchanged, cookie_pair) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+
+    let (status, body) =
+        attach_ws_upgrade_with_delayed_body(attach_port, &cookie_pair, async {}).await;
+    assert_eq!(status, 501, "{body}");
+    assert_eq!(body["error"]["capability"], "workbench.browser", "{body}");
+
+    let state = srv.state();
+    let session_id = exchanged.session_id.clone();
+    let (status, body) = attach_ws_upgrade_with_delayed_body(attach_port, &cookie_pair, async {
+        assert!(state.ssh_attach.revoke_session(&session_id));
+    })
+    .await;
+    assert_eq!(status, 401, "{body}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

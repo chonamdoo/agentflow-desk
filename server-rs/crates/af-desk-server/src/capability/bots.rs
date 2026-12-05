@@ -64,14 +64,4 @@ pub(super) const ROWS: &[Row] = &[
         ],
         state: not_built,
     },
-    Row {
-        capability: Capability::BotsWorkspaceScan,
-        routes: &[route(Verb::Post, "/api/bots/workspace/scan")],
-        state: not_built,
-    },
-    Row {
-        capability: Capability::BotsMediaSlots,
-        routes: &[route(Verb::Any, "/api/bots/media-slots")],
-        state: not_built,
-    },
 ];

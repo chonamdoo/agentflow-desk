@@ -7,6 +7,9 @@ license = "MIT OR Apache-2.0"
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 af-arch-lint = { path = "../af-arch-lint" }
 af-desk-db = { path = "../af-desk-db" }
@@ -35,5 +38,6 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+af-desk-server = { path = ".", features = ["test-support"] }
 af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
 af-skills-sync = { path = "../af-skills-sync", features = ["test-seams"] }

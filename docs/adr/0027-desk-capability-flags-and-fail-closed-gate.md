@@ -46,8 +46,9 @@ TS 서버를 은퇴한 뒤 Rust 서버에는 일을 하지 않고 `{ok:true}`를
 
 - `bots.computer_control`의 범위는 설계 §2.5와 다르다. 막는 경로는 `POST /api/bots/*/computer/action`, `POST /api/computer/permissions/open`, `POST /api/computer/permissions/reset` 셋이다. 권한 초기화는 지원하지 않는 플랫폼에서 일하지 않고 200을 돌려주므로 막는다(`computer_use/helper_client.rs` `reset_tcc_permissions`). 상태 조회, 스트림, 정지, 넘겨받기는 도우미가 없어도 열어 둔다. 정지와 넘겨받기는 사람이 제어를 되찾는 안전 경로이고, 상태와 스트림은 `helperAvailable`을 있는 그대로 알린다. 상태 값은 macOS가 아니면 `unsupported_platform`, 도우미 실행 파일이 없으면 `missing_dependency`, 있으면 `available`이다.
 - 설계 §1.4의 가짜 응답 경로는 이름을 새로 붙여 `not_built`로 넣었다: `images.connection_test`, `automations.import`, `automations.starter`, `automations.templates`, `automations.upcoming`, `automations.power_gate`, `agent_config.diff`, `mcp_marketplace.preview`, `setup.claude_sdk`, `providers.history`, `studios.backup_verify`, `studios.bot_command`, `bots.onboarding`.
-- 설계 이후 찾은 가짜 응답 경로를 더 넣었다. `bots.workspace_scan`(`POST /api/bots/workspace/scan`), `bots.media_slots`(`/api/bots/media-slots`의 모든 메서드), `mcp_marketplace.install_test`(`POST /api/mcp-marketplace/installs/**/test`)는 `not_built`다. `images.remote_fetch`는 `POST /api/remote-image`도 막는다. 꺼낼 수 없는 허가 id만 발급하기 때문이다.
-- `af.gc_run`(`POST /api/af/gc`)은 `missing_dependency`(503)다. af 코어의 워크트리 정리 규칙이 들어오기 전까지 닫는다(설계 U12′).
+- 설계 이후 찾은 가짜 응답 경로를 더 넣었다. `mcp_marketplace.install_test`(`POST /api/mcp-marketplace/installs/**/test`)는 `not_built`다. `POST /api/bots/workspace/scan`과 `/api/bots/media-slots`는 핸들러가 지워져 404이므로 행을 두지 않는다(설계 F2). `images.remote_fetch`는 `POST /api/remote-image`도 막는다. 꺼낼 수 없는 허가 id만 발급하기 때문이다.
+- `af.gc_run`(`POST /api/af/gc`)은 `missing_dependency`(503)다. af 코어의 워크트리 정리 규칙이 들어오기 전까지 닫는다(설계 U12′). 이 판정은 이 표에서만 한다. `features/af_cli/cli.rs`에는 따로 거절하는 분기를 두지 않는다.
+- 막지 않는 경로: `POST`/`DELETE /api/mobile/push-token`은 이미 `mobile.push`(`not_built`)가 막는다. 고정 `{"ok":true}`를 돌려주는 핸들러는 지금 닿지 않는다. `DELETE /api/mobile/biometric-key`는 실제로 키를 지우고(`delete_mobile_biometric_key`), `POST /api/auth/sign-in`은 서버에서 지워졌으므로 행이 필요 없다.
 - 실행 환경을 살피는 행: `qa.headless_browser`는 QA 브라우저 관리자가 실행 파일을 찾았는지, `qa.mobile_tooling`은 `adb`나 `xcrun`이 있는지, `oncall.repro`는 `AFDESK_B_OFF`를 본다. 셋 다 없거나 꺼져 있으면 각각 `missing_dependency`, `missing_dependency`, `disabled`다. `qa.ios_simulator_input`은 `not_built`다. 실행 중인 Android 가상 기기가 없을 때 같은 실행 중 조건은 snapshot에 미리 나타나지 않고 호출할 때 `qa.mobile_tooling`/`missing_dependency`로 거절된다.
 - 본문이나 메모리 상태에 따라 갈리는 §1.4의 두 경로는 경로만 보는 관문으로 막을 수 없어 표에 넣지 않았다. 담당은 설계 F5다. 모르는 id로 부른 `POST /api/channels/pairings/confirm`은 404 `pairing_not_found`로 고친다. triage 보고의 `recorded` 응답도 F5가 고친다.
 
@@ -56,8 +57,9 @@ TS 서버를 은퇴한 뒤 Rust 서버에는 일을 하지 않고 `{ok:true}`를
 | 대상 | 부류 | 삭제 조건 (Unship Trigger) |
 |---|---|---|
 | 관문, 거절 응답, 닫는 쪽 기본값(`capabilityState()`), `ErrorBody`의 두 선택 필드, `Capability` 집합과 행 자체 | A (영구) | 없음. 하지 않은 일을 했다고 하지 않는 규칙은 모델이나 CLI가 좋아져도 그대로다. 행이 없는 id는 클라이언트가 `not_built`로 닫으므로 구현한 기능도 행을 지우지 않는다 |
-| 실행 환경을 살피는 상태 함수(`computer_control`: 플랫폼과 도우미, `qa_headless_browser`, `qa_mobile_tooling`, `oncall_repro`) | A (영구) | 없음. 기능이 구현된 뒤에도 그 판에서 쓸 수 있는지를 알린다 |
-| 고정 답 `not_built`(행의 `state: not_built`)와 그 행의 `routes` | B (지울 수 있음) | 그 기능을 구현하면 `state`를 실제로 살피는 함수(또는 `available`)로 바꾸고 `not_built` 고정 답을 지운다. 관문이 막을 필요가 없어진 `routes`도 지운다. 기능 자체를 지우면 행과 id를 함께 지우고 클라이언트 계약(`capabilities.ts`)에서도 뺀다 |
+| 실행 환경을 살피는 상태 함수(`computer_control`: 플랫폼과 도우미, `qa_headless_browser`, `qa_mobile_tooling`) | A (영구) | 없음. 기능이 구현된 뒤에도 그 판에서 쓸 수 있는지를 알린다 |
+| `oncall_repro` 상태 함수 | B (지울 수 있음) | 이 함수는 온콜 재현의 Class B 끄개 `AFDESK_B_OFF`(`oncall_repro.rs` `CLASS_B_OFF_ENV`)만 읽는다. 그 끄개를 지우면 이 함수를 `available`로 바꾸거나, 온콜 재현 자체를 지울 때 행과 id를 함께 지운다 |
+| 고정 답(`state: not_built`, `app.self_update`의 `state: disabled`, `af.gc_run`의 `state: missing_dependency`)과 그 행의 `routes` | B (지울 수 있음) | 그 기능을 구현하면 `state`를 실제로 살피는 함수(또는 `available`)로 바꾸고 고정 답을 지운다. `app.self_update`는 자체 업데이트(설치·재시작·되돌리기)를 구현하고 켤 때, `af.gc_run`은 af 코어가 워크트리 정리(§7.5 규칙의 `gc --run`)를 구현해 설치된 코어가 그것을 낼 때다. 관문이 막을 필요가 없어진 `routes`도 지운다. 기능 자체를 지우면 행과 id를 함께 지우고 클라이언트 계약(`capabilities.ts`)에서도 뺀다 |
 
 ## 4. 버린 대안
 

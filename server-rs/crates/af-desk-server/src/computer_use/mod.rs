@@ -225,6 +225,7 @@ impl ComputerUseManager {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_test_helper(helper_bin: PathBuf, rpc_timeout: Duration) -> Self {
         let mgr = Self::new();
         mgr.set_test_helper(Some(helper_bin));
@@ -249,6 +250,7 @@ impl ComputerUseManager {
         *guard = timeout;
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_dry_run_os_commands(&self, dry_run: bool) {
         self.dry_run_os_commands.store(dry_run, Ordering::Release);
     }
