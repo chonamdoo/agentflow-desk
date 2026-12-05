@@ -440,3 +440,18 @@ B의 코드는 `server:factory/github_gh.rs`, `loop_task.rs`의 주기 부분, `
 | R10 | S2가 고치는 파일이 104개다 | 다른 브랜치와 충돌한다 | 다른 작업이 적을 때 한 번에 넣는다 |
 | R11 | `dark_factory`·`software_factory` 모드인 기존 프로젝트가 1차 출하 뒤 예고 없이 빌드를 시작한다 | 사용자가 기대하지 않은 지출 | 일일 예산이 없는 프로젝트의 루프는 `paused(daily_budget_required)`로 시작하게 한다 `[제안]`. 기존 행에 예산이 있는지는 `[미확인]` |
 | R12 | 이슈 본문이 워커를 유도한다(프롬프트 주입) | 신뢰 작성자만 받으므로 범위가 좁다. `admit`된 이슈는 위험이 남는다 | 신뢰하지 않는 입력 표시, 보호 경로, 사람 병합 |
+
+## 10. 결정 기록 (2026-12-05, 사용자)
+
+사용자는 공장을 실제로 동작하게 하라고 지시했고("이것도 기능 동작되게 해줘"), 이어서 "권장안대로 진행"을 지시했다. 무인 동작이 목표이므로 각 항목에서 무인 동작을 막지 않는 길을 고른다.
+
+| # | 결정 | 근거 |
+|---|---|---|
+| H1 | (가) 설계 변경 절차(`IMPLEMENTER-GUIDE.md` §8)로 T9를 부분 개정하고 1차 범위를 M7의 첫 요소로 연다 | (나)는 S5에서 멈춰 공장이 접수만 보인다. 사용자 목표와 맞지 않는다 |
+| H2 | (가) 계약에 공장 루프를 호스트 루프의 하나로 적고 부를 수 있는 동사를 `start`, `publish`, `abort`, `status`, `cost`로 닫는다. 각 호출의 근거는 board다 | 호스트 루프가 board의 안정 필드로 판단하는 길은 이미 있다(`CONTRACTS.md:1059`). (나)는 PR마다 사람 조작이 필요하다 |
+| H3 | (가) "`software_factory` 모드 + 신뢰 작성자"를 정해진 규칙으로 계약에 적고 origin을 `issue:<번호>`로 정한다 | 코어 origin 문법에 맞는다(`af:crates/af-cli/src/start.rs:5886-5894`). (나)는 무인 시작이 없다 |
+| H4 | 붙이기 루프를 Rust로 옮기는 설계를 먼저 한다(별도 문서 `af-attach-loop-rust.md`). S6은 그 뒤다 | `CONTRACTS.md` §7.3 붙이기 루프가 Rust 서버에 없다(`server-rs/crates/af-desk-server/src`에 `scope exec`·`"IDLE"` 처리 없음). 옛 TS에는 `attach-loop.ts` 1,146줄이 있었다(`bf7a25fde:app/apps/server/src/af/attach-loop.ts`) |
+| H5 | (가) `gh auth login`을 해 둔 기계에서만 켠다. 자격이 없으면 `worker.reason = "gh_unauthenticated"` | 계약 변경 없음 |
+| H6 | (가) 예산 초과는 중단하지 않고 `held`와 INBOX로 알린다 | `af abort --cause`는 `user|hold`뿐이다(`CONTRACTS.md:210`). 계약 변경 없음 |
+
+H2·H3의 계약 개정 문구는 H4 설계가 나온 뒤 한 번에 쓴다. S1(작업자 상태 표시)은 계약과 무관해 먼저 진행한다.

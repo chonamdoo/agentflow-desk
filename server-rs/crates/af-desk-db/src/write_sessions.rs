@@ -109,8 +109,10 @@ fn worktree_path_matches_precomputed(
 }
 
 fn worktree_paths_match(a: &str, b: &str) -> bool {
-    let (Some(ka), Some(kb)) = (normalize_worktree_path_key(a), normalize_worktree_path_key(b))
-    else {
+    let (Some(ka), Some(kb)) = (
+        normalize_worktree_path_key(a),
+        normalize_worktree_path_key(b),
+    ) else {
         return false;
     };
     if ka == kb {
@@ -3277,7 +3279,7 @@ mod tests {
     use crate::DeskDb;
 
     fn migrations_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+        crate::test_support::migrations_dir()
     }
 
     #[test]
@@ -4201,7 +4203,10 @@ mod tests {
         let art = db.get_artifact("art-queued-1").expect("get artifact");
         assert_eq!(art.kind, "image");
         assert_eq!(art.media_type, "image/png");
-        assert_eq!(art.path, "chat-attachments/sessions/s1/art-queued-1-shot.png");
+        assert_eq!(
+            art.path,
+            "chat-attachments/sessions/s1/art-queued-1-shot.png"
+        );
 
         let queued = db
             .append_session_turn_message(

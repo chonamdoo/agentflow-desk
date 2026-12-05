@@ -1,0 +1,8 @@
+diff --git a/src/core.rs b/src/core.rs
+--- a/src/core.rs
++++ b/src/core.rs
+@@ -9,3 +9,4 @@
+ let pre_existing = 0;
+ let from_r1 = 1;
++let added_in_r2 = 2;
+ let tail = 3;

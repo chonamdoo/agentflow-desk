@@ -1,0 +1,208 @@
+{
+  "reviewer": {
+    "provider": "local",
+    "model": "deterministic-fixture",
+    "session": "s-golden"
+  },
+  "head_sha": "head-g7",
+  "round": 1,
+  "verdict": "request_changes",
+  "coverage": [
+    {
+      "path": "src/p157_00.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_01.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_02.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_03.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_04.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_05.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_06.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_07.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_08.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_09.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_10.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_11.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_12.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_13.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_14.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_15.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_16.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_17.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_18.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_19.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_20.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_21.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_22.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_23.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_24.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/p157_25.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    }
+  ],
+  "findings": [
+    {
+      "severity": "blocking",
+      "kind": "defect",
+      "lens": "bug",
+      "path": "src/p157_00.rs",
+      "line": 1,
+      "side": "new",
+      "snippet": null,
+      "class": "defect",
+      "message": "issue 1"
+    },
+    {
+      "severity": "blocking",
+      "kind": "defect",
+      "lens": "bug",
+      "path": "src/p157_10.rs",
+      "line": 1,
+      "side": "new",
+      "snippet": null,
+      "class": "defect",
+      "message": "issue 2"
+    },
+    {
+      "severity": "blocking",
+      "kind": "defect",
+      "lens": "bug",
+      "path": "src/p157_25.rs",
+      "line": 2,
+      "side": "new",
+      "snippet": null,
+      "class": "defect",
+      "message": "issue 3"
+    }
+  ],
+  "responses": [],
+  "escalate": null,
+  "requested_at": null,
+  "submitted_at": null,
+  "raw_sha256": "raw-head-g7"
+}

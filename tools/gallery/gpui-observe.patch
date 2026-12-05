@@ -1,0 +1,430 @@
+diff --git a/gpui-0.2.2/src/element.rs b/gpui-0.2.2/src/element.rs
+index a3fc6269f..13094c88b 100644
+--- a/gpui-0.2.2/src/element.rs
++++ b/gpui-0.2.2/src/element.rs
+@@ -416,6 +416,15 @@ impl<E: Element> Drawable<E> {
+                 }
+ 
+                 let bounds = window.layout_bounds(layout_id);
++                let _observe = crate::observe::active().then(|| {
++                    crate::observe::enter(
++                        type_name::<E>(),
++                        self.element.id(),
++                        self.element.source_location(),
++                        bounds,
++                        window.content_mask().bounds,
++                    )
++                });
+                 let node_id = window.next_frame.dispatch_tree.push_node();
+                 let prepaint = self.element.prepaint(
+                     global_id.as_ref(),
+diff --git a/gpui-0.2.2/src/elements/div.rs b/gpui-0.2.2/src/elements/div.rs
+index 4d4e17691..0a25afd94 100644
+--- a/gpui-0.2.2/src/elements/div.rs
++++ b/gpui-0.2.2/src/elements/div.rs
+@@ -1653,6 +1653,7 @@ impl Interactivity {
+                 let mut element_state =
+                     element_state.map(|element_state| element_state.unwrap_or_default());
+                 let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
++                crate::observe::style(&style, bounds, window.rem_size());
+ 
+                 if let Some(element_state) = element_state.as_mut() {
+                     if let Some(clicked_state) = element_state.clicked_state.as_ref() {
+diff --git a/gpui-0.2.2/src/elements/text.rs b/gpui-0.2.2/src/elements/text.rs
+index 5d34ccfa5..5ef21a4ff 100644
+--- a/gpui-0.2.2/src/elements/text.rs
++++ b/gpui-0.2.2/src/elements/text.rs
+@@ -440,6 +440,7 @@ impl TextLayout {
+             .with_context(|| format!("measurement has not been performed on {text}"))
+             .unwrap();
+         element_state.bounds = Some(bounds);
++        crate::observe::text(text, &element_state.lines, element_state.line_height);
+     }
+ 
+     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+diff --git a/gpui-0.2.2/src/gpui.rs b/gpui-0.2.2/src/gpui.rs
+index 805dbbdfe..4b9754765 100644
+--- a/gpui-0.2.2/src/gpui.rs
++++ b/gpui-0.2.2/src/gpui.rs
+@@ -27,6 +27,8 @@ mod inspector;
+ mod interactive;
+ mod key_dispatch;
+ mod keymap;
++#[doc(hidden)]
++pub mod observe;
+ mod path_builder;
+ mod platform;
+ pub mod prelude;
+diff --git b/gpui-0.2.2/src/observe.rs b/gpui-0.2.2/src/observe.rs
+new file mode 100644
+index 000000000..74eb6339a
+--- /dev/null
++++ b/gpui-0.2.2/src/observe.rs
+@@ -0,0 +1,216 @@
++use crate::{AbsoluteLength, Bounds, ElementId, Pixels, Style, Window, px};
++use std::cell::RefCell;
++
++#[derive(Clone, Debug, Default)]
++pub struct ObservedStyle {
++    pub display: String,
++    pub position: String,
++    pub flex_direction: String,
++    pub overflow: (String, String),
++    pub padding: [f32; 4],
++    pub border: [f32; 4],
++    pub gap: (f32, f32),
++    pub radius: [f32; 4],
++    pub background: bool,
++    pub inner_clip: Option<Bounds<Pixels>>,
++}
++
++#[derive(Clone, Debug, Default)]
++pub struct ObservedText {
++    pub text: String,
++    pub shown: String,
++    pub lines: usize,
++    pub font_size: f32,
++    pub line_height: f32,
++    pub ascent: f32,
++    pub descent: f32,
++}
++
++#[derive(Clone, Debug, Default)]
++pub struct ObservedNode {
++    pub parent: Option<usize>,
++    pub depth: usize,
++    pub kind: &'static str,
++    pub id: Option<String>,
++    pub source: Option<String>,
++    pub bounds: Bounds<Pixels>,
++    pub clip: Bounds<Pixels>,
++    pub style: Option<ObservedStyle>,
++    pub text: Option<ObservedText>,
++}
++
++#[derive(Default)]
++struct Recorder {
++    nodes: Vec<ObservedNode>,
++    stack: Vec<usize>,
++}
++
++thread_local! {
++    static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
++}
++
++pub(crate) fn active() -> bool {
++    RECORDER.with(|r| r.borrow().is_some())
++}
++
++pub(crate) fn enter(
++    kind: &'static str,
++    id: Option<ElementId>,
++    source: Option<&'static core::panic::Location<'static>>,
++    bounds: Bounds<Pixels>,
++    clip: Bounds<Pixels>,
++) -> ObserveScope {
++    RECORDER.with(|r| {
++        if let Some(rec) = r.borrow_mut().as_mut() {
++            let index = rec.nodes.len();
++            rec.nodes.push(ObservedNode {
++                parent: rec.stack.last().copied(),
++                depth: rec.stack.len(),
++                kind,
++                id: id.map(|id| id.to_string()),
++                source: source.map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())),
++                bounds,
++                clip,
++                style: None,
++                text: None,
++            });
++            rec.stack.push(index);
++        }
++    });
++    ObserveScope
++}
++
++pub(crate) struct ObserveScope;
++
++impl Drop for ObserveScope {
++    fn drop(&mut self) {
++        RECORDER.with(|r| {
++            if let Some(rec) = r.borrow_mut().as_mut() {
++                rec.stack.pop();
++            }
++        });
++    }
++}
++
++fn containing_width(own: Bounds<Pixels>) -> Pixels {
++    RECORDER.with(|r| {
++        r.borrow()
++            .as_ref()
++            .and_then(|rec| {
++                let current = *rec.stack.last()?;
++                let parent = &rec.nodes[rec.nodes[current].parent?];
++                let inset = parent.style.as_ref().map_or(0., |s| {
++                    s.padding[1] + s.padding[3] + s.border[1] + s.border[3]
++                });
++                Some(parent.bounds.size.width - px(inset))
++            })
++            .unwrap_or(own.size.width)
++    })
++}
++
++fn with_current(f: impl FnOnce(&mut ObservedNode)) {
++    RECORDER.with(|r| {
++        if let Some(rec) = r.borrow_mut().as_mut()
++            && let Some(&index) = rec.stack.last()
++        {
++            f(&mut rec.nodes[index]);
++        }
++    });
++}
++
++pub(crate) fn style(style: &Style, bounds: Bounds<Pixels>, rem_size: Pixels) {
++    if !active() {
++        return;
++    }
++    let base = AbsoluteLength::Pixels(containing_width(bounds));
++    let p = &style.padding;
++    let b = &style.border_widths;
++    let c = &style.corner_radii;
++    let padding: [f32; 4] = [
++        p.top.to_pixels(base, rem_size).into(),
++        p.right.to_pixels(base, rem_size).into(),
++        p.bottom.to_pixels(base, rem_size).into(),
++        p.left.to_pixels(base, rem_size).into(),
++    ];
++    let border: [f32; 4] = [
++        b.top.to_pixels(rem_size).into(),
++        b.right.to_pixels(rem_size).into(),
++        b.bottom.to_pixels(rem_size).into(),
++        b.left.to_pixels(rem_size).into(),
++    ];
++    let inner_w = f32::from(bounds.size.width) - padding[1] - padding[3] - border[1] - border[3];
++    let inner_h = f32::from(bounds.size.height) - padding[0] - padding[2] - border[0] - border[2];
++    let observed = ObservedStyle {
++        display: format!("{:?}", style.display),
++        position: format!("{:?}", style.position),
++        flex_direction: format!("{:?}", style.flex_direction),
++        overflow: (
++            format!("{:?}", style.overflow.x),
++            format!("{:?}", style.overflow.y),
++        ),
++        padding,
++        border,
++        gap: (
++            style
++                .gap
++                .width
++                .to_pixels(AbsoluteLength::Pixels(px(inner_w.max(0.))), rem_size)
++                .into(),
++            style
++                .gap
++                .height
++                .to_pixels(AbsoluteLength::Pixels(px(inner_h.max(0.))), rem_size)
++                .into(),
++        ),
++        radius: [
++            c.top_left.to_pixels(rem_size).into(),
++            c.top_right.to_pixels(rem_size).into(),
++            c.bottom_right.to_pixels(rem_size).into(),
++            c.bottom_left.to_pixels(rem_size).into(),
++        ],
++        background: style.background.is_some(),
++        inner_clip: style.overflow_mask(bounds, rem_size).map(|m| m.bounds),
++    };
++    with_current(|node| node.style = Some(observed));
++}
++
++pub(crate) fn text(text: &str, lines: &[crate::WrappedLine], line_height: Pixels) {
++    if !active() {
++        return;
++    }
++    let first = lines.first();
++    let observed = ObservedText {
++        text: text.to_string(),
++        shown: lines
++            .iter()
++            .map(|l| l.text.to_string())
++            .collect::<Vec<_>>()
++            .join("\n"),
++        lines: lines.iter().map(|l| l.wrap_boundaries.len() + 1).sum(),
++        font_size: first.map_or(px(0.), |l| l.unwrapped_layout.font_size).into(),
++        line_height: line_height.into(),
++        ascent: first.map_or(px(0.), |l| l.unwrapped_layout.ascent).into(),
++        descent: first.map_or(px(0.), |l| l.unwrapped_layout.descent).into(),
++    };
++    with_current(|node| node.text = Some(observed));
++}
++
++impl Window {
++    pub fn observe_begin(&mut self) {
++        RECORDER.with(|r| *r.borrow_mut() = Some(Recorder::default()));
++    }
++
++    pub fn observe_render_image(&mut self) -> Option<(u32, u32, Vec<u8>)> {
++        let device_size = self.viewport_size.scale(self.scale_factor());
++        let device_size = crate::size(
++            crate::DevicePixels(device_size.width.0.ceil() as i32),
++            crate::DevicePixels(device_size.height.0.ceil() as i32),
++        );
++        self.platform_window
++            .observe_render_image(&self.rendered_frame.scene, device_size)
++    }
++
++    pub fn observe_take(&mut self) -> Vec<ObservedNode> {
++        RECORDER.with(|r| r.borrow_mut().take().map(|rec| rec.nodes).unwrap_or_default())
++    }
++}
+diff --git a/gpui-0.2.2/src/platform/mac/metal_renderer.rs b/gpui-0.2.2/src/platform/mac/metal_renderer.rs
+index 9e5d6ec5f..f9e740fa1 100644
+--- a/gpui-0.2.2/src/platform/mac/metal_renderer.rs
++++ b/gpui-0.2.2/src/platform/mac/metal_renderer.rs
+@@ -371,7 +371,7 @@ impl MetalRenderer {
+             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
+ 
+             let command_buffer =
+-                self.draw_primitives(scene, &mut instance_buffer, drawable, viewport_size);
++                self.draw_primitives(scene, &mut instance_buffer, drawable.texture(), viewport_size);
+ 
+             match command_buffer {
+                 Ok(command_buffer) => {
+@@ -416,11 +416,78 @@ impl MetalRenderer {
+         }
+     }
+ 
++    pub fn observe_render_image(
++        &mut self,
++        scene: &Scene,
++        device_size: Size<DevicePixels>,
++    ) -> Option<(u32, u32, Vec<u8>)> {
++        let width = device_size.width.0.max(0) as u64;
++        let height = device_size.height.0.max(0) as u64;
++        if width == 0 || height == 0 {
++            return None;
++        }
++        let descriptor = metal::TextureDescriptor::new();
++        descriptor.set_width(width);
++        descriptor.set_height(height);
++        descriptor.set_pixel_format(metal::MTLPixelFormat::BGRA8Unorm);
++        descriptor
++            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
++        descriptor.set_storage_mode(metal::MTLStorageMode::Managed);
++        let texture = self.device.new_texture(&descriptor);
++        let layer_size = self.layer.drawable_size();
++        let layer_size: Size<DevicePixels> = size(
++            (layer_size.width.ceil() as i32).into(),
++            (layer_size.height.ceil() as i32).into(),
++        );
++        let intermediate_size = self
++            .path_intermediate_texture
++            .as_ref()
++            .map(|t| (t.width(), t.height()));
++        let resized = intermediate_size != Some((width, height));
++        if resized {
++            self.update_path_intermediate_textures(device_size);
++        }
++        let image = loop {
++            let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
++            match self.draw_primitives(scene, &mut instance_buffer, &texture, device_size) {
++                Ok(command_buffer) => {
++                    let blit = command_buffer.new_blit_command_encoder();
++                    blit.synchronize_resource(&texture);
++                    blit.end_encoding();
++                    command_buffer.commit();
++                    command_buffer.wait_until_completed();
++                    self.instance_buffer_pool.lock().release(instance_buffer);
++                    let mut bytes = vec![0u8; (width * height * 4) as usize];
++                    texture.get_bytes(
++                        bytes.as_mut_ptr() as *mut std::ffi::c_void,
++                        width * 4,
++                        metal::MTLRegion::new_2d(0, 0, width, height),
++                        0,
++                    );
++                    break Some((width as u32, height as u32, bytes));
++                }
++                Err(err) => {
++                    log::error!("observe_render_image: {err}. retrying with larger instance buffer");
++                    let mut instance_buffer_pool = self.instance_buffer_pool.lock();
++                    let buffer_size = instance_buffer_pool.buffer_size;
++                    if buffer_size >= 256 * 1024 * 1024 {
++                        break None;
++                    }
++                    instance_buffer_pool.reset(buffer_size * 2);
++                }
++            }
++        };
++        if resized {
++            self.update_path_intermediate_textures(layer_size);
++        }
++        image
++    }
++
+     fn draw_primitives(
+         &mut self,
+         scene: &Scene,
+         instance_buffer: &mut InstanceBuffer,
+-        drawable: &metal::MetalDrawableRef,
++        drawable: &metal::TextureRef,
+         viewport_size: Size<DevicePixels>,
+     ) -> Result<metal::CommandBuffer> {
+         let command_queue = self.command_queue.clone();
+@@ -1158,7 +1225,7 @@ impl MetalRenderer {
+ 
+ fn new_command_encoder<'a>(
+     command_buffer: &'a metal::CommandBufferRef,
+-    drawable: &'a metal::MetalDrawableRef,
++    drawable: &'a metal::TextureRef,
+     viewport_size: Size<DevicePixels>,
+     configure_color_attachment: impl Fn(&RenderPassColorAttachmentDescriptorRef),
+ ) -> &'a metal::RenderCommandEncoderRef {
+@@ -1167,7 +1234,7 @@ fn new_command_encoder<'a>(
+         .color_attachments()
+         .object_at(0)
+         .unwrap();
+-    color_attachment.set_texture(Some(drawable.texture()));
++    color_attachment.set_texture(Some(drawable));
+     color_attachment.set_store_action(metal::MTLStoreAction::Store);
+     configure_color_attachment(color_attachment);
+ 
+diff --git a/gpui-0.2.2/src/platform/mac/window.rs b/gpui-0.2.2/src/platform/mac/window.rs
+index 95efffa3e..a8ad4c298 100644
+--- a/gpui-0.2.2/src/platform/mac/window.rs
++++ b/gpui-0.2.2/src/platform/mac/window.rs
+@@ -1469,6 +1469,17 @@ impl PlatformWindow for MacWindow {
+         self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
+     }
+ 
++    fn observe_render_image(
++        &self,
++        scene: &crate::Scene,
++        device_size: Size<crate::DevicePixels>,
++    ) -> Option<(u32, u32, Vec<u8>)> {
++        self.0
++            .lock()
++            .renderer
++            .observe_render_image(scene, device_size)
++    }
++
+     fn draw(&self, scene: &crate::Scene) {
+         let mut this = self.0.lock();
+         this.renderer.draw(scene);
+diff --git a/gpui-0.2.2/src/platform.rs b/gpui-0.2.2/src/platform.rs
+index 047a00554..c1da61dd0 100644
+--- a/gpui-0.2.2/src/platform.rs
++++ b/gpui-0.2.2/src/platform.rs
+@@ -498,6 +498,13 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn on_close(&self, callback: Box<dyn FnOnce()>);
+     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
+     fn draw(&self, scene: &Scene);
++    fn observe_render_image(
++        &self,
++        _scene: &Scene,
++        _device_size: Size<DevicePixels>,
++    ) -> Option<(u32, u32, Vec<u8>)> {
++        None
++    }
+     fn completed_frame(&self) {}
+     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+ 

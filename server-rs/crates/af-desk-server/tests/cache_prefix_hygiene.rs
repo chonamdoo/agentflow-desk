@@ -25,7 +25,7 @@ use af_desk_server::session_runner::{
 use serde_json::json;
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn cli_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

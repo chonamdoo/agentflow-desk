@@ -295,9 +295,7 @@ async fn host_status_and_resume_against_live_rust_server_in_boot_hold() {
         lock_home,
         data_dir: Some(home.clone()),
         web_dir: None,
-        migrations_dir: Some(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
-        ),
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         version: "0.7.10-test".to_string(),
         instance_id: "inst-cli-live".to_string(),
         headless_host: true,

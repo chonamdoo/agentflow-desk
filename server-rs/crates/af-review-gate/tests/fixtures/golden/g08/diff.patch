@@ -1,0 +1,6 @@
+diff --git a/src/loop.rs b/src/loop.rs
+new file mode 100644
+--- /dev/null
++++ b/src/loop.rs
+@@ -0,0 +1,1 @@
++let r = 4;

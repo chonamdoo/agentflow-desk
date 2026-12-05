@@ -1,0 +1,17 @@
+{
+  "reviewer": {
+    "provider": "local",
+    "model": "deterministic-fixture",
+    "session": "s-golden"
+  },
+  "head_sha": "head-g3",
+  "round": 1,
+  "verdict": "approve",
+  "coverage": [],
+  "findings": [],
+  "responses": [],
+  "escalate": null,
+  "requested_at": null,
+  "submitted_at": null,
+  "raw_sha256": "raw-head-g3"
+}

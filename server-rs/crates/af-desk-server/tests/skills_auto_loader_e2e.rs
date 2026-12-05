@@ -13,8 +13,8 @@ use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::{
     AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, AutoSkillsPolicy,
     DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, DEFAULT_RESPONSE_STYLE_PROMPT_MD,
-    MAX_AUTO_SKILLS_PROMPT_BYTES, MAX_RESUMED_SKILL_REMINDER_BYTES,
-    RESPONSE_STYLE_SECTION_HEADER, discover_skills_readonly, persist_session_skill_receipts,
+    MAX_AUTO_SKILLS_PROMPT_BYTES, MAX_RESUMED_SKILL_REMINDER_BYTES, RESPONSE_STYLE_SECTION_HEADER,
+    discover_skills_readonly, persist_session_skill_receipts,
     resolve_workspace_auto_skills_injection, session_skill_receipts_path,
     skill_receipt_set_fingerprint,
 };
@@ -42,7 +42,7 @@ const ALL_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 struct TempEnv {
@@ -2271,8 +2271,11 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
         "package main\nfunc main() {}\n",
     )
     .expect("write go source");
-    fs::write(env.workspace.join("helper.cpp"), "int add(int a, int b) { return a + b; }\n")
-        .expect("write cpp source");
+    fs::write(
+        env.workspace.join("helper.cpp"),
+        "int add(int a, int b) { return a + b; }\n",
+    )
+    .expect("write cpp source");
     fs::write(env.workspace.join("deploy.sh"), "#!/bin/sh\necho ok\n").expect("write shell script");
 
     let (proj, _) = db
@@ -2358,7 +2361,10 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
                 .any(|r| r.slug == "database-design"),
             "pure DB schema design must auto-load database-design for prompt={db_prompt}"
         );
-        let db_inst = db_design.instructions.as_deref().expect("style still active");
+        let db_inst = db_design
+            .instructions
+            .as_deref()
+            .expect("style still active");
         assert!(db_inst.contains(RESPONSE_STYLE_SECTION_HEADER));
         assert!(db_inst.contains("database-design@sha256:"));
         assert!(!db_inst.contains("coding-and-review-principles@sha256:"));
@@ -2402,7 +2408,11 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
     assert!(adhoc.loaded_receipt.is_empty());
     let adhoc_inst = adhoc.instructions.as_deref().expect("style still active");
     assert!(adhoc_inst.contains(RESPONSE_STYLE_SECTION_HEADER));
-    assert!(!adhoc.effective_prompt.contains("coding-and-review-principles@sha256:"));
+    assert!(
+        !adhoc
+            .effective_prompt
+            .contains("coding-and-review-principles@sha256:")
+    );
 
     fs::create_dir_all(
         env.data_dir

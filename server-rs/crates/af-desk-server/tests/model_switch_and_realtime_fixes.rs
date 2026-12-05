@@ -37,7 +37,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn write_executable(path: &Path, body: &str) {
@@ -85,9 +85,7 @@ async fn http_req(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let payload = body
-        .map(|v| v.to_string().into_bytes())
-        .unwrap_or_default();
+    let payload = body.map(|v| v.to_string().into_bytes()).unwrap_or_default();
     let req = Request::builder()
         .method(method)
         .uri(path)
@@ -122,15 +120,23 @@ async fn connect_ws(
 async fn wait_for_turn_count_idle(port: u16, sid: &str, expected_turns: usize) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let (status, snap) =
-            http_req(port, Method::GET, &format!("/api/sessions/{sid}/snapshot"), None).await;
+        let (status, snap) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         let turns = snap["turns"].as_array().cloned().unwrap_or_default();
         if snap["session"]["status"] == "idle"
             && turns.len() >= expected_turns
-            && turns
-                .iter()
-                .all(|t| matches!(t["status"].as_str(), Some("completed" | "failed" | "interrupted")))
+            && turns.iter().all(|t| {
+                matches!(
+                    t["status"].as_str(),
+                    Some("completed" | "failed" | "interrupted")
+                )
+            })
         {
             return snap;
         }
@@ -509,8 +515,8 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-resume
     assert_eq!(snap3["turns"][2]["status"], "completed");
 
     let t3_prompt_idx = calls_before_t3 + 1;
-    let t3_prompt =
-        fs::read_to_string(prompts_dir.join(format!("prompt-{t3_prompt_idx}.txt"))).expect("t3 prompt");
+    let t3_prompt = fs::read_to_string(prompts_dir.join(format!("prompt-{t3_prompt_idx}.txt")))
+        .expect("t3 prompt");
     assert!(
         t3_prompt.contains("[Recent Session Activity Since Last Turn]"),
         "expected unseen activity delta in resumed prompt: {t3_prompt}"
@@ -620,7 +626,14 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
     assert!(commit.success());
     let wt_dir = root.join("wt-session-1");
     let wt_add = Command::new("git")
-        .args(["worktree", "add", "-q", "-b", "wt-test-1", wt_dir.to_str().expect("wt")])
+        .args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-test-1",
+            wt_dir.to_str().expect("wt"),
+        ])
         .current_dir(&repo_dir)
         .status()
         .expect("git worktree add");
@@ -697,7 +710,13 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
         .or_else(|| session["id"].as_str())
         .expect("sid")
         .to_string();
-    let (status, snap_check) = http_req(port, Method::GET, &format!("/api/sessions/{sid}/snapshot"), None).await;
+    let (status, snap_check) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/snapshot"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(snap_check["session"]["startedBy"]["kind"], "user");
     assert_eq!(snap_check["session"]["workKey"], format!("session:{sid}"));
@@ -736,8 +755,7 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
     let mut seen_session_archived = false;
     let fast_deadline = archive_started + Duration::from_millis(600);
     while tokio::time::Instant::now() < fast_deadline && !seen_session_archived {
-        let Ok(Some(Ok(frame))) =
-            tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+        let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_millis(200), ws.next()).await
         else {
             continue;
         };
@@ -749,8 +767,7 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
             continue;
         }
         for ev in msg["events"].as_array().into_iter().flatten() {
-            if ev["type"].as_str() == Some("session.archived")
-                && ev["payload"]["sessionId"] == sid
+            if ev["type"].as_str() == Some("session.archived") && ev["payload"]["sessionId"] == sid
             {
                 seen_session_archived = true;
             }
@@ -769,7 +786,10 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let first_pm_id = pm_first["session"]["id"].as_str().expect("pm id").to_string();
+    let first_pm_id = pm_first["session"]["id"]
+        .as_str()
+        .expect("pm id")
+        .to_string();
     let (status, pm_fresh) = http_req(
         port,
         Method::POST,
@@ -818,8 +838,7 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
     let mut seen_conv_deleted = false;
     let conv_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     while tokio::time::Instant::now() < conv_deadline && !seen_conv_deleted {
-        let Ok(Some(Ok(frame))) =
-            tokio::time::timeout(Duration::from_millis(150), ws.next()).await
+        let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_millis(150), ws.next()).await
         else {
             continue;
         };
@@ -850,8 +869,7 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
     let mut seen_bot_archived_action = false;
     let bot_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     while tokio::time::Instant::now() < bot_deadline && !seen_bot_archived_action {
-        let Ok(Some(Ok(frame))) =
-            tokio::time::timeout(Duration::from_millis(150), ws.next()).await
+        let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_millis(150), ws.next()).await
         else {
             continue;
         };
@@ -889,8 +907,7 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
     let mut seen_project_updated_local = false;
     let proj_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
     while tokio::time::Instant::now() < proj_deadline && !seen_project_updated_local {
-        let Ok(Some(Ok(frame))) =
-            tokio::time::timeout(Duration::from_millis(150), ws.next()).await
+        let Ok(Some(Ok(frame))) = tokio::time::timeout(Duration::from_millis(150), ws.next()).await
         else {
             continue;
         };
@@ -1001,7 +1018,9 @@ fi
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
-    let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3, 4, 5, 6, 7];
+    let png_bytes: Vec<u8> = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 1, 2, 3, 4, 5, 6, 7,
+    ];
     let png_b64 = af_desk_server::chat_attachments::encode_base64(&png_bytes);
 
     let (status, created) = http_req(
@@ -1028,7 +1047,8 @@ fi
     let snap1 = wait_for_turn_count_idle(port, &sid, 1).await;
     assert_eq!(snap1["turns"][0]["status"], "completed");
 
-    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
     let items_t1 = db.list_items(&sid).expect("items");
     let user_t1 = &items_t1[0].item;
     assert!(!user_t1.to_string().contains(&png_b64));
@@ -1056,7 +1076,11 @@ fi
     }
 
     let claude_t1_args = fs::read_to_string(&claude_log).expect("claude log");
-    let att_parent = saved_path1.parent().expect("att parent").display().to_string();
+    let att_parent = saved_path1
+        .parent()
+        .expect("att parent")
+        .display()
+        .to_string();
     assert!(
         claude_t1_args.contains(&format!("--add-dir {att_parent}")),
         "claude first turn must pass --add-dir: {claude_t1_args}"
@@ -1243,8 +1267,11 @@ async fn queue_attachments_send_now_untracked_diff_and_bot_stop_work_end_to_end(
             .expect("git commit")
             .success()
     );
-    fs::write(repo_dir.join("brand_new.txt"), "hello line 1\nhello line 2\n")
-        .expect("write untracked file");
+    fs::write(
+        repo_dir.join("brand_new.txt"),
+        "hello line 1\nhello line 2\n",
+    )
+    .expect("write untracked file");
 
     let fake_cli = root.join("fake-claude.sh");
     write_executable(
@@ -1321,9 +1348,15 @@ printf '%s\n' '{"type":"result","subtype":"success","session_id":"claude-q-1","r
     )
     .await;
     assert_eq!(q_status, StatusCode::CREATED);
-    let q_msg_id = q_resp["message"]["id"].as_str().expect("queued msg id").to_string();
+    let q_msg_id = q_resp["message"]["id"]
+        .as_str()
+        .expect("queued msg id")
+        .to_string();
     assert!(!q_resp.to_string().contains(&png_b64));
-    assert_eq!(q_resp["message"]["input"]["attachments"][0]["type"], "image");
+    assert_eq!(
+        q_resp["message"]["input"]["attachments"][0]["type"],
+        "image"
+    );
 
     let (patch_status, patch_resp) = http_req(
         port,
@@ -1460,7 +1493,11 @@ esac
 
     let recorded = fs::read_to_string(&args_log).expect("read args log");
     let lines: Vec<&str> = recorded.lines().collect();
-    assert_eq!(lines.len(), 2, "expected initial attempt + fallback retry: {recorded}");
+    assert_eq!(
+        lines.len(),
+        2,
+        "expected initial attempt + fallback retry: {recorded}"
+    );
     assert!(!lines[0].contains("-m "));
     assert!(lines[1].contains("-m gpt-5.4"));
 

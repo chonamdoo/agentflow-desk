@@ -36,6 +36,7 @@ use crate::chat_attachments::{
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, spawn_bot_chat_turn,
 };
+use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::delegation::{
     AfDelegationOutcome, AfDelegationParams, DelegationOrigin, abort_af_delegation_best_effort,
     start_af_delegation,
@@ -51,7 +52,6 @@ use crate::routes_batch3::qa_summary_turn::{
     parse_turn_skill_selection,
 };
 use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
-use crate::routes_batch4::sync_db_events_and_notify;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
@@ -78,9 +78,7 @@ pub fn is_ui_design_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
         )
     });
     let normalized_slug = slug.trim();
-    template_match
-        || normalized_slug == "ui-design"
-        || normalized_slug.starts_with("ui-design-")
+    template_match || normalized_slug == "ui-design" || normalized_slug.starts_with("ui-design-")
 }
 
 fn default_skill_spec_for_bot(
@@ -154,10 +152,7 @@ pub fn backfill_default_bot_skills_on_boot(
     let bots_root = canon_root.join("bots");
     let mut equipped = 0usize;
     for bot in &bots {
-        let state = bot
-            .get("state")
-            .and_then(Value::as_str)
-            .unwrap_or("active");
+        let state = bot.get("state").and_then(Value::as_str).unwrap_or("active");
         if state.eq_ignore_ascii_case("archived") {
             continue;
         }
@@ -288,10 +283,7 @@ fn parse_evaluate_tool_request(
         })?;
     let turn_key = match dto.turn_key {
         Some(tk) if tk.trim().is_empty() => {
-            return Err((
-                "invalid_turn_key",
-                "turnKey must be non-empty".to_string(),
-            ));
+            return Err(("invalid_turn_key", "turnKey must be non-empty".to_string()));
         }
         Some(tk) => tk,
         None => "turn-default".to_string(),
@@ -578,21 +570,17 @@ async fn register_saved_attachments_as_temp_blobs(
     if attachments.is_empty() {
         return;
     }
-    let expires_ms =
-        chrono::Utc::now().timestamp_millis() + af_desk_db::storage_maintenance::TEMP_ATTACHMENT_TTL_MS;
+    let expires_ms = chrono::Utc::now().timestamp_millis()
+        + af_desk_db::storage_maintenance::TEMP_ATTACHMENT_TTL_MS;
     let canon_data_dir = fs::canonicalize(data_dir).ok();
     let items: Vec<(String, String)> = attachments
         .iter()
         .filter_map(|att| {
-            let rel = att
-                .path
-                .strip_prefix(data_dir)
-                .ok()
-                .or_else(|| {
-                    canon_data_dir
-                        .as_deref()
-                        .and_then(|c| att.path.strip_prefix(c).ok())
-                })?;
+            let rel = att.path.strip_prefix(data_dir).ok().or_else(|| {
+                canon_data_dir
+                    .as_deref()
+                    .and_then(|c| att.path.strip_prefix(c).ok())
+            })?;
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if rel_str.is_empty() {
                 None
@@ -931,7 +919,11 @@ async fn handle_rooms_route(
         return None;
     }
     if action == "messages" && *method == Method::GET {
-        let before_seq = match q.get("beforeSeq").map(String::as_str).filter(|s| !s.is_empty()) {
+        let before_seq = match q
+            .get("beforeSeq")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+        {
             Some(raw) => match parse_decimal_cursor(raw) {
                 Ok(val) => Some(val),
                 Err(err) => return Some(db_error_response(err, &b1)),
@@ -1020,12 +1012,8 @@ async fn handle_rooms_route(
                     ));
                 }
             };
-            register_saved_attachments_as_temp_blobs(
-                ctx.db,
-                ctx.data_dir,
-                &saved_attachments,
-            )
-            .await;
+            register_saved_attachments_as_temp_blobs(ctx.db, ctx.data_dir, &saved_attachments)
+                .await;
             register_saved_attachments_as_artifacts(
                 ctx.db,
                 ctx.data_dir,
@@ -1053,10 +1041,7 @@ async fn handle_rooms_route(
                 obj.insert("content".to_string(), Value::String(combined));
             }
             let should_spawn = is_owner_room_message(&body);
-            let is_stop_and_send = body
-                .get("sendMode")
-                .and_then(Value::as_str)
-                .map(str::trim)
+            let is_stop_and_send = body.get("sendMode").and_then(Value::as_str).map(str::trim)
                 == Some("stop_and_send");
             let explicit_target = body
                 .get("handoffToBotId")
@@ -1071,22 +1056,24 @@ async fn handle_rooms_route(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let rid_for_db = room_id.clone();
-            let res = run_db(ctx.db, move |db| db.send_p4_room_message(&rid_for_db, &body)).await;
+            let res = run_db(ctx.db, move |db| {
+                db.send_p4_room_message(&rid_for_db, &body)
+            })
+            .await;
             Some(match res {
                 Ok(v) => {
                     pin_saved_attachments(ctx.db, &room_id, &saved_attachments).await;
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                    let steered_in_flight =
-                        v["steered"].as_bool() == Some(true) && has_active_room_run(ctx.state, &room_id);
+                    let steered_in_flight = v["steered"].as_bool() == Some(true)
+                        && has_active_room_run(ctx.state, &room_id);
                     let has_members = v["members"].as_array().is_some_and(|m| !m.is_empty());
                     if should_spawn && !steered_in_flight && has_members {
                         let trigger_content = v["message"]["content"]
                             .as_str()
                             .unwrap_or_default()
                             .to_string();
-                        let trigger_message_id = v["message"]["messageId"]
-                            .as_str()
-                            .map(ToString::to_string);
+                        let trigger_message_id =
+                            v["message"]["messageId"].as_str().map(ToString::to_string);
                         let chain_id = v["activeChainId"].as_str().map(ToString::to_string);
                         spawn_room_run(
                             room_runner_runtime(ctx),
@@ -1294,10 +1281,8 @@ async fn handle_rooms_route(
                         .to_string()
                 });
             let slug = safe_artifact_slug(&title, "room-delegation");
-            let branch_name = safe_branch_name(
-                body.get("branchName").and_then(Value::as_str),
-                &slug,
-            );
+            let branch_name =
+                safe_branch_name(body.get("branchName").and_then(Value::as_str), &slug);
             let bot_id = body
                 .get("botId")
                 .and_then(Value::as_str)
@@ -1473,9 +1458,11 @@ fn write_room_artifact_file(
 ) -> Result<(PathBuf, String), String> {
     let safe_room = safe_artifact_slug(room_id, "room");
     let artifacts_dir = data_dir.join("rooms").join(&safe_room).join("artifacts");
-    fs::create_dir_all(&artifacts_dir).map_err(|err| format!("Failed to create artifacts dir: {err}"))?;
+    fs::create_dir_all(&artifacts_dir)
+        .map_err(|err| format!("Failed to create artifacts dir: {err}"))?;
     let target = artifacts_dir.join(filename);
-    fs::write(&target, contents.as_bytes()).map_err(|err| format!("Failed to write artifact: {err}"))?;
+    fs::write(&target, contents.as_bytes())
+        .map_err(|err| format!("Failed to write artifact: {err}"))?;
     let rel_ref = format!("rooms/{safe_room}/artifacts/{filename}");
     Ok((target, rel_ref))
 }
@@ -1493,13 +1480,15 @@ fn merge_card_option_params(
         .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok());
 
     if action_kind != "dismiss" || option_id.is_some() {
-        let options = parsed_options.filter(|opts| !opts.is_empty()).ok_or_else(|| {
-            (
-                StatusCode::BAD_REQUEST,
-                "invalid_card_options",
-                "Card has no valid proposed options for this action".to_string(),
-            )
-        })?;
+        let options = parsed_options
+            .filter(|opts| !opts.is_empty())
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "invalid_card_options",
+                    "Card has no valid proposed options for this action".to_string(),
+                )
+            })?;
         let matched = if let Some(opt_id) = option_id {
             let opt = options
                 .iter()
@@ -1713,9 +1702,8 @@ async fn handle_room_card_commit(
                 .or_else(|| card["prompt"].as_str())
                 .or_else(|| card["reason"].as_str())
                 .unwrap_or("No research content supplied.");
-            let body_text = redact_card_artifact_text(
-                param_str("content").as_deref().unwrap_or(fallback_body),
-            );
+            let body_text =
+                redact_card_artifact_text(param_str("content").as_deref().unwrap_or(fallback_body));
             let markdown = format!("# {title}\n\n{body_text}\n");
             let slug = safe_artifact_slug(&title, "research-report");
             let short_id: String = new_uuid().chars().take(8).collect();
@@ -1730,7 +1718,11 @@ async fn handle_room_card_commit(
             let (abs_path, rel_ref) = match write_res {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(msg)) => {
-                    return ctx.err(StatusCode::INTERNAL_SERVER_ERROR, "artifact_write_failed", &msg);
+                    return ctx.err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "artifact_write_failed",
+                        &msg,
+                    );
                 }
                 Err(err) => {
                     return ctx.err(
@@ -1789,7 +1781,11 @@ async fn handle_room_card_commit(
             let (abs_path, rel_ref) = match write_res {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(msg)) => {
-                    return ctx.err(StatusCode::INTERNAL_SERVER_ERROR, "artifact_write_failed", &msg);
+                    return ctx.err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "artifact_write_failed",
+                        &msg,
+                    );
                 }
                 Err(err) => {
                     return ctx.err(
@@ -1886,11 +1882,8 @@ async fn handle_room_card_commit(
                     worktree,
                     prefill,
                 } => {
-                    delegated_to_compensate = Some((
-                        delegation_id.clone(),
-                        af_run_id.clone(),
-                        project_path,
-                    ));
+                    delegated_to_compensate =
+                        Some((delegation_id.clone(), af_run_id.clone(), project_path));
                     let target_ref = format!("af_run:{project_id}:{af_run_id}");
                     let exec = json!({
                         "actionKind": "start_coding_new_branch",
@@ -1937,7 +1930,8 @@ async fn handle_room_card_commit(
                     .or_else(|| card["reason"].as_str())
                     .unwrap_or("New Project"),
             );
-            let slug = safe_artifact_slug(param_str("slug").as_deref().unwrap_or(&name), "new-project");
+            let slug =
+                safe_artifact_slug(param_str("slug").as_deref().unwrap_or(&name), "new-project");
             let summary = redact_card_artifact_text(
                 param_str("summary")
                     .as_deref()
@@ -1945,9 +1939,7 @@ async fn handle_room_card_commit(
                     .unwrap_or(&name),
             );
             let starter_prompt = redact_card_artifact_text(
-                param_str("starterPrompt")
-                    .as_deref()
-                    .unwrap_or(&summary),
+                param_str("starterPrompt").as_deref().unwrap_or(&summary),
             );
             let target_ref = format!("project_create:{slug}");
             let exec = json!({
@@ -3104,8 +3096,7 @@ async fn handle_bot_subroute(
                     .to_string()
             });
         let slug = safe_artifact_slug(&title, "bot-delegation");
-        let branch_name =
-            safe_branch_name(body.get("branchName").and_then(Value::as_str), &slug);
+        let branch_name = safe_branch_name(body.get("branchName").and_then(Value::as_str), &slug);
         let outcome = start_af_delegation(
             ctx.db,
             ctx.realtime,
@@ -3163,7 +3154,11 @@ async fn handle_bot_subroute(
             let has_before = q.contains_key("beforeSeq");
             let has_limit = q.contains_key("limit");
             if has_before || has_limit {
-                let before_seq = match q.get("beforeSeq").map(String::as_str).filter(|s| !s.is_empty()) {
+                let before_seq = match q
+                    .get("beforeSeq")
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     Some(raw) => match parse_decimal_cursor(raw) {
                         Ok(val) => Some(val),
                         Err(err) => return Some(db_error_response(err, &b1)),
@@ -3180,7 +3175,9 @@ async fn handle_bot_subroute(
                 })
                 .await;
                 return Some(match res {
-                    Ok(page) => json_response_opts(StatusCode::OK, &page, ctx.csp_host, ctx.skip_csp),
+                    Ok(page) => {
+                        json_response_opts(StatusCode::OK, &page, ctx.csp_host, ctx.skip_csp)
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }
@@ -3190,12 +3187,9 @@ async fn handle_bot_subroute(
             })
             .await;
             return Some(match res {
-                Ok(payload) => json_response_opts(
-                    StatusCode::OK,
-                    &payload,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(payload) => {
+                    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -3208,10 +3202,7 @@ async fn handle_bot_subroute(
             let bid_lookup = bot_id.clone();
             let canonical_bid = match run_db(ctx.db, move |db| {
                 let bot = db.get_bot(&bid_lookup)?;
-                Ok(bot["botId"]
-                    .as_str()
-                    .unwrap_or(&bid_lookup)
-                    .to_string())
+                Ok(bot["botId"].as_str().unwrap_or(&bid_lookup).to_string())
             })
             .await
             {
@@ -3246,12 +3237,8 @@ async fn handle_bot_subroute(
                     ));
                 }
             };
-            register_saved_attachments_as_temp_blobs(
-                ctx.db,
-                ctx.data_dir,
-                &saved_attachments,
-            )
-            .await;
+            register_saved_attachments_as_temp_blobs(ctx.db, ctx.data_dir, &saved_attachments)
+                .await;
             register_saved_attachments_as_artifacts(
                 ctx.db,
                 ctx.data_dir,
@@ -3284,10 +3271,7 @@ async fn handle_bot_subroute(
             };
             let effort_override = if selection.is_none()
                 && (body.get("effort").is_some()
-                    || body
-                        .get("input")
-                        .and_then(|v| v.get("effort"))
-                        .is_some())
+                    || body.get("input").and_then(|v| v.get("effort")).is_some())
             {
                 let bid_lookup = bot_id.clone();
                 let (bot_provider, bot_model) = match run_db(ctx.db, move |db| {
@@ -3432,8 +3416,7 @@ async fn handle_bot_subroute(
                 Ok((payload, Some(turn))) => {
                     let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
                     if !is_dup
-                        && let Some(conv_id) =
-                            payload.get("conversationId").and_then(Value::as_str)
+                        && let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str)
                     {
                         pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
                     }
@@ -3452,8 +3435,7 @@ async fn handle_bot_subroute(
                 Ok((payload, None)) => {
                     let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
                     if !is_dup
-                        && let Some(conv_id) =
-                            payload.get("conversationId").and_then(Value::as_str)
+                        && let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str)
                     {
                         pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
                     }
@@ -4717,7 +4699,7 @@ async fn handle_bot_subroute(
             let res = run_db(ctx.db, move |db| db.create_bot_routine(&bid, &body)).await;
             return Some(match res {
                 Ok(routine) => {
-                    crate::routes_batch4::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     json_response_opts(
                         StatusCode::CREATED,
                         &json!({ "routine": routine, "routineId": routine.get("routineId").cloned().unwrap_or(Value::Null), "botId": bot_id }),
@@ -4776,11 +4758,10 @@ async fn handle_bot_subroute(
                 };
                 let bid = bot_id.clone();
                 let rid_for_resp = rid.clone();
-                let res =
-                    run_db(ctx.db, move |db| db.patch_bot_routine(&bid, &rid, &body)).await;
+                let res = run_db(ctx.db, move |db| db.patch_bot_routine(&bid, &rid, &body)).await;
                 return Some(match res {
                     Ok(routine) => {
-                        crate::routes_batch4::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         let resp_routine_id = routine
                             .get("routineId")
                             .and_then(Value::as_str)
@@ -4815,7 +4796,7 @@ async fn handle_bot_subroute(
                 let res = run_db(ctx.db, move |db| db.delete_bot_routine(&bot_id, &rid)).await;
                 return Some(match res {
                     Ok(v) => {
-                        crate::routes_batch4::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
                     }
                     Err(err) => db_error_response(err, &b1),
@@ -5194,16 +5175,16 @@ mod tests {
     use super::*;
     use crate::auth::IngressMode;
     use crate::config::HostMode;
+    use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
     use crate::routes_batch2::Batch2State;
     use crate::routes_batch3::Batch3State;
-    use crate::routes_batch4::Batch4State;
     use crate::routes_wave0::HostRuntimeState;
     use af_desk_db::DeskDb;
     use http_body_util::BodyExt;
 
     fn migrations_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+        af_desk_db::test_support::migrations_dir()
     }
 
     #[test]
@@ -5400,7 +5381,10 @@ mod tests {
         }))
         .await;
         assert_eq!(st_unknown, StatusCode::BAD_REQUEST);
-        assert_eq!(body_unknown["error"]["code"], "invalid_tool_evaluate_request");
+        assert_eq!(
+            body_unknown["error"]["code"],
+            "invalid_tool_evaluate_request"
+        );
 
         let (st_route, body_route) = call_eval(json!({
             "tool": "list_bots",
@@ -5501,7 +5485,10 @@ mod tests {
             })
             .expect("create pending approval");
         let approval_id = gate["approvalId"].as_str().expect("approvalId").to_string();
-        let payload_sha = gate["payloadSha256"].as_str().expect("payloadSha256").to_string();
+        let payload_sha = gate["payloadSha256"]
+            .as_str()
+            .expect("payloadSha256")
+            .to_string();
         let policy_epoch = gate["policyEpoch"].as_i64().expect("policyEpoch");
 
         assert!(

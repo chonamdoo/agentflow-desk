@@ -13,9 +13,8 @@ use af_desk_db::write_realtime::{
     RUNNER_DIGEST_RETENTION_WINDOW, RunnerBotMeta, RunnerCommitOutcome, RunnerStructuredEventInput,
 };
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::routes_batch4::{
-    Batch4State, ReadyzContext, handle_readyz, sync_db_events_and_notify,
-};
+use af_desk_server::event_hub::{Batch4State, sync_db_events_and_notify};
+use af_desk_server::routes_batch4::{ReadyzContext, handle_readyz};
 use af_desk_server::routes_wave0::HostRuntimeState;
 use af_desk_server::server::spawn_server;
 use futures_util::{SinkExt, StreamExt};
@@ -41,7 +40,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn make_config(
@@ -918,8 +917,12 @@ async fn runner_hub_handles_over_4096_frames_without_eviction_wrap_and_persists_
     assert_eq!(r_a["type"], "event_ack");
     assert_eq!(r_b["type"], "event_ack");
     let dup_flags = [
-        r_a.get("duplicate").and_then(Value::as_bool).unwrap_or(false),
-        r_b.get("duplicate").and_then(Value::as_bool).unwrap_or(false),
+        r_a.get("duplicate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        r_b.get("duplicate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     ];
     assert_eq!(
         dup_flags.iter().filter(|&&d| d).count(),

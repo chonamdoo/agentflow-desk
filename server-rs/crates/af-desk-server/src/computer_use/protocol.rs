@@ -86,6 +86,17 @@ pub struct HelperPermissionsStatus {
     pub screen_recording: bool,
     pub session_locked: bool,
     pub platform: String,
+    #[serde(default)]
+    pub signing: Option<HelperSigning>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperSigning {
+    Adhoc,
+    DeveloperId,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -136,6 +147,8 @@ pub struct ComputerStatusResponse {
     pub accessibility_granted: bool,
     pub screen_recording_granted: bool,
     pub session_locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<HelperSigning>,
     pub active_sessions: Vec<ActiveComputerSessionDto>,
     pub estop_active: bool,
 }

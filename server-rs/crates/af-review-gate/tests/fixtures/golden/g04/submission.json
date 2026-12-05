@@ -1,0 +1,88 @@
+{
+  "reviewer": {
+    "provider": "local",
+    "model": "deterministic-fixture",
+    "session": "s-golden"
+  },
+  "head_sha": "head-g4",
+  "round": 1,
+  "verdict": "approve",
+  "coverage": [
+    {
+      "path": "src/g04_000.rs",
+      "state": {
+        "status": "skipped",
+        "reason": "exceeded 150-file reviewer limit"
+      }
+    },
+    {
+      "path": "src/g04_001.rs",
+      "state": {
+        "status": "skipped",
+        "reason": "exceeded 150-file reviewer limit"
+      }
+    },
+    {
+      "path": "src/g04_002.rs",
+      "state": {
+        "status": "skipped",
+        "reason": "exceeded 150-file reviewer limit"
+      }
+    },
+    {
+      "path": "src/g04_003.rs",
+      "state": {
+        "status": "skipped",
+        "reason": "exceeded 150-file reviewer limit"
+      }
+    },
+    {
+      "path": "src/g04_004.rs",
+      "state": {
+        "status": "skipped",
+        "reason": "exceeded 150-file reviewer limit"
+      }
+    },
+    {
+      "path": "src/g04_005.rs",
+      "state": {
+        "status": "skipped",
+        "reason": "exceeded 150-file reviewer limit"
+      }
+    },
+    {
+      "path": "src/g04_006.rs",
+      "state": {
+        "status": "skipped",
+        "reason": "exceeded 150-file reviewer limit"
+      }
+    },
+    {
+      "path": "src/g04_007.rs",
+      "state": {
+        "status": "skipped",
+        "reason": "exceeded 150-file reviewer limit"
+      }
+    },
+    {
+      "path": "src/g04_008.rs",
+      "state": {
+        "status": "skipped",
+        "reason": "exceeded 150-file reviewer limit"
+      }
+    },
+    {
+      "path": "src/g04_009.rs",
+      "state": {
+        "status": "skipped",
+        "reason": "exceeded 150-file reviewer limit"
+      }
+    }
+  ],
+  "findings": [],
+  "responses": [],
+  "escalate": null,
+  "requested_at": null,
+  "submitted_at": null,
+  "raw_sha256": "raw-head-g4"
+}

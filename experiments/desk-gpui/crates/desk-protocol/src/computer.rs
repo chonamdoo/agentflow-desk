@@ -212,10 +212,27 @@ pub struct ComputerStatusDto {
     pub screen_recording_granted: bool,
     #[serde(default)]
     pub session_locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<ComputerHelperSigning>,
     #[serde(default)]
     pub active_sessions: Vec<ActiveComputerSessionDto>,
     #[serde(default)]
     pub estop_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerHelperSigning {
+    Adhoc,
+    DeveloperId,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ComputerStatusDto {
+    pub fn shows_adhoc_signing_notice(&self) -> bool {
+        self.helper_available && self.signing == Some(ComputerHelperSigning::Adhoc)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,10 +410,7 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         let status = response.status();
         if !status.is_success() {
-            let message = response
-                .text()
-                .await
-                .unwrap_or_else(|_| status.to_string());
+            let message = response.text().await.unwrap_or_else(|_| status.to_string());
             return Err(DeskError::HttpStatus {
                 status: status.as_u16(),
                 message,
@@ -651,6 +665,57 @@ mod tests {
     }
 
     #[test]
+    fn computer_status_signing_parses_optional_field_and_drives_adhoc_notice() {
+        let base = json!({
+            "platform": "macos",
+            "helperAvailable": true,
+            "accessibilityGranted": false,
+            "screenRecordingGranted": true,
+            "sessionLocked": false,
+            "activeSessions": [],
+            "estopActive": false
+        });
+
+        let legacy: ComputerStatusDto = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(legacy.signing, None);
+        assert!(!legacy.shows_adhoc_signing_notice());
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("signing")
+                .is_none()
+        );
+
+        for (wire, expected) in [
+            ("adhoc", ComputerHelperSigning::Adhoc),
+            ("developer_id", ComputerHelperSigning::DeveloperId),
+            ("unknown", ComputerHelperSigning::Unknown),
+            ("notarized", ComputerHelperSigning::Unknown),
+        ] {
+            let mut value = base.clone();
+            value["signing"] = json!(wire);
+            let status: ComputerStatusDto = serde_json::from_value(value).unwrap();
+            assert_eq!(status.signing, Some(expected), "{wire}");
+            assert_eq!(
+                status.shows_adhoc_signing_notice(),
+                expected == ComputerHelperSigning::Adhoc,
+                "{wire}"
+            );
+        }
+
+        let mut adhoc_granted: ComputerStatusDto = serde_json::from_value(base.clone()).unwrap();
+        adhoc_granted.signing = Some(ComputerHelperSigning::Adhoc);
+        adhoc_granted.accessibility_granted = true;
+        assert!(adhoc_granted.shows_adhoc_signing_notice());
+        adhoc_granted.helper_available = false;
+        assert!(!adhoc_granted.shows_adhoc_signing_notice());
+        assert_eq!(
+            serde_json::to_value(&adhoc_granted).unwrap()["signing"],
+            json!("adhoc")
+        );
+    }
+
+    #[test]
     fn estopped_with_none_owner_is_not_active() {
         let estopped = ActiveComputerSessionDto {
             bot_id: "bot-1".to_string(),
@@ -674,7 +739,10 @@ mod tests {
             let n = stream.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
             assert!(req.starts_with("GET /api/bots/bot-7/computer/stream HTTP/1.1"));
-            assert!(req.contains("authorization: Bearer test-token") || req.contains("Authorization: Bearer test-token"));
+            assert!(
+                req.contains("authorization: Bearer test-token")
+                    || req.contains("Authorization: Bearer test-token")
+            );
 
             let payload = concat!(
                 "HTTP/1.1 200 OK\r\n",
@@ -698,7 +766,11 @@ mod tests {
         assert!(first_session.is_active());
         assert_eq!(first_session.active_app.as_deref(), Some("Safari"));
 
-        let second = sse.next_event().await.unwrap().expect("second status event");
+        let second = sse
+            .next_event()
+            .await
+            .unwrap()
+            .expect("second status event");
         let second_session = second.to_session();
         assert!(!second_session.is_active());
         assert_eq!(second_session.takeover_state, "estopped");
@@ -736,7 +808,8 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut req_buf = [0u8; 4096];
             let _ = stream.read(&mut req_buf).await.unwrap();
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
             stream.write_all(headers.as_bytes()).await.unwrap();
             stream.write_all(&part1).await.unwrap();
             stream.flush().await.unwrap();
@@ -750,7 +823,12 @@ mod tests {
         let mut sse = client.open_bot_computer_stream("bot-ko").await.unwrap();
         let ev = sse.next_event().await.unwrap().expect("decoded event");
         assert_eq!(ev.last_action_summary.as_deref(), Some(summary));
-        assert!(!ev.last_action_summary.as_deref().unwrap().contains('\u{FFFD}'));
+        assert!(
+            !ev.last_action_summary
+                .as_deref()
+                .unwrap()
+                .contains('\u{FFFD}')
+        );
         assert!(sse.next_event().await.unwrap().is_none());
         server.await.unwrap();
     }
