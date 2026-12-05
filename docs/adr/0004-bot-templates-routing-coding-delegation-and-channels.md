@@ -6,6 +6,8 @@ scope: agentflow-desk, crates/af-provider-exec
 
 # ADR-0004: 봇 템플릿·모델 라우팅·코딩 위임 단일 코어 경화·채널 보안 및 업스트림 동기화 결정
 
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 봇 라우트 `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`, 채널·웹훅·인바운드 이메일·커넥터 라우트 `routes_batch3/channels_connectors.rs`, `af` 호출기 `features/af_cli/cli.rs`, 코딩 위임 `features/af_cli/delegation.rs`(`start_af_delegation`)와 `af-desk-db/src/af_delegations.rs`다. 템플릿·역할 팩 목록(`GET /api/bots/templates`, `/api/bots/role-packs`)은 Rust에서 빈 목록을 돌려준다(`bots_platform.rs:2228`). `builtin-packs.ts`·`builtin-template-catalog.ts`·`run-fsm.ts`·`prices.ts`·`wake-provenance.ts`·`containment.ts`의 Rust 대응은 [미확인]. `app/apps/web` 경로는 그대로 있다. 아래 본문의 경로는 결정 당시 근거로 둔다.
+
 3-모델 적대적 리뷰(GPT-6.2-Astra High, Opus 5.5 High, 소유자·장기 유지보수자 관점 Fable 5.2 High)에서 확정한 봇 팩·템플릿, 역할별 모델 라우팅, 코딩 위임 단일 코어 경화, 채널·커넥터 보안, CodeDen 업스트림 동기화 및 순수 Rust 핫패스 적용 결정을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 삭제 가능한 하네스·순수 Rust 코어(`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`), UI 문구·명칭 기준(`docs/adr/0003-ui-copy-and-naming.md`), 코딩 계약(`design/SPEC/CONTRACTS.md` §3.4·§26), 비코딩 봇 불변식(`design/SPEC/P4-BOT-PLATFORM.md` §0–§2.1)과 함께 적용한다.
 
 ## 1. 핵심 결정 요약표 (`D1`–`D5`, 업스트림·Rust 게이트)
@@ -95,4 +97,4 @@ scope: agentflow-desk, crates/af-provider-exec
 - **정적·경계·안티슬롭 게이트:** 모든 변경은 `cd app && pnpm typecheck && pnpm lint`를 통과해야 한다(`biome check`, `lint-af-boundaries.mjs`, `lint-electron-boundaries.mjs`, `lint-renderer-memory.mjs`, `lint-single-core.mjs`, `lint-bot-walls.mjs`, `lint-anti-slop.mjs` 0건; 외부 영감 프로젝트 명칭 0건).
 - **부정·가드 해제 회귀 시험:** 스킬 변조 거부, `(runId, stepId)` 승인 오용 차단, `C-2` 비스코프 프로바이더 거부, DNS 리바인딩·3xx 리다이렉트 차단, 이메일 `403` 승인 거부는 가드를 끄면 반드시 실패하는 부정 시험으로 검증한다.
 - **`verifiedScope` / `unverifiedScope` 분리 보고:** 모든 QA 보고서, 봇 산출물, PR 검증 기록은 `ADR-0002` §2.5에 따라 실제 실행한 명령·커밋 SHA·관측 수치를 담은 `verifiedScope`와 미실행·미관측 범위를 담은 `unverifiedScope`를 반드시 분리 표기한다.
-- **GitHub CI 비활성 준수:** 2026-12-02 전까지 모든 워크플로우 상태가 `disabled_manually`임을 유지하며 원격 CI를 실행하지 않는다.
+- **GitHub CI 사용 기준:** CI는 켜져 있다(2026-12-05 기준 `.github/workflows`의 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 계속 금지한다.

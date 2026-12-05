@@ -6,6 +6,8 @@ scope: agentflow-desk, server-rs, desk-gpui, docs/adr
 
 # ADR-0006: CodeDen 업스트림 동기화 종료 및 Strangler Fig 기반 격리 Rust API(`server-rs/`) 단계적 이관
 
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 `af` 호출기 `server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`(`invoke_af_with_env`)와 `server-rs/crates/af-desk-server/src/` 아래 라우트 모듈(`routes_batch1`~`routes_batch4`, `features/`)이다. `security.ts`와 CLI `commands.ts`의 Rust 대응은 [미확인]. 레거시 TS 서버 은퇴(Wave 4)는 끝났다(아래 1.4 끝 문장, 2절 표). 아래 본문의 경로는 결정 당시 근거로 둔다.
+
 본 ADR은 `leonvanzyl/codeden` 업스트림 추적·동기화를 공식 종료하고, TypeScript/Hono 서버(`app/apps/server`)를 Strangler Fig 패턴과 차등 재생 검증(Shadow Differential Replay)으로 격리된 Rust 워크스페이스(`server-rs/`)에 단계적으로 이관하기 위한 아키텍처 결정을 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 삭제 가능 하네스·순수 Rust 코어(`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`), UI 문구 기준(`docs/adr/0003-ui-copy-and-naming.md`), 봇 플랫폼·위임 경화(`docs/adr/0004-bot-templates-routing-coding-delegation-and-channels.md`), 단일 제품 IA·한글 UI 용어 정본(`docs/adr/0005-unified-product-ia-conversational-bots-and-invisible-core.md`), 인터페이스 계약(`design/SPEC/CONTRACTS.md`)과 함께 적용한다.
 
 ---
@@ -63,7 +65,7 @@ Anthropic `migrating-api-to-rust` 방법론에 따라 Strangler Fig + Shadow Dif
 
 - **Electron 셸 제거:** `app/apps/desktop` 패키지와 Electron 빌드/E2E 의존 설정(`app/vitest.config.ts`, `app/pnpm-workspace.yaml`, `app/biome.json`, `app/scripts/release/bump-version.mjs`, `app/packages/contracts/src/version.ts` 등)을 제거하고, `app/package.json`의 `desktop:dev`·`desktop:build`·`desktop:dist` 스크립트를 `experiments/desk-gpui/scripts/`(`launch-real-desk.sh`, `bundle-macos-app.sh`)로 전환한다. `app/scripts/lint-electron-boundaries.mjs`는 `app/apps/desktop` 부재 상태에서도 `apps/web/src`의 브라우저 안전/백엔드 비참조 경계를 계속 검사한다.
 - **GPUI 네이티브 데스크톱 및 단독 `af-desk-server` 기동:** 데스크톱 클라이언트는 Rust/GPUI 기반 `experiments/desk-gpui`로 일원화하며, 내장/로컬 서버 기동 경로는 `server-rs`의 단독 Rust 서버(`af-desk-server`)를 직접 실행·연결하는 구조로 전환한다.
-- **`@codeden/server` 보존 경계:** `app/apps/cli`와 Wave 0 Vitest(`rust-api-shadow-wave0.test.ts`)가 여전히 `@codeden/server`를 참조하므로 `app/apps/server` 패키지는 Wave 4 레거시 서버 은퇴 및 CLI 전환이 끝날 때까지 유지한다.
+- **`@codeden/server` 보존 경계:** `app/apps/cli`와 Wave 0 Vitest(`rust-api-shadow-wave0.test.ts`)가 여전히 `@codeden/server`를 참조하므로 `app/apps/server` 패키지는 Wave 4 레거시 서버 은퇴 및 CLI 전환이 끝날 때까지 유지한다. 2026-12-05 `1c2b7368e`가 `app/apps/server` 런타임·시험(`rust-api-shadow-wave0.test.ts` 포함)과 `app/apps/cli`를 지웠다. `app/apps/server` 아래에는 SQL 마이그레이션 폴더 `drizzle/`만 남았다.
 
 ---
 
@@ -77,7 +79,7 @@ Anthropic `migrating-api-to-rust` 방법론에 따라 Strangler Fig + Shadow Dif
 | **Wave 1** | Tailscale·SSH-attach·`remoteGate` 원격 인그레스 및 순수 읽기 전용 조회·투영·진단·정적 웹 셸 (`/api/snapshot`, `/api/activity`, `/api/af/state`, `GET` 전용 `projects`·`sessions`·`inbox`·`usage`·`search`·`af/diagnostics`·`af/retro`·`execution/backends`·`artifacts`·`settings` GET, `/.well-known/afdesk/environment`, 정적 UI `static.ts` 등) | **Rust 읽기 전용** (전 테이블 TS 단독 쓰기 유지) | TS가 유일한 기록자인 상태에서 `af-shadow-verifier`로 Wave 1 원격 인그레스·전 GET 라우트·SQLite/projection.db 읽기 스냅샷 동치성 100% 증명 |
 | **Wave 2** | 제어 평면 CRUD 및 `af` CLI 패스스루 (`POST /api/af/:op`, `projects`·`settings` PATCH·`secrets`·`provider-accounts`·`providers`·`setup`·`updates`·`network`/`auth`/`mobile`·`agent-config`·`mcp-marketplace`·`automations` CRUD·`github`/`prs`·`qa`/`qa-node`·`af-incidents`·`af-retro`·`usage` 설정·`shutdown`) | **도메인 테이블별 단독 기록자 이관** (이관 완료 도메인은 TS 쓰기 경로 차단) | 도메인별 Single-Writer-Per-Table 전환 검증, `af` E-1–E-12 적합성 시험 동등성, `af-shadow-verifier` 0 불일치 |
 | **Wave 3** | 핵심 세션·오케스트레이션·봇 플랫폼·채널·커넥터·스튜디오·브라우저·음성·워크벤치·팩토리 변이 (`sessions` 실행/큐, `orchestration`/`conflicts`, `bots`/`bots-templates`/`bots-p45`/`bots-genui`, `channels`/`webhooks`, `connectors`, `studios`, `browser`, `voice`/`speech`, `workbench`, `harness-progress`, `factory`) | **`sessions`/`threads`/`turns`/`schema-p4*`/`schema-p5` 등 Rust 단독 기록자 전환** | L0 행동 단위 승인·CAS 단건 소비·SSRF/DNS 리바인딩·이메일 `403` 등 가드 해제 부정 시험 통과, `af-shadow-verifier` 0 불일치 |
-| **Wave 4** | 실시간 WebSocket·SSE·AG-UI·MCP·러너 브리지 (`/ws`, `/ws/pty`, `/ws/browser`, `/ws/browser-host`, `/api/ag-ui/bots/:botId/stream`, `/api/bots/:botId/computer/stream`, `/mcp`, `/runner`) 및 레거시 TS HTTP 서버(`app/apps/server`) 은퇴 (트랙 B 배치 1–4 완료: `af-desk-server` 단독 기동 시 `<home>/desk.server.lock` 단독 점유 및 SQLite·WebSocket·SSE·MCP·Runner 직접 처리) | **Rust 단독 기록자 100%** (단독 모드 프록시 업스트림 미사용) | `af-desk-db` + `af-desk-server` 배치 1–4 전수 통합·보안 부정·실시간 시험 통과, `<home>/desk.server.lock` 단독 점유·해제 검증, 6개 검증 게이트 100% 통과 |
+| **Wave 4** (레거시 TS 서버 은퇴 완료, `1c2b7368e`) | 실시간 WebSocket·SSE·AG-UI·MCP·러너 브리지 (`/ws`, `/ws/pty`, `/ws/browser`, `/ws/browser-host`, `/api/ag-ui/bots/:botId/stream`, `/api/bots/:botId/computer/stream`, `/mcp`, `/runner`) 및 레거시 TS HTTP 서버(`app/apps/server`) 은퇴 (트랙 B 배치 1–4 완료: `af-desk-server` 단독 기동 시 `<home>/desk.server.lock` 단독 점유 및 SQLite·WebSocket·SSE·MCP·Runner 직접 처리) | **Rust 단독 기록자 100%** (단독 모드 프록시 업스트림 미사용) | `af-desk-db` + `af-desk-server` 배치 1–4 전수 통합·보안 부정·실시간 시험 통과, `<home>/desk.server.lock` 단독 점유·해제 검증, 6개 검증 게이트 100% 통과 |
 
 ---
 
@@ -95,4 +97,4 @@ Anthropic `migrating-api-to-rust` 방법론에 따라 Strangler Fig + Shadow Dif
 
 - **문서·코드 경계:** 본 ADR은 `ADR-0002` §3(격리 `server-rs/` 허용으로 부분 대체)과 `ADR-0004` §2.5(CodeDen 업스트림 동기화 종료로 대체)에 상호 참조를 남긴다.
 - **Wave별 컷오버 규율:** 모든 Wave PR은 해당 Wave의 `af-shadow-verifier` 0 불일치 실행 출력, 부정 시험(가드 해제 시 실패), `cargo test --offline`, `cargo clippy --all-targets -- -D warnings`, `ADR-0001` `no-comments` 검증을 PR에 첨부해야 한다.
-- **GitHub CI 비활성 준수:** 2026-12-02 전까지 모든 워크플로우 상태가 `disabled_manually`임을 유지하며 원격 CI를 실행하지 않는다(`AGENTS.md` §3).
+- **GitHub CI 사용 기준:** CI는 켜져 있다(2026-12-05 기준 `.github/workflows`의 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 계속 금지한다.

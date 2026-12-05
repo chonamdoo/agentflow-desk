@@ -6,6 +6,8 @@ scope: agentflow-desk, design/SPEC, docs/adr
 
 # ADR-0005: 단일 제품 IA, 지속 대화형 봇, 프로젝트 경계 없는 봇·스킬 및 비가시 코어 경계
 
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. 현재 위치는 봇 라우트 `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`, 봇·룸 실행 `bot_chat_runner.rs`·`room_runner.rs`, 행동 단위 승인 분류 `af-desk-db/src/bot_policy.rs`, 오케스트레이션 라우트 `routes_batch3/sessions_inbox_orch.rs`(`handle_orchestration`), 코딩 위임 `features/af_cli/delegation.rs`다. `schema-p4.ts`의 표는 SQL 마이그레이션 `20261124185815_p4_p45_bot_platform`이 정의한다. `prompts.ts`·`http-text-executor.ts`·`af-projects.ts`와 `app/apps/server/test/**` 시험의 Rust 대응은 [미확인]. `app/apps/web`·`app/apps/runner` 경로는 그대로 있다. 아래 본문의 경로는 결정 당시 근거로 둔다.
+
 4-모델 적대적 리뷰(최종 중재자 GPT-6.2-Astra High, 로컬 CLI 기반 Claude Opus High, Gemini 4 Carbon High, Gemini 4 Neon XHigh)를 거쳐 확정한 AgentFlow Desk의 단일 제품 정보구조(IA), 지속 대화형 봇 런타임, 프로젝트 경계 없는 봇·스킬 운용, 행동 단위 승인 UX 및 내부 코어 용어 격리 결정을 본 ADR로 고정한다. 기존 절대 규칙(`AGENTS.md`), 코드 품질·`no-comments` 원칙(`docs/adr/0001-coding-and-design-principles.md`), 삭제 가능한 하네스·순수 Rust 코어(`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md`), UI 문구·명칭 기준(`docs/adr/0003-ui-copy-and-naming.md`), 봇 팩·라우팅·코딩 위임 경화(`docs/adr/0004-bot-templates-routing-coding-delegation-and-channels.md`), 코딩 계약(`design/SPEC/CONTRACTS.md` §18·§20·§21·§25·§26), 비코딩 봇 불변식(`design/SPEC/P4-BOT-PLATFORM.md`), 다중 프로젝트 계약(`design/SPEC/M3.md`)과 함께 적용한다.
 
 **결정 한 줄:** **코딩봇을 포함한 모든 봇의 추가·채팅·기본 스킬 화면에서 ‘전역 / 프로젝트’ 선택을 없앤다.** 봇과 기본 스킬은 한 번 설치해 여러 프로젝트에서 쓰며, 저장소가 필요한 요청에서만 호스트가 대상을 동적으로 해석·결속한다. 사용자가 홈에서 맡긴 일은 홈에서 답을 받고, 같은 작업을 해당 프로젝트의 `작업 · PR`에서도 찾을 수 있다.
@@ -213,7 +215,7 @@ scope: agentflow-desk, design/SPEC, docs/adr
 - **계약 선행 및 모델 불변:** `DC1`–`DC5`는 구현 전 `IMPLEMENTER-GUIDE.md` §8 절차로 반영한다. 본 ADR은 `af` 중단·게이트 절차를 변경하지 않으므로 `design/model/abort_model.py` 및 `design/model/gates_model.py`는 반례 0건·변경 0을 유지한다.
 - **패키지별 게이트 순서:** 각 구현 패키지는 독립 리뷰어 승인 후 `BUILD → TYPECHECK → LINT`와 해당 부정 시험(장치를 끄면 실패)을 모두 통과해야 한다.
 - **`verifiedScope` / `unverifiedScope` 분리:** 모든 구현 PR·QA 보고서는 `ADR-0002` §2.5에 따라 실제 실행한 명령·커밋 SHA·관측 수치(`verifiedScope`)와 미실행 항목(`unverifiedScope`)을 분리 기록한다.
-- **GitHub CI 비활성 준수:** 2026-12-02 전까지 모든 워크플로우 상태가 `disabled_manually`임을 유지하며 원격 CI를 실행하지 않는다(`AGENTS.md` §3).
+- **GitHub CI 사용 기준:** CI는 켜져 있다(2026-12-05 기준 `.github/workflows`의 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 계속 금지한다.
 
 ---
 
