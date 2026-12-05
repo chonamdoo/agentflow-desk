@@ -537,11 +537,14 @@ describe("AfWorkflowDialog and entry points", () => {
 
     renderWithClient(<AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />, client);
 
-    fireEvent.click(await screen.findByTestId("af-workflow-stage-review"));
+    const reviewRow = await screen.findByTestId("af-workflow-stage-review");
+    fireEvent.click(within(reviewRow).getByRole("button", { name: /코드 리뷰/ }));
     const display = screen.getByTestId("af-inspector-min-approvals");
     expect(display.tagName).not.toBe("INPUT");
     expect(display.tagName).not.toBe("SELECT");
-    expect(display.querySelector("input, button, select")).toBeNull();
+    expect(display.tagName).not.toBe("TEXTAREA");
+    expect(display.tagName).not.toBe("BUTTON");
+    expect(display.querySelector("input, button, select, textarea")).toBeNull();
     expect(display.textContent?.trim()).toBe("2");
     expect(screen.queryByTestId("af-stage-approvals-dec")).toBeNull();
     expect(screen.queryByTestId("af-stage-approvals-inc")).toBeNull();
@@ -550,5 +553,49 @@ describe("AfWorkflowDialog and entry points", () => {
     expect(screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea").value).toContain(
       "min_approvals: 2",
     );
+  });
+
+  it("normalizes legacy min_approvals: 3 to 2 on load and save", async () => {
+    const legacyYaml = CUSTOM_YAML.replace("min_approvals: 2", "min_approvals: 3");
+    const customItem = {
+      id: "team-flow",
+      selector: ".agent-flow/compositions/team-flow.yaml",
+      source: "custom" as const,
+      readOnly: false,
+      cloneable: true,
+      label: "team-flow",
+      summary: "4단계 사용자 정의 작업 흐름 (PR 완료)",
+      disposition: "pr" as const,
+      relPath: ".agent-flow/compositions/team-flow.yaml",
+      yaml: legacyYaml,
+      sha256: "b".repeat(64),
+      valid: true,
+      errors: [],
+      hasActiveRun: false,
+    };
+
+    const client = createMockClient();
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(
+      makeListResponse({ customs: [customItem] }),
+    );
+    const saveSpy = vi.spyOn(client, "saveAfComposition").mockResolvedValue({
+      id: "team-flow",
+      selector: ".agent-flow/compositions/team-flow.yaml",
+      relPath: ".agent-flow/compositions/team-flow.yaml",
+      sha256: "c".repeat(64),
+      check: { ok: true, errors: [] },
+    });
+
+    renderWithClient(<AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />, client);
+
+    const reviewRow = await screen.findByTestId("af-workflow-stage-review");
+    fireEvent.click(within(reviewRow).getByRole("button", { name: /코드 리뷰/ }));
+    expect(screen.getByTestId("af-inspector-min-approvals").textContent?.trim()).toBe("2");
+
+    fireEvent.click(screen.getByTestId("af-workflow-save"));
+    await waitFor(() => expect(saveSpy).toHaveBeenCalledTimes(1));
+    const savedPayload = saveSpy.mock.calls[0]?.[2];
+    expect(savedPayload?.yaml).toContain("min_approvals: 2");
+    expect(savedPayload?.yaml).not.toContain("min_approvals: 3");
   });
 });

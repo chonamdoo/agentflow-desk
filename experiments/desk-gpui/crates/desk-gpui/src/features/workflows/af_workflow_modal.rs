@@ -24,11 +24,12 @@ use crate::theme::{
 use super::af_workflow_codec::{
     ACTIVE_RUN_IMMUTABILITY_NOTICE_KO, AfStageKind, AfStepModelOverride, AfV2GraphDraft,
     AfWorkflowModelDefault, BUILTIN_APPROVAL_LOCK_NOTICE_KO, EffectiveStepModel,
-    MODEL_PRIORITY_SUMMARY_KO, RoundsMaxValue, YAML_INVALID_FORM_LOCK_KO, af_provider_display_name,
-    af_provider_scope_hint_ko, available_af_efforts_for_model, builtin_flow_label_ko,
-    clamp_af_effort_for_model, clone_template_yaml_with_id, fallback_builtin_template_yaml,
-    format_finding_diagnostic_line, format_finding_summary_ko, format_route_key_ko,
-    format_route_target_ko, lookup_workflow_default, normalize_af_provider_id,
+    FIXED_REVIEW_MIN_APPROVALS, MODEL_PRIORITY_SUMMARY_KO, RoundsMaxValue,
+    YAML_INVALID_FORM_LOCK_KO, af_provider_display_name, af_provider_scope_hint_ko,
+    available_af_efforts_for_model, builtin_flow_label_ko, clamp_af_effort_for_model,
+    clone_template_yaml_with_id, fallback_builtin_template_yaml, format_finding_diagnostic_line,
+    format_finding_summary_ko, format_route_key_ko, format_route_target_ko,
+    lookup_workflow_default, normalize_af_provider_id, normalize_v2_min_approvals_yaml,
     normalize_workflow_default_key, parse_v2_composition_yaml, resolve_af_models_for_provider,
     resolve_effective_step_model_with_registry, serialize_v2_composition_yaml,
 };
@@ -38,8 +39,97 @@ const YAML_TEXT_PAD_X_PX: f32 = 10.0;
 const YAML_TOP_PAD_PX: f32 = 10.0;
 const YAML_LINE_HEIGHT_PX: f32 = 18.0;
 
-pub const FIXED_REVIEW_MIN_APPROVALS: u32 = 2;
 pub const FIXED_REVIEW_MIN_APPROVALS_LABEL_KO: &str = "최소 승인 수: 2명 (고정)";
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewApprovalsProbeData {
+    pub child_bounds: Vec<Bounds<Pixels>>,
+    pub interactive_hitbox_count: Option<usize>,
+}
+
+pub type ReviewApprovalsProbe = std::sync::Arc<std::sync::Mutex<Option<ReviewApprovalsProbeData>>>;
+
+fn hitbox_id_seq(id: gpui::HitboxId) -> Option<u64> {
+    let repr = format!("{id:?}");
+    repr.strip_prefix("HitboxId(")?
+        .strip_suffix(')')?
+        .parse::<u64>()
+        .ok()
+}
+
+struct ReviewApprovalsProbeElement {
+    child: gpui::AnyElement,
+    child_bounds: std::rc::Rc<std::cell::RefCell<Vec<Bounds<Pixels>>>>,
+    probe: ReviewApprovalsProbe,
+}
+
+impl IntoElement for ReviewApprovalsProbeElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for ReviewApprovalsProbeElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let before = window.insert_hitbox(Bounds::default(), gpui::HitboxBehavior::Normal);
+        self.child.prepaint(window, cx);
+        let after = window.insert_hitbox(Bounds::default(), gpui::HitboxBehavior::Normal);
+        let interactive_hitbox_count = match (hitbox_id_seq(before.id), hitbox_id_seq(after.id)) {
+            (Some(b), Some(a)) if a > b => Some((a - b - 1) as usize),
+            _ => None,
+        };
+        if let Ok(mut slot) = self.probe.lock() {
+            *slot = Some(ReviewApprovalsProbeData {
+                child_bounds: self.child_bounds.borrow().clone(),
+                interactive_hitbox_count,
+            });
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
 
 actions!(desk_af_workflow_modal, [AfWorkflowModalPaste]);
 
@@ -1288,7 +1378,7 @@ impl AfWorkflowModalState {
                     .to_string(),
             );
         }
-        let yaml = self.current_yaml_for_io();
+        let yaml = normalize_v2_min_approvals_yaml(&self.current_yaml_for_io());
         if yaml.trim().is_empty() {
             return Err("저장할 YAML 내용이 비어 있습니다.".to_string());
         }
@@ -1502,6 +1592,7 @@ pub struct AfWorkflowModal {
     yaml_lines: Vec<YamlLineMetrics>,
     pub(crate) body_scroll: ScrollHandle,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
+    pub review_approvals_probe: Option<ReviewApprovalsProbe>,
     callbacks: AfWorkflowModalCallbacks,
 }
 
@@ -1521,6 +1612,7 @@ impl AfWorkflowModal {
             yaml_lines: Vec::new(),
             body_scroll: ScrollHandle::new(),
             layout_probe: None,
+            review_approvals_probe: None,
             callbacks,
         }
     }
@@ -5290,11 +5382,12 @@ impl AfWorkflowModal {
         container
     }
 
-    fn render_review_min_approvals_display(
-        &self,
-        palette: &ThemePalette,
-    ) -> gpui::Stateful<gpui::Div> {
-        div()
+    fn render_review_min_approvals_display(&self, palette: &ThemePalette) -> gpui::AnyElement {
+        let child_bounds_slot = self
+            .review_approvals_probe
+            .as_ref()
+            .map(|_| std::rc::Rc::new(std::cell::RefCell::new(Vec::<Bounds<Pixels>>::new())));
+        let display = div()
             .flex()
             .items_center()
             .gap(px(space::S1U))
@@ -5304,20 +5397,11 @@ impl AfWorkflowModal {
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line))
-            .when_some(self.layout_probe.clone(), |el, probe| {
+            .when_some(child_bounds_slot.clone(), |el, slot| {
                 el.on_children_prepainted(move |children, _, _| {
-                    if let Ok(mut map) = probe.lock() {
-                        map.insert(
-                            "af-stage-approvals-child-count",
-                            Bounds::new(Point::default(), size(px(children.len() as f32), px(0.0))),
-                        );
-                        if let Some(&first) = children.first() {
-                            map.insert("af-stage-approvals-fixed", first);
-                        }
-                    }
+                    *slot.borrow_mut() = children;
                 })
             })
-            .id("af-stage-approvals-fixed")
             .child(
                 div()
                     .text_size(px(type_scale::XS2))
@@ -5325,7 +5409,16 @@ impl AfWorkflowModal {
                     .text_color(rgb(palette.fg2))
                     .whitespace_nowrap()
                     .child(FIXED_REVIEW_MIN_APPROVALS_LABEL_KO),
-            )
+            );
+        match (self.review_approvals_probe.clone(), child_bounds_slot) {
+            (Some(probe), Some(child_bounds)) => ReviewApprovalsProbeElement {
+                child: display.into_any_element(),
+                child_bounds,
+                probe,
+            }
+            .into_any_element(),
+            _ => display.into_any_element(),
+        }
     }
 }
 
@@ -6214,12 +6307,91 @@ mod tests {
             state.parsed_graph.as_ref().unwrap().nodes[verify_idx].min_approvals,
             Some(2)
         );
-        assert!(state.yaml_composer.text().contains("min_approvals: 2"));
+        let verify_line = state
+            .yaml_composer
+            .text()
+            .lines()
+            .take_while(|line| line.trim() != "routes:")
+            .find(|line| line.trim_start().starts_with("verify:"))
+            .expect("serialized verify node line");
+        assert!(
+            verify_line.contains("kind: review") && verify_line.contains("min_approvals: 2"),
+            "expected converted verify node block to serialize min_approvals: 2, got: {verify_line}"
+        );
 
         state.change_stage_kind(verify_idx, AfStageKind::Verify);
         assert_eq!(
             state.parsed_graph.as_ref().unwrap().nodes[verify_idx].min_approvals,
             None
         );
+        let verify_line_after = state
+            .yaml_composer
+            .text()
+            .lines()
+            .take_while(|line| line.trim() != "routes:")
+            .find(|line| line.trim_start().starts_with("verify:"))
+            .expect("serialized verify node line after revert");
+        assert!(
+            !verify_line_after.contains("min_approvals"),
+            "expected reverted verify node block not to serialize min_approvals, got: {verify_line_after}"
+        );
+    }
+
+    #[test]
+    fn custom_workflow_with_min_approvals_three_loads_as_two_and_saves_as_two() {
+        let legacy_yaml = "\
+id: legacy-review
+version: 1
+kind: graph
+entry: work
+nodes:
+  work:   {kind: agent_step, phase: executing}
+  review: {kind: review, phase: verifying, scope: run, min_approvals: 3}
+  done:   {kind: done, disposition: pr}
+routes:
+  work:   {exited: review}
+  review: {approve: done, request-changes: work}
+";
+        let legacy_item = AfCompositionItem {
+            id: "legacy-review".to_string(),
+            selector: ".agent-flow/compositions/legacy-review.yaml".to_string(),
+            source: AfCompositionSource::Custom,
+            read_only: false,
+            cloneable: true,
+            label: "legacy-review".to_string(),
+            summary: "legacy custom workflow".to_string(),
+            disposition: Some(desk_protocol::AfCompositionDisposition::Pr),
+            rel_path: Some(".agent-flow/compositions/legacy-review.yaml".to_string()),
+            yaml: Some(legacy_yaml.to_string()),
+            sha256: Some("b".repeat(64)),
+            valid: true,
+            digest_expanded: None,
+            fuel_bound: None,
+            errors: Vec::new(),
+            nodes: None,
+            edges: None,
+            nodes_summary: None,
+            has_active_run: Some(false),
+        };
+
+        let mut state = AfWorkflowModalState {
+            project_id: "proj-1".to_string(),
+            ..Default::default()
+        };
+        state.load_composition_item(&legacy_item);
+
+        let review_node = state
+            .parsed_graph
+            .as_ref()
+            .expect("parsed legacy graph")
+            .nodes
+            .iter()
+            .find(|n| n.id == "review")
+            .expect("review node");
+        assert_eq!(review_node.min_approvals, Some(2));
+
+        let (_, req) = state.begin_save().expect("save payload");
+        assert!(req.yaml.contains("min_approvals: 2"));
+        assert!(!req.yaml.contains("min_approvals: 3"));
     }
 }

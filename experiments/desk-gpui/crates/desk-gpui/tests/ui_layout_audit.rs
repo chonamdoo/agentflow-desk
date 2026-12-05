@@ -96,7 +96,7 @@ use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, Wi
 use crate::features::workflows::af_start_modal::{AfStartModalCallbacks, AfStartTaskModal};
 use crate::features::workflows::af_workflow_codec::AfStageKind;
 use crate::features::workflows::af_workflow_modal::{
-    AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowTab,
+    AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowTab, ReviewApprovalsProbe,
 };
 use crate::features::workflows::workflow_modal::{WorkflowModal, WorkflowTriggerChoice};
 use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallStep};
@@ -1055,6 +1055,7 @@ fn audit_other_modals(
 
     let af_wf_probe: crate::bots_pane::LayoutProbe =
         Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let af_wf_review_probe: ReviewApprovalsProbe = Arc::new(std::sync::Mutex::new(None));
     let af_wf = cx.new(|cx| {
         let mut m = AfWorkflowModal::new(
             cx,
@@ -1072,6 +1073,7 @@ fn audit_other_modals(
         );
         m.theme_mode = theme_mode;
         m.layout_probe = Some(Arc::clone(&af_wf_probe));
+        m.review_approvals_probe = Some(Arc::clone(&af_wf_review_probe));
         m.state.project_name = "매우긴프로젝트이름테스트저장소".to_string();
         m.state.has_live_runs = true;
         m.state.active_run_count = 3;
@@ -1188,6 +1190,7 @@ fn audit_other_modals(
 
     for &(win_w, win_h) in &WINDOW_SIZES {
         af_wf_probe.lock().expect("af_wf_probe").clear();
+        *af_wf_review_probe.lock().expect("af_wf_review_probe") = None;
         af_wf.update(cx, |m, _| {
             m.state.active_tab = AfWorkflowTab::Stages;
             if let Some(review_idx) = m
@@ -1208,40 +1211,60 @@ fn audit_other_modals(
             failures,
         );
         {
+            if let Some(review_data) = af_wf_review_probe
+                .lock()
+                .expect("af_wf_review_probe")
+                .clone()
+            {
+                if review_data.child_bounds.len() != 1 {
+                    failures.push(format!(
+                        "af_workflow[{mode_label}]@{win_w}x{win_h} review min-approvals row: expected 1 read-only child (no adjust buttons), got {}",
+                        review_data.child_bounds.len()
+                    ));
+                }
+                match review_data.interactive_hitbox_count {
+                    Some(0) => {}
+                    Some(count) => {
+                        failures.push(format!(
+                            "af_workflow[{mode_label}]@{win_w}x{win_h} review min-approvals row: expected 0 interactive hitboxes, got {count}"
+                        ));
+                    }
+                    None => {
+                        failures.push(format!(
+                            "af_workflow[{mode_label}]@{win_w}x{win_h} review min-approvals row: failed to measure interactive hitbox count"
+                        ));
+                    }
+                }
+                if let Some(b) = review_data.child_bounds.first().copied() {
+                    let w = f32::from(b.size.width);
+                    let h = f32::from(b.size.height);
+                    println!(
+                        "REVIEW_MIN_APPROVALS[{mode_label}] {win_w}x{win_h}: w={w:.1} h={h:.1} hitboxes={:?}",
+                        review_data.interactive_hitbox_count
+                    );
+                    if w < 60.0 || h > 26.0 {
+                        failures.push(format!(
+                            "af_workflow[{mode_label}]@{win_w}x{win_h} review min-approvals fixed display: expected w>=60.0 && h<=26.0, got w={w:.1} h={h:.1}"
+                        ));
+                    }
+                    check_no_vertical_crush(
+                        &format!("af_workflow[{mode_label}]:review-min-approvals"),
+                        win_w,
+                        win_h,
+                        b,
+                        failures,
+                    );
+                } else {
+                    failures.push(format!(
+                        "af_workflow[{mode_label}]@{win_w}x{win_h}: missing review min-approvals child bounds"
+                    ));
+                }
+            } else {
+                failures.push(format!(
+                    "af_workflow[{mode_label}]@{win_w}x{win_h}: missing review min-approvals probe data"
+                ));
+            }
             let map = af_wf_probe.lock().expect("af_wf_probe");
-            if let Some(count_b) = map.get("af-stage-approvals-child-count").copied() {
-                let child_count = f32::from(count_b.size.width).round() as usize;
-                if child_count != 1 {
-                    failures.push(format!(
-                        "af_workflow[{mode_label}]@{win_w}x{win_h} review min-approvals row: expected 1 read-only child (no adjust buttons), got {child_count}"
-                    ));
-                }
-            } else {
-                failures.push(format!(
-                    "af_workflow[{mode_label}]@{win_w}x{win_h}: missing af-stage-approvals-child-count probe"
-                ));
-            }
-            if let Some(b) = map.get("af-stage-approvals-fixed").copied() {
-                let w = f32::from(b.size.width);
-                let h = f32::from(b.size.height);
-                println!("REVIEW_MIN_APPROVALS[{mode_label}] {win_w}x{win_h}: w={w:.1} h={h:.1}");
-                if w < 60.0 || h > 26.0 {
-                    failures.push(format!(
-                        "af_workflow[{mode_label}]@{win_w}x{win_h} review min-approvals fixed display: expected w>=60.0 && h<=26.0, got w={w:.1} h={h:.1}"
-                    ));
-                }
-                check_no_vertical_crush(
-                    &format!("af_workflow[{mode_label}]:review-min-approvals"),
-                    win_w,
-                    win_h,
-                    b,
-                    failures,
-                );
-            } else {
-                failures.push(format!(
-                    "af_workflow[{mode_label}]@{win_w}x{win_h}: missing af-stage-approvals-fixed bounds"
-                ));
-            }
             for (idx, label) in ["1. spec", "2. plan", "3. work"].iter().enumerate() {
                 let key = match idx {
                     0 => "af-stage-title-0",

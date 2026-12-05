@@ -7,6 +7,7 @@ import {
   formatRouteKeyLabel,
   formatStageKindLabel,
   formatStartRefusal,
+  normalizeAfWorkflowMinApprovalsYaml,
   parseAfWorkflowYaml,
   pickCycleCollectorTarget,
   serializeAfWorkflowYaml,
@@ -154,5 +155,47 @@ describe("af-workflow-codec", () => {
     });
     expect(formattedRefusal.actionKind).toBe("upgrade_kit");
     expect(formattedRefusal.title).toContain("프로젝트 엔진 업데이트");
+  });
+
+  it("normalizes non-2 min_approvals to 2 on load and always serializes min_approvals: 2", () => {
+    const legacyYaml = [
+      "id: legacy-review",
+      "version: 1",
+      "kind: graph",
+      "entry: work",
+      "nodes:",
+      "  work: {kind: agent_step, phase: executing}",
+      "  review: {kind: review, phase: verifying, scope: run, min_approvals: 3}",
+      "  done: {kind: done, disposition: pr}",
+      "routes:",
+      "  work: {exited: review}",
+      "  review: {approve: done, request-changes: work}",
+      "",
+    ].join("\n");
+
+    const parsed = parseAfWorkflowYaml(legacyYaml);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const reviewStage = parsed.doc.stages.find((stage) => stage.name === "review");
+    expect(reviewStage?.minApprovals).toBe(2);
+
+    const serialized = serializeAfWorkflowYaml(parsed.doc);
+    expect(serialized).toContain("min_approvals: 2");
+    expect(serialized).not.toContain("min_approvals: 3");
+
+    const mutatedDoc = {
+      ...parsed.doc,
+      stages: parsed.doc.stages.map((stage) =>
+        stage.name === "review" ? { ...stage, minApprovals: 3 } : stage,
+      ),
+    };
+    const serializedMutated = serializeAfWorkflowYaml(mutatedDoc);
+    expect(serializedMutated).toContain("min_approvals: 2");
+    expect(serializedMutated).not.toContain("min_approvals: 3");
+
+    const normalizedRaw = normalizeAfWorkflowMinApprovalsYaml(legacyYaml);
+    expect(normalizedRaw).toContain("min_approvals: 2");
+    expect(normalizedRaw).not.toContain("min_approvals: 3");
   });
 });

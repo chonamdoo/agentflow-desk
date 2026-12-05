@@ -73,10 +73,12 @@ import {
   applyCollectorToStage,
   defaultPolicyRoundsKey,
   defaultStageForKind,
+  FIXED_REVIEW_MIN_APPROVALS,
   formatCompositionFinding,
   formatDispositionLabel,
   formatRouteKeyLabel,
   formatStageKindLabel,
+  normalizeAfWorkflowMinApprovalsYaml,
   parseAfWorkflowYaml,
   pickCycleCollectorTarget,
   serializeAfWorkflowYaml,
@@ -403,7 +405,9 @@ export function AfWorkflowDialog({
           "흐름 이름(ID)은 영문 소문자·숫자·하이픈만 사용할 수 있으며 내장 흐름 이름은 쓸 수 없습니다.",
         );
       }
-      const nextYaml = updateYamlIdPreservingDocument(current.rawYaml, current.id);
+      const nextYaml = normalizeAfWorkflowMinApprovalsYaml(
+        updateYamlIdPreservingDocument(current.rawYaml, current.id),
+      );
       return client.saveAfComposition(projectId, current.id, {
         yaml: nextYaml,
         expectedSha256: current.expectedSha256,
@@ -422,7 +426,9 @@ export function AfWorkflowDialog({
               relPath: res.relPath,
               selector: res.selector,
               expectedSha256: res.sha256,
-              rawYaml: updateYamlIdPreservingDocument(prev.rawYaml, res.id),
+              rawYaml: normalizeAfWorkflowMinApprovalsYaml(
+                updateYamlIdPreservingDocument(prev.rawYaml, res.id),
+              ),
             }
           : prev,
       );
@@ -1171,7 +1177,8 @@ export function AfWorkflowDialog({
                                   scope: opt?.defaultScope ?? stage.scope,
                                   disposition:
                                     nextKind === "done" ? (stage.disposition ?? "pr") : null,
-                                  minApprovals: nextKind === "review" ? 2 : null,
+                                  minApprovals:
+                                    nextKind === "review" ? FIXED_REVIEW_MIN_APPROVALS : null,
                                   promptRef:
                                     nextKind === "agent_step"
                                       ? (stage.promptRef ?? "prompts/work.md")
@@ -1274,7 +1281,7 @@ export function AfWorkflowDialog({
                                 data-testid="af-inspector-min-approvals"
                                 className="flex h-7 items-center rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] px-2.5 text-xs text-[var(--fg2)]"
                               >
-                                2
+                                {FIXED_REVIEW_MIN_APPROVALS}
                               </div>
                             </div>
                           )}
