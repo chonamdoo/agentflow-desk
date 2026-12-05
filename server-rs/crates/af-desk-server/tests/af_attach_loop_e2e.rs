@@ -3261,9 +3261,7 @@ async fn backoff_fast_exit_backs_off() {
 #[tokio::test]
 async fn backoff_disabled_fast_exits_still_hit_stall_cap() {
     let clock = Arc::new(AtomicU64::new(8_000_000));
-    let mut cfg = clocked_manual_attach_config(Arc::clone(&clock), Some(false));
-    cfg.backoff_ms = 0;
-    cfg.host_settings = false;
+    let cfg = clocked_manual_attach_config(Arc::clone(&clock), Some(false));
     let mut fx = AttachFixture::start_with(
         "backoff-off-stall",
         HostMode::Normal,
@@ -3272,6 +3270,7 @@ async fn backoff_disabled_fast_exits_still_hit_stall_cap() {
         "exit 0",
     )
     .await;
+    fx.patch_attach_settings(json!({ "backoffMs": 0 })).await;
     fx.af.knob("turns_to_done", "20");
     let run = fx.start_fake_run(
         "card:backoffoffstall",
@@ -3972,7 +3971,6 @@ async fn backoff_reset_run_limits_clears_backing_off_and_reattaches() {
 }
 
 const CONTRACT_PROJECT: &str = "fake";
-const ATTACH_LOOP_AF_VERBS: [&str; 4] = ["host", "status", "scope", "state-root"];
 
 fn af_inbox_id(card: &str, kind: &str) -> String {
     format!("af:{CONTRACT_PROJECT}:{card}:{kind}")
@@ -4029,6 +4027,14 @@ impl AttachFixture {
             )
             .await;
         assert_eq!(st, StatusCode::OK, "{body}");
+    }
+
+    fn af_calls_logged(&self) -> usize {
+        fs::read_to_string(self.data_dir.join("af-calls.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.is_empty())
+            .count()
     }
 
     fn db_inbox_rows(&self) -> usize {
@@ -4420,7 +4426,8 @@ async fn contract_s7_attach_retry_clears_stall_without_af() {
     let (_, before) = fx.get("/api/inbox").await;
     assert!(has_item(&before, &id), "{before}");
 
-    let calls_before = fx.af.calls().len();
+    fx.af.knob("status_delay", "0.5");
+    let calls_before = fx.af_calls_logged();
     let (st, body) = fx
         .request(
             Method::POST,
@@ -4428,6 +4435,8 @@ async fn contract_s7_attach_retry_clears_stall_without_af() {
             json!({ "project": CONTRACT_PROJECT, "card": card }),
         )
         .await;
+    assert_eq!(fx.af_calls_logged(), calls_before);
+    let _ = fs::remove_file(fx.af.state.join("status_delay"));
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body, json!({ "ok": true, "cleared": ["stalled"] }));
     let (_, after) = fx.get("/api/inbox").await;
@@ -4441,12 +4450,6 @@ async fn contract_s7_attach_retry_clears_stall_without_af() {
         attach.attach_status().active_runs.is_empty()
     })
     .await;
-    for call in &fx.af.calls()[calls_before..] {
-        assert!(
-            ATTACH_LOOP_AF_VERBS.contains(&call.verb().0),
-            "retry must not call af itself: {call:?}"
-        );
-    }
 
     let (st, again) = fx
         .request(
@@ -4690,5 +4693,237 @@ async fn contract_s12_stall_cap_reads_host_setting() {
         .await;
     run_turns(&attach, &run, 6).await;
     assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 8);
+    fx.shutdown_server().await;
+}
+
+async fn tick_until_attached(attach: &Arc<AfAttachSupervisor>, run: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rep = attach.tick_once().await;
+        if rep.attached_runs.iter().any(|r| r == run) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out attaching {run}: {rep:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    wait_until_async("attached turn exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn contract_s13_attach_hidden_while_card_is_working() {
+    let (mut fx, run, card) = start_stall_fixture("s13", Some(false)).await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    drive_to_stall(&attach, &run, &card, 5).await;
+    let id = af_inbox_id(&card, "attach_stalled");
+    let (_, state) = fx.get("/api/af/state").await;
+    assert_eq!(state["attach"]["blocked"][0]["code"], "stalled", "{state}");
+
+    let lock = fx.af.state.join("runs").join(&run).join("lock");
+    fs::create_dir(&lock).expect("resume the card from a terminal");
+    attach.tick_once().await;
+    let (_, state) = fx.get("/api/af/state").await;
+    assert_eq!(state["attach"]["blocked"], json!([]), "{state}");
+    let (_, list) = fx.get("/api/inbox").await;
+    assert!(!has_item(&list, &id), "{list}");
+
+    fs::remove_dir(&lock).expect("terminal turn ends");
+    attach.tick_once().await;
+    let (_, list) = fx.get("/api/inbox").await;
+    assert!(has_item(&list, &id), "{list}");
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s14_attach_hidden_when_card_moves_to_another_host() {
+    let (mut fx, stalled_run, stalled_card) = start_stall_fixture("s14b", Some(false)).await;
+    let no_scope_run = fx.start_fake_run(
+        "card:s14a",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    fx.af.knob("next_refusal", "no_scope");
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    drive_to_stall(&attach, &stalled_run, &stalled_card, 5).await;
+    let (_, state) = fx.get("/api/af/state").await;
+    let codes: Vec<&str> = state["attach"]["blocked"]
+        .as_array()
+        .expect("blocked")
+        .iter()
+        .filter_map(|b| b["code"].as_str())
+        .collect();
+    assert_eq!(codes, vec!["no_scope", "stalled"], "{state}");
+
+    for run in [&no_scope_run, &stalled_run] {
+        fs::write(
+            fx.af.state.join("runs").join(run).join("host"),
+            "0190a1b2-c3d4-7e5f-8a9b-0000000000aa",
+        )
+        .expect("move card to another host");
+    }
+    attach.tick_once().await;
+    let (_, state) = fx.get("/api/af/state").await;
+    assert_eq!(state["attach"]["blocked"], json!([]), "{state}");
+    let (_, list) = fx.get("/api/inbox").await;
+    assert!(
+        !has_item(&list, &af_inbox_id(&stalled_card, "attach_stalled")),
+        "{list}"
+    );
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s15_attach_hidden_when_card_points_to_another_run() {
+    let (mut fx, run, card) = start_stall_fixture("s15", Some(false)).await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    drive_to_stall(&attach, &run, &card, 5).await;
+    let id = af_inbox_id(&card, "attach_stalled");
+    let (_, list) = fx.get("/api/inbox").await;
+    assert!(has_item(&list, &id), "{list}");
+
+    let next_run = "0190a1b2-c3d4-7e5f-8a9b-0000000000ff";
+    let runs = fx.af.state.join("runs");
+    fs::rename(runs.join(&run), runs.join(next_run)).expect("card moves to a new run");
+    tick_until_attached(&attach, next_run).await;
+    let (_, state) = fx.get("/api/af/state").await;
+    assert!(
+        state["attach"]["blocked"]
+            .as_array()
+            .expect("blocked")
+            .iter()
+            .all(|b| b["run"] != run.as_str()),
+        "{state}"
+    );
+    let (_, list) = fx.get("/api/inbox").await;
+    assert!(!has_item(&list, &id), "{list}");
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s16_inbox_list_filters_computed_items_by_status_and_project() {
+    let (mut fx, run, card) = start_stall_fixture("s16", Some(false)).await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    drive_to_stall(&attach, &run, &card, 5).await;
+    let id = af_inbox_id(&card, "attach_stalled");
+
+    for (query, expected) in [
+        ("", true),
+        ("?status=open", true),
+        ("?status=dismissed", false),
+        ("?status=resolved", false),
+        ("?projectId=fake", true),
+        ("?projectId=other-project", false),
+        ("?status=open&projectId=fake", true),
+        ("?status=dismissed&projectId=fake", false),
+    ] {
+        let (st, list) = fx.get(&format!("/api/inbox{query}")).await;
+        assert_eq!(st, StatusCode::OK, "{query}: {list}");
+        assert_eq!(has_item(&list, &id), expected, "{query}: {list}");
+    }
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s17_attach_retry_clears_an_active_backoff_only() {
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let mut fx = AttachFixture::start_with(
+        "s17",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock),
+            Some(false),
+        )),
+        "printf 'provider auth expired\\n' >&2\nexit 1",
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "50");
+    let card = "card:s17fast";
+    let run = fx.start_fake_run(
+        card,
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let id = af_inbox_id(card, "attach_failed");
+    for _ in 0..3 {
+        tick_until_attached(&attach, &run).await;
+    }
+    let (_, list) = fx.get("/api/inbox").await;
+    assert!(has_item(&list, &id), "{list}");
+
+    let (st, body) = fx
+        .request(
+            Method::POST,
+            "/api/af/attach/retry",
+            json!({ "project": CONTRACT_PROJECT, "card": card }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "ok": true, "cleared": ["backoff"] }));
+    let (_, list) = fx.get("/api/inbox").await;
+    assert!(!has_item(&list, &id), "{list}");
+    wait_until_async("retry wakes the loop past the backoff", || {
+        fx.af.calls_of(("scope", "exec")).len() == 4
+    })
+    .await;
+    wait_until_async("woken turn exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+
+    for _ in 0..2 {
+        tick_until_attached(&attach, &run).await;
+    }
+    let (_, list) = fx.get("/api/inbox").await;
+    assert!(has_item(&list, &id), "{list}");
+    clock.store(1_000_000 + 300_000, Ordering::SeqCst);
+    let (_, list) = fx.get("/api/inbox").await;
+    assert!(!has_item(&list, &id), "{list}");
+    let (st, expired) = fx
+        .request(
+            Method::POST,
+            "/api/af/attach/retry",
+            json!({ "project": CONTRACT_PROJECT, "card": card }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{expired}");
+    assert_eq!(expired, json!({ "ok": true, "cleared": [] }));
+    wait_until_async("woken turn exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s18_percent_encoded_af_ids_are_guarded_and_readable() {
+    let (mut fx, run, card) = start_stall_fixture("s18", Some(false)).await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    drive_to_stall(&attach, &run, &card, 5).await;
+    let id = af_inbox_id(&card, "attach_stalled");
+    let encoded = id.replace(':', "%3A");
+
+    for action in ["resolve", "retry"] {
+        let (st, body) = fx
+            .request(
+                Method::POST,
+                &format!("/api/inbox/{encoded}/{action}"),
+                json!({}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{action}: {body}");
+        assert_eq!(body["error"]["code"], "af_inbox_read_only");
+    }
+    let (st, item) = fx.get(&format!("/api/inbox/{encoded}")).await;
+    assert_eq!(st, StatusCode::OK, "{item}");
+    assert_eq!(item["id"], id.as_str());
     fx.shutdown_server().await;
 }

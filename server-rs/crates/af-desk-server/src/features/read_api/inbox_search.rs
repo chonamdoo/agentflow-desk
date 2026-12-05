@@ -3,6 +3,7 @@ use http::StatusCode;
 use http_body_util::Full;
 use hyper::Response;
 
+use crate::auth::try_decode_uri_component;
 use crate::routes_batch1::{
     AF_INBOX_ID_PREFIX, Batch1Context, db_error_response, parse_query_map, run_db,
 };
@@ -63,6 +64,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         if id.is_empty() || id.contains('/') {
             return None;
         }
+        let id = try_decode_uri_component(id);
+        let id = id.as_str();
         if id.starts_with(AF_INBOX_ID_PREFIX) {
             let found = ctx.af_attach.as_ref().and_then(|view| {
                 view.computed_inbox(None)

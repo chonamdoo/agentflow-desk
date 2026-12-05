@@ -1,5 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use af_desk_db::write::{new_uuid, now_iso};
 use af_desk_db::{DeskDb, InboxItemRecord};
@@ -18,18 +17,39 @@ pub const AF_INBOX_FRAME_DB_LIMIT: usize = 500;
 
 struct AfInboxVersion {
     server_id: String,
-    revision: AtomicU64,
+    revision: Mutex<u64>,
+}
+
+impl AfInboxVersion {
+    fn new() -> Self {
+        Self {
+            server_id: new_uuid(),
+            revision: Mutex::new(0),
+        }
+    }
+
+    fn versioned<T>(&self, compute: impl FnOnce() -> T) -> (T, Value) {
+        let mut revision = self
+            .revision
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let value = compute();
+        *revision += 1;
+        (
+            value,
+            json!({ "serverId": self.server_id, "revision": *revision }),
+        )
+    }
 }
 
 static AF_INBOX_VERSION: OnceLock<AfInboxVersion> = OnceLock::new();
 
-pub fn next_af_inbox_version() -> Value {
-    let version = AF_INBOX_VERSION.get_or_init(|| AfInboxVersion {
-        server_id: new_uuid(),
-        revision: AtomicU64::new(0),
-    });
-    let revision = version.revision.fetch_add(1, Ordering::SeqCst) + 1;
-    json!({ "serverId": version.server_id, "revision": revision })
+pub fn versioned_af_inbox(
+    supervisor: Option<&AfAttachSupervisor>,
+) -> (Vec<InboxItemRecord>, Value) {
+    AF_INBOX_VERSION
+        .get_or_init(AfInboxVersion::new)
+        .versioned(|| computed_af_inbox(supervisor))
 }
 
 pub fn is_af_inbox_id(id: &str) -> bool {
@@ -163,8 +183,8 @@ impl AfAttachReadView for AfAttachRead {
             .collect()
     }
 
-    fn next_inbox_version(&self) -> Value {
-        next_af_inbox_version()
+    fn versioned_inbox(&self) -> (Vec<InboxItemRecord>, Value) {
+        versioned_af_inbox(self.supervisor.as_deref())
     }
 }
 
@@ -190,24 +210,74 @@ pub fn spawn_af_inbox_broadcaster(
             let Some(supervisor) = weak.upgrade() else {
                 break;
             };
-            let computed = computed_af_inbox(Some(&supervisor));
+            let peek =
+                serde_json::to_value(computed_af_inbox(Some(&supervisor))).unwrap_or(Value::Null);
             drop(supervisor);
-            let current = serde_json::to_value(&computed).unwrap_or(Value::Null);
-            if current == last_sent {
+            if peek == last_sent {
                 continue;
             }
-            last_sent = current;
             let mut items = run_db(&db, |d| {
                 d.list_inbox(Some("open"), None, AF_INBOX_FRAME_DB_LIMIT)
             })
             .await
             .unwrap_or_default();
+            let Some(supervisor) = weak.upgrade() else {
+                break;
+            };
+            let (computed, version) = versioned_af_inbox(Some(&supervisor));
+            drop(supervisor);
+            last_sent = serde_json::to_value(&computed).unwrap_or(Value::Null);
             items.extend(computed);
             realtime.publish_frame(json!({
                 "type": "inbox",
                 "items": items,
-                "afInboxVersion": next_af_inbox_version(),
+                "afInboxVersion": version,
             }));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn versioned_computes_and_allocates_the_revision_as_one_step() {
+        let version = Arc::new(AfInboxVersion::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let slow = {
+            let version = Arc::clone(&version);
+            std::thread::spawn(move || {
+                version.versioned(|| {
+                    entered_tx.send(()).expect("signal entered");
+                    release_rx.recv().expect("release slow compute");
+                    "slow"
+                })
+            })
+        };
+        entered_rx.recv().expect("slow compute entered");
+        let (fast_tx, fast_rx) = mpsc::channel();
+        let fast = {
+            let version = Arc::clone(&version);
+            std::thread::spawn(move || {
+                let out = version.versioned(|| "fast");
+                fast_tx.send(()).expect("signal fast done");
+                out
+            })
+        };
+        assert!(
+            fast_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a second slice must wait for the slice being computed"
+        );
+        release_tx.send(()).expect("release");
+        let (_, slow_version) = slow.join().expect("slow thread");
+        let (_, fast_version) = fast.join().expect("fast thread");
+        assert_eq!(slow_version["serverId"], fast_version["serverId"]);
+        assert_eq!(slow_version["revision"], 1);
+        assert_eq!(fast_version["revision"], 2);
+    }
 }

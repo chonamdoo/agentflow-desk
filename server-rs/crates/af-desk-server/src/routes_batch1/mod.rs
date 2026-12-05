@@ -27,7 +27,7 @@ pub const AF_INBOX_ID_PREFIX: &str = "af:";
 pub trait AfAttachReadView: Send + Sync {
     fn attach_state(&self) -> serde_json::Value;
     fn computed_inbox(&self, project_id: Option<&str>) -> Vec<InboxItemRecord>;
-    fn next_inbox_version(&self) -> serde_json::Value;
+    fn versioned_inbox(&self) -> (Vec<InboxItemRecord>, serde_json::Value);
 }
 
 pub struct Batch1Context<'a> {

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_desk_db::settings::{read_af_attach_settings, read_settings_json};
+use af_desk_db::settings::{AfAttachSettingsData, read_af_attach_settings, read_settings_json};
 use af_desk_db::write::new_uuid;
 use af_redact::redact_sensitive_text_untruncated;
 use serde::{Deserialize, Serialize};
@@ -21,9 +21,8 @@ use tokio::task::JoinHandle;
 use crate::config::HostMode;
 use crate::features::af_cli::attach_plan::{
     ATTACH_FIRST_INPUT, AttachDecision, AttachSkipReason, AttachTarget, BoardSnapshot,
-    DEFAULT_BACKOFF_MS, DEFAULT_FAST_EXIT_THRESHOLD_MS, DEFAULT_MAX_FAST_EXITS,
-    DEFAULT_MAX_STALL_TURNS, LocalAttachState, ProgressFingerprint, parse_all_board_snapshot,
-    plan_attach, progress_fingerprint_for_card,
+    LocalAttachState, ProgressFingerprint, parse_all_board_snapshot, plan_attach,
+    progress_fingerprint_for_card,
 };
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, AfSupervisedSpawn, desk_host_id, invoke_af_with_options,
@@ -81,12 +80,7 @@ pub struct AfAttachConfig {
     pub shutdown_wait_timeout: Duration,
     pub admit_wait_timeout: Duration,
     pub max_log_bytes: usize,
-    pub fast_exit_threshold_ms: u64,
-    pub max_fast_exits: u32,
-    pub backoff_ms: u64,
-    pub max_stall_turns: u32,
     pub class_b_off_override: Option<bool>,
-    pub host_settings: bool,
     pub clock: AttachClock,
 }
 
@@ -98,12 +92,7 @@ impl Default for AfAttachConfig {
             shutdown_wait_timeout: DEFAULT_SHUTDOWN_WAIT_TIMEOUT,
             admit_wait_timeout: DEFAULT_ADMIT_WAIT_TIMEOUT,
             max_log_bytes: DEFAULT_MAX_LOG_BYTES,
-            fast_exit_threshold_ms: DEFAULT_FAST_EXIT_THRESHOLD_MS,
-            max_fast_exits: DEFAULT_MAX_FAST_EXITS,
-            backoff_ms: DEFAULT_BACKOFF_MS,
-            max_stall_turns: DEFAULT_MAX_STALL_TURNS,
             class_b_off_override: None,
-            host_settings: true,
             clock: AttachClock::system(),
         }
     }
@@ -118,17 +107,7 @@ struct AttachLimits {
 }
 
 impl AttachLimits {
-    fn from_config(config: &AfAttachConfig) -> Self {
-        Self {
-            fast_exit_threshold_ms: config.fast_exit_threshold_ms,
-            max_fast_exits: config.max_fast_exits,
-            backoff_ms: config.backoff_ms,
-            max_stall_turns: config.max_stall_turns,
-        }
-    }
-
-    fn from_host_settings(home_dir: &Path) -> Self {
-        let settings = read_af_attach_settings(&read_settings_json(home_dir));
+    fn from_settings(settings: AfAttachSettingsData) -> Self {
         Self {
             fast_exit_threshold_ms: settings.fast_exit_threshold_ms,
             max_fast_exits: u32::try_from(settings.max_fast_exits).unwrap_or(u32::MAX),
@@ -137,12 +116,8 @@ impl AttachLimits {
         }
     }
 
-    fn for_config(config: &AfAttachConfig, home_dir: &Path) -> Self {
-        if config.host_settings {
-            Self::from_host_settings(home_dir)
-        } else {
-            Self::from_config(config)
-        }
+    fn from_host_settings(home_dir: &Path) -> Self {
+        Self::from_settings(read_af_attach_settings(&read_settings_json(home_dir)))
     }
 }
 
@@ -734,8 +709,7 @@ fn blocked_cards(guard: &AttachInner, status: &AttachStatus) -> Vec<AttachBlocke
             continue;
         }
         let rec = guard.run_states.get(run_id);
-        let (count, until_ms, since_ms, updated_ms, stalled_fingerprint) = match run_status.state
-        {
+        let (count, until_ms, since_ms, updated_ms, stalled_fingerprint) = match run_status.state {
             RunAttachState::BackingOff => (
                 Some(run_status.consecutive_fast_exits),
                 run_status.backoff_until_ms,
@@ -848,7 +822,7 @@ impl AfAttachSupervisor {
         }
         let (local_stop_tx, _) = watch::channel(false);
         let (changes, _) = watch::channel(0u64);
-        let limits = Mutex::new(AttachLimits::for_config(&config, &home_dir));
+        let limits = Mutex::new(AttachLimits::from_host_settings(&home_dir));
         Arc::new(Self {
             home_dir,
             host_mode,
@@ -893,13 +867,10 @@ impl AfAttachSupervisor {
         self.limits
             .lock()
             .map(|guard| *guard)
-            .unwrap_or_else(|_| AttachLimits::from_config(&self.config))
+            .unwrap_or_else(|_| AttachLimits::from_settings(AfAttachSettingsData::default()))
     }
 
     fn refresh_limits(&self) {
-        if !self.config.host_settings {
-            return;
-        }
         let fresh = AttachLimits::from_host_settings(&self.home_dir);
         if let Ok(mut guard) = self.limits.lock() {
             *guard = fresh;
@@ -1247,32 +1218,26 @@ impl AfAttachSupervisor {
     }
 
     pub fn retry_card(&self, project: &str, card: &str) -> Vec<AttachRetryCleared> {
+        let now_ms = self.now_ms();
         let b_off = self.is_class_b_off();
         let backoff_enabled = self.is_backoff_enabled(b_off);
         let stall_enabled = self.is_stall_cap_enabled(b_off);
-        let held = self.inner.lock().ok().and_then(|guard| {
+        let mut cleared = Vec::new();
+        if let Ok(mut guard) = self.inner.lock() {
             let run_id = guard
                 .board_cards
                 .iter()
                 .find(|(_, c)| c.project == project && c.card == card)
-                .map(|(run_id, _)| run_id.clone())?;
-            let rec = guard.run_states.get(&run_id)?;
-            Some((
-                run_id,
-                backoff_enabled
-                    && (rec.backoff_until_ms.is_some() || rec.consecutive_fast_exits > 0),
-                stall_enabled && rec.stalled,
-            ))
-        });
-        let mut cleared = Vec::new();
-        if let Some((run_id, had_backoff, had_stall)) = held
-            && self.reset_run_limits(&run_id)
-        {
-            if had_backoff {
-                cleared.push(AttachRetryCleared::Backoff);
-            }
-            if had_stall {
-                cleared.push(AttachRetryCleared::Stalled);
+                .map(|(run_id, _)| run_id.clone());
+            if let Some(rec) = run_id.and_then(|run_id| guard.run_states.get_mut(&run_id)) {
+                if backoff_enabled && rec.backoff_until_ms.is_some_and(|until| now_ms < until) {
+                    cleared.push(AttachRetryCleared::Backoff);
+                }
+                if stall_enabled && rec.stalled {
+                    cleared.push(AttachRetryCleared::Stalled);
+                }
+                rec.clear_fast_exit_state();
+                rec.clear_stall_state();
             }
         }
         self.mark_changed();
@@ -2065,13 +2030,27 @@ mod tests {
     }
 
     #[test]
-    fn default_config_matches_class_b_backoff_and_stall_constants() {
-        let cfg = AfAttachConfig::default();
-        assert_eq!(cfg.fast_exit_threshold_ms, 10_000);
-        assert_eq!(cfg.max_fast_exits, 3);
-        assert_eq!(cfg.backoff_ms, 300_000);
-        assert_eq!(cfg.max_stall_turns, 5);
-        assert_eq!(cfg.class_b_off_override, None);
+    fn default_limits_match_class_b_backoff_and_stall_constants() {
+        use crate::features::af_cli::attach_plan::{
+            DEFAULT_BACKOFF_MS, DEFAULT_FAST_EXIT_THRESHOLD_MS, DEFAULT_MAX_FAST_EXITS,
+            DEFAULT_MAX_STALL_TURNS,
+        };
+        let empty_home = std::env::temp_dir().join(format!("af-attach-limits-{}", new_uuid()));
+        let limits = AttachLimits::from_host_settings(&empty_home);
+        assert_eq!(
+            limits,
+            AttachLimits {
+                fast_exit_threshold_ms: DEFAULT_FAST_EXIT_THRESHOLD_MS,
+                max_fast_exits: DEFAULT_MAX_FAST_EXITS,
+                backoff_ms: DEFAULT_BACKOFF_MS,
+                max_stall_turns: DEFAULT_MAX_STALL_TURNS,
+            }
+        );
+        assert_eq!(limits.fast_exit_threshold_ms, 10_000);
+        assert_eq!(limits.max_fast_exits, 3);
+        assert_eq!(limits.backoff_ms, 300_000);
+        assert_eq!(limits.max_stall_turns, 5);
+        assert_eq!(AfAttachConfig::default().class_b_off_override, None);
     }
 
     #[test]

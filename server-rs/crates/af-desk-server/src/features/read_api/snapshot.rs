@@ -39,8 +39,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 let archived_counts = db.archived_session_counts()?;
                 let mut inbox = db.list_inbox(Some("open"), None, 500)?;
                 let af_inbox_version = af_view.as_deref().map(|view| {
-                    inbox.extend(view.computed_inbox(None));
-                    view.next_inbox_version()
+                    let (computed, version) = view.versioned_inbox();
+                    inbox.extend(computed);
+                    version
                 });
                 let accounts = db.list_provider_accounts().unwrap_or_default();
                 let automations_enabled = settings
@@ -206,8 +207,8 @@ mod tests {
             Vec::new()
         }
 
-        fn next_inbox_version(&self) -> Value {
-            json!({ "serverId": "s", "revision": 1 })
+        fn versioned_inbox(&self) -> (Vec<InboxItemRecord>, Value) {
+            (Vec::new(), json!({ "serverId": "s", "revision": 1 }))
         }
     }
 

@@ -14,6 +14,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 use tokio::process::Command;
 
+use crate::auth::try_decode_uri_component;
 use crate::chat_attachments::{
     AttachmentError, SavedChatAttachment, ingest_chat_attachments,
     register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
@@ -886,28 +887,31 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
-        if let Some(iid) = rest
+        if let Some(raw_iid) = rest
             .strip_suffix("/resolve")
             .or_else(|| rest.strip_suffix("/retry"))
             && *method == Method::POST
-            && is_af_inbox_id(iid)
         {
-            return Some(json_error_opts(
-                StatusCode::CONFLICT,
-                AF_INBOX_READ_ONLY_CODE,
-                &af_inbox_read_only_message(iid),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
+            let iid = try_decode_uri_component(raw_iid);
+            if is_af_inbox_id(&iid) {
+                return Some(json_error_opts(
+                    StatusCode::CONFLICT,
+                    AF_INBOX_READ_ONLY_CODE,
+                    &af_inbox_read_only_message(&iid),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
         }
-        if let Some(iid) = rest.strip_suffix("/resolve")
+        if let Some(raw_iid) = rest.strip_suffix("/resolve")
             && *method == Method::POST
         {
+            let iid = try_decode_uri_component(raw_iid);
             let body = match ctx.parse_json_or_empty() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let id = iid.to_string();
+            let id = iid;
             let res = run_db(ctx.db, move |db| {
                 let ids = vec![id.clone()];
                 let count = db.mutate_inbox_items(&ids, "resolved", Some(&body))?;
@@ -925,10 +929,10 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
-        if let Some(iid) = rest.strip_suffix("/retry")
+        if let Some(raw_iid) = rest.strip_suffix("/retry")
             && *method == Method::POST
         {
-            let id = iid.to_string();
+            let id = try_decode_uri_component(raw_iid);
             let res = run_db(ctx.db, move |db| db.retry_inbox_item(&id)).await;
             return Some(match res {
                 Ok(item) => json_response_opts(StatusCode::OK, &item, ctx.csp_host, ctx.skip_csp),

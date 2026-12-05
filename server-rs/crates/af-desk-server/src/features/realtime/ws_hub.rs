@@ -361,7 +361,16 @@ async fn run_main_ws(
                             break;
                         }
                     }
-                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Lagged(_)) => {
+                        let resync = json!({
+                            "type": "resync",
+                            "reason": "too_far_behind",
+                            "seq": cursor_seq.max(0),
+                        });
+                        if ws.send(Message::Text(resync.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
                     Err(RecvError::Closed) => break,
                 }
             }

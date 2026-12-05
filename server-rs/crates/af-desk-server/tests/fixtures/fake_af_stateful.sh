@@ -205,6 +205,7 @@ case "$cmd" in
       esac
     done
     if [ "$all" -eq 1 ]; then
+      [ -f "$st/status_delay" ] && sleep "$(cat "$st/status_delay")"
       runs=$(all_runs)
       printf '{"schema":"af-board/1","projects":[{"id":"fake","path":"%s","board":{"runs":[%s],"cards":[%s]}}],"global":{}}\n' \
         "$st" "$(join_json run_json "$runs")" "$(join_json card_json "$runs")"
