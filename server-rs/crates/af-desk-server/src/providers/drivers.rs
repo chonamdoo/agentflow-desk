@@ -18,7 +18,8 @@ use crate::providers::claude::{
     matches_claude_session_not_found_signature, parse_claude_output,
 };
 use crate::providers::codex::{
-    CODEX_SESSION_NOT_FOUND_SIGNATURES, codex_object_has_assistant_message, ingest_codex_value,
+    CODEX_SESSION_NOT_FOUND_SIGNATURES, codex_assistant_message_text,
+    codex_object_has_assistant_message, ingest_codex_value,
     matches_codex_session_not_found_signature, parse_codex_output,
 };
 use crate::providers::{
@@ -46,6 +47,9 @@ pub(crate) trait JsonStreamIngestor: Send {
     fn observe_evidence_record(&mut self, _evidence: &mut TurnExecutionEvidence, _val: &Value) {}
     fn ingest_value(&mut self, val: &Value, snapshot: &mut CliUsageSnapshot);
     fn captures_claude_terminal(&self) -> bool {
+        false
+    }
+    fn captures_codex_terminal(&self) -> bool {
         false
     }
 }
@@ -91,6 +95,10 @@ impl JsonStreamIngestor for OfficialStreamIngestor {
 
     fn captures_claude_terminal(&self) -> bool {
         matches!(self.dialect, StreamDialect::ClaudeStreamJson)
+    }
+
+    fn captures_codex_terminal(&self) -> bool {
+        matches!(self.dialect, StreamDialect::CodexJsonl)
     }
 }
 
@@ -239,6 +247,7 @@ pub(crate) struct OneShotProcessOutput {
     pub(crate) stderr_bytes: Vec<u8>,
     pub(crate) usage: Option<CliUsageSnapshot>,
     pub(crate) claude_terminal: Option<Value>,
+    pub(crate) codex_terminal: Option<Value>,
     pub(crate) streamed_files: Option<bool>,
 }
 
@@ -353,6 +362,7 @@ where
         stderr: stderr_bytes,
         usage,
         claude_terminal,
+        codex_terminal,
     } = match collected {
         Ok(Ok(output)) => {
             pgid_guard.disarm();
@@ -416,6 +426,7 @@ where
         stderr_bytes,
         usage,
         claude_terminal,
+        codex_terminal,
         streamed_files,
     })
 }
@@ -470,6 +481,7 @@ where
         stderr_bytes,
         usage: streamed_usage,
         claude_terminal,
+        codex_terminal,
         streamed_files,
     } = execute_managed_one_shot_with_evidence(
         cli,
@@ -534,8 +546,15 @@ where
         }
         StreamDialect::CodexJsonl => {
             if status.success() && !is_cli_error_output_for_dialect(dialect, &stdout) {
-                let parsed =
+                let mut parsed =
                     parse_captured_output_for_dialect(dialect, &stdout, truncated, streamed_files);
+                if truncated
+                    && let Some(text) = codex_terminal
+                        .as_ref()
+                        .and_then(codex_assistant_message_text)
+                {
+                    parsed.text = text;
+                }
                 let machine_fallback =
                     parsed.text == stdout.trim() && !parse_json_objects_rev(&stdout).is_empty();
                 return Ok(ProviderCliOutput {
@@ -1378,6 +1397,7 @@ pub(crate) struct StreamingUsageTracker {
     record: Vec<u8>,
     nesting: JsonNestingScanner,
     pub(crate) claude_terminal: Option<Value>,
+    pub(crate) codex_terminal: Option<Value>,
     sink: Option<UsageSnapshotSink>,
     pub(crate) file_sink: Option<FileEvidenceSink>,
     pub(crate) activity_sink: Option<ActivityLabelSink>,
@@ -1402,6 +1422,7 @@ impl StreamingUsageTracker {
             record: Vec::new(),
             nesting: JsonNestingScanner::default(),
             claude_terminal: None,
+            codex_terminal: None,
             sink,
             file_sink: None,
             activity_sink: None,
@@ -1538,6 +1559,9 @@ impl StreamingUsageTracker {
         self.observe_activity_record(&value);
         self.ingest_parsed_json(&value);
         self.sync_evidence_usage();
+        if self.ingestor.captures_codex_terminal() && codex_object_has_assistant_message(&value) {
+            self.codex_terminal = Some(value.clone());
+        }
         if self.ingestor.captures_claude_terminal() {
             let terminal = match value {
                 Value::Array(items) => items.into_iter().rev().find(is_claude_terminal_record),
@@ -2179,6 +2203,7 @@ pub(crate) struct CollectedChildOutput {
     pub(crate) stderr: Vec<u8>,
     pub(crate) usage: Option<CliUsageSnapshot>,
     pub(crate) claude_terminal: Option<Value>,
+    pub(crate) codex_terminal: Option<Value>,
 }
 
 async fn wait_cancel_opt(cancel_rx: Option<oneshot::Receiver<()>>) {
@@ -2326,6 +2351,7 @@ where
 
     tracker.flush_remaining();
     let claude_terminal = tracker.claude_terminal.take();
+    let codex_terminal = tracker.codex_terminal.take();
     let usage = tracker.finish();
     let (stdout_kept, stdout_truncated) = stdout_retainer.finish();
     let stdout_text =
@@ -2340,6 +2366,7 @@ where
         stderr: stderr_bytes,
         usage,
         claude_terminal,
+        codex_terminal,
     })
 }
 

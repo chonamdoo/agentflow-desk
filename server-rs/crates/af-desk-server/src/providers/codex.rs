@@ -289,7 +289,8 @@ impl TurnLauncher for CodexAdapter {
             None
         };
 
-        let enable_web_search = request.permission.policy() != TurnPermissionPolicy::UnattendedReject
+        let enable_web_search = request.permission.policy()
+            != TurnPermissionPolicy::UnattendedReject
             && (request.permission.profile() == ToolProfile::ReadOnlyExplorer
                 || request.permission.policy() == TurnPermissionPolicy::BotWorkspaceWrite
                 || crate::chat_attachments::prompt_contains_http_url(request.prompt));
@@ -394,11 +395,8 @@ impl TurnLauncher for CodexAdapter {
                 }
             }
         }
-        let effective_prompt = append_attachments_prompt_block(
-            request.prompt,
-            handoff_context,
-            request.attachments,
-        );
+        let effective_prompt =
+            append_attachments_prompt_block(request.prompt, handoff_context, request.attachments);
         args.push(frame_prompt(
             &effective_prompt,
             prefixed_role_prompt,
@@ -655,22 +653,26 @@ pub(crate) fn parse_codex_output(
 }
 
 pub(crate) fn codex_object_has_assistant_message(val: &Value) -> bool {
+    codex_assistant_message_text(val).is_some()
+}
+
+pub(crate) fn codex_assistant_message_text(val: &Value) -> Option<String> {
     if val.get("type").and_then(Value::as_str) == Some("item.completed")
         && let Some(item) = val.get("item")
         && matches!(
             item.get("type").and_then(Value::as_str),
             Some("agent_message" | "assistant_message")
         )
-        && extract_codex_item_text(item).is_some()
+        && let Some(text) = extract_codex_item_text(item)
     {
-        return true;
+        return Some(text);
     }
-    non_empty_trimmed(val.get("last_agent_message")).is_some()
-        || val
-            .get("msg")
-            .and_then(|m| non_empty_trimmed(m.get("last_agent_message")))
-            .is_some()
-        || non_empty_trimmed(val.get("result")).is_some()
+    non_empty_trimmed(val.get("last_agent_message"))
+        .or_else(|| {
+            val.get("msg")
+                .and_then(|m| non_empty_trimmed(m.get("last_agent_message")))
+        })
+        .or_else(|| non_empty_trimmed(val.get("result")))
 }
 
 fn apply_codex_usage_object(usage: &Value, snapshot: &mut CliUsageSnapshot) {
