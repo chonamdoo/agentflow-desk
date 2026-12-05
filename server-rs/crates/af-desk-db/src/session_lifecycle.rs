@@ -92,7 +92,9 @@ fn resolve_project_issue_url(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| is_valid_github_segment(s))?;
-    Some(format!("https://github.com/{owner}/{repo}/issues/{issue_number}"))
+    Some(format!(
+        "https://github.com/{owner}/{repo}/issues/{issue_number}"
+    ))
 }
 
 fn build_issue_payload(
@@ -947,7 +949,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn migrations_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+        crate::test_support::migrations_dir()
     }
 
     #[test]

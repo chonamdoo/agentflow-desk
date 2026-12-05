@@ -1,0 +1,6 @@
+{
+  "decision": "accept",
+  "tier": "human_required",
+  "eligibility": "human_only",
+  "eligibility_reason": "tier_human_required"
+}

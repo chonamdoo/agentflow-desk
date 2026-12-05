@@ -10,7 +10,7 @@ use af_desk_db::{DbError, DeskDb};
 use serde_json::json;
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 #[test]
@@ -313,9 +313,17 @@ fn session_lifecycle_statuses_default_and_transition_without_false_waiting() {
     assert!(interrupt_res["itemId"].is_null());
     assert_eq!(db.get_session(&created.id).expect("get").status, "idle");
     let turns_after_int = db.list_turns(&created.id).expect("turns");
-    assert!(turns_after_int.iter().all(|t| t.status == "interrupted" && t.completed_at.is_some()));
+    assert!(
+        turns_after_int
+            .iter()
+            .all(|t| t.status == "interrupted" && t.completed_at.is_some())
+    );
     let items_after_int = db.list_items(&created.id).expect("items");
-    assert!(items_after_int.iter().all(|it| it.item["kind"] == "user_message"));
+    assert!(
+        items_after_int
+            .iter()
+            .all(|it| it.item["kind"] == "user_message")
+    );
 
     let stop_res = db
         .append_session_turn_message(&created.id, "stop", &json!({}))
@@ -553,9 +561,7 @@ fn repairs_waiting_session_with_historical_interrupted_turn_and_zero_open_inbox(
 
     assert_eq!(db.get_session(&pm.id).expect("pm").status, "idle");
     assert_eq!(
-        db.get_session(&still_starting.id)
-            .expect("starting")
-            .status,
+        db.get_session(&still_starting.id).expect("starting").status,
         "waiting"
     );
 }

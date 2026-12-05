@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::Violation;
 use crate::comments::check_comments_and_doc_attrs;
+use crate::design_values::check_gpui_direct_design_values;
 use crate::diff::{FileDiff, FileStatus, HunkLine};
 use crate::lexer::{Language, LexedFile, lex_source};
 use crate::manifests::check_cargo_toml_diff;
@@ -78,6 +79,7 @@ pub fn check_file_diff(
             check_no_full_auto_or_allow_always(path, &lexed, &added_lines, violations);
             check_no_direct_ledger_write(path, &lexed, &added_lines, violations);
             check_provider_registry(path, &lexed, &added_lines, violations);
+            check_gpui_direct_design_values(path, &lexed, &added_lines, violations);
         }
         Language::TsJs { .. } => {
             check_ts_skipped_tests(path, &lexed, &added_lines, violations);
@@ -2122,7 +2124,7 @@ fn is_android_strings_xml(path: &str) -> bool {
     path.starts_with("mobile/android/") && path.ends_with(".xml") && path.contains("/res/values")
 }
 
-fn is_test_path(path: &str) -> bool {
+pub(crate) fn is_test_path(path: &str) -> bool {
     let segments: Vec<&str> = path.split('/').collect();
     if segments.len() > 1 {
         let dir_segments = &segments[..segments.len() - 1];

@@ -30,10 +30,7 @@ export const serverOrigin: string = import.meta.env.VITE_CODEDEN_SERVER ?? windo
 export function createClient(): CodeDenClient {
   if (isMockMode) return createMockClient({ ambient: true });
   return createHttpClient(serverOrigin, {
-    onUnauthorized: (code) =>
-      useConnectionStore
-        .getState()
-        .setAuth(code === "sign_in_required" ? "signin" : "unauthorized"),
+    onUnauthorized: () => useConnectionStore.getState().setAuth("unauthorized"),
   });
 }
 

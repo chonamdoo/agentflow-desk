@@ -75,7 +75,13 @@ fn validate_room_members_tx(tx: &Connection, members: &[String]) -> Result<(), D
             )
             .optional()?;
         if let Some((slug, kind, role, state, origin_template_id)) = row
-            && !is_room_eligible_bot_fields(&slug, &kind, &role, &state, origin_template_id.as_deref())
+            && !is_room_eligible_bot_fields(
+                &slug,
+                &kind,
+                &role,
+                &state,
+                origin_template_id.as_deref(),
+            )
         {
             let reason = if matches!(state.trim(), "archived" | "estopped") {
                 format!("Bot {bot_id} ({slug}) cannot join a group room while {state}")
@@ -3683,13 +3689,10 @@ impl DeskDb {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     fn test_db() -> DeskDb {
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = crate::test_support::migrations_dir();
         DeskDb::open_in_memory(Some(&migrations)).expect("open in-memory db")
     }
 

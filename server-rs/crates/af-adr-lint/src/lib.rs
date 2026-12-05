@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod comments;
+pub mod design_values;
 pub mod diff;
 pub mod lexer;
 pub mod manifests;

@@ -15,13 +15,13 @@ use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, build_af_op_argv, desk_host_id, invoke_af_with_options,
     resolve_af_executable_with_default_xdg, with_desk_host,
 };
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::run_db;
-use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 
 const DEFAULT_DELEGATION_POLL_MS: u64 = 2_000;
 const MIN_DELEGATION_POLL_MS: u64 = 20;
@@ -245,7 +245,8 @@ pub fn parse_af_start_output(stdout: &str) -> Option<AfDelegationStartMetadata> 
     let mut worktree: Option<String> = None;
 
     let mut inspect_obj = |val: &Value| {
-        if let Some(run) = non_empty_json_str(val, &["run", "run_id", "runId", "af_run_id", "afRunId"])
+        if let Some(run) =
+            non_empty_json_str(val, &["run", "run_id", "runId", "af_run_id", "afRunId"])
         {
             af_run_id = Some(run.to_string());
         }
@@ -334,8 +335,8 @@ pub fn parse_af_status_board_for_run(
             let worktree =
                 non_empty_json_str(run_obj, &["worktree", "worktreePath", "worktree_path"])
                     .map(ToString::to_string);
-            let reason = non_empty_json_str(run_obj, &["reason", "cause", "error"])
-                .map(ToString::to_string);
+            let reason =
+                non_empty_json_str(run_obj, &["reason", "cause", "error"]).map(ToString::to_string);
             let summary_sha = run_obj
                 .pointer("/summary/sha")
                 .and_then(Value::as_str)
@@ -345,10 +346,8 @@ pub fn parse_af_status_board_for_run(
                 .or_else(|| {
                     extract_optional_sha(run_obj, &["summarySha", "summary_sha", "head_sha", "sha"])
                 });
-            let run_done_sha = extract_optional_sha(
-                run_obj,
-                &["run_done_event_sha256", "runDoneEventSha256"],
-            );
+            let run_done_sha =
+                extract_optional_sha(run_obj, &["run_done_event_sha256", "runDoneEventSha256"]);
 
             if desired == "done" {
                 return Some(PolledAfRunStatus::Done {
@@ -416,7 +415,12 @@ pub fn parse_af_status_board_for_run(
 
 fn parse_af_summary_enrichment(
     stdout: &str,
-) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) else {
         return (None, None, None, None);
     };
@@ -492,13 +496,9 @@ pub fn format_korean_delegation_completion_summary(
             None,
             reason.as_deref(),
         ),
-        PolledAfRunStatus::Running | PolledAfRunStatus::NeedsYou => (
-            "코딩 위임 상태가 갱신되었습니다.",
-            None,
-            None,
-            None,
-            None,
-        ),
+        PolledAfRunStatus::Running | PolledAfRunStatus::NeedsYou => {
+            ("코딩 위임 상태가 갱신되었습니다.", None, None, None, None)
+        }
     };
 
     let mut lines = vec![
@@ -627,7 +627,11 @@ pub async fn start_af_delegation(
         desk_host_id(data_dir).await,
     );
     if let Some(map) = start_body.as_object_mut() {
-        if let Some(provider_raw) = params.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        if let Some(provider_raw) = params
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
             match SupportedProvider::from_id(provider_raw) {
                 Ok(p) if p.descriptor().capabilities.af_coding_delegation => {
@@ -776,8 +780,7 @@ pub async fn start_af_delegation(
         }
         Ok(out) if out.code != Some(0) => {
             let detail = extract_af_refusal_detail(&out.stdout, &out.stderr);
-            let reason =
-                format!("af 코딩 위임이 거절되어 코딩 세션 프리필로 전환합니다: {detail}");
+            let reason = format!("af 코딩 위임이 거절되어 코딩 세션 프리필로 전환합니다: {detail}");
             let upd = fail_pending("af_start_declined", detail);
             let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
             sync_db_events_and_notify(db, realtime).await;
@@ -1136,10 +1139,7 @@ pub fn resume_active_af_delegations_on_boot(
     resumed
 }
 
-async fn sleep_or_shutdown(
-    dur: Duration,
-    shutdown_rx: &mut Option<watch::Receiver<bool>>,
-) -> bool {
+async fn sleep_or_shutdown(dur: Duration, shutdown_rx: &mut Option<watch::Receiver<bool>>) -> bool {
     let Some(rx) = shutdown_rx.as_mut() else {
         tokio::time::sleep(dur).await;
         return false;
@@ -1189,11 +1189,7 @@ pub async fn poll_af_delegation_until_terminal(
         .min(Duration::from_millis(MAX_DELEGATION_POLL_MS));
 
     loop {
-        if ctx
-            .shutdown_rx
-            .as_ref()
-            .is_some_and(|rx| *rx.borrow())
-        {
+        if ctx.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
             return;
         }
         let del_id = ctx.delegation_id.clone();
@@ -1316,8 +1312,7 @@ pub async fn poll_af_delegation_until_terminal(
                                 && !sum_out.timed_out
                                 && sum_out.code == Some(0)
                             {
-                                let (sb, sw, ss, sd) =
-                                    parse_af_summary_enrichment(&sum_out.stdout);
+                                let (sb, sw, ss, sd) = parse_af_summary_enrichment(&sum_out.stdout);
                                 if branch.is_none() {
                                     branch = sb;
                                 }
@@ -1563,13 +1558,12 @@ async fn finalize_delegation(
         return;
     }
 
-    let summary_text = redact_sensitive_text_untruncated(
-        &format_korean_delegation_completion_summary(
+    let summary_text =
+        redact_sensitive_text_untruncated(&format_korean_delegation_completion_summary(
             &ctx.af_run_id,
             &ctx.project_name,
             terminal_status,
-        ),
-    );
+        ));
     match &ctx.origin {
         DelegationOrigin::Room { room_id, .. } => {
             let rid = room_id.clone();

@@ -1,0 +1,6 @@
+{
+  "decision": "accept",
+  "current_head_sha": "pr162-commit-5",
+  "eligibility": "human_only",
+  "eligibility_reason": "stale_eligibility"
+}

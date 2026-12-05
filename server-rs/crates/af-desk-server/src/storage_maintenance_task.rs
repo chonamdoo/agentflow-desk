@@ -11,8 +11,8 @@ use chrono::{Duration as ChronoDuration, Utc};
 use tokio::sync::watch;
 
 use crate::disk_guard::{DiskGuard, StorageGate};
+use crate::event_hub::Batch4State;
 use crate::routes_batch1::run_db;
-use crate::routes_batch4::Batch4State;
 
 const STORAGE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -67,7 +67,12 @@ pub async fn run_storage_maintenance_tick(
     let cutoff_iso = (Utc::now() - ChronoDuration::days(EVENTS_MIN_RETAIN_DAYS)).to_rfc3339();
     let consumers: Vec<&'static str> = required_consumers.to_vec();
     if let Ok(pruned) = run_db(db, move |d| {
-        d.prune_events_batch(&cutoff_iso, broadcast_seq, &consumers, MAINTENANCE_BATCH_ROWS)
+        d.prune_events_batch(
+            &cutoff_iso,
+            broadcast_seq,
+            &consumers,
+            MAINTENANCE_BATCH_ROWS,
+        )
     })
     .await
     {

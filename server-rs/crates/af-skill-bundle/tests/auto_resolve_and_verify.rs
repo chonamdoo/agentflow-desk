@@ -53,7 +53,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 81);
+    assert_eq!(releases.len(), 83);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
@@ -1036,9 +1036,8 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
             .any(|r| r == "mandatory:coding")
     );
 
-    let review_empty =
-        resolve_auto_skills(&empty_ws.root, AutoSkillTaskKind::CodeReview, None, 1)
-            .expect("resolve review empty");
+    let review_empty = resolve_auto_skills(&empty_ws.root, AutoSkillTaskKind::CodeReview, None, 1)
+        .expect("resolve review empty");
     assert_eq!(review_empty.skills.len(), 1);
     assert_eq!(
         review_empty.skills[0].id,
@@ -1100,17 +1099,15 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
         coding_capped.skills[0].id,
         MANDATORY_CODING_PRINCIPLES_SKILL_ID
     );
-    let review_capped =
-        resolve_auto_skills(&multi_ws.root, AutoSkillTaskKind::CodeReview, None, 1)
-            .expect("resolve review capped");
+    let review_capped = resolve_auto_skills(&multi_ws.root, AutoSkillTaskKind::CodeReview, None, 1)
+        .expect("resolve review capped");
     assert_eq!(
         review_capped.skills[0].id,
         MANDATORY_CODING_PRINCIPLES_SKILL_ID
     );
 
-    let general_plain =
-        resolve_auto_skills(&multi_ws.root, AutoSkillTaskKind::General, None, 6)
-            .expect("resolve general plain");
+    let general_plain = resolve_auto_skills(&multi_ws.root, AutoSkillTaskKind::General, None, 6)
+        .expect("resolve general plain");
     assert!(
         !general_plain
             .skills
@@ -1134,14 +1131,9 @@ fn coding_and_review_principles_is_mandatory_for_coding_and_review_but_excluded_
         "General turns must not auto-resolve coding-and-review-principles even on matching query hints"
     );
 
-    let tiny_budget_coding = resolve_auto_skills_with_budget(
-        &multi_ws.root,
-        AutoSkillTaskKind::Coding,
-        None,
-        6,
-        1_024,
-    )
-    .expect("resolve coding with small byte budget");
+    let tiny_budget_coding =
+        resolve_auto_skills_with_budget(&multi_ws.root, AutoSkillTaskKind::Coding, None, 6, 1_024)
+            .expect("resolve coding with small byte budget");
     assert_eq!(tiny_budget_coding.skills.len(), 1);
     assert_eq!(
         tiny_budget_coding.skills[0].id,
@@ -1179,10 +1171,16 @@ fn resolves_multi_platform_ui_design_on_ui_queries_and_pin_without_backend_pollu
             .any(|(path, _)| *path == "references/platform-token-mapping.md"),
         "platform-token-mapping.md reference must be bundled"
     );
-    let expected_pin = format!("multi-platform-ui-design@sha256:{}", expected.release.tree.sha256);
+    let expected_pin = format!(
+        "multi-platform-ui-design@sha256:{}",
+        expected.release.tree.sha256
+    );
 
     let rust_ws = TempWorkspace::new("ui-design-rust");
-    rust_ws.write("Cargo.toml", "[package]\nname = \"desk-ui\"\nversion = \"0.1.0\"\n");
+    rust_ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"desk-ui\"\nversion = \"0.1.0\"\n",
+    );
 
     for query in [
         "UI 디자인 시스템과 4플랫폼 프리뷰 설계",
@@ -1214,15 +1212,27 @@ fn resolves_multi_platform_ui_design_on_ui_queries_and_pin_without_backend_pollu
     }
 
     let backend_ws = TempWorkspace::new("non-ui-backend");
-    backend_ws.write("Cargo.toml", "[package]\nname = \"api\"\nversion = \"0.1.0\"\n");
+    backend_ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"api\"\nversion = \"0.1.0\"\n",
+    );
     backend_ws.write("pyproject.toml", "[project]\nname = \"db-worker\"\n");
 
     for (task_kind, query) in [
         (AutoSkillTaskKind::Coding, None),
         (AutoSkillTaskKind::CodeReview, None),
-        (AutoSkillTaskKind::Coding, Some("postgresql migration index sql query")),
-        (AutoSkillTaskKind::General, Some("postgresql migration index sql backend")),
-        (AutoSkillTaskKind::General, Some("auth token expiry jwt refresh backend")),
+        (
+            AutoSkillTaskKind::Coding,
+            Some("postgresql migration index sql query"),
+        ),
+        (
+            AutoSkillTaskKind::General,
+            Some("postgresql migration index sql backend"),
+        ),
+        (
+            AutoSkillTaskKind::General,
+            Some("auth token expiry jwt refresh backend"),
+        ),
         (AutoSkillTaskKind::General, Some("database schema design")),
         (AutoSkillTaskKind::Coding, Some("database schema design")),
         (AutoSkillTaskKind::General, Some("docker compose postgres")),
@@ -1233,13 +1243,9 @@ fn resolves_multi_platform_ui_design_on_ui_queries_and_pin_without_backend_pollu
         (AutoSkillTaskKind::General, Some("API 디자인")),
         (AutoSkillTaskKind::General, Some("DB 스키마 디자인")),
     ] {
-        let resolved = resolve_auto_skills(
-            &backend_ws.root,
-            task_kind,
-            query,
-            DEFAULT_MAX_AUTO_SKILLS,
-        )
-        .expect("resolve backend");
+        let resolved =
+            resolve_auto_skills(&backend_ws.root, task_kind, query, DEFAULT_MAX_AUTO_SKILLS)
+                .expect("resolve backend");
         assert!(
             !resolved
                 .skills
@@ -1253,7 +1259,7 @@ fn resolves_multi_platform_ui_design_on_ui_queries_and_pin_without_backend_pollu
 
 #[test]
 fn database_design_resolves_for_rdb_nosql_concurrency_and_migration_queries_without_ui_cross_trigger()
-{
+ {
     let releases = reviewed_releases().expect("reviewed releases");
     let embedded = releases
         .iter()
@@ -1305,7 +1311,10 @@ fn database_design_resolves_for_rdb_nosql_concurrency_and_migration_queries_with
     for (task_kind, query) in [
         (AutoSkillTaskKind::Coding, None),
         (AutoSkillTaskKind::General, Some("UI design system tokens")),
-        (AutoSkillTaskKind::General, Some("React button component layout")),
+        (
+            AutoSkillTaskKind::General,
+            Some("React button component layout"),
+        ),
         (AutoSkillTaskKind::General, Some("API design REST endpoint")),
         (AutoSkillTaskKind::General, Some("화면 디자인 시안")),
         (AutoSkillTaskKind::General, Some("Explain React hooks")),
@@ -1321,13 +1330,8 @@ fn database_design_resolves_for_rdb_nosql_concurrency_and_migration_queries_with
         (AutoSkillTaskKind::General, Some("JSON schema")),
         (AutoSkillTaskKind::General, Some("GraphQL 스키마")),
     ] {
-        let resolved = resolve_auto_skills(
-            &ui_ws.root,
-            task_kind,
-            query,
-            DEFAULT_MAX_AUTO_SKILLS,
-        )
-        .expect("resolve non-db");
+        let resolved = resolve_auto_skills(&ui_ws.root, task_kind, query, DEFAULT_MAX_AUTO_SKILLS)
+            .expect("resolve non-db");
         assert!(
             !resolved.skills.iter().any(|s| s.id == "database-design"),
             "Non-DB task ({task_kind:?}, {query:?}) must not be polluted by database-design: {:?}",
@@ -1351,7 +1355,11 @@ fn database_design_resolves_for_rdb_nosql_concurrency_and_migration_queries_with
         assert!(
             react_idx < plan_idx,
             "non-query-primary niche skill plan-reviewer must not outrank stack guides: {:?}",
-            pr_plan.skills.iter().map(|s| (&s.id, s.score)).collect::<Vec<_>>()
+            pr_plan
+                .skills
+                .iter()
+                .map(|s| (&s.id, s.score))
+                .collect::<Vec<_>>()
         );
     }
 }

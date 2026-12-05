@@ -270,6 +270,21 @@ pub async fn handle(
         && !op.is_empty()
         && !op.contains('/')
     {
+        if op == "gc" {
+            return Some(json_response_opts(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &json!({
+                    "error": {
+                        "code": "capability_unavailable",
+                        "message": "af gc --run is not available in the installed af core",
+                        "capability": "af.gc_run",
+                        "reason": "missing_dependency",
+                    }
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),
@@ -327,7 +342,8 @@ pub async fn handle(
         } else {
             AfCallKind::Write
         };
-        let human = body.get("human").and_then(Value::as_bool).unwrap_or(false);
+        let human = matches!(op, "abort" | "abort-run" | "claim" | "close")
+            || body.get("human").and_then(Value::as_bool).unwrap_or(false);
         let force_cleanup = body.get("forceCleanup").and_then(Value::as_bool);
         let publish_cred = ctx_publish_credential(ctx);
         let mut res = invoke_af_with_options(AfInvokeOptions {
@@ -626,6 +642,128 @@ fn parse_project_add_registration(stdout: &str) -> Option<Value> {
     Some(val)
 }
 
+type AfOpArgvError = (&'static str, String);
+
+fn pinned_body_str<'a>(
+    body: &'a Value,
+    key: &str,
+    valid: fn(&str) -> bool,
+) -> Result<Option<&'a str>, AfOpArgvError> {
+    match body.get(key).and_then(Value::as_str) {
+        Some(raw) if !raw.trim().is_empty() => {
+            if valid(raw) {
+                Ok(Some(raw))
+            } else {
+                Err(("invalid_request", format!("Invalid {key}")))
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn is_canonical_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+fn is_uuidv7(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_digit() || (b'a'..=b'f').contains(b),
+        })
+        && bytes[14] == b'7'
+        && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+}
+
+fn is_origin_id(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn pinned_request_id(body: &Value) -> Result<Option<String>, AfOpArgvError> {
+    let snake =
+        pinned_body_str(body, "request_id", is_canonical_uuid)?.map(str::to_ascii_lowercase);
+    let camel = pinned_body_str(body, "requestId", is_canonical_uuid)?.map(str::to_ascii_lowercase);
+    match (snake, camel) {
+        (Some(a), Some(b)) if a != b => Err((
+            "abort_target_ambiguous",
+            "request_id and requestId differ".to_string(),
+        )),
+        (a, b) => Ok(a.or(b)),
+    }
+}
+
+fn pinned_target_argv(op: &str, body: &Value) -> AfOpArgvResult {
+    if non_empty_body_str(body, &["project"]).is_none() {
+        return Err(("invalid_request", "Project is required".to_string()));
+    }
+    let run = pinned_body_str(body, "run", is_uuidv7)?;
+    let card = pinned_body_str(body, "card", is_origin_id)?;
+    let argv: Vec<String> = match op {
+        "abort" => {
+            let request = pinned_request_id(body)?;
+            let target = match (request, card, run) {
+                (Some(id), None, None) => ["--request".to_string(), id],
+                (None, Some(card), None) => ["--origin".to_string(), format!("card:{card}")],
+                (None, None, _) => {
+                    return Err((
+                        "abort_target_required",
+                        "Abort requires request_id or card; use abort-run for a run".to_string(),
+                    ));
+                }
+                _ => {
+                    return Err((
+                        "abort_target_ambiguous",
+                        "Abort accepts only one of request_id, card or run".to_string(),
+                    ));
+                }
+            };
+            let mut out = vec!["abort".to_string()];
+            out.extend(target);
+            out
+        }
+        "abort-run" => {
+            let Some(run) = run else {
+                return Err((
+                    "abort_target_required",
+                    "Abort-run requires run".to_string(),
+                ));
+            };
+            vec!["abort".to_string(), "--run".to_string(), run.to_string()]
+        }
+        "claim" => {
+            let Some(card) = card else {
+                return Err(("invalid_request", "Card is required".to_string()));
+            };
+            vec![
+                "host".to_string(),
+                "claim".to_string(),
+                "--origin".to_string(),
+                format!("card:{card}"),
+            ]
+        }
+        "close" => {
+            let Some(run) = run else {
+                return Err(("invalid_request", "Run is required".to_string()));
+            };
+            vec![
+                "reconcile".to_string(),
+                "--run".to_string(),
+                run.to_string(),
+                "--end-workers".to_string(),
+            ]
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((argv, true)))
+}
+
 pub(crate) type AfOpArgvResult = Result<Option<(Vec<String>, bool)>, (&'static str, String)>;
 
 pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
@@ -791,8 +929,9 @@ pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
             }
             return Ok(Some((out, needs_project)));
         }
-        "publish" | "abort" | "pause" | "resume" | "unhold" | "approve" | "decide" | "act"
-        | "merge" | "retro" => vec![op.to_string()],
+        "abort" | "abort-run" | "claim" | "close" => return pinned_target_argv(op, body),
+        "publish" | "pause" | "resume" | "unhold" | "approve" | "decide" | "act" | "merge"
+        | "retro" => vec![op.to_string()],
         _ => return Ok(None),
     };
     if let Some(run) = body.get("run").and_then(Value::as_str) {
@@ -1886,5 +2025,176 @@ mod tests {
         .expect("codex argv")
         .expect("some argv");
         assert!(codex_argv.windows(2).any(|w| w == ["--provider", "codex"]));
+    }
+
+    const RUN: &str = "019a1b2c-3d4e-7f80-9123-456789abcdef";
+    const REQ: &str = "5b3c1d2e-8f9a-4b0c-9d1e-2f3a4b5c6d7e";
+
+    #[test]
+    fn build_af_op_argv_abort_family_matches_m1_translation_table() {
+        let cases = [
+            (
+                "abort-run",
+                json!({"project": "p1", "run": RUN}),
+                vec!["abort", "--run", RUN],
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "request_id": REQ}),
+                vec!["abort", "--request", REQ],
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "requestId": REQ.to_ascii_uppercase(), "reason": "x", "argv": ["--run", RUN]}),
+                vec!["abort", "--request", REQ],
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "request_id": REQ, "requestId": REQ}),
+                vec!["abort", "--request", REQ],
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "card": "c-1_x"}),
+                vec!["abort", "--origin", "card:c-1_x"],
+            ),
+            (
+                "claim",
+                json!({"project": "p1", "card": "c1"}),
+                vec!["host", "claim", "--origin", "card:c1"],
+            ),
+            (
+                "close",
+                json!({"project": "p1", "run": RUN}),
+                vec!["reconcile", "--run", RUN, "--end-workers"],
+            ),
+        ];
+        for (op, body, expected) in cases {
+            let (argv, needs_project) = build_af_op_argv(op, &body)
+                .expect("build argv")
+                .unwrap_or_else(|| panic!("{op} must be a known op"));
+            assert!(needs_project, "{op}");
+            assert_eq!(argv, expected, "{op} {body}");
+        }
+    }
+
+    #[test]
+    fn build_af_op_argv_abort_family_rejects_missing_invalid_or_ambiguous_targets() {
+        let other_req = "6b3c1d2e-8f9a-4b0c-9d1e-2f3a4b5c6d7e";
+        let cases = [
+            ("abort", json!({"project": "p1"}), "abort_target_required"),
+            (
+                "abort",
+                json!({"project": "p1", "card": ""}),
+                "abort_target_required",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "run": RUN}),
+                "abort_target_required",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "request_id": REQ, "card": "c1"}),
+                "abort_target_ambiguous",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "request_id": REQ, "requestId": other_req}),
+                "abort_target_ambiguous",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "card": "c1", "run": RUN}),
+                "abort_target_ambiguous",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "request_id": REQ, "run": RUN}),
+                "abort_target_ambiguous",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "request_id": "q1"}),
+                "invalid_request",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "request_id": "--cause"}),
+                "invalid_request",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "request_id": format!(" {REQ}")}),
+                "invalid_request",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "card": "card:c1"}),
+                "invalid_request",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "card": "c 1"}),
+                "invalid_request",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "card": "c1\u{0}x"}),
+                "invalid_request",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "card": "x".repeat(65)}),
+                "invalid_request",
+            ),
+            ("abort", json!({"request_id": REQ}), "invalid_request"),
+            (
+                "abort-run",
+                json!({"project": "p1"}),
+                "abort_target_required",
+            ),
+            (
+                "abort-run",
+                json!({"project": "  ", "run": RUN}),
+                "invalid_request",
+            ),
+            (
+                "abort-run",
+                json!({"project": "p1", "run": "--end-workers"}),
+                "invalid_request",
+            ),
+            (
+                "abort-run",
+                json!({"project": "p1", "run": REQ}),
+                "invalid_request",
+            ),
+            (
+                "abort-run",
+                json!({"project": "p1", "run": RUN.to_ascii_uppercase()}),
+                "invalid_request",
+            ),
+            (
+                "abort-run",
+                json!({"project": "p1", "run": format!("{RUN}\u{0}")}),
+                "invalid_request",
+            ),
+            ("claim", json!({"project": "p1"}), "invalid_request"),
+            ("claim", json!({"card": "c1"}), "invalid_request"),
+            (
+                "close",
+                json!({"project": "p1", "run": " "}),
+                "invalid_request",
+            ),
+            (
+                "close",
+                json!({"project": "p1", "run": "-x"}),
+                "invalid_request",
+            ),
+        ];
+        for (op, body, code) in cases {
+            let err = build_af_op_argv(op, &body).expect_err("must reject");
+            assert_eq!(err.0, code, "{op} {body}");
+        }
     }
 }

@@ -7,6 +7,7 @@ import type {
 } from "@codeden/contracts";
 import { type QueryClient, useQuery } from "@tanstack/react-query";
 import { useClient } from "./api";
+import { FactoryNotConnectedError } from "./api/factory-api";
 import { ApiRequestError } from "./api/http";
 
 /** Query keys of the factory views (§10.1); all start with `factory`. */
@@ -117,7 +118,10 @@ export function useFactoryStatus(projectId: string, enabled = true) {
     queryKey: factoryKeys.status(projectId),
     queryFn: () => client.factory.status(projectId),
     enabled,
-    refetchInterval: (query) => statusRefreshMs(query.state.data),
+    refetchInterval: (query) =>
+      query.state.error instanceof FactoryNotConnectedError
+        ? false
+        : statusRefreshMs(query.state.data),
   });
 }
 
