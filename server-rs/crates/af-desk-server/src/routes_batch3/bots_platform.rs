@@ -2086,6 +2086,60 @@ async fn handle_room_card_commit(
     }
 }
 
+fn library_sha256_or_null(raw: &Value) -> Value {
+    match raw.as_str() {
+        Some(s)
+            if s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+        {
+            Value::String(s.to_string())
+        }
+        _ => Value::Null,
+    }
+}
+
+fn page_library_entry(page: &Value) -> Value {
+    json!({
+        "id": page["pageId"],
+        "botId": page["botId"],
+        "category": "pages",
+        "subtype": "bot_page",
+        "title": page["title"],
+        "integrity": "DRAFT",
+        "expectedSha256": library_sha256_or_null(&page["compiledSha256"]),
+        "observedSha256": Value::Null,
+        "visibility": page["visibility"],
+        "version": page["currentVersion"],
+        "updatedAt": page["updatedAt"],
+    })
+}
+
+fn playbook_library_entry(playbook: &Value) -> Value {
+    let expected = library_sha256_or_null(&playbook["playbookSha256"]);
+    let approved = playbook["status"] == "owner_approved";
+    let integrity = match (approved, expected.is_null()) {
+        (true, false) => "SEALED",
+        (true, true) => "TAMPERED",
+        (false, _) => "DRAFT",
+    };
+    let mut entry = json!({
+        "id": playbook["playbookId"],
+        "botId": playbook["botId"],
+        "category": "apps",
+        "subtype": "playbook",
+        "title": playbook["name"],
+        "integrity": integrity,
+        "expectedSha256": expected,
+        "observedSha256": Value::Null,
+        "updatedAt": playbook["updatedAt"],
+    });
+    if integrity == "TAMPERED" {
+        entry["tamperReason"] = json!("approved_app_missing_valid_digest");
+    }
+    entry
+}
+
 fn parse_health_summary_days(raw: Option<&str>) -> Result<u32, String> {
     let Some(raw) = raw else {
         return Ok(DEFAULT_HEALTH_WINDOW_DAYS);
@@ -4452,17 +4506,15 @@ async fn handle_bot_subroute(
         let bid = bot_id.clone();
         let res = run_db(ctx.db, move |db| {
             let pages = db.list_bot_pages(&bid)?;
-            let skills = db.list_bot_skills(&bid)?;
             let playbooks = db.list_bot_playbooks(&bid)?;
-            Ok((pages, skills, playbooks))
+            Ok((pages, playbooks))
         })
         .await;
         return Some(match res {
-            Ok((pages, skills, playbooks)) => {
-                let mut entries = Vec::with_capacity(pages.len() + skills.len() + playbooks.len());
-                entries.extend(pages);
-                entries.extend(skills);
-                entries.extend(playbooks);
+            Ok((pages, playbooks)) => {
+                let mut entries = Vec::with_capacity(pages.len() + playbooks.len());
+                entries.extend(pages.iter().map(page_library_entry));
+                entries.extend(playbooks.iter().map(playbook_library_entry));
                 let total = entries.len();
                 json_response_opts(
                     StatusCode::OK,
