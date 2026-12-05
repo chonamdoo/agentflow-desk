@@ -1248,6 +1248,18 @@ async fn ssh_attach_session_cannot_revoke_mobile_devices() {
             refused.text
         );
     }
+    for path in [
+        format!("/api/network/devices/{session_id}"),
+        "/api/network/devices".to_string(),
+    ] {
+        let refused = send_req(attach_port, "DELETE", &path, &attach_headers, None).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            refused.text
+        );
+    }
 
     let alive = send_req(
         srv.port(),

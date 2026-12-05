@@ -911,7 +911,8 @@ pub fn is_ssh_attach_denied_path(method: &Method, path: &str) -> bool {
     {
         return true;
     }
-    *method == Method::PUT && path == "/api/network"
+    (*method == Method::PUT && path == "/api/network")
+        || (*method == Method::DELETE && matches_path_prefix(path, "/api/network/devices"))
 }
 
 fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
