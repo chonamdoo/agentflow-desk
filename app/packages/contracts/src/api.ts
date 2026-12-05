@@ -760,6 +760,23 @@ export const RestoreInboxResponse = z.object({
 });
 export type RestoreInboxResponse = z.infer<typeof RestoreInboxResponse>;
 
+export const AF_INBOX_READ_ONLY_CODE = "af_inbox_read_only";
+
+export const AfAttachRetryRequest = z.object({
+  project: z.string().min(1),
+  card: z.string().min(1),
+});
+export type AfAttachRetryRequest = z.infer<typeof AfAttachRetryRequest>;
+
+export const AfAttachRetryCleared = z.enum(["backoff", "stalled"]);
+export type AfAttachRetryCleared = z.infer<typeof AfAttachRetryCleared>;
+
+export const AfAttachRetryResponse = z.object({
+  ok: z.literal(true),
+  cleared: z.array(AfAttachRetryCleared),
+});
+export type AfAttachRetryResponse = z.infer<typeof AfAttachRetryResponse>;
+
 /** `GET /api/inbox/counts`: the sidebar badge numbers. */
 export const InboxCounts = z.object({
   open: z.int().nonnegative(),
