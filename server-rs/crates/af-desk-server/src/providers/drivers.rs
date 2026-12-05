@@ -49,12 +49,7 @@ pub(crate) trait JsonStreamIngestor: Send {
     fn captures_claude_terminal(&self) -> bool {
         false
     }
-    fn tracks_stream_terminal(&self) -> bool {
-        false
-    }
-    fn stream_terminal_text(&self, _val: &Value) -> Option<String> {
-        None
-    }
+    fn observe_stream_terminal(&self, _val: &Value, _terminal: &mut StreamTerminal) {}
 }
 
 struct OfficialStreamIngestor {
@@ -100,19 +95,77 @@ impl JsonStreamIngestor for OfficialStreamIngestor {
         matches!(self.dialect, StreamDialect::ClaudeStreamJson)
     }
 
-    fn tracks_stream_terminal(&self) -> bool {
-        matches!(self.dialect, StreamDialect::CodexJsonl)
-    }
-
-    fn stream_terminal_text(&self, val: &Value) -> Option<String> {
-        codex_assistant_message_text(val)
+    fn observe_stream_terminal(&self, val: &Value, terminal: &mut StreamTerminal) {
+        if !matches!(self.dialect, StreamDialect::CodexJsonl) {
+            return;
+        }
+        if is_fatal_cli_error_record(val) {
+            terminal.record_fatal_error(val);
+        } else if let Some(text) = codex_assistant_message_text(val) {
+            terminal.record_text(&text);
+            terminal.transient_error = None;
+        } else if json_object_has_error_signal(val) {
+            if !terminal.saw_text {
+                terminal.record_transient_error(val);
+            }
+        } else if val.get("type").and_then(Value::as_str) == Some("turn.completed") {
+            terminal.completed = true;
+        }
     }
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StreamTerminal {
     pub(crate) text: Option<String>,
-    pub(crate) pending_error: Option<String>,
+    pub(crate) fatal_error: Option<String>,
+    pub(crate) transient_error: Option<String>,
+    pub(crate) saw_text: bool,
+    pub(crate) completed: bool,
+}
+
+impl StreamTerminal {
+    pub(crate) fn record_text(&mut self, text: &str) {
+        self.text = Some(cap_stream_terminal_text(text, MAX_CLI_STDOUT_BYTES));
+        self.saw_text = true;
+        self.completed = false;
+    }
+
+    pub(crate) fn record_fatal_error(&mut self, record: &Value) {
+        if self.fatal_error.is_none() {
+            self.fatal_error = Some(cap_stream_terminal_text(
+                &record.to_string(),
+                MAX_CLI_STDERR_BYTES,
+            ));
+        }
+    }
+
+    pub(crate) fn record_transient_error(&mut self, record: &Value) {
+        self.transient_error = Some(cap_stream_terminal_text(
+            &record.to_string(),
+            MAX_CLI_STDERR_BYTES,
+        ));
+    }
+
+    pub(crate) fn error_record(&self) -> Option<&str> {
+        self.fatal_error
+            .as_deref()
+            .or(self.transient_error.as_deref())
+    }
+
+    fn lose_record(&mut self) {
+        if !self.completed {
+            self.text = None;
+        }
+    }
+}
+
+pub(crate) fn is_fatal_cli_error_record(val: &Value) -> bool {
+    val.get("is_error").and_then(Value::as_bool) == Some(true)
+        || val.get("type").and_then(Value::as_str) == Some("turn.failed")
+}
+
+pub(crate) fn stdout_is_json_stream(stdout: &str) -> bool {
+    stdout.trim_start().starts_with(['{', '['])
 }
 
 fn cap_stream_terminal_text(text: &str, cap: usize) -> String {
@@ -563,14 +616,14 @@ where
         }
         StreamDialect::CodexJsonl => {
             let failed = if truncated {
-                stream_terminal.pending_error.is_some()
+                stream_terminal.error_record().is_some()
             } else {
                 is_cli_error_output_for_dialect(dialect, &stdout)
             };
             if status.success() && !failed {
                 let mut parsed =
                     parse_captured_output_for_dialect(dialect, &stdout, truncated, streamed_files);
-                if truncated {
+                if truncated && stdout_is_json_stream(&stdout) {
                     parsed.text = stream_terminal.text.unwrap_or_default();
                 }
                 let machine_fallback =
@@ -582,7 +635,7 @@ where
                     routing_call: None,
                 });
             }
-            let error_output = match stream_terminal.pending_error.as_deref() {
+            let error_output = match stream_terminal.error_record() {
                 Some(record) if truncated => record,
                 _ => stdout.as_str(),
             };
@@ -1313,16 +1366,7 @@ pub(crate) fn is_cli_error_output_for_dialect(dialect: StreamDialect, stdout: &s
     if objects.is_empty() {
         return false;
     }
-    if objects
-        .iter()
-        .any(|val| val.get("is_error").and_then(Value::as_bool) == Some(true))
-    {
-        return true;
-    }
-    if objects
-        .iter()
-        .any(|val| val.get("type").and_then(Value::as_str) == Some("turn.failed"))
-    {
+    if objects.iter().any(is_fatal_cli_error_record) {
         return true;
     }
     if matches!(dialect, StreamDialect::CodexJsonl) {
@@ -1507,7 +1551,9 @@ impl StreamingUsageTracker {
         self.nesting.scan(line);
         let open = self.nesting.depth != 0 || self.nesting.in_string;
         if open && !multiline && !discarded && self.impossible_opening_line(line, newline) {
-            self.stream_terminal.text = None;
+            if newline && self.nesting.in_string {
+                self.stream_terminal.lose_record();
+            }
             self.record.clear();
             self.nesting.reset();
             self.frame = if newline {
@@ -1533,6 +1579,7 @@ impl StreamingUsageTracker {
                 > cap
             {
                 self.mark_file_stream_truncated();
+                self.stream_terminal.lose_record();
                 self.record.clear();
                 discarded = true;
             } else {
@@ -1599,26 +1646,23 @@ impl StreamingUsageTracker {
     }
 
     fn observe_stream_terminal(&mut self, value: &Value) {
-        if !self.ingestor.tracks_stream_terminal() {
-            return;
-        }
-        let records: Vec<&Value> = match value {
-            Value::Array(items) => items.iter().filter(|item| item.is_object()).collect(),
-            Value::Object(_) => vec![value],
-            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => Vec::new(),
-        };
-        for record in records {
-            if json_object_has_error_signal(record) {
-                self.stream_terminal.pending_error = Some(cap_stream_terminal_text(
-                    &record.to_string(),
-                    MAX_CLI_STDERR_BYTES,
-                ));
-            } else if let Some(text) = self.ingestor.stream_terminal_text(record) {
-                self.stream_terminal.text =
-                    Some(cap_stream_terminal_text(&text, MAX_CLI_STDOUT_BYTES));
-                self.stream_terminal.pending_error = None;
+        match value {
+            Value::Array(items) => {
+                for item in items.iter().filter(|item| item.is_object()) {
+                    self.ingestor
+                        .observe_stream_terminal(item, &mut self.stream_terminal);
+                }
             }
+            Value::Object(_) => self
+                .ingestor
+                .observe_stream_terminal(value, &mut self.stream_terminal),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
         }
+    }
+
+    pub(crate) fn abandon_stdout_drain(&mut self) {
+        self.mark_file_stream_truncated();
+        self.stream_terminal.lose_record();
     }
 
     fn observe_activity_record(&mut self, value: &Value) {
@@ -1654,8 +1698,7 @@ impl StreamingUsageTracker {
         }
     }
 
-    pub(crate) fn mark_file_stream_truncated(&mut self) {
-        self.stream_terminal.text = None;
+    pub(crate) fn mark_file_stream_truncated(&self) {
         if let Some(sink) = &self.file_sink {
             sink.lock().expect("file evidence").mark_truncated();
         }
@@ -1809,6 +1852,7 @@ impl StreamingUsageTracker {
 
     pub(crate) fn flush_remaining(&mut self) {
         let frame = std::mem::take(&mut self.frame);
+        let open_record = self.nesting.depth != 0 || self.nesting.in_string;
         self.nesting.reset();
         if let StreamFrame::Json {
             discarded: false, ..
@@ -1820,6 +1864,9 @@ impl StreamingUsageTracker {
                 }
                 Err(_) => {
                     self.mark_file_stream_truncated();
+                    if open_record {
+                        self.stream_terminal.lose_record();
+                    }
                     let buf = std::mem::take(&mut self.record);
                     self.replay_multiline_subblocks(&buf);
                     self.record = buf;
@@ -2379,7 +2426,7 @@ where
                     post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
                 } else {
                     if stdout_reader.is_some() {
-                        tracker.mark_file_stream_truncated();
+                        tracker.abandon_stdout_drain();
                     }
                     stdout_reader = None;
                     stderr_reader = None;
@@ -2859,5 +2906,112 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         );
         let output = run_fake_codex(&body).await.expect("turn succeeds");
         assert_eq!(output.parsed.text, "recovered answer");
+    }
+
+    fn codex_stream_terminal(stream: &str) -> StreamingUsageTracker {
+        let mut tracker = StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
+        tracker.feed_bytes(stream.as_bytes());
+        tracker.flush_remaining();
+        tracker
+    }
+
+    const INTERMEDIATE: &str = r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"intermediate"}}"#;
+    const FINAL: &str =
+        r#"{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"final"}}"#;
+    const TURN_COMPLETED: &str =
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#;
+
+    #[test]
+    fn codex_eof_partial_record_without_newline_drops_the_final_text() {
+        let tracker = codex_stream_terminal(&format!(
+            "{INTERMEDIATE}\n{}",
+            r#"{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"final"}"#
+        ));
+        assert_eq!(tracker.stream_terminal.text, None);
+    }
+
+    #[test]
+    fn codex_oversized_multiline_record_drops_the_final_text() {
+        let big = "x".repeat(MAX_USAGE_MULTILINE_BYTES + 1024);
+        let tracker = codex_stream_terminal(&format!(
+            "{INTERMEDIATE}\n{{\"type\":\"item.completed\",\n\"item\":{{\"id\":\"m2\",\"type\":\"agent_message\",\"text\":\"{big}\"}}}}\n{TURN_COMPLETED}\n"
+        ));
+        assert_eq!(tracker.stream_terminal.text, None);
+        assert!(tracker.stream_terminal.completed);
+    }
+
+    #[test]
+    fn codex_log_lines_do_not_drop_the_final_text() {
+        let tracker = codex_stream_terminal(&format!(
+            "{FINAL}\n[warn] telemetry flush skipped\n{{not json}}\n"
+        ));
+        assert_eq!(tracker.stream_terminal.text.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn codex_drop_after_turn_completed_keeps_the_final_text() {
+        let mut tracker = codex_stream_terminal(&format!("{FINAL}\n{TURN_COMPLETED}\n"));
+        tracker.abandon_stdout_drain();
+        assert_eq!(tracker.stream_terminal.text.as_deref(), Some("final"));
+
+        tracker.feed_bytes(br#"{"type":"item.completed","item":{"type":"#);
+        tracker.flush_remaining();
+        assert_eq!(tracker.stream_terminal.text.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn codex_drain_abandoned_before_turn_completed_drops_the_final_text() {
+        let mut tracker = codex_stream_terminal(&format!("{FINAL}\n"));
+        tracker.abandon_stdout_drain();
+        assert_eq!(tracker.stream_terminal.text, None);
+    }
+
+    #[test]
+    fn codex_transient_error_after_final_message_then_turn_completed_succeeds() {
+        let tracker = codex_stream_terminal(&format!(
+            "{FINAL}\n{}\n{TURN_COMPLETED}\n",
+            r#"{"type":"error","message":"reconnecting"}"#
+        ));
+        assert_eq!(tracker.stream_terminal.error_record(), None);
+        assert_eq!(tracker.stream_terminal.text.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn codex_transient_error_without_any_message_fails() {
+        let tracker = codex_stream_terminal(&format!(
+            "{}\n{TURN_COMPLETED}\n",
+            r#"{"type":"error","message":"reconnecting"}"#
+        ));
+        assert!(tracker.stream_terminal.error_record().is_some());
+    }
+
+    #[test]
+    fn codex_fatal_errors_stay_failed_after_later_text() {
+        for fatal in [
+            r#"{"type":"result","is_error":true,"result":"usage limit reached"}"#,
+            r#"{"type":"turn.failed","error":{"message":"stream disconnected"}}"#,
+        ] {
+            let tracker = codex_stream_terminal(&format!("{fatal}\n{FINAL}\n{TURN_COMPLETED}\n"));
+            assert!(tracker.stream_terminal.error_record().is_some(), "{fatal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_plain_text_over_stdout_cap_keeps_its_text() {
+        let body = r#"line=$(printf '%1000s' '' | tr ' ' 'p')
+i=0
+while [ "$i" -lt 1200 ]; do
+  printf 'plain %s\n' "$line"
+  i=$((i + 1))
+done
+"#;
+        let output = run_fake_codex(body).await.expect("turn succeeds");
+        assert!(output.parsed.text.starts_with("plain ppp"));
+        assert!(
+            output
+                .parsed
+                .text
+                .ends_with("[stdout truncated at 1048576 bytes]")
+        );
     }
 }
