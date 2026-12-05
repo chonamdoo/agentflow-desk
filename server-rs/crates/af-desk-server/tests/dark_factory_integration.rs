@@ -155,7 +155,10 @@ async fn boot_hold_blocks_factory_mutations_and_allows_reads_downgrades_and_kill
         )
         .await;
         assert_eq!(st, StatusCode::CONFLICT, "mode={blocked_mode}");
-        assert_eq!(err["error"]["code"], "host_boot_hold", "mode={blocked_mode}");
+        assert_eq!(
+            err["error"]["code"], "host_boot_hold",
+            "mode={blocked_mode}"
+        );
     }
 
     for safe_mode in ["manual", "assisted"] {
@@ -639,7 +642,9 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
         .iter()
         .find(|i| i["id"] == "item-hygiene")
         .expect("hygiene item");
-    let checks = hygiene_item["item"]["mergeChecks"].as_array().expect("checks");
+    let checks = hygiene_item["item"]["mergeChecks"]
+        .as_array()
+        .expect("checks");
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0]["prNumber"], 8);
 
@@ -765,6 +770,123 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
     assert_eq!(tick_honest["executed"], false);
     assert_eq!(tick_honest["queuedCount"], 1);
     assert_eq!(tick_honest["loop"]["limits"], json!({ "maxConcurrent": 2 }));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn worker_status() {
+    let root = unique_temp_dir("worker-status");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+    let token = "df-worker-status-token-0123456789ab";
+    let srv = spawn_server(test_config(&root, token, HostMode::Normal), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+    let detached = json!({ "attached": false, "reason": "no_autonomous_worker_attached" });
+
+    let (st, created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Worker Status Proj", "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, fresh) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fresh["loop"], Value::Null);
+    assert_eq!(fresh["worker"], detached);
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "factory": { "enabled": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({ "vision": "# Goals\n- Show honest worker status" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, sf) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "software_factory" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sf["mode"], "software_factory");
+
+    let (st, tick) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/tick"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tick["executed"], false);
+    assert_eq!(tick["reason"], "no_autonomous_worker_attached");
+    assert_eq!(tick["worker"], detached);
+
+    let (st, after_tick) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_tick["loop"]["loop"]["executed"], false);
+    assert_eq!(after_tick["worker"], detached);
+
+    let (st, df) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "dark_factory" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(df["mode"], "dark_factory");
+
+    let (st, scout) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/scout"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(scout["executed"], false);
+    assert_eq!(scout["reason"], "scout_not_implemented");
+    assert_eq!(scout["worker"], detached);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
