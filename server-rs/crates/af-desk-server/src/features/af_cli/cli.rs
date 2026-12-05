@@ -1935,21 +1935,51 @@ mod tests {
     #[test]
     fn build_af_op_argv_rejects_non_string_targets_and_treats_null_as_absent() {
         let rejected = [
-            ("abort-run", json!({"project": "p1", "run": 7})),
-            ("close", json!({"project": "p1", "run": [RUN]})),
-            ("close", json!({"project": "p1", "run": {"id": RUN}})),
-            ("claim", json!({"project": "p1", "card": true})),
-            ("abort", json!({"project": "p1", "card": 1})),
-            ("abort", json!({"project": "p1", "request_id": [REQ]})),
-            ("abort", json!({"project": "p1", "requestId": {"id": REQ}})),
+            ("abort-run", json!({"project": "p1", "run": 7}), "run"),
+            ("close", json!({"project": "p1", "run": [RUN]}), "run"),
+            ("close", json!({"project": "p1", "run": {"id": RUN}}), "run"),
+            ("claim", json!({"project": "p1", "card": true}), "card"),
+            ("abort", json!({"project": "p1", "card": 1}), "card"),
+            (
+                "abort",
+                json!({"project": "p1", "request_id": [REQ]}),
+                "request_id",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "requestId": {"id": REQ}}),
+                "requestId",
+            ),
             (
                 "abort",
                 json!({"project": "p1", "card": "c1", "request_id": false}),
+                "request_id",
+            ),
+            (
+                "close",
+                json!({"project": "p1", "run": RUN, "card": 7}),
+                "card",
+            ),
+            (
+                "abort-run",
+                json!({"project": "p1", "run": RUN, "card": true}),
+                "card",
+            ),
+            (
+                "claim",
+                json!({"project": "p1", "card": "c1", "run": 7}),
+                "run",
+            ),
+            (
+                "abort",
+                json!({"project": "p1", "card": "c1", "run": [RUN]}),
+                "run",
             ),
         ];
-        for (op, body) in rejected {
+        for (op, body, key) in rejected {
             let err = build_af_op_argv(op, &body).expect_err("must reject");
             assert_eq!(err.0, "invalid_request", "{op} {body}");
+            assert_eq!(err.1, format!("Invalid {key}"), "{op} {body}");
         }
 
         let (argv, _) = build_af_op_argv(
