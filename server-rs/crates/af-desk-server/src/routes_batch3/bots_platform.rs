@@ -109,34 +109,62 @@ pub fn ensure_default_skills_for_bot(
         return Ok(false);
     };
     let releases = af_skill_bundle::registry::reviewed_releases().map_err(|e| e.to_string())?;
-    let Some(release) = releases
-        .iter()
-        .find(|r| r.id == skill_id && r.release.version == skill_version)
-    else {
-        return Ok(false);
-    };
-    if release.release.revoked {
-        return Ok(false);
-    }
     let existing = db.list_bot_skills(bot_id).map_err(|e| e.to_string())?;
-    let already_installed = existing.iter().any(|skill| {
-        skill
-            .get("skillId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| id == skill_id)
-    });
-    if already_installed {
-        return Ok(false);
-    }
+    let installed_tree = existing
+        .iter()
+        .find(|skill| skill.get("skillId").and_then(Value::as_str) == Some(skill_id))
+        .map(|skill| {
+            skill
+                .get("treeSha256")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        });
+    let release = match installed_tree {
+        None => {
+            let Some(release) = releases
+                .iter()
+                .find(|r| r.id == skill_id && r.release.version == skill_version)
+            else {
+                return Ok(false);
+            };
+            if release.release.revoked {
+                return Ok(false);
+            }
+            release
+        }
+        Some(tree) => {
+            let on_revoked = releases
+                .iter()
+                .any(|r| r.id == skill_id && r.release.revoked && r.release.tree.sha256 == tree);
+            if !on_revoked {
+                return Ok(false);
+            }
+            let Some(release) = releases
+                .iter()
+                .filter(|r| r.id == skill_id && !r.release.revoked)
+                .max_by_key(|r| semver_key(&r.release.version))
+            else {
+                return Ok(false);
+            };
+            release
+        }
+    };
     db.install_bot_skill_release(
         bot_id,
         bots_root,
         skill_id,
-        skill_version,
+        &release.release.version,
         &release.release.tree.sha256,
     )
     .map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+fn semver_key(version: &str) -> Vec<u64> {
+    version
+        .split('.')
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect()
 }
 
 pub fn backfill_default_bot_skills_on_boot(

@@ -122,3 +122,81 @@ fn ui_design_bot_auto_equips_and_backfills_multi_platform_ui_design_release() {
             .any(|s| s.get("skillId").and_then(Value::as_str) == Some("multi-platform-ui-design"))
     );
 }
+
+#[test]
+fn boot_backfill_moves_a_bot_off_a_revoked_default_release() {
+    let tmp = TempRoot::new("revoked-upgrade");
+    let data_dir = tmp.path.join("data");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let revoked = find_reviewed_release("multi-platform-ui-design", "1.0.0")
+        .expect("load reviewed releases")
+        .expect("multi-platform-ui-design@1.0.0 must exist");
+    assert!(revoked.release.revoked);
+    let live = find_reviewed_release("multi-platform-ui-design", "1.0.1")
+        .expect("load reviewed releases")
+        .expect("multi-platform-ui-design@1.0.1 must exist");
+
+    let bot = db
+        .create_bot(&json!({
+            "slug": "ui-design",
+            "displayName": "UI 디자인",
+            "kind": "assistant",
+            "role": "4플랫폼 UI 설계",
+            "autonomyLevel": 0,
+            "originTemplateId": "ui-design"
+        }))
+        .expect("create ui-design bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+    let bots_root = data_dir.join("bots");
+    assert!(
+        ensure_default_skills_for_bot(&db, &bots_root, &bot_id, "ui-design", Some("ui-design"))
+            .expect("auto equip")
+    );
+    db.with_conn(|conn| {
+        for table in ["bot_skills", "bot_skill_catalog"] {
+            conn.execute(
+                &format!(
+                    "UPDATE {table} SET git_commit = ?1, tree_sha256 = ?2 WHERE bot_id = ?3 AND skill_id = ?4"
+                ),
+                [
+                    revoked.release.source.base_commit.as_str(),
+                    revoked.release.tree.sha256.as_str(),
+                    bot_id.as_str(),
+                    "multi-platform-ui-design",
+                ],
+            )?;
+        }
+        conn.execute(
+            "UPDATE bot_skill_catalog SET version = '1.0.0' WHERE bot_id = ?1 AND skill_id = ?2",
+            [bot_id.as_str(), "multi-platform-ui-design"],
+        )?;
+        Ok(())
+    })
+    .expect("pin the bot to the revoked release");
+
+    let installed_tree = |db: &DeskDb| {
+        db.list_bot_skills(&bot_id)
+            .expect("list bot skills")
+            .iter()
+            .find(|s| s.get("skillId").and_then(Value::as_str) == Some("multi-platform-ui-design"))
+            .map(|s| (s["version"].clone(), s["treeSha256"].clone()))
+            .expect("multi-platform-ui-design installed")
+    };
+    assert_eq!(
+        installed_tree(&db),
+        (json!("1.0.0"), json!(revoked.release.tree.sha256))
+    );
+
+    let equipped = backfill_default_bot_skills_on_boot(&db, &data_dir).expect("boot backfill");
+    assert_eq!(equipped, 1);
+    assert_eq!(
+        installed_tree(&db),
+        (json!("1.0.1"), json!(live.release.tree.sha256))
+    );
+    assert_eq!(
+        backfill_default_bot_skills_on_boot(&db, &data_dir).expect("second boot backfill"),
+        0
+    );
+}
