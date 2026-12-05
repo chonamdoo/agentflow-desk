@@ -133,9 +133,9 @@ pub use client::{
     SelfImprovementProposal, SelfImprovementProposalExport, SelfImprovementSettings,
 };
 pub use computer::{
-    ActiveComputerSessionDto, BotComputerEventStream, BotComputerStreamEvent, ComputerStatusDto,
-    ComputerStopResponse, ComputerTakeoverRequest, ComputerTakeoverResponse,
-    OpenComputerPermissionsRequest, OpenComputerPermissionsResponse,
+    ActiveComputerSessionDto, BotComputerEventStream, BotComputerStreamEvent,
+    ComputerHelperSigning, ComputerStatusDto, ComputerStopResponse, ComputerTakeoverRequest,
+    ComputerTakeoverResponse, OpenComputerPermissionsRequest, OpenComputerPermissionsResponse,
     ResetComputerPermissionsRequest, ResetComputerPermissionsResponse,
 };
 pub use config::{AuthCredential, DeskConfig, SessionGate};

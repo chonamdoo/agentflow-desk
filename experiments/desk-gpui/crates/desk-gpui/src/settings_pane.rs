@@ -28,7 +28,7 @@ use crate::model_picker::{PickerProvider, parse_picker_providers};
 use crate::theme::{
     ACTIVE_OS_SHORTCUT_LABEL, IS_MACOS, MONO_FONT_FAMILY, ShortcutMods, StatusTone, ThemeMode,
     ThemePalette, danger_pill_colors, format_shortcut_for_os, kbd_chip, primary_action_style,
-    radius, status_pill, well_surface,
+    radius, space, status_pill, type_scale, well_surface,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
@@ -558,6 +558,8 @@ fn sync_response_style_custom_buffer(
         *buf = next;
     }
 }
+
+pub(crate) const COMPUTER_ADHOC_REGRANT_HINT: &str = "개발 빌드(임시 서명)라 다시 빌드하면 권한이 풀려요. 시스템 설정에서 AgentFlow를 지우고 다시 허용하세요.";
 
 pub(crate) fn computer_permission_badge(granted: bool) -> (&'static str, &'static str, StatusTone) {
     if granted {
@@ -1855,6 +1857,30 @@ impl SettingsPane {
             ));
 
         card = card.child(self.probe_children("computer-control-rows", rows));
+
+        if self
+            .computer_status
+            .as_ref()
+            .is_some_and(ComputerStatusDto::needs_adhoc_regrant_hint)
+        {
+            let notice = div()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(palette.tint_bg(palette.needs))
+                .border_1()
+                .border_color(palette.tint_border(palette.needs))
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg2))
+                .child(COMPUTER_ADHOC_REGRANT_HINT);
+            card = card.child(self.probe_children(
+                "computer-control-signing-notice",
+                div().w_full().flex_shrink_0().child(notice),
+            ));
+        }
 
         if let Some((feedback, is_err)) = &self.computer_feedback {
             let (fb_fg, fb_bg, fb_border) = if *is_err {
@@ -5257,6 +5283,7 @@ pub fn measure_settings_pane_layout_in_window(
             accessibility_granted: true,
             screen_recording_granted: false,
             session_locked: true,
+            signing: None,
             active_sessions: Vec::new(),
             estop_active: false,
         });

@@ -212,10 +212,29 @@ pub struct ComputerStatusDto {
     pub screen_recording_granted: bool,
     #[serde(default)]
     pub session_locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<ComputerHelperSigning>,
     #[serde(default)]
     pub active_sessions: Vec<ActiveComputerSessionDto>,
     #[serde(default)]
     pub estop_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerHelperSigning {
+    Adhoc,
+    DeveloperId,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ComputerStatusDto {
+    pub fn needs_adhoc_regrant_hint(&self) -> bool {
+        self.helper_available
+            && self.signing == Some(ComputerHelperSigning::Adhoc)
+            && (!self.accessibility_granted || !self.screen_recording_granted)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -648,6 +667,59 @@ mod tests {
         assert_eq!(stopped.arbiter_owner, "none");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn computer_status_signing_parses_optional_field_and_drives_adhoc_hint() {
+        let base = json!({
+            "platform": "macos",
+            "helperAvailable": true,
+            "accessibilityGranted": false,
+            "screenRecordingGranted": true,
+            "sessionLocked": false,
+            "activeSessions": [],
+            "estopActive": false
+        });
+
+        let legacy: ComputerStatusDto = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(legacy.signing, None);
+        assert!(!legacy.needs_adhoc_regrant_hint());
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("signing")
+                .is_none()
+        );
+
+        for (wire, expected) in [
+            ("adhoc", ComputerHelperSigning::Adhoc),
+            ("developer_id", ComputerHelperSigning::DeveloperId),
+            ("unknown", ComputerHelperSigning::Unknown),
+            ("notarized", ComputerHelperSigning::Unknown),
+        ] {
+            let mut value = base.clone();
+            value["signing"] = json!(wire);
+            let status: ComputerStatusDto = serde_json::from_value(value).unwrap();
+            assert_eq!(status.signing, Some(expected), "{wire}");
+            assert_eq!(
+                status.needs_adhoc_regrant_hint(),
+                expected == ComputerHelperSigning::Adhoc,
+                "{wire}"
+            );
+        }
+
+        let mut adhoc_granted: ComputerStatusDto = serde_json::from_value(base.clone()).unwrap();
+        adhoc_granted.signing = Some(ComputerHelperSigning::Adhoc);
+        adhoc_granted.accessibility_granted = true;
+        assert!(!adhoc_granted.needs_adhoc_regrant_hint());
+        adhoc_granted.screen_recording_granted = false;
+        assert!(adhoc_granted.needs_adhoc_regrant_hint());
+        adhoc_granted.helper_available = false;
+        assert!(!adhoc_granted.needs_adhoc_regrant_hint());
+        assert_eq!(
+            serde_json::to_value(&adhoc_granted).unwrap()["signing"],
+            json!("adhoc")
+        );
     }
 
     #[test]
