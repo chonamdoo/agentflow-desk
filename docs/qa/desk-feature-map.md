@@ -116,7 +116,7 @@
 | Web | `testid:bot-pack-gallery`, `testid:bot-pack-installer-modal`, `testid:bot-skills-panel`, `testid:skill-switch`, `testid:agents-mcp-subtab-marketplace`, `testid:mcp-marketplace-view`, `testid:mcp-marketplace-search`, `testid:mcp-marketplace-status` | `/bots` 또는 `/agents` 경로 진입 | `testid:bot-pack-gallery`에서 팩 설치 모달(`testid:bot-pack-installer-modal`) 열기 → `testid:bot-skills-panel`에서 `testid:skill-switch` 토글 확인 → `testid:agents-mcp-subtab-marketplace`에서 `testid:mcp-marketplace-view` 검색(`testid:mcp-marketplace-search`) |
 | iOS | `ios-id:bot-catalog-desktop-only-banner`, `ios-id:pre-send-mcp-preview-card` | 페어링된 iOS 세션 | 봇 카탈로그에서 데스크톱 전용 안내(`ios-id:bot-catalog-desktop-only-banner`) 확인, MCP 도구 사전 미리보기 카드(`ios-id:pre-send-mcp-preview-card`) 노출 확인 |
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 봇 스레드에서 시장 조사 봇 선택 및 응답 산출물 확인(데스크톱 전용 카탈로그 경계 준수) |
-| Server API | `api:/api/agent-config/skills`, `api:/api/agent-config/mcp`, `api:/api/mcp-marketplace/catalog`, `api:/api/skills/sync/status`, `api:/api/skills/sync/run`, `api:/api/skills/sync/proposals`, `api:/api/bots/delegation/capabilities` | 인증된 세션 | 번들 스킬 목록(`control-desk` 포함), MCP 카탈로그, 스킬 동기화 상태 및 봇 위임 역량(`research` 포함) 반환 |
+| Server API | `api:/api/agent-config/skills`, `api:/api/agent-config/mcp`, `api:/api/mcp-marketplace/catalog`, `api:/api/skills/sync/status`, `api:/api/skills/sync/run`, `api:/api/skills/sync/proposals` | 인증된 세션 | 번들 스킬 목록(`control-desk` 포함), MCP 카탈로그, 스킬 동기화 상태 반환 |
 
 ---
 
