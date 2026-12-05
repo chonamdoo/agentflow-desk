@@ -38,7 +38,6 @@ const PWA_FILES: &[&str] = &[
 
 const AUTH_PATHS: &[&str] = &[
     "/api/auth/status",
-    "/api/auth/sign-in",
     "/api/auth/sign-out",
     "/api/auth/pair/exchange",
 ];

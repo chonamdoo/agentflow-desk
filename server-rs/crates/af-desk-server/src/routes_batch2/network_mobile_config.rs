@@ -270,14 +270,6 @@ pub async fn handle(
     if path == "/auth/sign-out" && *method == Method::POST {
         return Some(handle_sign_out(ctx));
     }
-    if path == "/auth/sign-in" && *method == Method::POST {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
 
     if path == "/mobile/devices" && *method == Method::GET {
         let net = sanitize_network_response(read_network_json(ctx.data_dir, ctx.port));
@@ -2814,26 +2806,110 @@ fn pairing_key_changed_response(
     )
 }
 
-fn handle_mobile_biometric_key(method: &Method, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    if *method == Method::DELETE {
-        return json_response_opts(
+fn biometric_body_device_id(body: &Value) -> Option<String> {
+    body.get("deviceId")
+        .or_else(|| body.get("sessionId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn record_matches_device_id(record: &Value, did: &str) -> bool {
+    record.get("deviceId").and_then(Value::as_str) == Some(did)
+        || record.get("id").and_then(Value::as_str) == Some(did)
+}
+
+enum BiometricKeyOwner {
+    CallerSession(String),
+    Device(String),
+}
+
+impl BiometricKeyOwner {
+    fn matches(&self, record: &Value) -> bool {
+        match self {
+            Self::CallerSession(sid) => {
+                record.get("id").and_then(Value::as_str) == Some(sid.as_str())
+            }
+            Self::Device(did) => record_matches_device_id(record, did),
+        }
+    }
+}
+
+fn delete_mobile_biometric_key(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let caller_session = ctx
+        .bearer_token
+        .and_then(|bearer| ctx.state.verify_cds_token(bearer))
+        .map(|verified| verified.session_id);
+    let owner = match caller_session {
+        Some(sid) => BiometricKeyOwner::CallerSession(sid),
+        None => {
+            let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+                Ok(v) => v,
+                Err(r) => return *r,
+            };
+            let Some(did) = biometric_body_device_id(&body) else {
+                return json_error_opts(
+                    StatusCode::BAD_REQUEST,
+                    "device_id_required",
+                    "deviceId is required to delete a biometric key.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            };
+            BiometricKeyOwner::Device(did)
+        }
+    };
+    let delete_res = ctx.state.with_remote_access_lock(|| -> Result<bool, String> {
+        let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+        let mut found = false;
+        if let Some(devices) = net.get_mut("devices").and_then(Value::as_array_mut) {
+            for record in devices.iter_mut().filter(|record| owner.matches(record)) {
+                if let Some(obj) = record.as_object_mut() {
+                    obj.remove("biometricPublicKey");
+                    obj.insert("biometricKeyRegistered".to_string(), json!(false));
+                    found = true;
+                }
+            }
+        }
+        if found {
+            persist_network_json(ctx.data_dir, &net)?;
+        }
+        Ok(found)
+    });
+    match delete_res {
+        Ok(true) => json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true }),
             ctx.csp_host,
             ctx.skip_csp,
-        );
+        ),
+        Ok(false) => json_error_opts(
+            StatusCode::NOT_FOUND,
+            "device_not_found",
+            "No paired device matches this request.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_write_failed",
+            &err,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+    }
+}
+
+fn handle_mobile_biometric_key(method: &Method, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    if *method == Method::DELETE {
+        return delete_mobile_biometric_key(ctx);
     }
     let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let device_id = body
-        .get("deviceId")
-        .or_else(|| body.get("sessionId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let device_id = biometric_body_device_id(&body);
     let public_key = body
         .get("biometricPublicKey")
         .or_else(|| body.get("publicKey"))
@@ -2861,10 +2937,7 @@ fn handle_mobile_biometric_key(method: &Method, ctx: &Batch2Context<'_>) -> Resp
             let mut updated = false;
             if let Some(devices) = net.get_mut("devices").and_then(Value::as_array_mut) {
                 for record in devices.iter_mut() {
-                    let matches = record.get("deviceId").and_then(Value::as_str)
-                        == Some(did.as_str())
-                        || record.get("id").and_then(Value::as_str) == Some(did.as_str());
-                    if !matches {
+                    if !record_matches_device_id(record, did.as_str()) {
                         continue;
                     }
                     let existing_key = record
