@@ -276,7 +276,7 @@ af는 네트워크에 묻는 사전 확인을 넣지 않는다. `af review show 
 
 ### 7.3 기능 표지와의 관계
 
-`capability_unavailable`에 `reason`(`not_built`, `unsupported_platform`, `missing_dependency`, `disabled`)을 싣는 봉투는 `origin/main`에 없다. 로컬 브랜치 `worktree-agent-ade22c360b8b5cbeb`(`8d888b6b8`)의 `docs/adr/0026-desk-capability-flags-and-fail-closed-gate.md`와 `CONTRACTS.md` §28에 있다. 아래는 그 ADR이 병합된다는 전제의 `[제안]`이다.
+`capability_unavailable`에 `reason`(`not_built`, `unsupported_platform`, `missing_dependency`, `disabled`)을 싣는 봉투는 `origin/main`에 없다. 로컬 브랜치 `worktree-agent-ade22c360b8b5cbeb`(`8d888b6b8`)의 `docs/adr/0027-desk-capability-flags-and-fail-closed-gate.md`(`8d888b6b8`에서는 `0026`)와 `CONTRACTS.md` §28에 있다. 아래는 그 ADR이 병합된다는 전제의 `[제안]`이다.
 
 | 표지 id | `available` | `unsupported_platform` | `missing_dependency` | `disabled` | `not_built` |
 |---|---|---|---|---|---|
@@ -660,15 +660,15 @@ D-C0b의 PR은 같은 절에 아래를 더한다. 삽입문:
 
 ### 2.4 약관 불변식 (`Class A`)
 
-아래 표는 설계 근거 문서 §8에서 옮겼다. 표 안의 절 번호와 표시는 그 문서의 것이다. 구독 로그인 프로바이더의 소유자 전용 실행과 계정 자동 전환 금지는 `CONTRACTS.md` §26.7이 정본이다.
+아래 표는 설계 근거 문서 §8의 T1~T6에서 옮겼다. 표 안의 절 번호와 `[제안]`, `[결정 n]`, `[미확인]` 표시는 그 문서의 것이다. 구독 로그인 프로바이더의 소유자 전용 실행과 계정 자동 전환 금지는 `CONTRACTS.md` §26.7이 정본이다.
 
 ## 3. 대안 및 영향 비교
 
-아래 표는 설계 근거 문서 §3에서 옮겼다. 표 안의 절 번호와 표시는 그 문서의 것이다.
+아래 표는 설계 근거 문서 §3의 표(안 A, B, C, D)에서 옮겼다. 표 안의 절 번호와 표시는 그 문서의 것이다.
 
 ## 4. Class A/B 경계 및 Unship 조건
 
-아래 표는 설계 근거 문서 §9에서 옮겼다. 표 안의 절 번호와 표시는 그 문서의 것이다.
+아래 두 표(Class A 6행, Class B의 B1~B8과 Unship 트리거)는 설계 근거 문서 §9에서 옮겼다. 표 안의 절 번호는 그 문서의 것이다.
 ```
 
 ADR 본문에는 외부 제품 이름을 쓰지 않는다(ADR-0008 §4).
