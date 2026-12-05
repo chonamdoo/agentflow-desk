@@ -3,18 +3,16 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_factory_core::{
-    AbortCause, PrRef, RunDesired, Timestamp, WaitingKind, is_transient_start_code,
-};
+use af_factory_core::{AbortCause, PrRef, Timestamp, WaitingKind, is_transient_start_code};
 use af_redact::redact_text_secrets_untruncated_json;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
 
 use crate::factory::ports::{
-    AbortOutcome, AfPort, BoardPrEntry, BoardRequestEntry, BoardRunEntry, BoardSnapshot,
-    CostSnapshot, DoneSha, PortError, PortFuture, ProjectRef, PublishOutcome, RunId, StartOutcome,
-    StartRequest,
+    AbortOutcome, AfPort, BoardPrEntry, BoardRequestEntry, BoardRunDesired, BoardRunEntry,
+    BoardSnapshot, CostSnapshot, DoneSha, PortError, PortFuture, ProjectRef, PublishOutcome, RunId,
+    StartOutcome, StartRequest,
 };
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeError, AfInvokeOptions, AfInvokeResult, build_af_op_argv,
@@ -208,27 +206,32 @@ fn extract_refusal_code_from_json(text: &str) -> Option<String> {
 
 fn extract_refusal_code_from_stderr(stderr: &str) -> Option<String> {
     let first_line = stderr.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let (had_af_prefix, rest) = match first_line.strip_prefix("af:") {
+    let (had_prefix, rest) = match first_line.strip_prefix("af:") {
         Some(after) => (true, after.trim()),
         None => (false, first_line),
     };
+    let (had_prefix, rest) = match rest.strip_prefix("refused:") {
+        Some(after) => (true, after.trim()),
+        None => (had_prefix, rest),
+    };
     if let Some((head, _)) = rest.split_once(':') {
         let candidate = head.trim();
-        let candidate = candidate
-            .strip_prefix("refused:")
-            .unwrap_or(candidate)
-            .trim();
         if is_valid_refusal_code(candidate) {
             return Some(candidate.to_string());
         }
     }
-    if had_af_prefix && is_valid_refusal_code(rest) {
+    if had_prefix && is_valid_refusal_code(rest) {
         return Some(rest.to_string());
     }
     None
 }
 
-fn extract_refusal_code(stdout: &str, stderr: &str, exit_code: Option<i32>) -> String {
+fn extract_refusal_code(
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+    cred: Option<&PublishCredentialHandle>,
+) -> String {
     if let Some(code) = extract_refusal_code_from_json(stdout) {
         return code;
     }
@@ -241,7 +244,7 @@ fn extract_refusal_code(stdout: &str, stderr: &str, exit_code: Option<i32>) -> S
     if exit_code == Some(3) {
         return "busy".to_string();
     }
-    let summary = summarize_error_output(stderr, stdout, "refused", None);
+    let summary = summarize_error_output(stderr, stdout, "refused", cred);
     if summary.is_empty() {
         "refused".to_string()
     } else {
@@ -249,7 +252,10 @@ fn extract_refusal_code(stdout: &str, stderr: &str, exit_code: Option<i32>) -> S
     }
 }
 
-pub fn classify_start_result(out: &AfInvokeResult) -> Result<StartOutcome, PortError> {
+pub fn classify_start_result(
+    out: &AfInvokeResult,
+    cred: Option<&PublishCredentialHandle>,
+) -> Result<StartOutcome, PortError> {
     if out.timed_out {
         return Err(PortError::TimedOut("af start timed out".to_string()));
     }
@@ -262,7 +268,7 @@ pub fn classify_start_result(out: &AfInvokeResult) -> Result<StartOutcome, PortE
         });
     }
     if matches!(out.code, Some(2) | Some(3) | Some(78)) {
-        let code = extract_refusal_code(&out.stdout, &out.stderr, out.code);
+        let code = extract_refusal_code(&out.stdout, &out.stderr, out.code, cred);
         if is_transient_start_code(&code) {
             return Ok(StartOutcome::Transient { code });
         }
@@ -270,7 +276,7 @@ pub fn classify_start_result(out: &AfInvokeResult) -> Result<StartOutcome, PortE
     }
     Err(PortError::CommandFailed {
         code: out.code,
-        message: summarize_error_output(&out.stderr, &out.stdout, "af start failed", None),
+        message: summarize_error_output(&out.stderr, &out.stdout, "af start failed", cred),
     })
 }
 
@@ -323,14 +329,15 @@ fn parse_waiting_kind(run_obj: &Map<String, Value>) -> Result<WaitingKind, PortE
     }
 }
 
-fn parse_run_desired(run_obj: &Map<String, Value>) -> Result<RunDesired, PortError> {
+fn parse_run_desired(run_obj: &Map<String, Value>) -> Result<BoardRunDesired, PortError> {
     let raw = require_non_empty_str(run_obj, "desired", "board run")?;
     match raw {
-        "live" => Ok(RunDesired::Live),
-        "paused" => Ok(RunDesired::Paused),
-        "held" => Ok(RunDesired::Held),
-        "aborted" => Ok(RunDesired::Aborted),
-        "done" => Ok(RunDesired::Done),
+        "live" => Ok(BoardRunDesired::Live),
+        "paused" => Ok(BoardRunDesired::Paused),
+        "held" => Ok(BoardRunDesired::Held),
+        "aborted" => Ok(BoardRunDesired::Aborted),
+        "done" => Ok(BoardRunDesired::Done),
+        "unknown" => Ok(BoardRunDesired::Unknown),
         other => Err(PortError::ParseError(format!(
             "unknown board desired state '{other}'"
         ))),
@@ -490,7 +497,10 @@ pub fn parse_publish_outcome(stdout: &str) -> Result<PublishOutcome, PortError> 
     }
 }
 
-pub fn classify_abort_result(out: &AfInvokeResult) -> Result<AbortOutcome, PortError> {
+pub fn classify_abort_result(
+    out: &AfInvokeResult,
+    cred: Option<&PublishCredentialHandle>,
+) -> Result<AbortOutcome, PortError> {
     if out.timed_out {
         return Err(PortError::TimedOut("af abort timed out".to_string()));
     }
@@ -507,7 +517,7 @@ pub fn classify_abort_result(out: &AfInvokeResult) -> Result<AbortOutcome, PortE
     }
     Err(PortError::CommandFailed {
         code: out.code,
-        message: summarize_error_output(&out.stderr, &out.stdout, "af abort failed", None),
+        message: summarize_error_output(&out.stderr, &out.stdout, "af abort failed", cred),
     })
 }
 
@@ -659,7 +669,7 @@ impl AfPort for AfInvokerPort {
             let argv = with_host_arg(argv, &host_id);
 
             let out = self.invoke(project, &argv, AfCallKind::Write, None).await?;
-            classify_start_result(&out)
+            classify_start_result(&out, self.publish_credential.as_deref())
         })
     }
 
@@ -716,7 +726,7 @@ impl AfPort for AfInvokerPort {
                 cause_str.to_string(),
             ];
             let out = self.invoke(project, &argv, AfCallKind::Write, None).await?;
-            classify_abort_result(&out)
+            classify_abort_result(&out, self.publish_credential.as_deref())
         })
     }
 

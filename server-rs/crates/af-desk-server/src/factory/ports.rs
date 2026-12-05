@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 use af_factory_core::{
-    AbortCause, BoardRunObs, CiSnapshot, InboxKind, InboxPriority, IssueRef, LocalDay, PrObs,
-    PrRef, RunDesired, Timestamp, WaitingKind,
+    AbortCause, BoardRunCheck, BoardRunObs, CiSnapshot, InboxKind, InboxPriority, IssueRef,
+    LocalDay, PrObs, PrRef, RunDesired, Timestamp, WaitingKind,
 };
 use chrono::{Local, Utc};
 use serde::{Deserialize, Serialize};
@@ -229,12 +229,105 @@ impl DoneSha {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardRunDesired {
+    Live,
+    Paused,
+    Held,
+    Aborted,
+    Done,
+    Unknown,
+}
+
+impl BoardRunDesired {
+    pub fn as_known(self) -> Option<RunDesired> {
+        match self {
+            Self::Live => Some(RunDesired::Live),
+            Self::Paused => Some(RunDesired::Paused),
+            Self::Held => Some(RunDesired::Held),
+            Self::Aborted => Some(RunDesired::Aborted),
+            Self::Done => Some(RunDesired::Done),
+            Self::Unknown => None,
+        }
+    }
+
+    pub fn is_done(self) -> bool {
+        matches!(self, Self::Done)
+    }
+
+    pub fn is_unknown(self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    pub fn is_live_free(self) -> bool {
+        matches!(self, Self::Aborted | Self::Done)
+    }
+}
+
+impl From<RunDesired> for BoardRunDesired {
+    fn from(value: RunDesired) -> Self {
+        match value {
+            RunDesired::Live => Self::Live,
+            RunDesired::Paused => Self::Paused,
+            RunDesired::Held => Self::Held,
+            RunDesired::Aborted => Self::Aborted,
+            RunDesired::Done => Self::Done,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BoardRunObservation {
+    NotFound,
+    Known(BoardRunObs),
+    Unknown {
+        run: RunId,
+        waiting: WaitingKind,
+        card_state: String,
+    },
+}
+
+impl BoardRunObservation {
+    pub fn known(&self) -> Option<&BoardRunObs> {
+        match self {
+            Self::Known(obs) => Some(obs),
+            Self::NotFound | Self::Unknown { .. } => None,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self, Self::Known(obs) if obs.desired == RunDesired::Done)
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown { .. })
+    }
+
+    pub fn is_live_free(&self) -> bool {
+        match self {
+            Self::NotFound => true,
+            Self::Known(obs) => !obs.is_live(),
+            Self::Unknown { .. } => false,
+        }
+    }
+
+    pub fn to_board_run_check(&self) -> BoardRunCheck {
+        match self {
+            Self::NotFound => BoardRunCheck::observed(None),
+            Self::Known(obs) => BoardRunCheck::observed(Some(obs.clone())),
+            Self::Unknown { .. } => BoardRunCheck::Unchecked,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardRunEntry {
     pub run: RunId,
     pub origin: Option<String>,
     pub request_id: Option<String>,
-    pub desired: RunDesired,
+    pub desired: BoardRunDesired,
     pub waiting: WaitingKind,
     pub card_state: String,
     pub done_sha: DoneSha,
@@ -242,10 +335,19 @@ pub struct BoardRunEntry {
 
 impl BoardRunEntry {
     pub fn is_unfinished(&self) -> bool {
-        matches!(
-            self.desired,
-            RunDesired::Live | RunDesired::Paused | RunDesired::Held
-        )
+        !self.desired.is_live_free()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.desired.is_done()
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        self.desired.is_unknown()
+    }
+
+    pub fn is_live_free(&self) -> bool {
+        self.desired.is_live_free()
     }
 }
 
@@ -312,12 +414,21 @@ impl BoardSnapshot {
         run: Option<&RunId>,
         origin: Option<&str>,
         request_id: Option<&str>,
-    ) -> Option<BoardRunObs> {
-        let entry = self.find_run(run, origin, request_id)?;
+    ) -> BoardRunObservation {
+        let Some(entry) = self.find_run(run, origin, request_id) else {
+            return BoardRunObservation::NotFound;
+        };
+        let Some(desired) = entry.desired.as_known() else {
+            return BoardRunObservation::Unknown {
+                run: entry.run.clone(),
+                waiting: entry.waiting,
+                card_state: entry.card_state.clone(),
+            };
+        };
         let pr = self.pr_for_run(&entry.run);
-        Some(BoardRunObs {
+        BoardRunObservation::Known(BoardRunObs {
             run: entry.run.0.clone(),
-            desired: entry.desired,
+            desired,
             waiting: entry.waiting,
             done_sha: entry
                 .done_sha

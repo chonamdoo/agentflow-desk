@@ -5,22 +5,22 @@ use std::process::Command as StdCommand;
 use std::sync::Arc;
 
 use af_factory_core::{
-    AbortCause, CiCheckConclusion, CiCheckRun, CiSnapshot, HeldReason, InboxKind, InboxPriority,
-    LocalDay, PrRef, RunDesired, WaitingKind,
+    AbortCause, BoardRunCheck, CiCheckConclusion, CiCheckRun, CiSnapshot, HeldReason, InboxKind,
+    InboxPriority, LocalDay, PrRef, RunDesired, WaitingKind,
 };
 use serde_json::{Value, json};
 
 use crate::factory::af_port::{
-    AfInvokerPort, COST_UNCONFIRMED_REASON, classify_start_result, format_untrusted_issue_task,
-    parse_board_snapshot, parse_cost_snapshot, parse_publish_outcome,
+    AfInvokerPort, COST_UNCONFIRMED_REASON, classify_abort_result, classify_start_result,
+    format_untrusted_issue_task, parse_board_snapshot, parse_cost_snapshot, parse_publish_outcome,
 };
 use crate::factory::github_gh::{AFDESK_TEST_GH_BIN_ENV, GhCli, resolve_gh_binary_with_env};
 use crate::factory::ports::{
-    AbortOutcome, AfCallRecord, AfPort, BoardPrEntry, BoardRunEntry, BoardSnapshot, CostAmount,
-    CostSnapshot, DoneSha, FactoryClock, FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall,
-    GithubPort, InboxCall, InboxNotice, InboxPort, IssueSnapshot, IssueState, PortError,
-    PrMergeable, PrSnapshot, PrState, ProjectRef, PublishOutcome, RepoRef, RunId, StartOutcome,
-    StartRequest,
+    AbortOutcome, AfCallRecord, AfPort, BoardPrEntry, BoardRunDesired, BoardRunEntry,
+    BoardRunObservation, BoardSnapshot, CostAmount, CostSnapshot, DoneSha, FactoryClock, FakeAf,
+    FakeClock, FakeGithub, FakeInbox, GithubCall, GithubPort, InboxCall, InboxNotice, InboxPort,
+    IssueSnapshot, IssueState, PortError, PrMergeable, PrSnapshot, PrState, ProjectRef,
+    PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use crate::features::af_cli::cli::AfInvokeResult;
 use crate::publish_credential::{PublishCredentialOptions, load_publish_credential};
@@ -204,7 +204,7 @@ async fn fake_af_is_in_memory_idempotent_and_records_all_calls() {
                 run: run_id.clone(),
                 origin: Some("issue:7".to_string()),
                 request_id: Some("req-7".to_string()),
-                desired: RunDesired::Done,
+                desired: BoardRunDesired::Done,
                 waiting: WaitingKind::None,
                 card_state: "PR_OPEN".to_string(),
                 done_sha: DoneSha::Unknown,
@@ -222,9 +222,10 @@ async fn fake_af_is_in_memory_idempotent_and_records_all_calls() {
     );
 
     let board = fake.board(&project).await.expect("board");
-    let obs = board
-        .observe_run(None, Some("issue:7"), None)
-        .expect("observed by origin");
+    let obs_entry = board.observe_run(None, Some("issue:7"), None);
+    assert!(obs_entry.is_done());
+    assert!(obs_entry.is_live_free());
+    let obs = obs_entry.known().expect("observed by origin");
     assert_eq!(obs.run, "run-done-1");
     assert_eq!(obs.desired, RunDesired::Done);
     assert_eq!(obs.done_sha.as_deref(), Some("11112222"));
@@ -320,7 +321,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         run: RunId::new("run-1"),
         origin: Some("issue:7".to_string()),
         request_id: Some("req-1".to_string()),
-        desired: RunDesired::Aborted,
+        desired: BoardRunDesired::Aborted,
         waiting: WaitingKind::None,
         card_state: "CANCELLED".to_string(),
         done_sha: DoneSha::Unknown,
@@ -329,7 +330,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         run: RunId::new("run-2"),
         origin: Some("issue:7".to_string()),
         request_id: Some("req-2".to_string()),
-        desired: RunDesired::Live,
+        desired: BoardRunDesired::Live,
         waiting: WaitingKind::None,
         card_state: "WORKING".to_string(),
         done_sha: DoneSha::Unknown,
@@ -338,7 +339,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         run: RunId::new("run-3"),
         origin: Some("issue:8".to_string()),
         request_id: Some("req-3".to_string()),
-        desired: RunDesired::Done,
+        desired: BoardRunDesired::Done,
         waiting: WaitingKind::None,
         card_state: "READY_TO_MERGE".to_string(),
         done_sha: DoneSha::Unknown,
@@ -347,7 +348,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
         run: RunId::new("run-0"),
         origin: Some("issue:8".to_string()),
         request_id: Some("req-0".to_string()),
-        desired: RunDesired::Aborted,
+        desired: BoardRunDesired::Aborted,
         waiting: WaitingKind::None,
         card_state: "CANCELLED".to_string(),
         done_sha: DoneSha::Unknown,
@@ -397,7 +398,7 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
     );
 
     let board_live_first = BoardSnapshot {
-        runs: vec![run_live, run_aborted],
+        runs: vec![run_live, run_aborted.clone()],
         requests: Vec::new(),
         prs: Vec::new(),
         on_hold: false,
@@ -407,6 +408,28 @@ fn board_snapshot_find_run_isolates_explicit_lookups_and_prefers_unfinished_newe
             .find_run(None, Some("issue:7"), None)
             .map(|r| r.run.as_str()),
         Some("run-2")
+    );
+
+    let run_unknown = BoardRunEntry {
+        run: RunId::new("run-unknown"),
+        origin: Some("issue:7".to_string()),
+        request_id: Some("req-u".to_string()),
+        desired: BoardRunDesired::Unknown,
+        waiting: WaitingKind::None,
+        card_state: "BLOCKED".to_string(),
+        done_sha: DoneSha::Unknown,
+    };
+    let board_unknown_vs_aborted = BoardSnapshot {
+        runs: vec![run_unknown, run_aborted],
+        requests: Vec::new(),
+        prs: Vec::new(),
+        on_hold: false,
+    };
+    assert_eq!(
+        board_unknown_vs_aborted
+            .find_run(None, Some("issue:7"), None)
+            .map(|r| r.run.as_str()),
+        Some("run-unknown")
     );
 }
 
@@ -836,46 +859,76 @@ fn classify_start_result_parses_canonical_af_stderr_and_json_refusal_codes() {
     };
 
     assert_eq!(
-        classify_start_result(&make_res(
-            2,
-            "",
-            "af: at_capacity: the repository is at capacity\n",
-        ))
+        classify_start_result(
+            &make_res(2, "", "af: at_capacity: the repository is at capacity\n"),
+            None,
+        )
         .expect("at_capacity stderr"),
         StartOutcome::Transient {
             code: "at_capacity".to_string(),
         }
     );
     assert_eq!(
-        classify_start_result(&make_res(2, "", "af: on_hold: global hold is active\n"))
-            .expect("on_hold stderr"),
-        StartOutcome::Transient {
-            code: "on_hold".to_string(),
-        }
-    );
-    assert_eq!(
-        classify_start_result(&make_res(2, "", r#"{"error":"at_capacity"}"#)).expect("stderr json"),
+        classify_start_result(
+            &make_res(
+                2,
+                "",
+                "af: refused:at_capacity: the repository is at capacity\n",
+            ),
+            None,
+        )
+        .expect("refused-prefixed stderr"),
         StartOutcome::Transient {
             code: "at_capacity".to_string(),
         }
     );
     assert_eq!(
-        classify_start_result(&make_res(
-            2,
-            "",
-            "af: conflict_state: another run is active for origin\n",
-        ))
+        classify_start_result(&make_res(2, "", "refused:at_capacity\n"), None)
+            .expect("bare refused-prefixed stderr"),
+        StartOutcome::Transient {
+            code: "at_capacity".to_string(),
+        }
+    );
+    assert_eq!(
+        classify_start_result(
+            &make_res(2, "", "af: on_hold: global hold is active\n"),
+            None
+        )
+        .expect("on_hold stderr"),
+        StartOutcome::Transient {
+            code: "on_hold".to_string(),
+        }
+    );
+    assert_eq!(
+        classify_start_result(&make_res(2, "", r#"{"error":"at_capacity"}"#), None)
+            .expect("stderr json"),
+        StartOutcome::Transient {
+            code: "at_capacity".to_string(),
+        }
+    );
+    assert_eq!(
+        classify_start_result(
+            &make_res(
+                2,
+                "",
+                "af: conflict_state: another run is active for origin\n",
+            ),
+            None,
+        )
         .expect("conflict_state stderr"),
         StartOutcome::Refused {
             code: "conflict_state".to_string(),
         }
     );
     assert_eq!(
-        classify_start_result(&make_res(
-            2,
-            r#"{"refused":"dirty_leader","message":"dirty"}"#,
-            "af: dirty_leader: dirty\n",
-        ))
+        classify_start_result(
+            &make_res(
+                2,
+                r#"{"refused":"dirty_leader","message":"dirty"}"#,
+                "af: dirty_leader: dirty\n",
+            ),
+            None,
+        )
         .expect("stdout json"),
         StartOutcome::Refused {
             code: "dirty_leader".to_string(),
@@ -999,16 +1052,14 @@ esac
     let board = port.board(&project).await.expect("board");
     assert_eq!(board.runs.len(), 3);
     assert_eq!(board.runs[0].waiting, WaitingKind::Human);
-    assert_eq!(board.runs[1].desired, RunDesired::Done);
+    assert_eq!(board.runs[1].desired, BoardRunDesired::Done);
     assert_eq!(board.runs[1].done_sha, DoneSha::Unknown);
     assert_eq!(board.runs[2].done_sha, DoneSha::Unknown);
-    let obs_unpub = board
-        .observe_run(Some(&RunId::new("run-done-unpub")), None, None)
-        .expect("unpub");
+    let obs_unpub_entry = board.observe_run(Some(&RunId::new("run-done-unpub")), None, None);
+    let obs_unpub = obs_unpub_entry.known().expect("unpub");
     assert_eq!(obs_unpub.done_sha, None);
-    let obs_pub = board
-        .observe_run(Some(&RunId::new("run-done-pub")), None, None)
-        .expect("pub");
+    let obs_pub_entry = board.observe_run(Some(&RunId::new("run-done-pub")), None, None);
+    let obs_pub = obs_pub_entry.known().expect("pub");
     assert_eq!(obs_pub.done_sha.as_deref(), Some("abcd1234"));
     assert_eq!(board.requests.len(), 1);
     assert_eq!(board.requests[0].refused.as_deref(), Some("dirty_leader"));
@@ -1308,7 +1359,15 @@ case "$1" in
     printf '{{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}}\n'
     ;;
   start)
-    printf '{{"requested":"r1","origin":"issue:1","run":"run-1"}}\n'
+    case "$*" in
+      *"req-fail-leak"*)
+        echo "start-leaked-echo={secret}" >&2
+        exit 1
+        ;;
+      *)
+        printf '{{"requested":"r1","origin":"issue:1","run":"run-1"}}\n'
+        ;;
+    esac
     ;;
   abort)
     echo "leaked-echo={secret}" >&2
@@ -1345,6 +1404,29 @@ esac
         )
         .await
         .expect("start");
+    let start_err = port
+        .start(
+            &project,
+            StartRequest {
+                request_id: "req-fail-leak".to_string(),
+                origin: "issue:2".to_string(),
+                title: "Start fail leak".to_string(),
+                issue_body: None,
+                provider: None,
+                composition: None,
+            },
+        )
+        .await
+        .expect_err("start fails with leaked secret in stderr");
+    let start_err_msg = start_err.to_string();
+    assert!(
+        !start_err_msg.contains(secret_value),
+        "start failure must redact configured publish credential: {start_err_msg}"
+    );
+    assert!(
+        start_err_msg.contains("[REDACTED]"),
+        "expected [REDACTED] marker in start failure error: {start_err_msg}"
+    );
     let abort_err = port
         .abort(&project, &RunId::new("run-1"), AbortCause::User)
         .await
@@ -1370,6 +1452,7 @@ esac
         vec![
             "status:gh=0:pw=0",
             "host:gh=0:pw=0",
+            "start:gh=0:pw=0",
             "start:gh=0:pw=0",
             "abort:gh=0:pw=0",
             "publish:gh=1:pw=1",
@@ -1492,7 +1575,7 @@ fn parsers_fail_closed_on_missing_or_guessed_fields() {
     ));
     assert!(matches!(
         parse_board_snapshot(
-            r#"{"schema":"af-board/1","runs":[{"run":"r1","desired":"unknown","waiting":{"kind":"none"},"card_state":"BLOCKED"}],"requests":[],"prs":[]}"#
+            r#"{"schema":"af-board/1","runs":[{"run":"r1","desired":"bogus","waiting":{"kind":"none"},"card_state":"BLOCKED"}],"requests":[],"prs":[]}"#
         ),
         Err(PortError::ParseError(_))
     ));
@@ -1543,4 +1626,165 @@ fn parsers_fail_closed_on_missing_or_guessed_fields() {
         parse_publish_outcome(r#"{"url":"https://github.com/a/b/pull/1","sha":"abc"}"#),
         Err(PortError::ParseError(_))
     ));
+}
+
+#[test]
+fn parse_board_snapshot_preserves_unknown_desired_run_without_blocking_normal_runs() {
+    let board = parse_board_snapshot(
+        r#"{
+            "schema": "af-board/1",
+            "runs": [
+                {
+                    "run": "run-corrupt",
+                    "origin": "issue:99",
+                    "request_id": "req-99",
+                    "desired": "unknown",
+                    "waiting": {"kind": "none"},
+                    "card_state": "BLOCKED"
+                },
+                {
+                    "run": "run-good",
+                    "origin": "issue:100",
+                    "request_id": "req-100",
+                    "desired": "done",
+                    "waiting": {"kind": "none"},
+                    "card_state": "READY_TO_MERGE"
+                }
+            ],
+            "requests": [],
+            "prs": []
+        }"#,
+    )
+    .expect("board containing an unreadable unknown run must still parse");
+
+    assert_eq!(board.runs.len(), 2);
+
+    let corrupt = &board.runs[0];
+    assert_eq!(corrupt.run.as_str(), "run-corrupt");
+    assert_eq!(corrupt.desired, BoardRunDesired::Unknown);
+    assert!(corrupt.is_unknown());
+    assert!(!corrupt.is_done());
+    assert!(!corrupt.is_live_free());
+    assert!(corrupt.is_unfinished());
+
+    let corrupt_obs = board.observe_run(Some(&RunId::new("run-corrupt")), None, None);
+    assert!(corrupt_obs.is_unknown());
+    assert!(!corrupt_obs.is_done());
+    assert!(!corrupt_obs.is_live_free());
+    assert_eq!(corrupt_obs.known(), None);
+    assert_eq!(corrupt_obs.to_board_run_check(), BoardRunCheck::Unchecked);
+    assert!(!corrupt_obs.to_board_run_check().confirmed_no_live_run());
+    assert_eq!(
+        corrupt_obs,
+        BoardRunObservation::Unknown {
+            run: RunId::new("run-corrupt"),
+            waiting: WaitingKind::None,
+            card_state: "BLOCKED".to_string(),
+        }
+    );
+
+    let good = &board.runs[1];
+    assert_eq!(good.run.as_str(), "run-good");
+    assert_eq!(good.desired, BoardRunDesired::Done);
+    assert!(good.is_done());
+    assert!(good.is_live_free());
+    let good_obs = board.observe_run(Some(&RunId::new("run-good")), None, None);
+    assert!(good_obs.is_done());
+    assert!(good_obs.is_live_free());
+    assert!(!good_obs.is_unknown());
+    assert_eq!(
+        good_obs.known().map(|obs| obs.desired),
+        Some(RunDesired::Done)
+    );
+    assert!(good_obs.to_board_run_check().confirmed_no_live_run());
+
+    let absent_obs = board.observe_run(Some(&RunId::new("run-absent")), None, None);
+    assert_eq!(absent_obs, BoardRunObservation::NotFound);
+    assert!(!absent_obs.is_done());
+    assert!(absent_obs.is_live_free());
+    assert!(absent_obs.to_board_run_check().confirmed_no_live_run());
+}
+
+#[test]
+fn classify_start_and_abort_results_redact_configured_publish_credential() {
+    let tmp = TempTestDir::new("af-classify-redact");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&home_dir).expect("mkdir home");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    let cred_file = tmp.path().join("git-credential");
+    let secret_value = "synthetic-start-fail-cred-0002";
+    fs::write(&cred_file, format!("{secret_value}\n")).expect("write cred file");
+    fs::set_permissions(&cred_file, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+    let cred = load_publish_credential(&PublishCredentialOptions {
+        file: Some(cred_file),
+        data_volume_root: Some(home_dir),
+        forbidden_roots: vec![repo_dir],
+        ..PublishCredentialOptions::default()
+    })
+    .expect("load publish cred")
+    .expect("cred present");
+
+    let start_fail = AfInvokeResult {
+        code: Some(1),
+        stdout: String::new(),
+        stderr: format!("fatal start error with {secret_value}\n"),
+        timed_out: false,
+        exe: "/fake/af".to_string(),
+    };
+    let start_err = classify_start_result(&start_fail, Some(&cred))
+        .expect_err("exit 1 start must fail with CommandFailed");
+    let start_msg = start_err.to_string();
+    assert!(
+        !start_msg.contains(secret_value),
+        "classify_start_result must redact configured credential: {start_msg}"
+    );
+    assert!(
+        start_msg.contains("[REDACTED]"),
+        "expected [REDACTED] marker in classify_start_result error: {start_msg}"
+    );
+
+    let start_refusal_fallback = AfInvokeResult {
+        code: Some(2),
+        stdout: String::new(),
+        stderr: format!("unstructured refusal containing {secret_value}\n"),
+        timed_out: false,
+        exe: "/fake/af".to_string(),
+    };
+    let refusal = classify_start_result(&start_refusal_fallback, Some(&cred))
+        .expect("exit 2 fallback returns StartOutcome::Refused");
+    match refusal {
+        StartOutcome::Refused { code } => {
+            assert!(
+                !code.contains(secret_value),
+                "fallback refusal code must redact configured credential: {code}"
+            );
+            assert!(
+                code.contains("[REDACTED]"),
+                "expected [REDACTED] marker in fallback refusal code: {code}"
+            );
+        }
+        other => panic!("expected StartOutcome::Refused, got {other:?}"),
+    }
+
+    let abort_fail = AfInvokeResult {
+        code: Some(1),
+        stdout: String::new(),
+        stderr: format!("fatal abort error with {secret_value}\n"),
+        timed_out: false,
+        exe: "/fake/af".to_string(),
+    };
+    let abort_err = classify_abort_result(&abort_fail, Some(&cred))
+        .expect_err("exit 1 abort must fail with CommandFailed");
+    let abort_msg = abort_err.to_string();
+    assert!(
+        !abort_msg.contains(secret_value),
+        "classify_abort_result must redact configured credential: {abort_msg}"
+    );
+    assert!(
+        abort_msg.contains("[REDACTED]"),
+        "expected [REDACTED] marker in classify_abort_result error: {abort_msg}"
+    );
 }
