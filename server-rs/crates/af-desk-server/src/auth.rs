@@ -942,6 +942,7 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
             path,
             "/api/auth/ws-ticket" | "/api/auth/sign-out" | "/api/auth/pair/exchange"
         )
+        && (*method != Method::DELETE || path != "/api/mobile/devices/current")
     {
         return true;
     }
