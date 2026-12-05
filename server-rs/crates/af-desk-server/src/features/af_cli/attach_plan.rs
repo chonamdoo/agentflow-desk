@@ -5,6 +5,27 @@ use serde_json::Value;
 use crate::providers::SupportedProvider;
 
 pub const ATTACH_FIRST_INPUT: &str = "Resume work on the existing run in this worktree using the agent-flow entry skill. Start with `af status` and follow the current run's instructions.";
+pub const DEFAULT_FAST_EXIT_THRESHOLD_MS: u64 = 10_000;
+pub const DEFAULT_MAX_FAST_EXITS: u32 = 3;
+pub const DEFAULT_BACKOFF_MS: u64 = 300_000;
+pub const DEFAULT_MAX_STALL_TURNS: u32 = 5;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProgressFingerprint {
+    pub attempt_task: Option<String>,
+    pub attempt_n: u64,
+    pub waiting_kind: Option<String>,
+    pub card_state: String,
+}
+
+pub fn progress_fingerprint_for_card(card: &BoardCard, run: &BoardRun) -> ProgressFingerprint {
+    ProgressFingerprint {
+        attempt_task: run.attempt_task.clone(),
+        attempt_n: run.attempt_n.max(1),
+        waiting_kind: run.waiting_kind.clone(),
+        card_state: card.card_state.clone(),
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoardSnapshot {
@@ -58,6 +79,7 @@ pub struct BoardRequest {
 pub struct LocalAttachState {
     pub live_runs: BTreeSet<String>,
     pub no_scope_runs: BTreeSet<String>,
+    pub stalled_runs: BTreeSet<String>,
     pub existing_worktrees: BTreeSet<String>,
     pub backoff_until_ms: BTreeMap<String, u64>,
     pub b_off: bool,
@@ -73,6 +95,7 @@ pub struct AttachTarget {
     pub worktree: String,
     pub attempt_task: Option<String>,
     pub attempt_n: u64,
+    pub fingerprint: ProgressFingerprint,
     pub exec_args: Vec<String>,
 }
 
@@ -87,6 +110,7 @@ pub enum AttachSkipReason {
     NoScope,
     UnsupportedProvider,
     NeedsInteractiveSession,
+    Stalled,
     BackedOff,
 }
 
@@ -102,6 +126,7 @@ impl AttachSkipReason {
             Self::NoScope => "no_scope",
             Self::UnsupportedProvider => "unsupported",
             Self::NeedsInteractiveSession => "needs_interactive_session",
+            Self::Stalled => "stalled",
             Self::BackedOff => "backed_off",
         }
     }
@@ -543,6 +568,11 @@ pub fn plan_attach(
                 continue;
             }
 
+            if !local.b_off && local.stalled_runs.contains(&run_row.run) {
+                decisions.push(skip(AttachSkipReason::Stalled));
+                continue;
+            }
+
             let composite_key = format!("{}:{}", project.id, card.key);
             if !local.b_off
                 && local
@@ -598,6 +628,7 @@ pub fn plan_attach(
                 worktree: worktree.to_string(),
                 attempt_task: run_row.attempt_task.clone(),
                 attempt_n: run_row.attempt_n.max(1),
+                fingerprint: progress_fingerprint_for_card(card, run_row),
                 exec_args,
             }));
         }
@@ -821,6 +852,50 @@ mod tests {
         assert!(matches!(
             &decisions_b_off[6],
             AttachDecision::Attach(t) if t.run == "backoff"
+        ));
+    }
+
+    #[test]
+    fn plan_attach_skips_stalled_runs_unless_b_off() {
+        let mut local = LocalAttachState::default();
+        local.existing_worktrees.insert("/wt/stalled".to_string());
+        local.stalled_runs.insert("stalled".to_string());
+
+        let board = BoardSnapshot {
+            projects: vec![BoardProject {
+                id: "p1".to_string(),
+                path: Some("/p1".to_string()),
+                cards: vec![sample_card(
+                    "card:stalled",
+                    "IDLE",
+                    Some(HOST_A),
+                    Some("stalled"),
+                )],
+                runs: vec![sample_run(
+                    "stalled",
+                    Some(HOST_A),
+                    "claude",
+                    &["--permission-mode", "auto"],
+                )],
+                requests: vec![],
+            }],
+        };
+
+        let decisions = plan_attach(&board, HOST_A, &local, 1_000);
+        assert!(matches!(
+            decisions.as_slice(),
+            [AttachDecision::Skip {
+                reason: AttachSkipReason::Stalled,
+                ..
+            }]
+        ));
+
+        let mut local_b_off = local;
+        local_b_off.b_off = true;
+        let decisions_b_off = plan_attach(&board, HOST_A, &local_b_off, 1_000);
+        assert!(matches!(
+            decisions_b_off.as_slice(),
+            [AttachDecision::Attach(t)] if t.run == "stalled"
         ));
     }
 

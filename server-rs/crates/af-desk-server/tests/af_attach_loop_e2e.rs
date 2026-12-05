@@ -4,13 +4,17 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_db::rooms::RoomActionProposalInsert;
 use af_desk_server::boot_hold::StartupStep;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
+use af_desk_server::features::af_cli::attach::{
+    AfAttachConfig, AfAttachSupervisor, AttachClock, RunAttachState,
+};
 use af_desk_server::features::af_cli::attach_plan::ATTACH_FIRST_INPUT;
 use af_desk_server::features::af_cli::cli::{
     AfSupervisedSpawn, scope_exec_argv, spawn_af_supervised,
@@ -1562,6 +1566,7 @@ fn manual_attach_config() -> AfAttachConfig {
         shutdown_wait_timeout: Duration::from_secs(5),
         admit_wait_timeout: Duration::from_secs(3),
         max_log_bytes: 256 * 1024,
+        ..AfAttachConfig::default()
     }
 }
 
@@ -1826,6 +1831,7 @@ async fn attach_delegation_done_only_via_attach() {
         shutdown_wait_timeout: Duration::from_secs(5),
         admit_wait_timeout: Duration::from_secs(3),
         max_log_bytes: 256 * 1024,
+        ..AfAttachConfig::default()
     };
     let mut fx_on = AttachFixture::start_with(
         "t6-on",
@@ -3051,4 +3057,915 @@ async fn attach_resolves_locked_provider_from_probed_state_root() {
     .await;
     assert!(attach.attach_status().self_refusals.is_empty());
     fx.shutdown_server().await;
+}
+
+fn clocked_manual_attach_config(
+    clock_ms: Arc<AtomicU64>,
+    class_b_off_override: Option<bool>,
+) -> AfAttachConfig {
+    let mut cfg = manual_attach_config();
+    cfg.class_b_off_override = class_b_off_override;
+    cfg.clock = AttachClock::from_fn(move || clock_ms.load(Ordering::SeqCst));
+    cfg
+}
+
+#[tokio::test]
+async fn backoff_fast_exit_backs_off() {
+    let gate_dir = temp_root("t13-gate");
+    fs::create_dir_all(&gate_dir).expect("create gate dir");
+    let worker_script = format!(
+        "seq=$(cat \"{d}/seq\" 2>/dev/null || printf 0)\n\
+         seq=$((seq + 1))\n\
+         printf '%s' \"$seq\" > \"{d}/seq\"\n\
+         if [ \"$seq\" -le 3 ]; then\n\
+           printf 'provider auth expired on attempt %s\\n' \"$seq\" >&2\n\
+           exit 1\n\
+         fi\n\
+         printf 'started\\n' > \"{d}/turn-$seq.started\"\n\
+         while [ ! -f \"{d}/turn-$seq.release\" ]; do sleep 0.01; done\n\
+         exit 0",
+        d = gate_dir.display()
+    );
+
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let mut fx = AttachFixture::start_with(
+        "t13-on",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock),
+            Some(false),
+        )),
+        &worker_script,
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "10");
+    let run = fx.start_fake_run(
+        "card:t13fast",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+
+    for attempt in 1..=3u32 {
+        clock.store(1_000_000 + u64::from(attempt - 1) * 1_000, Ordering::SeqCst);
+        let rep = attach.tick_once().await;
+        assert_eq!(rep.attached_runs, vec![run.clone()], "attempt {attempt}");
+        wait_until_async("fast-exit worker finishes", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+        let run_status = attach
+            .attach_status()
+            .runs
+            .get(&run)
+            .cloned()
+            .expect("tracked run status");
+        assert_eq!(run_status.consecutive_fast_exits, attempt);
+        assert_eq!(run_status.total_attaches, u64::from(attempt));
+        assert_eq!(run_status.last_exit_code, Some(1));
+        assert!(
+            run_status
+                .last_stderr_tail
+                .as_deref()
+                .is_some_and(|s| s.contains(&format!("provider auth expired on attempt {attempt}"))),
+            "{run_status:?}"
+        );
+        if attempt < 3 {
+            assert_eq!(run_status.state, RunAttachState::Idle);
+            assert_eq!(run_status.backoff_until_ms, None);
+        } else {
+            assert_eq!(run_status.state, RunAttachState::BackingOff);
+            assert_eq!(run_status.reason.as_deref(), Some("attach_failed"));
+            assert_eq!(run_status.backoff_until_ms, Some(1_302_000));
+        }
+    }
+
+    clock.store(1_301_999, Ordering::SeqCst);
+    let blocked = attach.tick_once().await;
+    assert!(blocked.attached_runs.is_empty(), "{blocked:?}");
+    assert!(
+        blocked
+            .skipped
+            .iter()
+            .any(|(k, r)| k == "fake:card:t13fast" && r == "backed_off"),
+        "{blocked:?}"
+    );
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 3);
+    let while_backed_off = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("backed off status");
+    assert_eq!(while_backed_off.state, RunAttachState::BackingOff);
+    assert_eq!(while_backed_off.backoff_until_ms, Some(1_302_000));
+
+    clock.store(1_302_000, Ordering::SeqCst);
+    let after_cooldown = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("status at backoff expiry");
+    assert_eq!(after_cooldown.state, RunAttachState::Idle);
+    assert_eq!(after_cooldown.reason, None);
+    assert_eq!(after_cooldown.backoff_until_ms, None);
+    assert_eq!(after_cooldown.consecutive_fast_exits, 3);
+
+    let retried = attach.tick_once().await;
+    assert_eq!(retried.attached_runs, vec![run.clone()]);
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 4);
+    wait_until_async("4th turn starts", || {
+        gate_dir.join("turn-4.started").exists()
+    })
+    .await;
+    let while_attached = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("attached status");
+    assert_eq!(while_attached.state, RunAttachState::Attached);
+    assert_eq!(while_attached.reason, None);
+    assert_eq!(while_attached.consecutive_fast_exits, 3);
+    assert_eq!(while_attached.total_attaches, 4);
+
+    clock.store(1_317_000, Ordering::SeqCst);
+    fs::write(gate_dir.join("turn-4.release"), "go").expect("release turn 4");
+    wait_until_async("slow turn 4 exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    let reset_status = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("reset status after slow turn");
+    assert_eq!(reset_status.state, RunAttachState::Idle);
+    assert_eq!(reset_status.consecutive_fast_exits, 0);
+    assert_eq!(reset_status.backoff_until_ms, None);
+    assert_eq!(reset_status.last_exit_code, None);
+    assert_eq!(reset_status.last_stderr_tail, None);
+
+    fx.shutdown_server().await;
+    let _ = fs::remove_dir_all(&gate_dir);
+
+    let clock_off = Arc::new(AtomicU64::new(2_000_000));
+    let mut fx_off = AttachFixture::start_with(
+        "t13-boff",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock_off),
+            Some(true),
+        )),
+        "printf 'fast fail under b_off\\n' >&2\nexit 1",
+        "exit 0",
+    )
+    .await;
+    fx_off.af.knob("turns_to_done", "10");
+    let run_off = fx_off.start_fake_run(
+        "card:t13boff",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    let attach_off = fx_off.server().af_attach().expect("attach supervisor");
+    for round in 1..=4u32 {
+        let rep = attach_off.tick_once().await;
+        assert_eq!(
+            rep.attached_runs,
+            vec![run_off.clone()],
+            "AFDESK_B_OFF must bypass backoff on round {round}"
+        );
+        wait_until_async("b_off worker exits", || {
+            attach_off.attach_status().active_runs.is_empty()
+        })
+        .await;
+        let st = attach_off
+            .attach_status()
+            .runs
+            .get(&run_off)
+            .cloned()
+            .expect("b_off run status");
+        assert_ne!(st.state, RunAttachState::BackingOff);
+        assert_eq!(st.consecutive_fast_exits, 0);
+    }
+    assert_eq!(fx_off.af.calls_of(("scope", "exec")).len(), 4);
+    fx_off.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn backoff_disabled_fast_exits_still_hit_stall_cap() {
+    let clock = Arc::new(AtomicU64::new(8_000_000));
+    let mut cfg = clocked_manual_attach_config(Arc::clone(&clock), Some(false));
+    cfg.backoff_ms = 0;
+    let mut fx = AttachFixture::start_with(
+        "backoff-off-stall",
+        HostMode::Normal,
+        Some(cfg),
+        "printf 'crash\\n' >&2\nexit 1",
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "20");
+    let run = fx.start_fake_run(
+        "card:backoffoffstall",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    for attempt in 1..=5u32 {
+        clock.fetch_add(1_000, Ordering::SeqCst);
+        let rep = attach.tick_once().await;
+        assert_eq!(rep.attached_runs, vec![run.clone()], "attempt {attempt}");
+        wait_until_async("backoff-off attempt finishes", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+    }
+
+    clock.fetch_add(1_000, Ordering::SeqCst);
+    let capped = attach.tick_once().await;
+    assert!(capped.attached_runs.is_empty(), "{capped:?}");
+    assert!(
+        capped
+            .skipped
+            .iter()
+            .any(|(k, r)| k == "fake:card:backoffoffstall" && r == "stalled"),
+        "{capped:?}"
+    );
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 5);
+    let st = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("capped run status");
+    assert_eq!(st.state, RunAttachState::Stalled);
+    assert_eq!(st.consecutive_fast_exits, 0);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn backoff_stalled_after_five() {
+    let gate_dir = temp_root("t14-gate");
+    fs::create_dir_all(&gate_dir).expect("create gate dir");
+    let worker_script = format!(
+        "seq=$(cat \"{d}/seq\" 2>/dev/null || printf 0)\n\
+         seq=$((seq + 1))\n\
+         printf '%s' \"$seq\" > \"{d}/seq\"\n\
+         printf 'started\\n' > \"{d}/turn-$seq.started\"\n\
+         while [ ! -f \"{d}/turn-$seq.release\" ]; do sleep 0.01; done\n\
+         exit 0",
+        d = gate_dir.display()
+    );
+
+    let clock = Arc::new(AtomicU64::new(3_000_000));
+    let mut fx = AttachFixture::start_with(
+        "t14-on",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock),
+            Some(false),
+        )),
+        &worker_script,
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "20");
+    let run = fx.start_fake_run(
+        "card:t14stall",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    for turn in 1..=5u32 {
+        let rep = attach.tick_once().await;
+        assert_eq!(rep.attached_runs, vec![run.clone()], "turn {turn}");
+        wait_until_async("stalled-test turn starts", || {
+            gate_dir.join(format!("turn-{turn}.started")).exists()
+        })
+        .await;
+        let live_status = attach
+            .attach_status()
+            .runs
+            .get(&run)
+            .cloned()
+            .expect("live run status");
+        assert_eq!(live_status.state, RunAttachState::Attached);
+        assert_eq!(live_status.consecutive_stalled_turns, turn - 1);
+        assert_eq!(live_status.total_attaches, u64::from(turn));
+
+        clock.fetch_add(15_000, Ordering::SeqCst);
+        fs::write(gate_dir.join(format!("turn-{turn}.release")), "go").expect("release turn");
+        wait_until_async("stalled-test turn exits", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+    }
+
+    let stalled_tick = attach.tick_once().await;
+    assert!(stalled_tick.attached_runs.is_empty(), "{stalled_tick:?}");
+    assert!(
+        stalled_tick
+            .skipped
+            .iter()
+            .any(|(k, r)| k == "fake:card:t14stall" && r == "stalled"),
+        "{stalled_tick:?}"
+    );
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 5);
+    let stalled_status = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("stalled run status");
+    assert_eq!(stalled_status.state, RunAttachState::Stalled);
+    assert_eq!(stalled_status.reason.as_deref(), Some("attach_stalled"));
+    assert_eq!(stalled_status.consecutive_stalled_turns, 5);
+    assert_eq!(stalled_status.consecutive_fast_exits, 0);
+    assert_eq!(stalled_status.total_attaches, 5);
+
+    clock.fetch_add(3_600_000, Ordering::SeqCst);
+    let still_stalled = attach.tick_once().await;
+    assert!(still_stalled.attached_runs.is_empty(), "{still_stalled:?}");
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 5);
+
+    fs::write(fx.af.state.join("runs").join(&run).join("attempt_n"), "2")
+        .expect("advance attempt_n to simulate progress");
+    let resumed = attach.tick_once().await;
+    assert_eq!(resumed.attached_runs, vec![run.clone()]);
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 6);
+    wait_until_async("turn 6 starts after attempt_n progress", || {
+        gate_dir.join("turn-6.started").exists()
+    })
+    .await;
+    let resumed_status = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("resumed status");
+    assert_eq!(resumed_status.state, RunAttachState::Attached);
+    assert_eq!(resumed_status.consecutive_stalled_turns, 0);
+    clock.fetch_add(15_000, Ordering::SeqCst);
+    fs::write(gate_dir.join("turn-6.release"), "go").expect("release turn 6");
+    wait_until_async("turn 6 exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+
+    fs::write(
+        fx.af.state.join("runs").join(&run).join("waiting_kind"),
+        "verify",
+    )
+    .expect("update waiting_kind to simulate progress");
+    let after_waiting_progress = attach.tick_once().await;
+    assert_eq!(after_waiting_progress.attached_runs, vec![run.clone()]);
+    wait_until_async("turn 7 starts after waiting_kind change", || {
+        gate_dir.join("turn-7.started").exists()
+    })
+    .await;
+    let waiting_status = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("waiting progress status");
+    assert_eq!(waiting_status.state, RunAttachState::Attached);
+    assert_eq!(waiting_status.consecutive_stalled_turns, 0);
+    clock.fetch_add(15_000, Ordering::SeqCst);
+    fs::write(gate_dir.join("turn-7.release"), "go").expect("release turn 7");
+    wait_until_async("turn 7 exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+
+    fx.shutdown_server().await;
+    let _ = fs::remove_dir_all(&gate_dir);
+
+    let gate_off = temp_root("t14-boff-gate");
+    fs::create_dir_all(&gate_off).expect("create b_off gate dir");
+    let worker_off = format!(
+        "seq=$(cat \"{d}/seq\" 2>/dev/null || printf 0)\n\
+         seq=$((seq + 1))\n\
+         printf '%s' \"$seq\" > \"{d}/seq\"\n\
+         printf 'started\\n' > \"{d}/turn-$seq.started\"\n\
+         while [ ! -f \"{d}/turn-$seq.release\" ]; do sleep 0.01; done\n\
+         exit 0",
+        d = gate_off.display()
+    );
+    let clock_off = Arc::new(AtomicU64::new(4_000_000));
+    let mut fx_off = AttachFixture::start_with(
+        "t14-boff",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock_off),
+            Some(true),
+        )),
+        &worker_off,
+        "exit 0",
+    )
+    .await;
+    fx_off.af.knob("turns_to_done", "20");
+    let run_off = fx_off.start_fake_run(
+        "card:t14boff",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    let attach_off = fx_off.server().af_attach().expect("attach supervisor");
+    for turn in 1..=6u32 {
+        let rep = attach_off.tick_once().await;
+        assert_eq!(
+            rep.attached_runs,
+            vec![run_off.clone()],
+            "AFDESK_B_OFF must disable stall cap on turn {turn}"
+        );
+        wait_until_async("b_off stall turn starts", || {
+            gate_off.join(format!("turn-{turn}.started")).exists()
+        })
+        .await;
+        clock_off.fetch_add(15_000, Ordering::SeqCst);
+        fs::write(gate_off.join(format!("turn-{turn}.release")), "go").expect("release b_off turn");
+        wait_until_async("b_off stall turn exits", || {
+            attach_off.attach_status().active_runs.is_empty()
+        })
+        .await;
+    }
+    assert_eq!(fx_off.af.calls_of(("scope", "exec")).len(), 6);
+    fx_off.shutdown_server().await;
+    let _ = fs::remove_dir_all(&gate_off);
+}
+
+#[tokio::test]
+async fn backoff_refusals_do_not_count_and_failed_states_report_in_status() {
+    let clock = Arc::new(AtomicU64::new(5_000_000));
+    let mut fx = AttachFixture::start_with(
+        "t13-refuse",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock),
+            Some(false),
+        )),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "10");
+    let run_busy = fx.start_fake_run(
+        "card:t13busy",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    let run_interactive = fx.start_fake_run("card:t13inter", Some(FAKE_HOST_ID), "claude", &[]);
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    for code in ["busy", "on_hold", "already_running", "busy"] {
+        fx.af.knob("next_refusal", code);
+        let rep = attach.tick_once().await;
+        assert_eq!(rep.refused_runs, vec![(run_busy.clone(), code.to_string())]);
+    }
+    let status = attach.attach_status();
+    let busy_status = status
+        .runs
+        .get(&run_busy)
+        .cloned()
+        .expect("busy run status");
+    assert_eq!(busy_status.state, RunAttachState::Idle);
+    assert_eq!(busy_status.consecutive_fast_exits, 0);
+    assert_eq!(busy_status.consecutive_stalled_turns, 0);
+    assert_eq!(busy_status.total_attaches, 0);
+    assert_eq!(busy_status.backoff_until_ms, None);
+
+    let inter_status = status
+        .runs
+        .get(&run_interactive)
+        .cloned()
+        .expect("interactive run status");
+    assert_eq!(inter_status.state, RunAttachState::Failed);
+    assert_eq!(
+        inter_status.reason.as_deref(),
+        Some("needs_interactive_session")
+    );
+
+    fx.af.knob("next_refusal", "no_scope");
+    let no_scope_rep = attach.tick_once().await;
+    assert_eq!(
+        no_scope_rep.refused_runs,
+        vec![(run_busy.clone(), "no_scope".to_string())]
+    );
+    let failed_status = attach
+        .attach_status()
+        .runs
+        .get(&run_busy)
+        .cloned()
+        .expect("no_scope run status");
+    assert_eq!(failed_status.state, RunAttachState::Failed);
+    assert_eq!(failed_status.reason.as_deref(), Some("no_scope"));
+
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn backoff_five_plus_fast_exits_never_stall() {
+    let clock = Arc::new(AtomicU64::new(6_000_000));
+    let mut fx = AttachFixture::start_with(
+        "r1-fast-no-stall",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock),
+            Some(false),
+        )),
+        "printf 'transient auth outage\\n' >&2\nexit 1",
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "20");
+    let run = fx.start_fake_run(
+        "card:fastnostall",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let mut now = 6_000_000u64;
+    for attempt in 1..=6u32 {
+        clock.store(now, Ordering::SeqCst);
+        let rep = attach.tick_once().await;
+        assert_eq!(
+            rep.attached_runs,
+            vec![run.clone()],
+            "fast exit attempt {attempt} must attach, not stall: {rep:?}"
+        );
+        wait_until_async("fast-exit attempt finishes", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+        let st = attach
+            .attach_status()
+            .runs
+            .get(&run)
+            .cloned()
+            .expect("tracked run status");
+        assert_eq!(st.consecutive_fast_exits, attempt);
+        assert_eq!(st.consecutive_stalled_turns, 0);
+        assert_ne!(st.state, RunAttachState::Stalled);
+        if attempt >= 3 {
+            assert_eq!(st.state, RunAttachState::BackingOff);
+            assert_eq!(st.reason.as_deref(), Some("attach_failed"));
+            assert_eq!(st.backoff_until_ms, Some(now + 300_000));
+
+            clock.store(now + 1_000, Ordering::SeqCst);
+            let blocked = attach.tick_once().await;
+            assert!(blocked.attached_runs.is_empty(), "{blocked:?}");
+            assert!(
+                blocked
+                    .skipped
+                    .iter()
+                    .any(|(k, r)| k == "fake:card:fastnostall" && r == "backed_off"),
+                "attempt {attempt} must skip as backed_off, not stalled: {blocked:?}"
+            );
+            assert!(
+                !blocked.skipped.iter().any(|(_, r)| r == "stalled"),
+                "fast exits must never produce stalled skip: {blocked:?}"
+            );
+            let after_blocked = attach
+                .attach_status()
+                .runs
+                .get(&run)
+                .cloned()
+                .expect("status after backed_off tick");
+            assert_eq!(after_blocked.state, RunAttachState::BackingOff);
+            assert_eq!(after_blocked.consecutive_stalled_turns, 0);
+            now += 300_000;
+        } else {
+            now += 1_000;
+        }
+    }
+
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 6);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn backoff_late_admitted_immediate_exit_counts_as_fast_exit_and_unadmitted_does_not() {
+    let gate_dir = temp_root("r1-late-admit");
+    fs::create_dir_all(&gate_dir).expect("create late-admit gate dir");
+    let clock = Arc::new(AtomicU64::new(7_000_000));
+    let mut fx = AttachFixture::start_with(
+        "r1-late-admit",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock),
+            Some(false),
+        )),
+        "exit 1",
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "10");
+    let run = fx.start_fake_run(
+        "card:lateadmit",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+
+    fx.af.knob("next_exit_before_status", "1");
+    let unadmitted = attach.tick_once().await;
+    assert!(unadmitted.attached_runs.is_empty(), "{unadmitted:?}");
+    assert_eq!(
+        unadmitted.refused_runs,
+        vec![(run.clone(), "exited_before_status".to_string())]
+    );
+    wait_until_async("unadmitted watcher exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    let unadmitted_status = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("unadmitted run status");
+    assert_eq!(unadmitted_status.state, RunAttachState::Idle);
+    assert_eq!(unadmitted_status.total_attaches, 0);
+    assert_eq!(unadmitted_status.consecutive_fast_exits, 0);
+    assert_eq!(unadmitted_status.consecutive_stalled_turns, 0);
+
+    fx.af
+        .knob("admit_gate_dir", &gate_dir.display().to_string());
+    fx.af.knob("admit_immediate_exit", "1");
+    let mut base_ms = 7_000_000u64;
+    for attempt in 1..=3u32 {
+        clock.store(base_ms, Ordering::SeqCst);
+        let clock_for_gate = Arc::clone(&clock);
+        let gate_for_task = gate_dir.clone();
+        let admit_time = base_ms + 15_000;
+        let releaser = tokio::spawn(async move {
+            wait_until_async("fake af reaches pre-admit gate", || {
+                gate_for_task.join("waiting").exists()
+            })
+            .await;
+            clock_for_gate.store(admit_time, Ordering::SeqCst);
+            fs::write(gate_for_task.join("release"), "go").expect("release late admit");
+        });
+        let rep = attach.tick_once().await;
+        releaser.await.expect("releaser join");
+        assert_eq!(rep.attached_runs, vec![run.clone()], "attempt {attempt}");
+        wait_until_async("late-admitted worker exits", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+        let st = attach
+            .attach_status()
+            .runs
+            .get(&run)
+            .cloned()
+            .expect("late-admitted run status");
+        assert_eq!(
+            st.consecutive_fast_exits, attempt,
+            "late admitted immediate exit must count from admission time: {st:?}"
+        );
+        assert_eq!(st.total_attaches, u64::from(attempt));
+        assert_eq!(st.consecutive_stalled_turns, 0);
+        assert_eq!(st.last_exit_code, Some(1));
+        if attempt == 3 {
+            assert_eq!(st.state, RunAttachState::BackingOff);
+            assert_eq!(st.reason.as_deref(), Some("attach_failed"));
+            assert_eq!(st.backoff_until_ms, Some(admit_time + 300_000));
+        }
+        base_ms = admit_time + 1_000;
+    }
+
+    fx.shutdown_server().await;
+    let _ = fs::remove_dir_all(&gate_dir);
+}
+
+#[tokio::test]
+async fn backoff_reset_run_limits_clears_stalled_and_reattaches() {
+    let gate_dir = temp_root("r1-reset-stalled");
+    fs::create_dir_all(&gate_dir).expect("create reset-stalled gate dir");
+    let worker_script = format!(
+        "seq=$(cat \"{d}/seq\" 2>/dev/null || printf 0)\n\
+         seq=$((seq + 1))\n\
+         printf '%s' \"$seq\" > \"{d}/seq\"\n\
+         printf 'started\\n' > \"{d}/turn-$seq.started\"\n\
+         while [ ! -f \"{d}/turn-$seq.release\" ]; do sleep 0.01; done\n\
+         exit 0",
+        d = gate_dir.display()
+    );
+    let clock = Arc::new(AtomicU64::new(8_000_000));
+    let mut fx = AttachFixture::start_with(
+        "r1-reset-stalled",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock),
+            Some(false),
+        )),
+        &worker_script,
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "20");
+    let run = fx.start_fake_run(
+        "card:resetstall",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    for turn in 1..=5u32 {
+        let rep = attach.tick_once().await;
+        assert_eq!(rep.attached_runs, vec![run.clone()], "turn {turn}");
+        wait_until_async("stall turn starts", || {
+            gate_dir.join(format!("turn-{turn}.started")).exists()
+        })
+        .await;
+        clock.fetch_add(15_000, Ordering::SeqCst);
+        fs::write(gate_dir.join(format!("turn-{turn}.release")), "go").expect("release stall turn");
+        wait_until_async("stall turn exits", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+    }
+
+    let stalled_tick = attach.tick_once().await;
+    assert!(stalled_tick.attached_runs.is_empty(), "{stalled_tick:?}");
+    assert!(
+        stalled_tick
+            .skipped
+            .iter()
+            .any(|(k, r)| k == "fake:card:resetstall" && r == "stalled"),
+        "{stalled_tick:?}"
+    );
+    let before_reset = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("stalled status before reset");
+    assert_eq!(before_reset.state, RunAttachState::Stalled);
+    assert_eq!(before_reset.consecutive_stalled_turns, 5);
+
+    assert!(attach.reset_run_limits(&run));
+    let after_reset = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("status immediately after reset");
+    assert_eq!(after_reset.state, RunAttachState::Idle);
+    assert_eq!(after_reset.reason, None);
+    assert_eq!(after_reset.consecutive_stalled_turns, 0);
+    assert_eq!(after_reset.consecutive_fast_exits, 0);
+    assert_eq!(after_reset.backoff_until_ms, None);
+
+    let reattached = attach.tick_once().await;
+    assert_eq!(reattached.attached_runs, vec![run.clone()]);
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 6);
+    wait_until_async("turn 6 starts after reset", || {
+        gate_dir.join("turn-6.started").exists()
+    })
+    .await;
+    let live_after_reset = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("live status after reset");
+    assert_eq!(live_after_reset.state, RunAttachState::Attached);
+    assert_eq!(live_after_reset.consecutive_stalled_turns, 0);
+
+    fs::write(gate_dir.join("turn-6.release"), "go").expect("release turn 6");
+    wait_until_async("turn 6 exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+
+    fx.shutdown_server().await;
+    let _ = fs::remove_dir_all(&gate_dir);
+}
+
+#[tokio::test]
+async fn backoff_reset_run_limits_clears_backing_off_and_reattaches() {
+    let gate_dir = temp_root("r1-reset-backoff");
+    fs::create_dir_all(&gate_dir).expect("create reset-backoff gate dir");
+    let worker_script = format!(
+        "seq=$(cat \"{d}/seq\" 2>/dev/null || printf 0)\n\
+         seq=$((seq + 1))\n\
+         printf '%s' \"$seq\" > \"{d}/seq\"\n\
+         if [ \"$seq\" -le 3 ]; then\n\
+           printf 'fast crash %s\\n' \"$seq\" >&2\n\
+           exit 1\n\
+         fi\n\
+         printf 'started\\n' > \"{d}/turn-$seq.started\"\n\
+         while [ ! -f \"{d}/turn-$seq.release\" ]; do sleep 0.01; done\n\
+         exit 0",
+        d = gate_dir.display()
+    );
+    let clock = Arc::new(AtomicU64::new(9_000_000));
+    let mut fx = AttachFixture::start_with(
+        "r1-reset-backoff",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock),
+            Some(false),
+        )),
+        &worker_script,
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "10");
+    let run = fx.start_fake_run(
+        "card:resetbackoff",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    for attempt in 1..=3u32 {
+        clock.store(9_000_000 + u64::from(attempt - 1) * 1_000, Ordering::SeqCst);
+        let rep = attach.tick_once().await;
+        assert_eq!(rep.attached_runs, vec![run.clone()], "attempt {attempt}");
+        wait_until_async("fast crash finishes", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+    }
+
+    clock.store(9_003_000, Ordering::SeqCst);
+    let blocked = attach.tick_once().await;
+    assert!(blocked.attached_runs.is_empty(), "{blocked:?}");
+    assert!(
+        blocked
+            .skipped
+            .iter()
+            .any(|(k, r)| k == "fake:card:resetbackoff" && r == "backed_off"),
+        "{blocked:?}"
+    );
+    let before_reset = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("backed off status before reset");
+    assert_eq!(before_reset.state, RunAttachState::BackingOff);
+    assert_eq!(before_reset.consecutive_fast_exits, 3);
+    assert_eq!(before_reset.backoff_until_ms, Some(9_302_000));
+
+    assert!(attach.reset_run_limits(&run));
+    let after_reset = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("status immediately after backoff reset");
+    assert_eq!(after_reset.state, RunAttachState::Idle);
+    assert_eq!(after_reset.reason, None);
+    assert_eq!(after_reset.consecutive_fast_exits, 0);
+    assert_eq!(after_reset.consecutive_stalled_turns, 0);
+    assert_eq!(after_reset.backoff_until_ms, None);
+    assert_eq!(after_reset.last_exit_code, None);
+    assert_eq!(after_reset.last_stderr_tail, None);
+
+    let reattached = attach.tick_once().await;
+    assert_eq!(reattached.attached_runs, vec![run.clone()]);
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 4);
+    wait_until_async("turn 4 starts after backoff reset", || {
+        gate_dir.join("turn-4.started").exists()
+    })
+    .await;
+    let live_after_reset = attach
+        .attach_status()
+        .runs
+        .get(&run)
+        .cloned()
+        .expect("live status after backoff reset");
+    assert_eq!(live_after_reset.state, RunAttachState::Attached);
+    assert_eq!(live_after_reset.consecutive_fast_exits, 0);
+
+    fs::write(gate_dir.join("turn-4.release"), "go").expect("release turn 4");
+    wait_until_async("turn 4 exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+
+    fx.shutdown_server().await;
+    let _ = fs::remove_dir_all(&gate_dir);
 }
