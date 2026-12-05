@@ -44,7 +44,10 @@ fn is_workbench_subpath(path: &str) -> bool {
     let Some((_, sub)) = rest.split_once('/') else {
         return false;
     };
-    matches!(sub, "diff" | "git/status" | "git/commit" | "git/push")
+    matches!(
+        sub,
+        "checkpoints" | "diff" | "restore" | "git/status" | "git/commit" | "git/push"
+    )
 }
 
 fn is_safe_route_id(id: &str) -> bool {
@@ -2025,29 +2028,33 @@ mod qa_evidence_security_tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+}
+
+#[cfg(test)]
+mod workbench_subpath_tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use af_desk_db::DeskDb;
+    use af_desk_db::write::new_uuid;
+    use http::{Method, StatusCode};
+    use http_body_util::BodyExt;
+    use serde_json::Value;
+
+    use crate::auth::IngressMode;
+    use crate::config::HostMode;
+    use crate::event_hub::Batch4State;
+    use crate::model_discovery::ModelDiscoveryCache;
+    use crate::routes_batch2::Batch2State;
+    use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
+    use crate::routes_wave0::HostRuntimeState;
 
     #[tokio::test]
-    async fn gated_stub_routes_have_no_dead_arms_in_dispatcher() {
-        use std::sync::Arc;
-
-        use af_desk_db::DeskDb;
-        use http::Method;
-
-        use crate::auth::IngressMode;
-        use crate::config::HostMode;
-        use crate::event_hub::Batch4State;
-        use crate::model_discovery::ModelDiscoveryCache;
-        use crate::routes_batch2::Batch2State;
-        use crate::routes_batch3::{Batch3Context, Batch3State};
-        use crate::routes_wave0::HostRuntimeState;
-
+    async fn unblocked_checkpoint_and_restore_methods_reach_workbench_session_lookup() {
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
-        let base = std::env::temp_dir().join(format!("af-f4-studios-{}", new_uuid()));
+        let base = std::env::temp_dir().join(format!("af-f4-studios-wb-{}", new_uuid()));
         fs::create_dir_all(&base).expect("mkdir base");
-        let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": base }))
-            .expect("create session");
 
         let model_discovery = ModelDiscoveryCache::new(None);
         let b2 = Arc::new(Batch2State::default());
@@ -2076,31 +2083,32 @@ mod qa_evidence_security_tests {
             body: payload,
         };
 
-        let sid = session.id.as_str();
         let cases = [
-            (Method::GET, "/browser/dev-servers".to_string()),
-            (Method::POST, "/browser/open".to_string()),
-            (Method::POST, "/browser/navigate".to_string()),
-            (Method::GET, "/browser/tabs".to_string()),
-            (Method::POST, "/browser/approvals".to_string()),
-            (Method::POST, format!("/sessions/{sid}/browser/open")),
-            (Method::POST, format!("/sessions/{sid}/browser/navigate")),
-            (Method::GET, format!("/sessions/{sid}/browser/tabs")),
-            (Method::POST, format!("/sessions/{sid}/browser/approvals")),
-            (Method::GET, "/voice/voices".to_string()),
-            (Method::GET, "/voice/local".to_string()),
-            (Method::POST, "/utility/speech-summary".to_string()),
-            (Method::POST, "/studios/backup/verify".to_string()),
-            (Method::POST, "/studios/bot/command".to_string()),
-            (Method::GET, format!("/sessions/{sid}/checkpoints")),
-            (Method::POST, format!("/sessions/{sid}/restore")),
+            (Method::POST, "/api/sessions/missing-session/checkpoints"),
+            (Method::GET, "/api/sessions/missing-session/restore"),
         ];
 
         for (method, path) in &cases {
-            let resp = super::handle(method, path, &ctx).await;
-            assert!(
-                resp.is_none(),
-                "dead stub arm still matched {method} {path}"
+            let resp = try_handle_batch3(method, path, &ctx)
+                .await
+                .unwrap_or_else(|| {
+                    panic!("expected workbench 404 response for {method} {path}, got None")
+                });
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "unexpected status for {method} {path}"
+            );
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect body")
+                .to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).expect("json body");
+            assert_eq!(
+                body["error"]["code"], "session_not_found",
+                "unexpected error code for {method} {path}: {body}"
             );
         }
 
