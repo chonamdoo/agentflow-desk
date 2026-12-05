@@ -25,12 +25,8 @@ pub fn migrate_legacy_project_autonomy_mode_on_conn(
 }
 
 /// Canonical Dark Factory project autonomy modes.
-pub const FACTORY_AUTONOMY_MODES: &[&str] = &[
-    "manual",
-    "assisted",
-    "software_factory",
-    "dark_factory",
-];
+pub const FACTORY_AUTONOMY_MODES: &[&str] =
+    &["manual", "assisted", "software_factory", "dark_factory"];
 
 /// Normalizes a Dark Factory project autonomy mode string to its canonical wire value.
 pub fn normalize_factory_autonomy_mode(raw: &str) -> Option<&'static str> {
@@ -105,6 +101,13 @@ fn filter_closed_unmerged_merge_checks(value: &mut Value) {
 fn is_held_factory_item(stage: &str, item: &Value) -> bool {
     stage.trim().eq_ignore_ascii_case("held")
         || item.get("held").and_then(Value::as_bool) == Some(true)
+}
+
+const FACTORY_WORKER_DETACHED_REASON: &str = "no_autonomous_worker_attached";
+const FACTORY_SCOUT_NOT_IMPLEMENTED_REASON: &str = "scout_not_implemented";
+
+fn factory_worker_status() -> Value {
+    json!({ "attached": false, "reason": FACTORY_WORKER_DETACHED_REASON })
 }
 
 fn parse_existing_loop_object(raw: Option<String>) -> Value {
@@ -322,6 +325,11 @@ impl DeskDb {
                         |r| r.get(0),
                     )
                     .optional()?;
+                let reason = if act == "scout" {
+                    FACTORY_SCOUT_NOT_IMPLEMENTED_REASON
+                } else {
+                    FACTORY_WORKER_DETACHED_REASON
+                };
                 let mut loop_obj = parse_existing_loop_object(existing_loop);
                 if let Some(map) = loop_obj.as_object_mut() {
                     map.insert(
@@ -332,10 +340,7 @@ impl DeskDb {
                     map.insert("lastCheckedAt".to_string(), Value::String(now.clone()));
                     map.insert("queuedCount".to_string(), Value::from(queued_count));
                     map.insert("executed".to_string(), Value::Bool(false));
-                    map.insert(
-                        "reason".to_string(),
-                        Value::String("no_autonomous_worker_attached".to_string()),
-                    );
+                    map.insert("reason".to_string(), Value::String(reason.to_string()));
                 }
                 let loop_json = serde_json::to_string(&loop_obj)?;
                 tx.execute(
@@ -357,7 +362,8 @@ impl DeskDb {
                     "action": act,
                     "executed": false,
                     "queuedCount": queued_count,
-                    "reason": "no_autonomous_worker_attached",
+                    "reason": reason,
+                    "worker": factory_worker_status(),
                     "loop": loop_obj,
                     "updatedAt": now
                 }))
@@ -382,12 +388,7 @@ impl DeskDb {
                     params![vp, now, pid],
                 )?;
                 let updated = get_project_on_conn(tx, &pid)?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "project.updated",
-                    &json!({ "project": updated }),
-                )?;
+                append_event_on_conn(tx, None, "project.updated", &json!({ "project": updated }))?;
                 Ok(updated)
             })
         })
@@ -511,7 +512,8 @@ impl DeskDb {
                 "items": items,
                 "held": held,
                 "digests": digests,
-                "lessons": lessons
+                "lessons": lessons,
+                "worker": factory_worker_status()
             }))
         })
     }
@@ -1007,7 +1009,9 @@ mod tests {
         assert_eq!(reloaded.autonomy_mode, "dark_factory");
         assert_eq!(reloaded.factory_limits, Some(json!({ "maxConcurrent": 2 })));
 
-        let state = db.get_factory_project_state(&proj.id).expect("factory state");
+        let state = db
+            .get_factory_project_state(&proj.id)
+            .expect("factory state");
         assert_eq!(state["loop"]["state"], "idle");
         assert_eq!(state["loop"]["loop"]["mode"], "dark_factory");
     }
@@ -1092,7 +1096,11 @@ mod tests {
             .as_array()
             .expect("mergeChecks array");
         assert_eq!(checks.len(), 4);
-        assert!(checks.iter().all(|c| c["prNumber"] != 10 && c["prNumber"] != 11));
+        assert!(
+            checks
+                .iter()
+                .all(|c| c["prNumber"] != 10 && c["prNumber"] != 11)
+        );
         assert!(checks.iter().any(|c| c["prNumber"] == 12));
         assert!(checks.iter().any(|c| c["prNumber"] == 13));
         assert!(checks.iter().any(|c| c["name"] == "ci/build"));
@@ -1119,12 +1127,8 @@ mod tests {
             .create_project(&json!({ "name": "Atomic Probe", "path": "/tmp/probe" }))
             .expect("create project");
 
-        db.set_project_factory_mode(
-            &proj.id,
-            "autopilot",
-            Some(&json!({ "maxConcurrent": 3 })),
-        )
-        .expect("set autopilot -> software_factory");
+        db.set_project_factory_mode(&proj.id, "autopilot", Some(&json!({ "maxConcurrent": 3 })))
+            .expect("set autopilot -> software_factory");
         assert_eq!(
             db.get_project(&proj.id).expect("reload").autonomy_mode,
             "software_factory"
@@ -1179,7 +1183,9 @@ mod tests {
             db.patch_settings_json(&dir, &json!({ "autonomy": { "default": "full" } }))
                 .expect("set global default full");
             let (proj, _) = db
-                .create_project(&json!({ "name": "Legacy Restricted", "path": dir.display().to_string() }))
+                .create_project(
+                    &json!({ "name": "Legacy Restricted", "path": dir.display().to_string() }),
+                )
                 .expect("create project");
             db.with_conn(|conn| {
                 conn.execute(
@@ -1193,7 +1199,9 @@ mod tests {
         };
 
         let reopened = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen migrated db");
-        let migrated = reopened.get_project(&proj_id).expect("load migrated project");
+        let migrated = reopened
+            .get_project(&proj_id)
+            .expect("load migrated project");
         assert_eq!(migrated.autonomy.as_deref(), Some("read_only"));
         assert_eq!(migrated.autonomy_mode, "assisted");
 

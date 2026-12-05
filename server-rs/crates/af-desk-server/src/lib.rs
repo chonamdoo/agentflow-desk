@@ -14,6 +14,7 @@ pub mod chat_attachments;
 pub mod computer_use;
 pub mod config;
 pub mod disk_guard;
+pub mod event_hub;
 pub mod factory;
 pub mod features;
 pub mod hill_climb_runs;

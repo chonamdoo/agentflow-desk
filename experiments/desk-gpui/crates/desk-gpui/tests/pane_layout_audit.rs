@@ -2226,9 +2226,16 @@ fn measure_turn_diff(window: &mut Window, cx: &mut App, failures: &mut Vec<Strin
     use serde_json::json;
 
     for width in [320.0, 780.0] {
-        for count in [0, 1, 6, 24, 64] {
+        for (count, evidence) in [
+            (0, false),
+            (0, true),
+            (1, true),
+            (6, true),
+            (24, true),
+            (64, true),
+        ] {
             let mut raw = json!({"id":"history","kind":"assistant_message","status":"completed","text":"확인한 파일 기록입니다."});
-            if count != 0 {
+            if evidence {
                 let files: Vec<_> = (0..count).map(|n| json!({
                     "path":format!("src/대화/지난_응답의_파일_기록_{n}.rs"),
                     "action":"edit","state":"reported",
@@ -2258,7 +2265,9 @@ fn measure_turn_diff(window: &mut Window, cx: &mut App, failures: &mut Vec<Strin
                 );
                 pane
             });
-            for phase in if count == 0 {
+            for phase in if !evidence {
+                &["absent"][..]
+            } else if count == 0 {
                 &["missing"][..]
             } else {
                 &["compact", "expanded", "collapsed"][..]
@@ -2270,6 +2279,14 @@ fn measure_turn_diff(window: &mut Window, cx: &mut App, failures: &mut Vec<Strin
                 let outer = prepaint_entity_in_window(pane.clone(), width, 720.0, window, cx);
                 let map = probe.lock().unwrap();
                 let case = format!("turn_diff/{phase} width={width} records={count}");
+                if *phase == "absent" {
+                    if map.contains_key("file-summary") || !map.contains_key("thread-list") {
+                        failures.push(format!(
+                            "{case}: response without file evidence shows a file summary"
+                        ));
+                    }
+                    continue;
+                }
                 let Some(summary) = map.get("file-summary").copied() else {
                     failures.push(format!("{case}: missing response summary"));
                     continue;
@@ -5099,6 +5116,7 @@ fn measure_all_secondary_screens(
                     lesson: json!({ "summary": "실측 검증 우선" }),
                     last_seen_at: "2026-12-04T00:00:00Z".to_string(),
                 }],
+                worker: None,
             }),
             Some(FactoryScorecard {
                 project_id: "p1".to_string(),
