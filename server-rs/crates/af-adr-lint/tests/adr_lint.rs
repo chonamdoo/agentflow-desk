@@ -3531,6 +3531,36 @@ fn design_token_baseline_staged_reads_the_index() {
 }
 
 #[test]
+fn design_token_baseline_staged_renames_come_from_the_index() {
+    let copy = "experiments/desk-gpui/crates/desk-gpui/src/reports_copy.rs";
+    let repo = token_repo(
+        "token-staged-rename",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    repo.write(copy, TOKEN_PANE_BODY);
+    repo.write(
+        TOKEN_BASELINE,
+        &token_baseline_json(&[(copy, [1, 0, 0, 1]), (TOKEN_PANE, [1, 0, 0, 1])]),
+    );
+    run_git_cmd(repo.path(), &["add", copy, TOKEN_BASELINE]);
+    fs::remove_file(repo.path().join(TOKEN_PANE)).expect("remove working copy");
+
+    let root = repo.path().to_str().expect("utf8 path");
+    let out = run_cli(
+        &["--staged", "--check-design-tokens", "--repo-root", root],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "P1 baseline for {copy} rises from 0 to 1 against HEAD"
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn design_token_baseline_ignores_untracked_scratch_files() {
     let repo = token_repo(
         "token-untracked",
