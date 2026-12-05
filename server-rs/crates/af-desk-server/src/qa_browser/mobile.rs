@@ -14,6 +14,7 @@ use super::png_diff::{DEFAULT_PIXEL_THRESHOLD, compare_pngs};
 use super::policy::PNG_MAGIC;
 use super::process::PrivateDirectory;
 use super::{QaError, QaResult};
+use crate::capability::{Capability, Reason};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_INPUT_TEXT_BYTES: usize = 4096;
@@ -1464,7 +1465,11 @@ async fn boot_android_avd(avd: &str) -> QaResult<()> {
     cmd.process_group(0);
     let _child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
-            QaError::unavailable("Mobile device tooling is unavailable")
+            QaError::unavailable(
+                Capability::QaMobileTooling,
+                Reason::MissingDependency,
+                "Mobile device tooling is unavailable",
+            )
         } else {
             QaError::browser("Could not launch Android emulator")
         }
@@ -1524,6 +1529,8 @@ async fn shutdown_android_emulator(serial: &str) -> QaResult<()> {
 pub(crate) fn check_id(platform: Platform, id: &str) -> QaResult<()> {
     if platform == Platform::Android && id.starts_with("avd:") {
         return Err(QaError::unavailable(
+            Capability::QaMobileTooling,
+            Reason::MissingDependency,
             "Android virtual device is not running",
         ));
     }
@@ -1575,7 +1582,11 @@ async fn tool_output(program: &str, args: &[&str]) -> QaResult<std::process::Out
     .map_err(|_| QaError::timeout("Mobile device command timed out"))?
     .map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
-            QaError::unavailable("Mobile device tooling is unavailable")
+            QaError::unavailable(
+                Capability::QaMobileTooling,
+                Reason::MissingDependency,
+                "Mobile device tooling is unavailable",
+            )
         } else {
             QaError::browser("Could not run mobile device command")
         }
@@ -1588,6 +1599,12 @@ async fn tool(program: &str, args: &[&str]) -> QaResult<Vec<u8>> {
         return Err(QaError::browser("Mobile device command failed"));
     }
     Ok(output.stdout)
+}
+
+pub(crate) fn device_tooling_present() -> bool {
+    ["adb", "xcrun"]
+        .into_iter()
+        .any(|program| tool_path(program).is_file())
 }
 
 fn tool_path(program: &str) -> PathBuf {
@@ -1990,7 +2007,11 @@ Flags,IntendedVsync,Vsync,OldestInputEvent,NewestInputEvent,HandleInputStart,Ani
         assert!(physical.message.contains("Only Android emulators can be shut down"));
 
         let stopped_avd = parse_shutdown_target(Platform::Android, "avd:Medium_Phone").unwrap_err();
-        assert_eq!(stopped_avd.status, hyper::StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(stopped_avd.status, hyper::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            stopped_avd.capability,
+            Some((Capability::QaMobileTooling, Reason::MissingDependency))
+        );
 
         let bad_android = parse_shutdown_target(Platform::Android, "../emulator-5554").unwrap_err();
         assert_eq!(bad_android.status, hyper::StatusCode::BAD_REQUEST);

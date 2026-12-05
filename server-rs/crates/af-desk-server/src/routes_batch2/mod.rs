@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+use crate::capability::ProbeCtx;
 use crate::model_discovery::ModelDiscoveryCache;
 use crate::routes_batch1::Batch1Context;
 use crate::routes_wave0::{HostRuntimeState, json_error_opts};
@@ -893,6 +894,7 @@ impl<'a> Batch2Context<'a> {
             skip_csp: self.skip_csp,
             host_mode: self.host_state.current_mode(),
             raw_query: self.raw_query,
+            capability_probe: ProbeCtx::default(),
         }
     }
 }

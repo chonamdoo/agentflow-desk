@@ -37,6 +37,7 @@ use crate::body_limit::{
 use crate::boot_hold::{
     StartupPlan, StartupStep, boot_hold_response, is_boot_hold_blocked_start_path,
 };
+use crate::capability::{self, ProbeCtx};
 use crate::computer_use::ComputerUseManager;
 use crate::config::{Config, HostMode};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
@@ -2048,6 +2049,13 @@ fn ws_rejected_response(resp: Response<BoxBody>, is_head: bool) -> Response<BoxB
     with_close_header(out)
 }
 
+fn ws_capability_rejected_response(resp: Response<BoxBody>, is_head: bool) -> Response<BoxBody> {
+    if is_head {
+        return ws_rejected_response(resp, is_head);
+    }
+    with_close_header(crate::auth::enforce_cors_credentials_guard(resp))
+}
+
 fn dispatch_service_request(
     req: Request<Incoming>,
     req_id: u64,
@@ -2557,6 +2565,19 @@ async fn handle_http_request(
         } else {
             None
         };
+        if !auth_parts.proxy_only
+            && state.db.is_some()
+            && let Some(resp) = capability::gate(
+                &parts.method,
+                &auth_parts.decoded_path,
+                &capability_probe(&state),
+                csp_host,
+                skip_csp,
+            )
+        {
+            let resp = boxed_response(attach_cookie(resp, auth_parts.set_cookie));
+            return Ok(ws_capability_rejected_response(resp, is_head));
+        }
         if let Some(db) = state.db.as_ref()
             && let Some((resp, fut_opt)) = try_handle_batch4_ws(Batch4WsParams {
                 parts: &parts,
@@ -2679,6 +2700,10 @@ fn qa_artifact_too_large_response(
     ))
 }
 
+fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
+    ProbeCtx::new(Some(&state.computer_use)).with_qa_browser(state.qa_browser.as_deref())
+}
+
 fn is_boot_hold_blocked(
     state: &ServerState,
     method: &Method,
@@ -2728,6 +2753,22 @@ async fn dispatch_authenticated(
             boot_hold_response(csp_host_ref, skip_csp),
             set_cookie,
         )));
+    }
+
+    if !proxy_only
+        && state.db.is_some()
+        && let Some(resp) = capability::gate(
+            &parts.method,
+            &decoded_path,
+            &capability_probe(state),
+            csp_host_ref,
+            skip_csp,
+        )
+    {
+        return Ok(finalize_local_response(
+            attach_cookie(resp, set_cookie),
+            parts.method == Method::HEAD,
+        ));
     }
 
     let wave0_ctx = Wave0Context {
@@ -2904,6 +2945,7 @@ async fn dispatch_authenticated(
             skip_csp,
             host_mode: state.host_state.current_mode(),
             raw_query: parts.uri.query(),
+            capability_probe: capability_probe(state),
         };
         if let Some(resp) = try_handle_batch1(&parts.method, &decoded_path, &batch1_ctx).await {
             return Ok(finalize_local_response(

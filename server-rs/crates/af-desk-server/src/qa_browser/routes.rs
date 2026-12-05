@@ -12,6 +12,7 @@ use super::mobile::{
 use super::policy::{Viewport, browser_url};
 use super::session::{Assertions, Input, Key, Session};
 use super::{QaBrowserManager, QaError, QaResult};
+use crate::capability::{Capability, Reason};
 
 pub(crate) async fn handle(
     method: &Method,
@@ -156,7 +157,11 @@ async fn mobile_screenshot(platform: &str, id: &str) -> QaResult<Reply> {
 async fn mobile_input(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
+        return Err(QaError::unavailable(
+            Capability::QaIosSimulatorInput,
+            Reason::NotBuilt,
+            IOS_TOUCH_BLOCKED_REASON,
+        ));
     }
     mobile::check_id(platform, id)?;
     let body = JsonBody::parse(body)?;
@@ -195,7 +200,11 @@ async fn mobile_shutdown(platform: &str, id: &str) -> QaResult<Reply> {
 async fn mobile_hierarchy(platform: &str, id: &str) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(IOS_HIERARCHY_BLOCKED_REASON));
+        return Err(QaError::unavailable(
+            Capability::QaIosSimulatorInput,
+            Reason::NotBuilt,
+            IOS_HIERARCHY_BLOCKED_REASON,
+        ));
     }
     mobile::android_hierarchy(id).await.map(Reply::ok)
 }
@@ -203,7 +212,11 @@ async fn mobile_hierarchy(platform: &str, id: &str) -> QaResult<Reply> {
 async fn mobile_element_action(platform: &str, id: &str, body: &[u8]) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(IOS_TOUCH_BLOCKED_REASON));
+        return Err(QaError::unavailable(
+            Capability::QaIosSimulatorInput,
+            Reason::NotBuilt,
+            IOS_TOUCH_BLOCKED_REASON,
+        ));
     }
     let body = JsonBody::parse(body)?;
     let action = body.mobile_element_action()?;
@@ -219,7 +232,11 @@ async fn mobile_baseline(
 ) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(IOS_BASELINE_BLOCKED_REASON));
+        return Err(QaError::unavailable(
+            Capability::QaIosSimulatorInput,
+            Reason::NotBuilt,
+            IOS_BASELINE_BLOCKED_REASON,
+        ));
     }
     mobile::android_capture_baseline(id, manager.mobile_baselines())
         .await
@@ -233,7 +250,11 @@ async fn mobile_compare(
 ) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(IOS_BASELINE_BLOCKED_REASON));
+        return Err(QaError::unavailable(
+            Capability::QaIosSimulatorInput,
+            Reason::NotBuilt,
+            IOS_BASELINE_BLOCKED_REASON,
+        ));
     }
     mobile::android_compare_baseline(id, manager.mobile_baselines())
         .await
@@ -259,7 +280,11 @@ async fn mobile_framestats_from_body(platform: &str, id: &str, body: &[u8]) -> Q
 async fn mobile_framestats(platform: &str, id: &str, package: &str) -> QaResult<Reply> {
     let platform = Platform::parse(platform)?;
     if platform == Platform::Ios {
-        return Err(QaError::unavailable(IOS_FRAMESTATS_BLOCKED_REASON));
+        return Err(QaError::unavailable(
+            Capability::QaIosSimulatorInput,
+            Reason::NotBuilt,
+            IOS_FRAMESTATS_BLOCKED_REASON,
+        ));
     }
     mobile::android_framestats(id, package).await.map(Reply::ok)
 }
@@ -668,7 +693,11 @@ mod tests {
         .unwrap()
         .err()
         .unwrap();
-        assert_eq!(stopped_avd.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(stopped_avd.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            stopped_avd.capability,
+            Some((Capability::QaMobileTooling, Reason::MissingDependency))
+        );
 
         let bad_ios = handle(
             &Method::POST,

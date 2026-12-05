@@ -1,0 +1,313 @@
+#!/bin/sh
+set -u
+
+st="$(cd "$(dirname "$0")" && pwd)/fake-af-state"
+mkdir -p "$st/runs" "$st/wt"
+
+HOST_ID="0190a1b2-c3d4-7e5f-8a9b-00000000f00d"
+DONE_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+HEAD_SHA="0123456789abcdef0123456789abcdef01234567"
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+
+record="CALL
+HUMAN ${AF_HUMAN_SURFACE:-unset}
+CWD $(pwd -P)
+"
+for a in "$@"; do
+  record="${record}ARG ${a}
+"
+done
+until mkdir "$st/calls.lock" 2>/dev/null; do sleep 0.01; done
+printf '%sEND\n' "$record" >> "$st/calls.log"
+rmdir "$st/calls.lock"
+
+read_file() {
+  if [ -f "$1" ]; then cat "$1"; else printf '%s' "$2"; fi
+}
+
+card_state_of() {
+  d="$st/runs/$1"
+  desired=$(read_file "$d/desired" live)
+  if [ "$desired" = aborted ]; then
+    printf CANCELLED
+  elif [ "$desired" = done ]; then
+    printf READY_TO_MERGE
+  elif [ -d "$d/lock" ]; then
+    printf WORKING
+  else
+    printf IDLE
+  fi
+}
+
+host_json_of() {
+  h=$(read_file "$st/runs/$1/host" "")
+  if [ -n "$h" ]; then printf '"%s"' "$h"; else printf null; fi
+}
+
+exec_args_json_of() {
+  sep=""
+  printf '['
+  if [ -f "$st/runs/$1/exec_args" ]; then
+    while IFS= read -r line; do
+      printf '%s"%s"' "$sep" "$line"
+      sep=","
+    done < "$st/runs/$1/exec_args"
+  fi
+  printf ']'
+}
+
+run_json() {
+  d="$st/runs/$1"
+  desired=$(read_file "$d/desired" live)
+  extra=""
+  if [ "$desired" = done ]; then
+    extra=$(printf ',"run_done_event_sha256":"%s","summary":{"sha":"%s","run_done_event_sha256":"%s"}' "$DONE_SHA" "$HEAD_SHA" "$DONE_SHA")
+  fi
+  printf '{"run":"%s","origin":"%s","host":%s,"desired":"%s","card_state":"%s","attempt":{"task":"t1","n":%s},"turns":%s,"worktree":"%s","branch":"af/%s","exec_args":%s%s}' \
+    "$1" "$(cat "$d/origin")" "$(host_json_of "$1")" "$desired" "$(card_state_of "$1")" \
+    "$(read_file "$d/attempt_n" 1)" "$(read_file "$d/turns" 0)" "$(cat "$d/worktree")" "$1" \
+    "$(exec_args_json_of "$1")" "$extra"
+}
+
+card_json() {
+  d="$st/runs/$1"
+  printf '{"key":"%s","origin":"%s","card_state":"%s","host":%s,"run":"%s"}' \
+    "$(cat "$d/origin")" "$(cat "$d/origin")" "$(card_state_of "$1")" "$(host_json_of "$1")" "$1"
+}
+
+all_runs() {
+  for d in "$st/runs"/*; do
+    [ -d "$d" ] && basename "$d"
+  done
+}
+
+join_json() {
+  sep=""
+  for r in $2; do
+    printf '%s' "$sep"
+    "$1" "$r"
+    sep=","
+  done
+}
+
+refuse_scope() {
+  if [ -n "$status_file" ]; then
+    printf '{"scope":"refused","code":"%s"}\n' "$1" > "$status_file"
+  fi
+  printf 'af: %s\n' "$1" >&2
+  exit "$2"
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+  state-root)
+    if [ -f "$st/state_root" ]; then
+      printf '{"resolved":"%s"}\n' "$(cat "$st/state_root")"
+      exit 0
+    fi
+    exit 1
+    ;;
+  host)
+    if [ "${1:-}" = id ] && [ $# -eq 1 ]; then
+      if [ -f "$st/host_id_fail" ]; then
+        printf 'af: cannot resolve or initialize host-id\n' >&2
+        exit 1
+      fi
+      if [ -n "${AGENT_FLOW_STATE_ROOT:-}" ] && [ -f "$AGENT_FLOW_STATE_ROOT/host-id" ]; then
+        cat "$AGENT_FLOW_STATE_ROOT/host-id"
+        exit 0
+      fi
+      printf '%s\n' "$HOST_ID"
+      exit 0
+    fi
+    printf 'af: unsupported host command\n' >&2
+    exit 2
+    ;;
+  start)
+    request=""; origin=""; host=""; task=""; exec_args=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --request-id) request="$2"; shift 2 ;;
+        --origin) origin="$2"; shift 2 ;;
+        --host) host="$2"; shift 2 ;;
+        --exec-arg) exec_args="${exec_args}${2}
+"; shift 2 ;;
+        --title|--provider|--composition|--model|--effort|--route|--flow|--reason|--spec|--profile)
+          shift 2 ;;
+        --*) shift ;;
+        *) task="$1"; shift ;;
+      esac
+    done
+    if [ -n "$request" ] && ! printf '%s' "$request" | grep -Eq "$UUID_RE"; then
+      printf '{"refused":"invalid_request_id"}\n'
+      exit 2
+    fi
+    if [ -n "$origin" ] && ! printf '%s' "$origin" | grep -Eq '^[a-z]+:[A-Za-z0-9_-]{1,64}$'; then
+      printf '{"refused":"invalid_origin","message":"--origin must match ^[a-z]+:[A-Za-z0-9_-]{1,64}$"}\n'
+      printf 'af: invalid_origin\n' >&2
+      exit 2
+    fi
+    if [ -n "$host" ] && ! printf '%s' "$host" | grep -Eq "$UUID_RE"; then
+      printf '{"refused":"invalid_host"}\n'
+      printf 'af: invalid_host\n' >&2
+      exit 2
+    fi
+    if [ -n "$host" ] && [ -f "$st/kit_caps" ] && ! grep -q 'afdesk/2' "$st/kit_caps"; then
+      printf 'af: kit_too_old: installed kit lacks required capability "afdesk/2"\n' >&2
+      exit 78
+    fi
+    n=$(( $(read_file "$st/seq" 0) + 1 ))
+    printf '%s' "$n" > "$st/seq"
+    run=$(printf '0190a1b2-c3d4-7e5f-8a9b-%012d' "$n")
+    [ -n "$request" ] || request=$(printf '0190a1b2-c3d4-4e5f-8a9b-%012d' "$n")
+    [ -n "$origin" ] || origin="desk:$n"
+    d="$st/runs/$run"
+    mkdir -p "$d" "$st/wt/$run"
+    printf live > "$d/desired"
+    printf '%s' "$host" > "$d/host"
+    printf '%s' "$origin" > "$d/origin"
+    printf '%s' "$request" > "$d/request"
+    printf '%s' "$task" > "$d/task"
+    printf '%s' "$exec_args" > "$d/exec_args"
+    printf 1 > "$d/attempt_n"
+    printf 0 > "$d/turns"
+    printf '%s' "$st/wt/$run" > "$d/worktree"
+    printf '{"requested":"%s","origin":"%s","run":"%s"}\n' "$request" "$origin" "$run"
+    printf '{"run":"%s","branch":"af/%s","worktree":"%s"}\n' "$run" "$run" "$st/wt/$run"
+    exit 0
+    ;;
+  status)
+    all=0; run=""; summary=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --all) all=1; shift ;;
+        --run) run="$2"; shift 2 ;;
+        --project|--after-seq) shift 2 ;;
+        --summary) summary=1; shift ;;
+        *) shift ;;
+      esac
+    done
+    if [ "$all" -eq 1 ]; then
+      runs=$(all_runs)
+      printf '{"schema":"af-board/1","projects":[{"id":"fake","runs":[%s],"cards":[%s]}],"global":{}}\n' \
+        "$(join_json run_json "$runs")" "$(join_json card_json "$runs")"
+      exit 0
+    fi
+    if [ -z "$run" ] || [ ! -d "$st/runs/$run" ]; then
+      printf '{"schema":"af-board/1","runs":[],"cards":[]}\n'
+      exit 0
+    fi
+    if [ "$summary" -eq 1 ]; then
+      if [ "$(read_file "$st/runs/$run/desired" live)" = done ]; then
+        printf '{"summary":{"sha":"%s","run_done_event_sha256":"%s","verify":[]}}\n' "$HEAD_SHA" "$DONE_SHA"
+      else
+        printf '{"summary":null}\n'
+      fi
+      exit 0
+    fi
+    printf '{"schema":"af-board/1","runs":[%s],"cards":[%s]}\n' "$(run_json "$run")" "$(card_json "$run")"
+    exit 0
+    ;;
+  abort)
+    run=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --run) run="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if [ -n "$run" ] && [ -d "$st/runs/$run" ]; then
+      printf aborted > "$st/runs/$run/desired"
+      if [ -f "$st/runs/$run/worker_pid" ]; then
+        kill "$(cat "$st/runs/$run/worker_pid")" 2>/dev/null
+      fi
+    fi
+    printf '{"aborted":"%s"}\n' "$run"
+    exit 0
+    ;;
+  scope)
+    if [ "${1:-}" != exec ]; then
+      printf 'af: unsupported scope command\n' >&2
+      exit 2
+    fi
+    shift
+    run=""; attempt=""; status_file=""; role=""; task=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --) shift; break ;;
+        --run) run="$2"; shift 2 ;;
+        --attempt) attempt="$2"; shift 2 ;;
+        --status-file) status_file="$2"; shift 2 ;;
+        --role) role="$2"; shift 2 ;;
+        --task) task="$2"; shift 2 ;;
+        --stdio|--status-fd) shift 2 ;;
+        *) refuse_scope invalid_args 2 ;;
+      esac
+    done
+    [ $# -gt 0 ] || refuse_scope invalid_args 2
+    [ "$role" = worker ] || refuse_scope invalid_args 2
+    if [ -f "$st/next_refusal" ]; then
+      code=$(cat "$st/next_refusal")
+      rm -f "$st/next_refusal"
+      case "$code" in
+        busy) refuse_scope busy 3 ;;
+        no_scope) refuse_scope no_scope 78 ;;
+        *) refuse_scope "$code" 2 ;;
+      esac
+    fi
+    d="$st/runs/$run"
+    if [ -z "$run" ] || [ ! -d "$d" ] || [ "$(read_file "$d/desired" live)" != live ]; then
+      refuse_scope run_not_live 2
+    fi
+    if [ "$attempt" != "$(read_file "$d/attempt_n" 1)" ]; then
+      refuse_scope stale_attempt 2
+    fi
+    if [ -n "$task" ] && [ "$task" != t1 ]; then
+      refuse_scope stale_attempt 2
+    fi
+    mkdir "$d/lock" 2>/dev/null || refuse_scope already_running 2
+    gate="$d/admit.$$"
+    child=""
+    on_term() {
+      printf 'TERM\n' >> "$d/signals"
+      [ -n "$child" ] && kill "$child" 2>/dev/null
+      rm -f "$d/worker_pid" "$gate"
+      rmdir "$d/lock" 2>/dev/null
+      exit 143
+    }
+    trap on_term TERM
+    wt=$(cat "$d/worktree")
+    (while [ ! -f "$gate" ]; do sleep 0.01; done; cd "$wt" && exec "$@") &
+    child=$!
+    printf '%s' "$child" > "$d/worker_pid"
+    if [ "$(read_file "$d/desired" live)" != live ]; then
+      kill "$child" 2>/dev/null
+      wait "$child" 2>/dev/null
+      rm -f "$d/worker_pid"
+      rmdir "$d/lock" 2>/dev/null
+      refuse_scope run_not_live 2
+    fi
+    if [ -n "$status_file" ]; then
+      printf '{"scope":"admitted","run":"%s","leaf":"worker-1","pid":%s}\n' "$run" "$$" > "$status_file"
+    fi
+    : > "$gate"
+    wait "$child"
+    rc=$?
+    rm -f "$d/worker_pid" "$gate"
+    if [ "$rc" -eq 0 ]; then
+      turns=$(( $(read_file "$d/turns" 0) + 1 ))
+      printf '%s' "$turns" > "$d/turns"
+      if [ "$(read_file "$d/desired" live)" = live ] && [ "$turns" -ge "$(read_file "$st/turns_to_done" 1)" ]; then
+        printf done > "$d/desired"
+      fi
+    fi
+    rmdir "$d/lock" 2>/dev/null
+    exit "$rc"
+    ;;
+  *)
+    printf 'af: unsupported command %s\n' "$cmd" >&2
+    exit 2
+    ;;
+esac
