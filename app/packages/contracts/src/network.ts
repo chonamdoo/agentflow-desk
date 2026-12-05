@@ -207,10 +207,6 @@ export type SetNetworkPasswordResponse = z.infer<typeof SetNetworkPasswordRespon
 export const SetNetworkAccessRequest = z.object({ enabled: z.boolean() });
 export type SetNetworkAccessRequest = z.infer<typeof SetNetworkAccessRequest>;
 
-/** `POST /api/auth/sign-in` from a remote device. */
-export const SignInRequest = z.object({ password: z.string().max(PASSWORD_MAX_LENGTH) });
-export type SignInRequest = z.infer<typeof SignInRequest>;
-
 /** `GET /api/auth/status`: what the sign-in page needs to know (public). */
 export const AuthStatus = z.object({
   /** The caller is not on this machine. */
@@ -220,16 +216,6 @@ export const AuthStatus = z.object({
   networkEnabled: z.boolean(),
 });
 export type AuthStatus = z.infer<typeof AuthStatus>;
-
-/** A failed sign-in: `retryAfterSec` is set while the address must wait or is locked out. */
-export const SignInError = z.object({
-  error: z.object({
-    code: z.enum(["invalid_password", "rate_limited", "locked_out", "network_off"]),
-    message: z.string(),
-    retryAfterSec: z.int().nonnegative().nullable(),
-  }),
-});
-export type SignInError = z.infer<typeof SignInError>;
 
 export const MOBILE_SESSION_DAYS = 30;
 

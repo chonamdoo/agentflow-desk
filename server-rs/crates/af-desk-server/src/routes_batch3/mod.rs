@@ -187,6 +187,7 @@ impl<'a> Batch3Context<'a> {
             ssh_attach: None,
             ingress_mode: self.ingress_mode,
             attach_session: None,
+            actor: self.actor,
             origin: None,
             peer_ip: None,
             bearer_token: None,

@@ -9,7 +9,7 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
-use http::{Request, StatusCode};
+use http::{HeaderValue, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -84,6 +84,18 @@ async fn send_http(
     bearer: Option<&str>,
     json_body: Option<&Value>,
 ) -> (StatusCode, Value) {
+    let authorization = bearer
+        .map(|tok| HeaderValue::from_str(&format!("Bearer {tok}")).expect("authorization header"));
+    send_with_authorization(port, method, path, authorization, json_body).await
+}
+
+async fn send_with_authorization(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<HeaderValue>,
+    json_body: Option<&Value>,
+) -> (StatusCode, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -101,8 +113,8 @@ async fn send_http(
         .method(method)
         .uri(path)
         .header(HOST, format!("127.0.0.1:{port}"));
-    if let Some(tok) = bearer {
-        builder = builder.header(AUTHORIZATION, format!("Bearer {tok}"));
+    if let Some(value) = authorization {
+        builder = builder.header(AUTHORIZATION, value);
     }
     if json_body.is_some() {
         builder = builder.header(CONTENT_TYPE, "application/json");
@@ -121,7 +133,12 @@ async fn send_http(
     (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
 }
 
-async fn pair_device(port: u16, device_id: &str, public_key: &str) -> String {
+struct PairedDevice {
+    token: String,
+    session_id: String,
+}
+
+async fn pair_device(port: u16, device_id: &str, public_key: Option<&str>) -> PairedDevice {
     let (st, issued) = send_http(
         port,
         "POST",
@@ -147,10 +164,22 @@ async fn pair_device(port: u16, device_id: &str, public_key: &str) -> String {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "pair exchange failed: {exchanged}");
-    exchanged["sessionToken"]
-        .as_str()
-        .expect("sessionToken")
-        .to_string()
+    PairedDevice {
+        token: exchanged["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+            .to_string(),
+        session_id: exchanged["sessionId"]
+            .as_str()
+            .expect("sessionId")
+            .to_string(),
+    }
+}
+
+fn obs_text_bearer(token: &str) -> HeaderValue {
+    let mut raw = b"Bearer \xa0".to_vec();
+    raw.extend_from_slice(token.as_bytes());
+    HeaderValue::from_bytes(&raw).expect("obs-text authorization header")
 }
 
 async fn device_key(port: u16, device_id: &str) -> Option<String> {
@@ -197,7 +226,7 @@ async fn t6_password_sign_in_route_is_gone_and_not_exempt_from_auth() {
 async fn t7_deleting_biometric_key_clears_it_for_the_same_device() {
     let server = TestServer::start("t7").await;
     let port = server.port();
-    pair_device(port, "dev-phone-a", "KEY_A_V1").await;
+    pair_device(port, "dev-phone-a", Some("KEY_A_V1")).await;
     assert_eq!(
         device_key(port, "dev-phone-a").await.as_deref(),
         Some("KEY_A_V1")
@@ -261,14 +290,14 @@ async fn t7_deleting_biometric_key_clears_it_for_the_same_device() {
 async fn t7_mobile_session_deletes_only_its_own_biometric_key() {
     let server = TestServer::start("t7-own").await;
     let port = server.port();
-    let token_a = pair_device(port, "dev-phone-a", "KEY_A").await;
-    pair_device(port, "dev-phone-b", "KEY_B").await;
+    let phone_a = pair_device(port, "dev-phone-a", Some("KEY_A")).await;
+    pair_device(port, "dev-phone-b", Some("KEY_B")).await;
 
     let (st, deleted) = send_http(
         port,
         "DELETE",
         "/api/mobile/biometric-key",
-        Some(&token_a),
+        Some(&phone_a.token),
         Some(&json!({ "deviceId": "dev-phone-b" })),
     )
     .await;
@@ -278,6 +307,160 @@ async fn t7_mobile_session_deletes_only_its_own_biometric_key() {
         device_key(port, "dev-phone-b").await.as_deref(),
         Some("KEY_B")
     );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t7_mobile_session_with_unparsed_bearer_is_refused_not_promoted() {
+    let server = TestServer::start("t7-obs").await;
+    let port = server.port();
+    let phone_a = pair_device(port, "dev-phone-a", Some("KEY_A")).await;
+    pair_device(port, "dev-phone-b", Some("KEY_B")).await;
+
+    for method in ["DELETE", "POST"] {
+        let (st, refused) = send_with_authorization(
+            port,
+            method,
+            "/api/mobile/biometric-key",
+            Some(obs_text_bearer(&phone_a.token)),
+            Some(&json!({ "deviceId": "dev-phone-b", "publicKey": "ATTACKER_KEY" })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{method} obs-text bearer: {refused}"
+        );
+    }
+    assert_eq!(
+        device_key(port, "dev-phone-a").await.as_deref(),
+        Some("KEY_A")
+    );
+    assert_eq!(
+        device_key(port, "dev-phone-b").await.as_deref(),
+        Some("KEY_B")
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t7_revoked_mobile_session_cannot_touch_other_device_keys() {
+    let server = TestServer::start("t7-revoked").await;
+    let port = server.port();
+    let phone_a = pair_device(port, "dev-phone-a", Some("KEY_A")).await;
+    pair_device(port, "dev-phone-b", Some("KEY_B")).await;
+
+    let (st, revoked) = send_http(
+        port,
+        "DELETE",
+        &format!("/api/mobile/devices/{}", phone_a.session_id),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "revoke phone a: {revoked}");
+
+    let (st, refused) = send_http(
+        port,
+        "DELETE",
+        "/api/mobile/biometric-key",
+        Some(&phone_a.token),
+        Some(&json!({ "deviceId": "dev-phone-b" })),
+    )
+    .await;
+    assert!(
+        st == StatusCode::UNAUTHORIZED || st == StatusCode::FORBIDDEN,
+        "revoked session delete: {st} {refused}"
+    );
+    assert_eq!(
+        device_key(port, "dev-phone-b").await.as_deref(),
+        Some("KEY_B")
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t7_mobile_session_registers_key_only_on_its_own_record() {
+    let server = TestServer::start("t7-post").await;
+    let port = server.port();
+    let phone_a = pair_device(port, "dev-phone-a", None).await;
+    let phone_b = pair_device(port, "dev-phone-b", Some("KEY_B")).await;
+
+    let (st, deleted) = send_http(
+        port,
+        "DELETE",
+        "/api/mobile/biometric-key",
+        Some(TEST_TOKEN),
+        Some(&json!({ "deviceId": "dev-phone-b" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "desktop delete b: {deleted}");
+
+    let (st, planted) = send_http(
+        port,
+        "POST",
+        "/api/mobile/biometric-key",
+        Some(&phone_a.token),
+        Some(&json!({ "deviceId": "dev-phone-b", "publicKey": "KEY_A" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "own register: {planted}");
+    assert_eq!(
+        device_key(port, "dev-phone-a").await.as_deref(),
+        Some("KEY_A")
+    );
+    assert_eq!(device_key(port, "dev-phone-b").await, None);
+
+    let (st, rotated) = send_http(
+        port,
+        "POST",
+        "/api/mobile/biometric-key",
+        Some(&phone_a.token),
+        Some(&json!({ "deviceId": "dev-phone-b", "publicKey": "KEY_A_ROTATED" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "own rotation: {rotated}");
+    let (st, _) = send_http(port, "GET", "/api/snapshot", Some(&phone_b.token), None).await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "phone b session must survive a's rotation"
+    );
+
+    let (st, missing_id) = send_http(
+        port,
+        "POST",
+        "/api/mobile/biometric-key",
+        Some(TEST_TOKEN),
+        Some(&json!({ "publicKey": "KEY_X" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{missing_id}");
+    assert_eq!(missing_id["error"]["code"], "device_id_required");
+
+    let (st, missing_key) = send_http(
+        port,
+        "POST",
+        "/api/mobile/biometric-key",
+        Some(&phone_b.token),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{missing_key}");
+    assert_eq!(missing_key["error"]["code"], "invalid_biometric_key");
+
+    let (st, unknown) = send_http(
+        port,
+        "POST",
+        "/api/mobile/biometric-key",
+        Some(TEST_TOKEN),
+        Some(&json!({ "deviceId": "dev-never-paired", "publicKey": "KEY_X" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{unknown}");
 
     server.stop().await;
 }
