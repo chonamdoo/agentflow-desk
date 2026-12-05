@@ -64,8 +64,12 @@ const I_MERGED_OBS: usize = 15;
 const I_RETRIED: usize = 16;
 const I_GATE_HOLD: usize = 17;
 const I_INBOX: usize = 18;
+const I_ACTIVE_BUILDS: usize = 19;
+const I_BLOCKED_REASON: usize = 20;
 
-const F_FACTORY: [&str; 19] = [
+const MAX_CONCURRENT_BUILDS: i32 = 1;
+
+const F_FACTORY: [&str; 21] = [
     "stage",
     "trust",
     "held",
@@ -85,13 +89,15 @@ const F_FACTORY: [&str; 19] = [
     "retried",
     "gate_hold",
     "inbox",
+    "active_builds",
+    "blocked_reason",
 ];
 
-type FactoryState = [i32; 19];
+type FactoryState = [i32; 21];
 
 const INIT_FACTORY: FactoryState = [
     ST_NONE, TRUST_NONE, HELD_NONE, 0, 0, 0, RUN_NONE, PR_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    INBOX_NONE,
+    INBOX_NONE, 0, 0,
 ];
 
 #[derive(Clone, Copy)]
@@ -108,7 +114,9 @@ struct FactoryCfg {
     kill_switch_aborts_unpublished: bool,
     revalidate_on_head_move: bool,
     forbid_retry_while_live_run: bool,
+    retry_checks_board_when_unattached: bool,
     kill_switch_aborts_all_held_live_runs: bool,
+    kill_switch_preserves_blocking_hold: bool,
     crash_recovery_ignores_self_slot: bool,
     gate_precedes_kill_switch: bool,
     resolve_stale_inbox: bool,
@@ -129,7 +137,9 @@ impl Default for FactoryCfg {
             kill_switch_aborts_unpublished: true,
             revalidate_on_head_move: true,
             forbid_retry_while_live_run: true,
+            retry_checks_board_when_unattached: true,
             kill_switch_aborts_all_held_live_runs: true,
+            kill_switch_preserves_blocking_hold: true,
             crash_recovery_ignores_self_slot: true,
             gate_precedes_kill_switch: true,
             resolve_stale_inbox: true,
@@ -170,6 +180,8 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     let retried = s[I_RETRIED];
     let gate_hold = s[I_GATE_HOLD];
     let inbox = s[I_INBOX];
+    let active_builds = s[I_ACTIVE_BUILDS];
+    let blocked_reason = s[I_BLOCKED_REASON];
 
     if live_runs > 1 {
         out.push(Step {
@@ -208,6 +220,15 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             label: "check:HEAD".to_string(),
             kind: StepKind::Env,
             target: Outcome::Viol("HEAD head가 바뀐 뒤 재검증 없이 ready에 머물렀다"),
+        });
+    }
+    if blocked_reason == 1 && matches!(stage, ST_QUEUED | ST_BUILDING) {
+        out.push(Step {
+            label: "check:HOLD".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol(
+                "HOLD IssueClosed/ItemBudget 보류 사유가 kill switch 뒤 유실되어 재대기/재빌드됐다",
+            ),
         });
     }
 
@@ -357,18 +378,20 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             });
         }
 
-        if can_start_normally {
+        if can_start_normally && active_builds < MAX_CONCURRENT_BUILDS {
             if c.persist_request_id_before_start {
                 let mut nx = *s;
                 nx[I_STAGE] = ST_BUILDING;
                 nx[I_ITEM_RUN] = req;
                 nx[I_LIVE_RUNS] = live_runs + 1;
                 nx[I_BOARD_RUN] = RUN_LIVE;
+                nx[I_ACTIVE_BUILDS] = active_builds + 1;
                 push_prog(&mut out, "prog:plan(AfStart) -> building(run)", nx);
 
                 let mut crash_before = *s;
                 crash_before[I_STAGE] = ST_BUILDING;
                 crash_before[I_ITEM_RUN] = 0;
+                crash_before[I_ACTIVE_BUILDS] = active_builds + 1;
                 push_env(
                     &mut out,
                     "fault:af start 직전 크래시(building, run 없음, board 없음)",
@@ -380,6 +403,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 crash_after[I_ITEM_RUN] = 0;
                 crash_after[I_LIVE_RUNS] = live_runs + 1;
                 crash_after[I_BOARD_RUN] = RUN_LIVE;
+                crash_after[I_ACTIVE_BUILDS] = active_builds + 1;
                 push_env(
                     &mut out,
                     "fault:af start 직후 크래시(request_id 고정, run 미기록)",
@@ -391,6 +415,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 crash[I_ITEM_RUN] = 0;
                 crash[I_LIVE_RUNS] = live_runs + 1;
                 crash[I_BOARD_RUN] = RUN_LIVE;
+                crash[I_ACTIVE_BUILDS] = active_builds + 1;
                 push_env(
                     &mut out,
                     "mut:I2 request_id 미고정 상태로 af start 직후 크래시",
@@ -410,6 +435,13 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
 
     if stage == ST_BUILDING {
         if item_run == 0 {
+            let recovery_counted_builds = if c.crash_recovery_ignores_self_slot {
+                (active_builds - 1).max(0)
+            } else {
+                active_builds
+            };
+            let recovery_slot_ok = recovery_counted_builds < MAX_CONCURRENT_BUILDS;
+
             if c.persist_request_id_before_start && board_run == RUN_LIVE {
                 let mut nx = *s;
                 nx[I_ITEM_RUN] = req;
@@ -422,7 +454,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 && board_run != RUN_LIVE
                 && kill == 0
                 && gate_hold == 0
-                && c.crash_recovery_ignores_self_slot
+                && recovery_slot_ok
             {
                 let mut nx = *s;
                 nx[I_ITEM_RUN] = req;
@@ -444,9 +476,22 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                     dup,
                 );
             }
+
+            if kill == 0 && gate_hold == 0 {
+                let mut closed_unattached = *s;
+                closed_unattached[I_STAGE] = ST_HELD;
+                closed_unattached[I_HELD] = HELD_ISSUE_CLOSED;
+                closed_unattached[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+                closed_unattached[I_BLOCKED_REASON] = 1;
+                push_env(
+                    &mut out,
+                    "env:building(run 없음) 중 IssueClosedObserved -> held(issue_closed)",
+                    closed_unattached,
+                );
+            }
         }
 
-        if kill == 1 && item_run != 0 && pr == PR_NONE && board_run == RUN_LIVE {
+        if kill == 1 && pr == PR_NONE && board_run == RUN_LIVE {
             if gate_hold == 1 && !c.gate_precedes_kill_switch {
                 out.push(Step {
                     label: "mut:M07 boot_hold/estop 중 kill switch가 AfAbort를 냄".to_string(),
@@ -462,6 +507,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 nx[I_LIVE_RUNS] = 0;
                 nx[I_BOARD_RUN] = RUN_ABORTED_KILL;
                 nx[I_RESUME_REQ] = 1;
+                nx[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
                 push_prog(
                     &mut out,
                     "prog:plan(AfAbort) -> KillSwitchAborted -> queued(resume_required)",
@@ -489,6 +535,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             let mut needs_h = *s;
             needs_h[I_STAGE] = ST_HELD;
             needs_h[I_HELD] = HELD_NEEDS_HUMAN;
+            needs_h[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
             push_env(
                 &mut out,
                 "env:RunObserved(waiting=human) -> held(needs_human)",
@@ -498,6 +545,8 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             let mut budget_h = *s;
             budget_h[I_STAGE] = ST_HELD;
             budget_h[I_HELD] = HELD_ITEM_BUDGET;
+            budget_h[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+            budget_h[I_BLOCKED_REASON] = 1;
             push_env(
                 &mut out,
                 "env:ItemBudgetExceeded -> held(item_budget)",
@@ -507,6 +556,8 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             let mut closed_h = *s;
             closed_h[I_STAGE] = ST_HELD;
             closed_h[I_HELD] = HELD_ISSUE_CLOSED;
+            closed_h[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+            closed_h[I_BLOCKED_REASON] = 1;
             push_env(
                 &mut out,
                 "env:IssueClosedObserved -> held(issue_closed)",
@@ -516,6 +567,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             if !c.require_run_done_for_verifying {
                 let mut fake = *s;
                 fake[I_STAGE] = ST_VERIFYING_PUBLISH;
+                fake[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
                 push_prog(&mut out, "mut:I3 종료코드 0만으로 verifying 진입", fake);
             }
         }
@@ -524,6 +576,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             let mut nx = *s;
             nx[I_STAGE] = ST_VERIFYING_PUBLISH;
             nx[I_DONE_OBS] = 1;
+            nx[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
             push_prog(&mut out, "prog:RunDone 관측 -> verifying(publish)", nx);
         }
 
@@ -531,6 +584,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             let mut nx = *s;
             nx[I_STAGE] = ST_FAILED;
             nx[I_ITEM_RUN] = 0;
+            nx[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
             push_prog(&mut out, "prog:RunEnded(aborted|failed) -> failed", nx);
         }
     }
@@ -633,7 +687,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     }
 
     if stage == ST_HELD {
-        if kill == 1 && item_run != 0 && pr == PR_NONE && board_run == RUN_LIVE {
+        if kill == 1 && pr == PR_NONE && board_run == RUN_LIVE {
             let held_abort_allowed =
                 c.kill_switch_aborts_all_held_live_runs || held == HELD_NEEDS_HUMAN;
             if gate_hold == 1 && !c.gate_precedes_kill_switch && held_abort_allowed {
@@ -647,26 +701,40 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 });
             } else if gate_hold == 0 && c.kill_switch_aborts_unpublished && held_abort_allowed {
                 let mut nx = *s;
-                nx[I_STAGE] = ST_QUEUED;
-                nx[I_HELD] = HELD_NONE;
                 nx[I_ITEM_RUN] = 0;
                 nx[I_LIVE_RUNS] = 0;
                 nx[I_BOARD_RUN] = RUN_ABORTED_KILL;
-                nx[I_RESUME_REQ] = 1;
-                push_prog(
-                    &mut out,
-                    "prog:held 중 plan(AfAbort) -> KillSwitchAborted -> queued(resume_required)",
-                    nx,
-                );
+                let requeue_after_kill =
+                    held == HELD_NEEDS_HUMAN || !c.kill_switch_preserves_blocking_hold;
+                if requeue_after_kill {
+                    nx[I_STAGE] = ST_QUEUED;
+                    nx[I_HELD] = HELD_NONE;
+                    nx[I_RESUME_REQ] = 1;
+                    push_prog(
+                        &mut out,
+                        "prog:held 중 plan(AfAbort) -> KillSwitchAborted -> queued(resume_required)",
+                        nx,
+                    );
+                } else {
+                    push_prog(
+                        &mut out,
+                        "prog:held(budget/closed) 중 plan(AfAbort) -> KillSwitchAborted(held 유지)",
+                        nx,
+                    );
+                }
             }
         }
-        if held == HELD_NEEDS_HUMAN && board_run == RUN_LIVE {
+        if held == HELD_NEEDS_HUMAN
+            && board_run == RUN_LIVE
+            && active_builds < MAX_CONCURRENT_BUILDS
+        {
             let mut back = *s;
             back[I_STAGE] = ST_BUILDING;
             back[I_HELD] = HELD_NONE;
+            back[I_ACTIVE_BUILDS] = active_builds + 1;
             push_env(&mut out, "env:waiting!=human -> building 복귀", back);
         }
-        if item_run != 0 && board_run == RUN_LIVE && kill == 0 && gate_hold == 0 {
+        if board_run == RUN_LIVE && kill == 0 && gate_hold == 0 {
             let mut hum_abort = *s;
             hum_abort[I_BOARD_RUN] = RUN_ABORTED_HUMAN;
             hum_abort[I_LIVE_RUNS] = 0;
@@ -686,6 +754,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             fail[I_STAGE] = ST_FAILED;
             fail[I_HELD] = HELD_NONE;
             fail[I_ITEM_RUN] = 0;
+            fail[I_BLOCKED_REASON] = 0;
             push_prog(&mut out, "prog:held 중 RunEnded -> failed", fail);
         }
         if pr == PR_OPEN {
@@ -694,9 +763,17 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             merged[I_HELD] = HELD_NONE;
             merged[I_PR] = PR_MERGED;
             merged[I_MERGED_OBS] = 1;
+            merged[I_BLOCKED_REASON] = 0;
             push_env(&mut out, "env:held 중 MergedObserved -> merged", merged);
         }
-        if retried == 0 && (live_runs == 0 || !c.forbid_retry_while_live_run) {
+        let retry_allowed = if !c.forbid_retry_while_live_run {
+            true
+        } else if !c.retry_checks_board_when_unattached {
+            live_runs == 0 || item_run == 0
+        } else {
+            live_runs == 0
+        };
+        if retried == 0 && retry_allowed {
             let mut retry = *s;
             retry[I_STAGE] = ST_QUEUED;
             retry[I_HELD] = HELD_NONE;
@@ -710,11 +787,13 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             retry[I_GATE_HEAD] = 0;
             retry[I_DONE_OBS] = 0;
             retry[I_RETRIED] = 1;
+            retry[I_BLOCKED_REASON] = 0;
             push_env(&mut out, "human:Retry -> queued(새 request_id)", retry);
         }
         let mut rej = *s;
         rej[I_STAGE] = ST_REJECTED;
         rej[I_HELD] = HELD_NONE;
+        rej[I_BLOCKED_REASON] = 0;
         push_env(&mut out, "human:Dismiss -> rejected", rej);
     }
 
@@ -752,7 +831,6 @@ fn sinks_factory(s: &FactoryState) -> Vec<&'static str> {
     if s[I_KILL] == 1
         && s[I_GATE_HOLD] == 0
         && matches!(s[I_STAGE], ST_BUILDING | ST_HELD)
-        && s[I_ITEM_RUN] != 0
         && s[I_PR] == PR_NONE
         && s[I_BOARD_RUN] == RUN_LIVE
     {
@@ -884,11 +962,27 @@ fn factory_mutations() -> Vec<(FactoryCfg, &'static str, &'static [&'static str]
         ),
         (
             FactoryCfg {
+                retry_checks_board_when_unattached: false,
+                ..FactoryCfg::default()
+            },
+            "mut_retry_ignores_unattached_board_run run 미부착 Held에서 board run 확인 생략",
+            &["I2"],
+        ),
+        (
+            FactoryCfg {
                 kill_switch_aborts_all_held_live_runs: false,
                 ..FactoryCfg::default()
             },
             "mut_kill_switch_ignores_held_budget_closed Held(ItemBudget/IssueClosed) kill 중단 누락",
             &["I6"],
+        ),
+        (
+            FactoryCfg {
+                kill_switch_preserves_blocking_hold: false,
+                ..FactoryCfg::default()
+            },
+            "mut_kill_switch_drops_blocking_hold kill switch가 Held(ItemBudget/IssueClosed)를 queued로 전환",
+            &["HOLD"],
         ),
         (
             FactoryCfg {
@@ -942,7 +1036,9 @@ fn check_case(name: &str, cfg: &FactoryCfg, must: &[&str], show: bool) -> bool {
 fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
-    println!("== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, RECOVERY, M07, INBOX) ==");
+    println!(
+        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX) =="
+    );
     ok &= check_case("설계(모든 불변식 활성)", &FactoryCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
     for (cfg, name, must) in factory_mutations() {
@@ -982,6 +1078,17 @@ mod tests {
                 .iter()
                 .any(|s| s[I_HELD] == HELD_ISSUE_CLOSED)
         );
+        assert!(res.state_table.iter().any(|s| {
+            s[I_STAGE] == ST_HELD
+                && matches!(s[I_HELD], HELD_ITEM_BUDGET | HELD_ISSUE_CLOSED)
+                && s[I_BOARD_RUN] == RUN_ABORTED_KILL
+        }));
+        assert!(res.state_table.iter().any(|s| {
+            s[I_STAGE] == ST_HELD
+                && s[I_HELD] == HELD_ISSUE_CLOSED
+                && s[I_ITEM_RUN] == 0
+                && s[I_BOARD_RUN] == RUN_LIVE
+        }));
     }
 
     #[test]

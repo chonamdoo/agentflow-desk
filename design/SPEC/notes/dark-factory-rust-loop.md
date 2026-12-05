@@ -191,9 +191,9 @@ pub trait FactoryClock { fn now(&self) -> Timestamp; fn local_day(&self) -> Loca
 | `PrClosedObserved` | `GithubPort` | → `rejected(pr_closed)` |
 | `IssueClosedObserved` | `GithubPort` | `candidate`·`queued`·`ignored` → `rejected(issue_closed)`. `building` 이후 → `held(issue_closed)` |
 | `ItemBudgetExceeded` | 비용 조회 | `building`·`verifying` → `held(item_budget)` |
-| `Retry` | 사람 | `failed`·`held(실행 중 run 없음)` → `queued`. 새 `request_id`를 만든다. 실행 중 `building` run이 남은 `held`에서는 I2 보호를 위해 거절한다 |
+| `Retry` | 사람 | `failed`·`held(실행 중 run 없음)` → `queued`. 새 `request_id`를 만든다. 실행 중 `building` run이 있거나 `StartInitiated` 뒤 `building{run: None}`에서 board 관측으로 run 부재가 확인되지 않은 `held`에서는 I2 보호를 위해 거절한다 |
 | `Dismiss` | 사람 | 끝나지 않은 모든 단계 → `rejected(dismissed)` |
-| `KillSwitchAborted` | kill pass | `building`·`held(직전 building, 사유 무관, PR 없음)` → `queued`(`resume_required = true`) |
+| `KillSwitchAborted` | kill pass | 사유 무관 모든 미발행 빌드(`building`·`held(직전 building, PR 없음)`)의 run을 중단한다. `building`과 `held(needs_human)`은 `queued`(`resume_required = true`)로 보내고, `held(item_budget)`·`held(issue_closed)`는 run만 정리한 채 원래 보류 사유(`held`)를 유지한다 |
 | `Resume` | 사람 | `queued(resume_required = true)` → `queued(resume_required = false)`. kill switch 중단 항목이 사람 재개 뒤에만 다시 시작되도록 I4(X19)를 닫기 위함 |
 
 지켜야 할 불변식(모델과 단위 시험이 본다):

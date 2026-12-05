@@ -1,9 +1,9 @@
 use af_factory_core::{
-    AbortCause, AutonomyMode, BoardRunObs, CiStatus, Effect, FactoryLimits, GateReport, HeldReason,
-    InboxKind, InboxPriority, IssueRef, ItemEvent, ItemStage, ItemState, LocalDay, LoopPhase,
-    LoopState, Observations, PauseReason, PrRef, Rejected, RejectedReason, RunDesired,
-    RunEndOutcome, StageData, StopReason, TrustKind, VerifySubstage, WaitingKind, WorkType,
-    admit_issue, next, plan,
+    AbortCause, AutonomyMode, BoardRunCheck, BoardRunObs, CiStatus, Effect, FactoryLimits,
+    GateReport, HeldPreviousStage, HeldReason, InboxKind, InboxPriority, IssueRef, ItemEvent,
+    ItemStage, ItemState, LocalDay, LoopPhase, LoopState, Observations, PauseReason, PrRef,
+    Rejected, RejectedReason, RunDesired, RunEndOutcome, StageData, StopReason, TrustKind,
+    VerifySubstage, WaitingKind, WorkType, admit_issue, next, plan,
 };
 use af_review_gate::manifest::DiffIntegrity;
 
@@ -196,6 +196,7 @@ fn invariant_i1_terminal_states_reject_all_events() {
             ItemEvent::Dismiss,
             ItemEvent::Retry {
                 new_request_id: "req-99".to_string(),
+                board_check: BoardRunCheck::Unchecked,
             },
             ItemEvent::StartAccepted {
                 run: "run-99".to_string(),
@@ -289,6 +290,7 @@ fn invariant_i2_pre_persisted_request_id_prevents_duplicate_start_after_crash() 
         &failed,
         ItemEvent::Retry {
             new_request_id: "req-fixed-1".to_string(),
+            board_check: BoardRunCheck::Unchecked,
         },
     )
     .expect_err("duplicate request_id must fail");
@@ -526,6 +528,7 @@ fn invariant_i5_protected_and_admitted_never_auto_merge_eligible() {
         &held_protected,
         ItemEvent::Retry {
             new_request_id: "req-2".to_string(),
+            board_check: BoardRunCheck::Unchecked,
         },
     )
     .expect("retry");
@@ -823,6 +826,7 @@ fn retry_rejected_when_held_wraps_live_build_run() {
             held_live,
             ItemEvent::Retry {
                 new_request_id: "req-50-retry".to_string(),
+                board_check: BoardRunCheck::Unchecked,
             },
         )
         .expect_err("retry must reject while build run is live");
@@ -846,6 +850,7 @@ fn retry_rejected_when_held_wraps_live_build_run() {
         &ended,
         ItemEvent::Retry {
             new_request_id: "req-50-retry".to_string(),
+            board_check: BoardRunCheck::Unchecked,
         },
     )
     .expect("retry after run ended");
@@ -867,6 +872,7 @@ fn retry_rejected_when_held_wraps_live_build_run() {
         &held_verifying_budget,
         ItemEvent::Retry {
             new_request_id: "req-50-v".to_string(),
+            board_check: BoardRunCheck::Unchecked,
         },
     )
     .expect("retry allowed when verifying run already done");
@@ -878,10 +884,98 @@ fn retry_rejected_when_held_wraps_live_build_run() {
         &held_ready_closed,
         ItemEvent::Retry {
             new_request_id: "req-ready-retry".to_string(),
+            board_check: BoardRunCheck::Unchecked,
         },
     )
     .expect("retry allowed from held wrapping ready");
     assert_eq!(retried_ready.stage(), ItemStage::Queued);
+}
+
+#[test]
+fn retry_from_held_unattached_build_requires_board_absence_confirmation() {
+    let queued = admit_issue(
+        "item-unattached",
+        sample_issue(501, "alice", 1000),
+        true,
+        WorkType::Bug,
+        Some("req-501".to_string()),
+    )
+    .expect("queued");
+    let initiated = next(&queued, ItemEvent::StartInitiated).expect("initiated");
+    let held_closed = next(&initiated, ItemEvent::IssueClosedObserved).expect("held closed");
+    let held_budget = next(
+        &initiated,
+        ItemEvent::ItemBudgetExceeded { spent_usd: 10.0 },
+    )
+    .expect("held budget");
+
+    let live_board_obs = Observations {
+        board_run: Some(BoardRunObs {
+            run: "run-501-orphan".to_string(),
+            desired: RunDesired::Live,
+            waiting: WaitingKind::None,
+            done_sha: None,
+            pr_url: None,
+            pr_merged: false,
+        }),
+        ..Observations::default()
+    };
+    let no_run_obs = Observations::default();
+    let aborted_board_obs = Observations {
+        board_run: Some(BoardRunObs {
+            run: "run-501-orphan".to_string(),
+            desired: RunDesired::Aborted,
+            waiting: WaitingKind::None,
+            done_sha: None,
+            pr_url: None,
+            pr_merged: false,
+        }),
+        ..Observations::default()
+    };
+
+    for held in [&held_closed, &held_budget] {
+        assert_eq!(
+            next(
+                held,
+                ItemEvent::Retry {
+                    new_request_id: "req-501-r1".to_string(),
+                    board_check: BoardRunCheck::Unchecked,
+                }
+            ),
+            Err(Rejected::UnconfirmedBuildRun)
+        );
+        assert_eq!(
+            next(
+                held,
+                ItemEvent::Retry {
+                    new_request_id: "req-501-r2".to_string(),
+                    board_check: live_board_obs.board_run_check(),
+                }
+            ),
+            Err(Rejected::LiveRunActive {
+                run: "run-501-orphan".to_string(),
+            })
+        );
+        let retried_absent = next(
+            held,
+            ItemEvent::Retry {
+                new_request_id: "req-501-r3".to_string(),
+                board_check: no_run_obs.board_run_check(),
+            },
+        )
+        .expect("retry succeeds once board confirms no run");
+        assert_eq!(retried_absent.stage(), ItemStage::Queued);
+
+        let retried_aborted = next(
+            held,
+            ItemEvent::Retry {
+                new_request_id: "req-501-r4".to_string(),
+                board_check: aborted_board_obs.board_run_check(),
+            },
+        )
+        .expect("retry succeeds once board confirms run is aborted");
+        assert_eq!(retried_aborted.stage(), ItemStage::Queued);
+    }
 }
 
 #[test]
@@ -919,9 +1013,13 @@ fn kill_switch_aborts_every_held_live_build_regardless_of_reason() {
     let held_issue_closed =
         next(&building, ItemEvent::IssueClosedObserved).expect("held issue_closed");
 
-    for (idx, held_live) in [held_needs_human, held_item_budget, held_issue_closed]
-        .into_iter()
-        .enumerate()
+    for (idx, (held_live, expected_held_reason)) in [
+        (held_needs_human, None),
+        (held_item_budget, Some(HeldReason::ItemBudget)),
+        (held_issue_closed, Some(HeldReason::IssueClosed)),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let effects = plan(&held_live, &killed, &limits, &Observations::default());
         assert_eq!(
@@ -939,13 +1037,73 @@ fn kill_switch_aborts_every_held_live_build_regardless_of_reason() {
             },
         )
         .expect("kill_switch_aborted must accept every held live build");
-        assert!(matches!(
-            aborted.data,
-            StageData::Queued {
-                resume_required: true,
-                ..
+        match expected_held_reason {
+            None => {
+                assert!(matches!(
+                    aborted.data,
+                    StageData::Queued {
+                        resume_required: true,
+                        ..
+                    }
+                ));
             }
-        ));
+            Some(reason) => {
+                assert!(matches!(
+                    &aborted.data,
+                    StageData::Held {
+                        reason: actual_reason,
+                        previous,
+                    } if *actual_reason == reason
+                        && matches!(
+                            previous.as_ref(),
+                            HeldPreviousStage::Building {
+                                run: None,
+                                run_confirmed_absent: true,
+                                ..
+                            }
+                        )
+                ));
+                assert!(matches!(
+                    next(&aborted, ItemEvent::Resume),
+                    Err(Rejected::InvalidTransition { .. })
+                ));
+                assert!(plan(&aborted, &killed, &limits, &Observations::default()).is_empty());
+                assert!(
+                    plan(
+                        &aborted,
+                        &active_loop(),
+                        &limits,
+                        &Observations {
+                            open_inbox: Some(InboxKind::Held { reason }),
+                            ..Observations::default()
+                        },
+                    )
+                    .is_empty()
+                );
+                let expected_priority = if reason == HeldReason::ItemBudget {
+                    InboxPriority::High
+                } else {
+                    InboxPriority::Normal
+                };
+                assert_eq!(
+                    plan(&aborted, &active_loop(), &limits, &Observations::default()),
+                    vec![Effect::RaiseInbox {
+                        item_id: "item-k1".to_string(),
+                        kind: InboxKind::Held { reason },
+                        priority: expected_priority,
+                    }]
+                );
+                let retried = next(
+                    &aborted,
+                    ItemEvent::Retry {
+                        new_request_id: format!("req-51-retry-{idx}"),
+                        board_check: BoardRunCheck::Unchecked,
+                    },
+                )
+                .expect("human retry allowed after kill switch aborted the run");
+                assert_eq!(retried.stage(), ItemStage::Queued);
+            }
+        }
     }
 
     let verifying = next(
@@ -1273,6 +1431,7 @@ fn inbox_entry_resolved_or_replaced_when_leaving_raising_stage() {
         &held_protected,
         ItemEvent::Retry {
             new_request_id: "req-retry-inbox".to_string(),
+            board_check: BoardRunCheck::Unchecked,
         },
     )
     .expect("retry");
@@ -1454,8 +1613,51 @@ fn model_conformance_retry_and_kill_switch_guard_table() {
         kill && !gate_hold && is_unpublished_build && has_live_run
     }
 
-    fn model_allows_kill_switch_aborted(is_unpublished_build: bool) -> bool {
-        is_unpublished_build
+    fn model_kill_switch_aborted_target(
+        stage: ItemStage,
+        held_reason: Option<HeldReason>,
+        is_unpublished_build: bool,
+    ) -> Option<ItemStage> {
+        if !is_unpublished_build {
+            return None;
+        }
+        match (stage, held_reason) {
+            (ItemStage::Building, _) | (ItemStage::Held, Some(HeldReason::NeedsHuman)) => {
+                Some(ItemStage::Queued)
+            }
+            (ItemStage::Held, Some(HeldReason::ItemBudget | HeldReason::IssueClosed)) => {
+                Some(ItemStage::Held)
+            }
+            _ => None,
+        }
+    }
+
+    fn live_obs(run: &str) -> Observations {
+        Observations {
+            board_run: Some(BoardRunObs {
+                run: run.to_string(),
+                desired: RunDesired::Live,
+                waiting: WaitingKind::None,
+                done_sha: None,
+                pr_url: None,
+                pr_merged: false,
+            }),
+            ..Observations::default()
+        }
+    }
+
+    fn finished_obs(run: &str, desired: RunDesired, pr_url: Option<&str>) -> Observations {
+        Observations {
+            board_run: Some(BoardRunObs {
+                run: run.to_string(),
+                desired,
+                waiting: WaitingKind::None,
+                done_sha: (desired == RunDesired::Done).then(|| "sha-60".to_string()),
+                pr_url: pr_url.map(str::to_string),
+                pr_merged: false,
+            }),
+            ..Observations::default()
+        }
     }
 
     let limits = limits_with_budget(50.0);
@@ -1467,6 +1669,9 @@ fn model_conformance_retry_and_kill_switch_guard_table() {
         Some("req-60".to_string()),
     )
     .expect("queued");
+    let building_initiated = next(&queued, ItemEvent::StartInitiated).expect("initiated");
+    let held_closed_unattached =
+        next(&building_initiated, ItemEvent::IssueClosedObserved).expect("held closed unattached");
     let building_live = next(
         &queued,
         ItemEvent::StartAccepted {
@@ -1489,6 +1694,13 @@ fn model_conformance_retry_and_kill_switch_guard_table() {
     .expect("held budget live");
     let held_closed_live =
         next(&building_live, ItemEvent::IssueClosedObserved).expect("held closed live");
+    let held_budget_after_kill = next(
+        &held_budget_live,
+        ItemEvent::KillSwitchAborted {
+            next_request_id: "req-60-unused".to_string(),
+        },
+    )
+    .expect("held budget after kill");
     let failed = next(
         &building_live,
         ItemEvent::RunEnded {
@@ -1513,47 +1725,165 @@ fn model_conformance_retry_and_kill_switch_guard_table() {
     let ready = drive_to_ready(true);
     let held_closed_ready = next(&ready, ItemEvent::IssueClosedObserved).expect("held ready");
 
-    let states = [
-        ("queued", &queued),
-        ("building_live", &building_live),
-        ("held_needs_human_live", &held_needs_human),
-        ("held_budget_live", &held_budget_live),
-        ("held_closed_live", &held_closed_live),
-        ("failed", &failed),
-        ("verifying_done", &verifying_done),
-        ("held_budget_verifying", &held_budget_verifying),
-        ("ready", &ready),
-        ("held_closed_ready", &held_closed_ready),
+    struct Row<'a> {
+        label: &'a str,
+        item: &'a ItemState,
+        obs: Observations,
+        trace_unpublished_build: bool,
+        held_reason: Option<HeldReason>,
+    }
+
+    let rows = [
+        Row {
+            label: "queued",
+            item: &queued,
+            obs: Observations::default(),
+            trace_unpublished_build: false,
+            held_reason: None,
+        },
+        Row {
+            label: "building_initiated_orphan_live",
+            item: &building_initiated,
+            obs: live_obs("run-60-orphan"),
+            trace_unpublished_build: true,
+            held_reason: None,
+        },
+        Row {
+            label: "building_initiated_no_board_run",
+            item: &building_initiated,
+            obs: Observations::default(),
+            trace_unpublished_build: true,
+            held_reason: None,
+        },
+        Row {
+            label: "building_live",
+            item: &building_live,
+            obs: live_obs("run-60"),
+            trace_unpublished_build: true,
+            held_reason: None,
+        },
+        Row {
+            label: "held_needs_human_live",
+            item: &held_needs_human,
+            obs: live_obs("run-60"),
+            trace_unpublished_build: true,
+            held_reason: Some(HeldReason::NeedsHuman),
+        },
+        Row {
+            label: "held_budget_live",
+            item: &held_budget_live,
+            obs: live_obs("run-60"),
+            trace_unpublished_build: true,
+            held_reason: Some(HeldReason::ItemBudget),
+        },
+        Row {
+            label: "held_closed_live",
+            item: &held_closed_live,
+            obs: live_obs("run-60"),
+            trace_unpublished_build: true,
+            held_reason: Some(HeldReason::IssueClosed),
+        },
+        Row {
+            label: "held_closed_unattached_orphan_live",
+            item: &held_closed_unattached,
+            obs: live_obs("run-60-orphan"),
+            trace_unpublished_build: true,
+            held_reason: Some(HeldReason::IssueClosed),
+        },
+        Row {
+            label: "held_closed_unattached_board_absent",
+            item: &held_closed_unattached,
+            obs: Observations::default(),
+            trace_unpublished_build: true,
+            held_reason: Some(HeldReason::IssueClosed),
+        },
+        Row {
+            label: "held_budget_after_kill_abort",
+            item: &held_budget_after_kill,
+            obs: finished_obs("run-60", RunDesired::Aborted, None),
+            trace_unpublished_build: false,
+            held_reason: Some(HeldReason::ItemBudget),
+        },
+        Row {
+            label: "failed",
+            item: &failed,
+            obs: Observations::default(),
+            trace_unpublished_build: false,
+            held_reason: None,
+        },
+        Row {
+            label: "verifying_done",
+            item: &verifying_done,
+            obs: finished_obs("run-60", RunDesired::Done, None),
+            trace_unpublished_build: false,
+            held_reason: None,
+        },
+        Row {
+            label: "held_budget_verifying",
+            item: &held_budget_verifying,
+            obs: finished_obs("run-60", RunDesired::Done, None),
+            trace_unpublished_build: false,
+            held_reason: Some(HeldReason::ItemBudget),
+        },
+        Row {
+            label: "ready",
+            item: &ready,
+            obs: finished_obs(
+                "run-1",
+                RunDesired::Done,
+                Some("https://example.invalid/pr/7"),
+            ),
+            trace_unpublished_build: false,
+            held_reason: None,
+        },
+        Row {
+            label: "held_closed_ready",
+            item: &held_closed_ready,
+            obs: finished_obs(
+                "run-1",
+                RunDesired::Done,
+                Some("https://example.invalid/pr/7"),
+            ),
+            trace_unpublished_build: false,
+            held_reason: Some(HeldReason::IssueClosed),
+        },
     ];
 
-    for (label, item) in states {
-        let has_live_run = item.live_build_run().is_some();
-        let is_unpublished_build = item.is_unpublished_build();
+    for row in rows {
+        let has_live_run = row.obs.board_run.as_ref().is_some_and(BoardRunObs::is_live);
 
         let core_retry_ok = next(
-            item,
+            row.item,
             ItemEvent::Retry {
                 new_request_id: "req-60-retry".to_string(),
+                board_check: row.obs.board_run_check(),
             },
         )
         .is_ok();
         assert_eq!(
             core_retry_ok,
-            model_allows_retry(item.stage(), has_live_run),
-            "retry conformance mismatch on {label}"
+            model_allows_retry(row.item.stage(), has_live_run),
+            "retry conformance mismatch on {}",
+            row.label
         );
 
-        let core_kill_aborted_ok = next(
-            item,
+        let core_kill_aborted_stage = next(
+            row.item,
             ItemEvent::KillSwitchAborted {
                 next_request_id: "req-60-kill".to_string(),
             },
         )
-        .is_ok();
+        .ok()
+        .map(|st| st.stage());
         assert_eq!(
-            core_kill_aborted_ok,
-            model_allows_kill_switch_aborted(is_unpublished_build),
-            "kill_switch_aborted conformance mismatch on {label}"
+            core_kill_aborted_stage,
+            model_kill_switch_aborted_target(
+                row.item.stage(),
+                row.held_reason,
+                row.trace_unpublished_build
+            ),
+            "kill_switch_aborted conformance mismatch on {}",
+            row.label
         );
 
         for (kill, boot_hold, estop) in [
@@ -1566,42 +1896,46 @@ fn model_conformance_retry_and_kill_switch_guard_table() {
             lp.project_kill_switch = kill;
             lp.boot_hold = boot_hold;
             lp.estop = estop;
-            let effects = plan(item, &lp, &limits, &Observations::default());
+            let effects = plan(row.item, &lp, &limits, &row.obs);
             let core_emitted_abort = effects
                 .iter()
                 .any(|eff| matches!(eff, Effect::AfAbort { .. }));
             let expected_abort = model_kill_switch_emits_abort(
-                is_unpublished_build,
+                row.trace_unpublished_build,
                 has_live_run,
                 kill,
                 boot_hold || estop,
             );
             assert_eq!(
                 core_emitted_abort, expected_abort,
-                "kill switch plan conformance mismatch on {label} (kill={kill}, boot_hold={boot_hold}, estop={estop})"
+                "kill switch plan conformance mismatch on {} (kill={kill}, boot_hold={boot_hold}, estop={estop})",
+                row.label
             );
             if kill {
                 assert!(
                     effects
                         .iter()
                         .all(|eff| matches!(eff, Effect::AfAbort { .. })),
-                    "I6 violated on {label}"
+                    "I6 violated on {}",
+                    row.label
                 );
             }
         }
     }
 
+    assert_eq!(
+        next(
+            &held_closed_unattached,
+            ItemEvent::Retry {
+                new_request_id: "req-60-unchecked".to_string(),
+                board_check: BoardRunCheck::Unchecked,
+            }
+        ),
+        Err(Rejected::UnconfirmedBuildRun)
+    );
+
     let mut killed = active_loop();
     killed.project_kill_switch = true;
-    assert!(
-        next(
-            &held_budget_live,
-            ItemEvent::Retry {
-                new_request_id: "req-60-bad".to_string(),
-            }
-        )
-        .is_err()
-    );
     assert_eq!(
         plan(
             &held_budget_live,
@@ -1615,21 +1949,68 @@ fn model_conformance_retry_and_kill_switch_guard_table() {
             cause: AbortCause::User,
         }]
     );
-    let requeued = next(
+    let still_held_budget = next(
         &held_budget_live,
         ItemEvent::KillSwitchAborted {
             next_request_id: "req-60-next".to_string(),
         },
     )
-    .expect("kill aborted");
-    assert!(plan(&requeued, &active_loop(), &limits, &Observations::default()).is_empty());
-    let resumed = next(&requeued, ItemEvent::Resume).expect("resume");
+    .expect("kill aborted keeps held");
+    assert!(matches!(
+        still_held_budget.data,
+        StageData::Held {
+            reason: HeldReason::ItemBudget,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next(&still_held_budget, ItemEvent::Resume),
+        Err(Rejected::InvalidTransition { .. })
+    ));
     assert_eq!(
-        plan(&resumed, &active_loop(), &limits, &Observations::default()),
+        plan(
+            &still_held_budget,
+            &active_loop(),
+            &limits,
+            &Observations::default()
+        ),
+        vec![Effect::RaiseInbox {
+            item_id: "item-conf".to_string(),
+            kind: InboxKind::Held {
+                reason: HeldReason::ItemBudget,
+            },
+            priority: InboxPriority::High,
+        }]
+    );
+
+    let requeued_human = next(
+        &held_needs_human,
+        ItemEvent::KillSwitchAborted {
+            next_request_id: "req-60-human-next".to_string(),
+        },
+    )
+    .expect("kill aborted needs_human requeues");
+    assert!(
+        plan(
+            &requeued_human,
+            &active_loop(),
+            &limits,
+            &Observations::default()
+        )
+        .is_empty()
+    );
+    let resumed_human = next(&requeued_human, ItemEvent::Resume).expect("resume");
+    assert_eq!(
+        plan(
+            &resumed_human,
+            &active_loop(),
+            &limits,
+            &Observations::default()
+        ),
         vec![Effect::AfStart {
             item_id: "item-conf".to_string(),
             origin: "issue:60".to_string(),
-            request_id: "req-60-next".to_string(),
+            request_id: "req-60-human-next".to_string(),
             title: "Fix issue #60".to_string(),
         }]
     );

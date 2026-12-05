@@ -139,6 +139,8 @@ pub enum HeldPreviousStage {
     Building {
         request_id: String,
         run: Option<String>,
+        #[serde(default)]
+        run_confirmed_absent: bool,
     },
     Verifying {
         substage: VerifySubstage,
@@ -278,9 +280,28 @@ impl ItemState {
     pub fn is_unpublished_build(&self) -> bool {
         match &self.data {
             StageData::Building { .. } => true,
-            StageData::Held { previous, .. } => {
-                matches!(previous.as_ref(), HeldPreviousStage::Building { .. })
-            }
+            StageData::Held { previous, .. } => matches!(
+                previous.as_ref(),
+                HeldPreviousStage::Building {
+                    run_confirmed_absent: false,
+                    ..
+                }
+            ),
+            _ => false,
+        }
+    }
+
+    pub fn has_unconfirmed_build_run(&self) -> bool {
+        match &self.data {
+            StageData::Building { run: None, .. } => true,
+            StageData::Held { previous, .. } => matches!(
+                previous.as_ref(),
+                HeldPreviousStage::Building {
+                    run: None,
+                    run_confirmed_absent: false,
+                    ..
+                }
+            ),
             _ => false,
         }
     }

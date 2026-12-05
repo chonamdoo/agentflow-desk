@@ -1,9 +1,9 @@
 use af_factory_core::checks::GateEvalInput;
 use af_factory_core::{
-    AutonomyMode, CiCheckConclusion, CiCheckRun, CiSnapshot, CiStatus, EventRecord, FactoryLimits,
-    GateReport, HeldReason, IssueRef, ItemCostRecord, ItemEvent, ItemStage, LimitValidationError,
-    LocalDay, LoopPhase, LoopState, MergedCommit, Observations, PauseReason, PrRef,
-    REVERT_WINDOW_SECONDS, Rejected, RevertCommit, RunEndOutcome, WorkType, admit_issue,
+    AutonomyMode, BoardRunCheck, CiCheckConclusion, CiCheckRun, CiSnapshot, CiStatus, EventRecord,
+    FactoryLimits, GateReport, HeldReason, IssueRef, ItemCostRecord, ItemEvent, ItemStage,
+    LimitValidationError, LocalDay, LoopPhase, LoopState, MergedCommit, Observations, PauseReason,
+    PrRef, REVERT_WINDOW_SECONDS, Rejected, RevertCommit, RunEndOutcome, WorkType, admit_issue,
     classify_by_labels, compute_metrics, counts_as_consecutive_failure, evaluate_ci,
     evaluate_gates, is_issue_eligible_for_intake, is_protected_path, is_transient_start_code,
     is_trusted_author, next, parse_reverted_sha_from_commit_message, plan, shas_match,
@@ -477,6 +477,7 @@ fn metrics_computes_revert_rate_first_try_rate_latency_and_costs() {
             seq: 3,
             event: ItemEvent::Retry {
                 new_request_id: "r2b".to_string(),
+                board_check: BoardRunCheck::Unchecked,
             },
             at: 2200,
         },
@@ -577,11 +578,53 @@ fn metrics_computes_revert_rate_first_try_rate_latency_and_costs() {
 }
 
 #[test]
-fn first_try_pass_rate_divides_by_attempted_items_and_excludes_ignored() {
-    let mut events = Vec::new();
+fn first_try_pass_rate_counts_from_start_initiated_not_admitted() {
+    let mut admitted_events = Vec::new();
+    for idx in 1..=20u64 {
+        let item_id = format!("admitted-{idx}");
+        admitted_events.push(EventRecord {
+            item_id: item_id.clone(),
+            seq: 1,
+            event: ItemEvent::Admitted {
+                by: "owner".to_string(),
+                work_type: WorkType::Bug,
+                request_id: format!("req-a-{idx}"),
+            },
+            at: 1000,
+        });
+        if idx == 1 {
+            admitted_events.push(EventRecord {
+                item_id: item_id.clone(),
+                seq: 2,
+                event: ItemEvent::StartInitiated,
+                at: 1100,
+            });
+            admitted_events.push(EventRecord {
+                item_id,
+                seq: 3,
+                event: ItemEvent::CiObserved {
+                    status: CiStatus::Green,
+                },
+                at: 1500,
+            });
+        }
+    }
+
+    let admitted_summary = compute_metrics(&admitted_events, &[], &[], &[]);
+    assert_eq!(admitted_summary.total_items, 20);
+    assert_eq!(admitted_summary.attempted_count, 1);
+    assert_eq!(admitted_summary.ready_count, 1);
+    assert_eq!(admitted_summary.first_try_ready_count, 1);
+    let admitted_rate = admitted_summary.first_try_pass_rate.expect("rate present");
+    assert!(
+        (admitted_rate - 1.0).abs() < 1e-12,
+        "expected 1.0, got {admitted_rate}"
+    );
+
+    let mut started_events = Vec::new();
     for idx in 1..=10u64 {
         let item_id = format!("item-{idx}");
-        events.push(EventRecord {
+        started_events.push(EventRecord {
             item_id: item_id.clone(),
             seq: 1,
             event: ItemEvent::IssueSeen {
@@ -591,19 +634,25 @@ fn first_try_pass_rate_divides_by_attempted_items_and_excludes_ignored() {
             },
             at: 1000,
         });
+        started_events.push(EventRecord {
+            item_id: item_id.clone(),
+            seq: 2,
+            event: ItemEvent::StartInitiated,
+            at: 1100,
+        });
         if idx == 1 {
-            events.push(EventRecord {
+            started_events.push(EventRecord {
                 item_id,
-                seq: 2,
+                seq: 3,
                 event: ItemEvent::CiObserved {
                     status: CiStatus::Green,
                 },
                 at: 1500,
             });
         } else {
-            events.push(EventRecord {
+            started_events.push(EventRecord {
                 item_id,
-                seq: 2,
+                seq: 3,
                 event: ItemEvent::RunEnded {
                     outcome: RunEndOutcome::Failed,
                     code: Some("review_limit".to_string()),
@@ -612,8 +661,20 @@ fn first_try_pass_rate_divides_by_attempted_items_and_excludes_ignored() {
             });
         }
     }
-    for idx in 11..=12u64 {
-        events.push(EventRecord {
+    for idx in 11..=15u64 {
+        started_events.push(EventRecord {
+            item_id: format!("queued-only-{idx}"),
+            seq: 1,
+            event: ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some(format!("req-{idx}")),
+            },
+            at: 1000,
+        });
+    }
+    for idx in 16..=17u64 {
+        started_events.push(EventRecord {
             item_id: format!("ignored-{idx}"),
             seq: 1,
             event: ItemEvent::IssueSeen {
@@ -625,13 +686,16 @@ fn first_try_pass_rate_divides_by_attempted_items_and_excludes_ignored() {
         });
     }
 
-    let summary = compute_metrics(&events, &[], &[], &[]);
-    assert_eq!(summary.total_items, 12);
-    assert_eq!(summary.attempted_count, 10);
-    assert_eq!(summary.ready_count, 1);
-    assert_eq!(summary.first_try_ready_count, 1);
-    let rate = summary.first_try_pass_rate.expect("rate present");
-    assert!((rate - 0.1).abs() < 1e-12, "expected 0.1, got {rate}");
+    let started_summary = compute_metrics(&started_events, &[], &[], &[]);
+    assert_eq!(started_summary.total_items, 17);
+    assert_eq!(started_summary.attempted_count, 10);
+    assert_eq!(started_summary.ready_count, 1);
+    assert_eq!(started_summary.first_try_ready_count, 1);
+    let started_rate = started_summary.first_try_pass_rate.expect("rate present");
+    assert!(
+        (started_rate - 0.1).abs() < 1e-12,
+        "expected 0.1, got {started_rate}"
+    );
 }
 
 #[test]

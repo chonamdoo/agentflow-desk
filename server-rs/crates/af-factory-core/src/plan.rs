@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::checks::CiSnapshot;
-use crate::events::{RunDesired, WaitingKind};
+pub use crate::events::{BoardRunCheck, BoardRunObs};
 use crate::limits::{AutonomyMode, FactoryLimits};
 use crate::state::{
     HeldReason, ItemStage, ItemState, LocalDay, StageData, Timestamp, VerifySubstage,
@@ -217,16 +217,6 @@ pub enum Effect {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BoardRunObs {
-    pub run: String,
-    pub desired: RunDesired,
-    pub waiting: WaitingKind,
-    pub done_sha: Option<String>,
-    pub pr_url: Option<String>,
-    pub pr_merged: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrObs {
     pub head_sha: String,
     pub closed: bool,
@@ -241,6 +231,12 @@ pub struct Observations {
     pub pr_obs: Option<PrObs>,
     pub item_spend_usd: Option<f64>,
     pub open_inbox: Option<InboxKind>,
+}
+
+impl Observations {
+    pub fn board_run_check(&self) -> BoardRunCheck {
+        BoardRunCheck::observed(self.board_run.clone())
+    }
 }
 
 pub fn plan(
@@ -377,9 +373,10 @@ fn plan_under_kill_switch(item: &ItemState, obs: &Observations) -> Vec<Effect> {
     if !item.is_unpublished_build() {
         return Vec::new();
     }
-    let already_finished = obs.board_run.as_ref().is_some_and(|board| {
-        matches!(board.desired, RunDesired::Done | RunDesired::Aborted) || board.pr_url.is_some()
-    });
+    let already_finished = obs
+        .board_run
+        .as_ref()
+        .is_some_and(|board| !board.is_live() || board.pr_url.is_some());
     if already_finished {
         return Vec::new();
     }

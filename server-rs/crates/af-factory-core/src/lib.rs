@@ -13,7 +13,8 @@ pub use checks::{
     is_transient_start_code, is_trusted_author, sort_queued_items,
 };
 pub use events::{
-    CiStatus, ItemEvent, Rejected, RunDesired, RunEndOutcome, WaitingKind, admit_issue, next,
+    BoardRunCheck, BoardRunObs, CiStatus, ItemEvent, Rejected, RunDesired, RunEndOutcome,
+    WaitingKind, admit_issue, next,
 };
 pub use limits::{
     AutonomyMode, DEFAULT_CI_GRACE_SECONDS, DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
@@ -28,8 +29,8 @@ pub use metrics::{
     shas_match,
 };
 pub use plan::{
-    AbortCause, BoardRunObs, Effect, InboxKind, InboxPriority, LoopPhase, LoopState, Observations,
-    PauseReason, PrObs, StopReason, plan,
+    AbortCause, Effect, InboxKind, InboxPriority, LoopPhase, LoopState, Observations, PauseReason,
+    PrObs, StopReason, plan,
 };
 pub use state::{
     GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, LocalDay, PrRef,

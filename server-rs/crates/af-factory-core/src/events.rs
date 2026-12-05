@@ -45,6 +45,60 @@ pub enum CiStatus {
     Red,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardRunObs {
+    pub run: String,
+    pub desired: RunDesired,
+    pub waiting: WaitingKind,
+    pub done_sha: Option<String>,
+    pub pr_url: Option<String>,
+    pub pr_merged: bool,
+}
+
+impl BoardRunObs {
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self.desired,
+            RunDesired::Live | RunDesired::Paused | RunDesired::Held
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BoardRunCheck {
+    #[default]
+    Unchecked,
+    Observed {
+        board_run: Option<BoardRunObs>,
+    },
+}
+
+impl BoardRunCheck {
+    pub fn observed(board_run: Option<BoardRunObs>) -> Self {
+        Self::Observed { board_run }
+    }
+
+    pub fn confirmed_no_live_run(&self) -> bool {
+        match self {
+            Self::Unchecked => false,
+            Self::Observed { board_run: None } => true,
+            Self::Observed {
+                board_run: Some(board),
+            } => !board.is_live(),
+        }
+    }
+
+    pub fn live_run_id(&self) -> Option<&str> {
+        match self {
+            Self::Observed {
+                board_run: Some(board),
+            } if board.is_live() => Some(board.run.as_str()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ItemEvent {
@@ -107,6 +161,8 @@ pub enum ItemEvent {
     },
     Retry {
         new_request_id: String,
+        #[serde(default)]
+        board_check: BoardRunCheck,
     },
     Dismiss,
     KillSwitchAborted {
@@ -176,6 +232,7 @@ pub enum Rejected {
     LiveRunActive {
         run: String,
     },
+    UnconfirmedBuildRun,
 }
 
 impl fmt::Display for Rejected {
@@ -213,6 +270,12 @@ impl fmt::Display for Rejected {
             Self::UnchangedHead { sha } => write!(f, "head sha '{}' is unchanged", sha),
             Self::LiveRunActive { run } => {
                 write!(f, "cannot retry while run '{}' is still active", run)
+            }
+            Self::UnconfirmedBuildRun => {
+                write!(
+                    f,
+                    "cannot retry unconfirmed build until board observation confirms no live run"
+                )
             }
         }
     }
@@ -291,7 +354,10 @@ pub fn next(state: &ItemState, event: ItemEvent) -> Result<ItemState, Rejected> 
         ItemEvent::ItemBudgetExceeded { spent_usd } => {
             handle_item_budget_exceeded(state, spent_usd)
         }
-        ItemEvent::Retry { new_request_id } => handle_retry(state, &new_request_id),
+        ItemEvent::Retry {
+            new_request_id,
+            board_check,
+        } => handle_retry(state, &new_request_id, &board_check),
         ItemEvent::Dismiss => {
             let mut next_state = state.clone();
             next_state.data = StageData::Rejected {
@@ -456,6 +522,7 @@ fn handle_run_observed(
                     previous: Box::new(HeldPreviousStage::Building {
                         request_id: request_id.clone(),
                         run: run.clone(),
+                        run_confirmed_absent: false,
                     }),
                 };
                 Ok(next_state)
@@ -479,7 +546,10 @@ fn handle_run_observed(
                     event: "run_observed",
                 });
             }
-            let HeldPreviousStage::Building { request_id, run } = previous.as_ref() else {
+            let HeldPreviousStage::Building {
+                request_id, run, ..
+            } = previous.as_ref()
+            else {
                 return Err(Rejected::InvalidTransition {
                     stage: state.stage(),
                     event: "run_observed",
@@ -865,6 +935,7 @@ fn handle_issue_closed(state: &ItemState) -> Result<ItemState, Rejected> {
                 previous: Box::new(HeldPreviousStage::Building {
                     request_id: request_id.clone(),
                     run: run.clone(),
+                    run_confirmed_absent: false,
                 }),
             };
             Ok(next_state)
@@ -932,6 +1003,7 @@ fn handle_item_budget_exceeded(state: &ItemState, spent_usd: f64) -> Result<Item
         StageData::Building { request_id, run } => HeldPreviousStage::Building {
             request_id: request_id.clone(),
             run: run.clone(),
+            run_confirmed_absent: false,
         },
         StageData::Verifying {
             substage,
@@ -963,14 +1035,32 @@ fn handle_item_budget_exceeded(state: &ItemState, spent_usd: f64) -> Result<Item
     Ok(next_state)
 }
 
-fn handle_retry(state: &ItemState, new_request_id: &str) -> Result<ItemState, Rejected> {
+fn handle_retry(
+    state: &ItemState,
+    new_request_id: &str,
+    board_check: &BoardRunCheck,
+) -> Result<ItemState, Rejected> {
     match &state.data {
-        StageData::Failed { .. } => {}
+        StageData::Failed { .. } => {
+            if let Some(run) = board_check.live_run_id() {
+                return Err(Rejected::LiveRunActive {
+                    run: run.to_string(),
+                });
+            }
+        }
         StageData::Held { .. } => {
             if let Some(run) = state.live_build_run() {
                 return Err(Rejected::LiveRunActive {
                     run: run.to_string(),
                 });
+            }
+            if let Some(run) = board_check.live_run_id() {
+                return Err(Rejected::LiveRunActive {
+                    run: run.to_string(),
+                });
+            }
+            if state.has_unconfirmed_build_run() && !board_check.confirmed_no_live_run() {
+                return Err(Rejected::UnconfirmedBuildRun);
             }
         }
         _ => {
@@ -1004,17 +1094,47 @@ fn handle_kill_switch_aborted(
             event: "kill_switch_aborted",
         });
     }
-    let req = require_non_empty(next_request_id, "next_request_id")?;
-    if state.last_request_id.as_deref() == Some(req.as_str()) {
-        return Err(Rejected::DuplicateRequestId);
+    match &state.data {
+        StageData::Building { .. }
+        | StageData::Held {
+            reason: HeldReason::NeedsHuman,
+            ..
+        } => {
+            let req = require_non_empty(next_request_id, "next_request_id")?;
+            if state.last_request_id.as_deref() == Some(req.as_str()) {
+                return Err(Rejected::DuplicateRequestId);
+            }
+            let mut next_state = state.clone();
+            next_state.last_request_id = Some(req.clone());
+            next_state.data = StageData::Queued {
+                request_id: req,
+                resume_required: true,
+            };
+            Ok(next_state)
+        }
+        StageData::Held { reason, previous } => {
+            let HeldPreviousStage::Building { request_id, .. } = previous.as_ref() else {
+                return Err(Rejected::InvalidTransition {
+                    stage: state.stage(),
+                    event: "kill_switch_aborted",
+                });
+            };
+            let mut next_state = state.clone();
+            next_state.data = StageData::Held {
+                reason: *reason,
+                previous: Box::new(HeldPreviousStage::Building {
+                    request_id: request_id.clone(),
+                    run: None,
+                    run_confirmed_absent: true,
+                }),
+            };
+            Ok(next_state)
+        }
+        _ => Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "kill_switch_aborted",
+        }),
     }
-    let mut next_state = state.clone();
-    next_state.last_request_id = Some(req.clone());
-    next_state.data = StageData::Queued {
-        request_id: req,
-        resume_required: true,
-    };
-    Ok(next_state)
 }
 
 fn handle_resume(state: &ItemState) -> Result<ItemState, Rejected> {

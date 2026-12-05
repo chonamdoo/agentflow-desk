@@ -105,15 +105,11 @@ pub fn compute_metrics(
         let id = rec.item_id.as_str();
         seen_items.insert(id);
         match &rec.event {
-            ItemEvent::IssueSeen { trusted, .. } => {
+            ItemEvent::IssueSeen { .. } => {
                 intake_at.entry(id).or_insert(rec.at);
-                if *trusted {
-                    attempted_items.insert(id);
-                }
             }
             ItemEvent::Admitted { .. } => {
                 intake_at.entry(id).or_insert(rec.at);
-                attempted_items.insert(id);
                 human_interventions = human_interventions.saturating_add(1);
             }
             ItemEvent::Retry { .. } => {
