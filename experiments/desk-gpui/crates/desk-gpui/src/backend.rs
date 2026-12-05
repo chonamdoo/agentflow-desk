@@ -48,7 +48,7 @@ use desk_protocol::{
     UpdateStatusResponse, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
     UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
     UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
-    UsageSettingsResponse, VoiceInventoryResponse, WalkthroughGraph, WorkflowDefinitionRecord,
+    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
     WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
     classify_project_remove_blocker, classify_project_remove_op, parse_af_abort_outcome,
     parse_project_remove_http_blocker,
@@ -408,7 +408,6 @@ pub enum BackendMsg {
     BotScopeLoaded {
         bot_id: String,
         runs: Vec<BotRunSummary>,
-        walkthrough: Option<WalkthroughGraph>,
         genui_blocks: Vec<GenUiBlock>,
         routines: Vec<BotRoutineSummary>,
         workflows: Vec<WorkflowDefinitionRecord>,
@@ -7271,7 +7270,6 @@ async fn fetch_and_emit_bot_scope(
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
             runs,
-            walkthrough: None,
             genui_blocks,
             routines,
             workflows,
