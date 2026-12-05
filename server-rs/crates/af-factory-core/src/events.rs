@@ -1,0 +1,1023 @@
+use std::fmt;
+
+use af_review_gate::manifest::DiffIntegrity;
+use serde::{Deserialize, Serialize};
+
+use crate::checks::is_transient_start_code;
+use crate::state::{
+    GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, PrRef,
+    RejectedReason, StageData, Timestamp, TrustKind, VerifySubstage, WorkType,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunDesired {
+    Live,
+    Paused,
+    Held,
+    Aborted,
+    Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingKind {
+    None,
+    Human,
+    ProviderBackoff,
+    Ci,
+    Controller,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunEndOutcome {
+    Aborted,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CiStatus {
+    Pending,
+    Green,
+    NoneAfterGrace,
+    Red,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ItemEvent {
+    IssueSeen {
+        trusted: bool,
+        work_type: WorkType,
+        request_id: Option<String>,
+    },
+    Admitted {
+        by: String,
+        work_type: WorkType,
+        request_id: String,
+    },
+    StartInitiated,
+    StartAccepted {
+        run: String,
+    },
+    StartRefused {
+        code: String,
+    },
+    RunObserved {
+        desired: RunDesired,
+        waiting: WaitingKind,
+    },
+    RunDone {
+        sha: String,
+    },
+    RunEnded {
+        outcome: RunEndOutcome,
+        code: Option<String>,
+    },
+    Published {
+        pr: PrRef,
+    },
+    PublishFailed,
+    GatesEvaluated {
+        report: GateReport,
+        at: Timestamp,
+    },
+    CiObserved {
+        status: CiStatus,
+    },
+    HeadMoved {
+        sha: String,
+    },
+    MergedObserved {
+        sha: String,
+        #[serde(default)]
+        watch_main_ci: bool,
+        at: Timestamp,
+    },
+    WatchingCompleted,
+    RevertedObserved {
+        revert_pr: u64,
+    },
+    PrClosedObserved,
+    IssueClosedObserved,
+    ItemBudgetExceeded {
+        spent_usd: f64,
+    },
+    Retry {
+        new_request_id: String,
+    },
+    Dismiss,
+    KillSwitchAborted {
+        next_request_id: String,
+    },
+    Resume,
+}
+
+impl ItemEvent {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::IssueSeen { .. } => "issue_seen",
+            Self::Admitted { .. } => "admitted",
+            Self::StartInitiated => "start_initiated",
+            Self::StartAccepted { .. } => "start_accepted",
+            Self::StartRefused { .. } => "start_refused",
+            Self::RunObserved { .. } => "run_observed",
+            Self::RunDone { .. } => "run_done",
+            Self::RunEnded { .. } => "run_ended",
+            Self::Published { .. } => "published",
+            Self::PublishFailed => "publish_failed",
+            Self::GatesEvaluated { .. } => "gates_evaluated",
+            Self::CiObserved { .. } => "ci_observed",
+            Self::HeadMoved { .. } => "head_moved",
+            Self::MergedObserved { .. } => "merged_observed",
+            Self::WatchingCompleted => "watching_completed",
+            Self::RevertedObserved { .. } => "reverted_observed",
+            Self::PrClosedObserved => "pr_closed_observed",
+            Self::IssueClosedObserved => "issue_closed_observed",
+            Self::ItemBudgetExceeded { .. } => "item_budget_exceeded",
+            Self::Retry { .. } => "retry",
+            Self::Dismiss => "dismiss",
+            Self::KillSwitchAborted { .. } => "kill_switch_aborted",
+            Self::Resume => "resume",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejected {
+    TerminalState {
+        stage: ItemStage,
+        event: &'static str,
+    },
+    InvalidTransition {
+        stage: ItemStage,
+        event: &'static str,
+    },
+    TransientStartCode {
+        code: String,
+    },
+    EmptyField {
+        field: &'static str,
+    },
+    DuplicateRequestId,
+    HeadMismatch {
+        gate_head: String,
+        pr_head: String,
+    },
+    NoRunAttached,
+    NoPrAttached,
+    ResumeRequired,
+    ResumeNotRequired,
+    UnchangedHead {
+        sha: String,
+    },
+}
+
+impl fmt::Display for Rejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TerminalState { stage, event } => {
+                write!(f, "terminal stage '{}' rejects '{}'", stage.as_str(), event)
+            }
+            Self::InvalidTransition { stage, event } => {
+                write!(
+                    f,
+                    "invalid event '{}' for stage '{}'",
+                    event,
+                    stage.as_str()
+                )
+            }
+            Self::TransientStartCode { code } => {
+                write!(f, "transient start refusal '{}' is not an event", code)
+            }
+            Self::EmptyField { field } => write!(f, "required field '{}' must not be empty", field),
+            Self::DuplicateRequestId => {
+                write!(f, "new request_id must differ from previous request_id")
+            }
+            Self::HeadMismatch { gate_head, pr_head } => {
+                write!(
+                    f,
+                    "gate head '{}' does not match PR head '{}'",
+                    gate_head, pr_head
+                )
+            }
+            Self::NoRunAttached => write!(f, "event requires an attached run"),
+            Self::NoPrAttached => write!(f, "event requires an attached PR"),
+            Self::ResumeRequired => write!(f, "human resume is required before starting"),
+            Self::ResumeNotRequired => write!(f, "item is not waiting for human resume"),
+            Self::UnchangedHead { sha } => write!(f, "head sha '{}' is unchanged", sha),
+        }
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+fn require_non_empty(value: &str, field: &'static str) -> Result<String, Rejected> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(Rejected::EmptyField { field });
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn admit_issue(
+    id: impl Into<String>,
+    issue: IssueRef,
+    trusted: bool,
+    work_type: WorkType,
+    request_id: Option<String>,
+) -> Result<ItemState, Rejected> {
+    let candidate = ItemState::candidate(id, issue);
+    next(
+        &candidate,
+        ItemEvent::IssueSeen {
+            trusted,
+            work_type,
+            request_id,
+        },
+    )
+}
+
+pub fn next(state: &ItemState, event: ItemEvent) -> Result<ItemState, Rejected> {
+    let stage = state.stage();
+    let event_name = event.kind_name();
+
+    if stage.is_terminal() {
+        return Err(Rejected::TerminalState {
+            stage,
+            event: event_name,
+        });
+    }
+
+    match event {
+        ItemEvent::IssueSeen {
+            trusted,
+            work_type,
+            request_id,
+        } => handle_issue_seen(state, trusted, work_type, request_id),
+        ItemEvent::Admitted {
+            by,
+            work_type,
+            request_id,
+        } => handle_admitted(state, &by, work_type, &request_id),
+        ItemEvent::StartInitiated => handle_start_initiated(state),
+        ItemEvent::StartAccepted { run } => handle_start_accepted(state, &run),
+        ItemEvent::StartRefused { code } => handle_start_refused(state, &code),
+        ItemEvent::RunObserved { desired, waiting } => handle_run_observed(state, desired, waiting),
+        ItemEvent::RunDone { sha } => handle_run_done(state, &sha),
+        ItemEvent::RunEnded { outcome, code } => handle_run_ended(state, outcome, code),
+        ItemEvent::Published { pr } => handle_published(state, pr),
+        ItemEvent::PublishFailed => handle_publish_failed(state),
+        ItemEvent::GatesEvaluated { report, at } => handle_gates_evaluated(state, report, at),
+        ItemEvent::CiObserved { status } => handle_ci_observed(state, status),
+        ItemEvent::HeadMoved { sha } => handle_head_moved(state, &sha),
+        ItemEvent::MergedObserved {
+            sha,
+            watch_main_ci,
+            at,
+        } => handle_merged_observed(state, &sha, watch_main_ci, at),
+        ItemEvent::WatchingCompleted => handle_watching_completed(state),
+        ItemEvent::RevertedObserved { revert_pr } => handle_reverted_observed(state, revert_pr),
+        ItemEvent::PrClosedObserved => handle_pr_closed(state),
+        ItemEvent::IssueClosedObserved => handle_issue_closed(state),
+        ItemEvent::ItemBudgetExceeded { spent_usd } => {
+            handle_item_budget_exceeded(state, spent_usd)
+        }
+        ItemEvent::Retry { new_request_id } => handle_retry(state, &new_request_id),
+        ItemEvent::Dismiss => {
+            let mut next_state = state.clone();
+            next_state.data = StageData::Rejected {
+                reason: RejectedReason::Dismissed,
+            };
+            Ok(next_state)
+        }
+        ItemEvent::KillSwitchAborted { next_request_id } => {
+            handle_kill_switch_aborted(state, &next_request_id)
+        }
+        ItemEvent::Resume => handle_resume(state),
+    }
+}
+
+fn handle_issue_seen(
+    state: &ItemState,
+    trusted: bool,
+    work_type: WorkType,
+    request_id: Option<String>,
+) -> Result<ItemState, Rejected> {
+    if !matches!(state.data, StageData::Candidate) {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "issue_seen",
+        });
+    }
+    let mut next_state = state.clone();
+    next_state.work_type = Some(work_type);
+    if trusted {
+        let req = require_non_empty(request_id.as_deref().unwrap_or(""), "request_id")?;
+        next_state.trust = Some(TrustKind::Trusted);
+        next_state.last_request_id = Some(req.clone());
+        next_state.data = StageData::Queued {
+            request_id: req,
+            resume_required: false,
+        };
+    } else {
+        next_state.trust = None;
+        next_state.data = StageData::Ignored;
+    }
+    Ok(next_state)
+}
+
+fn handle_admitted(
+    state: &ItemState,
+    by: &str,
+    work_type: WorkType,
+    request_id: &str,
+) -> Result<ItemState, Rejected> {
+    if !matches!(state.data, StageData::Ignored) {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "admitted",
+        });
+    }
+    let _ = require_non_empty(by, "by")?;
+    let req = require_non_empty(request_id, "request_id")?;
+    let mut next_state = state.clone();
+    next_state.work_type = Some(work_type);
+    next_state.trust = Some(TrustKind::Admitted);
+    next_state.last_request_id = Some(req.clone());
+    next_state.data = StageData::Queued {
+        request_id: req,
+        resume_required: false,
+    };
+    Ok(next_state)
+}
+
+fn handle_start_initiated(state: &ItemState) -> Result<ItemState, Rejected> {
+    let StageData::Queued {
+        request_id,
+        resume_required,
+    } = &state.data
+    else {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "start_initiated",
+        });
+    };
+    if *resume_required {
+        return Err(Rejected::ResumeRequired);
+    }
+    let mut next_state = state.clone();
+    next_state.data = StageData::Building {
+        request_id: request_id.clone(),
+        run: None,
+    };
+    Ok(next_state)
+}
+
+fn handle_start_accepted(state: &ItemState, run: &str) -> Result<ItemState, Rejected> {
+    let run_id = require_non_empty(run, "run")?;
+    match &state.data {
+        StageData::Queued {
+            request_id,
+            resume_required,
+        } => {
+            if *resume_required {
+                return Err(Rejected::ResumeRequired);
+            }
+            let mut next_state = state.clone();
+            next_state.data = StageData::Building {
+                request_id: request_id.clone(),
+                run: Some(run_id),
+            };
+            Ok(next_state)
+        }
+        StageData::Building {
+            request_id,
+            run: None,
+        } => {
+            let mut next_state = state.clone();
+            next_state.data = StageData::Building {
+                request_id: request_id.clone(),
+                run: Some(run_id),
+            };
+            Ok(next_state)
+        }
+        _ => Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "start_accepted",
+        }),
+    }
+}
+
+fn handle_start_refused(state: &ItemState, code: &str) -> Result<ItemState, Rejected> {
+    let trimmed = require_non_empty(code, "code")?;
+    if is_transient_start_code(&trimmed) {
+        return Err(Rejected::TransientStartCode { code: trimmed });
+    }
+    if !matches!(
+        state.data,
+        StageData::Queued { .. } | StageData::Building { run: None, .. }
+    ) {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "start_refused",
+        });
+    }
+    let mut next_state = state.clone();
+    next_state.data = StageData::Failed {
+        code: trimmed,
+        aborted_by_human: false,
+    };
+    Ok(next_state)
+}
+
+fn handle_run_observed(
+    state: &ItemState,
+    desired: RunDesired,
+    waiting: WaitingKind,
+) -> Result<ItemState, Rejected> {
+    match &state.data {
+        StageData::Building { request_id, run } => {
+            if run.is_none() {
+                return Err(Rejected::NoRunAttached);
+            }
+            if waiting == WaitingKind::Human {
+                let mut next_state = state.clone();
+                next_state.data = StageData::Held {
+                    reason: HeldReason::NeedsHuman,
+                    previous: Box::new(HeldPreviousStage::Building {
+                        request_id: request_id.clone(),
+                        run: run.clone(),
+                    }),
+                };
+                Ok(next_state)
+            } else {
+                Ok(state.clone())
+            }
+        }
+        StageData::Held {
+            reason: HeldReason::NeedsHuman,
+            previous,
+        } => {
+            if waiting == WaitingKind::Human {
+                return Ok(state.clone());
+            }
+            if !matches!(
+                desired,
+                RunDesired::Live | RunDesired::Paused | RunDesired::Held
+            ) {
+                return Err(Rejected::InvalidTransition {
+                    stage: state.stage(),
+                    event: "run_observed",
+                });
+            }
+            let HeldPreviousStage::Building { request_id, run } = previous.as_ref() else {
+                return Err(Rejected::InvalidTransition {
+                    stage: state.stage(),
+                    event: "run_observed",
+                });
+            };
+            let mut next_state = state.clone();
+            next_state.data = StageData::Building {
+                request_id: request_id.clone(),
+                run: run.clone(),
+            };
+            Ok(next_state)
+        }
+        _ => Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "run_observed",
+        }),
+    }
+}
+
+fn handle_run_done(state: &ItemState, sha: &str) -> Result<ItemState, Rejected> {
+    let done_sha = require_non_empty(sha, "sha")?;
+    let run = match &state.data {
+        StageData::Building { run: Some(run), .. } => run.clone(),
+        StageData::Building { run: None, .. } => return Err(Rejected::NoRunAttached),
+        StageData::Held {
+            reason: HeldReason::NeedsHuman,
+            previous,
+        } => match previous.as_ref() {
+            HeldPreviousStage::Building { run: Some(run), .. } => run.clone(),
+            _ => return Err(Rejected::NoRunAttached),
+        },
+        _ => {
+            return Err(Rejected::InvalidTransition {
+                stage: state.stage(),
+                event: "run_done",
+            });
+        }
+    };
+    let mut next_state = state.clone();
+    next_state.data = StageData::Verifying {
+        substage: VerifySubstage::Publish,
+        run,
+        done_sha,
+        pr: None,
+        gates: None,
+        ci_wait_since: None,
+    };
+    Ok(next_state)
+}
+
+fn handle_run_ended(
+    state: &ItemState,
+    outcome: RunEndOutcome,
+    code: Option<String>,
+) -> Result<ItemState, Rejected> {
+    if !matches!(
+        state.data,
+        StageData::Building { .. } | StageData::Held { .. }
+    ) {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "run_ended",
+        });
+    }
+    let resolved_code = code
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| match outcome {
+            RunEndOutcome::Aborted => "run_aborted".to_string(),
+            RunEndOutcome::Failed => "run_failed".to_string(),
+        });
+    let mut next_state = state.clone();
+    next_state.data = StageData::Failed {
+        code: resolved_code,
+        aborted_by_human: outcome == RunEndOutcome::Aborted,
+    };
+    Ok(next_state)
+}
+
+fn handle_published(state: &ItemState, pr: PrRef) -> Result<ItemState, Rejected> {
+    let StageData::Verifying {
+        substage: VerifySubstage::Publish,
+        run,
+        done_sha,
+        ..
+    } = &state.data
+    else {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "published",
+        });
+    };
+    let _ = require_non_empty(&pr.url, "pr.url")?;
+    let head_sha = require_non_empty(&pr.head_sha, "pr.head_sha")?;
+    let mut normalized_pr = pr;
+    normalized_pr.head_sha = head_sha;
+    let mut next_state = state.clone();
+    next_state.data = StageData::Verifying {
+        substage: VerifySubstage::Gates,
+        run: run.clone(),
+        done_sha: done_sha.clone(),
+        pr: Some(normalized_pr),
+        gates: None,
+        ci_wait_since: None,
+    };
+    Ok(next_state)
+}
+
+fn handle_publish_failed(state: &ItemState) -> Result<ItemState, Rejected> {
+    let StageData::Verifying {
+        substage: VerifySubstage::Publish,
+        run,
+        done_sha,
+        pr,
+        gates,
+        ci_wait_since,
+    } = &state.data
+    else {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "publish_failed",
+        });
+    };
+    let mut next_state = state.clone();
+    next_state.data = StageData::Held {
+        reason: HeldReason::PublishFailed,
+        previous: Box::new(HeldPreviousStage::Verifying {
+            substage: VerifySubstage::Publish,
+            run: run.clone(),
+            done_sha: done_sha.clone(),
+            pr: pr.clone(),
+            gates: gates.clone(),
+            ci_wait_since: *ci_wait_since,
+        }),
+    };
+    Ok(next_state)
+}
+
+fn handle_gates_evaluated(
+    state: &ItemState,
+    report: GateReport,
+    at: Timestamp,
+) -> Result<ItemState, Rejected> {
+    let StageData::Verifying {
+        substage: VerifySubstage::Gates,
+        run,
+        done_sha,
+        pr: Some(pr),
+        ..
+    } = &state.data
+    else {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "gates_evaluated",
+        });
+    };
+    if report.head_sha != pr.head_sha {
+        return Err(Rejected::HeadMismatch {
+            gate_head: report.head_sha,
+            pr_head: pr.head_sha.clone(),
+        });
+    }
+    let mut next_state = state.clone();
+    let touched_protected = !report.protected_paths.is_empty()
+        || report.failure_reason == Some(HeldReason::ProtectedPath);
+    if touched_protected {
+        next_state.protected_touched = true;
+    }
+
+    let failure = if touched_protected {
+        Some(HeldReason::ProtectedPath)
+    } else if report.diff_integrity != DiffIntegrity::Complete {
+        Some(HeldReason::DiffIncomplete)
+    } else if !report.passed {
+        Some(report.failure_reason.unwrap_or(HeldReason::TooLarge))
+    } else {
+        None
+    };
+
+    if let Some(reason) = failure {
+        next_state.data = StageData::Held {
+            reason,
+            previous: Box::new(HeldPreviousStage::Verifying {
+                substage: VerifySubstage::Gates,
+                run: run.clone(),
+                done_sha: done_sha.clone(),
+                pr: Some(pr.clone()),
+                gates: Some(report),
+                ci_wait_since: None,
+            }),
+        };
+    } else {
+        next_state.data = StageData::Verifying {
+            substage: VerifySubstage::Ci,
+            run: run.clone(),
+            done_sha: done_sha.clone(),
+            pr: Some(pr.clone()),
+            gates: Some(report),
+            ci_wait_since: Some(at),
+        };
+    }
+    Ok(next_state)
+}
+
+fn handle_ci_observed(state: &ItemState, status: CiStatus) -> Result<ItemState, Rejected> {
+    let StageData::Verifying {
+        substage: VerifySubstage::Ci,
+        run,
+        done_sha,
+        pr: Some(pr),
+        gates: Some(gates),
+        ci_wait_since,
+    } = &state.data
+    else {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "ci_observed",
+        });
+    };
+    if gates.head_sha != pr.head_sha {
+        return Err(Rejected::HeadMismatch {
+            gate_head: gates.head_sha.clone(),
+            pr_head: pr.head_sha.clone(),
+        });
+    }
+    let mut next_state = state.clone();
+    match status {
+        CiStatus::Pending => Ok(next_state),
+        CiStatus::Green | CiStatus::NoneAfterGrace => {
+            next_state.data = StageData::Ready {
+                run: run.clone(),
+                pr: pr.clone(),
+                head_sha: pr.head_sha.clone(),
+            };
+            Ok(next_state)
+        }
+        CiStatus::Red => {
+            next_state.data = StageData::Held {
+                reason: HeldReason::CiRed,
+                previous: Box::new(HeldPreviousStage::Verifying {
+                    substage: VerifySubstage::Ci,
+                    run: run.clone(),
+                    done_sha: done_sha.clone(),
+                    pr: Some(pr.clone()),
+                    gates: Some(gates.clone()),
+                    ci_wait_since: *ci_wait_since,
+                }),
+            };
+            Ok(next_state)
+        }
+    }
+}
+
+fn handle_head_moved(state: &ItemState, sha: &str) -> Result<ItemState, Rejected> {
+    let new_sha = require_non_empty(sha, "sha")?;
+    let (run, done_sha, mut pr) = match &state.data {
+        StageData::Ready { run, pr, head_sha } => {
+            if *head_sha == new_sha {
+                return Err(Rejected::UnchangedHead { sha: new_sha });
+            }
+            (run.clone(), head_sha.clone(), pr.clone())
+        }
+        StageData::Verifying {
+            substage: VerifySubstage::Gates | VerifySubstage::Ci,
+            run,
+            done_sha,
+            pr: Some(pr),
+            ..
+        } => {
+            if pr.head_sha == new_sha {
+                return Err(Rejected::UnchangedHead { sha: new_sha });
+            }
+            (run.clone(), done_sha.clone(), pr.clone())
+        }
+        _ => {
+            return Err(Rejected::InvalidTransition {
+                stage: state.stage(),
+                event: "head_moved",
+            });
+        }
+    };
+    pr.head_sha = new_sha;
+    let mut next_state = state.clone();
+    next_state.data = StageData::Verifying {
+        substage: VerifySubstage::Gates,
+        run,
+        done_sha,
+        pr: Some(pr),
+        gates: None,
+        ci_wait_since: None,
+    };
+    Ok(next_state)
+}
+
+fn handle_merged_observed(
+    state: &ItemState,
+    sha: &str,
+    watch_main_ci: bool,
+    at: Timestamp,
+) -> Result<ItemState, Rejected> {
+    let merge_sha = require_non_empty(sha, "sha")?;
+    match &state.data {
+        StageData::Ready { .. } => {}
+        StageData::Held { .. } => {
+            if state.attached_pr().is_none() {
+                return Err(Rejected::NoPrAttached);
+            }
+        }
+        _ => {
+            return Err(Rejected::InvalidTransition {
+                stage: state.stage(),
+                event: "merged_observed",
+            });
+        }
+    }
+    let mut next_state = state.clone();
+    next_state.data = if watch_main_ci {
+        StageData::Watching {
+            merge_sha,
+            since: at,
+        }
+    } else {
+        StageData::Merged { merge_sha }
+    };
+    Ok(next_state)
+}
+
+fn handle_watching_completed(state: &ItemState) -> Result<ItemState, Rejected> {
+    let StageData::Watching { merge_sha, .. } = &state.data else {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "watching_completed",
+        });
+    };
+    let mut next_state = state.clone();
+    next_state.data = StageData::Merged {
+        merge_sha: merge_sha.clone(),
+    };
+    Ok(next_state)
+}
+
+fn handle_reverted_observed(state: &ItemState, revert_pr: u64) -> Result<ItemState, Rejected> {
+    if !matches!(state.data, StageData::Watching { .. }) {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "reverted_observed",
+        });
+    }
+    let mut next_state = state.clone();
+    next_state.data = StageData::Reverted { revert_pr };
+    Ok(next_state)
+}
+
+fn handle_pr_closed(state: &ItemState) -> Result<ItemState, Rejected> {
+    if state.attached_pr().is_none() {
+        return Err(Rejected::NoPrAttached);
+    }
+    let mut next_state = state.clone();
+    next_state.data = StageData::Rejected {
+        reason: RejectedReason::PrClosed,
+    };
+    Ok(next_state)
+}
+
+fn handle_issue_closed(state: &ItemState) -> Result<ItemState, Rejected> {
+    let mut next_state = state.clone();
+    match &state.data {
+        StageData::Candidate | StageData::Ignored | StageData::Queued { .. } => {
+            next_state.data = StageData::Rejected {
+                reason: RejectedReason::IssueClosed,
+            };
+            Ok(next_state)
+        }
+        StageData::Building { request_id, run } => {
+            next_state.data = StageData::Held {
+                reason: HeldReason::IssueClosed,
+                previous: Box::new(HeldPreviousStage::Building {
+                    request_id: request_id.clone(),
+                    run: run.clone(),
+                }),
+            };
+            Ok(next_state)
+        }
+        StageData::Verifying {
+            substage,
+            run,
+            done_sha,
+            pr,
+            gates,
+            ci_wait_since,
+        } => {
+            next_state.data = StageData::Held {
+                reason: HeldReason::IssueClosed,
+                previous: Box::new(HeldPreviousStage::Verifying {
+                    substage: *substage,
+                    run: run.clone(),
+                    done_sha: done_sha.clone(),
+                    pr: pr.clone(),
+                    gates: gates.clone(),
+                    ci_wait_since: *ci_wait_since,
+                }),
+            };
+            Ok(next_state)
+        }
+        StageData::Ready { run, pr, head_sha } => {
+            next_state.data = StageData::Held {
+                reason: HeldReason::IssueClosed,
+                previous: Box::new(HeldPreviousStage::Ready {
+                    run: run.clone(),
+                    pr: pr.clone(),
+                    head_sha: head_sha.clone(),
+                }),
+            };
+            Ok(next_state)
+        }
+        StageData::Held { previous, .. } => {
+            next_state.data = StageData::Held {
+                reason: HeldReason::IssueClosed,
+                previous: previous.clone(),
+            };
+            Ok(next_state)
+        }
+        _ => Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "issue_closed_observed",
+        }),
+    }
+}
+
+fn handle_item_budget_exceeded(state: &ItemState, spent_usd: f64) -> Result<ItemState, Rejected> {
+    if !spent_usd.is_finite() || spent_usd < 0.0 {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "item_budget_exceeded",
+        });
+    }
+    let previous = match &state.data {
+        StageData::Building { request_id, run } => HeldPreviousStage::Building {
+            request_id: request_id.clone(),
+            run: run.clone(),
+        },
+        StageData::Verifying {
+            substage,
+            run,
+            done_sha,
+            pr,
+            gates,
+            ci_wait_since,
+        } => HeldPreviousStage::Verifying {
+            substage: *substage,
+            run: run.clone(),
+            done_sha: done_sha.clone(),
+            pr: pr.clone(),
+            gates: gates.clone(),
+            ci_wait_since: *ci_wait_since,
+        },
+        _ => {
+            return Err(Rejected::InvalidTransition {
+                stage: state.stage(),
+                event: "item_budget_exceeded",
+            });
+        }
+    };
+    let mut next_state = state.clone();
+    next_state.data = StageData::Held {
+        reason: HeldReason::ItemBudget,
+        previous: Box::new(previous),
+    };
+    Ok(next_state)
+}
+
+fn handle_retry(state: &ItemState, new_request_id: &str) -> Result<ItemState, Rejected> {
+    if !matches!(
+        state.data,
+        StageData::Failed { .. } | StageData::Held { .. }
+    ) {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "retry",
+        });
+    }
+    let req = require_non_empty(new_request_id, "new_request_id")?;
+    if state.last_request_id.as_deref() == Some(req.as_str()) {
+        return Err(Rejected::DuplicateRequestId);
+    }
+    let mut next_state = state.clone();
+    next_state.last_request_id = Some(req.clone());
+    next_state.retry_count = next_state.retry_count.saturating_add(1);
+    next_state.data = StageData::Queued {
+        request_id: req,
+        resume_required: false,
+    };
+    Ok(next_state)
+}
+
+fn handle_kill_switch_aborted(
+    state: &ItemState,
+    next_request_id: &str,
+) -> Result<ItemState, Rejected> {
+    let abortable = match &state.data {
+        StageData::Building { .. } => true,
+        StageData::Held {
+            reason: HeldReason::NeedsHuman,
+            previous,
+        } => matches!(previous.as_ref(), HeldPreviousStage::Building { .. }),
+        _ => false,
+    };
+    if !abortable {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "kill_switch_aborted",
+        });
+    }
+    let req = require_non_empty(next_request_id, "next_request_id")?;
+    if state.last_request_id.as_deref() == Some(req.as_str()) {
+        return Err(Rejected::DuplicateRequestId);
+    }
+    let mut next_state = state.clone();
+    next_state.last_request_id = Some(req.clone());
+    next_state.data = StageData::Queued {
+        request_id: req,
+        resume_required: true,
+    };
+    Ok(next_state)
+}
+
+fn handle_resume(state: &ItemState) -> Result<ItemState, Rejected> {
+    let StageData::Queued {
+        request_id,
+        resume_required,
+    } = &state.data
+    else {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "resume",
+        });
+    };
+    if !*resume_required {
+        return Err(Rejected::ResumeNotRequired);
+    }
+    let mut next_state = state.clone();
+    next_state.data = StageData::Queued {
+        request_id: request_id.clone(),
+        resume_required: false,
+    };
+    Ok(next_state)
+}

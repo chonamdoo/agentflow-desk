@@ -1,0 +1,404 @@
+use serde::{Deserialize, Serialize};
+
+use crate::checks::CiSnapshot;
+use crate::events::{RunDesired, WaitingKind};
+use crate::limits::{AutonomyMode, FactoryLimits};
+use crate::state::{
+    HeldPreviousStage, HeldReason, ItemStage, ItemState, LocalDay, StageData, Timestamp,
+    VerifySubstage,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbortCause {
+    User,
+    Hold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopPhase {
+    Stopped,
+    Paused,
+    Verifying,
+    Building,
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseReason {
+    DailyBudget,
+    DailyBudgetRequired,
+    Failures,
+    Regression,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    GlobalKillSwitch,
+    ProjectKillSwitch,
+    BootHold,
+    Estop,
+    Disabled,
+    ManualOrAssisted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopState {
+    pub mode: AutonomyMode,
+    pub enabled: bool,
+    pub global_kill_switch: bool,
+    pub project_kill_switch: bool,
+    pub boot_hold: bool,
+    pub estop: bool,
+    pub paused_reason: Option<PauseReason>,
+    pub current_day: LocalDay,
+    pub spend_today_usd: f64,
+    pub consecutive_failures: u32,
+    pub active_builds: u32,
+    pub open_prs: u32,
+}
+
+impl LoopState {
+    pub fn is_kill_switch_active(&self) -> bool {
+        self.global_kill_switch || self.project_kill_switch
+    }
+
+    pub fn gate_stop_reason(&self) -> Option<StopReason> {
+        if self.boot_hold {
+            return Some(StopReason::BootHold);
+        }
+        if self.estop {
+            return Some(StopReason::Estop);
+        }
+        if !self.enabled {
+            return Some(StopReason::Disabled);
+        }
+        if self.global_kill_switch {
+            return Some(StopReason::GlobalKillSwitch);
+        }
+        if self.project_kill_switch {
+            return Some(StopReason::ProjectKillSwitch);
+        }
+        if !self.mode.is_autonomous_factory() {
+            return Some(StopReason::ManualOrAssisted);
+        }
+        None
+    }
+
+    pub fn effective_pause_reason(&self, limits: &FactoryLimits) -> Option<PauseReason> {
+        if let Some(reason) = self.paused_reason {
+            return Some(reason);
+        }
+        if !limits.has_valid_daily_budget() {
+            return Some(PauseReason::DailyBudgetRequired);
+        }
+        if limits.is_daily_budget_exceeded(self.spend_today_usd) {
+            return Some(PauseReason::DailyBudget);
+        }
+        if limits.consecutive_failure_limit > 0
+            && self.consecutive_failures >= limits.consecutive_failure_limit
+        {
+            return Some(PauseReason::Failures);
+        }
+        None
+    }
+
+    pub fn compute_phase(&self, items: &[ItemState], limits: &FactoryLimits) -> LoopPhase {
+        if self.gate_stop_reason().is_some() {
+            return LoopPhase::Stopped;
+        }
+        if self.effective_pause_reason(limits).is_some() {
+            return LoopPhase::Paused;
+        }
+        if items
+            .iter()
+            .any(|item| matches!(item.stage(), ItemStage::Verifying))
+        {
+            return LoopPhase::Verifying;
+        }
+        if items
+            .iter()
+            .any(|item| matches!(item.stage(), ItemStage::Building))
+        {
+            return LoopPhase::Building;
+        }
+        LoopPhase::Idle
+    }
+
+    pub fn roll_new_day(&self, new_day: LocalDay) -> Self {
+        if self.current_day == new_day {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        next.current_day = new_day;
+        next.spend_today_usd = 0.0;
+        if matches!(next.paused_reason, Some(PauseReason::DailyBudget)) {
+            next.paused_reason = None;
+        }
+        next
+    }
+
+    pub fn apply_resume(&self) -> Self {
+        let mut next = self.clone();
+        next.consecutive_failures = 0;
+        if matches!(
+            next.paused_reason,
+            Some(PauseReason::Failures | PauseReason::Regression)
+        ) {
+            next.paused_reason = None;
+        }
+        next
+    }
+
+    pub fn record_failure_outcome(&self, counts_as_failure: bool, limits: &FactoryLimits) -> Self {
+        if !counts_as_failure {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        next.consecutive_failures = next.consecutive_failures.saturating_add(1);
+        if limits.consecutive_failure_limit > 0
+            && next.consecutive_failures >= limits.consecutive_failure_limit
+        {
+            next.paused_reason = Some(PauseReason::Failures);
+        }
+        next
+    }
+
+    pub fn record_success_outcome(&self) -> Self {
+        let mut next = self.clone();
+        next.consecutive_failures = 0;
+        next
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InboxKind {
+    ReadyToMerge,
+    Held { reason: HeldReason },
+    LoopPaused { reason: PauseReason },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxPriority {
+    Normal,
+    High,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "effect", rename_all = "snake_case")]
+pub enum Effect {
+    AfStart {
+        item_id: String,
+        origin: String,
+        request_id: String,
+        title: String,
+    },
+    AfPublish {
+        item_id: String,
+        run: String,
+    },
+    AfAbort {
+        item_id: String,
+        run: String,
+        cause: AbortCause,
+    },
+    RaiseInbox {
+        item_id: String,
+        kind: InboxKind,
+        priority: InboxPriority,
+    },
+    ResolveInbox {
+        item_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardRunObs {
+    pub run: String,
+    pub desired: RunDesired,
+    pub waiting: WaitingKind,
+    pub done_sha: Option<String>,
+    pub pr_url: Option<String>,
+    pub pr_merged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrObs {
+    pub head_sha: String,
+    pub closed: bool,
+    pub merged: bool,
+    pub ci: CiSnapshot,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Observations {
+    pub now: Timestamp,
+    pub board_run: Option<BoardRunObs>,
+    pub pr_obs: Option<PrObs>,
+    pub item_spend_usd: Option<f64>,
+    pub inbox_open: bool,
+}
+
+pub fn plan(
+    item: &ItemState,
+    loop_state: &LoopState,
+    limits: &FactoryLimits,
+    obs: &Observations,
+) -> Vec<Effect> {
+    if loop_state.is_kill_switch_active() {
+        return plan_under_kill_switch(item, obs);
+    }
+    if loop_state.gate_stop_reason().is_some() {
+        return Vec::new();
+    }
+    if item.is_terminal() {
+        if obs.inbox_open {
+            return vec![Effect::ResolveInbox {
+                item_id: item.id.clone(),
+            }];
+        }
+        return Vec::new();
+    }
+
+    match &item.data {
+        StageData::Queued {
+            request_id,
+            resume_required,
+        } => {
+            if *resume_required {
+                return Vec::new();
+            }
+            if !can_start_new_build(loop_state, limits) {
+                return Vec::new();
+            }
+            if obs.board_run.is_some() {
+                return Vec::new();
+            }
+            vec![Effect::AfStart {
+                item_id: item.id.clone(),
+                origin: item.origin(),
+                request_id: request_id.clone(),
+                title: item.issue.title.clone(),
+            }]
+        }
+        StageData::Building {
+            request_id,
+            run: None,
+        } => {
+            if obs.board_run.is_some() {
+                return Vec::new();
+            }
+            if !can_start_new_build(loop_state, limits) {
+                return Vec::new();
+            }
+            vec![Effect::AfStart {
+                item_id: item.id.clone(),
+                origin: item.origin(),
+                request_id: request_id.clone(),
+                title: item.issue.title.clone(),
+            }]
+        }
+        StageData::Building { run: Some(_), .. } => Vec::new(),
+        StageData::Verifying {
+            substage: VerifySubstage::Publish,
+            run,
+            ..
+        } => {
+            let pr_already_opened = obs
+                .board_run
+                .as_ref()
+                .and_then(|board| board.pr_url.as_ref())
+                .is_some();
+            if pr_already_opened {
+                return Vec::new();
+            }
+            vec![Effect::AfPublish {
+                item_id: item.id.clone(),
+                run: run.clone(),
+            }]
+        }
+        StageData::Verifying {
+            substage: VerifySubstage::Gates | VerifySubstage::Ci,
+            ..
+        } => Vec::new(),
+        StageData::Ready { .. } => {
+            if obs.inbox_open {
+                return Vec::new();
+            }
+            vec![Effect::RaiseInbox {
+                item_id: item.id.clone(),
+                kind: InboxKind::ReadyToMerge,
+                priority: InboxPriority::Normal,
+            }]
+        }
+        StageData::Held { reason, .. } => {
+            if obs.inbox_open {
+                return Vec::new();
+            }
+            let priority = if *reason == HeldReason::ItemBudget {
+                InboxPriority::High
+            } else {
+                InboxPriority::Normal
+            };
+            vec![Effect::RaiseInbox {
+                item_id: item.id.clone(),
+                kind: InboxKind::Held { reason: *reason },
+                priority,
+            }]
+        }
+        StageData::Candidate
+        | StageData::Ignored
+        | StageData::Watching { .. }
+        | StageData::Merged { .. }
+        | StageData::Reverted { .. }
+        | StageData::Rejected { .. }
+        | StageData::Failed { .. } => Vec::new(),
+    }
+}
+
+fn plan_under_kill_switch(item: &ItemState, obs: &Observations) -> Vec<Effect> {
+    let attached_run = match &item.data {
+        StageData::Building { run, .. } => run.as_deref(),
+        StageData::Held {
+            reason: HeldReason::NeedsHuman,
+            previous,
+        } => match previous.as_ref() {
+            HeldPreviousStage::Building { run, .. } => run.as_deref(),
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    let already_finished = obs.board_run.as_ref().is_some_and(|board| {
+        matches!(board.desired, RunDesired::Done | RunDesired::Aborted) || board.pr_url.is_some()
+    });
+    if already_finished {
+        return Vec::new();
+    }
+    let Some(run_id) = attached_run.or_else(|| obs.board_run.as_ref().map(|b| b.run.as_str()))
+    else {
+        return Vec::new();
+    };
+    vec![Effect::AfAbort {
+        item_id: item.id.clone(),
+        run: run_id.to_string(),
+        cause: AbortCause::User,
+    }]
+}
+
+fn can_start_new_build(loop_state: &LoopState, limits: &FactoryLimits) -> bool {
+    if loop_state.effective_pause_reason(limits).is_some() {
+        return false;
+    }
+    if loop_state.active_builds >= limits.max_concurrent_builds {
+        return false;
+    }
+    if loop_state.open_prs >= limits.max_open_prs {
+        return false;
+    }
+    true
+}

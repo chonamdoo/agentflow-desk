@@ -1,0 +1,36 @@
+#![forbid(unsafe_code)]
+
+pub mod checks;
+pub mod events;
+pub mod limits;
+pub mod metrics;
+pub mod plan;
+pub mod state;
+
+pub use checks::{
+    CiCheckConclusion, CiCheckRun, CiSnapshot, classify_by_labels, counts_as_consecutive_failure,
+    evaluate_ci, evaluate_gates, is_issue_eligible_for_intake, is_protected_path,
+    is_transient_start_code, is_trusted_author, sort_queued_items,
+};
+pub use events::{
+    CiStatus, ItemEvent, Rejected, RunDesired, RunEndOutcome, WaitingKind, admit_issue, next,
+};
+pub use limits::{
+    AutonomyMode, DEFAULT_CI_GRACE_SECONDS, DEFAULT_CONSECUTIVE_FAILURE_LIMIT,
+    DEFAULT_INTAKE_BATCH_LIMIT, DEFAULT_MAIN_CI_WATCH_SECONDS, DEFAULT_MAX_CONCURRENT_BUILDS,
+    DEFAULT_MAX_OPEN_PRS, DEFAULT_MAX_REVIEWABLE_FILES, DEFAULT_MAX_REVIEWABLE_LINES,
+    DEFAULT_PROTECTED_PATHS, FACTORY_INTAKE_LABEL, FactoryLimits, LimitValidationError,
+    PUBLISH_MAX_ATTEMPTS, validate_limits_for_mode,
+};
+pub use metrics::{
+    EventRecord, FactoryMetrics, ItemCostRecord, MergedCommit, REVERT_WINDOW_SECONDS, RevertCommit,
+    compute_metrics, parse_reverted_sha_from_commit_message,
+};
+pub use plan::{
+    AbortCause, BoardRunObs, Effect, InboxKind, InboxPriority, LoopPhase, LoopState, Observations,
+    PauseReason, PrObs, StopReason, plan,
+};
+pub use state::{
+    GateReport, HeldPreviousStage, HeldReason, IssueRef, ItemStage, ItemState, LocalDay, PrRef,
+    RejectedReason, StageData, Timestamp, TrustKind, VerifySubstage, WorkType,
+};

@@ -1,0 +1,312 @@
+use af_review_gate::manifest::DiffIntegrity;
+use serde::{Deserialize, Serialize};
+
+pub type Timestamp = i64;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct LocalDay(pub String);
+
+impl LocalDay {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueRef {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub author: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkType {
+    Bug,
+    Feature,
+    Chore,
+    Docs,
+    Refactor,
+    Security,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustKind {
+    Trusted,
+    Admitted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifySubstage {
+    Publish,
+    Gates,
+    Ci,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldReason {
+    ProtectedPath,
+    TooLarge,
+    DiffIncomplete,
+    CiRed,
+    ItemBudget,
+    NeedsHuman,
+    PublishFailed,
+    IssueClosed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectedReason {
+    PrClosed,
+    IssueClosed,
+    Dismissed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrRef {
+    pub number: u64,
+    pub url: String,
+    pub head_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateReport {
+    pub passed: bool,
+    pub head_sha: String,
+    pub reviewable_lines: u32,
+    pub reviewable_files: u32,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+    pub diff_integrity: DiffIntegrity,
+    pub failure_reason: Option<HeldReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStage {
+    Candidate,
+    Ignored,
+    Queued,
+    Building,
+    Verifying,
+    Ready,
+    Held,
+    Watching,
+    Merged,
+    Reverted,
+    Rejected,
+    Failed,
+}
+
+impl ItemStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Candidate => "candidate",
+            Self::Ignored => "ignored",
+            Self::Queued => "queued",
+            Self::Building => "building",
+            Self::Verifying => "verifying",
+            Self::Ready => "ready",
+            Self::Held => "held",
+            Self::Watching => "watching",
+            Self::Merged => "merged",
+            Self::Reverted => "reverted",
+            Self::Rejected => "rejected",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Merged | Self::Rejected | Self::Reverted)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum HeldPreviousStage {
+    Building {
+        request_id: String,
+        run: Option<String>,
+    },
+    Verifying {
+        substage: VerifySubstage,
+        run: String,
+        done_sha: String,
+        pr: Option<PrRef>,
+        gates: Option<GateReport>,
+        ci_wait_since: Option<Timestamp>,
+    },
+    Ready {
+        run: String,
+        pr: PrRef,
+        head_sha: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum StageData {
+    Candidate,
+    Ignored,
+    Queued {
+        request_id: String,
+        #[serde(default)]
+        resume_required: bool,
+    },
+    Building {
+        request_id: String,
+        run: Option<String>,
+    },
+    Verifying {
+        substage: VerifySubstage,
+        run: String,
+        done_sha: String,
+        pr: Option<PrRef>,
+        gates: Option<GateReport>,
+        ci_wait_since: Option<Timestamp>,
+    },
+    Ready {
+        run: String,
+        pr: PrRef,
+        head_sha: String,
+    },
+    Held {
+        reason: HeldReason,
+        previous: Box<HeldPreviousStage>,
+    },
+    Watching {
+        merge_sha: String,
+        since: Timestamp,
+    },
+    Merged {
+        merge_sha: String,
+    },
+    Reverted {
+        revert_pr: u64,
+    },
+    Rejected {
+        reason: RejectedReason,
+    },
+    Failed {
+        code: String,
+        aborted_by_human: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemState {
+    pub id: String,
+    pub issue: IssueRef,
+    pub work_type: Option<WorkType>,
+    pub trust: Option<TrustKind>,
+    pub last_request_id: Option<String>,
+    #[serde(default)]
+    pub protected_touched: bool,
+    #[serde(default)]
+    pub retry_count: u32,
+    pub data: StageData,
+}
+
+impl ItemState {
+    pub fn candidate(id: impl Into<String>, issue: IssueRef) -> Self {
+        Self {
+            id: id.into(),
+            issue,
+            work_type: None,
+            trust: None,
+            last_request_id: None,
+            protected_touched: false,
+            retry_count: 0,
+            data: StageData::Candidate,
+        }
+    }
+
+    pub fn stage(&self) -> ItemStage {
+        match &self.data {
+            StageData::Candidate => ItemStage::Candidate,
+            StageData::Ignored => ItemStage::Ignored,
+            StageData::Queued { .. } => ItemStage::Queued,
+            StageData::Building { .. } => ItemStage::Building,
+            StageData::Verifying { .. } => ItemStage::Verifying,
+            StageData::Ready { .. } => ItemStage::Ready,
+            StageData::Held { .. } => ItemStage::Held,
+            StageData::Watching { .. } => ItemStage::Watching,
+            StageData::Merged { .. } => ItemStage::Merged,
+            StageData::Reverted { .. } => ItemStage::Reverted,
+            StageData::Rejected { .. } => ItemStage::Rejected,
+            StageData::Failed { .. } => ItemStage::Failed,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.stage().is_terminal()
+    }
+
+    pub fn origin(&self) -> String {
+        format!("issue:{}", self.issue.number)
+    }
+
+    pub fn work_key(&self) -> String {
+        format!("issue:{}#{}", self.issue.repo, self.issue.number)
+    }
+
+    pub fn active_run(&self) -> Option<&str> {
+        match &self.data {
+            StageData::Building { run, .. } => run.as_deref(),
+            StageData::Verifying { run, .. } | StageData::Ready { run, .. } => Some(run.as_str()),
+            StageData::Held { previous, .. } => match previous.as_ref() {
+                HeldPreviousStage::Building { run, .. } => run.as_deref(),
+                HeldPreviousStage::Verifying { run, .. } | HeldPreviousStage::Ready { run, .. } => {
+                    Some(run.as_str())
+                }
+            },
+            _ => None,
+        }
+    }
+
+    pub fn attached_pr(&self) -> Option<&PrRef> {
+        match &self.data {
+            StageData::Verifying { pr, .. } => pr.as_ref(),
+            StageData::Ready { pr, .. } => Some(pr),
+            StageData::Held { previous, .. } => match previous.as_ref() {
+                HeldPreviousStage::Verifying { pr, .. } => pr.as_ref(),
+                HeldPreviousStage::Ready { pr, .. } => Some(pr),
+                HeldPreviousStage::Building { .. } => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn is_auto_merge_eligible(&self) -> bool {
+        let _ = self;
+        false
+    }
+
+    pub fn violates_auto_merge_exclusion(&self) -> bool {
+        if self.protected_touched {
+            return true;
+        }
+        if self.trust == Some(TrustKind::Admitted) {
+            return true;
+        }
+        matches!(
+            &self.data,
+            StageData::Held {
+                reason: HeldReason::ProtectedPath,
+                ..
+            }
+        )
+    }
+}
