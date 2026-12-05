@@ -82,6 +82,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-factory-core"
+version = "0.1.0"
+dependencies = [
+ "af-review-gate",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "af-qa-node"
 version = "0.1.0"
 dependencies = [

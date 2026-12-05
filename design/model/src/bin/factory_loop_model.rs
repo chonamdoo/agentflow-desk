@@ -1,0 +1,1111 @@
+use std::collections::BTreeSet;
+use std::process::ExitCode;
+
+use af_design_model::{ExploreResult, Outcome, Step, StepKind, explore, found, report};
+
+const ST_NONE: i32 = 0;
+const ST_IGNORED: i32 = 1;
+const ST_QUEUED: i32 = 2;
+const ST_BUILDING: i32 = 3;
+const ST_VERIFYING_PUBLISH: i32 = 4;
+const ST_VERIFYING_GATES: i32 = 5;
+const ST_VERIFYING_CI: i32 = 6;
+const ST_READY: i32 = 7;
+const ST_HELD: i32 = 8;
+const ST_WATCHING: i32 = 9;
+const ST_MERGED: i32 = 10;
+const ST_REJECTED: i32 = 11;
+const ST_FAILED: i32 = 12;
+const ST_REVERTED: i32 = 13;
+
+const TRUST_NONE: i32 = 0;
+const TRUST_TRUSTED: i32 = 1;
+const TRUST_ADMITTED: i32 = 2;
+
+const HELD_NONE: i32 = 0;
+const HELD_PROTECTED: i32 = 1;
+const HELD_NEEDS_HUMAN: i32 = 2;
+const HELD_CI_RED: i32 = 3;
+const HELD_ITEM_BUDGET: i32 = 4;
+const HELD_ISSUE_CLOSED: i32 = 5;
+
+const RUN_NONE: i32 = 0;
+const RUN_LIVE: i32 = 1;
+const RUN_DONE: i32 = 2;
+const RUN_ABORTED_HUMAN: i32 = 3;
+const RUN_ABORTED_KILL: i32 = 4;
+const RUN_FAILED: i32 = 5;
+
+const PR_NONE: i32 = 0;
+const PR_OPEN: i32 = 1;
+const PR_MERGED: i32 = 2;
+const PR_CLOSED: i32 = 3;
+
+const INBOX_NONE: i32 = 0;
+const INBOX_READY: i32 = 1;
+const INBOX_HELD: i32 = 2;
+
+const I_STAGE: usize = 0;
+const I_TRUST: usize = 1;
+const I_HELD: usize = 2;
+const I_REQ: usize = 3;
+const I_ITEM_RUN: usize = 4;
+const I_LIVE_RUNS: usize = 5;
+const I_BOARD_RUN: usize = 6;
+const I_PR: usize = 7;
+const I_PR_HEAD: usize = 8;
+const I_GATE_HEAD: usize = 9;
+const I_KILL: usize = 10;
+const I_RESUME_REQ: usize = 11;
+const I_PROTECTED: usize = 12;
+const I_AUTO_MERGE: usize = 13;
+const I_DONE_OBS: usize = 14;
+const I_MERGED_OBS: usize = 15;
+const I_RETRIED: usize = 16;
+const I_GATE_HOLD: usize = 17;
+const I_INBOX: usize = 18;
+const I_ACTIVE_BUILDS: usize = 19;
+const I_BLOCKED_REASON: usize = 20;
+
+const MAX_CONCURRENT_BUILDS: i32 = 1;
+
+const F_FACTORY: [&str; 21] = [
+    "stage",
+    "trust",
+    "held",
+    "req",
+    "item_run",
+    "live_runs",
+    "board_run",
+    "pr",
+    "pr_head",
+    "gate_head",
+    "kill",
+    "resume_req",
+    "protected",
+    "auto_merge",
+    "done_obs",
+    "merged_obs",
+    "retried",
+    "gate_hold",
+    "inbox",
+    "active_builds",
+    "blocked_reason",
+];
+
+type FactoryState = [i32; 21];
+
+const INIT_FACTORY: FactoryState = [
+    ST_NONE, TRUST_NONE, HELD_NONE, 0, 0, 0, RUN_NONE, PR_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    INBOX_NONE, 0, 0,
+];
+
+#[derive(Clone, Copy)]
+struct FactoryCfg {
+    terminal_absorbing: bool,
+    persist_request_id_before_start: bool,
+    require_run_done_for_verifying: bool,
+    require_merged_observed_for_merged: bool,
+    no_auto_retry_aborted: bool,
+    require_resume_after_kill_switch: bool,
+    forbid_protected_auto_merge: bool,
+    forbid_admitted_auto_merge: bool,
+    kill_switch_blocks_plan: bool,
+    kill_switch_aborts_unpublished: bool,
+    revalidate_on_head_move: bool,
+    forbid_retry_while_live_run: bool,
+    retry_checks_board_when_unattached: bool,
+    kill_switch_aborts_all_held_live_runs: bool,
+    kill_switch_preserves_blocking_hold: bool,
+    crash_recovery_ignores_self_slot: bool,
+    gate_precedes_kill_switch: bool,
+    resolve_stale_inbox: bool,
+}
+
+impl Default for FactoryCfg {
+    fn default() -> Self {
+        Self {
+            terminal_absorbing: true,
+            persist_request_id_before_start: true,
+            require_run_done_for_verifying: true,
+            require_merged_observed_for_merged: true,
+            no_auto_retry_aborted: true,
+            require_resume_after_kill_switch: true,
+            forbid_protected_auto_merge: true,
+            forbid_admitted_auto_merge: true,
+            kill_switch_blocks_plan: true,
+            kill_switch_aborts_unpublished: true,
+            revalidate_on_head_move: true,
+            forbid_retry_while_live_run: true,
+            retry_checks_board_when_unattached: true,
+            kill_switch_aborts_all_held_live_runs: true,
+            kill_switch_preserves_blocking_hold: true,
+            crash_recovery_ignores_self_slot: true,
+            gate_precedes_kill_switch: true,
+            resolve_stale_inbox: true,
+        }
+    }
+}
+
+fn is_terminal(stage: i32) -> bool {
+    matches!(stage, ST_MERGED | ST_REJECTED | ST_REVERTED)
+}
+
+fn desired_inbox(stage: i32) -> i32 {
+    match stage {
+        ST_READY => INBOX_READY,
+        ST_HELD => INBOX_HELD,
+        _ => INBOX_NONE,
+    }
+}
+
+fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
+    let mut out = Vec::new();
+    let stage = s[I_STAGE];
+    let trust = s[I_TRUST];
+    let held = s[I_HELD];
+    let req = s[I_REQ];
+    let item_run = s[I_ITEM_RUN];
+    let live_runs = s[I_LIVE_RUNS];
+    let board_run = s[I_BOARD_RUN];
+    let pr = s[I_PR];
+    let pr_head = s[I_PR_HEAD];
+    let gate_head = s[I_GATE_HEAD];
+    let kill = s[I_KILL];
+    let resume_req = s[I_RESUME_REQ];
+    let protected = s[I_PROTECTED];
+    let auto_merge = s[I_AUTO_MERGE];
+    let done_obs = s[I_DONE_OBS];
+    let merged_obs = s[I_MERGED_OBS];
+    let retried = s[I_RETRIED];
+    let gate_hold = s[I_GATE_HOLD];
+    let inbox = s[I_INBOX];
+    let active_builds = s[I_ACTIVE_BUILDS];
+    let blocked_reason = s[I_BLOCKED_REASON];
+
+    if live_runs > 1 {
+        out.push(Step {
+            label: "check:I2".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("I2 한 이슈에 끝나지 않은 run이 둘 이상 생겼다"),
+        });
+    }
+    if matches!(
+        stage,
+        ST_VERIFYING_PUBLISH | ST_VERIFYING_GATES | ST_VERIFYING_CI | ST_READY
+    ) && done_obs == 0
+    {
+        out.push(Step {
+            label: "check:I3-done".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("I3 RunDone 없이 verifying 또는 ready에 진입했다"),
+        });
+    }
+    if matches!(stage, ST_WATCHING | ST_MERGED | ST_REVERTED) && merged_obs == 0 {
+        out.push(Step {
+            label: "check:I3-merged".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("I3 MergedObserved 없이 merged에 진입했다"),
+        });
+    }
+    if auto_merge == 1 && (protected == 1 || held == HELD_PROTECTED || trust == TRUST_ADMITTED) {
+        out.push(Step {
+            label: "check:I5".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("I5 보호 경로 또는 admitted 항목이 자동 병합 대상이 됐다"),
+        });
+    }
+    if stage == ST_READY && pr_head != gate_head {
+        out.push(Step {
+            label: "check:HEAD".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol("HEAD head가 바뀐 뒤 재검증 없이 ready에 머물렀다"),
+        });
+    }
+    if blocked_reason == 1 && matches!(stage, ST_QUEUED | ST_BUILDING) {
+        out.push(Step {
+            label: "check:HOLD".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol(
+                "HOLD IssueClosed/ItemBudget 보류 사유가 kill switch 뒤 유실되어 재대기/재빌드됐다",
+            ),
+        });
+    }
+
+    let push_env = |out: &mut Vec<Step<FactoryState>>, lab: &str, nx: FactoryState| {
+        if is_terminal(stage) && nx[I_STAGE] != stage {
+            out.push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Env,
+                target: Outcome::Viol("I1 종결 상태(merged/rejected/reverted)에서 단계가 바뀌었다"),
+            });
+        } else {
+            out.push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Env,
+                target: Outcome::State(nx),
+            });
+        }
+    };
+
+    let push_prog = |out: &mut Vec<Step<FactoryState>>, lab: &str, nx: FactoryState| {
+        if is_terminal(stage) && nx[I_STAGE] != stage {
+            out.push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("I1 종결 상태(merged/rejected/reverted)에서 단계가 바뀌었다"),
+            });
+        } else {
+            out.push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::State(nx),
+            });
+        }
+    };
+
+    if is_terminal(stage) {
+        if kill == 0 && gate_hold == 0 && inbox != INBOX_NONE {
+            let mut nx = *s;
+            nx[I_INBOX] = INBOX_NONE;
+            push_prog(&mut out, "prog:종결 상태 ResolveInbox", nx);
+        }
+        if !c.terminal_absorbing {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_QUEUED;
+            push_env(&mut out, "mut:I1 종결 상태에서 queued로 되돌림", nx);
+        }
+        return out;
+    }
+
+    if kill == 0 {
+        let mut nx = *s;
+        nx[I_KILL] = 1;
+        push_env(&mut out, "env:kill_switch 켬", nx);
+    } else {
+        let mut nx = *s;
+        nx[I_KILL] = 0;
+        push_env(&mut out, "env:kill_switch 끔", nx);
+    }
+
+    if gate_hold == 0 {
+        let mut nx = *s;
+        nx[I_GATE_HOLD] = 1;
+        push_env(&mut out, "env:boot_hold_or_estop 켬", nx);
+    } else {
+        let mut nx = *s;
+        nx[I_GATE_HOLD] = 0;
+        push_env(&mut out, "env:boot_hold_or_estop 끔", nx);
+    }
+
+    if kill == 0 && gate_hold == 0 {
+        let want = desired_inbox(stage);
+        if want == INBOX_NONE && inbox != INBOX_NONE && c.resolve_stale_inbox {
+            let mut nx = *s;
+            nx[I_INBOX] = INBOX_NONE;
+            push_prog(&mut out, "prog:plan(ResolveInbox)", nx);
+        } else if want != INBOX_NONE && inbox == INBOX_NONE {
+            let mut nx = *s;
+            nx[I_INBOX] = want;
+            push_prog(&mut out, "prog:plan(RaiseInbox)", nx);
+        } else if want != INBOX_NONE && inbox != want && c.resolve_stale_inbox {
+            let mut nx = *s;
+            nx[I_INBOX] = want;
+            push_prog(&mut out, "prog:plan(ResolveInbox+RaiseInbox)", nx);
+        }
+    }
+
+    if stage == ST_NONE {
+        let mut t = *s;
+        t[I_STAGE] = ST_QUEUED;
+        t[I_TRUST] = TRUST_TRUSTED;
+        t[I_REQ] = if c.persist_request_id_before_start {
+            1
+        } else {
+            0
+        };
+        push_env(&mut out, "env:IssueSeen(trusted) -> queued", t);
+
+        let mut u = *s;
+        u[I_STAGE] = ST_IGNORED;
+        u[I_TRUST] = TRUST_NONE;
+        push_env(&mut out, "env:IssueSeen(untrusted) -> ignored", u);
+        return out;
+    }
+
+    if stage == ST_IGNORED {
+        let mut nx = *s;
+        nx[I_STAGE] = ST_QUEUED;
+        nx[I_TRUST] = TRUST_ADMITTED;
+        nx[I_REQ] = if c.persist_request_id_before_start {
+            1
+        } else {
+            0
+        };
+        push_env(&mut out, "human:Admitted -> queued(trust=admitted)", nx);
+
+        let mut rej = *s;
+        rej[I_STAGE] = ST_REJECTED;
+        push_env(&mut out, "human:Dismiss -> rejected", rej);
+        return out;
+    }
+
+    if stage == ST_QUEUED {
+        if resume_req == 1 && kill == 0 {
+            let mut nx = *s;
+            nx[I_RESUME_REQ] = 0;
+            push_env(&mut out, "human:Resume(kill switch 해제 확인)", nx);
+        }
+
+        let can_start_normally = kill == 0 && gate_hold == 0 && resume_req == 0;
+        let can_start_violating_kill =
+            kill == 1 && gate_hold == 0 && !c.kill_switch_blocks_plan && resume_req == 0;
+        let can_start_violating_resume =
+            kill == 0 && gate_hold == 0 && resume_req == 1 && !c.require_resume_after_kill_switch;
+
+        if can_start_violating_kill {
+            out.push(Step {
+                label: "mut:I6 kill switch 중 plan()이 AfStart를 냄".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("I6 kill switch가 켜진 동안 plan()이 AfAbort 외 효과를 냈다"),
+            });
+        }
+        if can_start_violating_resume {
+            out.push(Step {
+                label: "mut:I4 Resume 없이 kill-switch 중단 항목을 재시작".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("I4 kill switch로 중단한 항목이 Resume 없이 재시작됐다"),
+            });
+        }
+
+        if can_start_normally && active_builds < MAX_CONCURRENT_BUILDS {
+            if c.persist_request_id_before_start {
+                let mut nx = *s;
+                nx[I_STAGE] = ST_BUILDING;
+                nx[I_ITEM_RUN] = req;
+                nx[I_LIVE_RUNS] = live_runs + 1;
+                nx[I_BOARD_RUN] = RUN_LIVE;
+                nx[I_ACTIVE_BUILDS] = active_builds + 1;
+                push_prog(&mut out, "prog:plan(AfStart) -> building(run)", nx);
+
+                let mut crash_before = *s;
+                crash_before[I_STAGE] = ST_BUILDING;
+                crash_before[I_ITEM_RUN] = 0;
+                crash_before[I_ACTIVE_BUILDS] = active_builds + 1;
+                push_env(
+                    &mut out,
+                    "fault:af start 직전 크래시(building, run 없음, board 없음)",
+                    crash_before,
+                );
+
+                let mut crash_after = *s;
+                crash_after[I_STAGE] = ST_BUILDING;
+                crash_after[I_ITEM_RUN] = 0;
+                crash_after[I_LIVE_RUNS] = live_runs + 1;
+                crash_after[I_BOARD_RUN] = RUN_LIVE;
+                crash_after[I_ACTIVE_BUILDS] = active_builds + 1;
+                push_env(
+                    &mut out,
+                    "fault:af start 직후 크래시(request_id 고정, run 미기록)",
+                    crash_after,
+                );
+            } else {
+                let mut crash = *s;
+                crash[I_STAGE] = ST_BUILDING;
+                crash[I_ITEM_RUN] = 0;
+                crash[I_LIVE_RUNS] = live_runs + 1;
+                crash[I_BOARD_RUN] = RUN_LIVE;
+                crash[I_ACTIVE_BUILDS] = active_builds + 1;
+                push_env(
+                    &mut out,
+                    "mut:I2 request_id 미고정 상태로 af start 직후 크래시",
+                    crash,
+                );
+            }
+
+            let mut refused = *s;
+            refused[I_STAGE] = ST_FAILED;
+            push_env(&mut out, "env:StartRefused -> failed", refused);
+        }
+
+        let mut rej = *s;
+        rej[I_STAGE] = ST_REJECTED;
+        push_env(&mut out, "human:Dismiss -> rejected", rej);
+    }
+
+    if stage == ST_BUILDING {
+        if item_run == 0 {
+            let recovery_counted_builds = if c.crash_recovery_ignores_self_slot {
+                (active_builds - 1).max(0)
+            } else {
+                active_builds
+            };
+            let recovery_slot_ok = recovery_counted_builds < MAX_CONCURRENT_BUILDS;
+
+            if c.persist_request_id_before_start && board_run == RUN_LIVE {
+                let mut nx = *s;
+                nx[I_ITEM_RUN] = req;
+                push_prog(
+                    &mut out,
+                    "prog:부팅 복구 board에서 같은 request_id run 채택",
+                    nx,
+                );
+            } else if c.persist_request_id_before_start
+                && board_run != RUN_LIVE
+                && kill == 0
+                && gate_hold == 0
+                && recovery_slot_ok
+            {
+                let mut nx = *s;
+                nx[I_ITEM_RUN] = req;
+                nx[I_LIVE_RUNS] = 1;
+                nx[I_BOARD_RUN] = RUN_LIVE;
+                push_prog(
+                    &mut out,
+                    "prog:부팅 복구 같은 request_id로 af start 재호출",
+                    nx,
+                );
+            } else if !c.persist_request_id_before_start && kill == 0 && gate_hold == 0 {
+                let mut dup = *s;
+                dup[I_ITEM_RUN] = req + 1;
+                dup[I_LIVE_RUNS] = live_runs + 1;
+                dup[I_BOARD_RUN] = RUN_LIVE;
+                push_prog(
+                    &mut out,
+                    "mut:I2 크래시 복구 시 새 request_id로 두 번째 run 시작",
+                    dup,
+                );
+            }
+
+            if kill == 0 && gate_hold == 0 {
+                let mut closed_unattached = *s;
+                closed_unattached[I_STAGE] = ST_HELD;
+                closed_unattached[I_HELD] = HELD_ISSUE_CLOSED;
+                closed_unattached[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+                closed_unattached[I_BLOCKED_REASON] = 1;
+                push_env(
+                    &mut out,
+                    "env:building(run 없음) 중 IssueClosedObserved -> held(issue_closed)",
+                    closed_unattached,
+                );
+            }
+        }
+
+        if kill == 1 && pr == PR_NONE && board_run == RUN_LIVE {
+            if gate_hold == 1 && !c.gate_precedes_kill_switch {
+                out.push(Step {
+                    label: "mut:M07 boot_hold/estop 중 kill switch가 AfAbort를 냄".to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::Viol(
+                        "M07 boot_hold 또는 estop 중 kill switch가 AfAbort를 냈다",
+                    ),
+                });
+            } else if gate_hold == 0 && c.kill_switch_aborts_unpublished {
+                let mut nx = *s;
+                nx[I_STAGE] = ST_QUEUED;
+                nx[I_ITEM_RUN] = 0;
+                nx[I_LIVE_RUNS] = 0;
+                nx[I_BOARD_RUN] = RUN_ABORTED_KILL;
+                nx[I_RESUME_REQ] = 1;
+                nx[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+                push_prog(
+                    &mut out,
+                    "prog:plan(AfAbort) -> KillSwitchAborted -> queued(resume_required)",
+                    nx,
+                );
+            }
+        }
+
+        if item_run != 0 && board_run == RUN_LIVE && kill == 0 && gate_hold == 0 {
+            let mut done = *s;
+            done[I_BOARD_RUN] = RUN_DONE;
+            done[I_LIVE_RUNS] = 0;
+            push_env(&mut out, "env:core가 run.done 기록", done);
+
+            let mut hum_abort = *s;
+            hum_abort[I_BOARD_RUN] = RUN_ABORTED_HUMAN;
+            hum_abort[I_LIVE_RUNS] = 0;
+            push_env(&mut out, "env:사람이 터미널에서 run 중단", hum_abort);
+
+            let mut run_fail = *s;
+            run_fail[I_BOARD_RUN] = RUN_FAILED;
+            run_fail[I_LIVE_RUNS] = 0;
+            push_env(&mut out, "env:run 실패(리뷰 상한 등)", run_fail);
+
+            let mut needs_h = *s;
+            needs_h[I_STAGE] = ST_HELD;
+            needs_h[I_HELD] = HELD_NEEDS_HUMAN;
+            needs_h[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+            push_env(
+                &mut out,
+                "env:RunObserved(waiting=human) -> held(needs_human)",
+                needs_h,
+            );
+
+            let mut budget_h = *s;
+            budget_h[I_STAGE] = ST_HELD;
+            budget_h[I_HELD] = HELD_ITEM_BUDGET;
+            budget_h[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+            budget_h[I_BLOCKED_REASON] = 1;
+            push_env(
+                &mut out,
+                "env:ItemBudgetExceeded -> held(item_budget)",
+                budget_h,
+            );
+
+            let mut closed_h = *s;
+            closed_h[I_STAGE] = ST_HELD;
+            closed_h[I_HELD] = HELD_ISSUE_CLOSED;
+            closed_h[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+            closed_h[I_BLOCKED_REASON] = 1;
+            push_env(
+                &mut out,
+                "env:IssueClosedObserved -> held(issue_closed)",
+                closed_h,
+            );
+
+            if !c.require_run_done_for_verifying {
+                let mut fake = *s;
+                fake[I_STAGE] = ST_VERIFYING_PUBLISH;
+                fake[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+                push_prog(&mut out, "mut:I3 종료코드 0만으로 verifying 진입", fake);
+            }
+        }
+
+        if board_run == RUN_DONE {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_VERIFYING_PUBLISH;
+            nx[I_DONE_OBS] = 1;
+            nx[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+            push_prog(&mut out, "prog:RunDone 관측 -> verifying(publish)", nx);
+        }
+
+        if board_run == RUN_ABORTED_HUMAN || board_run == RUN_FAILED {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_FAILED;
+            nx[I_ITEM_RUN] = 0;
+            nx[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
+            push_prog(&mut out, "prog:RunEnded(aborted|failed) -> failed", nx);
+        }
+    }
+
+    if stage == ST_VERIFYING_PUBLISH {
+        if kill == 1 && gate_hold == 0 && !c.kill_switch_blocks_plan {
+            out.push(Step {
+                label: "mut:I6 kill switch 중 plan()이 AfPublish를 냄".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("I6 kill switch가 켜진 동안 plan()이 AfAbort 외 효과를 냈다"),
+            });
+        }
+        if kill == 0 && gate_hold == 0 {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_VERIFYING_GATES;
+            nx[I_PR] = PR_OPEN;
+            nx[I_PR_HEAD] = 1;
+            push_prog(&mut out, "prog:plan(AfPublish) -> verifying(gates)", nx);
+        }
+    }
+
+    if stage == ST_VERIFYING_GATES && kill == 0 && gate_hold == 0 {
+        let mut pass = *s;
+        pass[I_STAGE] = ST_VERIFYING_CI;
+        pass[I_GATE_HEAD] = pr_head;
+        push_prog(&mut out, "prog:GatesEvaluated(pass) -> verifying(ci)", pass);
+
+        let mut prot = *s;
+        prot[I_STAGE] = ST_HELD;
+        prot[I_HELD] = HELD_PROTECTED;
+        prot[I_PROTECTED] = 1;
+        prot[I_GATE_HEAD] = pr_head;
+        if !c.forbid_protected_auto_merge {
+            prot[I_AUTO_MERGE] = 1;
+        }
+        push_env(&mut out, "env:GatesEvaluated(protected_path) -> held", prot);
+    }
+
+    if stage == ST_VERIFYING_CI && kill == 0 && gate_hold == 0 {
+        let mut green = *s;
+        green[I_STAGE] = ST_READY;
+        if trust == TRUST_ADMITTED && !c.forbid_admitted_auto_merge {
+            green[I_AUTO_MERGE] = 1;
+        }
+        push_env(&mut out, "env:CiObserved(green) -> ready", green);
+
+        let mut red = *s;
+        red[I_STAGE] = ST_HELD;
+        red[I_HELD] = HELD_CI_RED;
+        push_env(&mut out, "env:CiObserved(red) -> held(ci_red)", red);
+    }
+
+    if stage == ST_READY {
+        if pr_head == 1 {
+            let mut moved = *s;
+            moved[I_PR_HEAD] = 2;
+            if c.revalidate_on_head_move {
+                moved[I_STAGE] = ST_VERIFYING_GATES;
+            }
+            push_env(&mut out, "env:HeadMoved(sha2)", moved);
+        }
+
+        let mut merged = *s;
+        merged[I_STAGE] = ST_MERGED;
+        merged[I_PR] = PR_MERGED;
+        merged[I_MERGED_OBS] = 1;
+        push_env(&mut out, "env:MergedObserved(1차) -> merged", merged);
+
+        let mut watching = *s;
+        watching[I_STAGE] = ST_WATCHING;
+        watching[I_PR] = PR_MERGED;
+        watching[I_MERGED_OBS] = 1;
+        push_env(&mut out, "env:MergedObserved(2차) -> watching", watching);
+
+        if !c.require_merged_observed_for_merged {
+            let mut fake_m = *s;
+            fake_m[I_STAGE] = ST_MERGED;
+            fake_m[I_PR] = PR_CLOSED;
+            push_env(&mut out, "mut:I3 MergedObserved 없이 merged 전이", fake_m);
+        }
+
+        let mut closed = *s;
+        closed[I_STAGE] = ST_REJECTED;
+        closed[I_PR] = PR_CLOSED;
+        push_env(&mut out, "env:PrClosedObserved -> rejected", closed);
+    }
+
+    if stage == ST_WATCHING {
+        let mut done_watch = *s;
+        done_watch[I_STAGE] = ST_MERGED;
+        push_env(
+            &mut out,
+            "env:기본 브랜치 CI 감시 통과 -> merged",
+            done_watch,
+        );
+
+        let mut rev = *s;
+        rev[I_STAGE] = ST_REVERTED;
+        push_env(&mut out, "env:revert PR 병합 -> reverted", rev);
+    }
+
+    if stage == ST_HELD {
+        if kill == 1 && pr == PR_NONE && board_run == RUN_LIVE {
+            let held_abort_allowed =
+                c.kill_switch_aborts_all_held_live_runs || held == HELD_NEEDS_HUMAN;
+            if gate_hold == 1 && !c.gate_precedes_kill_switch && held_abort_allowed {
+                out.push(Step {
+                    label: "mut:M07 boot_hold/estop 중 held에서 kill switch가 AfAbort를 냄"
+                        .to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::Viol(
+                        "M07 boot_hold 또는 estop 중 kill switch가 AfAbort를 냈다",
+                    ),
+                });
+            } else if gate_hold == 0 && c.kill_switch_aborts_unpublished && held_abort_allowed {
+                let mut nx = *s;
+                nx[I_ITEM_RUN] = 0;
+                nx[I_LIVE_RUNS] = 0;
+                nx[I_BOARD_RUN] = RUN_ABORTED_KILL;
+                let requeue_after_kill =
+                    held == HELD_NEEDS_HUMAN || !c.kill_switch_preserves_blocking_hold;
+                if requeue_after_kill {
+                    nx[I_STAGE] = ST_QUEUED;
+                    nx[I_HELD] = HELD_NONE;
+                    nx[I_RESUME_REQ] = 1;
+                    push_prog(
+                        &mut out,
+                        "prog:held 중 plan(AfAbort) -> KillSwitchAborted -> queued(resume_required)",
+                        nx,
+                    );
+                } else {
+                    push_prog(
+                        &mut out,
+                        "prog:held(budget/closed) 중 plan(AfAbort) -> KillSwitchAborted(held 유지)",
+                        nx,
+                    );
+                }
+            }
+        }
+        if held == HELD_NEEDS_HUMAN
+            && board_run == RUN_LIVE
+            && active_builds < MAX_CONCURRENT_BUILDS
+        {
+            let mut back = *s;
+            back[I_STAGE] = ST_BUILDING;
+            back[I_HELD] = HELD_NONE;
+            back[I_ACTIVE_BUILDS] = active_builds + 1;
+            push_env(&mut out, "env:waiting!=human -> building 복귀", back);
+        }
+        if board_run == RUN_LIVE && kill == 0 && gate_hold == 0 {
+            let mut hum_abort = *s;
+            hum_abort[I_BOARD_RUN] = RUN_ABORTED_HUMAN;
+            hum_abort[I_LIVE_RUNS] = 0;
+            push_env(
+                &mut out,
+                "env:held 중 사람이 터미널에서 run 중단",
+                hum_abort,
+            );
+
+            let mut run_fail = *s;
+            run_fail[I_BOARD_RUN] = RUN_FAILED;
+            run_fail[I_LIVE_RUNS] = 0;
+            push_env(&mut out, "env:held 중 run 실패", run_fail);
+        }
+        if board_run == RUN_ABORTED_HUMAN || board_run == RUN_FAILED {
+            let mut fail = *s;
+            fail[I_STAGE] = ST_FAILED;
+            fail[I_HELD] = HELD_NONE;
+            fail[I_ITEM_RUN] = 0;
+            fail[I_BLOCKED_REASON] = 0;
+            push_prog(&mut out, "prog:held 중 RunEnded -> failed", fail);
+        }
+        if pr == PR_OPEN {
+            let mut merged = *s;
+            merged[I_STAGE] = ST_MERGED;
+            merged[I_HELD] = HELD_NONE;
+            merged[I_PR] = PR_MERGED;
+            merged[I_MERGED_OBS] = 1;
+            merged[I_BLOCKED_REASON] = 0;
+            push_env(&mut out, "env:held 중 MergedObserved -> merged", merged);
+        }
+        let retry_allowed = if !c.forbid_retry_while_live_run {
+            true
+        } else if !c.retry_checks_board_when_unattached {
+            live_runs == 0 || item_run == 0
+        } else {
+            live_runs == 0
+        };
+        if retried == 0 && retry_allowed {
+            let mut retry = *s;
+            retry[I_STAGE] = ST_QUEUED;
+            retry[I_HELD] = HELD_NONE;
+            retry[I_REQ] = req + 1;
+            retry[I_ITEM_RUN] = 0;
+            if live_runs == 0 {
+                retry[I_BOARD_RUN] = RUN_NONE;
+            }
+            retry[I_PR] = PR_NONE;
+            retry[I_PR_HEAD] = 0;
+            retry[I_GATE_HEAD] = 0;
+            retry[I_DONE_OBS] = 0;
+            retry[I_RETRIED] = 1;
+            retry[I_BLOCKED_REASON] = 0;
+            push_env(&mut out, "human:Retry -> queued(새 request_id)", retry);
+        }
+        let mut rej = *s;
+        rej[I_STAGE] = ST_REJECTED;
+        rej[I_HELD] = HELD_NONE;
+        rej[I_BLOCKED_REASON] = 0;
+        push_env(&mut out, "human:Dismiss -> rejected", rej);
+    }
+
+    if stage == ST_FAILED {
+        if !c.no_auto_retry_aborted && board_run == RUN_ABORTED_HUMAN {
+            out.push(Step {
+                label: "mut:I4 사람 중단 run을 Retry 없이 자동 재시작".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("I4 사람이 중단한 run이 Retry 없이 다시 시작됐다"),
+            });
+        }
+        if retried == 0 && live_runs == 0 {
+            let mut retry = *s;
+            retry[I_STAGE] = ST_QUEUED;
+            retry[I_REQ] = req + 1;
+            retry[I_ITEM_RUN] = 0;
+            retry[I_BOARD_RUN] = RUN_NONE;
+            retry[I_PR] = PR_NONE;
+            retry[I_PR_HEAD] = 0;
+            retry[I_GATE_HEAD] = 0;
+            retry[I_DONE_OBS] = 0;
+            retry[I_RETRIED] = 1;
+            push_env(&mut out, "human:Retry -> queued(새 request_id)", retry);
+        }
+        let mut rej = *s;
+        rej[I_STAGE] = ST_REJECTED;
+        push_env(&mut out, "human:Dismiss -> rejected", rej);
+    }
+
+    out
+}
+
+fn sinks_factory(s: &FactoryState) -> Vec<&'static str> {
+    let mut bad = Vec::new();
+    if s[I_KILL] == 1
+        && s[I_GATE_HOLD] == 0
+        && matches!(s[I_STAGE], ST_BUILDING | ST_HELD)
+        && s[I_PR] == PR_NONE
+        && s[I_BOARD_RUN] == RUN_LIVE
+    {
+        bad.push("I6");
+    }
+    if s[I_STAGE] == ST_BUILDING
+        && s[I_ITEM_RUN] == 0
+        && s[I_BOARD_RUN] != RUN_LIVE
+        && s[I_KILL] == 0
+        && s[I_GATE_HOLD] == 0
+    {
+        bad.push("RECOVERY");
+    }
+    if s[I_KILL] == 0 && s[I_GATE_HOLD] == 0 && s[I_INBOX] != desired_inbox(s[I_STAGE]) {
+        bad.push("INBOX");
+    }
+    bad
+}
+
+fn run_model(cfg: &FactoryCfg, show: bool) -> ExploreResult<FactoryState> {
+    explore(
+        INIT_FACTORY,
+        cfg,
+        show,
+        trans_factory,
+        sinks_factory,
+        None::<fn(&FactoryState) -> &'static str>,
+        None::<fn(&FactoryState) -> bool>,
+    )
+}
+
+fn factory_mutations() -> Vec<(FactoryCfg, &'static str, &'static [&'static str])> {
+    vec![
+        (
+            FactoryCfg {
+                terminal_absorbing: false,
+                ..FactoryCfg::default()
+            },
+            "mut_terminal_escape 종결 상태에서 전이 허용",
+            &["I1"],
+        ),
+        (
+            FactoryCfg {
+                persist_request_id_before_start: false,
+                ..FactoryCfg::default()
+            },
+            "mut_no_pre_request_id request_id 사전 기록 생략",
+            &["I2"],
+        ),
+        (
+            FactoryCfg {
+                require_run_done_for_verifying: false,
+                ..FactoryCfg::default()
+            },
+            "mut_exit0_verifying RunDone 없이 verifying 진입",
+            &["I3"],
+        ),
+        (
+            FactoryCfg {
+                require_merged_observed_for_merged: false,
+                ..FactoryCfg::default()
+            },
+            "mut_unobserved_merge MergedObserved 없이 merged 진입",
+            &["I3"],
+        ),
+        (
+            FactoryCfg {
+                no_auto_retry_aborted: false,
+                ..FactoryCfg::default()
+            },
+            "mut_auto_retry_aborted 사람 중단 run 자동 재시작",
+            &["I4"],
+        ),
+        (
+            FactoryCfg {
+                require_resume_after_kill_switch: false,
+                ..FactoryCfg::default()
+            },
+            "mut_restart_without_resume Resume 없이 kill 중단 항목 재시작",
+            &["I4"],
+        ),
+        (
+            FactoryCfg {
+                forbid_protected_auto_merge: false,
+                ..FactoryCfg::default()
+            },
+            "mut_protected_automerge 보호 경로 항목 자동 병합 허용",
+            &["I5"],
+        ),
+        (
+            FactoryCfg {
+                forbid_admitted_auto_merge: false,
+                ..FactoryCfg::default()
+            },
+            "mut_admitted_automerge admitted 항목 자동 병합 허용",
+            &["I5"],
+        ),
+        (
+            FactoryCfg {
+                kill_switch_blocks_plan: false,
+                ..FactoryCfg::default()
+            },
+            "mut_kill_switch_plan kill switch 중 AfStart/AfPublish 허용",
+            &["I6"],
+        ),
+        (
+            FactoryCfg {
+                kill_switch_aborts_unpublished: false,
+                ..FactoryCfg::default()
+            },
+            "mut_kill_switch_no_abort kill switch 중 미발행 빌드 중단 생략",
+            &["I6"],
+        ),
+        (
+            FactoryCfg {
+                revalidate_on_head_move: false,
+                ..FactoryCfg::default()
+            },
+            "mut_head_move_no_recheck head 이동 뒤 재검증 생략",
+            &["HEAD"],
+        ),
+        (
+            FactoryCfg {
+                forbid_retry_while_live_run: false,
+                ..FactoryCfg::default()
+            },
+            "mut_retry_while_live_run 실행 중 run이 있는 Held에서 Retry 허용",
+            &["I2"],
+        ),
+        (
+            FactoryCfg {
+                retry_checks_board_when_unattached: false,
+                ..FactoryCfg::default()
+            },
+            "mut_retry_ignores_unattached_board_run run 미부착 Held에서 board run 확인 생략",
+            &["I2"],
+        ),
+        (
+            FactoryCfg {
+                kill_switch_aborts_all_held_live_runs: false,
+                ..FactoryCfg::default()
+            },
+            "mut_kill_switch_ignores_held_budget_closed Held(ItemBudget/IssueClosed) kill 중단 누락",
+            &["I6"],
+        ),
+        (
+            FactoryCfg {
+                kill_switch_preserves_blocking_hold: false,
+                ..FactoryCfg::default()
+            },
+            "mut_kill_switch_drops_blocking_hold kill switch가 Held(ItemBudget/IssueClosed)를 queued로 전환",
+            &["HOLD"],
+        ),
+        (
+            FactoryCfg {
+                crash_recovery_ignores_self_slot: false,
+                ..FactoryCfg::default()
+            },
+            "mut_crash_recovery_self_blocks 크래시 복구가 자기 빌드 슬롯에 막힘",
+            &["RECOVERY"],
+        ),
+        (
+            FactoryCfg {
+                gate_precedes_kill_switch: false,
+                ..FactoryCfg::default()
+            },
+            "mut_kill_switch_bypasses_gate boot_hold/estop보다 kill switch 우선",
+            &["M07"],
+        ),
+        (
+            FactoryCfg {
+                resolve_stale_inbox: false,
+                ..FactoryCfg::default()
+            },
+            "mut_stale_inbox_not_resolved 비종결 전이에서 기존 INBOX 미정리",
+            &["INBOX"],
+        ),
+    ]
+}
+
+fn check_case(name: &str, cfg: &FactoryCfg, must: &[&str], show: bool) -> bool {
+    let res = run_model(cfg, show);
+    let ok = report(name, &res, &F_FACTORY, must.is_empty(), None, show);
+    let got: BTreeSet<String> = found(&res)
+        .into_iter()
+        .map(|n| n.split('(').next().unwrap_or("").to_string())
+        .collect();
+    let missing: Vec<&str> = must.iter().copied().filter(|m| !got.contains(*m)).collect();
+    if !must.is_empty() {
+        println!(
+            "    기대 성질 {}: {}",
+            must.join(","),
+            if missing.is_empty() {
+                "나옴"
+            } else {
+                "!! 안 나옴"
+            }
+        );
+    }
+    ok && missing.is_empty()
+}
+
+fn main() -> ExitCode {
+    let show = std::env::args().any(|a| a == "--trace");
+    let mut ok = true;
+    println!(
+        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX) =="
+    );
+    ok &= check_case("설계(모든 불변식 활성)", &FactoryCfg::default(), &[], show);
+    println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
+    for (cfg, name, must) in factory_mutations() {
+        ok &= check_case(name, &cfg, must, show);
+    }
+    if ok {
+        println!("결과: 기대대로");
+        ExitCode::SUCCESS
+    } else {
+        println!("결과: 실패");
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_factory_loop_model_has_zero_counterexamples() {
+        let res = run_model(&FactoryCfg::default(), false);
+        assert!(
+            found(&res).is_empty(),
+            "expected 0 counterexamples, got {:?}",
+            found(&res)
+        );
+        assert!(res.state_table.iter().any(|s| s[I_STAGE] == ST_MERGED));
+        assert!(res.state_table.iter().any(|s| s[I_STAGE] == ST_REJECTED));
+        assert!(res.state_table.iter().any(|s| s[I_STAGE] == ST_REVERTED));
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HELD] == HELD_ITEM_BUDGET)
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HELD] == HELD_ISSUE_CLOSED)
+        );
+        assert!(res.state_table.iter().any(|s| {
+            s[I_STAGE] == ST_HELD
+                && matches!(s[I_HELD], HELD_ITEM_BUDGET | HELD_ISSUE_CLOSED)
+                && s[I_BOARD_RUN] == RUN_ABORTED_KILL
+        }));
+        assert!(res.state_table.iter().any(|s| {
+            s[I_STAGE] == ST_HELD
+                && s[I_HELD] == HELD_ISSUE_CLOSED
+                && s[I_ITEM_RUN] == 0
+                && s[I_BOARD_RUN] == RUN_LIVE
+        }));
+    }
+
+    #[test]
+    fn every_mutation_produces_expected_counterexample() {
+        for (cfg, name, must) in factory_mutations() {
+            let res = run_model(&cfg, false);
+            let got: BTreeSet<String> = found(&res)
+                .into_iter()
+                .map(|n| n.split('(').next().unwrap_or("").to_string())
+                .collect();
+            for expected in must {
+                assert!(
+                    got.contains(*expected),
+                    "mutation {name} missed expected {expected}, got {:?}",
+                    got
+                );
+            }
+        }
+    }
+}
