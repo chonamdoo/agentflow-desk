@@ -49,6 +49,22 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Resolve base revision for the skills lock
+        id: base
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          base=""
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            base="${PR_BASE_SHA}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && -n "${PUSH_BEFORE_SHA}" && ! "${PUSH_BEFORE_SHA}" =~ ^0+$ ]]; then
+            base="${PUSH_BEFORE_SHA}"
+          fi
+          echo "sha=${base}" >> "${GITHUB_OUTPUT}"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # pinned master
@@ -85,8 +101,19 @@ jobs:
           cargo clippy --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --all-targets -- -D warnings
           cargo clippy --locked --manifest-path server-rs/Cargo.toml -p af-desk-server --bin dump-mcp-catalog -- -D warnings
 
+      - name: Verify skills lock against the base lock
+        if: steps.base.outputs.sha != ''
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: |
+          git show "${BASE_SHA}:skills/skills.lock.json" > "${RUNNER_TEMP}/base-skills.lock.json"
+          cargo build --locked --manifest-path server-rs/Cargo.toml -p af-skill-bundle --bin af-skills
+          ./server-rs/target/debug/af-skills verify --repo-root . --lock skills/skills.lock.json --base-lock "${RUNNER_TEMP}/base-skills.lock.json"
+
       - name: Run Skills & MCP Overlap CI Gate
-        run: bash tools/check-skills-ci.sh --require-skillevaluator
+        env:
+          BASE_SHA: ${{ steps.base.outputs.sha }}
+        run: bash tools/check-skills-ci.sh --require-skillevaluator ${BASE_SHA:+--base-ref "${BASE_SHA}"}
 
       - name: Run Skills CI Smoke Tests
         run: bash tools/test-skills-ci-smoke.sh

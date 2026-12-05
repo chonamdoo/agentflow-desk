@@ -6,6 +6,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 SKILLS_ROOT="${REPO_ROOT}/skills/desk"
 SKILLS_LOCK="${REPO_ROOT}/skills/skills.lock.json"
+BASE_REF="origin/main"
+BASE_LOCK=""
 THRESHOLD="0.55"
 ALLOWLIST_PATH=""
 REQUIRE_SKILLEVALUATOR=0
@@ -21,6 +23,8 @@ Usage: tools/check-skills-ci.sh [OPTIONS]
 Options:
   --skills-root <dir>          Skills directory to inspect (default: skills/desk)
   --skills-lock <file>         Skills lock whose revoked releases skip tier1 (default: skills/skills.lock.json)
+  --base-ref <rev>             Git revision whose skills/skills.lock.json is the base lock (default: origin/main)
+  --base-lock <file>           Base lock file; overrides --base-ref
   --threshold <float>          Description similarity threshold in (0, 1] (default: 0.55)
   --allowlist <file>           Optional overlap allowlist JSON (default: skills/overlap-allowlist.json if present)
   --mcp-catalog <file>         Additional MCP tool catalog JSON to check (repeatable)
@@ -42,6 +46,16 @@ while [[ $# -gt 0 ]]; do
     --skills-lock)
       [[ $# -ge 2 ]] || { echo "Missing value for --skills-lock" >&2; exit 2; }
       SKILLS_LOCK="$2"
+      shift 2
+      ;;
+    --base-ref)
+      [[ $# -ge 2 ]] || { echo "Missing value for --base-ref" >&2; exit 2; }
+      BASE_REF="$2"
+      shift 2
+      ;;
+    --base-lock)
+      [[ $# -ge 2 ]] || { echo "Missing value for --base-lock" >&2; exit 2; }
+      BASE_LOCK="$2"
       shift 2
       ;;
     --threshold)
@@ -110,12 +124,14 @@ fi
 cargo build --manifest-path "${CARGO_MANIFEST}" \
   -p af-skills-mcp --bin desk-skills \
   -p af-desk-server --bin dump-mcp-catalog \
-  -p af-desk-tools --bin af-skills-ci-helper --bin af-feature-map-check
+  -p af-desk-tools --bin af-skills-ci-helper --bin af-feature-map-check \
+  -p af-skill-bundle --bin af-skills
 
 DESK_SKILLS_BIN="${TARGET_DIR}/debug/desk-skills"
 DUMP_MCP_BIN="${TARGET_DIR}/debug/dump-mcp-catalog"
 SKILLS_CI_HELPER_BIN="${TARGET_DIR}/debug/af-skills-ci-helper"
 FEATURE_MAP_CHECK_BIN="${TARGET_DIR}/debug/af-feature-map-check"
+AF_SKILLS_BIN="${TARGET_DIR}/debug/af-skills"
 if [[ ! -x "${DESK_SKILLS_BIN}" ]]; then
   echo "ERROR: desk-skills binary not found at ${DESK_SKILLS_BIN}" >&2
   exit 1
@@ -132,6 +148,20 @@ if [[ ! -x "${FEATURE_MAP_CHECK_BIN}" ]]; then
   echo "ERROR: af-feature-map-check binary not found at ${FEATURE_MAP_CHECK_BIN}" >&2
   exit 1
 fi
+if [[ ! -x "${AF_SKILLS_BIN}" ]]; then
+  echo "ERROR: af-skills binary not found at ${AF_SKILLS_BIN}" >&2
+  exit 1
+fi
+
+if [[ -z "${BASE_LOCK}" ]]; then
+  BASE_LOCK="${TMP_DIR}/base-skills.lock.json"
+  if ! git -C "${REPO_ROOT}" show "${BASE_REF}:skills/skills.lock.json" > "${BASE_LOCK}"; then
+    echo "ERROR: cannot read skills/skills.lock.json at base ref ${BASE_REF}" >&2
+    exit 1
+  fi
+fi
+echo "==> [1.5/4] Verifying skills lock against base lock (${BASE_LOCK})"
+"${AF_SKILLS_BIN}" verify --repo-root "${REPO_ROOT}" --lock "${SKILLS_LOCK}" --base-lock "${BASE_LOCK}"
 
 ALLOWLIST_ARGS=()
 if [[ -n "${ALLOWLIST_PATH}" ]]; then
@@ -207,7 +237,7 @@ fi
 
 echo "==> [3/4] Running skillevaluator tier1 (--no-llm) on every non-revoked release from Rust catalog SSOT"
 TIER1_RELEASES_TSV="${TMP_DIR}/tier1-releases.tsv"
-"${SKILLS_CI_HELPER_BIN}" tier1-releases "${ALL_RELEASES_TSV}" "${SKILLS_LOCK}" "${TIER1_RELEASES_TSV}"
+"${SKILLS_CI_HELPER_BIN}" tier1-releases "${ALL_RELEASES_TSV}" "${SKILLS_LOCK}" "${BASE_LOCK}" "${TIER1_RELEASES_TSV}"
 RELEASE_INDEX=0
 while IFS=$'\t' read -r skill_id skill_ver release_dir; do
   [[ -n "${skill_id}" ]] || continue

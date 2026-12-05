@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use af_skill_bundle::lock::{SkillLock, SkillRelease, read_skill_lock_file};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -117,44 +119,34 @@ pub fn format_overlap_report(
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-struct LockFile {
-    skills: Vec<LockSkill>,
+fn read_lock(path: &Path) -> Result<SkillLock, String> {
+    read_skill_lock_file(path)
+        .map_err(|err| format!("invalid skills lock {}: {err}", path.display()))
 }
 
-#[derive(Debug, Deserialize)]
-struct LockSkill {
-    id: String,
-    releases: Vec<LockRelease>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LockRelease {
-    version: String,
-    revoked: bool,
-}
-
-pub fn write_tier1_releases(
-    all_tsv: &Path,
-    lock_path: &Path,
-    dest: &Path,
-    stdout: &mut dyn Write,
-) -> Result<(), String> {
-    let raw_lock = fs::read_to_string(lock_path)
-        .map_err(|err| format!("failed to read {}: {err}", lock_path.display()))?;
-    let lock: LockFile = serde_json::from_str(&raw_lock)
-        .map_err(|err| format!("invalid skills lock {}: {err}", lock_path.display()))?;
-    let revoked: std::collections::BTreeSet<(String, String)> = lock
-        .skills
+fn lock_releases(lock: &SkillLock) -> BTreeMap<(&str, &str), &SkillRelease> {
+    lock.skills
         .iter()
         .flat_map(|skill| {
             skill
                 .releases
                 .iter()
-                .filter(|rel| rel.revoked)
-                .map(|rel| (skill.id.clone(), rel.version.clone()))
+                .map(move |rel| ((skill.id.as_str(), rel.version.as_str()), rel))
         })
-        .collect();
+        .collect()
+}
+
+pub fn write_tier1_releases(
+    all_tsv: &Path,
+    lock_path: &Path,
+    base_lock_path: &Path,
+    dest: &Path,
+    stdout: &mut dyn Write,
+) -> Result<(), String> {
+    let lock = read_lock(lock_path)?;
+    let base_lock = read_lock(base_lock_path)?;
+    let current = lock_releases(&lock);
+    let base = lock_releases(&base_lock);
 
     let raw_tsv = fs::read_to_string(all_tsv)
         .map_err(|err| format!("failed to read {}: {err}", all_tsv.display()))?;
@@ -167,22 +159,33 @@ pub fn write_tier1_releases(
                 all_tsv.display()
             ));
         };
-        if revoked.contains(&(id.to_string(), version.to_string())) {
+        let skip = match (current.get(&(id, version)), base.get(&(id, version))) {
+            (Some(cur), Some(old)) => {
+                cur.revoked
+                    && cur.files == old.files
+                    && cur.tree == old.tree
+                    && cur.body == old.body
+            }
+            _ => false,
+        };
+        if skip {
             writeln!(
                 stdout,
-                "    tier1: skip {id}@{version} (revoked in skills lock)"
+                "    tier1: skip {id}@{version} (revoked in skills lock, unchanged since base lock)"
             )
             .map_err(|err| err.to_string())?;
         } else {
             kept.push(line);
         }
     }
-    let body = if kept.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", kept.join("\n"))
-    };
-    fs::write(dest, body).map_err(|err| format!("failed to write {}: {err}", dest.display()))
+    if kept.is_empty() {
+        return Err(format!(
+            "no tier1 releases left after revoked filtering of {}",
+            all_tsv.display()
+        ));
+    }
+    fs::write(dest, format!("{}\n", kept.join("\n")))
+        .map_err(|err| format!("failed to write {}: {err}", dest.display()))
 }
 
 fn collect_skill_md_files(root: &Path) -> Vec<PathBuf> {
@@ -300,10 +303,10 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
             }
         }
         "tier1-releases" => {
-            if args.len() != 4 {
+            if args.len() != 5 {
                 let _ = writeln!(
                     stderr,
-                    "Usage: af-skills-ci-helper tier1-releases <all-tsv> <skills-lock> <tier1-tsv>"
+                    "Usage: af-skills-ci-helper tier1-releases <all-tsv> <skills-lock> <base-lock> <tier1-tsv>"
                 );
                 return 2;
             }
@@ -311,6 +314,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
                 Path::new(&args[1]),
                 Path::new(&args[2]),
                 Path::new(&args[3]),
+                Path::new(&args[4]),
                 stdout,
             ) {
                 Ok(()) => 0,
@@ -420,45 +424,98 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[test]
-    fn tier1_releases_drop_only_lock_revoked_rows() {
-        let tmp = make_tmp("af-skills-ci-tier1");
+    fn repo_lock() -> SkillLock {
+        read_skill_lock_file(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../skills/skills.lock.json"),
+        )
+        .expect("repo lock")
+    }
+
+    fn release_mut<'a>(lock: &'a mut SkillLock, id: &str, version: &str) -> &'a mut SkillRelease {
+        lock.skills
+            .iter_mut()
+            .find(|s| s.id == id)
+            .and_then(|s| s.releases.iter_mut().find(|r| r.version == version))
+            .expect("release in lock")
+    }
+
+    fn run_tier1(
+        tmp: &Path,
+        tsv: &str,
+        lock: &SkillLock,
+        base: &SkillLock,
+    ) -> Result<(String, String), String> {
         let all_tsv = tmp.join("all.tsv");
-        let lock_path = tmp.join("skills.lock.json");
-        let tier1_tsv = tmp.join("tier1.tsv");
-        fs::write(
-            &all_tsv,
-            "alpha\t1.0.0\t/s/alpha/1.0.0\nalpha\t1.0.1\t/s/alpha/1.0.1\nbeta\t1.0.0\t/s/beta/1.0.0\n",
-        )
-        .expect("write tsv");
-        fs::write(
-            &lock_path,
-            r#"{"lockVersion":1,"skills":[
-  {"id":"alpha","tier":"desk","releases":[
-    {"version":"1.0.0","revoked":true},
-    {"version":"1.0.1","revoked":false}]},
-  {"id":"beta","tier":"desk","releases":[{"version":"1.0.0","revoked":false}]}]}"#,
-        )
-        .expect("write lock");
-
+        let lock_path = tmp.join("lock.json");
+        let base_path = tmp.join("base.json");
+        let out_tsv = tmp.join("tier1.tsv");
+        fs::write(&all_tsv, tsv).expect("write tsv");
+        fs::write(&lock_path, serde_json::to_string(lock).expect("lock json")).expect("write lock");
+        fs::write(&base_path, serde_json::to_string(base).expect("base json")).expect("write base");
         let mut out = Vec::new();
-        write_tier1_releases(&all_tsv, &lock_path, &tier1_tsv, &mut out).expect("tier1");
+        write_tier1_releases(&all_tsv, &lock_path, &base_path, &out_tsv, &mut out)?;
+        Ok((
+            fs::read_to_string(&out_tsv).expect("read tier1"),
+            String::from_utf8(out).expect("utf8"),
+        ))
+    }
+
+    #[test]
+    fn tier1_skips_only_revoked_releases_unchanged_since_base() {
+        let tmp = make_tmp("af-skills-ci-tier1");
+        let id = "multi-platform-ui-design";
+        let tsv =
+            format!("{id}\t1.0.0\t/s/1.0.0\n{id}\t1.0.1\t/s/1.0.1\nqa-summary\t1.0.0\t/s/qa\n");
+        let lock = repo_lock();
+        assert!(release_mut(&mut lock.clone(), id, "1.0.0").revoked);
+
+        let mut base = lock.clone();
+        release_mut(&mut base, id, "1.0.0").revoked = false;
+        let (kept, out) = run_tier1(&tmp, &tsv, &lock, &base).expect("tier1");
         assert_eq!(
-            fs::read_to_string(&tier1_tsv).expect("read tier1"),
-            "alpha\t1.0.1\t/s/alpha/1.0.1\nbeta\t1.0.0\t/s/beta/1.0.0\n"
+            kept,
+            format!("{id}\t1.0.1\t/s/1.0.1\nqa-summary\t1.0.0\t/s/qa\n")
         );
         assert_eq!(
-            String::from_utf8(out).expect("utf8"),
-            "    tier1: skip alpha@1.0.0 (revoked in skills lock)\n"
+            out,
+            format!(
+                "    tier1: skip {id}@1.0.0 (revoked in skills lock, unchanged since base lock)\n"
+            )
         );
 
-        fs::write(
-            &lock_path,
-            r#"{"skills":[{"id":"alpha","releases":[{"version":"1.0.0"}]}]}"#,
+        let mut modified_base = base.clone();
+        release_mut(&mut modified_base, id, "1.0.0").tree.sha256 = "0".repeat(64);
+        let (kept, out) = run_tier1(&tmp, &tsv, &lock, &modified_base).expect("tier1");
+        assert_eq!(kept, tsv);
+        assert!(out.is_empty());
+
+        let mut born = lock.clone();
+        release_mut(&mut born, id, "1.0.1").revoked = true;
+        let mut born_base = base.clone();
+        born_base
+            .skills
+            .iter_mut()
+            .find(|s| s.id == id)
+            .expect("skill")
+            .releases
+            .retain(|r| r.version != "1.0.1");
+        let (kept, _) = run_tier1(&tmp, &tsv, &born, &born_base).expect("tier1");
+        assert!(kept.contains(&format!("{id}\t1.0.1\t")), "{kept}");
+        assert!(!kept.contains(&format!("{id}\t1.0.0\t")), "{kept}");
+
+        let err = run_tier1(&tmp, &format!("{id}\t1.0.0\t/s/1.0.0\n"), &lock, &base)
+            .expect_err("zero tier1 targets must fail");
+        assert!(err.contains("no tier1 releases left"), "{err}");
+
+        fs::write(tmp.join("bad.json"), r#"{"skills":[]}"#).expect("write");
+        let err = write_tier1_releases(
+            &tmp.join("all.tsv"),
+            &tmp.join("bad.json"),
+            &tmp.join("base.json"),
+            &tmp.join("tier1.tsv"),
+            &mut Vec::new(),
         )
-        .expect("write lock");
-        let err = write_tier1_releases(&all_tsv, &lock_path, &tier1_tsv, &mut Vec::new())
-            .expect_err("lock without revoked must be rejected");
+        .expect_err("non-canonical lock must be rejected");
         assert!(err.contains("invalid skills lock"), "{err}");
 
         let _ = fs::remove_dir_all(&tmp);

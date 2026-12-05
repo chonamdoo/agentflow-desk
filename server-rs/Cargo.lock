@@ -67,6 +67,7 @@ name = "af-desk-tools"
 version = "0.1.0"
 dependencies = [
  "af-redact",
+ "af-skill-bundle",
  "chrono",
  "serde",
  "serde_json",
