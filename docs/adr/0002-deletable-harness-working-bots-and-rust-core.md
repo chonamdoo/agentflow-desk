@@ -37,7 +37,7 @@ Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 �
 - CLI(`app/apps/cli/scripts/copy-assets.mjs`)와 Desktop(`app/apps/desktop/scripts/copy-assets.mjs`) 패키징 모두에 `af-provider-exec`와 `extensions/ext-mcp-*`를 포함한다.
 - Unship 적합성 시험은 반드시 **패키징 상태에서 native + 3개 shim이 각각 실제 호출되는 기준선**을 먼저 증명한 뒤, 임시 사본에서 각 폴더 개별 삭제 3회 + 전체 삭제 1회(총 4회)마다 frozen install·build·start·call·restart를 검증한다.
 - `ShimRegistry`는 노출(`evaluations`), 네이티브 우회(`bypassed`), shim 발동(`firings`)을 **완전한 일별 버킷** 단위로 집계하며, 연속 N일 동안 유효 노출 하에 `firings == 0`일 때만 사람 승인 삭제 후보로 제안한다.
-- **Rust 붙이기 루프 경계 및 삭제 조건 (`af-attach-loop-rust.md` §2.10):** `server-rs/crates/af-desk-server/src/features/af_cli/attach*.rs`와 호출기의 `spawn_af_supervised`·`scope_exec_argv`는 코어 상태 기계에 얽히지 않는 단일 호스트 경계로 격리한다. **삭제 조건(Unship Trigger):** `af` 코어가 워커 기동과 수명주기를 직접 소유하게 되면 `attach*.rs`를 단일 diff로 제거한다. 되풀이 제한(10초·3회·5분)과 정체 상한(5턴)은 Class B 능력 보조로 호스트 설정에만 두며 `AFDESK_B_OFF=1`로 끈다.
+- **Rust 붙이기 루프 경계 및 삭제 조건 (`af-attach-loop-rust.md` §2.10):** `server-rs/crates/af-desk-server/src/features/af_cli/attach*.rs`와 호출기의 `spawn_af_supervised`·`scope_exec_argv`는 코어 상태 기계에 얽히지 않는 단일 호스트 경계로 격리한다. **삭제 조건(Unship Trigger):** `af` 코어가 워커 기동과 수명주기를 직접 소유하게 되면 `attach*.rs`를 단일 diff로 제거한다. 되풀이 제한(10초·3회·5분)과 정체 상한(5턴)은 Class B 능력 보조로 호스트 설정에만 두며 `AFDESK_B_OFF=1`로 끈다. `attach_inbox.rs`의 계산 INBOX 계층과 `af:` 가드도 같은 경계의 Class B이며 `attach*.rs`와 함께 지운다.
 
 ### 2.4 Anti-Slop Back Pressure 및 2-레인 품질 규율
 - `dmmulroy/anti-slop`(MIT)과 Dex Horthy 12 Rules를 클린룸 적용해 `app/scripts/lint-anti-slop.mjs`를 `pnpm --dir app lint`에 편입한다.

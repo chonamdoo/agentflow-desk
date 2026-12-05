@@ -1,17 +1,21 @@
 mod fixtures;
 mod registry;
+mod rules;
 mod runner;
+mod selftest;
 mod static_layer;
+mod tree;
 
 use crate::theme::ThemeMode;
 use registry::{GalleryEntry, Viewport};
 
-const USAGE: &str = "usage: desk-gpui --gallery <check|list|static> [--only <pattern>] [--viewport <W>x<H>] [--theme dark|light]";
+const USAGE: &str = "usage: desk-gpui --gallery <check|list|static|selftest> [--only <pattern>] [--viewport <W>x<H>] [--theme dark|light] [--json <path>]";
 
 pub struct Selection {
     pub only: Option<String>,
     pub viewport: Option<Viewport>,
     pub theme: Option<ThemeMode>,
+    pub json_out: Option<String>,
 }
 
 impl Selection {
@@ -36,6 +40,7 @@ enum Command {
     Check,
     List,
     Static,
+    Selftest,
 }
 
 pub fn dispatch(args: &[String]) -> Option<i32> {
@@ -47,6 +52,7 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         Ok((Command::Check, selection)) => runner::check(selection),
         Ok((Command::List, selection)) => runner::list(&selection),
         Ok((Command::Static, _)) => static_layer::check(),
+        Ok((Command::Selftest, _)) => selftest::run(),
         Err(message) => {
             eprintln!("gallery: {message}");
             eprintln!("{USAGE}");
@@ -61,6 +67,7 @@ fn parse(args: &[String]) -> Result<(Command, Selection), String> {
         Some("check") => Command::Check,
         Some("list") => Command::List,
         Some("static") => Command::Static,
+        Some("selftest") => Command::Selftest,
         Some(other) => return Err(format!("unknown command `{other}`")),
         None => return Err("missing command".to_string()),
     };
@@ -68,6 +75,7 @@ fn parse(args: &[String]) -> Result<(Command, Selection), String> {
         only: None,
         viewport: None,
         theme: None,
+        json_out: None,
     };
     while let Some(flag) = iter.next() {
         let value = iter
@@ -75,6 +83,7 @@ fn parse(args: &[String]) -> Result<(Command, Selection), String> {
             .ok_or_else(|| format!("`{flag}` needs a value"))?;
         match flag.as_str() {
             "--only" => selection.only = Some(value.clone()),
+            "--json" => selection.json_out = Some(value.clone()),
             "--viewport" => selection.viewport = Some(parse_viewport(value)?),
             "--theme" => {
                 selection.theme = Some(match value.as_str() {
@@ -163,6 +172,8 @@ mod tests {
             "1024x700",
             "--theme",
             "light",
+            "--json",
+            "tree.json",
         ])) else {
             panic!("valid arguments were rejected");
         };
@@ -171,10 +182,15 @@ mod tests {
         let viewport = selection.viewport.map(|v| (v.width, v.height));
         assert_eq!(viewport, Some((1024.0, 700.0)));
         assert_eq!(selection.theme, Some(ThemeMode::Light));
+        assert_eq!(selection.json_out.as_deref(), Some("tree.json"));
         assert!(matches!(parse(&args(&["list"])), Ok((Command::List, _))));
         assert!(matches!(
             parse(&args(&["static"])),
             Ok((Command::Static, _))
+        ));
+        assert!(matches!(
+            parse(&args(&["selftest"])),
+            Ok((Command::Selftest, _))
         ));
     }
 
@@ -184,6 +200,7 @@ mod tests {
             &[][..],
             &["paint"][..],
             &["check", "--only"][..],
+            &["check", "--json"][..],
             &["check", "--viewport", "1024"][..],
             &["check", "--viewport", "wide x700"][..],
             &["check", "--theme", "blue"][..],

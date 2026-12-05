@@ -20,6 +20,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
+        expect: None,
+        min_nodes: None,
     },
     GalleryEntry {
         screen: ScreenId::ProjectHeader,
@@ -29,6 +31,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
+        expect: None,
+        min_nodes: None,
     },
     GalleryEntry {
         screen: ScreenId::ProjectHeader,
@@ -38,6 +42,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
+        expect: None,
+        min_nodes: None,
     },
 ];
 

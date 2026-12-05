@@ -3,3 +3,4 @@ pub mod bots_chat;
 pub mod project_header;
 pub mod settings_general;
 pub mod thread_composer;
+pub mod thread_working_card;
