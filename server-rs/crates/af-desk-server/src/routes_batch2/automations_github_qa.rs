@@ -529,7 +529,11 @@ pub async fn handle(
     if path.starts_with("/automations") || path.contains("/automations") {
         return handle_automations(method, path, ctx).await;
     }
-    if path.starts_with("/projects/") && path.contains("/github/") {
+    if path.starts_with("/prs")
+        || path == "/github/connection"
+        || path.ends_with("/github")
+        || path.contains("/github/")
+    {
         return handle_github(method, path, ctx).await;
     }
     if path.starts_with("/qa") {
