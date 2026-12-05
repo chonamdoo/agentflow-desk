@@ -638,71 +638,6 @@ pub async fn handle(
             Err(err) => db_error_response(err, &b1),
         });
     }
-    if path == "/images/test" && *method == Method::POST {
-        let _ = parse_json_body(ctx.body, ctx).ok()?;
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    if path == "/remote-image" && *method == Method::POST {
-        let body = match parse_json_body(ctx.body, ctx) {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let Some(url_str) = body.get("url").and_then(Value::as_str) else {
-            return Some(json_error_opts(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "Missing url",
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        };
-        if let Err(msg) = validate_ssrf_remote_image_url(url_str) {
-            return Some(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "ssrf_blocked",
-                &msg,
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-        let id = ctx.state.issue_remote_image_grant(url_str.to_string());
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "id": id }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    if let Some(id) = path.strip_prefix("/remote-image/")
-        && *method == Method::GET
-        && !id.is_empty()
-    {
-        let Some(url_str) = ctx.state.take_remote_image_grant(id) else {
-            return Some(json_error_opts(
-                StatusCode::NOT_FOUND,
-                "image_not_found",
-                "This image link has expired; load the image again",
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        };
-        if let Err(msg) = validate_ssrf_remote_image_url(&url_str) {
-            return Some(json_error_opts(
-                StatusCode::FORBIDDEN,
-                "ssrf_blocked",
-                &msg,
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-        return Some(fetch_safe_remote_image(&url_str, ctx).await);
-    }
-
     None
 }
 
@@ -823,10 +758,7 @@ async fn handle_triage_route(
             };
             let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
-                let project_id = db
-                    .get_inbox_item(&id)
-                    .ok()
-                    .and_then(|item| item.project_id);
+                let project_id = db.get_inbox_item(&id).ok().and_then(|item| item.project_id);
                 let resolved = af_desk_db::resolve_session_body_with_enabled_provider(
                     db,
                     &data_dir,
@@ -969,14 +901,6 @@ async fn handle_automations(
         };
     }
 
-    if path == "/automations/templates" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "templates": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
     if path == "/automations/export" && *method == Method::GET {
         let res = run_db(ctx.db, |db| db.list_automations()).await;
         return Some(match res {
@@ -989,14 +913,6 @@ async fn handle_automations(
             Err(err) => db_error_response(err, &b1),
         });
     }
-    if path == "/automations/upcoming" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "upcoming": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
     if path == "/automations/runs" && *method == Method::GET {
         let q = parse_query_map(ctx.raw_query);
         let limit = q
@@ -1008,14 +924,6 @@ async fn handle_automations(
             Ok(runs) => json_response_opts(StatusCode::OK, &runs, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, &b1),
         });
-    }
-    if path == "/automations/power-gate" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "allowed": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
     }
     if path == "/automations/precheck/validate-args" && *method == Method::POST {
         let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
@@ -1030,21 +938,6 @@ async fn handle_automations(
         {
             return Some(db_error_response(err, &b1));
         }
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    if matches!(
-        path,
-        "/automations/import/preview"
-            | "/automations/import/link"
-            | "/automations/import"
-            | "/automations/reload"
-    ) && *method == Method::POST
-    {
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true }),
@@ -1105,14 +998,6 @@ async fn handle_automations(
                     Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
                     Err(err) => db_error_response(err, &b1),
                 });
-            }
-            (&Method::POST, "starter") => {
-                return Some(json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": true, "created": [] }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
             }
             _ => {}
         }
@@ -1259,14 +1144,6 @@ async fn handle_github(
     ctx: &Batch2Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
-    if path == "/github/connection" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "connected": false, "account": Value::Null }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
     if let Some(rest) = path.strip_prefix("/projects/")
         && let Some((pid, sub)) = rest.split_once("/github")
     {
@@ -1317,38 +1194,6 @@ async fn handle_github(
                 Err(err) => db_error_response(err, &b1),
             });
         }
-        if sub == "/sync" && *method == Method::POST {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "ok": true }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
-    }
-    if path.starts_with("/prs/") && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "diff": "" }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    if path.starts_with("/prs/") && path.ends_with("/merge") && *method == Method::POST {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    if path.starts_with("/sessions/") && path.ends_with("/github") && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "prs": [], "issues": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
     }
     None
 }
@@ -1675,9 +1520,7 @@ async fn handle_qa(
                     let nid_own = node_id.clone();
                     let sid_own = session_id.clone();
                     if let Err(err) = run_db(ctx.db, move |db| {
-                        db.verify_qa_node_owns_attempt(
-                            &rid_own, &plat_own, att, &nid_own, &sid_own,
-                        )
+                        db.verify_qa_node_owns_attempt(&rid_own, &plat_own, att, &nid_own, &sid_own)
                     })
                     .await
                     {
@@ -1716,8 +1559,7 @@ async fn handle_qa(
                 let sha = sha256_lower_hex(ctx.body);
                 let payload_bytes = ctx.body.len() as u64;
                 let bytes_len = ctx.body.len() as i64;
-                let max_file_bytes =
-                    parse_env_u64(QA_ARTIFACT_MAX_FILE_ENV, MAX_QA_ARTIFACT_BYTES);
+                let max_file_bytes = parse_env_u64(QA_ARTIFACT_MAX_FILE_ENV, MAX_QA_ARTIFACT_BYTES);
                 let max_job_bytes =
                     parse_env_u64(QA_ARTIFACT_MAX_JOB_ENV, MAX_QA_JOB_ARTIFACTS_BYTES);
                 let max_total_bytes =
@@ -2165,14 +2007,4 @@ pub fn validate_ssrf_remote_image_url(raw: &str) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-async fn fetch_safe_remote_image(url: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    json_error_opts(
-        StatusCode::BAD_GATEWAY,
-        "remote_image_fetch_unavailable",
-        &format!("Remote image fetch for {url} requires external TLS egress"),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
 }
