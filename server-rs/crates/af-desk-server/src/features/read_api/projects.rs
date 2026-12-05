@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use af_desk_db::project_config::diagnose_project_config;
@@ -14,6 +15,23 @@ use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, ru
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const MAX_LISTED_FILES: usize = 5_000;
+const MAX_SLASH_COMMANDS: usize = 500;
+const MAX_SLASH_COMMAND_DEPTH: usize = 8;
+const MAX_COMMAND_HEAD_BYTES: u64 = 8_192;
+const MAX_SLASH_DESCRIPTION_CHARS: usize = 200;
+const MAX_ARGUMENT_HINT_CHARS: usize = 80;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlashCommandEntry {
+    pub name: String,
+    pub description: String,
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,10 +168,14 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 Ok(p) => p,
                 Err(err) => return Some(db_error_response(err, ctx)),
             };
-            let cmds = read_project_slash_commands(Path::new(&project.path), &provider);
+            let project_path = PathBuf::from(&project.path);
+            let cmds =
+                tokio::task::spawn_blocking(move || read_slash_commands(&project_path, &provider))
+                    .await
+                    .unwrap_or_default();
             Some(json_response_opts(
                 StatusCode::OK,
-                &json!({ "commands": cmds }),
+                &cmds,
                 ctx.csp_host,
                 ctx.skip_csp,
             ))
@@ -275,27 +297,191 @@ fn read_project_checks(project_path: &Path) -> Vec<Value> {
     Vec::new()
 }
 
-fn read_project_slash_commands(project_path: &Path, _provider: &str) -> Vec<Value> {
+pub(super) fn read_slash_commands(root: &Path, provider: &str) -> Vec<SlashCommandEntry> {
+    let claude_dir = root.join(".claude");
+    if is_missing_or_symlink_dir(&claude_dir) {
+        return Vec::new();
+    }
+    let commands_dir = claude_dir.join("commands");
+    if is_missing_or_symlink_dir(&commands_dir) {
+        return Vec::new();
+    }
+
+    let provider_id = normalize_provider_id(provider);
     let mut out = Vec::new();
-    let dir = project_path.join(".claude").join("commands");
-    if let Ok(read_dir) = fs::read_dir(dir) {
+    let mut stack = vec![(commands_dir, String::new(), 0usize)];
+
+    while let Some((dir, prefix, depth)) = stack.pop() {
+        let Ok(read_dir) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut subdirs = Vec::new();
+        let mut files = Vec::new();
         for entry in read_dir.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("md")
-                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            let Ok(ftype) = entry.file_type() else {
+                continue;
+            };
+            if ftype.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if ftype.is_dir() {
+                if depth < MAX_SLASH_COMMAND_DEPTH
+                    && let Some(seg) = entry.file_name().to_str()
+                    && !seg.is_empty()
+                {
+                    let next_prefix = if prefix.is_empty() {
+                        seg.to_string()
+                    } else {
+                        format!("{prefix}:{seg}")
+                    };
+                    subdirs.push((path, next_prefix, depth + 1));
+                }
+            } else if ftype.is_file()
+                && path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             {
-                out.push(json!({
-                    "name": stem,
-                    "description": "",
-                    "source": "project"
-                }));
+                let name = if prefix.is_empty() {
+                    stem.to_string()
+                } else {
+                    format!("{prefix}:{stem}")
+                };
+                if !name.is_empty() && !name.chars().any(char::is_whitespace) {
+                    files.push((name, path));
+                }
             }
         }
+        subdirs.sort_by(|a, b| a.1.cmp(&b.1));
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, path) in files {
+            if out.len() >= MAX_SLASH_COMMANDS {
+                break;
+            }
+            let (description, argument_hint) = read_command_metadata(&path);
+            out.push(SlashCommandEntry {
+                name,
+                description,
+                kind: "command",
+                provider: provider_id.clone(),
+                argument_hint,
+            });
+        }
+        if out.len() >= MAX_SLASH_COMMANDS {
+            break;
+        }
+        for subdir in subdirs.into_iter().rev() {
+            stack.push(subdir);
+        }
     }
-    out.sort_by(|a, b| {
-        a.get("name")
-            .and_then(Value::as_str)
-            .cmp(&b.get("name").and_then(Value::as_str))
-    });
+
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.dedup_by(|a, b| a.name == b.name);
     out
+}
+
+fn is_missing_or_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+}
+
+fn normalize_provider_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_lowercase() || trimmed.len() > 40 {
+        return None;
+    }
+    if chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn read_command_metadata(path: &Path) -> (String, Option<String>) {
+    let Ok(file) = fs::File::open(path) else {
+        return (String::new(), None);
+    };
+    let mut buf = Vec::new();
+    let _ = file.take(MAX_COMMAND_HEAD_BYTES).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    parse_command_metadata(&text)
+}
+
+fn parse_command_metadata(text: &str) -> (String, Option<String>) {
+    let (front_matter, body) = split_front_matter(text);
+    let fm_desc = front_matter.and_then(|fm| extract_front_matter_field(fm, "description"));
+    let first_body_line = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.trim_start_matches('#').trim_start())
+        .unwrap_or("");
+    let raw_desc = fm_desc.as_deref().unwrap_or(first_body_line);
+    let description = one_line_truncated(raw_desc, MAX_SLASH_DESCRIPTION_CHARS);
+    let argument_hint = front_matter
+        .and_then(|fm| extract_front_matter_field(fm, "argument-hint"))
+        .map(|hint| one_line_truncated(&hint, MAX_ARGUMENT_HINT_CHARS))
+        .filter(|hint| !hint.is_empty());
+    (description, argument_hint)
+}
+
+fn split_front_matter(text: &str) -> (Option<&str>, &str) {
+    let rest = if let Some(stripped) = text.strip_prefix("---\r\n") {
+        stripped
+    } else if let Some(stripped) = text.strip_prefix("---\n") {
+        stripped
+    } else {
+        return (None, text);
+    };
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == "---" {
+            let fm = &rest[..offset];
+            let body = &rest[offset + line.len()..];
+            return (Some(fm), body);
+        }
+        offset += line.len();
+    }
+    (None, text)
+}
+
+fn extract_front_matter_field(front_matter: &str, key: &str) -> Option<String> {
+    for line in front_matter.lines() {
+        let Some(after_key) = line.strip_prefix(key) else {
+            continue;
+        };
+        let Some(after_colon) = after_key.strip_prefix(':') else {
+            continue;
+        };
+        let value = after_colon.trim();
+        let unquoted = value
+            .strip_prefix('"')
+            .or_else(|| value.strip_prefix('\''))
+            .unwrap_or(value);
+        let unquoted = unquoted
+            .strip_suffix('"')
+            .or_else(|| unquoted.strip_suffix('\''))
+            .unwrap_or(unquoted)
+            .trim();
+        if !unquoted.is_empty() && unquoted != ">" && unquoted != "|" {
+            return Some(unquoted.to_string());
+        }
+    }
+    None
+}
+
+fn one_line_truncated(text: &str, max_chars: usize) -> String {
+    let line = text.trim().lines().next().unwrap_or("").trim();
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let prefix: String = line.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", prefix.trim_end())
 }
