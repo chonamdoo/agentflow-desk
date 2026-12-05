@@ -9,6 +9,172 @@ use crate::write::{now_iso, with_write_tx};
 
 const SAME_RESET_MS: i64 = 120_000;
 
+/// Canonical initiator classification for Desk provider turns and `usage_ledger` rows (`CONTRACTS.md` §26.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TurnInitiatorKind {
+    #[default]
+    Owner,
+    OwnerRoutine,
+    ChannelNonOwner,
+    ExternalEvent,
+    NonOwner,
+}
+
+impl TurnInitiatorKind {
+    /// Returns the stable database representation for `usage_ledger.initiator_kind`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::OwnerRoutine => "owner_routine",
+            Self::ChannelNonOwner => "channel_non_owner",
+            Self::ExternalEvent => "external_event",
+            Self::NonOwner => "non_owner",
+        }
+    }
+
+    /// Returns `true` only when the turn was initiated by the Desk installation owner or an owner-configured local routine.
+    pub const fn is_owner(self) -> bool {
+        matches!(self, Self::Owner | Self::OwnerRoutine)
+    }
+
+    /// Parses a serialized initiator string, failing closed to `NonOwner` for unknown values.
+    pub fn parse_normalized(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "owner" | "user" | "human" | "desktop_owner" | "local_human" => Self::Owner,
+            "owner_routine" | "routine" | "schedule" | "cron" => Self::OwnerRoutine,
+            "channel_non_owner" | "guest" | "channel_guest" | "non_owner_channel" | "channel" => {
+                Self::ChannelNonOwner
+            }
+            "external_event"
+            | "external"
+            | "webhook"
+            | "github"
+            | "unapproved_external"
+            | "automation" => Self::ExternalEvent,
+            _ => Self::NonOwner,
+        }
+    }
+
+    /// Derives the initiator kind from a session's `startedBy` JSON payload and optional `automation_run_id`.
+    pub fn from_session_started_by(started_by: &Value, automation_run_id: Option<&str>) -> Self {
+        let has_automation_run = automation_run_id.is_some_and(|s| !s.trim().is_empty());
+        match started_by {
+            Value::Null => {
+                if has_automation_run {
+                    Self::ExternalEvent
+                } else {
+                    Self::Owner
+                }
+            }
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    if has_automation_run {
+                        Self::ExternalEvent
+                    } else {
+                        Self::Owner
+                    }
+                } else {
+                    Self::parse_normalized(trimmed)
+                }
+            }
+            Value::Object(obj) => {
+                let owner_approved = obj
+                    .get("ownerApproved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let sender_is_owner = obj
+                    .get("senderIsOwner")
+                    .or_else(|| obj.get("isOwner"))
+                    .and_then(Value::as_bool);
+                let kind = obj
+                    .get("kind")
+                    .or_else(|| obj.get("type"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if kind.is_empty() {
+                    if sender_is_owner == Some(false) {
+                        return Self::ChannelNonOwner;
+                    }
+                    return if has_automation_run && !owner_approved {
+                        Self::ExternalEvent
+                    } else {
+                        Self::Owner
+                    };
+                }
+                let lower = kind.to_ascii_lowercase();
+                match lower.as_str() {
+                    "owner" | "user" | "human" | "desktop_owner" | "local_human" => {
+                        if sender_is_owner == Some(false) {
+                            Self::ChannelNonOwner
+                        } else {
+                            Self::Owner
+                        }
+                    }
+                    "owner_routine" | "routine" | "schedule" | "cron" => Self::OwnerRoutine,
+                    "channel" => {
+                        if sender_is_owner == Some(true) {
+                            Self::Owner
+                        } else {
+                            Self::ChannelNonOwner
+                        }
+                    }
+                    "channel_non_owner" | "guest" | "channel_guest" | "non_owner_channel" => {
+                        Self::ChannelNonOwner
+                    }
+                    "external_event"
+                    | "external"
+                    | "webhook"
+                    | "github"
+                    | "unapproved_external"
+                    | "automation" => {
+                        if owner_approved {
+                            Self::Owner
+                        } else {
+                            Self::ExternalEvent
+                        }
+                    }
+                    _ => Self::NonOwner,
+                }
+            }
+            _ => Self::NonOwner,
+        }
+    }
+
+    /// Derives the initiator kind from a raw serialized `sessions.started_by` database string.
+    pub fn from_session_started_by_raw(raw: &str, automation_run_id: Option<&str>) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return if automation_run_id.is_some_and(|s| !s.trim().is_empty()) {
+                Self::ExternalEvent
+            } else {
+                Self::Owner
+            };
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+            return Self::from_session_started_by(&val, automation_run_id);
+        }
+        Self::parse_normalized(trimmed)
+    }
+
+    /// Derives a fallback initiator kind from a usage `source` label when `initiator_kind` is omitted.
+    pub fn from_source(source: &str, automation_id: Option<&str>) -> Self {
+        if automation_id.is_some_and(|s| !s.trim().is_empty()) {
+            return Self::ExternalEvent;
+        }
+        match source.trim().to_ascii_lowercase().as_str() {
+            "" | "user" | "bot" | "room" | "factory" | "owner" => Self::Owner,
+            "routine" | "owner_routine" | "schedule" | "cron" => Self::OwnerRoutine,
+            "channel_non_owner" | "guest" | "channel" => Self::ChannelNonOwner,
+            "automation" | "external" | "external_event" | "webhook" | "github" => {
+                Self::ExternalEvent
+            }
+            _ => Self::NonOwner,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct RecordTurnUsageInput {
     pub session_id: String,
@@ -37,6 +203,7 @@ pub struct RecordTurnUsageInput {
     pub prefix_sha256: Option<String>,
     pub peak_context_tokens: Option<i64>,
     pub started_at: Option<i64>,
+    pub initiator_kind: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +227,7 @@ pub struct SessionUsageAttribution {
     pub role: String,
     pub source: String,
     pub automation_id: Option<String>,
+    pub initiator_kind: String,
 }
 
 struct StoredRateLimitWindow {
@@ -504,6 +672,10 @@ fn record_turn_usage_on_conn(
         non_empty_trimmed(input.prefix_sha256.as_deref()).map(|s| s.to_ascii_lowercase());
     let peak_context_tokens = input.peak_context_tokens.filter(|&v| v >= 0);
     let started_at = input.started_at.filter(|&ms| ms >= 0);
+    let initiator_kind = non_empty_trimmed(input.initiator_kind.as_deref())
+        .map(|raw| TurnInitiatorKind::parse_normalized(&raw))
+        .unwrap_or_else(|| TurnInitiatorKind::from_source(&source, automation_id.as_deref()))
+        .as_str();
 
     conn.execute(
         "INSERT INTO usage_ledger (
@@ -513,8 +685,8 @@ fn record_turn_usage_on_conn(
             reported_cost_usd, ts, updated_at,
             turn_kind, api_request_count, last_context_tokens,
             cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms,
-            prefix_sha256, peak_context_tokens, started_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+            prefix_sha256, peak_context_tokens, started_at, initiator_kind
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
         ON CONFLICT(session_id, turn_id) DO UPDATE SET
             thread_id = excluded.thread_id,
             project_id = excluded.project_id,
@@ -539,7 +711,8 @@ fn record_turn_usage_on_conn(
             idle_gap_ms = COALESCE(excluded.idle_gap_ms, usage_ledger.idle_gap_ms),
             prefix_sha256 = COALESCE(excluded.prefix_sha256, usage_ledger.prefix_sha256),
             peak_context_tokens = COALESCE(excluded.peak_context_tokens, usage_ledger.peak_context_tokens),
-            started_at = COALESCE(excluded.started_at, usage_ledger.started_at)",
+            started_at = COALESCE(excluded.started_at, usage_ledger.started_at),
+            initiator_kind = excluded.initiator_kind",
         params![
             session_id,
             turn_id,
@@ -567,6 +740,7 @@ fn record_turn_usage_on_conn(
             prefix_sha256,
             peak_context_tokens,
             started_at,
+            initiator_kind,
         ],
     )?;
     Ok(())
@@ -707,6 +881,12 @@ impl DeskDb {
                 extract_started_by_kind(&started_by_raw)
             };
             let source = source_of_session(&started_by_kind, autonomy_mode.as_deref());
+            let initiator_kind = TurnInitiatorKind::from_session_started_by_raw(
+                &started_by_raw,
+                automation_run_id.as_deref(),
+            )
+            .as_str()
+            .to_string();
             Ok(Some(SessionUsageAttribution {
                 project_id,
                 provider,
@@ -715,12 +895,32 @@ impl DeskDb {
                 role: non_empty_trimmed(Some(&role)).unwrap_or_else(|| "agent".to_string()),
                 source,
                 automation_id,
+                initiator_kind,
             }))
         })
     }
 
     pub fn record_turn_usage(&self, input: RecordTurnUsageInput) -> Result<(), DbError> {
         self.with_conn(|conn| with_write_tx(conn, |tx| record_turn_usage_on_conn(tx, &input)))
+    }
+
+    /// Counts `usage_ledger` rows for `provider` using subscription login where `initiator_kind` is non-owner.
+    pub fn count_non_owner_subscription_usage_rows(&self, provider: &str) -> Result<i64, DbError> {
+        let norm_provider = normalize_ledger_provider(provider);
+        self.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*)
+                 FROM usage_ledger ul
+                 LEFT JOIN provider_accounts pa
+                   ON pa.id = ul.account_id AND pa.archived_at IS NULL
+                 WHERE ul.provider = ?1
+                   AND ul.initiator_kind NOT IN ('owner', 'owner_routine')
+                   AND (pa.auth_mode IS NULL OR pa.auth_mode NOT IN ('api_key', 'local_none'))",
+                [&norm_provider],
+                |r| r.get(0),
+            )?;
+            Ok(count)
+        })
     }
 
     pub fn upsert_rate_limit_window(

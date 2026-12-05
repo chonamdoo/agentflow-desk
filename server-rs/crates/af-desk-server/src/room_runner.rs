@@ -10,7 +10,7 @@ use af_desk_db::rooms::{
 };
 use af_desk_db::validation::truncate_utf8_bytes;
 use af_desk_db::write::{new_uuid, now_millis};
-use af_desk_db::{DbError, DeskDb};
+use af_desk_db::{DbError, DeskDb, TurnInitiatorKind};
 use af_redact::{
     RedactedText, SecretVerdict, inspect_chat_markdown_for_persistence,
     redact_sensitive_text_untruncated, redacted_marker,
@@ -80,6 +80,7 @@ pub struct RoomRunRequest {
     pub reply_target: RoomReplyTarget,
     pub deep_drill: bool,
     pub attachments: Vec<SavedChatAttachment>,
+    pub initiator: TurnInitiatorKind,
 }
 
 struct ActiveRoomRunGuard {
@@ -1216,6 +1217,7 @@ struct RoomCliRunParams<'a> {
     readonly_mcp_budget: &'a crate::readonly_brief_mcp::TurnReadOnlyCallBudget,
     attachments: &'a [SavedChatAttachment],
     extra_readable_dirs: &'a [PathBuf],
+    initiator: TurnInitiatorKind,
 }
 
 async fn persist_room_pass_usage(
@@ -1255,6 +1257,7 @@ async fn persist_room_pass_usage(
             codex_is_resumed: false,
             prefix_sha256: prefix_sha256.map(ToString::to_string),
             started_at,
+            initiator_kind: Some(params.initiator.as_str().to_string()),
         },
         snapshot,
     )
@@ -1305,6 +1308,7 @@ async fn resolve_room_account_env(
     runtime: &RoomRunnerRuntime,
     provider: SupportedProvider,
     account_id: Option<&str>,
+    initiator: TurnInitiatorKind,
 ) -> Result<AccountRuntimeEnv, CliTurnError> {
     let resolved = crate::bot_chat_runner::resolve_account_runtime_env(
         &runtime.db,
@@ -1313,6 +1317,7 @@ async fn resolve_room_account_env(
         account_id,
         None,
         false,
+        initiator,
     )
     .await?;
     let mut env = resolved.env;
@@ -1769,6 +1774,7 @@ struct RoomBotExecParams<'a> {
     estop_epoch: i64,
     suppress_bot_deep_drill: bool,
     attachments: &'a [SavedChatAttachment],
+    initiator: TurnInitiatorKind,
 }
 
 async fn execute_single_room_bot_cli(
@@ -1791,6 +1797,7 @@ async fn execute_single_room_bot_cli(
         estop_epoch,
         suppress_bot_deep_drill,
         attachments,
+        initiator,
     } = *exec;
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
     if let Err(stop) = check_room_run_allowed(
@@ -1853,6 +1860,18 @@ async fn execute_single_room_bot_cli(
         raw_model,
     );
 
+    let account_env =
+        match resolve_room_account_env(runtime, provider, account_id.as_deref(), initiator).await {
+            Ok(env) => env,
+            Err(err) => {
+                return TurnExecutionResult::Failed(BotTurnFailure {
+                    error: err,
+                    provider: Some(provider.id().to_string()),
+                    model,
+                    tokens_used: 0,
+                });
+            }
+        };
     let room_cwd = match crate::workspace_isolation::ensure_room_workspace_dir(
         &runtime.data_dir,
         &snapshot.room_id,
@@ -1872,19 +1891,6 @@ async fn execute_single_room_bot_cli(
     };
     let cli = match ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd) {
         Ok(cli) => cli,
-        Err(err) => {
-            return TurnExecutionResult::Failed(BotTurnFailure {
-                error: err,
-                provider: Some(provider.id().to_string()),
-                model,
-                tokens_used: 0,
-            });
-        }
-    };
-
-    let account_env = match resolve_room_account_env(runtime, provider, account_id.as_deref()).await
-    {
-        Ok(env) => env,
         Err(err) => {
             return TurnExecutionResult::Failed(BotTurnFailure {
                 error: err,
@@ -2008,6 +2014,7 @@ async fn execute_single_room_bot_cli(
                     readonly_mcp_budget: &readonly_mcp_budget,
                     attachments,
                     extra_readable_dirs: &extra_readable_dirs,
+                    initiator,
                 },
                 cancel_rx,
             )
@@ -2070,6 +2077,7 @@ async fn execute_single_room_bot_cli(
                 readonly_mcp_budget: &readonly_mcp_budget,
                 attachments,
                 extra_readable_dirs: &extra_readable_dirs,
+                initiator,
             },
             cancel_rx,
         )
@@ -2157,6 +2165,7 @@ async fn execute_single_room_bot_cli(
                 readonly_mcp_budget: &readonly_mcp_budget,
                 attachments,
                 extra_readable_dirs: &extra_readable_dirs,
+                initiator,
             },
             cancel_rx,
         )
@@ -2438,6 +2447,7 @@ struct RoomDeepDrillEntryParams<'a> {
     raw_prompt: &'a str,
     effective_max_hops: usize,
     estop_epoch: i64,
+    initiator: TurnInitiatorKind,
 }
 
 enum DeepDrillEntryOutcome {
@@ -2460,6 +2470,7 @@ async fn run_room_deep_drill_entry_pass1(
     let raw_prompt = params.raw_prompt;
     let effective_max_hops = params.effective_max_hops;
     let estop_epoch = params.estop_epoch;
+    let initiator = params.initiator;
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
     let bot_id_for_db = bot_id.clone();
     let Ok((raw_provider, raw_model, account_id, instructions)) = run_db(&runtime.db, move |db| {
@@ -2488,6 +2499,14 @@ async fn run_room_deep_drill_entry_pass1(
         account_id.as_deref(),
         raw_model,
     );
+    let Ok(account_env) =
+        resolve_room_account_env(runtime, provider, account_id.as_deref(), initiator).await
+    else {
+        return DeepDrillEntryOutcome::Completed {
+            rewritten_prompt: None,
+            tokens_used: 0,
+        };
+    };
     let Ok(room_cwd) =
         crate::workspace_isolation::ensure_room_workspace_dir(&runtime.data_dir, &snapshot.room_id)
     else {
@@ -2497,13 +2516,6 @@ async fn run_room_deep_drill_entry_pass1(
         };
     };
     let Ok(cli) = ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, &room_cwd)
-    else {
-        return DeepDrillEntryOutcome::Completed {
-            rewritten_prompt: None,
-            tokens_used: 0,
-        };
-    };
-    let Ok(account_env) = resolve_room_account_env(runtime, provider, account_id.as_deref()).await
     else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
@@ -2557,6 +2569,7 @@ async fn run_room_deep_drill_entry_pass1(
             readonly_mcp_budget: &readonly_mcp_budget,
             attachments: &[],
             extra_readable_dirs: &extra_readable_dirs,
+            initiator,
         },
         cancel_rx,
     )
@@ -2779,6 +2792,7 @@ async fn execute_room_chain(
                 raw_prompt: &initial_task_prompt,
                 effective_max_hops,
                 estop_epoch,
+                initiator: req.initiator,
             },
             cancel_rx,
         )
@@ -3049,6 +3063,7 @@ async fn execute_room_chain(
                 estop_epoch,
                 suppress_bot_deep_drill,
                 attachments: &req.attachments,
+                initiator: req.initiator,
             },
             cancel_rx,
         )
@@ -4040,6 +4055,7 @@ mod tests {
             readonly_mcp_budget: &budget,
             attachments: &[],
             extra_readable_dirs: &[],
+            initiator: TurnInitiatorKind::Owner,
         };
         let before_ms = chrono::Utc::now().timestamp_millis();
         let (_cancel_tx, mut cancel_rx) = oneshot::channel();
@@ -4284,6 +4300,7 @@ mod tests {
             reply_target: RoomReplyTarget::Auto,
             deep_drill: false,
             attachments: Vec::new(),
+            initiator: TurnInitiatorKind::Owner,
         };
         assert_eq!(
             pick_initial_bot(&standup_snap, &members, &req).as_deref(),

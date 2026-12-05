@@ -904,18 +904,22 @@ pub(crate) fn select_active_account_for_provider(
     requested_account_id: Option<&str>,
 ) -> Option<Value> {
     let norm_provider = normalize_account_provider_kind(provider);
-    if let Some(req_id) = requested_account_id {
+    if let Some(req_id) = requested_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if SupportedProvider::from_id(norm_provider)
             .is_ok_and(|p| p.descriptor().setup.matches_legacy_account_alias(req_id))
         {
             return None;
         }
-        if let Some(exact) = accounts.iter().find(|a| {
-            a.get("id").and_then(Value::as_str) == Some(req_id)
-                && account_matches_enabled_provider(a, norm_provider)
-        }) {
-            return Some(exact.clone());
-        }
+        return accounts
+            .iter()
+            .find(|a| {
+                a.get("id").and_then(Value::as_str) == Some(req_id)
+                    && account_matches_enabled_provider(a, norm_provider)
+            })
+            .cloned();
     }
     accounts
         .iter()

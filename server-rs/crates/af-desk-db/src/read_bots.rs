@@ -668,6 +668,29 @@ impl DeskDb {
         self.with_conn(|conn| bot_requires_owner_only_chat_on_conn(conn, data_dir, bot_id))
     }
 
+    /// Returns whether `(provider, account_id)` resolves to a subscription-login account (fail-closed).
+    pub fn is_account_subscription_login(
+        &self,
+        provider: &str,
+        account_id: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let norm_provider =
+            normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
+        let aid = account_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("default:"));
+        let Some(aid) = aid else {
+            return Ok(true);
+        };
+        self.with_conn(|conn| {
+            Ok(!account_matches_verified_non_subscription_on_conn(
+                conn,
+                aid,
+                &norm_provider,
+            )?)
+        })
+    }
+
     pub fn get_bot_instructions_md(&self, bot_id: &str) -> Result<Option<String>, DbError> {
         self.with_conn(|conn| bot_flag_on_conn(conn, "bot_soul", bot_id))
     }
@@ -2404,7 +2427,8 @@ fn resolve_effective_routine_deep_drill(meta: &Value, bot_exec_mode: &str) -> bo
 }
 
 fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Value>, DbError> {
-    let bot_exec_mode = bot_execution_mode(bot_flag_on_conn(conn, "bot_exec_mode", bot_id)?.as_deref());
+    let bot_exec_mode =
+        bot_execution_mode(bot_flag_on_conn(conn, "bot_exec_mode", bot_id)?.as_deref());
     let mut stmt = conn.prepare(
         "SELECT c.watch_id, c.bot_id, c.routine_id, c.watermark_json, c.watch_disabled, \
          c.updated_at, COALESCE(s.state, CASE WHEN c.watch_disabled = 1 THEN 'paused' ELSE 'enabled' END) \
@@ -2467,8 +2491,7 @@ fn list_bot_routines_on_conn(conn: &Connection, bot_id: &str) -> Result<Vec<Valu
                     }
                 }
             }
-            let effective_deep_drill =
-                resolve_effective_routine_deep_drill(&meta, bot_exec_mode);
+            let effective_deep_drill = resolve_effective_routine_deep_drill(&meta, bot_exec_mode);
             obj.insert("deepDrill".to_string(), json!(effective_deep_drill));
             obj.insert("botExecutionMode".to_string(), json!(bot_exec_mode));
             Ok(Value::Object(obj))

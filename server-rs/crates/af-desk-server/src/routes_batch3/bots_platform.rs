@@ -54,6 +54,7 @@ use crate::routes_batch3::qa_summary_turn::{
 };
 use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::session_runner::{SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE, extract_turn_initiator};
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
 const DEEP_RESEARCH_SKILL_ID: &str = "deep-research";
@@ -720,6 +721,40 @@ fn is_owner_room_message(body: &Value) -> bool {
     !has_bot_sender && origin_is_owner && !handoff && auto_run
 }
 
+fn bot_turn_uses_subscription_on_db(
+    db: &af_desk_db::DeskDb,
+    bot_id: &str,
+    selection: Option<&af_desk_db::write_sessions::ChatTurnModel>,
+) -> Result<bool, af_desk_db::DbError> {
+    if let Some(sel) = selection {
+        if sel.subscription_only {
+            return Ok(true);
+        }
+        return db.is_account_subscription_login(&sel.provider, sel.account_id.as_deref());
+    }
+    let (provider, _, account_id) = crate::bot_chat_runner::resolve_bot_provider(db, bot_id)?;
+    db.is_account_subscription_login(&provider, account_id.as_deref())
+}
+
+fn room_has_subscription_member_on_db(
+    db: &af_desk_db::DeskDb,
+    members: &[String],
+) -> Result<bool, af_desk_db::DbError> {
+    for member_id in members {
+        let Ok(bot) = db.get_bot(member_id) else {
+            continue;
+        };
+        if bot["state"].as_str() != Some("active") {
+            continue;
+        }
+        let canonical = bot["botId"].as_str().unwrap_or(member_id);
+        if bot_turn_uses_subscription_on_db(db, canonical, None)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn has_non_empty_advance_content(body: &Value) -> bool {
     body.get("content")
         .or_else(|| body.get("brief"))
@@ -862,6 +897,34 @@ async fn handle_rooms_route(
                     .get("deepDrill")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let initiator = extract_turn_initiator(Some(ctx.actor), &body);
+                if auto_run && starter_prompt.is_some() && !initiator.is_owner() {
+                    let members: Vec<String> = body
+                        .get("members")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let uses_sub = run_db(ctx.db, move |db| {
+                        room_has_subscription_member_on_db(db, &members)
+                    })
+                    .await;
+                    match uses_sub {
+                        Ok(true) => {
+                            return Some(ctx.err(
+                                StatusCode::FORBIDDEN,
+                                SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE,
+                                "구독 로그인 프로바이더는 소유자가 시작한 요청에서만 실행할 수 있습니다.",
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    }
+                }
                 let res = run_db(ctx.db, move |db| db.create_or_upsert_p4_room(&body)).await;
                 Some(match res {
                     Ok(mut v) => {
@@ -888,6 +951,7 @@ async fn handle_rooms_route(
                                     reply_target: RoomReplyTarget::Auto,
                                     deep_drill: create_deep_drill,
                                     attachments: Vec::new(),
+                                    initiator,
                                 },
                             );
                         }
@@ -1085,6 +1149,33 @@ async fn handle_rooms_route(
                 };
                 obj.insert("content".to_string(), Value::String(combined));
             }
+            let initiator = extract_turn_initiator(Some(ctx.actor), &body);
+            let has_bot_sender = body
+                .get("senderBotId")
+                .or_else(|| body.get("botId"))
+                .or_else(|| body.get("authorBotId"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let is_handoff = body.get("handoff").and_then(Value::as_bool) == Some(true);
+            if !has_bot_sender && !is_handoff && !initiator.is_owner() {
+                let rid_sub_check = room_id.clone();
+                let uses_sub = run_db(ctx.db, move |db| {
+                    let snap = db.load_p4_room_execution_snapshot(&rid_sub_check)?;
+                    room_has_subscription_member_on_db(db, &snap.members)
+                })
+                .await;
+                match uses_sub {
+                    Ok(true) => {
+                        return Some(ctx.err(
+                            StatusCode::FORBIDDEN,
+                            SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE,
+                            "구독 로그인 프로바이더는 소유자가 시작한 요청에서만 실행할 수 있습니다.",
+                        ));
+                    }
+                    Ok(false) => {}
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                }
+            }
             let should_spawn = is_owner_room_message(&body);
             let is_stop_and_send = body.get("sendMode").and_then(Value::as_str).map(str::trim)
                 == Some("stop_and_send");
@@ -1131,6 +1222,7 @@ async fn handle_rooms_route(
                                 reply_target,
                                 deep_drill: room_deep_drill,
                                 attachments: saved_attachments,
+                                initiator,
                             },
                         );
                     } else if should_spawn && is_stop_and_send && !has_members {
@@ -1160,10 +1252,18 @@ async fn handle_rooms_route(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let initiator = extract_turn_initiator(Some(ctx.actor), &body);
             let rid_check = room_id.clone();
             let body_check = body.clone();
             let check = run_db(ctx.db, move |db| {
                 let snap = db.load_p4_room_execution_snapshot(&rid_check)?;
+                if !initiator.is_owner() && room_has_subscription_member_on_db(db, &snap.members)? {
+                    return Err(af_desk_db::DbError::Forbidden {
+                        code: SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE,
+                        message: "구독 로그인 프로바이더는 소유자가 시작한 요청에서만 실행할 수 있습니다."
+                            .to_string(),
+                    });
+                }
                 if let Some(expected) = body_check
                     .get("turnSeq")
                     .or_else(|| body_check.get("expectedTurnSeq"))
@@ -1225,6 +1325,7 @@ async fn handle_rooms_route(
                             reply_target: RoomReplyTarget::Auto,
                             deep_drill: false,
                             attachments: Vec::new(),
+                            initiator,
                         },
                     );
                     Some(json_response_opts(
@@ -3519,8 +3620,18 @@ async fn handle_bot_subroute(
                     ));
                 }
             }
+            let initiator = extract_turn_initiator(Some(ctx.actor), &body);
             let attachments_for_turn = saved_attachments.clone();
             let res = run_db(ctx.db, move |db| {
+                if !initiator.is_owner()
+                    && bot_turn_uses_subscription_on_db(db, &bot_id, selection.as_ref())?
+                {
+                    return Err(af_desk_db::DbError::Forbidden {
+                        code: SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE,
+                        message: "구독 로그인 프로바이더는 소유자가 시작한 요청에서만 실행할 수 있습니다."
+                            .to_string(),
+                    });
+                }
                 let (payload, mut turn) =
                     prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Direct)?;
                 if let Some(turn) = turn.as_mut() {
@@ -3528,6 +3639,7 @@ async fn handle_bot_subroute(
                     turn.effort_override = effort_override;
                     turn.attachment_context = attachment_context;
                     turn.attachments = attachments_for_turn;
+                    turn.initiator = initiator;
                 }
                 Ok((payload, turn))
             })

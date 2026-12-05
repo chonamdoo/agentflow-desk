@@ -2205,6 +2205,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
             prompt: text.into(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            initiator: None,
         });
     };
     sync_db_events_and_notify(&db, &realtime).await;

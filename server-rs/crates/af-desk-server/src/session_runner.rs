@@ -8,7 +8,7 @@ use af_desk_db::validation::truncate_utf8_chars;
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
-    SessionRecord, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
+    SessionRecord, TurnInitiatorKind, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
     normalize_autonomy_level, normalize_provider_id, read_settings_json,
     resolve_session_cwd_from_project,
 };
@@ -401,6 +401,143 @@ pub struct ParsedCliOutput {
     pub tool_events: Vec<Value>,
 }
 
+/// Error code returned when a non-owner initiator attempts to execute a subscription-login provider turn (`CONTRACTS.md` §26.7).
+pub const SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE: &str = "subscription_owner_only_required";
+
+pub(crate) fn subscription_owner_only_turn_error() -> CliTurnError {
+    CliTurnError::new(
+        SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE,
+        "구독 로그인 프로바이더는 소유자가 시작한 요청에서만 실행할 수 있습니다.",
+    )
+}
+
+pub(crate) fn is_owner_http_actor(actor: &str) -> bool {
+    let trimmed = actor.trim();
+    trimmed == "desktop_owner:local-human"
+        || trimmed == "mobile:standard"
+        || trimmed.starts_with("ssh_attach:")
+}
+
+fn is_local_desk_channel_surface(channel: &str) -> bool {
+    matches!(
+        channel.trim().to_ascii_lowercase().as_str(),
+        "" | "desktop" | "local" | "ui" | "cli" | "mobile"
+    )
+}
+
+pub(crate) fn extract_turn_initiator(actor: Option<&str>, body: &Value) -> TurnInitiatorKind {
+    if let Some(a) = actor
+        && !is_owner_http_actor(a)
+    {
+        return TurnInitiatorKind::NonOwner;
+    }
+
+    let explicit_kind = body
+        .get("initiatorKind")
+        .or_else(|| body.get("initiator_kind"))
+        .or_else(|| body.get("senderKind"))
+        .or_else(|| body.get("sender_kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(raw_kind) = explicit_kind {
+        let parsed = TurnInitiatorKind::parse_normalized(raw_kind);
+        if !parsed.is_owner() {
+            return parsed;
+        }
+    }
+
+    if let Some(started_by) = body.get("startedBy")
+        && !started_by.is_null()
+    {
+        let parsed = TurnInitiatorKind::from_session_started_by(started_by, None);
+        if !parsed.is_owner() {
+            return parsed;
+        }
+    }
+
+    if let Some(origin_class) = body
+        .get("originClass")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
+        match origin_class.to_ascii_lowercase().as_str() {
+            "guest" => return TurnInitiatorKind::ChannelNonOwner,
+            "external" | "webhook" => return TurnInitiatorKind::ExternalEvent,
+            "system" => return TurnInitiatorKind::NonOwner,
+            _ => {}
+        }
+    }
+
+    let sender_is_owner = body
+        .get("senderIsOwner")
+        .or_else(|| body.get("isOwner"))
+        .or_else(|| body.get("ownerSender"))
+        .and_then(Value::as_bool);
+    let tainted = body
+        .get("tainted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let owner_approved = body
+        .get("ownerApproved")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let has_connector_id = body
+        .get("connectorId")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_external_channel = body
+        .get("channel")
+        .and_then(Value::as_str)
+        .is_some_and(|ch| !is_local_desk_channel_surface(ch));
+    if has_connector_id || has_external_channel {
+        if sender_is_owner == Some(true) && !tainted {
+            return TurnInitiatorKind::Owner;
+        }
+        return TurnInitiatorKind::ChannelNonOwner;
+    }
+
+    if sender_is_owner == Some(false) {
+        return TurnInitiatorKind::ChannelNonOwner;
+    }
+
+    let has_external_event_payload = body
+        .get("externalEvent")
+        .or_else(|| body.get("webhookEvent"))
+        .is_some_and(|v| match v {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            _ => true,
+        });
+    if (has_external_event_payload || tainted) && !owner_approved {
+        return TurnInitiatorKind::ExternalEvent;
+    }
+
+    if let Some(raw_kind) = explicit_kind {
+        return TurnInitiatorKind::parse_normalized(raw_kind);
+    }
+
+    TurnInitiatorKind::Owner
+}
+
+pub(crate) fn combine_turn_initiators(
+    first: TurnInitiatorKind,
+    second: TurnInitiatorKind,
+) -> TurnInitiatorKind {
+    if !first.is_owner() {
+        return first;
+    }
+    if !second.is_owner() {
+        return second;
+    }
+    if first == TurnInitiatorKind::OwnerRoutine || second == TurnInitiatorKind::OwnerRoutine {
+        TurnInitiatorKind::OwnerRoutine
+    } else {
+        TurnInitiatorKind::Owner
+    }
+}
+
 /// Parameters required to execute a session turn asynchronously via a provider CLI.
 pub struct SpawnTurnParams {
     pub db: Arc<DeskDb>,
@@ -413,6 +550,7 @@ pub struct SpawnTurnParams {
     pub prompt: String,
     pub attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     pub is_queued_recovery: bool,
+    pub initiator: Option<TurnInitiatorKind>,
 }
 
 /// Probes an installed provider CLI binary in enriched `PATH` directories without reading `AFDESK_TEST_PROVIDER_BIN`.
@@ -2601,6 +2739,7 @@ async fn drain_next_queued_turn(
         prompt,
         attachments,
         is_queued_recovery: true,
+        initiator: None,
     });
 }
 
@@ -2778,6 +2917,7 @@ pub(crate) async fn resolve_session_account_isolation(
     provider: &str,
     account_id: Option<&str>,
     turn: Option<(&str, &str)>,
+    initiator: TurnInitiatorKind,
 ) -> Result<(BTreeMap<String, String>, Vec<String>, Option<String>), CliTurnError> {
     let official = SupportedProvider::from_id(provider)
         .map_err(|err| CliTurnError::new("unsupported_provider", err.to_string()))?;
@@ -2850,6 +2990,15 @@ pub(crate) async fn resolve_session_account_isolation(
     } else {
         select_active_account_for_provider(&accounts, &norm_provider, account_id)
     };
+    let is_subscription_account = matched.as_ref().is_none_or(|acc| {
+        !matches!(
+            acc.get("authMode").and_then(Value::as_str),
+            Some("api_key" | "local_none")
+        )
+    });
+    if is_subscription_account && !initiator.is_owner() {
+        return Err(subscription_owner_only_turn_error());
+    }
     let env = if desc.account_env.profile_dir == ProfileDirEnv::AgyHome {
         let home_dir = resolve_user_home_dir(data_dir);
         let env_agy_home = std::env::var("AGY_HOME").ok();
@@ -4601,6 +4750,10 @@ async fn run_session_bot_handoff(
     let handoff_attachments = turn.attachments.to_vec();
     let handoff_attachment_context =
         crate::chat_attachments::format_attachments_prompt_block(&handoff_attachments);
+    let handoff_initiator = TurnInitiatorKind::from_session_started_by(
+        &turn.session.started_by,
+        turn.session.automation_run_id.as_deref(),
+    );
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
@@ -4619,6 +4772,7 @@ async fn run_session_bot_handoff(
                 plan_mode,
                 context,
                 parent_invocation_id,
+                initiator: handoff_initiator,
             },
         )?;
         if let Some(turn) = &mut bot_turn {
@@ -4799,6 +4953,7 @@ pub(crate) struct UsagePersistenceTarget {
     pub(crate) codex_is_resumed: bool,
     pub(crate) prefix_sha256: Option<String>,
     pub(crate) started_at: Option<i64>,
+    pub(crate) initiator_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -4951,6 +5106,7 @@ pub(crate) async fn persist_usage_snapshot(
     let codex_is_resumed = target.codex_is_resumed;
     let prefix_sha256 = target.prefix_sha256;
     let started_at = target.started_at;
+    let initiator_kind = target.initiator_kind;
 
     let usage_mode = SupportedProvider::from_id(&provider)
         .map(|p| p.descriptor().capabilities.usage_mode)
@@ -5003,6 +5159,7 @@ pub(crate) async fn persist_usage_snapshot(
                 prefix_sha256: prefix_sha256.clone(),
                 peak_context_tokens: snapshot.peak_context_tokens(),
                 started_at,
+                initiator_kind: initiator_kind.clone(),
             });
             let codex_ctx = (matches!(usage_mode, UsageMode::CumulativeThread)
                 && !codex_thread_id.trim().is_empty())
@@ -5057,6 +5214,7 @@ struct SessionTurnUsageMeta<'a> {
     parsed_resume_token: Option<&'a str>,
     prefix_sha256: Option<&'a str>,
     started_at: Option<i64>,
+    initiator: TurnInitiatorKind,
 }
 
 async fn persist_session_turn_usage(
@@ -5090,6 +5248,7 @@ async fn persist_session_turn_usage(
         })
         .map(ToString::to_string);
     let prefix_sha256 = meta.prefix_sha256.map(ToString::to_string);
+    let initiator_kind = Some(meta.initiator.as_str().to_string());
     let target = match attr {
         Some(a) => UsagePersistenceTarget {
             session_id: session.id.clone(),
@@ -5106,6 +5265,7 @@ async fn persist_session_turn_usage(
             codex_is_resumed,
             prefix_sha256,
             started_at: meta.started_at,
+            initiator_kind,
         },
         None => UsagePersistenceTarget {
             session_id: session.id.clone(),
@@ -5125,6 +5285,7 @@ async fn persist_session_turn_usage(
             codex_is_resumed,
             prefix_sha256,
             started_at: meta.started_at,
+            initiator_kind,
         },
     };
     persist_usage_snapshot(db, target, Some(snapshot)).await;
@@ -5185,6 +5346,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             prompt,
             attachments,
             is_queued_recovery,
+            initiator,
         } = params;
         let slot_guard = ActiveTurnSlotGuard {
             state: Arc::clone(&state),
@@ -5276,29 +5438,14 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 return;
             }
         };
-        let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
-        {
-            Ok(cli) => cli,
-            Err(error) => {
-                let session_lock = state.session_lock(&session.id);
-                let _session_guard = session_lock.lock().await;
-                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        error.code,
-                        &error.message,
-                        None,
-                        None,
-                    )
-                    .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
-                }
-                return;
-            }
-        };
-
+        let session_initiator = TurnInitiatorKind::from_session_started_by(
+            &session.started_by,
+            session.automation_run_id.as_deref(),
+        );
+        let effective_initiator = combine_turn_initiators(
+            session_initiator,
+            initiator.unwrap_or(TurnInitiatorKind::Owner),
+        );
         let (account_env, account_env_remove, resolved_account_id) =
             match resolve_session_account_isolation(
                 &db,
@@ -5306,6 +5453,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 provider.id(),
                 session.account_id.as_deref(),
                 Some((&session.id, &turn_id)),
+                effective_initiator,
             )
             .await
             {
@@ -5330,6 +5478,28 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     return;
                 }
             };
+        let cli = match ProviderCli::resolve(&state, provider, &data_dir, Path::new(&preferred_cwd))
+        {
+            Ok(cli) => cli,
+            Err(error) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if !finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                    fail_turn_and_notify(
+                        &db,
+                        &realtime,
+                        &turn,
+                        error.code,
+                        &error.message,
+                        None,
+                        None,
+                    )
+                    .await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                }
+                return;
+            }
+        };
 
         let (resume_decision, prev_last_context_tokens) = match resolve_session_resume_decision(
             &db,
@@ -5902,6 +6072,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     parsed_resume_token: None,
                     prefix_sha256: prefix_sha256.as_deref(),
                     started_at: Some(turn_started_at_ms),
+                    initiator: effective_initiator,
                 },
                 last_usage.as_ref(),
             )
@@ -5934,6 +6105,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     parsed_resume_token: resume_tok,
                     prefix_sha256: prefix_sha256.as_deref(),
                     started_at: Some(turn_started_at_ms),
+                    initiator: effective_initiator,
                 },
                 fallback.as_ref(),
             )
@@ -5997,6 +6169,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         parsed_resume_token: output.parsed.resume_token.as_deref(),
                         prefix_sha256: prefix_sha256.as_deref(),
                         started_at: Some(turn_started_at_ms),
+                        initiator: effective_initiator,
                     },
                     output.usage.as_ref(),
                 )
@@ -6127,6 +6300,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                         parsed_resume_token: None,
                         prefix_sha256: prefix_sha256.as_deref(),
                         started_at: Some(turn_started_at_ms),
+                        initiator: effective_initiator,
                     },
                     fallback.as_ref(),
                 )
@@ -7737,6 +7911,7 @@ done
             codex_is_resumed: false,
             prefix_sha256: None,
             started_at: None,
+            initiator_kind: None,
         };
 
         super::persist_usage_snapshot(
@@ -7884,6 +8059,7 @@ done
             codex_is_resumed: false,
             prefix_sha256: None,
             started_at: None,
+            initiator_kind: None,
         };
 
         for (turn_id, is_resumed, cost) in [
@@ -7966,6 +8142,7 @@ done
             codex_is_resumed: false,
             prefix_sha256: None,
             started_at: None,
+            initiator_kind: None,
         };
 
         for (turn_id, is_resumed, cost) in [
@@ -8265,6 +8442,7 @@ done
                 codex_is_resumed: false,
                 prefix_sha256: Some(prefix_hash.clone()),
                 started_at: Some(1_796_292_500_000),
+                initiator_kind: None,
             },
             Some(&snap),
         )
@@ -8826,6 +9004,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "gemini",
             Some("acc-gemini-iso"),
             None,
+            af_desk_db::TurnInitiatorKind::Owner,
         )
         .await
         .expect_err("legacy gemini must fail fast in normal session isolation");
@@ -8837,6 +9016,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "claude",
             Some("acc-claude-iso"),
             None,
+            af_desk_db::TurnInitiatorKind::Owner,
         )
         .await
         .expect("claude iso");
@@ -8856,6 +9036,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "codex",
             Some("acc-codex-iso"),
             None,
+            af_desk_db::TurnInitiatorKind::Owner,
         )
         .await
         .expect("codex iso");
@@ -8875,6 +9056,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "claude",
             Some("acc-missing-id"),
             None,
+            af_desk_db::TurnInitiatorKind::Owner,
         )
         .await
         .expect_err("explicit missing account must fail closed");
@@ -8896,6 +9078,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             "claude",
             Some("acc-claude-disabled"),
             None,
+            af_desk_db::TurnInitiatorKind::Owner,
         )
         .await
         .expect_err("explicit disabled account must fail closed");
@@ -9166,6 +9349,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "hello".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            initiator: None,
         });
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -9340,6 +9524,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "run nightly".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            initiator: None,
         });
 
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -9434,6 +9619,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "hang forever".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            initiator: None,
         });
 
         let wait_started = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -10804,6 +10990,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 prompt: text.to_string(),
                 attachments: Vec::new(),
                 is_queued_recovery: false,
+                initiator: None,
             });
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             while !wait_completed(&db, &sess.id, idx) {
@@ -10858,6 +11045,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             prompt: "turn 3".to_string(),
             attachments: Vec::new(),
             is_queued_recovery: false,
+            initiator: None,
         });
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while !wait_completed(&db, &sess.id, 3) {

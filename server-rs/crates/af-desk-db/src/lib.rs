@@ -89,4 +89,6 @@ pub use write::CreateQaRequestOutcome;
 pub use write_sessions::{
     is_placeholder_session_cwd, is_resume_poisoning_failure_code, resolve_session_cwd_from_project,
 };
-pub use write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution};
+pub use write_usage::{
+    RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution, TurnInitiatorKind,
+};

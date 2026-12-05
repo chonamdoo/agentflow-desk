@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use af_desk_db::write_sessions::normalize_session_provider_id;
 use af_desk_db::{
-    DbError, DeskDb, SessionRecord, is_provider_disabled, read_disabled_providers,
-    resolve_session_body_with_enabled_provider,
+    DbError, DeskDb, SessionRecord, TurnInitiatorKind, is_provider_disabled,
+    read_disabled_providers, resolve_session_body_with_enabled_provider,
 };
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -25,9 +25,38 @@ use crate::features::af_cli::attach_inbox::{
     AF_INBOX_READ_ONLY_CODE, af_inbox_read_only_message, is_af_inbox_id, split_af_inbox_ids,
 };
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
+use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::session_runner::{SpawnTurnParams, cancel_active_turn, spawn_session_turn};
+use crate::session_runner::{
+    SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE, SpawnTurnParams, cancel_active_turn,
+    combine_turn_initiators, extract_turn_initiator, spawn_session_turn,
+};
+
+fn session_turn_uses_subscription_on_db(
+    db: &DeskDb,
+    provider: &str,
+    account_id: Option<&str>,
+    subscription_only: bool,
+) -> Result<bool, DbError> {
+    if subscription_only {
+        return Ok(true);
+    }
+    let accounts = db.list_provider_accounts()?;
+    let explicit_id = account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("default:"));
+    let matched = match explicit_id {
+        Some(req_id) => select_active_account_for_provider(&accounts, provider, Some(req_id)),
+        None => select_active_account_for_provider(&accounts, provider, None),
+    };
+    Ok(matched.is_none_or(|acc| {
+        !matches!(
+            acc.get("authMode").and_then(Value::as_str),
+            Some("api_key" | "local_none")
+        )
+    }))
+}
 
 fn extract_prompt_text(body: &Value) -> Option<String> {
     if let Some(text) = body
@@ -174,10 +203,42 @@ async fn dispatch_session_turn_action_locked(
     if is_control {
         cancel_active_turn(ctx.state, &sid);
     }
+    let req_initiator = extract_turn_initiator(Some(ctx.actor), &body);
     let act = action.clone();
     let sid_c = sid.clone();
     let data_dir_for_db = ctx.data_dir.to_path_buf();
     let (val, spawn_info) = run_db(ctx.db, move |db| {
+        if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
+            let existing = db.get_session(&sid_c)?;
+            let session_initiator = TurnInitiatorKind::from_session_started_by(
+                &existing.started_by,
+                existing.automation_run_id.as_deref(),
+            );
+            let effective_initiator = combine_turn_initiators(session_initiator, req_initiator);
+            if !effective_initiator.is_owner() {
+                let target_provider = selection
+                    .as_ref()
+                    .map(|s| s.provider.as_str())
+                    .unwrap_or(existing.provider.as_str());
+                let target_account = selection
+                    .as_ref()
+                    .and_then(|s| s.account_id.as_deref())
+                    .or(existing.account_id.as_deref());
+                let sub_only = selection.as_ref().is_some_and(|s| s.subscription_only);
+                if session_turn_uses_subscription_on_db(
+                    db,
+                    target_provider,
+                    target_account,
+                    sub_only,
+                )? {
+                    return Err(DbError::Forbidden {
+                        code: SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE,
+                        message: "구독 로그인 프로바이더는 소유자가 시작한 요청에서만 실행할 수 있습니다."
+                            .to_string(),
+                    });
+                }
+            }
+        }
         let val = db.append_session_turn_with_model(
             &sid_c,
             &act,
@@ -216,9 +277,21 @@ async fn dispatch_session_turn_action_locked(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            let session_initiator = TurnInitiatorKind::from_session_started_by(
+                &session.started_by,
+                session.automation_run_id.as_deref(),
+            );
+            let effective_initiator = combine_turn_initiators(session_initiator, req_initiator);
             Ok((
                 val,
-                Some((session, thread_id, turn_id, prompt, attachments)),
+                Some((
+                    session,
+                    thread_id,
+                    turn_id,
+                    prompt,
+                    attachments,
+                    effective_initiator,
+                )),
             ))
         } else {
             Ok((val, None))
@@ -261,7 +334,7 @@ async fn dispatch_session_turn_action_locked(
         }
         sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     }
-    if let Some((session, thread_id, turn_id, prompt, attachments)) = spawn_info {
+    if let Some((session, thread_id, turn_id, prompt, attachments, initiator)) = spawn_info {
         spawn_session_turn(SpawnTurnParams {
             db: Arc::clone(ctx.db),
             state: Arc::clone(ctx.state),
@@ -273,6 +346,7 @@ async fn dispatch_session_turn_action_locked(
             prompt,
             attachments,
             is_queued_recovery: false,
+            initiator: Some(initiator),
         });
     }
     Ok(val)
@@ -371,18 +445,61 @@ pub async fn handle(
                 input_obj.insert("effort".to_string(), Value::String(norm));
             }
         }
-        let created_res = run_db(ctx.db, move |db| db.create_session(&resolved)).await;
-        let (mut session, mut seq) = match created_res {
-            Ok(pair) => pair,
-            Err(err) => return Some(db_error_response(err, &b1)),
-        };
         let has_initial_attachments = body
             .get("input")
             .and_then(|v| v.get("attachments"))
             .or_else(|| body.get("attachments"))
             .and_then(Value::as_array)
             .is_some_and(|arr| !arr.is_empty());
-        if extract_prompt_text(&body).is_some() || has_initial_attachments {
+        let will_start_initial_turn =
+            extract_prompt_text(&body).is_some() || has_initial_attachments;
+        let create_initiator = combine_turn_initiators(
+            TurnInitiatorKind::from_session_started_by(
+                resolved.get("startedBy").unwrap_or(&Value::Null),
+                resolved
+                    .get("automationRunId")
+                    .or_else(|| resolved.get("automation_run_id"))
+                    .and_then(Value::as_str),
+            ),
+            extract_turn_initiator(Some(ctx.actor), &body),
+        );
+        if will_start_initial_turn && !create_initiator.is_owner() {
+            let target_provider = resolved
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("codex")
+                .to_string();
+            let target_account = resolved
+                .get("accountId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let uses_sub = run_db(ctx.db, move |db| {
+                session_turn_uses_subscription_on_db(
+                    db,
+                    &target_provider,
+                    target_account.as_deref(),
+                    false,
+                )
+            })
+            .await;
+            match uses_sub {
+                Ok(true) => {
+                    return Some(ctx.err(
+                        StatusCode::FORBIDDEN,
+                        SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE,
+                        "구독 로그인 프로바이더는 소유자가 시작한 요청에서만 실행할 수 있습니다.",
+                    ));
+                }
+                Ok(false) => {}
+                Err(err) => return Some(db_error_response(err, &b1)),
+            }
+        }
+        let created_res = run_db(ctx.db, move |db| db.create_session(&resolved)).await;
+        let (mut session, mut seq) = match created_res {
+            Ok(pair) => pair,
+            Err(err) => return Some(db_error_response(err, &b1)),
+        };
+        if will_start_initial_turn {
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let sid_att = session.id.clone();
             let raw_body = body;
@@ -463,6 +580,7 @@ pub async fn handle(
                             prompt,
                             attachments,
                             is_queued_recovery: false,
+                            initiator: Some(create_initiator),
                         });
                     }
                 }
@@ -689,6 +807,7 @@ pub async fn handle(
                                 prompt,
                                 attachments,
                                 is_queued_recovery: true,
+                                initiator: None,
                             });
                         }
                         json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)

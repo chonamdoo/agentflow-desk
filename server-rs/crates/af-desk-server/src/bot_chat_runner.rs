@@ -12,7 +12,7 @@ use af_desk_db::read_bots::{
 };
 use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{
-    BotMessagePhase, BotResumeRotation, DbError, DeskDb, RateLimitWindowRecord,
+    BotMessagePhase, BotResumeRotation, DbError, DeskDb, RateLimitWindowRecord, TurnInitiatorKind,
     is_provider_disabled, normalize_provider_id, read_disabled_providers, resolve_enabled_provider,
     truncate_preview_ellipsis,
 };
@@ -47,8 +47,9 @@ use crate::session_runner::{
     FileEvidenceSink, InvocationTrace, ParsedCliOutput, ProviderCliOutput, ToolProfile,
     TurnPermissionPolicy, UsagePersistenceTarget, UsageSnapshotSink, classify_cli_turn_error,
     compute_static_prefix_sha256, emit_turn_progress, extract_claude_or_agy_tool_events,
-    format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
-    persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
+    extract_turn_initiator, format_conversation_handoff, format_utc_date_instruction,
+    merge_activity_events, persist_usage_snapshot, push_activity_event,
+    resolve_agy_env_for_session, subscription_owner_only_turn_error,
 };
 use crate::turn_files::FileEvidence;
 
@@ -907,6 +908,7 @@ pub enum BotChatOrigin {
         plan_mode: bool,
         context: Option<String>,
         parent_invocation_id: String,
+        initiator: TurnInitiatorKind,
     },
 }
 
@@ -936,6 +938,7 @@ struct BotTurnModelOverride {
     attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     extra_readable_dirs: Vec<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
+    initiator: TurnInitiatorKind,
 }
 
 impl Default for BotTurnModelOverride {
@@ -949,6 +952,7 @@ impl Default for BotTurnModelOverride {
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
             file_sink: None,
+            initiator: TurnInitiatorKind::Owner,
         }
     }
 }
@@ -960,6 +964,7 @@ pub struct BotChatTurn {
     pub(crate) attachment_context: Option<String>,
     pub(crate) attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     pub(crate) file_sink: FileEvidenceSink,
+    pub(crate) initiator: TurnInitiatorKind,
     direct_cwd: Option<PathBuf>,
     bot: Value,
     conversation_id: String,
@@ -1014,6 +1019,7 @@ impl BotChatTurn {
             attachment_context: self.attachment_context.clone(),
             attachments: self.attachments.clone(),
             file_sink: Arc::clone(&self.file_sink),
+            initiator: self.initiator,
             direct_cwd: self.direct_cwd.clone(),
             bot: self.bot.clone(),
             conversation_id: self.conversation_id.clone(),
@@ -1107,6 +1113,11 @@ pub fn prepare_bot_chat_turn_with_registry(
     } else {
         None
     };
+    let initiator = match &origin {
+        BotChatOrigin::Direct => extract_turn_initiator(None, body),
+        BotChatOrigin::Routine => TurnInitiatorKind::OwnerRoutine,
+        BotChatOrigin::Session { initiator, .. } => *initiator,
+    };
     let turn = BotChatTurn {
         model_selection: None,
         subscription_only: true,
@@ -1114,6 +1125,7 @@ pub fn prepare_bot_chat_turn_with_registry(
         attachment_context: None,
         attachments: Vec::new(),
         file_sink: FileEvidenceSink::default(),
+        initiator,
         direct_cwd,
         bot,
         conversation_id: result["conversationId"]
@@ -1659,10 +1671,11 @@ struct BotUsageAttribution {
     turn_id_override: Option<String>,
     role: String,
     source: String,
+    initiator: TurnInitiatorKind,
 }
 
 impl BotUsageAttribution {
-    fn from_origin(bot_id: &str, origin: &BotChatOrigin) -> Self {
+    fn from_origin(bot_id: &str, origin: &BotChatOrigin, initiator: TurnInitiatorKind) -> Self {
         match origin {
             BotChatOrigin::Direct | BotChatOrigin::Routine => Self {
                 session_id: format!("bot:{bot_id}"),
@@ -1671,6 +1684,7 @@ impl BotUsageAttribution {
                 turn_id_override: None,
                 role: "bot".to_string(),
                 source: "bot".to_string(),
+                initiator,
             },
             BotChatOrigin::Session {
                 session_id,
@@ -1685,11 +1699,16 @@ impl BotUsageAttribution {
                 turn_id_override: Some(turn_id.clone()),
                 role: format!("bot:{bot_id}"),
                 source: "bot".to_string(),
+                initiator,
             },
         }
     }
 
-    fn subagent_for_origin(bot_id: &str, origin: &BotChatOrigin) -> Self {
+    fn subagent_for_origin(
+        bot_id: &str,
+        origin: &BotChatOrigin,
+        initiator: TurnInitiatorKind,
+    ) -> Self {
         match origin {
             BotChatOrigin::Direct | BotChatOrigin::Routine => Self {
                 session_id: format!("bot:{bot_id}"),
@@ -1698,6 +1717,7 @@ impl BotUsageAttribution {
                 turn_id_override: None,
                 role: format!("bot:{bot_id}:subagent"),
                 source: "bot".to_string(),
+                initiator,
             },
             BotChatOrigin::Session {
                 session_id,
@@ -1710,6 +1730,7 @@ impl BotUsageAttribution {
                 turn_id_override: None,
                 role: format!("bot:{bot_id}:subagent"),
                 source: "bot".to_string(),
+                initiator,
             },
         }
     }
@@ -2032,11 +2053,15 @@ pub(crate) async fn resolve_account_runtime_env(
     account_id: Option<&str>,
     profile_dir: Option<&str>,
     subscription_only: bool,
+    initiator: TurnInitiatorKind,
 ) -> Result<ProviderAccountRuntimeEnv, CliTurnError> {
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
     let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
     let mut env_remove = Vec::new();
     let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        if !initiator.is_owner() {
+            return Err(subscription_owner_only_turn_error());
+        }
         if subscription_only {
             env_remove = provider_subscription_env_removals(&norm_provider, false);
         }
@@ -2073,6 +2098,11 @@ pub(crate) async fn resolve_account_runtime_env(
             format!("선택한 계정({aid})의 프로바이더가 '{norm_provider}'와 일치하지 않습니다."),
         ));
     }
+    let auth_mode = acc.get("authMode").and_then(Value::as_str);
+    let is_subscription_account = !matches!(auth_mode, Some("api_key" | "local_none"));
+    if is_subscription_account && !initiator.is_owner() {
+        return Err(subscription_owner_only_turn_error());
+    }
     let is_isolated_dir =
         acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
     if is_isolated_dir {
@@ -2099,7 +2129,6 @@ pub(crate) async fn resolve_account_runtime_env(
             env.entry(k).or_insert(v);
         }
     }
-    let auth_mode = acc.get("authMode").and_then(Value::as_str);
     if subscription_only && auth_mode != Some("subscription_cli") {
         return Err(CliTurnError::new(
             "account_unavailable",
@@ -2151,6 +2180,7 @@ struct BotCliSpec<'a> {
     attachments: Vec<crate::chat_attachments::SavedChatAttachment>,
     extra_readable_dirs: Vec<PathBuf>,
     file_sink: Option<FileEvidenceSink>,
+    initiator: TurnInitiatorKind,
 }
 
 impl BotCliTurn {
@@ -2158,6 +2188,16 @@ impl BotCliTurn {
         runtime: &BotChatRuntime,
         spec: BotCliSpec<'_>,
     ) -> Result<Self, CliTurnError> {
+        let runtime_env = resolve_account_runtime_env(
+            &runtime.db,
+            &runtime.data_dir,
+            &spec.provider,
+            spec.account_id.as_deref(),
+            spec.profile_dir.as_deref(),
+            spec.subscription_only,
+            spec.initiator,
+        )
+        .await?;
         let cli = match SupportedProvider::from_id(&spec.provider) {
             Ok(provider) => {
                 ProviderCli::resolve(&runtime.state, provider, &runtime.data_dir, spec.cwd)?
@@ -2175,15 +2215,6 @@ impl BotCliTurn {
                 )?
             }
         };
-        let runtime_env = resolve_account_runtime_env(
-            &runtime.db,
-            &runtime.data_dir,
-            &spec.provider,
-            spec.account_id.as_deref(),
-            spec.profile_dir.as_deref(),
-            spec.subscription_only,
-        )
-        .await?;
         let agy_env = if SupportedProvider::from_id(&spec.provider)
             .is_ok_and(|p| p.descriptor().account_env.profile_dir == ProfileDirEnv::AgyHome)
         {
@@ -2250,6 +2281,7 @@ impl BotCliTurn {
         let attachments = model_override.attachments;
         let extra_readable_dirs = model_override.extra_readable_dirs;
         let file_sink = model_override.file_sink;
+        let initiator = model_override.initiator;
         let has_explicit_selection = selection.is_some();
         let explicit_subscription = has_explicit_selection && model_override.subscription_only;
         let (provider, raw_model, account_id, effort, instructions, skill_events) =
@@ -2292,7 +2324,7 @@ impl BotCliTurn {
                 raw_model,
             )
         };
-        let usage_attribution = BotUsageAttribution::from_origin(&bot_id, origin);
+        let usage_attribution = BotUsageAttribution::from_origin(&bot_id, origin, initiator);
         Self::resolve_with_spec(
             runtime,
             BotCliSpec {
@@ -2315,6 +2347,7 @@ impl BotCliTurn {
                 attachments,
                 extra_readable_dirs,
                 file_sink,
+                initiator,
             },
         )
         .await
@@ -2360,6 +2393,7 @@ impl BotCliTurn {
                 attachments: turn.attachments.clone(),
                 extra_readable_dirs,
                 file_sink: Some(Arc::clone(&turn.file_sink)),
+                initiator: turn.initiator,
             },
         )
         .await
@@ -2386,6 +2420,7 @@ impl BotCliTurn {
                 attachments: turn.attachments.clone(),
                 extra_readable_dirs,
                 file_sink: Some(Arc::clone(&turn.file_sink)),
+                initiator: turn.initiator,
             },
         )
         .await
@@ -2416,6 +2451,7 @@ impl BotCliTurn {
             codex_is_resumed: false,
             prefix_sha256,
             started_at,
+            initiator_kind: Some(self.usage_attribution.initiator.as_str().to_string()),
         }
     }
 
@@ -3117,6 +3153,7 @@ async fn run_delegated_bot_turn(
             readonly_mcp_budget: host_turn.readonly_mcp_budget.clone(),
             attachments: host_turn.attachments.clone(),
             extra_readable_dirs,
+            initiator: host_turn.initiator,
             ..BotTurnModelOverride::default()
         },
     )
@@ -3502,6 +3539,7 @@ fn resolve_explicit_subagent_slots(
     specs: &[BotSubagentSpec],
     accounts: &[Value],
     eligible_accounts: &[EligibleAccount],
+    default_account_by_provider: &BTreeMap<String, String>,
     disabled: &[String],
     windows: &[RateLimitWindowRecord],
     now_ms: i64,
@@ -3541,7 +3579,13 @@ fn resolve_explicit_subagent_slots(
                     })
             });
             if any_account_for_harness {
-                let Some(eligible) = eligible_accounts.iter().find(|a| a.harness == harness) else {
+                let Some(default_aid) = default_account_by_provider.get(&harness) else {
+                    continue;
+                };
+                let Some(eligible) = eligible_accounts
+                    .iter()
+                    .find(|a| a.id == *default_aid && a.harness == harness)
+                else {
                     continue;
                 };
                 account_id = Some(eligible.id.clone());
@@ -3698,6 +3742,7 @@ fn resolve_subagent_pool_on_db(
         &config.sub_agents,
         &accounts,
         &eligible_accounts,
+        &default_account_by_provider,
         &disabled,
         &windows,
         now_ms,
@@ -4252,6 +4297,7 @@ async fn resolve_cli_for_slot(
             attachments: turn.attachments.clone(),
             extra_readable_dirs,
             file_sink: Some(Arc::clone(&turn.file_sink)),
+            initiator: turn.initiator,
         },
     )
     .await
@@ -4480,12 +4526,14 @@ async fn run_pass_with_failover_and_evidence(
     let effective_failed_account =
         pool.effective_account_id(&primary_cli.provider, primary_cli.account_id.as_deref());
     for candidate in &pool.failover_candidates {
-        if is_same_subscription(
-            candidate,
-            &primary_cli.provider,
-            primary_cli.account_id.as_deref(),
-            effective_failed_account,
-        ) {
+        if candidate.harness == primary_cli.provider
+            || is_same_subscription(
+                candidate,
+                &primary_cli.provider,
+                primary_cli.account_id.as_deref(),
+                effective_failed_account,
+            )
+        {
             continue;
         }
         let Ok(backup_cli) = resolve_cli_for_slot(
@@ -4591,7 +4639,8 @@ async fn run_single_subagent_task(
     }
     check_bot_active(runtime, turn).await?;
     let sub_trace = InvocationTrace::child(turn.trace.invocation_id.clone());
-    let sub_attr = BotUsageAttribution::subagent_for_origin(turn.bot_id(), &turn.origin);
+    let sub_attr =
+        BotUsageAttribution::subagent_for_origin(turn.bot_id(), &turn.origin, turn.initiator);
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let role_name = task_call
         .slot
@@ -4693,12 +4742,14 @@ async fn run_single_subagent_task(
                 let effective_failed_account =
                     pool.effective_account_id(&used_provider, used_account.as_deref());
                 for candidate in &pool.failover_candidates {
-                    if is_same_subscription(
-                        candidate,
-                        &used_provider,
-                        used_account.as_deref(),
-                        effective_failed_account,
-                    ) {
+                    if candidate.harness == used_provider
+                        || is_same_subscription(
+                            candidate,
+                            &used_provider,
+                            used_account.as_deref(),
+                            effective_failed_account,
+                        )
+                    {
                         continue;
                     }
                     let Ok(mut backup_cli) = resolve_cli_for_slot(
@@ -5126,12 +5177,14 @@ async fn run_bot_passes(
             .as_deref()
             .or(cli.account_id.as_deref());
         for candidate in &pool.failover_candidates {
-            if is_same_subscription(
-                candidate,
-                &cli.provider,
-                cli.account_id.as_deref(),
-                effective_primary,
-            ) {
+            if candidate.harness == cli.provider
+                || is_same_subscription(
+                    candidate,
+                    &cli.provider,
+                    cli.account_id.as_deref(),
+                    effective_primary,
+                )
+            {
                 continue;
             }
             let Ok(backup_cli) = resolve_cli_for_slot(
@@ -6727,6 +6780,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             readonly_mcp_budget: crate::readonly_brief_mcp::TurnReadOnlyCallBudget::default_budget(
             ),
             file_sink: FileEvidenceSink::default(),
+            initiator: TurnInitiatorKind::Owner,
         };
         let target = find_direct_delegation_target(&turn, &bots).expect("no estop error");
         assert!(target.is_none());
@@ -7375,10 +7429,17 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         )
         .expect("write secrets");
 
-        let claude_env =
-            resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-key"), None, false)
-                .await
-                .expect("claude env");
+        let claude_env = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "claude",
+            Some("acc-claude-key"),
+            None,
+            false,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect("claude env");
         assert_eq!(
             claude_env.env.get("ANTHROPIC_API_KEY").map(String::as_str),
             Some("sk-ant-test-1")
@@ -7389,16 +7450,30 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .contains(&"ANTHROPIC_BASE_URL".to_string())
         );
 
-        let subscription_error =
-            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-key"), None, true)
-                .await
-                .expect_err("subscription selection cannot run with API credentials");
+        let subscription_error = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "codex",
+            Some("acc-codex-key"),
+            None,
+            true,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect_err("subscription selection cannot run with API credentials");
         assert_eq!(subscription_error.code, "account_unavailable");
 
-        let codex_env =
-            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-key"), None, false)
-                .await
-                .expect("codex env");
+        let codex_env = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "codex",
+            Some("acc-codex-key"),
+            None,
+            false,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect("codex env");
         assert_eq!(
             codex_env.env.get("OPENAI_API_KEY").map(String::as_str),
             Some("sk-openai-test-1")
@@ -7423,10 +7498,17 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "endpointUrl": "https://proxy.example.test/v1"
         }))
         .expect("codex ep");
-        let codex_ep_env =
-            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-ep"), None, false)
-                .await
-                .expect("codex ep env");
+        let codex_ep_env = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "codex",
+            Some("acc-codex-ep"),
+            None,
+            false,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect("codex ep env");
         assert_eq!(
             codex_ep_env.env.get("OPENAI_BASE_URL").map(String::as_str),
             Some("https://proxy.example.test/v1")
@@ -7442,10 +7524,17 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 .contains(&"OPENAI_API_BASE".to_string())
         );
 
-        let cursor_env =
-            resolve_account_runtime_env(&db, &dir, "cursor", Some("acc-cursor-key"), None, false)
-                .await
-                .expect("cursor env");
+        let cursor_env = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "cursor",
+            Some("acc-cursor-key"),
+            None,
+            false,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect("cursor env");
         assert_eq!(
             cursor_env.env.get("CURSOR_API_KEY").map(String::as_str),
             Some("cur-test-1")
@@ -7460,10 +7549,17 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "profileDir": "profiles/cursor-iso-1"
         }))
         .expect("cursor iso");
-        let cursor_iso_env =
-            resolve_account_runtime_env(&db, &dir, "cursor", Some("acc-cursor-iso"), None, false)
-                .await
-                .expect("cursor iso env");
+        let cursor_iso_env = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "cursor",
+            Some("acc-cursor-iso"),
+            None,
+            false,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect("cursor iso env");
         let expected_cursor_home = dir.join("profiles/cursor-iso-1");
         assert_eq!(
             cursor_iso_env
@@ -7485,10 +7581,17 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             )
         );
 
-        let retired_gemini_key_err =
-            resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-key"), None, false)
-                .await
-                .expect_err("retired gemini api_key binding must fail closed");
+        let retired_gemini_key_err = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "gemini",
+            Some("acc-gemini-key"),
+            None,
+            false,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect_err("retired gemini api_key binding must fail closed");
         assert_eq!(retired_gemini_key_err.code, "account_binding_unsupported");
 
         db.create_provider_account(&json!({
@@ -7500,10 +7603,17 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "profileDir": "profiles/gemini-iso-1"
         }))
         .expect("gemini iso");
-        let retired_gemini_iso_err =
-            resolve_account_runtime_env(&db, &dir, "gemini", Some("acc-gemini-iso"), None, false)
-                .await
-                .expect_err("retired gemini isolated_dir binding must fail closed");
+        let retired_gemini_iso_err = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "gemini",
+            Some("acc-gemini-iso"),
+            None,
+            false,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect_err("retired gemini isolated_dir binding must fail closed");
         assert_eq!(retired_gemini_iso_err.code, "account_binding_unsupported");
 
         db.create_provider_account(&json!({
@@ -7515,10 +7625,17 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "profileDir": "profiles/claude-iso-1"
         }))
         .expect("claude iso");
-        let claude_iso_env =
-            resolve_account_runtime_env(&db, &dir, "claude", Some("acc-claude-iso"), None, false)
-                .await
-                .expect("claude iso env");
+        let claude_iso_env = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "claude",
+            Some("acc-claude-iso"),
+            None,
+            false,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect("claude iso env");
         assert!(
             claude_iso_env
                 .env_remove
@@ -7549,10 +7666,17 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "profileDir": "profiles/codex-iso-1"
         }))
         .expect("codex iso");
-        let codex_iso_env =
-            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-codex-iso"), None, false)
-                .await
-                .expect("codex iso env");
+        let codex_iso_env = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "codex",
+            Some("acc-codex-iso"),
+            None,
+            false,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect("codex iso env");
         assert!(
             codex_iso_env
                 .env_remove
@@ -7590,6 +7714,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             Some("acc-unknown-iso"),
             None,
             false,
+            TurnInitiatorKind::Owner,
         )
         .await
         .expect_err("unknown isolated provider must fail closed");
@@ -7611,22 +7736,37 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             Some("acc-cursor-empty-dir"),
             None,
             false,
+            TurnInitiatorKind::Owner,
         )
         .await
         .expect_err("empty profileDir on isolated_dir must fail closed");
         assert_eq!(empty_dir_err.code, "account_binding_unsupported");
 
-        let missing_err =
-            resolve_account_runtime_env(&db, &dir, "codex", Some("acc-missing-key"), None, false)
-                .await
-                .expect_err("missing vault key must fail closed");
+        let missing_err = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "codex",
+            Some("acc-missing-key"),
+            None,
+            false,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect_err("missing vault key must fail closed");
         assert_eq!(missing_err.code, "auth_required");
         assert!(!missing_err.message.contains("sk-"));
 
-        let deleted_err =
-            resolve_account_runtime_env(&db, &dir, "codex", Some("deleted-acc"), None, false)
-                .await
-                .expect_err("deleted account must fail closed");
+        let deleted_err = resolve_account_runtime_env(
+            &db,
+            &dir,
+            "codex",
+            Some("deleted-acc"),
+            None,
+            false,
+            TurnInitiatorKind::Owner,
+        )
+        .await
+        .expect_err("deleted account must fail closed");
         assert_eq!(deleted_err.code, "account_unavailable");
 
         drop(db);
@@ -7733,7 +7873,8 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 role: Some("active-agy".to_string()),
             },
         ];
-        let resolved_slots = resolve_explicit_subagent_slots(&stale_slots, &[], &[], &[], &[], 0);
+        let resolved_slots =
+            resolve_explicit_subagent_slots(&stale_slots, &[], &[], &BTreeMap::new(), &[], &[], 0);
         let resolved_harnesses: Vec<&str> = resolved_slots
             .iter()
             .map(|slot| slot.harness.as_str())
@@ -8150,6 +8291,7 @@ done
                 plan_mode: false,
                 context: None,
                 parent_invocation_id: "inv-parent".to_string(),
+                initiator: TurnInitiatorKind::Owner,
             },
             BotTurnModelOverride::default(),
         )

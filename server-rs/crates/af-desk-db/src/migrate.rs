@@ -548,6 +548,13 @@ fn ensure_usage_ledger_schema(conn: &Connection) -> Result<(), DbError> {
         "INTEGER",
     )?;
     add_column_if_missing(conn, &mut cols, "usage_ledger", "started_at", "INTEGER")?;
+    add_column_if_missing(
+        conn,
+        &mut cols,
+        "usage_ledger",
+        "initiator_kind",
+        "TEXT NOT NULL DEFAULT 'owner'",
+    )?;
     Ok(())
 }
 
