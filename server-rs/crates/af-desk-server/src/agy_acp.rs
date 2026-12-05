@@ -3281,7 +3281,7 @@ mod tests {
     }
 
     #[test]
-    fn invocation_uses_acp_stdio_args_sandbox_for_readonly_strips_env_and_preserves_agy_home() {
+    fn launch_uses_acp_stdio_args_sandbox_for_readonly_strips_env_and_preserves_agy_home() {
         let mut account_env = BTreeMap::new();
         account_env.insert("AGY_HOME".to_string(), "/tmp/agy-home".to_string());
         let (write_inv, write_plan) = launch_agy(ToolProfile::WriteWorker, account_env, &[]);
@@ -6669,19 +6669,12 @@ done
             is_image: true,
         };
 
-        let mut plan_with_img = plan(ToolProfile::ReadOnlyExplorer);
-        plan_with_img.prompt = crate::chat_attachments::append_attachments_prompt_block(
-            "화면 확인해줘",
-            None,
-            std::slice::from_ref(&saved),
-        );
-        plan_with_img.attachments = vec![saved.clone()];
-
-        let (inv, _) = launch_agy(
+        let (inv, plan_with_img) = launch_agy(
             ToolProfile::ReadOnlyExplorer,
             BTreeMap::new(),
-            &plan_with_img.attachments,
+            std::slice::from_ref(&saved),
         );
+        assert_eq!(plan_with_img.attachments, vec![saved.clone()]);
         assert!(
             inv.args
                 .windows(2)
