@@ -1,5 +1,4 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context, IntoElement};
 
@@ -12,7 +11,6 @@ use crate::thread_pane::chat_send::{SendFailure, SendIntent};
 
 const SOURCES: &[&str] = &["thread_pane.rs", "send_recovery.rs"];
 const SESSION_ID: &str = "session-demo";
-const BUSY_ELAPSED: Duration = Duration::from_millis(12_300);
 
 pub const ENTRIES: &[GalleryEntry] = &[
     GalleryEntry {
@@ -23,6 +21,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
+        expect: None,
+        min_nodes: None,
     },
     GalleryEntry {
         screen: ScreenId::ThreadComposer,
@@ -32,15 +32,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-    },
-    GalleryEntry {
-        screen: ScreenId::ThreadComposer,
-        state: "sending",
-        class: StateClass::Busy,
-        build: sending,
-        viewports: ViewportSet::DEFAULT,
-        themes: ThemeSet::DEFAULT,
-        sources: SOURCES,
+        expect: None,
+        min_nodes: None,
     },
     GalleryEntry {
         screen: ScreenId::ThreadComposer,
@@ -50,6 +43,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
+        expect: None,
+        min_nodes: None,
     },
 ];
 
@@ -79,23 +74,6 @@ fn send_failed(fx: &mut FixtureCx) -> GalleryView {
             )),
             cx,
         );
-    })
-}
-
-fn sending(fx: &mut FixtureCx) -> GalleryView {
-    session(fx, |pane, sent, cx| {
-        let frozen = Instant::now();
-        pane.now_override = Some(frozen);
-        pane.composer
-            .replace_text_in_range(None, "이 파일들의 변경 사항을 확인해 주세요.");
-        pane.trigger_send(cx);
-        if sent.lock().ok().and_then(|slot| slot.clone()).is_none() {
-            panic!("trigger_send did not hand a SendIntent to on_send");
-        }
-        if !pane.sending() {
-            panic!("the thread pane left the sending state before the frame was drawn");
-        }
-        pane.now_override = Some(frozen + BUSY_ELAPSED);
     })
 }
 

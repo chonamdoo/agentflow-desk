@@ -1596,7 +1596,6 @@ pub struct ThreadPane {
     mention_dismissed_start: Option<usize>,
     working_started_at: Option<Instant>,
     working_last_activity_at: Option<Instant>,
-    pub(crate) now_override: Option<Instant>,
     working_final_elapsed_ms: Option<u64>,
     working_details_expanded: bool,
     working_stopped_by_user: bool,
@@ -1736,7 +1735,6 @@ impl ThreadPane {
             mention_dismissed_start: None,
             working_started_at: None,
             working_last_activity_at: None,
-            now_override: None,
             working_final_elapsed_ms: None,
             working_details_expanded: false,
             working_stopped_by_user: false,
@@ -2887,12 +2885,8 @@ impl ThreadPane {
         is_active
     }
 
-    fn now(&self) -> Instant {
-        self.now_override.unwrap_or_else(Instant::now)
-    }
-
     pub fn sync_working_timer(&mut self, cx: &mut Context<Self>) {
-        let now = self.now();
+        let now = Instant::now();
         if self.sync_working_timer_state(now) {
             if self.working_tick_task.is_some() {
                 return;
@@ -5561,7 +5555,7 @@ impl Render for ThreadPane {
         };
 
         let mut root = root.child(body);
-        if let Some(working_card) = self.build_working_card_data(self.now()) {
+        if let Some(working_card) = self.build_working_card_data(Instant::now()) {
             let callbacks = Self::build_working_card_callbacks(cx.entity().clone());
             root = root.child(
                 div()

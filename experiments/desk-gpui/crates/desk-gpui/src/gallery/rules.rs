@@ -55,7 +55,43 @@ pub struct Violation {
     pub rule: Rule,
     pub node: usize,
     pub over: f32,
-    pub limit: Rect,
+    pub allowed: Allowed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Allowed {
+    pub x: Option<(f32, f32)>,
+    pub y: Option<(f32, f32)>,
+}
+
+impl Allowed {
+    fn rect(rect: &Rect) -> Allowed {
+        Allowed {
+            x: Some((rect.x, rect.right())),
+            y: Some((rect.y, rect.bottom())),
+        }
+    }
+
+    fn spans(x: (f32, f32), y: (f32, f32)) -> Allowed {
+        let bounded = |(lo, hi): (f32, f32)| (lo.is_finite() && hi.is_finite()).then_some((lo, hi));
+        Allowed {
+            x: bounded(x),
+            y: bounded(y),
+        }
+    }
+
+    fn describe(&self) -> String {
+        let axis = |span: Option<(f32, f32)>| match span {
+            Some((lo, hi)) => format!("{lo:.1}..{hi:.1}"),
+            None => "unbounded".to_string(),
+        };
+        format!("x={} y={}", axis(self.x), axis(self.y))
+    }
+
+    fn json(&self) -> Value {
+        let axis = |span: Option<(f32, f32)>| span.map(|(lo, hi)| json!([lo, hi]));
+        json!({ "x": axis(self.x), "y": axis(self.y) })
+    }
 }
 
 impl Violation {
@@ -66,9 +102,8 @@ impl Violation {
             None => node.kind.name().to_string(),
         };
         let b = node.bounds;
-        let l = self.limit;
         format!(
-            "{} {} node#{} {label} in #{} {} over={:.1}px (limit {TOLERANCE}) bounds=({:.1},{:.1} {:.1}x{:.1}) allowed=({:.1},{:.1} {:.1}x{:.1})",
+            "{} {} node#{} {label} in #{} {} over={:.1}px (limit {TOLERANCE}) bounds=({:.1},{:.1} {:.1}x{:.1}) allowed {}",
             self.rule.code(),
             self.rule.name(),
             self.node,
@@ -79,10 +114,7 @@ impl Violation {
             b.y,
             b.w,
             b.h,
-            l.x,
-            l.y,
-            l.w,
-            l.h,
+            self.allowed.describe(),
         )
     }
 
@@ -91,7 +123,7 @@ impl Violation {
             "rule": self.rule.code(),
             "node": self.node,
             "over": self.over,
-            "allowed": [self.limit.x, self.limit.y, self.limit.w, self.limit.h],
+            "allowed": self.allowed.json(),
         })
     }
 }
@@ -149,7 +181,7 @@ fn window_overflow(scene: &Scene) -> Vec<Violation> {
                 rule: Rule::WindowOverflow,
                 node: index,
                 over,
-                limit,
+                allowed: Allowed::rect(&limit),
             })
         })
         .collect()
@@ -171,12 +203,12 @@ fn text_crush(scene: &Scene) -> Vec<Violation> {
             rule: Rule::TextCrush,
             node: index,
             over: CRUSH_MAX_WIDTH - node.bounds.w,
-            limit: Rect {
+            allowed: Allowed::rect(&Rect {
                 x: node.bounds.x,
                 y: node.bounds.y,
                 w: CRUSH_MAX_WIDTH,
                 h: CRUSH_MIN_HEIGHT,
-            },
+            }),
         })
         .collect()
 }
@@ -224,6 +256,18 @@ fn local_clip(scene: &Scene, index: usize, axis: Axis) -> (f32, f32) {
     span
 }
 
+fn painted_extent(node: &LayoutNode) -> Rect {
+    let bounds = node.bounds;
+    match node.text.as_ref() {
+        Some(text) => Rect {
+            w: bounds.w.max(text.width),
+            h: bounds.h.max(text.height),
+            ..bounds
+        },
+        None => bounds,
+    }
+}
+
 fn text_clipped(scene: &Scene) -> Vec<Violation> {
     scene
         .nodes
@@ -234,8 +278,9 @@ fn text_clipped(scene: &Scene) -> Vec<Violation> {
         .filter_map(|(index, node)| {
             let (x_lo, x_hi) = local_clip(scene, index, Axis::X);
             let (y_lo, y_hi) = local_clip(scene, index, Axis::Y);
-            let (bx_lo, bx_hi) = Axis::X.span(&node.bounds);
-            let (by_lo, by_hi) = Axis::Y.span(&node.bounds);
+            let painted = painted_extent(node);
+            let (bx_lo, bx_hi) = Axis::X.span(&painted);
+            let (by_lo, by_hi) = Axis::Y.span(&painted);
             let over = [x_lo - bx_lo, bx_hi - x_hi, y_lo - by_lo, by_hi - y_hi]
                 .into_iter()
                 .fold(0.0, f32::max);
@@ -243,12 +288,7 @@ fn text_clipped(scene: &Scene) -> Vec<Violation> {
                 rule: Rule::TextClipped,
                 node: index,
                 over,
-                limit: Rect {
-                    x: x_lo.max(f32::MIN),
-                    y: y_lo.max(f32::MIN),
-                    w: (x_hi - x_lo).min(f32::MAX),
-                    h: (y_hi - y_lo).min(f32::MAX),
-                },
+                allowed: Allowed::spans((x_lo, x_hi), (y_lo, y_hi)),
             })
         })
         .collect()
@@ -302,6 +342,8 @@ mod tests {
                 size: 14.0,
                 line_height: 20.0,
                 truncated,
+                width: bounds.w,
+                height: bounds.h,
             }),
             ..div(Some(parent), bounds)
         }
@@ -412,6 +454,64 @@ mod tests {
             text(2, rect(0.0, 0.0, 135.0, 20.0), "프로젝트 제거 확인", false),
         ];
         assert_eq!(found(&nodes, None), vec![(Rule::TextClipped, 3)]);
+    }
+
+    #[test]
+    fn shaped_text_wider_than_its_clamped_box_is_clipped() {
+        let clamped = rect(22.0, 0.0, 124.0, 16.0);
+        let mut branch = text(1, clamped, "feature/very-long-branch-name", false);
+        if let Some(info) = branch.text.as_mut() {
+            info.width = 290.0;
+        }
+        let nodes = [
+            div(None, FRAME),
+            masked(div(Some(0), rect(15.0, 0.0, 138.0, 21.0))),
+            branch,
+        ];
+        assert_eq!(found(&nodes, None), vec![(Rule::TextClipped, 2)]);
+    }
+
+    #[test]
+    fn violation_json_reports_bounded_axes_and_null_for_unbounded() {
+        let nodes = [
+            div(None, FRAME),
+            scrolling(div(Some(0), rect(0.0, 0.0, 640.0, 300.0)), false, true),
+            masked(div(Some(1), rect(0.0, 0.0, 100.0, 1000.0))),
+            text(
+                2,
+                rect(0.0, 100.0, 300.0, 20.0),
+                "가로로 넘치는 메시지",
+                false,
+            ),
+        ];
+        let violations = evaluate(
+            &[Rule::TextClipped],
+            &Scene {
+                nodes: &nodes,
+                frame: FRAME,
+                modal: None,
+            },
+        );
+        assert_eq!(violations.len(), 1);
+        assert_eq!(
+            violations[0].json()["allowed"],
+            serde_json::json!({ "x": [0.0, 100.0], "y": [0.0, 1000.0] })
+        );
+        let free = [
+            div(None, FRAME),
+            scrolling(div(Some(0), rect(0.0, 0.0, 640.0, 300.0)), true, true),
+            text(1, rect(0.0, 100.0, 300.0, 20.0), "스크롤 안 글자", false),
+        ];
+        let mut wide = free.clone();
+        if let Some(info) = wide[2].text.as_mut() {
+            info.width = 900.0;
+        }
+        assert!(found(&wide, None).is_empty());
+        let allowed = super::Allowed::spans((f32::NEG_INFINITY, f32::INFINITY), (0.0, 300.0));
+        assert_eq!(
+            allowed.json(),
+            serde_json::json!({ "x": null, "y": [0.0, 300.0] })
+        );
     }
 
     #[test]

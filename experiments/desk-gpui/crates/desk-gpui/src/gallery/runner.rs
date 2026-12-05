@@ -26,7 +26,6 @@ const FAR_ORIGIN: f32 = -20000.0;
 const MIN_ROOT_EXTENT: f32 = 0.5;
 const VIEWPORT_TOLERANCE: f32 = 0.5;
 const SETTLE_PASSES: usize = 2;
-const MIN_TYPICAL_NODES: usize = 20;
 const OBSERVATIONS_SHOWN: usize = 40;
 pub const UNAVAILABLE: i32 = 3;
 pub const TREE_UNAVAILABLE: &str =
@@ -300,11 +299,19 @@ fn render_group(
             failures.push(format!(
                 "FAIL tree-empty {key} the observe patch recorded no nodes"
             ));
-        } else if entry.class == StateClass::Typical && drawn.nodes.len() < MIN_TYPICAL_NODES {
+        } else if drawn.nodes.len() < entry.node_floor() {
             failures.push(format!(
-                "FAIL tree-sparse {key} nodes={} below {MIN_TYPICAL_NODES} for a Typical state",
-                drawn.nodes.len()
+                "FAIL tree-sparse {key} nodes={} below the entry floor {}",
+                drawn.nodes.len(),
+                entry.node_floor()
             ));
+        }
+        for wanted in entry.expect.map(|expect| expect()).unwrap_or_default() {
+            if !drawn.has_text(&wanted) {
+                failures.push(format!(
+                    "FAIL fixture-expect {key} no text node reads {wanted:?}"
+                ));
+            }
         }
         let violations = drawn.violations();
         let json = drawn.json(&key, &violations);
@@ -355,6 +362,12 @@ pub struct Rendered {
 }
 
 impl Rendered {
+    pub fn has_text(&self, wanted: &str) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| node.text.as_ref().is_some_and(|text| text.text == wanted))
+    }
+
     pub fn violations(&self) -> Vec<Violation> {
         evaluate(
             RULES,

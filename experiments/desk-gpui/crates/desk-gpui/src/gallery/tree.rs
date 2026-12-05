@@ -123,6 +123,8 @@ pub struct TextInfo {
     pub size: f32,
     pub line_height: f32,
     pub truncated: bool,
+    pub width: f32,
+    pub height: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,6 +181,7 @@ impl LayoutNode {
                 "size": text.size,
                 "line_height": text.line_height,
                 "truncated": text.truncated,
+                "shaped": [text.width, text.height],
             })),
             "colors": self.colors.map(|(fg, bg)| json!([format!("{fg:08x}"), format!("{bg:08x}")])),
         })
@@ -321,6 +324,8 @@ mod observed {
             size: text.font_size,
             line_height: text.line_height,
             truncated: text.shown != text.text,
+            width: text.width,
+            height: text.height,
         })
     }
 

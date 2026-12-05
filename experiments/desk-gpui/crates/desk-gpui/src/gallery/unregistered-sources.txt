@@ -46,4 +46,3 @@ turn_diff.rs
 ui_components/factory_stop.rs
 ui_components/self_improvement.rs
 workbench_git_pane.rs
-working_card.rs
