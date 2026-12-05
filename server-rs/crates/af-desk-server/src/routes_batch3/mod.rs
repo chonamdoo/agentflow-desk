@@ -251,7 +251,10 @@ impl<'a> Batch3Context<'a> {
         if !provider.descriptor().models.reasoning_effort {
             return parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported);
         }
-        match self.model_discovery.cached_model_efforts(provider, model_id) {
+        match self
+            .model_discovery
+            .cached_model_efforts(provider, model_id)
+        {
             Some(efforts) if efforts.is_empty() => {
                 parse_turn_effort_patch(raw, EffortValidationPolicy::Unsupported)
             }
@@ -406,10 +409,13 @@ impl<'a> Batch3Context<'a> {
                 Some(efforts) if efforts.is_empty() => {
                     parse_turn_effort_patch(raw_effort, EffortValidationPolicy::Unsupported)?
                 }
-                Some(efforts) => {
-                    parse_turn_effort_patch(raw_effort, EffortValidationPolicy::AllowedList(&efforts))?
+                Some(efforts) => parse_turn_effort_patch(
+                    raw_effort,
+                    EffortValidationPolicy::AllowedList(&efforts),
+                )?,
+                None => {
+                    parse_turn_effort_patch(raw_effort, EffortValidationPolicy::CanonicalFallback)?
                 }
-                None => parse_turn_effort_patch(raw_effort, EffortValidationPolicy::CanonicalFallback)?,
             }
         };
         let (effort, clear_effort) = match effort_patch {
@@ -482,8 +488,7 @@ pub(crate) fn validate_and_normalize_session_create_effort(
     }
 }
 
-const CANONICAL_REASONING_EFFORTS: &[&str] =
-    &["minimal", "low", "medium", "high", "xhigh", "max"];
+const CANONICAL_REASONING_EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 
 pub(crate) enum EffortValidationPolicy<'a> {
     Unsupported,
@@ -524,7 +529,10 @@ pub(crate) fn parse_turn_effort_patch(
             message: "This model does not support reasoning effort selection".into(),
         }),
         EffortValidationPolicy::AllowedList(allowed) => {
-            if allowed.iter().any(|entry| entry.eq_ignore_ascii_case(&normalized)) {
+            if allowed
+                .iter()
+                .any(|entry| entry.eq_ignore_ascii_case(&normalized))
+            {
                 Ok(TurnEffortPatch::Set(normalized))
             } else {
                 Err(DbError::InvalidInput {
@@ -597,7 +605,8 @@ pub async fn try_handle_batch3(
     }
     if trimmed.starts_with("/projects/")
         && trimmed.contains("/self-improvement")
-        && let Some(resp) = crate::self_improvement::handle_project_route(method, trimmed, ctx).await
+        && let Some(resp) =
+            crate::self_improvement::handle_project_route(method, trimmed, ctx).await
     {
         return Some(resp);
     }

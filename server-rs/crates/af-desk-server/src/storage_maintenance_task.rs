@@ -67,7 +67,12 @@ pub async fn run_storage_maintenance_tick(
     let cutoff_iso = (Utc::now() - ChronoDuration::days(EVENTS_MIN_RETAIN_DAYS)).to_rfc3339();
     let consumers: Vec<&'static str> = required_consumers.to_vec();
     if let Ok(pruned) = run_db(db, move |d| {
-        d.prune_events_batch(&cutoff_iso, broadcast_seq, &consumers, MAINTENANCE_BATCH_ROWS)
+        d.prune_events_batch(
+            &cutoff_iso,
+            broadcast_seq,
+            &consumers,
+            MAINTENANCE_BATCH_ROWS,
+        )
     })
     .await
     {

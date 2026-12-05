@@ -44,209 +44,209 @@ pub fn mcp_tools_list_payload() -> Value {
     ];
     tools.extend(crate::work_items::mcp_work_item_tool_descriptors());
     let extra = json!([
-            {
-                "name": "desk.bots.memory.pack",
-                "description": "Build deterministic active memory pack for a bot",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "botId": { "type": "string" },
-                        "tokenCap": { "type": "integer", "minimum": 0 }
-                    },
-                    "required": ["botId"]
-                }
-            },
-            {
-                "name": "desk.bots.skills.list",
-                "description": "List pinned skills metadata for a bot",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "botId": { "type": "string" }
-                    },
-                    "required": ["botId"]
-                }
-            },
-            {
-                "name": "computer_list_apps",
-                "description": "List running desktop applications through bot policy gate",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "botId": { "type": "string" },
-                        "approvalId": { "type": "string" }
-                    },
-                    "required": ["botId"]
-                }
-            },
-            {
-                "name": "computer_list_windows",
-                "description": "List open desktop windows through bot policy gate",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "botId": { "type": "string" },
-                        "bundleId": { "type": "string" },
-                        "approvalId": { "type": "string" }
-                    },
-                    "required": ["botId"]
-                }
-            },
-            {
-                "name": "computer_get_app_state",
-                "description": "Inspect accessibility tree and optional window capture for an app",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "botId": { "type": "string" },
-                        "bundleId": { "type": "string" },
-                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
-                        "maxDepth": { "type": "integer", "minimum": 1 },
-                        "includeScreenshot": { "type": "boolean" },
-                        "approvalId": { "type": "string" }
-                    },
-                    "required": ["botId", "bundleId"]
-                }
-            },
-            {
-                "name": "computer_click",
-                "description": "Click an accessibility element or coordinate in a target app",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "botId": { "type": "string" },
-                        "bundleId": { "type": "string" },
-                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
-                        "refId": { "type": "string" },
-                        "x": { "type": "number" },
-                        "y": { "type": "number" },
-                        "button": { "type": "string", "enum": ["left", "right"] },
-                        "doubleClick": { "type": "boolean" },
-                        "restorePreviousApp": { "type": "boolean" },
-                        "approvalId": { "type": "string" }
-                    },
-                    "required": ["botId", "bundleId"]
-                }
-            },
-            {
-                "name": "computer_set_value",
-                "description": "Set an accessibility element value in a target app",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "botId": { "type": "string" },
-                        "bundleId": { "type": "string" },
-                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
-                        "refId": { "type": "string" },
-                        "value": { "type": "string" },
-                        "approvalId": { "type": "string" }
-                    },
-                    "required": ["botId", "bundleId", "refId", "value"]
-                }
-            },
-            {
-                "name": "computer_type_text",
-                "description": "Type text into a target app",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "botId": { "type": "string" },
-                        "bundleId": { "type": "string" },
-                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
-                        "text": { "type": "string" },
-                        "restorePreviousApp": { "type": "boolean" },
-                        "approvalId": { "type": "string" }
-                    },
-                    "required": ["botId", "bundleId", "text"]
-                }
-            },
-            {
-                "name": "computer_press_key",
-                "description": "Press a key or shortcut in a target app",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "botId": { "type": "string" },
-                        "bundleId": { "type": "string" },
-                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
-                        "key": { "type": "string" },
-                        "modifiers": { "type": "array", "items": { "type": "string" } },
-                        "allowSystemShortcut": { "type": "boolean" },
-                        "restorePreviousApp": { "type": "boolean" },
-                        "approvalId": { "type": "string" }
-                    },
-                    "required": ["botId", "bundleId", "key"]
-                }
-            },
-            {
-                "name": "computer_scroll",
-                "description": "Scroll within a target app window",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "botId": { "type": "string" },
-                        "bundleId": { "type": "string" },
-                        "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
-                        "refId": { "type": "string" },
-                        "x": { "type": "number" },
-                        "y": { "type": "number" },
-                        "deltaX": { "type": "number" },
-                        "deltaY": { "type": "number" },
-                        "restorePreviousApp": { "type": "boolean" },
-                        "approvalId": { "type": "string" }
-                    },
-                    "required": ["botId", "bundleId", "deltaX", "deltaY"]
-                }
-            },
-            {
-                "name": "computer_activate_app",
-                "description": "Activate a desktop application by bundle identifier",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "botId": { "type": "string" },
-                        "bundleId": { "type": "string" },
-                        "approvalId": { "type": "string" }
-                    },
-                    "required": ["botId", "bundleId"]
-                }
-            },
-            {
-                "name": "qa_mobile_devices",
-                "description": "List available Android emulators and iOS simulators sorted with running devices first",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {}
-                }
-            },
-            {
-                "name": "qa_mobile_screenshot",
-                "description": "Capture a PNG screenshot from a running Android emulator or iOS simulator",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "platform": { "type": "string", "enum": ["android", "ios"] },
-                        "id": { "type": "string" },
-                        "botId": { "type": "string" }
-                    },
-                    "required": ["platform", "id"]
-                }
-            },
-            {
-                "name": "qa_mobile_boot",
-                "description": "Boot an Android AVD emulator or iOS simulator through bot policy gate",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "platform": { "type": "string", "enum": ["android", "ios"] },
-                        "id": { "type": "string" },
-                        "botId": { "type": "string" },
-                        "approvalId": { "type": "string" }
-                    },
-                    "required": ["platform", "id"]
-                }
+        {
+            "name": "desk.bots.memory.pack",
+            "description": "Build deterministic active memory pack for a bot",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "botId": { "type": "string" },
+                    "tokenCap": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["botId"]
             }
-        ]);
+        },
+        {
+            "name": "desk.bots.skills.list",
+            "description": "List pinned skills metadata for a bot",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "botId": { "type": "string" }
+                },
+                "required": ["botId"]
+            }
+        },
+        {
+            "name": "computer_list_apps",
+            "description": "List running desktop applications through bot policy gate",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "botId": { "type": "string" },
+                    "approvalId": { "type": "string" }
+                },
+                "required": ["botId"]
+            }
+        },
+        {
+            "name": "computer_list_windows",
+            "description": "List open desktop windows through bot policy gate",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "botId": { "type": "string" },
+                    "bundleId": { "type": "string" },
+                    "approvalId": { "type": "string" }
+                },
+                "required": ["botId"]
+            }
+        },
+        {
+            "name": "computer_get_app_state",
+            "description": "Inspect accessibility tree and optional window capture for an app",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "botId": { "type": "string" },
+                    "bundleId": { "type": "string" },
+                    "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
+                    "maxDepth": { "type": "integer", "minimum": 1 },
+                    "includeScreenshot": { "type": "boolean" },
+                    "approvalId": { "type": "string" }
+                },
+                "required": ["botId", "bundleId"]
+            }
+        },
+        {
+            "name": "computer_click",
+            "description": "Click an accessibility element or coordinate in a target app",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "botId": { "type": "string" },
+                    "bundleId": { "type": "string" },
+                    "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
+                    "refId": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "button": { "type": "string", "enum": ["left", "right"] },
+                    "doubleClick": { "type": "boolean" },
+                    "restorePreviousApp": { "type": "boolean" },
+                    "approvalId": { "type": "string" }
+                },
+                "required": ["botId", "bundleId"]
+            }
+        },
+        {
+            "name": "computer_set_value",
+            "description": "Set an accessibility element value in a target app",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "botId": { "type": "string" },
+                    "bundleId": { "type": "string" },
+                    "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
+                    "refId": { "type": "string" },
+                    "value": { "type": "string" },
+                    "approvalId": { "type": "string" }
+                },
+                "required": ["botId", "bundleId", "refId", "value"]
+            }
+        },
+        {
+            "name": "computer_type_text",
+            "description": "Type text into a target app",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "botId": { "type": "string" },
+                    "bundleId": { "type": "string" },
+                    "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
+                    "text": { "type": "string" },
+                    "restorePreviousApp": { "type": "boolean" },
+                    "approvalId": { "type": "string" }
+                },
+                "required": ["botId", "bundleId", "text"]
+            }
+        },
+        {
+            "name": "computer_press_key",
+            "description": "Press a key or shortcut in a target app",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "botId": { "type": "string" },
+                    "bundleId": { "type": "string" },
+                    "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
+                    "key": { "type": "string" },
+                    "modifiers": { "type": "array", "items": { "type": "string" } },
+                    "allowSystemShortcut": { "type": "boolean" },
+                    "restorePreviousApp": { "type": "boolean" },
+                    "approvalId": { "type": "string" }
+                },
+                "required": ["botId", "bundleId", "key"]
+            }
+        },
+        {
+            "name": "computer_scroll",
+            "description": "Scroll within a target app window",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "botId": { "type": "string" },
+                    "bundleId": { "type": "string" },
+                    "windowId": { "type": "integer", "minimum": 1, "maximum": 4294967295u64 },
+                    "refId": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "deltaX": { "type": "number" },
+                    "deltaY": { "type": "number" },
+                    "restorePreviousApp": { "type": "boolean" },
+                    "approvalId": { "type": "string" }
+                },
+                "required": ["botId", "bundleId", "deltaX", "deltaY"]
+            }
+        },
+        {
+            "name": "computer_activate_app",
+            "description": "Activate a desktop application by bundle identifier",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "botId": { "type": "string" },
+                    "bundleId": { "type": "string" },
+                    "approvalId": { "type": "string" }
+                },
+                "required": ["botId", "bundleId"]
+            }
+        },
+        {
+            "name": "qa_mobile_devices",
+            "description": "List available Android emulators and iOS simulators sorted with running devices first",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "qa_mobile_screenshot",
+            "description": "Capture a PNG screenshot from a running Android emulator or iOS simulator",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "platform": { "type": "string", "enum": ["android", "ios"] },
+                    "id": { "type": "string" },
+                    "botId": { "type": "string" }
+                },
+                "required": ["platform", "id"]
+            }
+        },
+        {
+            "name": "qa_mobile_boot",
+            "description": "Boot an Android AVD emulator or iOS simulator through bot policy gate",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "platform": { "type": "string", "enum": ["android", "ios"] },
+                    "id": { "type": "string" },
+                    "botId": { "type": "string" },
+                    "approvalId": { "type": "string" }
+                },
+                "required": ["platform", "id"]
+            }
+        }
+    ]);
     if let Value::Array(rest) = extra {
         tools.extend(rest);
     }
@@ -1975,8 +1975,7 @@ mod tests {
             .await;
             assert_eq!(st, StatusCode::FORBIDDEN, "tool={tool_name} resp={resp}");
             assert_eq!(
-                resp["error"]["data"]["code"],
-                "mcp_session_scope_mismatch",
+                resp["error"]["data"]["code"], "mcp_session_scope_mismatch",
                 "tool={tool_name} resp={resp}"
             );
         }
@@ -2280,7 +2279,11 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(st_same_trans, StatusCode::FORBIDDEN, "resp={same_trans_resp}");
+        assert_eq!(
+            st_same_trans,
+            StatusCode::FORBIDDEN,
+            "resp={same_trans_resp}"
+        );
         assert_eq!(
             same_trans_resp["error"]["data"]["code"],
             "mcp_terminal_status_locked"
@@ -2397,7 +2400,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_session_scoped_token_restricts_tools_autobinds_session_id_and_batches_atomically() {
+    async fn mcp_session_scoped_token_restricts_tools_autobinds_session_id_and_batches_atomically()
+    {
         let temp = unique_temp_dir("work-items-session-scoped");
         let db = Arc::new(
             DeskDb::open(&temp.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
@@ -2444,7 +2448,11 @@ mod tests {
             ]
         );
 
-        for (req_id, forbidden_tool) in [(2, "desk.bots.estop"), (3, "desk.snapshot"), (4, "desk.sessions.list")] {
+        for (req_id, forbidden_tool) in [
+            (2, "desk.bots.estop"),
+            (3, "desk.snapshot"),
+            (4, "desk.sessions.list"),
+        ] {
             let (st_deny, deny_resp) = call_mcp_with_token(
                 &db,
                 &realtime,
@@ -2458,7 +2466,11 @@ mod tests {
                 }),
             )
             .await;
-            assert_eq!(st_deny, StatusCode::FORBIDDEN, "tool={forbidden_tool} resp={deny_resp}");
+            assert_eq!(
+                st_deny,
+                StatusCode::FORBIDDEN,
+                "tool={forbidden_tool} resp={deny_resp}"
+            );
             assert_eq!(
                 deny_resp["error"]["data"]["code"],
                 "mcp_tool_not_allowed_for_scope"
@@ -2519,7 +2531,9 @@ mod tests {
         .await;
         assert_eq!(st_batch_fail, StatusCode::BAD_REQUEST, "resp={batch_fail}");
         assert_eq!(
-            db.list_session_work_items(&sess_a.id).expect("list after rollback").len(),
+            db.list_session_work_items(&sess_a.id)
+                .expect("list after rollback")
+                .len(),
             5
         );
 

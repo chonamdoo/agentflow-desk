@@ -208,9 +208,9 @@ pub async fn handle(
                     }
                     if let Some(val) = body.get("autonomy") {
                         let valid = val.is_null()
-                            || val
-                                .as_str()
-                                .is_some_and(|raw| af_desk_db::normalize_autonomy_level(Some(raw)).is_some());
+                            || val.as_str().is_some_and(|raw| {
+                                af_desk_db::normalize_autonomy_level(Some(raw)).is_some()
+                            });
                         if !valid {
                             return Some(json_error_opts(
                                 StatusCode::BAD_REQUEST,

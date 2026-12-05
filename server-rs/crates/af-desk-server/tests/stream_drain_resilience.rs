@@ -918,8 +918,12 @@ async fn runner_hub_handles_over_4096_frames_without_eviction_wrap_and_persists_
     assert_eq!(r_a["type"], "event_ack");
     assert_eq!(r_b["type"], "event_ack");
     let dup_flags = [
-        r_a.get("duplicate").and_then(Value::as_bool).unwrap_or(false),
-        r_b.get("duplicate").and_then(Value::as_bool).unwrap_or(false),
+        r_a.get("duplicate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        r_b.get("duplicate")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     ];
     assert_eq!(
         dup_flags.iter().filter(|&&d| d).count(),

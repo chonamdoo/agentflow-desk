@@ -797,9 +797,7 @@ impl RunningServer {
     }
 
     pub fn set_ws_reconcile_interval(&self, interval: Option<Duration>) {
-        self.state
-            .batch4_state
-            .set_ws_reconcile_interval(interval);
+        self.state.batch4_state.set_ws_reconcile_interval(interval);
     }
 
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
