@@ -99,6 +99,65 @@ final class CodeSigningTests: XCTestCase {
         XCTAssertEqual(CodeSigningInspector.currentProcessSigning(), CodeSigningInspector.classify(onDisk))
     }
 
+    private func staticCode(atPath path: String) throws -> SecStaticCode {
+        var staticCode: SecStaticCode?
+        XCTAssertEqual(
+            SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &staticCode),
+            errSecSuccess
+        )
+        return try XCTUnwrap(staticCode)
+    }
+
+    func testSnapshotRequestsSigningInformationAndRequiresTeamAndDeveloperIdChain() throws {
+        let code = try staticCode(atPath: "/usr/bin/true")
+        let runtimeFlag = self.runtimeFlag
+        for (team, requirementPasses, expected) in [
+            ("ABCDE12345" as String?, true, HelperSigning.developerId),
+            ("ABCDE12345", false, .unknown),
+            (nil, true, .unknown),
+        ] {
+            var requestedFlags: [SecCSFlags] = []
+            var checkedRequirements: [String] = []
+            let source = SigningInformationSource(
+                copySigningInformation: { _, flags in
+                    requestedFlags.append(flags)
+                    var info: [String: Any] = [kSecCodeInfoFlags as String: NSNumber(value: runtimeFlag)]
+                    if let team {
+                        info[kSecCodeInfoTeamIdentifier as String] = team
+                    }
+                    return info
+                },
+                satisfiesRequirement: { _, requirementText in
+                    checkedRequirements.append(requirementText)
+                    return requirementPasses
+                }
+            )
+            let snapshot = try XCTUnwrap(CodeSigningInspector.snapshot(of: code, source: source))
+            XCTAssertEqual(requestedFlags.count, 1)
+            XCTAssertTrue(
+                requestedFlags[0].contains(SecCSFlags(rawValue: kSecCSSigningInformation)),
+                "\(requestedFlags[0].rawValue)"
+            )
+            XCTAssertEqual(checkedRequirements, [CodeSigningInspector.developerIdRequirement])
+            XCTAssertEqual(snapshot.teamIdentifier, team)
+            XCTAssertEqual(snapshot.flags, runtimeFlag)
+            XCTAssertEqual(CodeSigningInspector.classify(snapshot), expected, "\(String(describing: team)) \(requirementPasses)")
+        }
+    }
+
+    func testDeveloperIdRequirementParsesAndSystemRequirementCheckEvaluates() throws {
+        var requirement: SecRequirement?
+        XCTAssertEqual(
+            SecRequirementCreateWithString(CodeSigningInspector.developerIdRequirement as CFString, [], &requirement),
+            errSecSuccess
+        )
+        XCTAssertNotNil(requirement)
+        let code = try staticCode(atPath: "/usr/bin/true")
+        XCTAssertTrue(SigningInformationSource.system.satisfiesRequirement(code, "anchor apple"))
+        XCTAssertFalse(SigningInformationSource.system.satisfiesRequirement(code, CodeSigningInspector.developerIdRequirement))
+        XCTAssertFalse(SigningInformationSource.system.satisfiesRequirement(code, "not a requirement ("))
+    }
+
     func testPermissionsStatusCarriesInjectedSigningOnTheWire() throws {
         for (signing, wireValue) in [
             (HelperSigning.adhoc, "adhoc"),

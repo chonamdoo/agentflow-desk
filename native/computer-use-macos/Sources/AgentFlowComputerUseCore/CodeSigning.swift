@@ -64,26 +64,40 @@ public enum CodeSigningInspector {
         return snapshot(of: resolvedStaticCode)
     }
 
-    private static func snapshot(of staticCode: SecStaticCode) -> CodeSigningSnapshot? {
-        var infoRef: CFDictionary?
-        let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
-        guard SecCodeCopySigningInformation(staticCode, flags, &infoRef) == errSecSuccess,
-              let info = infoRef as? [String: Any] else {
+    static func snapshot(
+        of staticCode: SecStaticCode,
+        source: SigningInformationSource = .system
+    ) -> CodeSigningSnapshot? {
+        guard let info = source.copySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation)) else {
             return nil
         }
         return CodeSigningSnapshot(
             flags: (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value,
             teamIdentifier: info[kSecCodeInfoTeamIdentifier as String] as? String,
-            matchesDeveloperIdRequirement: satisfiesDeveloperIdRequirement(staticCode)
+            matchesDeveloperIdRequirement: source.satisfiesRequirement(staticCode, developerIdRequirement)
         )
     }
+}
 
-    private static func satisfiesDeveloperIdRequirement(_ staticCode: SecStaticCode) -> Bool {
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(developerIdRequirement as CFString, [], &requirement) == errSecSuccess,
-              let resolvedRequirement = requirement else {
-            return false
+struct SigningInformationSource {
+    let copySigningInformation: (SecStaticCode, SecCSFlags) -> [String: Any]?
+    let satisfiesRequirement: (SecStaticCode, String) -> Bool
+
+    static let system = SigningInformationSource(
+        copySigningInformation: { staticCode, flags in
+            var infoRef: CFDictionary?
+            guard SecCodeCopySigningInformation(staticCode, flags, &infoRef) == errSecSuccess else {
+                return nil
+            }
+            return infoRef as? [String: Any]
+        },
+        satisfiesRequirement: { staticCode, requirementText in
+            var requirement: SecRequirement?
+            guard SecRequirementCreateWithString(requirementText as CFString, [], &requirement) == errSecSuccess,
+                  let resolvedRequirement = requirement else {
+                return false
+            }
+            return SecStaticCodeCheckValidity(staticCode, [], resolvedRequirement) == errSecSuccess
         }
-        return SecStaticCodeCheckValidity(staticCode, [], resolvedRequirement) == errSecSuccess
-    }
+    )
 }
