@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use af_desk_db::DbError;
 use bytes::Bytes;
@@ -9,7 +9,7 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
-use super::projects::list_folder_tree;
+use super::projects::{list_folder_tree, read_slash_commands};
 use crate::routes_batch1::{
     Batch1Context, db_error_response, parse_query_map, resolve_contained_path, run_db,
 };
@@ -152,6 +152,41 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 }
                 Err(err) => db_error_response(err, ctx),
             })
+        }
+        Some("commands") => {
+            let res = run_db(ctx.db, move |db| db.get_session(&id)).await;
+            let session = match res {
+                Ok(s) => s,
+                Err(err) => return Some(db_error_response(err, ctx)),
+            };
+            let folder = match crate::session_runner::resolve_effective_session_cwd(
+                ctx.db,
+                ctx.data_dir,
+                &session,
+            )
+            .await
+            {
+                Ok(dir) => dir,
+                Err((code, msg)) => {
+                    return Some(json_error_opts(
+                        StatusCode::NOT_FOUND,
+                        code,
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            let folder_path = PathBuf::from(&folder);
+            let cmds = tokio::task::spawn_blocking(move || read_slash_commands(&folder_path))
+                .await
+                .unwrap_or_default();
+            Some(json_response_opts(
+                StatusCode::OK,
+                &cmds,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ))
         }
         Some("files") => {
             let res = run_db(ctx.db, move |db| db.get_session(&id)).await;
