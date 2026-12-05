@@ -177,6 +177,8 @@ fn base_eligibility_input(
         gate_report,
         breaker_open: false,
         breaker_causes: Vec::new(),
+        breaker_inputs_sha256: None,
+        breaker_trip_id: None,
         allow_standard_human_requested: false,
         trusted_requesters: explicit_alice_trusted(),
     }
@@ -1687,6 +1689,13 @@ fn cli_tier_and_eligibility_e2e_and_security_boundaries() {
         serde_json::from_slice(&tier_esc_out.stdout).expect("parse escalated tier json");
     assert_eq!(tier_esc.tier, RiskTier::HumanRequired);
 
+    let clean_breaker_events_path = repo.path.join("clean_breaker_events.json");
+    fs::write(
+        &clean_breaker_events_path,
+        r#"[{"event":"input_observed","generation":1,"metrics_snapshot":{"auto_merge_window_total":20,"auto_merge_reverts_in_window":0,"main_ci_green_to_red_transitions":0,"main_ci_window_total":20,"main_ci_red_count":0,"auto_merge_followup_window":20,"auto_merge_followup_fixes":0,"spot_check_window_total":10,"spot_check_problems":0,"unjudged_auto_merges":0}}]"#,
+    )
+    .expect("write clean breaker events");
+
     let elig_auto = Command::new(bin)
         .args([
             "eligibility",
@@ -1700,6 +1709,10 @@ fn cli_tier_and_eligibility_e2e_and_security_boundaries() {
             &docs_head,
             "--requested-by",
             "human:alice",
+            "--breaker-events",
+            clean_breaker_events_path
+                .to_str()
+                .expect("clean breaker events str"),
         ])
         .output()
         .expect("run eligibility auto");
@@ -1708,6 +1721,8 @@ fn cli_tier_and_eligibility_e2e_and_security_boundaries() {
         serde_json::from_slice(&elig_auto.stdout).expect("parse eligibility auto");
     assert_eq!(elig_auto_report.eligibility, MergeEligibility::Auto);
     assert!(elig_auto_report.reasons.is_empty());
+    assert!(elig_auto_report.breaker_inputs_sha256.is_some());
+    assert!(elig_auto_report.breaker_trip_id.is_none());
 
     let elig_escalated = Command::new(bin)
         .args([
