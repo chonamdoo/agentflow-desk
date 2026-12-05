@@ -173,6 +173,9 @@ pub enum Rejected {
     UnchangedHead {
         sha: String,
     },
+    LiveRunActive {
+        run: String,
+    },
 }
 
 impl fmt::Display for Rejected {
@@ -208,6 +211,9 @@ impl fmt::Display for Rejected {
             Self::ResumeRequired => write!(f, "human resume is required before starting"),
             Self::ResumeNotRequired => write!(f, "item is not waiting for human resume"),
             Self::UnchangedHead { sha } => write!(f, "head sha '{}' is unchanged", sha),
+            Self::LiveRunActive { run } => {
+                write!(f, "cannot retry while run '{}' is still active", run)
+            }
         }
     }
 }
@@ -705,6 +711,7 @@ fn handle_ci_observed(state: &ItemState, status: CiStatus) -> Result<ItemState, 
         CiStatus::Green | CiStatus::NoneAfterGrace => {
             next_state.data = StageData::Ready {
                 run: run.clone(),
+                done_sha: done_sha.clone(),
                 pr: pr.clone(),
                 head_sha: pr.head_sha.clone(),
             };
@@ -730,11 +737,16 @@ fn handle_ci_observed(state: &ItemState, status: CiStatus) -> Result<ItemState, 
 fn handle_head_moved(state: &ItemState, sha: &str) -> Result<ItemState, Rejected> {
     let new_sha = require_non_empty(sha, "sha")?;
     let (run, done_sha, mut pr) = match &state.data {
-        StageData::Ready { run, pr, head_sha } => {
+        StageData::Ready {
+            run,
+            done_sha,
+            pr,
+            head_sha,
+        } => {
             if *head_sha == new_sha {
                 return Err(Rejected::UnchangedHead { sha: new_sha });
             }
-            (run.clone(), head_sha.clone(), pr.clone())
+            (run.clone(), done_sha.clone(), pr.clone())
         }
         StageData::Verifying {
             substage: VerifySubstage::Gates | VerifySubstage::Ci,
@@ -878,11 +890,17 @@ fn handle_issue_closed(state: &ItemState) -> Result<ItemState, Rejected> {
             };
             Ok(next_state)
         }
-        StageData::Ready { run, pr, head_sha } => {
+        StageData::Ready {
+            run,
+            done_sha,
+            pr,
+            head_sha,
+        } => {
             next_state.data = StageData::Held {
                 reason: HeldReason::IssueClosed,
                 previous: Box::new(HeldPreviousStage::Ready {
                     run: run.clone(),
+                    done_sha: done_sha.clone(),
                     pr: pr.clone(),
                     head_sha: head_sha.clone(),
                 }),
@@ -946,14 +964,21 @@ fn handle_item_budget_exceeded(state: &ItemState, spent_usd: f64) -> Result<Item
 }
 
 fn handle_retry(state: &ItemState, new_request_id: &str) -> Result<ItemState, Rejected> {
-    if !matches!(
-        state.data,
-        StageData::Failed { .. } | StageData::Held { .. }
-    ) {
-        return Err(Rejected::InvalidTransition {
-            stage: state.stage(),
-            event: "retry",
-        });
+    match &state.data {
+        StageData::Failed { .. } => {}
+        StageData::Held { .. } => {
+            if let Some(run) = state.live_build_run() {
+                return Err(Rejected::LiveRunActive {
+                    run: run.to_string(),
+                });
+            }
+        }
+        _ => {
+            return Err(Rejected::InvalidTransition {
+                stage: state.stage(),
+                event: "retry",
+            });
+        }
     }
     let req = require_non_empty(new_request_id, "new_request_id")?;
     if state.last_request_id.as_deref() == Some(req.as_str()) {
@@ -973,15 +998,7 @@ fn handle_kill_switch_aborted(
     state: &ItemState,
     next_request_id: &str,
 ) -> Result<ItemState, Rejected> {
-    let abortable = match &state.data {
-        StageData::Building { .. } => true,
-        StageData::Held {
-            reason: HeldReason::NeedsHuman,
-            previous,
-        } => matches!(previous.as_ref(), HeldPreviousStage::Building { .. }),
-        _ => false,
-    };
-    if !abortable {
+    if !state.is_unpublished_build() {
         return Err(Rejected::InvalidTransition {
             stage: state.stage(),
             event: "kill_switch_aborted",

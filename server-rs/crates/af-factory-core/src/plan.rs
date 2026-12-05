@@ -4,8 +4,7 @@ use crate::checks::CiSnapshot;
 use crate::events::{RunDesired, WaitingKind};
 use crate::limits::{AutonomyMode, FactoryLimits};
 use crate::state::{
-    HeldPreviousStage, HeldReason, ItemStage, ItemState, LocalDay, StageData, Timestamp,
-    VerifySubstage,
+    HeldReason, ItemStage, ItemState, LocalDay, StageData, Timestamp, VerifySubstage,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -241,7 +240,7 @@ pub struct Observations {
     pub board_run: Option<BoardRunObs>,
     pub pr_obs: Option<PrObs>,
     pub item_spend_usd: Option<f64>,
-    pub inbox_open: bool,
+    pub open_inbox: Option<InboxKind>,
 }
 
 pub fn plan(
@@ -250,19 +249,47 @@ pub fn plan(
     limits: &FactoryLimits,
     obs: &Observations,
 ) -> Vec<Effect> {
-    if loop_state.is_kill_switch_active() {
-        return plan_under_kill_switch(item, obs);
+    if let Some(reason) = loop_state.gate_stop_reason() {
+        return match reason {
+            StopReason::GlobalKillSwitch | StopReason::ProjectKillSwitch => {
+                plan_under_kill_switch(item, obs)
+            }
+            StopReason::BootHold
+            | StopReason::Estop
+            | StopReason::Disabled
+            | StopReason::ManualOrAssisted => Vec::new(),
+        };
     }
-    if loop_state.gate_stop_reason().is_some() {
-        return Vec::new();
-    }
-    if item.is_terminal() {
-        if obs.inbox_open {
-            return vec![Effect::ResolveInbox {
+
+    let mut effects = Vec::new();
+    match (&obs.open_inbox, desired_inbox(item)) {
+        (Some(_), None) => {
+            effects.push(Effect::ResolveInbox {
                 item_id: item.id.clone(),
-            }];
+            });
         }
-        return Vec::new();
+        (None, Some((kind, priority))) => {
+            effects.push(Effect::RaiseInbox {
+                item_id: item.id.clone(),
+                kind,
+                priority,
+            });
+        }
+        (Some(open_kind), Some((kind, priority))) if *open_kind != kind => {
+            effects.push(Effect::ResolveInbox {
+                item_id: item.id.clone(),
+            });
+            effects.push(Effect::RaiseInbox {
+                item_id: item.id.clone(),
+                kind,
+                priority,
+            });
+        }
+        _ => {}
+    }
+
+    if item.is_terminal() {
+        return effects;
     }
 
     match &item.data {
@@ -270,40 +297,31 @@ pub fn plan(
             request_id,
             resume_required,
         } => {
-            if *resume_required {
-                return Vec::new();
+            if !*resume_required
+                && can_start_new_build(loop_state, limits)
+                && obs.board_run.is_none()
+            {
+                effects.push(Effect::AfStart {
+                    item_id: item.id.clone(),
+                    origin: item.origin(),
+                    request_id: request_id.clone(),
+                    title: item.issue.title.clone(),
+                });
             }
-            if !can_start_new_build(loop_state, limits) {
-                return Vec::new();
-            }
-            if obs.board_run.is_some() {
-                return Vec::new();
-            }
-            vec![Effect::AfStart {
-                item_id: item.id.clone(),
-                origin: item.origin(),
-                request_id: request_id.clone(),
-                title: item.issue.title.clone(),
-            }]
         }
         StageData::Building {
             request_id,
             run: None,
         } => {
-            if obs.board_run.is_some() {
-                return Vec::new();
+            if obs.board_run.is_none() && can_recover_initiated_build(loop_state, limits) {
+                effects.push(Effect::AfStart {
+                    item_id: item.id.clone(),
+                    origin: item.origin(),
+                    request_id: request_id.clone(),
+                    title: item.issue.title.clone(),
+                });
             }
-            if !can_start_new_build(loop_state, limits) {
-                return Vec::new();
-            }
-            vec![Effect::AfStart {
-                item_id: item.id.clone(),
-                origin: item.origin(),
-                request_id: request_id.clone(),
-                title: item.issue.title.clone(),
-            }]
         }
-        StageData::Building { run: Some(_), .. } => Vec::new(),
         StageData::Verifying {
             substage: VerifySubstage::Publish,
             run,
@@ -314,72 +332,60 @@ pub fn plan(
                 .as_ref()
                 .and_then(|board| board.pr_url.as_ref())
                 .is_some();
-            if pr_already_opened {
-                return Vec::new();
+            if !pr_already_opened {
+                effects.push(Effect::AfPublish {
+                    item_id: item.id.clone(),
+                    run: run.clone(),
+                });
             }
-            vec![Effect::AfPublish {
-                item_id: item.id.clone(),
-                run: run.clone(),
-            }]
         }
-        StageData::Verifying {
+        StageData::Building { run: Some(_), .. }
+        | StageData::Verifying {
             substage: VerifySubstage::Gates | VerifySubstage::Ci,
             ..
-        } => Vec::new(),
-        StageData::Ready { .. } => {
-            if obs.inbox_open {
-                return Vec::new();
-            }
-            vec![Effect::RaiseInbox {
-                item_id: item.id.clone(),
-                kind: InboxKind::ReadyToMerge,
-                priority: InboxPriority::Normal,
-            }]
         }
-        StageData::Held { reason, .. } => {
-            if obs.inbox_open {
-                return Vec::new();
-            }
-            let priority = if *reason == HeldReason::ItemBudget {
-                InboxPriority::High
-            } else {
-                InboxPriority::Normal
-            };
-            vec![Effect::RaiseInbox {
-                item_id: item.id.clone(),
-                kind: InboxKind::Held { reason: *reason },
-                priority,
-            }]
-        }
-        StageData::Candidate
+        | StageData::Ready { .. }
+        | StageData::Held { .. }
+        | StageData::Candidate
         | StageData::Ignored
         | StageData::Watching { .. }
         | StageData::Merged { .. }
         | StageData::Reverted { .. }
         | StageData::Rejected { .. }
-        | StageData::Failed { .. } => Vec::new(),
+        | StageData::Failed { .. } => {}
+    }
+
+    effects
+}
+
+fn desired_inbox(item: &ItemState) -> Option<(InboxKind, InboxPriority)> {
+    match &item.data {
+        StageData::Ready { .. } => Some((InboxKind::ReadyToMerge, InboxPriority::Normal)),
+        StageData::Held { reason, .. } => {
+            let priority = if *reason == HeldReason::ItemBudget {
+                InboxPriority::High
+            } else {
+                InboxPriority::Normal
+            };
+            Some((InboxKind::Held { reason: *reason }, priority))
+        }
+        _ => None,
     }
 }
 
 fn plan_under_kill_switch(item: &ItemState, obs: &Observations) -> Vec<Effect> {
-    let attached_run = match &item.data {
-        StageData::Building { run, .. } => run.as_deref(),
-        StageData::Held {
-            reason: HeldReason::NeedsHuman,
-            previous,
-        } => match previous.as_ref() {
-            HeldPreviousStage::Building { run, .. } => run.as_deref(),
-            _ => return Vec::new(),
-        },
-        _ => return Vec::new(),
-    };
+    if !item.is_unpublished_build() {
+        return Vec::new();
+    }
     let already_finished = obs.board_run.as_ref().is_some_and(|board| {
         matches!(board.desired, RunDesired::Done | RunDesired::Aborted) || board.pr_url.is_some()
     });
     if already_finished {
         return Vec::new();
     }
-    let Some(run_id) = attached_run.or_else(|| obs.board_run.as_ref().map(|b| b.run.as_str()))
+    let Some(run_id) = item
+        .live_build_run()
+        .or_else(|| obs.board_run.as_ref().map(|b| b.run.as_str()))
     else {
         return Vec::new();
     };
@@ -395,6 +401,20 @@ fn can_start_new_build(loop_state: &LoopState, limits: &FactoryLimits) -> bool {
         return false;
     }
     if loop_state.active_builds >= limits.max_concurrent_builds {
+        return false;
+    }
+    if loop_state.open_prs >= limits.max_open_prs {
+        return false;
+    }
+    true
+}
+
+fn can_recover_initiated_build(loop_state: &LoopState, limits: &FactoryLimits) -> bool {
+    if loop_state.effective_pause_reason(limits).is_some() {
+        return false;
+    }
+    let other_active_builds = loop_state.active_builds.saturating_sub(1);
+    if other_active_builds >= limits.max_concurrent_builds {
         return false;
     }
     if loop_state.open_prs >= limits.max_open_prs {

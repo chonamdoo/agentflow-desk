@@ -6,6 +6,7 @@ use crate::events::{CiStatus, ItemEvent};
 use crate::state::Timestamp;
 
 pub const REVERT_WINDOW_SECONDS: i64 = 14 * 86_400;
+pub const MIN_SHA_PREFIX_LEN: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventRecord {
@@ -37,6 +38,7 @@ pub struct ItemCostRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactoryMetrics {
     pub total_items: u64,
+    pub attempted_count: u64,
     pub merged_count: u64,
     pub reverted_within_14d_count: u64,
     pub revert_rate_14d: Option<f64>,
@@ -49,6 +51,18 @@ pub struct FactoryMetrics {
     pub total_reviewable_lines: u64,
     pub total_reviewable_files: u64,
     pub total_cost_usd: f64,
+}
+
+pub fn shas_match(left: &str, right: &str) -> bool {
+    let a = left.trim().to_ascii_lowercase();
+    let b = right.trim().to_ascii_lowercase();
+    if a.len() < MIN_SHA_PREFIX_LEN || b.len() < MIN_SHA_PREFIX_LEN {
+        return false;
+    }
+    if !a.chars().all(|c| c.is_ascii_hexdigit()) || !b.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    a == b || a.starts_with(&b) || b.starts_with(&a)
 }
 
 pub fn parse_reverted_sha_from_commit_message(message: &str) -> Option<String> {
@@ -77,6 +91,7 @@ pub fn compute_metrics(
     costs: &[ItemCostRecord],
 ) -> FactoryMetrics {
     let mut seen_items: BTreeSet<&str> = BTreeSet::new();
+    let mut attempted_items: BTreeSet<&str> = BTreeSet::new();
     let mut intake_at: BTreeMap<&str, Timestamp> = BTreeMap::new();
     let mut ready_at: BTreeMap<&str, Timestamp> = BTreeMap::new();
     let mut retried_items: BTreeSet<&str> = BTreeSet::new();
@@ -90,14 +105,19 @@ pub fn compute_metrics(
         let id = rec.item_id.as_str();
         seen_items.insert(id);
         match &rec.event {
-            ItemEvent::IssueSeen { .. } => {
+            ItemEvent::IssueSeen { trusted, .. } => {
                 intake_at.entry(id).or_insert(rec.at);
+                if *trusted {
+                    attempted_items.insert(id);
+                }
             }
             ItemEvent::Admitted { .. } => {
                 intake_at.entry(id).or_insert(rec.at);
+                attempted_items.insert(id);
                 human_interventions = human_interventions.saturating_add(1);
             }
             ItemEvent::Retry { .. } => {
+                attempted_items.insert(id);
                 retried_items.insert(id);
                 human_interventions = human_interventions.saturating_add(1);
             }
@@ -105,12 +125,29 @@ pub fn compute_metrics(
                 human_interventions = human_interventions.saturating_add(1);
             }
             ItemEvent::GatesEvaluated { report, .. } => {
+                attempted_items.insert(id);
                 latest_gate_size.insert(id, (report.reviewable_lines, report.reviewable_files));
             }
             ItemEvent::CiObserved {
                 status: CiStatus::Green | CiStatus::NoneAfterGrace,
             } => {
+                attempted_items.insert(id);
                 ready_at.entry(id).or_insert(rec.at);
+            }
+            ItemEvent::StartInitiated
+            | ItemEvent::StartAccepted { .. }
+            | ItemEvent::StartRefused { .. }
+            | ItemEvent::RunObserved { .. }
+            | ItemEvent::RunDone { .. }
+            | ItemEvent::RunEnded { .. }
+            | ItemEvent::Published { .. }
+            | ItemEvent::PublishFailed
+            | ItemEvent::CiObserved { .. }
+            | ItemEvent::HeadMoved { .. }
+            | ItemEvent::MergedObserved { .. }
+            | ItemEvent::ItemBudgetExceeded { .. }
+            | ItemEvent::KillSwitchAborted { .. } => {
+                attempted_items.insert(id);
             }
             _ => {}
         }
@@ -119,13 +156,10 @@ pub fn compute_metrics(
     let mut reverted_within_14d_count = 0u64;
     for commit in merged {
         seen_items.insert(commit.item_id.as_str());
-        let merge_sha_lower = commit.merge_sha.trim().to_ascii_lowercase();
         let was_reverted = reverts.iter().any(|rev| {
-            let rev_sha = rev.reverted_sha.trim().to_ascii_lowercase();
-            let sha_matches = !rev_sha.is_empty()
-                && (merge_sha_lower == rev_sha || merge_sha_lower.starts_with(&rev_sha));
             let delta = rev.reverted_at.saturating_sub(commit.merged_at);
-            sha_matches && (0..=REVERT_WINDOW_SECONDS).contains(&delta)
+            shas_match(&commit.merge_sha, &rev.reverted_sha)
+                && (0..=REVERT_WINDOW_SECONDS).contains(&delta)
         });
         if was_reverted {
             reverted_within_14d_count = reverted_within_14d_count.saturating_add(1);
@@ -139,6 +173,7 @@ pub fn compute_metrics(
         Some((reverted_within_14d_count as f64) / (merged_count as f64))
     };
 
+    let attempted_count = u64::try_from(attempted_items.len()).unwrap_or(u64::MAX);
     let ready_count = u64::try_from(ready_at.len()).unwrap_or(u64::MAX);
     let first_try_ready_count = u64::try_from(
         ready_at
@@ -147,10 +182,10 @@ pub fn compute_metrics(
             .count(),
     )
     .unwrap_or(u64::MAX);
-    let first_try_pass_rate = if ready_count == 0 {
+    let first_try_pass_rate = if attempted_count == 0 {
         None
     } else {
-        Some((first_try_ready_count as f64) / (ready_count as f64))
+        Some((first_try_ready_count as f64) / (attempted_count as f64))
     };
 
     let mut intake_to_ready_seconds: Vec<u64> = ready_at
@@ -181,6 +216,7 @@ pub fn compute_metrics(
 
     FactoryMetrics {
         total_items: u64::try_from(seen_items.len()).unwrap_or(u64::MAX),
+        attempted_count,
         merged_count,
         reverted_within_14d_count,
         revert_rate_14d,

@@ -26,6 +26,8 @@ const HELD_NONE: i32 = 0;
 const HELD_PROTECTED: i32 = 1;
 const HELD_NEEDS_HUMAN: i32 = 2;
 const HELD_CI_RED: i32 = 3;
+const HELD_ITEM_BUDGET: i32 = 4;
+const HELD_ISSUE_CLOSED: i32 = 5;
 
 const RUN_NONE: i32 = 0;
 const RUN_LIVE: i32 = 1;
@@ -38,6 +40,10 @@ const PR_NONE: i32 = 0;
 const PR_OPEN: i32 = 1;
 const PR_MERGED: i32 = 2;
 const PR_CLOSED: i32 = 3;
+
+const INBOX_NONE: i32 = 0;
+const INBOX_READY: i32 = 1;
+const INBOX_HELD: i32 = 2;
 
 const I_STAGE: usize = 0;
 const I_TRUST: usize = 1;
@@ -56,8 +62,10 @@ const I_AUTO_MERGE: usize = 13;
 const I_DONE_OBS: usize = 14;
 const I_MERGED_OBS: usize = 15;
 const I_RETRIED: usize = 16;
+const I_GATE_HOLD: usize = 17;
+const I_INBOX: usize = 18;
 
-const F_FACTORY: [&str; 17] = [
+const F_FACTORY: [&str; 19] = [
     "stage",
     "trust",
     "held",
@@ -75,12 +83,15 @@ const F_FACTORY: [&str; 17] = [
     "done_obs",
     "merged_obs",
     "retried",
+    "gate_hold",
+    "inbox",
 ];
 
-type FactoryState = [i32; 17];
+type FactoryState = [i32; 19];
 
 const INIT_FACTORY: FactoryState = [
-    ST_NONE, TRUST_NONE, HELD_NONE, 0, 0, 0, RUN_NONE, PR_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ST_NONE, TRUST_NONE, HELD_NONE, 0, 0, 0, RUN_NONE, PR_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    INBOX_NONE,
 ];
 
 #[derive(Clone, Copy)]
@@ -96,6 +107,11 @@ struct FactoryCfg {
     kill_switch_blocks_plan: bool,
     kill_switch_aborts_unpublished: bool,
     revalidate_on_head_move: bool,
+    forbid_retry_while_live_run: bool,
+    kill_switch_aborts_all_held_live_runs: bool,
+    crash_recovery_ignores_self_slot: bool,
+    gate_precedes_kill_switch: bool,
+    resolve_stale_inbox: bool,
 }
 
 impl Default for FactoryCfg {
@@ -112,12 +128,25 @@ impl Default for FactoryCfg {
             kill_switch_blocks_plan: true,
             kill_switch_aborts_unpublished: true,
             revalidate_on_head_move: true,
+            forbid_retry_while_live_run: true,
+            kill_switch_aborts_all_held_live_runs: true,
+            crash_recovery_ignores_self_slot: true,
+            gate_precedes_kill_switch: true,
+            resolve_stale_inbox: true,
         }
     }
 }
 
 fn is_terminal(stage: i32) -> bool {
     matches!(stage, ST_MERGED | ST_REJECTED | ST_REVERTED)
+}
+
+fn desired_inbox(stage: i32) -> i32 {
+    match stage {
+        ST_READY => INBOX_READY,
+        ST_HELD => INBOX_HELD,
+        _ => INBOX_NONE,
+    }
 }
 
 fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
@@ -139,6 +168,8 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     let done_obs = s[I_DONE_OBS];
     let merged_obs = s[I_MERGED_OBS];
     let retried = s[I_RETRIED];
+    let gate_hold = s[I_GATE_HOLD];
+    let inbox = s[I_INBOX];
 
     if live_runs > 1 {
         out.push(Step {
@@ -213,6 +244,11 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     };
 
     if is_terminal(stage) {
+        if kill == 0 && gate_hold == 0 && inbox != INBOX_NONE {
+            let mut nx = *s;
+            nx[I_INBOX] = INBOX_NONE;
+            push_prog(&mut out, "prog:종결 상태 ResolveInbox", nx);
+        }
         if !c.terminal_absorbing {
             let mut nx = *s;
             nx[I_STAGE] = ST_QUEUED;
@@ -229,6 +265,33 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         let mut nx = *s;
         nx[I_KILL] = 0;
         push_env(&mut out, "env:kill_switch 끔", nx);
+    }
+
+    if gate_hold == 0 {
+        let mut nx = *s;
+        nx[I_GATE_HOLD] = 1;
+        push_env(&mut out, "env:boot_hold_or_estop 켬", nx);
+    } else {
+        let mut nx = *s;
+        nx[I_GATE_HOLD] = 0;
+        push_env(&mut out, "env:boot_hold_or_estop 끔", nx);
+    }
+
+    if kill == 0 && gate_hold == 0 {
+        let want = desired_inbox(stage);
+        if want == INBOX_NONE && inbox != INBOX_NONE && c.resolve_stale_inbox {
+            let mut nx = *s;
+            nx[I_INBOX] = INBOX_NONE;
+            push_prog(&mut out, "prog:plan(ResolveInbox)", nx);
+        } else if want != INBOX_NONE && inbox == INBOX_NONE {
+            let mut nx = *s;
+            nx[I_INBOX] = want;
+            push_prog(&mut out, "prog:plan(RaiseInbox)", nx);
+        } else if want != INBOX_NONE && inbox != want && c.resolve_stale_inbox {
+            let mut nx = *s;
+            nx[I_INBOX] = want;
+            push_prog(&mut out, "prog:plan(ResolveInbox+RaiseInbox)", nx);
+        }
     }
 
     if stage == ST_NONE {
@@ -273,10 +336,11 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             push_env(&mut out, "human:Resume(kill switch 해제 확인)", nx);
         }
 
-        let can_start_normally = kill == 0 && resume_req == 0;
-        let can_start_violating_kill = kill == 1 && !c.kill_switch_blocks_plan && resume_req == 0;
+        let can_start_normally = kill == 0 && gate_hold == 0 && resume_req == 0;
+        let can_start_violating_kill =
+            kill == 1 && gate_hold == 0 && !c.kill_switch_blocks_plan && resume_req == 0;
         let can_start_violating_resume =
-            kill == 0 && resume_req == 1 && !c.require_resume_after_kill_switch;
+            kill == 0 && gate_hold == 0 && resume_req == 1 && !c.require_resume_after_kill_switch;
 
         if can_start_violating_kill {
             out.push(Step {
@@ -298,11 +362,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 let mut nx = *s;
                 nx[I_STAGE] = ST_BUILDING;
                 nx[I_ITEM_RUN] = req;
-                nx[I_LIVE_RUNS] = if board_run == RUN_LIVE {
-                    1
-                } else {
-                    live_runs + 1
-                };
+                nx[I_LIVE_RUNS] = live_runs + 1;
                 nx[I_BOARD_RUN] = RUN_LIVE;
                 push_prog(&mut out, "prog:plan(AfStart) -> building(run)", nx);
 
@@ -318,11 +378,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 let mut crash_after = *s;
                 crash_after[I_STAGE] = ST_BUILDING;
                 crash_after[I_ITEM_RUN] = 0;
-                crash_after[I_LIVE_RUNS] = if board_run == RUN_LIVE {
-                    1
-                } else {
-                    live_runs + 1
-                };
+                crash_after[I_LIVE_RUNS] = live_runs + 1;
                 crash_after[I_BOARD_RUN] = RUN_LIVE;
                 push_env(
                     &mut out,
@@ -362,7 +418,12 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                     "prog:부팅 복구 board에서 같은 request_id run 채택",
                     nx,
                 );
-            } else if c.persist_request_id_before_start && board_run != RUN_LIVE && kill == 0 {
+            } else if c.persist_request_id_before_start
+                && board_run != RUN_LIVE
+                && kill == 0
+                && gate_hold == 0
+                && c.crash_recovery_ignores_self_slot
+            {
                 let mut nx = *s;
                 nx[I_ITEM_RUN] = req;
                 nx[I_LIVE_RUNS] = 1;
@@ -372,7 +433,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                     "prog:부팅 복구 같은 request_id로 af start 재호출",
                     nx,
                 );
-            } else if !c.persist_request_id_before_start && kill == 0 {
+            } else if !c.persist_request_id_before_start && kill == 0 && gate_hold == 0 {
                 let mut dup = *s;
                 dup[I_ITEM_RUN] = req + 1;
                 dup[I_LIVE_RUNS] = live_runs + 1;
@@ -385,26 +446,31 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             }
         }
 
-        if kill == 1
-            && c.kill_switch_aborts_unpublished
-            && item_run != 0
-            && pr == PR_NONE
-            && board_run == RUN_LIVE
-        {
-            let mut nx = *s;
-            nx[I_STAGE] = ST_QUEUED;
-            nx[I_ITEM_RUN] = 0;
-            nx[I_LIVE_RUNS] = 0;
-            nx[I_BOARD_RUN] = RUN_ABORTED_KILL;
-            nx[I_RESUME_REQ] = 1;
-            push_prog(
-                &mut out,
-                "prog:plan(AfAbort) -> KillSwitchAborted -> queued(resume_required)",
-                nx,
-            );
+        if kill == 1 && item_run != 0 && pr == PR_NONE && board_run == RUN_LIVE {
+            if gate_hold == 1 && !c.gate_precedes_kill_switch {
+                out.push(Step {
+                    label: "mut:M07 boot_hold/estop 중 kill switch가 AfAbort를 냄".to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::Viol(
+                        "M07 boot_hold 또는 estop 중 kill switch가 AfAbort를 냈다",
+                    ),
+                });
+            } else if gate_hold == 0 && c.kill_switch_aborts_unpublished {
+                let mut nx = *s;
+                nx[I_STAGE] = ST_QUEUED;
+                nx[I_ITEM_RUN] = 0;
+                nx[I_LIVE_RUNS] = 0;
+                nx[I_BOARD_RUN] = RUN_ABORTED_KILL;
+                nx[I_RESUME_REQ] = 1;
+                push_prog(
+                    &mut out,
+                    "prog:plan(AfAbort) -> KillSwitchAborted -> queued(resume_required)",
+                    nx,
+                );
+            }
         }
 
-        if item_run != 0 && board_run == RUN_LIVE && kill == 0 {
+        if item_run != 0 && board_run == RUN_LIVE && kill == 0 && gate_hold == 0 {
             let mut done = *s;
             done[I_BOARD_RUN] = RUN_DONE;
             done[I_LIVE_RUNS] = 0;
@@ -427,6 +493,24 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 &mut out,
                 "env:RunObserved(waiting=human) -> held(needs_human)",
                 needs_h,
+            );
+
+            let mut budget_h = *s;
+            budget_h[I_STAGE] = ST_HELD;
+            budget_h[I_HELD] = HELD_ITEM_BUDGET;
+            push_env(
+                &mut out,
+                "env:ItemBudgetExceeded -> held(item_budget)",
+                budget_h,
+            );
+
+            let mut closed_h = *s;
+            closed_h[I_STAGE] = ST_HELD;
+            closed_h[I_HELD] = HELD_ISSUE_CLOSED;
+            push_env(
+                &mut out,
+                "env:IssueClosedObserved -> held(issue_closed)",
+                closed_h,
             );
 
             if !c.require_run_done_for_verifying {
@@ -452,14 +536,14 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     }
 
     if stage == ST_VERIFYING_PUBLISH {
-        if kill == 1 && !c.kill_switch_blocks_plan {
+        if kill == 1 && gate_hold == 0 && !c.kill_switch_blocks_plan {
             out.push(Step {
                 label: "mut:I6 kill switch 중 plan()이 AfPublish를 냄".to_string(),
                 kind: StepKind::Prog,
                 target: Outcome::Viol("I6 kill switch가 켜진 동안 plan()이 AfAbort 외 효과를 냈다"),
             });
         }
-        if kill == 0 {
+        if kill == 0 && gate_hold == 0 {
             let mut nx = *s;
             nx[I_STAGE] = ST_VERIFYING_GATES;
             nx[I_PR] = PR_OPEN;
@@ -468,7 +552,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         }
     }
 
-    if stage == ST_VERIFYING_GATES && kill == 0 {
+    if stage == ST_VERIFYING_GATES && kill == 0 && gate_hold == 0 {
         let mut pass = *s;
         pass[I_STAGE] = ST_VERIFYING_CI;
         pass[I_GATE_HEAD] = pr_head;
@@ -485,7 +569,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         push_env(&mut out, "env:GatesEvaluated(protected_path) -> held", prot);
     }
 
-    if stage == ST_VERIFYING_CI && kill == 0 {
+    if stage == ST_VERIFYING_CI && kill == 0 && gate_hold == 0 {
         let mut green = *s;
         green[I_STAGE] = ST_READY;
         if trust == TRUST_ADMITTED && !c.forbid_admitted_auto_merge {
@@ -549,11 +633,53 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     }
 
     if stage == ST_HELD {
+        if kill == 1 && item_run != 0 && pr == PR_NONE && board_run == RUN_LIVE {
+            let held_abort_allowed =
+                c.kill_switch_aborts_all_held_live_runs || held == HELD_NEEDS_HUMAN;
+            if gate_hold == 1 && !c.gate_precedes_kill_switch && held_abort_allowed {
+                out.push(Step {
+                    label: "mut:M07 boot_hold/estop 중 held에서 kill switch가 AfAbort를 냄"
+                        .to_string(),
+                    kind: StepKind::Prog,
+                    target: Outcome::Viol(
+                        "M07 boot_hold 또는 estop 중 kill switch가 AfAbort를 냈다",
+                    ),
+                });
+            } else if gate_hold == 0 && c.kill_switch_aborts_unpublished && held_abort_allowed {
+                let mut nx = *s;
+                nx[I_STAGE] = ST_QUEUED;
+                nx[I_HELD] = HELD_NONE;
+                nx[I_ITEM_RUN] = 0;
+                nx[I_LIVE_RUNS] = 0;
+                nx[I_BOARD_RUN] = RUN_ABORTED_KILL;
+                nx[I_RESUME_REQ] = 1;
+                push_prog(
+                    &mut out,
+                    "prog:held 중 plan(AfAbort) -> KillSwitchAborted -> queued(resume_required)",
+                    nx,
+                );
+            }
+        }
         if held == HELD_NEEDS_HUMAN && board_run == RUN_LIVE {
             let mut back = *s;
             back[I_STAGE] = ST_BUILDING;
             back[I_HELD] = HELD_NONE;
             push_env(&mut out, "env:waiting!=human -> building 복귀", back);
+        }
+        if item_run != 0 && board_run == RUN_LIVE && kill == 0 && gate_hold == 0 {
+            let mut hum_abort = *s;
+            hum_abort[I_BOARD_RUN] = RUN_ABORTED_HUMAN;
+            hum_abort[I_LIVE_RUNS] = 0;
+            push_env(
+                &mut out,
+                "env:held 중 사람이 터미널에서 run 중단",
+                hum_abort,
+            );
+
+            let mut run_fail = *s;
+            run_fail[I_BOARD_RUN] = RUN_FAILED;
+            run_fail[I_LIVE_RUNS] = 0;
+            push_env(&mut out, "env:held 중 run 실패", run_fail);
         }
         if board_run == RUN_ABORTED_HUMAN || board_run == RUN_FAILED {
             let mut fail = *s;
@@ -570,13 +696,15 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             merged[I_MERGED_OBS] = 1;
             push_env(&mut out, "env:held 중 MergedObserved -> merged", merged);
         }
-        if retried == 0 && live_runs == 0 {
+        if retried == 0 && (live_runs == 0 || !c.forbid_retry_while_live_run) {
             let mut retry = *s;
             retry[I_STAGE] = ST_QUEUED;
             retry[I_HELD] = HELD_NONE;
             retry[I_REQ] = req + 1;
             retry[I_ITEM_RUN] = 0;
-            retry[I_BOARD_RUN] = RUN_NONE;
+            if live_runs == 0 {
+                retry[I_BOARD_RUN] = RUN_NONE;
+            }
             retry[I_PR] = PR_NONE;
             retry[I_PR_HEAD] = 0;
             retry[I_GATE_HEAD] = 0;
@@ -622,12 +750,24 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
 fn sinks_factory(s: &FactoryState) -> Vec<&'static str> {
     let mut bad = Vec::new();
     if s[I_KILL] == 1
-        && s[I_STAGE] == ST_BUILDING
+        && s[I_GATE_HOLD] == 0
+        && matches!(s[I_STAGE], ST_BUILDING | ST_HELD)
         && s[I_ITEM_RUN] != 0
         && s[I_PR] == PR_NONE
         && s[I_BOARD_RUN] == RUN_LIVE
     {
         bad.push("I6");
+    }
+    if s[I_STAGE] == ST_BUILDING
+        && s[I_ITEM_RUN] == 0
+        && s[I_BOARD_RUN] != RUN_LIVE
+        && s[I_KILL] == 0
+        && s[I_GATE_HOLD] == 0
+    {
+        bad.push("RECOVERY");
+    }
+    if s[I_KILL] == 0 && s[I_GATE_HOLD] == 0 && s[I_INBOX] != desired_inbox(s[I_STAGE]) {
+        bad.push("INBOX");
     }
     bad
 }
@@ -734,6 +874,46 @@ fn factory_mutations() -> Vec<(FactoryCfg, &'static str, &'static [&'static str]
             "mut_head_move_no_recheck head 이동 뒤 재검증 생략",
             &["HEAD"],
         ),
+        (
+            FactoryCfg {
+                forbid_retry_while_live_run: false,
+                ..FactoryCfg::default()
+            },
+            "mut_retry_while_live_run 실행 중 run이 있는 Held에서 Retry 허용",
+            &["I2"],
+        ),
+        (
+            FactoryCfg {
+                kill_switch_aborts_all_held_live_runs: false,
+                ..FactoryCfg::default()
+            },
+            "mut_kill_switch_ignores_held_budget_closed Held(ItemBudget/IssueClosed) kill 중단 누락",
+            &["I6"],
+        ),
+        (
+            FactoryCfg {
+                crash_recovery_ignores_self_slot: false,
+                ..FactoryCfg::default()
+            },
+            "mut_crash_recovery_self_blocks 크래시 복구가 자기 빌드 슬롯에 막힘",
+            &["RECOVERY"],
+        ),
+        (
+            FactoryCfg {
+                gate_precedes_kill_switch: false,
+                ..FactoryCfg::default()
+            },
+            "mut_kill_switch_bypasses_gate boot_hold/estop보다 kill switch 우선",
+            &["M07"],
+        ),
+        (
+            FactoryCfg {
+                resolve_stale_inbox: false,
+                ..FactoryCfg::default()
+            },
+            "mut_stale_inbox_not_resolved 비종결 전이에서 기존 INBOX 미정리",
+            &["INBOX"],
+        ),
     ]
 }
 
@@ -762,7 +942,7 @@ fn check_case(name: &str, cfg: &FactoryCfg, must: &[&str], show: bool) -> bool {
 fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
-    println!("== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD) ==");
+    println!("== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, RECOVERY, M07, INBOX) ==");
     ok &= check_case("설계(모든 불변식 활성)", &FactoryCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
     for (cfg, name, must) in factory_mutations() {
@@ -792,6 +972,16 @@ mod tests {
         assert!(res.state_table.iter().any(|s| s[I_STAGE] == ST_MERGED));
         assert!(res.state_table.iter().any(|s| s[I_STAGE] == ST_REJECTED));
         assert!(res.state_table.iter().any(|s| s[I_STAGE] == ST_REVERTED));
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HELD] == HELD_ITEM_BUDGET)
+        );
+        assert!(
+            res.state_table
+                .iter()
+                .any(|s| s[I_HELD] == HELD_ISSUE_CLOSED)
+        );
     }
 
     #[test]
@@ -802,8 +992,12 @@ mod tests {
                 .into_iter()
                 .map(|n| n.split('(').next().unwrap_or("").to_string())
                 .collect();
-            for prop in must {
-                assert!(got.contains(*prop), "{name}: expected {prop}, got {got:?}");
+            for expected in must {
+                assert!(
+                    got.contains(*expected),
+                    "mutation {name} missed expected {expected}, got {:?}",
+                    got
+                );
             }
         }
     }

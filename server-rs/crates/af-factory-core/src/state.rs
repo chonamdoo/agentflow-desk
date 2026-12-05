@@ -150,6 +150,7 @@ pub enum HeldPreviousStage {
     },
     Ready {
         run: String,
+        done_sha: String,
         pr: PrRef,
         head_sha: String,
     },
@@ -179,6 +180,7 @@ pub enum StageData {
     },
     Ready {
         run: String,
+        done_sha: String,
         pr: PrRef,
         head_sha: String,
     },
@@ -260,6 +262,27 @@ impl ItemState {
 
     pub fn work_key(&self) -> String {
         format!("issue:{}#{}", self.issue.repo, self.issue.number)
+    }
+
+    pub fn live_build_run(&self) -> Option<&str> {
+        match &self.data {
+            StageData::Building { run, .. } => run.as_deref(),
+            StageData::Held { previous, .. } => match previous.as_ref() {
+                HeldPreviousStage::Building { run, .. } => run.as_deref(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn is_unpublished_build(&self) -> bool {
+        match &self.data {
+            StageData::Building { .. } => true,
+            StageData::Held { previous, .. } => {
+                matches!(previous.as_ref(), HeldPreviousStage::Building { .. })
+            }
+            _ => false,
+        }
     }
 
     pub fn active_run(&self) -> Option<&str> {

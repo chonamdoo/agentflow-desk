@@ -157,7 +157,7 @@ pub trait FactoryClock { fn now(&self) -> Timestamp; fn local_day(&self) -> Loca
 | `queued` | 빌드 자리를 기다린다 | `type`, `trust`, `request_id`(미리 만든다) |
 | `building` | `af start`를 요청했거나 run이 살아 있다. run 안의 verify와 리뷰를 포함한다 | `request_id`, `run?` |
 | `verifying` | `run.done`을 봤다. 하위 단계는 `publish` → `gates` → `ci` | `run`, `done_sha`, `pr?`, `gates?` |
-| `ready` | PR이 열렸고 검사가 모두 통과했다. 사람의 병합을 기다린다 | `run`, `pr`, `head_sha` |
+| `ready` | PR이 열렸고 검사가 모두 통과했다. 사람의 병합을 기다린다 | `run`, `done_sha`, `pr`, `head_sha` |
 | `held` | 사람이 풀어야 한다. 사유는 닫힌 열거형 `HeldReason` | `reason`, 직전 단계 |
 | `watching` (2차) | 병합됐다. 기본 브랜치 CI를 본다 | `merge_sha`, `since` |
 | `merged` | board가 그 run의 PR을 병합됨으로 보인다 | `merge_sha` |
@@ -173,24 +173,28 @@ pub trait FactoryClock { fn now(&self) -> Timestamp; fn local_day(&self) -> Loca
 |---|---|---|
 | `IssueSeen{trusted}` | 접수 | (없음) → `candidate` → `queued`(신뢰) 또는 `ignored`(비신뢰) |
 | `Admitted{by}` | `POST factory/admit` | `ignored` → `queued`(`trust = admitted`) |
+| `StartInitiated` | 루프(`af start` 직전) | `queued` → `building{run: None}`. 호출 직전에 `request_id`와 단계를 남겨 크래시 복구(T6)에서 같은 `request_id`를 다시 쓰기 위함 |
 | `StartAccepted{run}` | `af start` 결과 또는 board의 같은 origin | `queued` → `building`. `building{run: None}` → `building{run}` |
-| `StartRefused{code}` | `af start` 결과 | `queued` → `failed`. 일시적 거절은 사건을 만들지 않는다 |
+| `StartRefused{code}` | `af start` 결과 | `queued`·`building{run: None}` → `failed`. 일시적 거절은 사건을 만들지 않는다. `StartInitiated` 뒤나 크래시 복구 중 영구 거절이 돌아오는 경우를 포함하기 위함 |
 | `RunObserved{desired, waiting}` | board | `building` 유지. `waiting.kind == human`이면 → `held(needs_human)`, 풀리면 되돌아온다 |
-| `RunDone{sha}` | board(`desired == "done"`) | `building` → `verifying(publish)` |
+| `RunDone{sha}` | board(`desired == "done"`) | `building{run: Some}`·`held(needs_human, 직전 building{run: Some})` → `verifying(publish)`. 사람 대기 중이던 run이 다음 pass 사이에 곧바로 `run.done`으로 끝나는 경우를 받기 위함 |
 | `RunEnded{aborted\|failed}` | board | `building`·`held` → `failed` |
 | `Published{pr}` | `af publish` 결과 또는 board의 `prs[]` | `verifying(publish)` → `verifying(gates)` |
 | `PublishFailed` | `af publish` 3회 실패 | → `held(publish_failed)` |
 | `GatesEvaluated{report}` | 순수 검사 | 통과 → `verifying(ci)`. 보호 경로 → `held(protected_path)`. 크기 초과 → `held(too_large)`. diff 불완전 → `held(diff_incomplete)` |
 | `CiObserved{green\|none_after_grace}` | `GithubPort` | `verifying(ci)` → `ready` |
 | `CiObserved{red}` | `GithubPort` | → `held(ci_red)`. 실패 1건으로 센다 |
-| `HeadMoved{sha}` | `GithubPort` | `ready` → `verifying(gates)`. 검사는 head 커밋 하나에만 유효하다 |
+| `HeadMoved{sha}` | `GithubPort` | `ready`·`verifying(gates\|ci)` → `verifying(gates)`(`done_sha` 유지). 검사는 head 커밋 하나에만 유효하다 |
 | `MergedObserved{sha}` | board의 `prs[].merged` | `ready`·`held` → `merged`(2차부터 `watching`) |
+| `WatchingCompleted` (2차) | 기본 브랜치 CI 감시 | `watching` → `merged`. 2차 기본 브랜치 CI 감시 기간이 회귀 없이 끝나면 종결 상태로 닫기 위함 |
+| `RevertedObserved{revert_pr}` (2차) | board의 revert PR 병합 | `watching` → `reverted`. 2차에서 revert PR 병합이 관측되면 종결 `reverted`로 닫기 위함 |
 | `PrClosedObserved` | `GithubPort` | → `rejected(pr_closed)` |
 | `IssueClosedObserved` | `GithubPort` | `candidate`·`queued`·`ignored` → `rejected(issue_closed)`. `building` 이후 → `held(issue_closed)` |
 | `ItemBudgetExceeded` | 비용 조회 | `building`·`verifying` → `held(item_budget)` |
-| `Retry` | 사람 | `failed`·`held` → `queued`. 새 `request_id`를 만든다 |
+| `Retry` | 사람 | `failed`·`held(실행 중 run 없음)` → `queued`. 새 `request_id`를 만든다. 실행 중 `building` run이 남은 `held`에서는 I2 보호를 위해 거절한다 |
 | `Dismiss` | 사람 | 끝나지 않은 모든 단계 → `rejected(dismissed)` |
-| `KillSwitchAborted` | kill pass | `building`(PR 없음) → `queued`(`resume_required = true`) |
+| `KillSwitchAborted` | kill pass | `building`·`held(직전 building, 사유 무관, PR 없음)` → `queued`(`resume_required = true`) |
+| `Resume` | 사람 | `queued(resume_required = true)` → `queued(resume_required = false)`. kill switch 중단 항목이 사람 재개 뒤에만 다시 시작되도록 I4(X19)를 닫기 위함 |
 
 지켜야 할 불변식(모델과 단위 시험이 본다):
 

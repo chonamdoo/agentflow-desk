@@ -2,8 +2,8 @@ use af_factory_core::{
     AbortCause, AutonomyMode, BoardRunObs, CiStatus, Effect, FactoryLimits, GateReport, HeldReason,
     InboxKind, InboxPriority, IssueRef, ItemEvent, ItemStage, ItemState, LocalDay, LoopPhase,
     LoopState, Observations, PauseReason, PrRef, Rejected, RejectedReason, RunDesired,
-    RunEndOutcome, StageData, TrustKind, VerifySubstage, WaitingKind, WorkType, admit_issue, next,
-    plan,
+    RunEndOutcome, StageData, StopReason, TrustKind, VerifySubstage, WaitingKind, WorkType,
+    admit_issue, next, plan,
 };
 use af_review_gate::manifest::DiffIntegrity;
 
@@ -155,7 +155,7 @@ fn happy_path_reaches_ready_and_merged() {
         &active_loop(),
         &limits_with_budget(20.0),
         &Observations {
-            inbox_open: true,
+            open_inbox: Some(InboxKind::ReadyToMerge),
             ..Observations::default()
         },
     );
@@ -601,7 +601,7 @@ fn invariant_i6_kill_switch_plan_emits_only_af_abort_for_unpublished_builds() {
             &killed,
             &limits,
             &Observations {
-                inbox_open: true,
+                open_inbox: Some(InboxKind::ReadyToMerge),
                 ..Observations::default()
             }
         )
@@ -785,5 +785,852 @@ fn loop_phase_and_budget_pause_allow_in_flight_publish_but_block_new_starts() {
     assert_eq!(
         next_day.compute_phase(&[verifying], &limits),
         LoopPhase::Verifying
+    );
+}
+
+#[test]
+fn retry_rejected_when_held_wraps_live_build_run() {
+    let queued = admit_issue(
+        "item-r1",
+        sample_issue(50, "alice", 1000),
+        true,
+        WorkType::Bug,
+        Some("req-50".to_string()),
+    )
+    .expect("queued");
+    let building = next(
+        &queued,
+        ItemEvent::StartAccepted {
+            run: "run-50".to_string(),
+        },
+    )
+    .expect("building");
+
+    let held_needs_human = next(
+        &building,
+        ItemEvent::RunObserved {
+            desired: RunDesired::Live,
+            waiting: WaitingKind::Human,
+        },
+    )
+    .expect("held needs_human");
+    let held_item_budget = next(&building, ItemEvent::ItemBudgetExceeded { spent_usd: 15.0 })
+        .expect("held item_budget");
+    let held_issue_closed = next(&building, ItemEvent::IssueClosedObserved).expect("held closed");
+
+    for held_live in [&held_needs_human, &held_item_budget, &held_issue_closed] {
+        let err = next(
+            held_live,
+            ItemEvent::Retry {
+                new_request_id: "req-50-retry".to_string(),
+            },
+        )
+        .expect_err("retry must reject while build run is live");
+        assert_eq!(
+            err,
+            Rejected::LiveRunActive {
+                run: "run-50".to_string(),
+            }
+        );
+    }
+
+    let ended = next(
+        &held_item_budget,
+        ItemEvent::RunEnded {
+            outcome: RunEndOutcome::Failed,
+            code: Some("budget_stop".to_string()),
+        },
+    )
+    .expect("run ended");
+    let retried_after_end = next(
+        &ended,
+        ItemEvent::Retry {
+            new_request_id: "req-50-retry".to_string(),
+        },
+    )
+    .expect("retry after run ended");
+    assert_eq!(retried_after_end.stage(), ItemStage::Queued);
+
+    let verifying = next(
+        &building,
+        ItemEvent::RunDone {
+            sha: "sha-50".to_string(),
+        },
+    )
+    .expect("run done");
+    let held_verifying_budget = next(
+        &verifying,
+        ItemEvent::ItemBudgetExceeded { spent_usd: 15.0 },
+    )
+    .expect("held verifying budget");
+    let retried_verifying = next(
+        &held_verifying_budget,
+        ItemEvent::Retry {
+            new_request_id: "req-50-v".to_string(),
+        },
+    )
+    .expect("retry allowed when verifying run already done");
+    assert_eq!(retried_verifying.stage(), ItemStage::Queued);
+
+    let ready = drive_to_ready(true);
+    let held_ready_closed = next(&ready, ItemEvent::IssueClosedObserved).expect("held ready");
+    let retried_ready = next(
+        &held_ready_closed,
+        ItemEvent::Retry {
+            new_request_id: "req-ready-retry".to_string(),
+        },
+    )
+    .expect("retry allowed from held wrapping ready");
+    assert_eq!(retried_ready.stage(), ItemStage::Queued);
+}
+
+#[test]
+fn kill_switch_aborts_every_held_live_build_regardless_of_reason() {
+    let limits = limits_with_budget(50.0);
+    let mut killed = active_loop();
+    killed.project_kill_switch = true;
+
+    let queued = admit_issue(
+        "item-k1",
+        sample_issue(51, "alice", 1000),
+        true,
+        WorkType::Bug,
+        Some("req-51".to_string()),
+    )
+    .expect("queued");
+    let building = next(
+        &queued,
+        ItemEvent::StartAccepted {
+            run: "run-51".to_string(),
+        },
+    )
+    .expect("building");
+
+    let held_needs_human = next(
+        &building,
+        ItemEvent::RunObserved {
+            desired: RunDesired::Live,
+            waiting: WaitingKind::Human,
+        },
+    )
+    .expect("held needs_human");
+    let held_item_budget = next(&building, ItemEvent::ItemBudgetExceeded { spent_usd: 20.0 })
+        .expect("held item_budget");
+    let held_issue_closed =
+        next(&building, ItemEvent::IssueClosedObserved).expect("held issue_closed");
+
+    for (idx, held_live) in [held_needs_human, held_item_budget, held_issue_closed]
+        .into_iter()
+        .enumerate()
+    {
+        let effects = plan(&held_live, &killed, &limits, &Observations::default());
+        assert_eq!(
+            effects,
+            vec![Effect::AfAbort {
+                item_id: "item-k1".to_string(),
+                run: "run-51".to_string(),
+                cause: AbortCause::User,
+            }]
+        );
+        let aborted = next(
+            &held_live,
+            ItemEvent::KillSwitchAborted {
+                next_request_id: format!("req-51-after-{idx}"),
+            },
+        )
+        .expect("kill_switch_aborted must accept every held live build");
+        assert!(matches!(
+            aborted.data,
+            StageData::Queued {
+                resume_required: true,
+                ..
+            }
+        ));
+    }
+
+    let verifying = next(
+        &building,
+        ItemEvent::RunDone {
+            sha: "sha-51".to_string(),
+        },
+    )
+    .expect("done");
+    let held_verifying_budget = next(
+        &verifying,
+        ItemEvent::ItemBudgetExceeded { spent_usd: 20.0 },
+    )
+    .expect("held verifying");
+    assert!(
+        plan(
+            &held_verifying_budget,
+            &killed,
+            &limits,
+            &Observations::default()
+        )
+        .is_empty()
+    );
+    assert!(matches!(
+        next(
+            &held_verifying_budget,
+            ItemEvent::KillSwitchAborted {
+                next_request_id: "req-51-nope".to_string(),
+            }
+        ),
+        Err(Rejected::InvalidTransition { .. })
+    ));
+}
+
+#[test]
+fn crash_recovery_after_start_initiated_not_blocked_by_own_build_slot() {
+    let limits = limits_with_budget(20.0);
+    assert_eq!(limits.max_concurrent_builds, 1);
+
+    let queued = admit_issue(
+        "item-crash",
+        sample_issue(52, "alice", 1000),
+        true,
+        WorkType::Bug,
+        Some("req-crash-52".to_string()),
+    )
+    .expect("queued");
+    let building_no_run = next(&queued, ItemEvent::StartInitiated).expect("initiated");
+
+    let mut restarted_loop = active_loop();
+    restarted_loop.active_builds = 1;
+    let effects = plan(
+        &building_no_run,
+        &restarted_loop,
+        &limits,
+        &Observations::default(),
+    );
+    assert_eq!(
+        effects,
+        vec![Effect::AfStart {
+            item_id: "item-crash".to_string(),
+            origin: "issue:52".to_string(),
+            request_id: "req-crash-52".to_string(),
+            title: "Fix issue #52".to_string(),
+        }]
+    );
+
+    let mut crowded_loop = active_loop();
+    crowded_loop.active_builds = 2;
+    assert!(
+        plan(
+            &building_no_run,
+            &crowded_loop,
+            &limits,
+            &Observations::default()
+        )
+        .is_empty()
+    );
+
+    let mut zero_slot_limits = limits.clone();
+    zero_slot_limits.max_concurrent_builds = 0;
+    assert!(
+        plan(
+            &building_no_run,
+            &restarted_loop,
+            &zero_slot_limits,
+            &Observations::default()
+        )
+        .is_empty()
+    );
+
+    let mut paused_loop = restarted_loop.clone();
+    paused_loop.paused_reason = Some(PauseReason::DailyBudget);
+    assert!(
+        plan(
+            &building_no_run,
+            &paused_loop,
+            &limits,
+            &Observations::default()
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn boot_hold_and_estop_take_precedence_over_kill_switch() {
+    let limits = limits_with_budget(50.0);
+    let queued = admit_issue(
+        "item-m07",
+        sample_issue(53, "alice", 1000),
+        true,
+        WorkType::Bug,
+        Some("req-53".to_string()),
+    )
+    .expect("queued");
+    let building = next(
+        &queued,
+        ItemEvent::StartAccepted {
+            run: "run-53".to_string(),
+        },
+    )
+    .expect("building");
+    let held_budget =
+        next(&building, ItemEvent::ItemBudgetExceeded { spent_usd: 25.0 }).expect("held budget");
+
+    let mut boot_hold_and_kill = active_loop();
+    boot_hold_and_kill.boot_hold = true;
+    boot_hold_and_kill.global_kill_switch = true;
+    boot_hold_and_kill.project_kill_switch = true;
+    assert_eq!(
+        boot_hold_and_kill.gate_stop_reason(),
+        Some(StopReason::BootHold)
+    );
+    assert!(
+        plan(
+            &building,
+            &boot_hold_and_kill,
+            &limits,
+            &Observations::default()
+        )
+        .is_empty()
+    );
+    assert!(
+        plan(
+            &held_budget,
+            &boot_hold_and_kill,
+            &limits,
+            &Observations::default()
+        )
+        .is_empty()
+    );
+
+    let mut estop_and_kill = active_loop();
+    estop_and_kill.estop = true;
+    estop_and_kill.global_kill_switch = true;
+    estop_and_kill.project_kill_switch = true;
+    assert_eq!(estop_and_kill.gate_stop_reason(), Some(StopReason::Estop));
+    assert!(
+        plan(
+            &building,
+            &estop_and_kill,
+            &limits,
+            &Observations::default()
+        )
+        .is_empty()
+    );
+    assert!(
+        plan(
+            &held_budget,
+            &estop_and_kill,
+            &limits,
+            &Observations::default()
+        )
+        .is_empty()
+    );
+
+    let mut disabled_and_kill = active_loop();
+    disabled_and_kill.enabled = false;
+    disabled_and_kill.project_kill_switch = true;
+    assert_eq!(
+        disabled_and_kill.gate_stop_reason(),
+        Some(StopReason::Disabled)
+    );
+    assert!(
+        plan(
+            &building,
+            &disabled_and_kill,
+            &limits,
+            &Observations::default()
+        )
+        .is_empty()
+    );
+
+    let mut only_kill = active_loop();
+    only_kill.project_kill_switch = true;
+    assert_eq!(
+        only_kill.gate_stop_reason(),
+        Some(StopReason::ProjectKillSwitch)
+    );
+    assert_eq!(
+        plan(&building, &only_kill, &limits, &Observations::default()),
+        vec![Effect::AfAbort {
+            item_id: "item-m07".to_string(),
+            run: "run-53".to_string(),
+            cause: AbortCause::User,
+        }]
+    );
+}
+
+#[test]
+fn inbox_entry_resolved_or_replaced_when_leaving_raising_stage() {
+    let limits = limits_with_budget(50.0);
+    let lp = active_loop();
+
+    let ready = drive_to_ready(true);
+    assert_eq!(
+        plan(&ready, &lp, &limits, &Observations::default()),
+        vec![Effect::RaiseInbox {
+            item_id: "item-1".to_string(),
+            kind: InboxKind::ReadyToMerge,
+            priority: InboxPriority::Normal,
+        }]
+    );
+    assert!(
+        plan(
+            &ready,
+            &lp,
+            &limits,
+            &Observations {
+                open_inbox: Some(InboxKind::ReadyToMerge),
+                ..Observations::default()
+            }
+        )
+        .is_empty()
+    );
+
+    let verifying_gates = next(
+        &ready,
+        ItemEvent::HeadMoved {
+            sha: "sha-2".to_string(),
+        },
+    )
+    .expect("head moved");
+    assert_eq!(
+        plan(
+            &verifying_gates,
+            &lp,
+            &limits,
+            &Observations {
+                open_inbox: Some(InboxKind::ReadyToMerge),
+                ..Observations::default()
+            }
+        ),
+        vec![Effect::ResolveInbox {
+            item_id: "item-1".to_string(),
+        }]
+    );
+
+    let held_protected = next(
+        &verifying_gates,
+        ItemEvent::GatesEvaluated {
+            report: GateReport {
+                passed: false,
+                head_sha: "sha-2".to_string(),
+                reviewable_lines: 3,
+                reviewable_files: 1,
+                protected_paths: vec![".github/workflows/ci.yml".to_string()],
+                diff_integrity: DiffIntegrity::Complete,
+                failure_reason: Some(HeldReason::ProtectedPath),
+            },
+            at: 2500,
+        },
+    )
+    .expect("held protected");
+    assert_eq!(
+        plan(
+            &held_protected,
+            &lp,
+            &limits,
+            &Observations {
+                open_inbox: Some(InboxKind::ReadyToMerge),
+                ..Observations::default()
+            }
+        ),
+        vec![
+            Effect::ResolveInbox {
+                item_id: "item-1".to_string(),
+            },
+            Effect::RaiseInbox {
+                item_id: "item-1".to_string(),
+                kind: InboxKind::Held {
+                    reason: HeldReason::ProtectedPath,
+                },
+                priority: InboxPriority::Normal,
+            },
+        ]
+    );
+
+    let held_issue_closed = next(&ready, ItemEvent::IssueClosedObserved).expect("direct held");
+    assert_eq!(
+        plan(
+            &held_issue_closed,
+            &lp,
+            &limits,
+            &Observations {
+                open_inbox: Some(InboxKind::ReadyToMerge),
+                ..Observations::default()
+            }
+        ),
+        vec![
+            Effect::ResolveInbox {
+                item_id: "item-1".to_string(),
+            },
+            Effect::RaiseInbox {
+                item_id: "item-1".to_string(),
+                kind: InboxKind::Held {
+                    reason: HeldReason::IssueClosed,
+                },
+                priority: InboxPriority::Normal,
+            },
+        ]
+    );
+
+    let retried_queued = next(
+        &held_protected,
+        ItemEvent::Retry {
+            new_request_id: "req-retry-inbox".to_string(),
+        },
+    )
+    .expect("retry");
+    assert_eq!(
+        plan(
+            &retried_queued,
+            &lp,
+            &limits,
+            &Observations {
+                open_inbox: Some(InboxKind::Held {
+                    reason: HeldReason::ProtectedPath,
+                }),
+                ..Observations::default()
+            }
+        ),
+        vec![
+            Effect::ResolveInbox {
+                item_id: "item-1".to_string(),
+            },
+            Effect::AfStart {
+                item_id: "item-1".to_string(),
+                origin: "issue:10".to_string(),
+                request_id: "req-retry-inbox".to_string(),
+                title: "Fix issue #10".to_string(),
+            },
+        ]
+    );
+
+    assert_eq!(
+        plan(
+            &ready,
+            &lp,
+            &limits,
+            &Observations {
+                open_inbox: Some(InboxKind::Held {
+                    reason: HeldReason::CiRed,
+                }),
+                ..Observations::default()
+            }
+        ),
+        vec![
+            Effect::ResolveInbox {
+                item_id: "item-1".to_string(),
+            },
+            Effect::RaiseInbox {
+                item_id: "item-1".to_string(),
+                kind: InboxKind::ReadyToMerge,
+                priority: InboxPriority::Normal,
+            },
+        ]
+    );
+}
+
+#[test]
+fn head_moved_from_ready_preserves_original_run_done_sha() {
+    let queued = admit_issue(
+        "item-sha",
+        sample_issue(54, "alice", 1000),
+        true,
+        WorkType::Bug,
+        Some("req-54".to_string()),
+    )
+    .expect("queued");
+    let building = next(
+        &queued,
+        ItemEvent::StartAccepted {
+            run: "run-54".to_string(),
+        },
+    )
+    .expect("building");
+    let verifying_pub = next(
+        &building,
+        ItemEvent::RunDone {
+            sha: "done-sha-original".to_string(),
+        },
+    )
+    .expect("run done");
+    let verifying_gates = next(
+        &verifying_pub,
+        ItemEvent::Published {
+            pr: PrRef {
+                number: 54,
+                url: "https://example.invalid/pr/54".to_string(),
+                head_sha: "pr-head-1".to_string(),
+            },
+        },
+    )
+    .expect("published");
+    let verifying_ci = next(
+        &verifying_gates,
+        ItemEvent::GatesEvaluated {
+            report: passing_gate_report("pr-head-1"),
+            at: 2000,
+        },
+    )
+    .expect("gates");
+    let ready = next(
+        &verifying_ci,
+        ItemEvent::CiObserved {
+            status: CiStatus::Green,
+        },
+    )
+    .expect("ready");
+    assert!(matches!(
+        &ready.data,
+        StageData::Ready {
+            done_sha,
+            head_sha,
+            ..
+        } if done_sha == "done-sha-original" && head_sha == "pr-head-1"
+    ));
+
+    let moved_1 = next(
+        &ready,
+        ItemEvent::HeadMoved {
+            sha: "pr-head-2".to_string(),
+        },
+    )
+    .expect("head moved 1");
+    assert!(matches!(
+        &moved_1.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            done_sha,
+            pr: Some(pr),
+            ..
+        } if done_sha == "done-sha-original" && pr.head_sha == "pr-head-2"
+    ));
+
+    let rechecked = next(
+        &moved_1,
+        ItemEvent::GatesEvaluated {
+            report: passing_gate_report("pr-head-2"),
+            at: 2500,
+        },
+    )
+    .expect("rechecked");
+    let ready_2 = next(
+        &rechecked,
+        ItemEvent::CiObserved {
+            status: CiStatus::Green,
+        },
+    )
+    .expect("ready 2");
+    let moved_2 = next(
+        &ready_2,
+        ItemEvent::HeadMoved {
+            sha: "pr-head-3".to_string(),
+        },
+    )
+    .expect("head moved 2");
+    assert!(matches!(
+        &moved_2.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            done_sha,
+            pr: Some(pr),
+            ..
+        } if done_sha == "done-sha-original" && pr.head_sha == "pr-head-3"
+    ));
+}
+
+#[test]
+fn model_conformance_retry_and_kill_switch_guard_table() {
+    fn model_allows_retry(stage: ItemStage, has_live_run: bool) -> bool {
+        match stage {
+            ItemStage::Failed => !has_live_run,
+            ItemStage::Held => !has_live_run,
+            _ => false,
+        }
+    }
+
+    fn model_kill_switch_emits_abort(
+        is_unpublished_build: bool,
+        has_live_run: bool,
+        kill: bool,
+        gate_hold: bool,
+    ) -> bool {
+        kill && !gate_hold && is_unpublished_build && has_live_run
+    }
+
+    fn model_allows_kill_switch_aborted(is_unpublished_build: bool) -> bool {
+        is_unpublished_build
+    }
+
+    let limits = limits_with_budget(50.0);
+    let queued = admit_issue(
+        "item-conf",
+        sample_issue(60, "alice", 1000),
+        true,
+        WorkType::Bug,
+        Some("req-60".to_string()),
+    )
+    .expect("queued");
+    let building_live = next(
+        &queued,
+        ItemEvent::StartAccepted {
+            run: "run-60".to_string(),
+        },
+    )
+    .expect("building");
+    let held_needs_human = next(
+        &building_live,
+        ItemEvent::RunObserved {
+            desired: RunDesired::Live,
+            waiting: WaitingKind::Human,
+        },
+    )
+    .expect("held needs_human");
+    let held_budget_live = next(
+        &building_live,
+        ItemEvent::ItemBudgetExceeded { spent_usd: 10.0 },
+    )
+    .expect("held budget live");
+    let held_closed_live =
+        next(&building_live, ItemEvent::IssueClosedObserved).expect("held closed live");
+    let failed = next(
+        &building_live,
+        ItemEvent::RunEnded {
+            outcome: RunEndOutcome::Failed,
+            code: Some("review_limit".to_string()),
+        },
+    )
+    .expect("failed");
+
+    let verifying_done = next(
+        &building_live,
+        ItemEvent::RunDone {
+            sha: "sha-60".to_string(),
+        },
+    )
+    .expect("done");
+    let held_budget_verifying = next(
+        &verifying_done,
+        ItemEvent::ItemBudgetExceeded { spent_usd: 10.0 },
+    )
+    .expect("held verifying");
+    let ready = drive_to_ready(true);
+    let held_closed_ready = next(&ready, ItemEvent::IssueClosedObserved).expect("held ready");
+
+    let states = [
+        ("queued", &queued),
+        ("building_live", &building_live),
+        ("held_needs_human_live", &held_needs_human),
+        ("held_budget_live", &held_budget_live),
+        ("held_closed_live", &held_closed_live),
+        ("failed", &failed),
+        ("verifying_done", &verifying_done),
+        ("held_budget_verifying", &held_budget_verifying),
+        ("ready", &ready),
+        ("held_closed_ready", &held_closed_ready),
+    ];
+
+    for (label, item) in states {
+        let has_live_run = item.live_build_run().is_some();
+        let is_unpublished_build = item.is_unpublished_build();
+
+        let core_retry_ok = next(
+            item,
+            ItemEvent::Retry {
+                new_request_id: "req-60-retry".to_string(),
+            },
+        )
+        .is_ok();
+        assert_eq!(
+            core_retry_ok,
+            model_allows_retry(item.stage(), has_live_run),
+            "retry conformance mismatch on {label}"
+        );
+
+        let core_kill_aborted_ok = next(
+            item,
+            ItemEvent::KillSwitchAborted {
+                next_request_id: "req-60-kill".to_string(),
+            },
+        )
+        .is_ok();
+        assert_eq!(
+            core_kill_aborted_ok,
+            model_allows_kill_switch_aborted(is_unpublished_build),
+            "kill_switch_aborted conformance mismatch on {label}"
+        );
+
+        for (kill, boot_hold, estop) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut lp = active_loop();
+            lp.project_kill_switch = kill;
+            lp.boot_hold = boot_hold;
+            lp.estop = estop;
+            let effects = plan(item, &lp, &limits, &Observations::default());
+            let core_emitted_abort = effects
+                .iter()
+                .any(|eff| matches!(eff, Effect::AfAbort { .. }));
+            let expected_abort = model_kill_switch_emits_abort(
+                is_unpublished_build,
+                has_live_run,
+                kill,
+                boot_hold || estop,
+            );
+            assert_eq!(
+                core_emitted_abort, expected_abort,
+                "kill switch plan conformance mismatch on {label} (kill={kill}, boot_hold={boot_hold}, estop={estop})"
+            );
+            if kill {
+                assert!(
+                    effects
+                        .iter()
+                        .all(|eff| matches!(eff, Effect::AfAbort { .. })),
+                    "I6 violated on {label}"
+                );
+            }
+        }
+    }
+
+    let mut killed = active_loop();
+    killed.project_kill_switch = true;
+    assert!(
+        next(
+            &held_budget_live,
+            ItemEvent::Retry {
+                new_request_id: "req-60-bad".to_string(),
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(
+        plan(
+            &held_budget_live,
+            &killed,
+            &limits,
+            &Observations::default()
+        ),
+        vec![Effect::AfAbort {
+            item_id: "item-conf".to_string(),
+            run: "run-60".to_string(),
+            cause: AbortCause::User,
+        }]
+    );
+    let requeued = next(
+        &held_budget_live,
+        ItemEvent::KillSwitchAborted {
+            next_request_id: "req-60-next".to_string(),
+        },
+    )
+    .expect("kill aborted");
+    assert!(plan(&requeued, &active_loop(), &limits, &Observations::default()).is_empty());
+    let resumed = next(&requeued, ItemEvent::Resume).expect("resume");
+    assert_eq!(
+        plan(&resumed, &active_loop(), &limits, &Observations::default()),
+        vec![Effect::AfStart {
+            item_id: "item-conf".to_string(),
+            origin: "issue:60".to_string(),
+            request_id: "req-60-next".to_string(),
+            title: "Fix issue #60".to_string(),
+        }]
     );
 }

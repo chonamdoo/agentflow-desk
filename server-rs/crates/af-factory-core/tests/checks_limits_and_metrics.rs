@@ -6,8 +6,8 @@ use af_factory_core::{
     REVERT_WINDOW_SECONDS, Rejected, RevertCommit, RunEndOutcome, WorkType, admit_issue,
     classify_by_labels, compute_metrics, counts_as_consecutive_failure, evaluate_ci,
     evaluate_gates, is_issue_eligible_for_intake, is_protected_path, is_transient_start_code,
-    is_trusted_author, next, parse_reverted_sha_from_commit_message, plan, sort_queued_items,
-    validate_limits_for_mode,
+    is_trusted_author, next, parse_reverted_sha_from_commit_message, plan, shas_match,
+    sort_queued_items, validate_limits_for_mode,
 };
 use af_review_gate::manifest::DiffIntegrity;
 use af_review_gate::policy::GatePolicy;
@@ -556,6 +556,7 @@ fn metrics_computes_revert_rate_first_try_rate_latency_and_costs() {
 
     let summary = compute_metrics(&events, &merged, &reverts, &costs);
     assert_eq!(summary.total_items, 2);
+    assert_eq!(summary.attempted_count, 2);
     assert_eq!(summary.merged_count, 2);
     assert_eq!(summary.reverted_within_14d_count, 1);
     assert_eq!(summary.revert_rate_14d, Some(0.5));
@@ -573,4 +574,118 @@ fn metrics_computes_revert_rate_first_try_rate_latency_and_costs() {
     let decoded: af_factory_core::FactoryMetrics =
         serde_json::from_str(&encoded).expect("deserialize metrics");
     assert_eq!(decoded, summary);
+}
+
+#[test]
+fn first_try_pass_rate_divides_by_attempted_items_and_excludes_ignored() {
+    let mut events = Vec::new();
+    for idx in 1..=10u64 {
+        let item_id = format!("item-{idx}");
+        events.push(EventRecord {
+            item_id: item_id.clone(),
+            seq: 1,
+            event: ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some(format!("req-{idx}")),
+            },
+            at: 1000,
+        });
+        if idx == 1 {
+            events.push(EventRecord {
+                item_id,
+                seq: 2,
+                event: ItemEvent::CiObserved {
+                    status: CiStatus::Green,
+                },
+                at: 1500,
+            });
+        } else {
+            events.push(EventRecord {
+                item_id,
+                seq: 2,
+                event: ItemEvent::RunEnded {
+                    outcome: RunEndOutcome::Failed,
+                    code: Some("review_limit".to_string()),
+                },
+                at: 1500,
+            });
+        }
+    }
+    for idx in 11..=12u64 {
+        events.push(EventRecord {
+            item_id: format!("ignored-{idx}"),
+            seq: 1,
+            event: ItemEvent::IssueSeen {
+                trusted: false,
+                work_type: WorkType::Bug,
+                request_id: None,
+            },
+            at: 1000,
+        });
+    }
+
+    let summary = compute_metrics(&events, &[], &[], &[]);
+    assert_eq!(summary.total_items, 12);
+    assert_eq!(summary.attempted_count, 10);
+    assert_eq!(summary.ready_count, 1);
+    assert_eq!(summary.first_try_ready_count, 1);
+    let rate = summary.first_try_pass_rate.expect("rate present");
+    assert!((rate - 0.1).abs() < 1e-12, "expected 0.1, got {rate}");
+}
+
+#[test]
+fn revert_sha_matching_handles_abbreviated_vs_full_and_rejects_short_prefixes() {
+    let full = "aabbccdd11223344556677889900aabbccdd1122";
+    let abbr12 = "aabbccdd1122";
+    let short11 = "aabbccdd112";
+
+    assert!(shas_match(full, full));
+    assert!(shas_match(full, abbr12));
+    assert!(shas_match(abbr12, full));
+    assert!(shas_match("AABBCCDD1122", full));
+    assert!(!shas_match(full, "a"));
+    assert!(!shas_match(full, short11));
+    assert!(!shas_match(short11, full));
+    assert!(!shas_match("zzzzzzzzzzzz", "zzzzzzzzzzzz"));
+
+    let merged = vec![
+        MergedCommit {
+            item_id: "i-abbr".to_string(),
+            merge_sha: abbr12.to_string(),
+            merged_at: 5000,
+        },
+        MergedCommit {
+            item_id: "i-full".to_string(),
+            merge_sha: "11223344556677889900aabbccdd112233445566".to_string(),
+            merged_at: 5000,
+        },
+        MergedCommit {
+            item_id: "i-short-no-match".to_string(),
+            merge_sha: "deadbeef00112233445566778899aabbccddeeff".to_string(),
+            merged_at: 5000,
+        },
+    ];
+    let reverts = vec![
+        RevertCommit {
+            reverted_sha: full.to_string(),
+            reverted_at: 6000,
+        },
+        RevertCommit {
+            reverted_sha: "112233445566".to_string(),
+            reverted_at: 6000,
+        },
+        RevertCommit {
+            reverted_sha: "d".to_string(),
+            reverted_at: 6000,
+        },
+        RevertCommit {
+            reverted_sha: "deadbeef001".to_string(),
+            reverted_at: 6000,
+        },
+    ];
+
+    let summary = compute_metrics(&[], &merged, &reverts, &[]);
+    assert_eq!(summary.merged_count, 3);
+    assert_eq!(summary.reverted_within_14d_count, 2);
 }
