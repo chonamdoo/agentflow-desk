@@ -23,6 +23,10 @@ path = "src/bin/af_skill_eval_loop.rs"
 name = "af-skills-ci-helper"
 path = "src/bin/af_skills_ci_helper.rs"
 
+[[bin]]
+name = "af-token-codemod"
+path = "src/bin/af_token_codemod.rs"
+
 [dependencies]
 af-redact = { path = "../af-redact" }
 af-skill-bundle = { path = "../af-skill-bundle" }

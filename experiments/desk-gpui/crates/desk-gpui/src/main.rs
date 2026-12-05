@@ -17,6 +17,8 @@ mod cli;
 mod composer;
 mod connect_wizard_modal;
 mod connections_pane;
+#[cfg(test)]
+mod design_tokens;
 mod diff_pane;
 mod factory_incidents_pane;
 mod failover_toast;
