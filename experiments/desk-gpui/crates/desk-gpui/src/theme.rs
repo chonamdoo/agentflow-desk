@@ -200,6 +200,7 @@ pub fn is_primary_shortcut_modifier(mods: &gpui::Modifiers) -> bool {
 }
 
 pub mod space {
+    pub const S0_5U: f32 = 2.0;
     pub const S1U: f32 = 4.0;
     pub const S2U: f32 = 8.0;
     pub const S3U: f32 = 12.0;
@@ -215,6 +216,13 @@ pub mod spacing {
     pub const CHAT_TAIL_BREATHING_PX: f32 = 28.0;
     pub const COMPOSER_TOP_GAP_PX: f32 = 16.0;
     pub const COMPOSER_BOTTOM_PAD_PX: f32 = 24.0;
+}
+
+pub mod sidebar_scroll {
+    pub const LIST_MIN_HEIGHT_PX: f32 = super::space::S8U * 2.0;
+    pub const SCROLLBAR_WIDTH_PX: f32 = super::space::S1U;
+    pub const SCROLLBAR_INSET_PX: f32 = super::space::S0_5U;
+    pub const SCROLLBAR_THUMB_MIN_PX: f32 = super::space::S6U;
 }
 
 pub mod radius {

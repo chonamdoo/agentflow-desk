@@ -211,9 +211,10 @@ use crate::setup_view::{SetupViewState, render_setup_body_observed};
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane, StudiosThinkTab};
 use crate::surface_state::{PinnedAbortEntry, RequestBanner};
 use crate::task_pane::{
-    BotSidebarItem, RoomSidebarItem, SidebarCallbacks, TaskListPane, TaskSessionItem,
+    BotSidebarItem, ProjectSidebarItem, ProjectTaskSidebarItem, RoomSidebarItem, SidebarCallbacks,
+    SidebarSelection, TaskListPane, TaskSessionItem,
 };
-use crate::theme::{ThemeMode, ThemePalette};
+use crate::theme::{ThemeMode, ThemePalette, sidebar_scroll};
 use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind, WORK_ITEMS_LIST_MAX_H_PX};
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
@@ -2624,6 +2625,318 @@ fn measure_task_pane(
                 }
             }
         }
+    }
+}
+
+fn sidebar_scroll_callbacks() -> SidebarCallbacks {
+    SidebarCallbacks {
+        on_select_session: Arc::new(|_| {}),
+        on_new_session: Arc::new(|| {}),
+        on_select_project: Arc::new(|_| {}),
+        on_select_project_task: Arc::new(|_, _| {}),
+        on_new_task_for_project: Arc::new(|_| {}),
+        on_delete_project: Arc::new(|_| {}),
+        on_delete_project_task: Arc::new(|_, _| {}),
+        on_discard_draft: Arc::new(|_| {}),
+        on_add_project: Arc::new(|| {}),
+        on_select_bot: Arc::new(|_| {}),
+        on_delete_bot: Arc::new(|_| {}),
+        on_select_room: Arc::new(|_| {}),
+        on_create_room: Arc::new(|| {}),
+        on_add_bot: Arc::new(|| {}),
+        on_select_home: Arc::new(|| {}),
+        on_select_confirm: Arc::new(|| {}),
+        on_select_connections: Arc::new(|| {}),
+        on_open_workflows: Arc::new(|| {}),
+        on_select_schedule: Arc::new(|| {}),
+        on_select_settings: Arc::new(|| {}),
+        on_open_web: Arc::new(|| {}),
+        on_toggle_theme: Arc::new(|| {}),
+        on_open_task_qa: Arc::new(|_| {}),
+    }
+}
+
+const SIDEBAR_NAV_KEYS: [&str; 6] = [
+    "sidebar-nav-home",
+    "sidebar-nav-confirm",
+    "sidebar-nav-connections",
+    "sidebar-nav-workflows",
+    "sidebar-nav-schedule",
+    "sidebar-nav-health-studio",
+];
+
+fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
+    pane.projects = (0..8)
+        .map(|p| ProjectSidebarItem {
+            id: format!("p{p}"),
+            name: format!("프로젝트 {p} · 사이드바 스크롤 실측"),
+            branch: None,
+            working_count: 0,
+            merge_ready_count: 0,
+            pending_confirm_count: 0,
+            held: false,
+            tasks: (0..5)
+                .map(|t| ProjectTaskSidebarItem {
+                    id: format!("p{p}-t{t}"),
+                    project_id: format!("p{p}"),
+                    session_id: Some(format!("s-{p}-{t}")),
+                    title: format!("대화 {t} — 목록이 늘어날 때 스크롤"),
+                    status_key: "idle".to_string(),
+                    is_card_state: false,
+                    is_draft: false,
+                })
+                .collect(),
+        })
+        .collect();
+    pane.bots = (0..10)
+        .map(|b| BotSidebarItem {
+            bot_id: format!("b{b}"),
+            title: format!("봇 {b}"),
+            working: false,
+            needs_confirm: false,
+            paused: false,
+            estopped: false,
+            is_primary: false,
+            permission_hint: None,
+            avatar_seed: Some(format!("b{b}")),
+        })
+        .collect();
+    pane.rooms = (0..8)
+        .map(|r| RoomSidebarItem {
+            room_id: format!("r{r}"),
+            name: format!("그룹 대화 {r}"),
+            mode: "standup".into(),
+            state: "IDLE".into(),
+            hop_count: 0,
+            max_hops: 6,
+            member_count: 2,
+            standup_next_index: 0,
+            member_avatars: vec![("b0".into(), None), ("b1".into(), None)],
+        })
+        .collect();
+    pane.bots_overflow_expanded = true;
+    pane.rooms_overflow_expanded = true;
+    pane.sessions.clear();
+    pane.filter_composer.clear();
+}
+
+fn sidebar_probe_snapshot(
+    task_pane: &Entity<TaskListPane>,
+    probe: &ProbeMap,
+    height: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Bounds<Pixels>, BTreeMap<&'static str, Bounds<Pixels>>, f32) {
+    probe.lock().expect("probe").clear();
+    let outer = prepaint_entity_in_window(task_pane.clone(), SIDEBAR_W, height, window, cx);
+    let map = probe.lock().expect("probe").clone();
+    let max_offset = px_f(task_pane.read(cx).sidebar_scroll.max_offset().height);
+    (outer, map, max_offset)
+}
+
+fn within_vertically(item: Bounds<Pixels>, region: Bounds<Pixels>) -> bool {
+    px_f(item.origin.y) + EPS >= px_f(region.origin.y) && bottom_of(item) <= bottom_of(region) + EPS
+}
+
+fn measure_sidebar_scroll_regions(
+    window: &mut Window,
+    cx: &mut App,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    let probe = new_probe();
+    let task_pane = cx.new(|cx| {
+        let mut pane = TaskListPane::new(cx, sidebar_scroll_callbacks());
+        pane.theme_mode = theme;
+        pane.layout_probe = Some(Arc::clone(&probe));
+        pane.set_on_select_health_studio(Arc::new(|| {}));
+        sidebar_scroll_fixture(&mut pane);
+        pane
+    });
+    let get = |map: &BTreeMap<&'static str, Bounds<Pixels>>, key: &str| -> Bounds<Pixels> {
+        map.get(key).copied().unwrap_or_default()
+    };
+
+    for (height, expect_split) in [(900.0f32, true), (560.0f32, true), (360.0f32, false)] {
+        let case = format!("sidebar_scroll {SIDEBAR_W:.0}x{height:.0} ({theme:?})");
+        task_pane.update(cx, |pane, _| {
+            pane.active_selection = SidebarSelection::Home;
+            pane.sidebar_scroll.set_offset(point(px(0.0), px(0.0)));
+        });
+        let (outer, top, max_offset) =
+            sidebar_probe_snapshot(&task_pane, &probe, height, window, cx);
+        task_pane.update(cx, |pane, _| pane.sidebar_scroll.scroll_to_bottom());
+        let (_, end, _) = sidebar_probe_snapshot(&task_pane, &probe, height, window, cx);
+
+        let region = get(&top, "sidebar-scroll-region");
+        let region_end = get(&end, "sidebar-scroll-region");
+        let footer = get(&top, "sidebar-footer");
+        let footer_end = get(&end, "sidebar-footer");
+        let nav = get(&top, "sidebar-primary-nav");
+        let last_room_top = get(&top, "sidebar-room-last");
+        let last_room_end = get(&end, "sidebar-room-last");
+        let thumb_top = top.get("sidebar-scrollbar-thumb").copied();
+        let thumb_end = end.get("sidebar-scrollbar-thumb").copied();
+
+        println!(
+            "[sidebar_scroll] {case}: nav=({:.1}..{:.1}) region=({:.1}..{:.1} h={:.1}) max_offset={max_offset:.1} footer=({:.1}..{:.1}) outer_b={:.1} last_room top=({:.1}..{:.1}) end=({:.1}..{:.1}) thumb top={:?} end={:?}",
+            px_f(nav.origin.y),
+            bottom_of(nav),
+            px_f(region.origin.y),
+            bottom_of(region),
+            px_f(region.size.height),
+            px_f(footer.origin.y),
+            bottom_of(footer),
+            bottom_of(outer),
+            px_f(last_room_top.origin.y),
+            bottom_of(last_room_top),
+            px_f(last_room_end.origin.y),
+            bottom_of(last_room_end),
+            thumb_top.map(|b| (px_f(b.origin.y), bottom_of(b))),
+            thumb_end.map(|b| (px_f(b.origin.y), bottom_of(b))),
+        );
+
+        if px_f(region.size.height) <= 0.0 || px_f(footer.size.height) <= 0.0 {
+            failures.push(format!("{case}: scroll region or footer not measured"));
+            continue;
+        }
+        if max_offset <= EPS {
+            failures.push(format!(
+                "{case}: fixture does not overflow the scroll region (max_offset={max_offset:.1})"
+            ));
+        }
+        if within_vertically(last_room_top, region) {
+            failures.push(format!(
+                "{case}: last group room already visible before scrolling; fixture too small"
+            ));
+        }
+        if !within_vertically(last_room_end, region_end) {
+            failures.push(format!(
+                "{case}: last group room ({:.1}..{:.1}) not inside scroll region ({:.1}..{:.1}) after scrolling to end",
+                px_f(last_room_end.origin.y),
+                bottom_of(last_room_end),
+                px_f(region_end.origin.y),
+                bottom_of(region_end)
+            ));
+        }
+        for (label, f, r) in [("top", footer, region), ("end", footer_end, region_end)] {
+            if bottom_of(r) > px_f(f.origin.y) + EPS {
+                failures.push(format!(
+                    "{case}: scroll region bottom {:.1} overlaps footer top {:.1} ({label})",
+                    bottom_of(r),
+                    px_f(f.origin.y)
+                ));
+            }
+            if (bottom_of(f) - bottom_of(outer)).abs() > EPS {
+                failures.push(format!(
+                    "{case}: footer bottom {:.1} is not at sidebar bottom {:.1} ({label})",
+                    bottom_of(f),
+                    bottom_of(outer)
+                ));
+            }
+        }
+        if footer != footer_end {
+            failures.push(format!(
+                "{case}: footer moved while scrolling the list region"
+            ));
+        }
+        match (thumb_top, thumb_end) {
+            (Some(t0), Some(t1)) => {
+                if !within_vertically(t0, region) || !within_vertically(t1, region_end) {
+                    failures.push(format!("{case}: scrollbar thumb outside scroll region"));
+                }
+                if px_f(t1.origin.y) <= px_f(t0.origin.y) + EPS {
+                    failures.push(format!(
+                        "{case}: scrollbar thumb did not move with scroll ({:.1} -> {:.1})",
+                        px_f(t0.origin.y),
+                        px_f(t1.origin.y)
+                    ));
+                }
+            }
+            _ => failures.push(format!("{case}: scrollbar thumb missing on overflow")),
+        }
+
+        for key in SIDEBAR_NAV_KEYS {
+            let item = get(&top, key);
+            let item_end = get(&end, key);
+            if px_f(item.size.height) <= 0.0 {
+                failures.push(format!("{case}: nav item {key} not measured"));
+                continue;
+            }
+            if expect_split {
+                if item != item_end {
+                    failures.push(format!(
+                        "{case}: nav item {key} moved while scrolling the list region ({:.1} -> {:.1})",
+                        px_f(item.origin.y),
+                        px_f(item_end.origin.y)
+                    ));
+                }
+                if bottom_of(item) > px_f(region.origin.y) + EPS {
+                    failures.push(format!(
+                        "{case}: nav item {key} bottom {:.1} is inside the list scroll region top {:.1}",
+                        bottom_of(item),
+                        px_f(region.origin.y)
+                    ));
+                }
+            } else {
+                let reachable = px_f(item.size.height) <= px_f(region.size.height) + EPS
+                    && px_f(item.origin.y) + EPS >= px_f(region.origin.y)
+                    && bottom_of(item) <= bottom_of(region) + max_offset + EPS;
+                if !reachable {
+                    failures.push(format!(
+                        "{case}: nav item {key} ({:.1}..{:.1}) unreachable in scroll region ({:.1}..{:.1}, max_offset={max_offset:.1})",
+                        px_f(item.origin.y),
+                        bottom_of(item),
+                        px_f(region.origin.y),
+                        bottom_of(region)
+                    ));
+                }
+            }
+        }
+        if expect_split && px_f(region.size.height) + EPS < sidebar_scroll::LIST_MIN_HEIGHT_PX {
+            failures.push(format!(
+                "{case}: list scroll region height {:.1} below minimum {:.1}",
+                px_f(region.size.height),
+                sidebar_scroll::LIST_MIN_HEIGHT_PX
+            ));
+        }
+    }
+
+    let case = format!("sidebar_scroll reveal {SIDEBAR_W:.0}x900 ({theme:?})");
+    task_pane.update(cx, |pane, _| {
+        pane.active_selection = SidebarSelection::Home;
+        pane.sidebar_scroll.set_offset(point(px(0.0), px(0.0)));
+    });
+    let (_, before, _) = sidebar_probe_snapshot(&task_pane, &probe, 900.0, window, cx);
+    task_pane.update(cx, |pane, _| {
+        pane.active_selection = SidebarSelection::Room("r7".to_string());
+    });
+    let (_, after, _) = sidebar_probe_snapshot(&task_pane, &probe, 900.0, window, cx);
+    let room_before = get(&before, "sidebar-room-last");
+    let room_after = get(&after, "sidebar-room-last");
+    let region_after = get(&after, "sidebar-scroll-region");
+    println!(
+        "[sidebar_scroll] {case}: last_room before=({:.1}..{:.1}) after=({:.1}..{:.1}) region=({:.1}..{:.1})",
+        px_f(room_before.origin.y),
+        bottom_of(room_before),
+        px_f(room_after.origin.y),
+        bottom_of(room_after),
+        px_f(region_after.origin.y),
+        bottom_of(region_after)
+    );
+    if within_vertically(room_before, get(&before, "sidebar-scroll-region")) {
+        failures.push(format!(
+            "{case}: last room visible before selection; fixture too small"
+        ));
+    }
+    if !within_vertically(room_after, region_after) {
+        failures.push(format!(
+            "{case}: selected last room ({:.1}..{:.1}) not scrolled into region ({:.1}..{:.1})",
+            px_f(room_after.origin.y),
+            bottom_of(room_after),
+            px_f(region_after.origin.y),
+            bottom_of(region_after)
+        ));
     }
 }
 
@@ -5657,6 +5970,12 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     }
     measure_turn_diff(window, cx, &mut failures);
     if std::env::args().skip(1).any(|arg| arg == "turn_diff") {
+        return failures;
+    }
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        measure_sidebar_scroll_regions(window, cx, theme, &mut failures);
+    }
+    if std::env::args().skip(1).any(|arg| arg == "sidebar_scroll") {
         return failures;
     }
     let viewports = [
