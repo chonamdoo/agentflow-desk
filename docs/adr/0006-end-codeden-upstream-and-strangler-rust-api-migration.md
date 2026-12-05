@@ -65,7 +65,7 @@ Anthropic `migrating-api-to-rust` 방법론에 따라 Strangler Fig + Shadow Dif
 
 - **Electron 셸 제거:** `app/apps/desktop` 패키지와 Electron 빌드/E2E 의존 설정(`app/vitest.config.ts`, `app/pnpm-workspace.yaml`, `app/biome.json`, `app/scripts/release/bump-version.mjs`, `app/packages/contracts/src/version.ts` 등)을 제거하고, `app/package.json`의 `desktop:dev`·`desktop:build`·`desktop:dist` 스크립트를 `experiments/desk-gpui/scripts/`(`launch-real-desk.sh`, `bundle-macos-app.sh`)로 전환한다. `app/scripts/lint-electron-boundaries.mjs`는 `app/apps/desktop` 부재 상태에서도 `apps/web/src`의 브라우저 안전/백엔드 비참조 경계를 계속 검사한다.
 - **GPUI 네이티브 데스크톱 및 단독 `af-desk-server` 기동:** 데스크톱 클라이언트는 Rust/GPUI 기반 `experiments/desk-gpui`로 일원화하며, 내장/로컬 서버 기동 경로는 `server-rs`의 단독 Rust 서버(`af-desk-server`)를 직접 실행·연결하는 구조로 전환한다.
-- **`@codeden/server` 보존 경계:** `app/apps/cli`와 Wave 0 Vitest(`rust-api-shadow-wave0.test.ts`)가 여전히 `@codeden/server`를 참조하므로 `app/apps/server` 패키지는 Wave 4 레거시 서버 은퇴 및 CLI 전환이 끝날 때까지 유지한다. 2026-12-05 `1c2b7368e`가 `app/apps/server` 런타임·시험(`rust-api-shadow-wave0.test.ts` 포함)과 `app/apps/cli`를 지웠다. `app/apps/server` 아래에는 SQL 마이그레이션 폴더 `drizzle/`만 남았다.
+- **`@codeden/server` 보존 경계:** `app/apps/cli`와 Wave 0 Vitest(`rust-api-shadow-wave0.test.ts`)가 여전히 `@codeden/server`를 참조하므로 `app/apps/server` 패키지는 Wave 4 레거시 서버 은퇴 및 CLI 전환이 끝날 때까지 유지한다. 2026-12-05 `1c2b7368e`가 `app/apps/server` 런타임·시험(`rust-api-shadow-wave0.test.ts` 포함)과 `app/apps/cli`를 지웠다. 남은 SQL 마이그레이션 폴더 `app/apps/server/drizzle/`도 #219(`a7d4e1584`)가 `server-rs/crates/af-desk-db/migrations/`로 옮겨 `app/apps/server`는 없어졌다.
 
 ---
 

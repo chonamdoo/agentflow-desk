@@ -98,7 +98,7 @@ Claude Opus 5.5 (`high`)와 Gemini 4 Neon (`high`)의 `main @ 4dd916d2` 기준 �
   - **조기 재시드 쿼리 교정 (`af-desk-db/src/history_paging.rs`)**:
     - `latest_bot_conversation_input_tokens`를 최근 3행의 `MAX`에서 최신 1행(`ORDER BY updated_at DESC, ts DESC LIMIT 1`)으로 교정하고, 기록된 `last_context_tokens`(단일 스텝 실제 점유량)를 우선 사용해 재시드 직후 2턴이 이전 대형 턴 때문에 반복 재시드되는 회귀와 멀티스텝 합산 오판(35K × 3 = 105K)을 동시에 제거한다.
   - **`usage_ledger` 및 CSV 6컬럼 확장과 `2.0x` 단가 반영**:
-    - Drizzle 마이그레이션(`app/apps/server/drizzle/20261204090000_usage_cache_metrics/`) 및 `af-desk-db/src/write_usage.rs`, `read.rs`에 6개 컬럼을 추가한다: `turn_kind`, `api_request_count`, `last_context_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `idle_gap_ms`.
+    - Drizzle 마이그레이션(`app/apps/server/drizzle/20261204090000_usage_cache_metrics/`, #219 뒤 `server-rs/crates/af-desk-db/migrations/20261204090000_usage_cache_metrics/`) 및 `af-desk-db/src/write_usage.rs`, `read.rs`에 6개 컬럼을 추가한다: `turn_kind`, `api_request_count`, `last_context_tokens`, `cache_write_5m_tokens`, `cache_write_1h_tokens`, `idle_gap_ms`.
     - 비용 계산에서 `cache_write_5m_tokens`는 `1.25x`, `cache_write_1h_tokens`는 `2.0x` 입력 단가를 적용한다. 측정되지 않은 `idle_gap_ms`는 `NULL`로 보존하고 CSV에서도 빈 문자열로 출력해 `0`과 구분한다.
   - **워밍·1h TTL 배제 정책**: CLI 래퍼 환경에서는 Pi식 주기 워밍을 구현하지 않으며, 1h TTL은 기본 비활성으로 유지한다. 향후 P2 단계에서 장기 수동 PM 세션(`turn_count >= 2` 및 대형 컨텍스트 조건)에 한해 명시적 옵트인으로만 재검토한다.
 - **불변식**:
