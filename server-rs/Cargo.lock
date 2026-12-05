@@ -43,6 +43,7 @@ dependencies = [
  "af-arch-lint",
  "af-desk-db",
  "af-desk-server",
+ "af-factory-core",
  "af-redact",
  "af-skill-bundle",
  "af-skills-mcp",
