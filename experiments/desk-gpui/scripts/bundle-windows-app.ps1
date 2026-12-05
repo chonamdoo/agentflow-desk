@@ -150,7 +150,7 @@ $StageBinDir = Join-Path $StageDir "bin"
 $ZipPath = Join-Path $DistRoot "$BundleName.zip"
 
 $AppDir = Join-Path $RepoRoot "app"
-$DrizzleDir = Join-Path $AppDir "apps\server\drizzle"
+$DrizzleDir = Join-Path $RepoRoot "server-rs\crates\af-desk-db\migrations"
 $WebDistDir = Join-Path $AppDir "apps\web\dist"
 
 if (-not $SkipBuild) {
@@ -176,7 +176,7 @@ if (-not (Test-Path -LiteralPath $ServerBinSrc -PathType Leaf)) {
 }
 
 if ((-not (Test-Path -LiteralPath $DrizzleDir -PathType Container)) -and $PrimaryRepoRoot) {
-    $fallbackDrizzle = Join-Path $PrimaryRepoRoot "app\apps\server\drizzle"
+    $fallbackDrizzle = Join-Path $PrimaryRepoRoot "server-rs\crates\af-desk-db\migrations"
     if (Test-Path -LiteralPath $fallbackDrizzle -PathType Container) {
         $DrizzleDir = $fallbackDrizzle
     }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::migrate::find_migrations_dir;
@@ -38,4 +39,48 @@ fn migrations_live_in_af_desk_db_crate_and_resolve_without_legacy_ts_folder() {
         Ok(())
     })
     .expect("count applied migrations");
+}
+
+type AppliedRow = (i64, String, Option<String>, Option<String>);
+
+fn applied_rows(db: &DeskDb) -> Vec<AppliedRow> {
+    db.with_conn(|conn| {
+        let mut stmt = conn
+            .prepare("SELECT id, hash, name, applied_at FROM __drizzle_migrations ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    })
+    .expect("read applied rows")
+}
+
+#[test]
+fn reopening_a_db_with_applied_migration_rows_does_not_reapply_moved_folders() {
+    let dir = migrations_dir();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let root = std::env::temp_dir().join(format!(
+        "af-desk-db-migrations-reopen-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("create temp dir");
+    let db_path = root.join("agentflow.db");
+
+    let first = DeskDb::open(&db_path, Some(&dir)).expect("first open");
+    let before = applied_rows(&first);
+    first.close().expect("close first");
+    drop(first);
+
+    let second = DeskDb::open(&db_path, Some(&dir)).expect("reopen");
+    let after = applied_rows(&second);
+    assert_eq!(before, after);
+    for (_, _, name, _) in &after {
+        let name = name.as_deref().expect("migration name");
+        assert!(dir.join(name).join("migration.sql").is_file(), "{name}");
+    }
+    drop(second);
+    let _ = fs::remove_dir_all(&root);
 }
