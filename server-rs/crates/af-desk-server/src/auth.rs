@@ -267,13 +267,7 @@ pub fn authorize_request(
     config: &AuthConfig,
     has_upstream: bool,
 ) -> AuthDecision {
-    authorize_request_with_mode(
-        parts,
-        peer_ip,
-        config,
-        has_upstream,
-        &IngressMode::Local,
-    )
+    authorize_request_with_mode(parts, peer_ip, config, has_upstream, &IngressMode::Local)
 }
 
 pub fn authorize_request_with_mode(
@@ -399,7 +393,9 @@ pub fn authorize_request_with_verifiers_and_mode(
             }
             norm
         }
-        StandardIngress::TailscaleServe { host: expected_host } => {
+        StandardIngress::TailscaleServe {
+            host: expected_host,
+        } => {
             let norm = normalize_host_header_with_default_port(raw_host, 443);
             let norm_expected = normalize_host_header_with_default_port(expected_host, 443);
             if norm.is_empty() || norm_expected.is_empty() || norm != norm_expected {
@@ -442,7 +438,9 @@ pub fn authorize_request_with_verifiers_and_mode(
                     ));
                 }
             }
-            StandardIngress::TailscaleServe { host: expected_host } => {
+            StandardIngress::TailscaleServe {
+                host: expected_host,
+            } => {
                 let norm_expected = normalize_host_header_with_default_port(expected_host, 443);
                 let expected_origin = format!("https://{norm_expected}");
                 if !joined.eq_ignore_ascii_case(&expected_origin) {
@@ -1569,7 +1567,11 @@ mod cds_denied_path_tests {
     #[test]
     fn bot_backups_are_denied_for_mobile_sessions() {
         for scope in ["mobile:standard", "mobile:readonly"] {
-            assert!(is_cds_denied_path(&Method::POST, "/api/bots/backups", scope));
+            assert!(is_cds_denied_path(
+                &Method::POST,
+                "/api/bots/backups",
+                scope
+            ));
             assert!(is_cds_denied_path(&Method::GET, "/api/bots/backups", scope));
         }
     }

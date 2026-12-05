@@ -23,7 +23,6 @@ use crate::agent_instructions::{
 use crate::agy_account::resolve_user_home_dir;
 use crate::auth::IngressMode;
 use crate::providers::SupportedProvider;
-use crate::ssh_attach::DeviceExchangeInput;
 use crate::routes_batch1::system_fs::{
     is_forbidden_config_relative_path, is_forbidden_config_target, resolve_path_for_guard,
 };
@@ -35,6 +34,7 @@ use crate::routes_batch2::{
     parse_json_body_or_empty_obj,
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::ssh_attach::DeviceExchangeInput;
 use crate::static_web::resolve_environment_id;
 use crate::tailscale_serve::{DEFAULT_TAILSCALE_SERVE_PORT, write_json_atomic_durable};
 
@@ -90,16 +90,18 @@ pub async fn handle(
                         ));
                     }
                 }
-                let update_res = ctx.state.with_remote_access_lock(|| -> Result<Value, String> {
-                    let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
-                    if let Some(dst) = net.as_object_mut() {
-                        for (k, v) in src {
-                            dst.insert(k.clone(), v.clone());
+                let update_res = ctx
+                    .state
+                    .with_remote_access_lock(|| -> Result<Value, String> {
+                        let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+                        if let Some(dst) = net.as_object_mut() {
+                            for (k, v) in src {
+                                dst.insert(k.clone(), v.clone());
+                            }
                         }
-                    }
-                    persist_network_json(ctx.data_dir, &net)?;
-                    Ok(net)
-                });
+                        persist_network_json(ctx.data_dir, &net)?;
+                        Ok(net)
+                    });
                 let net = match update_res {
                     Ok(net) => net,
                     Err(err) => {
@@ -330,11 +332,7 @@ pub async fn handle(
                 session.mcp_servers.clone().unwrap_or_else(|| json!([]))
             } else {
                 let preview = db
-                    .preview_mcp_servers(
-                        &data_dir_for_db,
-                        session.project_id.as_deref(),
-                        None,
-                    )
+                    .preview_mcp_servers(&data_dir_for_db, session.project_id.as_deref(), None)
                     .unwrap_or_default();
                 Value::Array(preview)
             };
@@ -474,7 +472,8 @@ async fn handle_agent_config(
     if path == "/agent-config/file" {
         return match *method {
             Method::GET => {
-                let Some(root_name) = q.get("root").map(String::as_str).filter(|s| !s.is_empty()) else {
+                let Some(root_name) = q.get("root").map(String::as_str).filter(|s| !s.is_empty())
+                else {
                     return Some(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "invalid_request",
@@ -669,7 +668,8 @@ async fn handle_agent_config(
                         ctx.skip_csp,
                     ));
                 }
-                if let Err(err) = write_regular_file_atomic(&resolved.target_path, content.as_bytes())
+                if let Err(err) =
+                    write_regular_file_atomic(&resolved.target_path, content.as_bytes())
                 {
                     return Some(json_error_opts(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -690,7 +690,8 @@ async fn handle_agent_config(
                 ))
             }
             Method::DELETE => {
-                let Some(root_name) = q.get("root").map(String::as_str).filter(|s| !s.is_empty()) else {
+                let Some(root_name) = q.get("root").map(String::as_str).filter(|s| !s.is_empty())
+                else {
                     return Some(json_error_opts(
                         StatusCode::BAD_REQUEST,
                         "invalid_request",
@@ -1491,9 +1492,7 @@ fn ensure_non_symlink_dir(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|err| err.to_string())
 }
 
-fn read_agent_config_file_text(
-    path: &Path,
-) -> Result<Option<LoadedConfigText>, ConfigRouteError> {
+fn read_agent_config_file_text(path: &Path) -> Result<Option<LoadedConfigText>, ConfigRouteError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -1606,9 +1605,7 @@ fn pretty_json_with_newline(val: &Value) -> String {
     }
 }
 
-fn read_stored_mcp_json(
-    store_path: &Path,
-) -> Result<(bool, Value), ConfigRouteError> {
+fn read_stored_mcp_json(store_path: &Path) -> Result<(bool, Value), ConfigRouteError> {
     match read_agent_config_file_text(store_path)? {
         None => Ok((false, json!({ "servers": {} }))),
         Some(loaded) => {
@@ -1643,7 +1640,9 @@ fn build_mcp_diff_candidate(old_val: &Value, body: &Value) -> Result<Value, Stri
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return Err("Expected `servers` object or non-empty `name` in MCP diff request".to_string());
+        return Err(
+            "Expected `servers` object or non-empty `name` in MCP diff request".to_string(),
+        );
     };
     let mut next_val = old_val.clone();
     if !next_val.is_object() {
@@ -1863,12 +1862,10 @@ fn validate_mcp_server_spec(spec: &Value) -> (String, Vec<String>) {
                         for (idx, item) in arr.iter().enumerate() {
                             match item.as_str() {
                                 Some(s) if !s.contains('\0') => {}
-                                Some(_) => errors.push(format!(
-                                    "`args[{idx}]` contains a NUL byte"
-                                )),
-                                None => errors.push(format!(
-                                    "`args[{idx}]` must be a string"
-                                )),
+                                Some(_) => {
+                                    errors.push(format!("`args[{idx}]` contains a NUL byte"))
+                                }
+                                None => errors.push(format!("`args[{idx}]` must be a string")),
                             }
                         }
                     }
@@ -1886,12 +1883,8 @@ fn validate_mcp_server_spec(spec: &Value) -> (String, Vec<String>) {
                             }
                             match v.as_str() {
                                 Some(s) if !s.contains('\0') => {}
-                                Some(_) => errors.push(format!(
-                                    "`env.{k}` contains a NUL byte"
-                                )),
-                                None => errors.push(format!(
-                                    "`env.{k}` must be a string"
-                                )),
+                                Some(_) => errors.push(format!("`env.{k}` contains a NUL byte")),
+                                None => errors.push(format!("`env.{k}` must be a string")),
                             }
                         }
                     }
@@ -1907,7 +1900,9 @@ fn validate_mcp_server_spec(spec: &Value) -> (String, Vec<String>) {
                             && !s.contains('\0')
                             && !s.contains('\r')
                             && !s.contains('\n') => {}
-                    _ => errors.push("Field `cwd` must be a valid non-empty path string".to_string()),
+                    _ => {
+                        errors.push("Field `cwd` must be a valid non-empty path string".to_string())
+                    }
                 }
             }
         }
@@ -1955,8 +1950,9 @@ fn validate_mcp_server_spec(spec: &Value) -> (String, Vec<String>) {
                             }
                             match v.as_str() {
                                 Some(s)
-                                    if !s.contains('\0') && !s.contains('\r') && !s.contains('\n') =>
-                                {}
+                                    if !s.contains('\0')
+                                        && !s.contains('\r')
+                                        && !s.contains('\n') => {}
                                 Some(_) => errors.push(format!(
                                     "Header `{k}` value contains invalid control characters"
                                 )),
@@ -2162,8 +2158,14 @@ fn pair_issuance_body(base_url: &str, issued: &IssuedPairCode, extra: Value) -> 
     let link = build_pair_link(base_url, issued)?;
     let mut body = serde_json::Map::new();
     body.insert("pairUri".to_string(), json!(link.pair_uri));
-    body.insert("verificationCode".to_string(), json!(link.verification_code));
-    body.insert("verificationVersion".to_string(), json!(PAIR_VERIFICATION_VERSION));
+    body.insert(
+        "verificationCode".to_string(),
+        json!(link.verification_code),
+    );
+    body.insert(
+        "verificationVersion".to_string(),
+        json!(PAIR_VERIFICATION_VERSION),
+    );
     body.insert("code".to_string(), json!(issued.code));
     body.insert("host".to_string(), json!(issued.bound_host));
     body.insert("scope".to_string(), json!(issued.scope));
@@ -2198,7 +2200,12 @@ fn pair_issuance_response(
     }
 }
 
-fn build_afdesk_qr_uri(base_url: &str, code: &str, env_id: &str, scope: &str) -> Result<String, ()> {
+fn build_afdesk_qr_uri(
+    base_url: &str,
+    code: &str,
+    env_id: &str,
+    scope: &str,
+) -> Result<String, ()> {
     let mut uri = Url::parse("afdesk-pair://v1").map_err(|_| ())?;
     {
         let mut pairs = uri.query_pairs_mut();
@@ -2356,7 +2363,8 @@ async fn handle_tailscale_probe(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>
 }
 
 async fn handle_tailscale_enable(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
-    let (Some(manager), Some(server_state)) = (ctx.tailscale_serve, ctx.server_state.clone()) else {
+    let (Some(manager), Some(server_state)) = (ctx.tailscale_serve, ctx.server_state.clone())
+    else {
         return json_error_opts(
             StatusCode::SERVICE_UNAVAILABLE,
             "tailscale_unavailable",
@@ -2371,7 +2379,11 @@ async fn handle_tailscale_enable(ctx: &Batch2Context<'_>) -> Response<Full<Bytes
     };
     let serve_port = match body.get("servePort") {
         None | Some(Value::Null) => DEFAULT_TAILSCALE_SERVE_PORT,
-        Some(val) => match val.as_u64().and_then(|n| u16::try_from(n).ok()).filter(|&p| p > 0) {
+        Some(val) => match val
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&p| p > 0)
+        {
             Some(p) => p,
             None => {
                 return json_error_opts(
@@ -2550,8 +2562,10 @@ fn parse_mobile_pair_request(
 ) -> Result<MobilePairRequest, Box<Response<Full<Bytes>>>> {
     if *method == Method::POST {
         let body = parse_json_body_or_empty_obj(ctx.body, ctx)?;
-        let project_ids = parse_optional_string_list(body.get("projectIds"), ctx)?.unwrap_or_default();
-        let platforms = parse_optional_qa_platforms(body.get("platforms"), ctx)?.unwrap_or_default();
+        let project_ids =
+            parse_optional_string_list(body.get("projectIds"), ctx)?.unwrap_or_default();
+        let platforms =
+            parse_optional_qa_platforms(body.get("platforms"), ctx)?.unwrap_or_default();
         return Ok(MobilePairRequest {
             scope: body
                 .get("scope")
@@ -2602,7 +2616,10 @@ fn mobile_pair_remote_unverified_error(ctx: &Batch2Context<'_>) -> Response<Full
     )
 }
 
-async fn handle_mobile_pair(method: &Method, ctx: &Batch2Context<'_>) -> Option<Response<Full<Bytes>>> {
+async fn handle_mobile_pair(
+    method: &Method,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
     if !matches!(*method, Method::GET | Method::POST) {
         return None;
     }
@@ -2896,23 +2913,25 @@ fn delete_mobile_biometric_key(
     ctx: &Batch2Context<'_>,
     owner: &BiometricKeyOwner,
 ) -> Response<Full<Bytes>> {
-    let delete_res = ctx.state.with_remote_access_lock(|| -> Result<bool, String> {
-        let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
-        let mut found = false;
-        if let Some(devices) = net.get_mut("devices").and_then(Value::as_array_mut) {
-            for record in devices.iter_mut().filter(|record| owner.matches(record)) {
-                if let Some(obj) = record.as_object_mut() {
-                    obj.remove("biometricPublicKey");
-                    obj.insert("biometricKeyRegistered".to_string(), json!(false));
-                    found = true;
+    let delete_res = ctx
+        .state
+        .with_remote_access_lock(|| -> Result<bool, String> {
+            let mut net = read_network_json_for_update(ctx.data_dir, ctx.port)?;
+            let mut found = false;
+            if let Some(devices) = net.get_mut("devices").and_then(Value::as_array_mut) {
+                for record in devices.iter_mut().filter(|record| owner.matches(record)) {
+                    if let Some(obj) = record.as_object_mut() {
+                        obj.remove("biometricPublicKey");
+                        obj.insert("biometricKeyRegistered".to_string(), json!(false));
+                        found = true;
+                    }
                 }
             }
-        }
-        if found {
-            persist_network_json(ctx.data_dir, &net)?;
-        }
-        Ok(found)
-    });
+            if found {
+                persist_network_json(ctx.data_dir, &net)?;
+            }
+            Ok(found)
+        });
     match delete_res {
         Ok(true) => json_response_opts(
             StatusCode::OK,
@@ -3681,7 +3700,9 @@ fn read_network_json_for_update(data_dir: &Path, port: u16) -> Result<Value, Str
             }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(default_network_json(port)),
-        Err(err) => Err(format!("Failed to read existing remote access state: {err}")),
+        Err(err) => Err(format!(
+            "Failed to read existing remote access state: {err}"
+        )),
     }
 }
 
