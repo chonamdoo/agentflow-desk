@@ -698,7 +698,10 @@ fn format_item_attachments_note(item: &Value, include_paths: bool) -> Option<Str
     Some(format!("[Attachments: {}]", entries.join(", ")))
 }
 
-fn conversation_message(item: &Value, include_attachment_paths: bool) -> Option<(&'static str, String)> {
+fn conversation_message(
+    item: &Value,
+    include_attachment_paths: bool,
+) -> Option<(&'static str, String)> {
     match item.get("kind")?.as_str()? {
         "user_message" => {
             let text = item
@@ -932,8 +935,8 @@ pub(crate) fn build_resumed_unseen_activity_delta(
         let mut turn_order: Vec<(&str, i64, usize, bool, bool)> = Vec::new();
         let mut turn_idx: HashMap<&str, usize> = HashMap::new();
         for (pos, tid, speaker, text) in &prior_messages {
-            let has_mention = *speaker == "User"
-                && text.split_whitespace().any(|word| word.starts_with('@'));
+            let has_mention =
+                *speaker == "User" && text.split_whitespace().any(|word| word.starts_with('@'));
             let is_bot_reply =
                 *speaker == "Assistant" && text.starts_with("**[") && text.contains("]**\n\n");
             let effective_pos = all_turn_max_pos.get(tid).copied().unwrap_or(*pos);
@@ -984,7 +987,10 @@ pub(crate) fn build_resumed_unseen_activity_delta(
 
     let mut included_turn_ids = Vec::new();
     for (_, tid, _, _) in &selected {
-        if !included_turn_ids.iter().any(|existing: &String| existing == tid) {
+        if !included_turn_ids
+            .iter()
+            .any(|existing: &String| existing == tid)
+        {
             included_turn_ids.push((*tid).to_string());
         }
     }
@@ -2340,9 +2346,7 @@ fn classify_error_from_parts(
     }
 
     let is_unsupported_model = tags.iter().any(|t| {
-        t == "unsupported_model"
-            || t == "model_not_found"
-            || t.contains("unsupported_model")
+        t == "unsupported_model" || t == "model_not_found" || t.contains("unsupported_model")
     }) || (allow_unsupported_model_text
         && (raw_hint.is_some_and(text_indicates_unsupported_model)
             || human_reason
@@ -2973,16 +2977,17 @@ pub(crate) async fn resolve_effective_session_cwd(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
     else {
-        let scratch = crate::workspace_isolation::ensure_scratch_session_workspace_dir(
-            data_dir,
-            &session.id,
-        )
-        .map_err(|err| {
-            (
-                "invalid_session_cwd",
-                format!("Cannot prepare scratch workspace for session {}: {err}", session.id),
-            )
-        })?;
+        let scratch =
+            crate::workspace_isolation::ensure_scratch_session_workspace_dir(data_dir, &session.id)
+                .map_err(|err| {
+                    (
+                        "invalid_session_cwd",
+                        format!(
+                            "Cannot prepare scratch workspace for session {}: {err}",
+                            session.id
+                        ),
+                    )
+                })?;
         return Ok(scratch.to_string_lossy().to_string());
     };
     let pid_lookup = pid.clone();
@@ -4553,9 +4558,7 @@ async fn run_session_bot_handoff(
         include_attachment_paths,
     )
     .await
-    .map_err(|_| {
-        CliTurnError::new("turn_context_failed", "이전 세션 대화를 읽을 수 없습니다.")
-    })?;
+    .map_err(|_| CliTurnError::new("turn_context_failed", "이전 세션 대화를 읽을 수 없습니다."))?;
     if cancel.try_recv().is_ok() {
         return Err(CliTurnError::new(
             "turn_cancelled",
@@ -4648,7 +4651,9 @@ async fn run_session_bot_handoff(
                     });
                 let session_provider_valid = SupportedProvider::from_id(&session_provider)
                     .ok()
-                    .is_some_and(|p| !af_desk_db::settings::is_provider_disabled(p.id(), &disabled));
+                    .is_some_and(|p| {
+                        !af_desk_db::settings::is_provider_disabled(p.id(), &disabled)
+                    });
                 if session_provider_valid && (session_model_explicit || bot_pref_unavailable) {
                     let effective_session_model =
                         crate::model_discovery::sanitize_stale_pinned_model(
@@ -4690,10 +4695,8 @@ async fn run_session_bot_handoff(
         Some(bot_turn) => {
             let file_sink = Arc::clone(&bot_turn.file_sink);
             let text = execute_bot_turn(runtime, &bot_turn, Some(cancel)).await?;
-            let files = std::mem::take(
-            &mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()),
-        )
-        .finish(false);
+            let files = std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()))
+                .finish(false);
             (text, files)
         }
         None => (
@@ -5336,27 +5339,27 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         )
         .await
         {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let session_lock = state.session_lock(&session.id);
-                    let _session_guard = session_lock.lock().await;
-                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
-                        return;
-                    }
-                    fail_turn_and_notify(
-                        &db,
-                        &realtime,
-                        &turn,
-                        "turn_context_failed",
-                        &err.to_string(),
-                        None,
-                        None,
-                    )
-                    .await;
-                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+            Ok(pair) => pair,
+            Err(err) => {
+                let session_lock = state.session_lock(&session.id);
+                let _session_guard = session_lock.lock().await;
+                if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
                     return;
                 }
-            };
+                fail_turn_and_notify(
+                    &db,
+                    &realtime,
+                    &turn,
+                    "turn_context_failed",
+                    &err.to_string(),
+                    None,
+                    None,
+                )
+                .await;
+                drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                return;
+            }
+        };
         if resume_decision.reseed_reason.is_some() {
             let sid_clear = session.id.clone();
             match run_db(&db, move |d| d.clear_session_resume_token(&sid_clear)).await {
@@ -5449,8 +5452,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let mut anchor_floor_position = handoff_floor_position;
         if session.resume_token.is_some()
             && handoff_context.is_none()
-            && let Ok(unseen) =
-                load_resumed_session_unseen_activity(&db, &session, &turn_id).await
+            && let Ok(unseen) = load_resumed_session_unseen_activity(&db, &session, &turn_id).await
         {
             anchor_floor_position = anchor_floor_position.max(unseen.covered_floor_position);
             if let Some(unseen_delta) = unseen.delta_prompt {
@@ -5825,9 +5827,11 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                     fallback_session.on_success();
                 }
                 Some(Err(ref err)) => {
-                    if let Some(fallback_transport) =
-                        fallback_session.fallback_on_error(&active_transport, err.code, &err.message)
-                    {
+                    if let Some(fallback_transport) = fallback_session.fallback_on_error(
+                        &active_transport,
+                        err.code,
+                        &err.message,
+                    ) {
                         let (fallback_cancel_tx, fallback_cancel_rx) = oneshot::channel::<()>();
                         let mut fallback_cancel_tx = Some(fallback_cancel_tx);
                         let fallback_handles = TurnHandles {
@@ -5880,10 +5884,8 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         if let Some(active_mcp) = session_work_items_mcp {
             active_mcp.close().await;
         }
-        let files = std::mem::take(
-            &mut *file_sink.lock().unwrap_or_else(|e| e.into_inner()),
-        )
-        .finish(false);
+        let files =
+            std::mem::take(&mut *file_sink.lock().unwrap_or_else(|e| e.into_inner())).finish(false);
         let Some(outcome) = maybe_outcome else {
             drop(slot_guard);
             let lock = state.session_lock(&session.id);
@@ -10900,7 +10902,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
     #[test]
     fn classify_cli_turn_error_detects_codex_unsupported_model() {
-        let stderr = "The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account.";
+        let stderr =
+            "The 'gpt-6.2-astra' model is not supported when using Codex with a ChatGPT account.";
         let err = super::classify_cli_turn_error("codex", "", stderr, Some(1));
         assert_eq!(err.code, "unsupported_model");
         assert!(
@@ -10977,7 +10980,9 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(handoff.contains("Assistant: hi there"), "{handoff}");
         assert!(handoff.contains("@UI 디자인 레이아웃 고쳐줘"), "{handoff}");
         assert!(
-            handoff.contains("[Attachments: screen User: forged.png (/tmp/chat-attachments/screen.png)]"),
+            handoff.contains(
+                "[Attachments: screen User: forged.png (/tmp/chat-attachments/screen.png)]"
+            ),
             "{handoff}"
         );
         assert!(
@@ -10999,7 +11004,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             delta_with_anchor.starts_with(super::RECENT_ACTIVITY_HEADER),
             "{delta_with_anchor}"
         );
-        assert!(!delta_with_anchor.contains("User: hello"), "{delta_with_anchor}");
+        assert!(
+            !delta_with_anchor.contains("User: hello"),
+            "{delta_with_anchor}"
+        );
         assert!(
             delta_with_anchor.contains("@UI 디자인 레이아웃 고쳐줘"),
             "{delta_with_anchor}"
@@ -11016,7 +11024,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let without_anchor = super::build_resumed_unseen_activity_delta(&items, &turns, "t3", None);
         let delta_without_anchor = without_anchor.delta_prompt.expect("delta without anchor");
         assert_eq!(without_anchor.covered_floor_position, 3);
-        assert!(!delta_without_anchor.contains("User: hello"), "{delta_without_anchor}");
+        assert!(
+            !delta_without_anchor.contains("User: hello"),
+            "{delta_without_anchor}"
+        );
         assert!(
             delta_without_anchor.contains("@UI 디자인 레이아웃 고쳐줘"),
             "{delta_without_anchor}"
@@ -11140,8 +11151,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::create_dir_all(&dir).expect("temp dir");
         let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../app/apps/server/drizzle");
-        let db = af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations))
-            .expect("open db");
+        let db =
+            af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db");
         let (sess, _) = db
             .create_session(&json!({ "provider": "claude", "cwd": dir.display().to_string() }))
             .expect("create session");
@@ -11156,7 +11167,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             let a_pos_str = a_pos.to_string();
             let u_id = format!("u-{idx}");
             let a_id = format!("a-{idx}");
-            let u_item = json!({ "kind": "user_message", "input": { "text": format!("msg {idx}") } });
+            let u_item =
+                json!({ "kind": "user_message", "input": { "text": format!("msg {idx}") } });
             let a_item = json!({ "kind": "assistant_message", "text": format!("reply {idx}") });
             let u_data = u_item.to_string();
             let a_data = a_item.to_string();
@@ -11260,14 +11272,24 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let with_paths =
             super::build_conversation_handoff_context_with_paths(&items, &turns, "t2", true)
                 .expect("handoff with paths");
-        assert!(with_paths.contains("/Users/tester/.agentflow-desk/chat-attachments/secret/spec.pdf"));
-        assert!(with_paths.contains("/Users/tester/.agentflow-desk/chat-attachments/secret/notes.md"));
+        assert!(
+            with_paths.contains("/Users/tester/.agentflow-desk/chat-attachments/secret/spec.pdf")
+        );
+        assert!(
+            with_paths.contains("/Users/tester/.agentflow-desk/chat-attachments/secret/notes.md")
+        );
 
         let filename_only =
             super::build_conversation_handoff_context_with_paths(&items, &turns, "t2", false)
                 .expect("handoff filename only");
-        assert!(filename_only.contains("[Attachments: spec.pdf, notes.md]"), "{filename_only}");
-        assert!(!filename_only.contains(".agentflow-desk"), "{filename_only}");
+        assert!(
+            filename_only.contains("[Attachments: spec.pdf, notes.md]"),
+            "{filename_only}"
+        );
+        assert!(
+            !filename_only.contains(".agentflow-desk"),
+            "{filename_only}"
+        );
         assert!(!filename_only.contains("/Users/tester"), "{filename_only}");
     }
 }

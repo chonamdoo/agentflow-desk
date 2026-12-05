@@ -550,11 +550,7 @@ pub enum BotWriteMode {
 
 impl BotWriteMode {
     pub fn from_bot(bot: &Value) -> Self {
-        match bot
-            .get("writeMode")
-            .and_then(Value::as_str)
-            .map(str::trim)
-        {
+        match bot.get("writeMode").and_then(Value::as_str).map(str::trim) {
             Some("workspace_write") => Self::WorkspaceWrite,
             _ => Self::ReadOnly,
         }
@@ -660,10 +656,7 @@ impl ResolvedPermission {
                 targeted_single,
                 is_deep_drill,
             } => {
-                if targeted_single
-                    && !is_deep_drill
-                    && write_mode == BotWriteMode::WorkspaceWrite
-                {
+                if targeted_single && !is_deep_drill && write_mode == BotWriteMode::WorkspaceWrite {
                     Self {
                         policy: TurnPermissionPolicy::BotWorkspaceWrite,
                         profile: ToolProfile::WriteWorker,
@@ -1162,7 +1155,10 @@ mod tests {
             BotWriteMode::WorkspaceWrite,
             BotTurnContext::Direct,
         );
-        assert_eq!(direct_write.policy(), TurnPermissionPolicy::BotWorkspaceWrite);
+        assert_eq!(
+            direct_write.policy(),
+            TurnPermissionPolicy::BotWorkspaceWrite
+        );
         assert!(direct_write.is_workspace_writable());
 
         let direct_ro = ResolvedPermission::for_bot_turn(
@@ -1181,7 +1177,10 @@ mod tests {
                 plan_mode: false,
             },
         );
-        assert_eq!(session_write.policy(), TurnPermissionPolicy::BotWorkspaceWrite);
+        assert_eq!(
+            session_write.policy(),
+            TurnPermissionPolicy::BotWorkspaceWrite
+        );
 
         let room_targeted_write = ResolvedPermission::for_bot_turn(
             ToolProfile::ReadOnlyExplorer,
