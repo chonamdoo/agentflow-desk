@@ -15,8 +15,7 @@ use crate::agy_routing::{
     is_any_routing_tool_call,
 };
 use crate::chat_attachments::{
-    MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs,
-    encode_base64,
+    MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs, encode_base64,
 };
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::{
@@ -6653,10 +6652,8 @@ done
 
     #[tokio::test]
     async fn drive_turn_sends_acp_image_blocks_when_supported_and_adds_dir() {
-        let root = std::env::temp_dir().join(format!(
-            "af-agy-acp-img-{}",
-            af_desk_db::write::new_uuid()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("af-agy-acp-img-{}", af_desk_db::write::new_uuid()));
         let att_dir = root.join("chat-attachments").join("sessions").join("s1");
         std::fs::create_dir_all(&att_dir).expect("att dir");
         let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 8, 9, 10];
@@ -6673,8 +6670,11 @@ done
         };
 
         let mut plan_with_img = plan(ToolProfile::ReadOnlyExplorer);
-        plan_with_img.prompt =
-            crate::chat_attachments::append_attachments_prompt_block("화면 확인해줘", None, std::slice::from_ref(&saved));
+        plan_with_img.prompt = crate::chat_attachments::append_attachments_prompt_block(
+            "화면 확인해줘",
+            None,
+            std::slice::from_ref(&saved),
+        );
         plan_with_img.attachments = vec![saved.clone()];
 
         let (inv, _) = launch_agy(
