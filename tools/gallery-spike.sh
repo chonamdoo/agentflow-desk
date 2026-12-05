@@ -54,10 +54,10 @@ else
   ENTRIES=$(grep -c '^tree ' "$RUN/tree-1.log")
   MIN_NODES=$(sed -n 's/^tree .* nodes=\([0-9]*\) .*/\1/p' "$RUN/tree-1.log" | sort -n | head -n1)
   TEXTS=$(sed -n 's/^tree .* text=\([0-9]*\) .*/\1/p' "$RUN/tree-1.log" | sort -n | head -n1)
-  if [ "$T1" -eq 0 ] && [ "${ENTRIES:-0}" -ge 10 ] && [ "${MIN_NODES:-0}" -ge 20 ]; then
+  if [ "$T1" -eq 0 ] && [ "${ENTRIES:-0}" -ge 10 ] && [ "${MIN_NODES:-0}" -ge 20 ] && [ "${TEXTS:-0}" -ge 1 ]; then
     record D1 PASS "hidden window (show:false) prepaint_as_root tree: entries=$ENTRIES min_nodes=$MIN_NODES min_text_nodes=$TEXTS"
   else
-    record D1 FAIL "tree run rc=$T1 entries=${ENTRIES:-0} min_nodes=${MIN_NODES:-0} (see $RUN/tree-1.log)"
+    record D1 FAIL "tree run rc=$T1 entries=${ENTRIES:-0} min_nodes=${MIN_NODES:-0} min_text_nodes=${TEXTS:-0} (see $RUN/tree-1.log)"
   fi
 
   CMP_LINE=$(grep '^probe-compare:' "$RUN/tree-1.log")
