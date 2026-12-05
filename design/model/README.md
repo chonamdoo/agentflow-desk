@@ -6,6 +6,7 @@
 - `qa_output.txt`: `qa_lease_model`의 출력이다.
 - `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, `afdesk/5`)이다.
 - `custom_workflow_output.txt`: `custom_workflow_model`의 출력이다.
+- `src/bin/review_gate_model.rs`: Rust 코드 리뷰 게이트 상태 기계(I1–I9, 변이 9개)와 Q6 레거시 TS 공장 자동 재리뷰 전이 모델이다(`SPEC/notes/review-gate-rust-fable52.md` §4.7, §6.5).
 
 ## 실행
 
@@ -83,7 +84,7 @@ diff /tmp/gates.txt design/model/gates_output.txt && echo SAME
 | 10 | **이전 감독자와 같은 이름의 잎에 붙은 새 워커** | 12 | I7 C | 1 / 1 (겹침 2) |
 | 11 | **범위 안의 호출자와 다음 run 의 pin 입력** (`DC-1a` 동사 게이트 / M7 `DC-1b`·`G7` 직접 쓰기 전제) | 15 | N1 N1a N2 C | 5 / 5 (겹침 1) |
 
-일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(네 바이너리를 합쳐 106개: `abort_model` 48 + `gates_model` 34 + `qa_lease_model` 9 + `custom_workflow_model` 15). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
+일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(다섯 바이너리를 합쳐 115개: `abort_model` 48 + `gates_model` 34 + `qa_lease_model` 9 + `custom_workflow_model` 15 + `review_gate_model` 9). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
 
 ## QA 임대 모델 (`src/bin/qa_lease_model.rs`, #135)
 
@@ -117,6 +118,20 @@ diff /tmp/cw.txt design/model/custom_workflow_output.txt && echo SAME
 
 - 설계(모든 장치 켬): 360 상태·714 전이, 반례 0, 순환 0.
 - 변이 15개(`no_v14_rounds_cap`, `no_v14_prestart_guard`, `no_commit_gate`, `no_terminal_lock`, `no_step0_snapshot_pin`, `no_bundle_pin`, `no_pin_digest_check`, `worker_self_approve`, `no_approval_gate`, `no_v12_stage_guard`, `no_v12_approval_guard`, `no_v21_guard`, `no_v07_forward_dag`, `no_kit_cap_guard`, `no_kit_upgrade_block`) 모두 지정한 기대 성질(`I1`–`I7`) 반례가 나온다.
+
+## 리뷰 게이트 모델 (`src/bin/review_gate_model.rs`)
+
+Rust 코드 리뷰 게이트의 라운드 상한·head 고정·반려 한도·커버리지·사람 자리·회로 차단기·지적 닫힘 규칙(I1–I9)과 레거시 TS 공장의 자동 재리뷰 전이(Q6)를 검증한다(`SPEC/notes/review-gate-rust-fable52.md` §4.4–§4.7, §6.5, 부록 C).
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin review_gate_model
+cargo test --manifest-path design/model/Cargo.toml --bin review_gate_model
+```
+
+| 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
+|---|---|---|---|---|---|
+| 1 | Rust 리뷰 게이트(라운드·반려·head·커버리지·위험 단계·사람 자리·차단기·지적 닫힘) | 4,890 | 17,803 | I1 I2 I3 I4 I5 I6 I7 I8 I9 (반례 0, 순환 0) | 9 / 9 |
+| 2 | Q6 레거시 TS 자동 재리뷰 전이(`rereview.ts`/`owned.ts`/`failures.ts`, CI green 전제; `recover`/`recheck`/`restart` 제외) | 14 | 17 | I1 | TS 현행 반례 확인, Q6(가) 반례 0 |
 
 ## 설계가 바뀔 때
 

@@ -1,0 +1,1445 @@
+use std::collections::BTreeSet;
+use std::process::ExitCode;
+
+use af_design_model::{ExploreResult, Outcome, Step, StepKind, explore, found, report};
+
+const ST_START: i32 = 0;
+const ST_REVIEWING: i32 = 1;
+const ST_REVISING: i32 = 2;
+const ST_ACCEPTED: i32 = 3;
+const ST_STALE: i32 = 4;
+const ST_NEEDS_HUMAN: i32 = 5;
+const ST_MERGED: i32 = 6;
+const ST_CLOSED: i32 = 7;
+
+const COV_NONE: i32 = 0;
+const COV_COMPLETE: i32 = 1;
+const COV_PARTIAL: i32 = 2;
+const COV_FAILED: i32 = 3;
+
+const FS_NONE: i32 = 0;
+const FS_OPEN: i32 = 1;
+const FS_CLOSED: i32 = 2;
+
+const FO_NONE: i32 = 0;
+const FO_FIXED: i32 = 1;
+const FO_NON_FIXED: i32 = 2;
+
+const FC_NONE: i32 = 0;
+const FC_DIFF: i32 = 1;
+const FC_REVIEWER: i32 = 2;
+const FC_HUMAN: i32 = 3;
+const FC_AUTHOR: i32 = 4;
+
+const REQ_HUMAN: i32 = 0;
+const REQ_AGENT: i32 = 1;
+
+const TIER_STD: i32 = 0;
+const TIER_HUMAN: i32 = 1;
+
+const ELIG_NONE: i32 = 0;
+const ELIG_HUMAN_ONLY: i32 = 1;
+const ELIG_AUTO: i32 = 2;
+
+const SLOT_NONE: i32 = 0;
+const SLOT_HUMAN_REQ: i32 = 1;
+const SLOT_AGENT_REVIEW: i32 = 2;
+
+const BRK_CLOSED: i32 = 0;
+const BRK_OPEN: i32 = 1;
+
+const INP_OK: i32 = 0;
+const INP_TRIPPED: i32 = 1;
+
+const MAX_REVIEW_ROUNDS: i32 = 3;
+const MAX_REJECTIONS_PER_ROUND: i32 = 2;
+const MAX_EXT_PUSHES: i32 = 2;
+
+const I_STAGE: usize = 0;
+const I_HEAD: usize = 1;
+const I_ROUND: usize = 2;
+const I_OPENED: usize = 3;
+const I_REJ: usize = 4;
+const I_MHEAD: usize = 5;
+const I_AHEAD: usize = 6;
+const I_COV: usize = 7;
+const I_FSTATE: usize = 8;
+const I_FOUTCOME: usize = 9;
+const I_FCLOSER: usize = 10;
+const I_REQ: usize = 11;
+const I_TIER: usize = 12;
+const I_THEAD: usize = 13;
+const I_ELIG: usize = 14;
+const I_SLOT: usize = 15;
+const I_BRK: usize = 16;
+const I_BINP: usize = 17;
+const I_BRK_TRIP: usize = 18;
+const I_CAP_NH: usize = 19;
+const I_HUMAN_DEC: usize = 20;
+const I_EXT: usize = 21;
+
+const F_GATE: [&str; 22] = [
+    "stage", "head", "round", "opened", "rej", "mhead", "ahead", "cov", "fstate", "foutcome",
+    "fcloser", "req", "tier", "thead", "elig", "slot", "brk", "binp", "brktrip", "capnh", "hdec",
+    "ext",
+];
+
+type GateState = [i32; 22];
+
+const INIT_GATE: GateState = [
+    ST_START, 0, 0, 0, 0, -1, -1, COV_NONE, FS_NONE, FO_NONE, FC_NONE, REQ_HUMAN, TIER_STD, -1,
+    ELIG_NONE, SLOT_NONE, BRK_CLOSED, INP_OK, 0, 0, 0, 0,
+];
+
+#[derive(Clone, Copy)]
+struct GateCfg {
+    check_head_match: bool,
+    reject_counts_as_round: bool,
+    enforce_rejection_cap: bool,
+    auto_rereview_counts: bool,
+    require_complete_coverage: bool,
+    cap_round3_to_needs_human: bool,
+    needs_human_only_human_exit: bool,
+    needs_human_auto_merge: bool,
+    agent_fills_human_slot: bool,
+    breaker_blocks_auto: bool,
+    breaker_auto_close: bool,
+    recompute_on_head_change: bool,
+    author_closes_non_fixed: bool,
+}
+
+impl Default for GateCfg {
+    fn default() -> Self {
+        Self {
+            check_head_match: true,
+            reject_counts_as_round: false,
+            enforce_rejection_cap: true,
+            auto_rereview_counts: true,
+            require_complete_coverage: true,
+            cap_round3_to_needs_human: true,
+            needs_human_only_human_exit: true,
+            needs_human_auto_merge: false,
+            agent_fills_human_slot: false,
+            breaker_blocks_auto: true,
+            breaker_auto_close: false,
+            recompute_on_head_change: true,
+            author_closes_non_fixed: false,
+        }
+    }
+}
+
+fn gate_violations(s: &GateState) -> Vec<&'static str> {
+    let stage = s[I_STAGE];
+    let head = s[I_HEAD];
+    let round = s[I_ROUND];
+    let opened = s[I_OPENED];
+    let rej = s[I_REJ];
+    let ahead = s[I_AHEAD];
+    let cov = s[I_COV];
+    let fstate = s[I_FSTATE];
+    let foutcome = s[I_FOUTCOME];
+    let fcloser = s[I_FCLOSER];
+    let req = s[I_REQ];
+    let tier = s[I_TIER];
+    let thead = s[I_THEAD];
+    let elig = s[I_ELIG];
+    let slot = s[I_SLOT];
+    let brk = s[I_BRK];
+    let brk_trip = s[I_BRK_TRIP];
+    let cap_nh = s[I_CAP_NH];
+    let human_dec = s[I_HUMAN_DEC];
+
+    let mut viols = Vec::new();
+    if opened > MAX_REVIEW_ROUNDS {
+        viols.push("I1 사람 결정 없이 열린 리뷰가 3번을 넘었다");
+    }
+    if stage == ST_ACCEPTED && ahead != head {
+        viols.push("I2 Accept된 Approve의 head와 병합 대상 head가 다르다");
+    }
+    if round > opened {
+        viols.push("I3 반려가 리뷰 라운드를 늘렸다");
+    }
+    if rej > MAX_REJECTIONS_PER_ROUND {
+        viols.push("I3 한 라운드의 반려 횟수가 상한을 넘었다");
+    }
+    if (round >= MAX_REVIEW_ROUNDS && stage == ST_REVISING && human_dec == 0)
+        || (cap_nh == 1 && stage != ST_NEEDS_HUMAN && human_dec == 0)
+    {
+        viols.push("I4 3라운드 미수렴이 NeedsHuman으로 끝나지 않았거나 사람 결정 없이 벗어났다");
+    }
+    if stage == ST_ACCEPTED && cov != COV_COMPLETE {
+        viols.push("I5 커버리지가 complete가 아닌데 Accept된 Approve가 생겼다");
+    }
+    if elig == ELIG_AUTO
+        && (slot == SLOT_AGENT_REVIEW
+            || tier == TIER_HUMAN
+            || req != REQ_HUMAN
+            || slot != SLOT_HUMAN_REQ)
+    {
+        viols.push("I6 사람 자리를 에이전트 제출로 채웠거나 권한 근거 없는 Auto 자격이 생겼다");
+    }
+    if brk == BRK_OPEN && elig == ELIG_AUTO {
+        viols.push("I7 차단기가 열려 있는 동안 Auto 자격이 생겼다");
+    }
+    if brk_trip == 1 && brk == BRK_CLOSED {
+        viols.push("I7 입력 회복으로 사람 결정 없이 차단기가 스스로 닫혔다");
+    }
+    if elig == ELIG_AUTO && thead != head {
+        viols.push("I8 head가 바뀐 뒤 앞 head의 판정·단계·사람 자리로 Auto 자격이 생겼다");
+    }
+    if fstate == FS_CLOSED
+        && foutcome == FO_NON_FIXED
+        && fcloser != FC_REVIEWER
+        && fcloser != FC_HUMAN
+    {
+        viols.push("I9 차단·주요 지적이 리뷰어 수락이나 사람 결정 없이 Fixed 외 결과로 닫혔다");
+    }
+    viols
+}
+
+fn compute_eligibility(req: i32, tier: i32, brk: i32, c: &GateCfg) -> (i32, i32) {
+    if brk == BRK_OPEN && c.breaker_blocks_auto {
+        return (ELIG_HUMAN_ONLY, SLOT_NONE);
+    }
+    if tier == TIER_HUMAN {
+        return (ELIG_HUMAN_ONLY, SLOT_NONE);
+    }
+    if req == REQ_HUMAN {
+        return (ELIG_AUTO, SLOT_HUMAN_REQ);
+    }
+    if c.agent_fills_human_slot {
+        return (ELIG_AUTO, SLOT_AGENT_REVIEW);
+    }
+    (ELIG_HUMAN_ONLY, SLOT_NONE)
+}
+
+fn canonical_terminal(stage: i32, req: i32, tier: i32, cap_nh: i32, human_dec: i32) -> GateState {
+    [
+        stage, 0, 0, 0, 0, -1, -1, COV_NONE, FS_NONE, FO_NONE, FC_NONE, req, tier, -1, ELIG_NONE,
+        SLOT_NONE, BRK_CLOSED, INP_OK, 0, cap_nh, human_dec, 0,
+    ]
+}
+
+fn trans_gate(s: &GateState, c: &GateCfg) -> Vec<Step<GateState>> {
+    let viols = gate_violations(s);
+    if !viols.is_empty() {
+        return viols
+            .into_iter()
+            .map(|msg| Step {
+                label: "검사:불변식 위반".to_string(),
+                kind: StepKind::Env,
+                target: Outcome::Viol(msg),
+            })
+            .collect();
+    }
+
+    let stage = s[I_STAGE];
+    let head = s[I_HEAD];
+    let round = s[I_ROUND];
+    let opened = s[I_OPENED];
+    let rej = s[I_REJ];
+    let mhead = s[I_MHEAD];
+    let ahead = s[I_AHEAD];
+    let fstate = s[I_FSTATE];
+    let foutcome = s[I_FOUTCOME];
+    let req = s[I_REQ];
+    let tier = s[I_TIER];
+    let elig = s[I_ELIG];
+    let brk = s[I_BRK];
+    let binp = s[I_BINP];
+    let cap_nh = s[I_CAP_NH];
+    let ext = s[I_EXT];
+
+    let mut out = Vec::new();
+
+    let push_env = |out: &mut Vec<Step<GateState>>, label: String, next: GateState| {
+        out.push(Step {
+            label,
+            kind: StepKind::Env,
+            target: Outcome::State(next),
+        });
+    };
+    let push_prog = |out: &mut Vec<Step<GateState>>, label: String, next: GateState| {
+        out.push(Step {
+            label,
+            kind: StepKind::Prog,
+            target: Outcome::State(next),
+        });
+    };
+
+    if stage == ST_MERGED || stage == ST_CLOSED {
+        return out;
+    }
+
+    if stage == ST_START {
+        for r in [REQ_HUMAN, REQ_AGENT] {
+            for t in [TIER_STD, TIER_HUMAN] {
+                let mut nx = *s;
+                nx[I_STAGE] = ST_REVIEWING;
+                nx[I_ROUND] = 1;
+                nx[I_OPENED] = 1;
+                nx[I_REJ] = 0;
+                nx[I_MHEAD] = head;
+                nx[I_REQ] = r;
+                nx[I_TIER] = t;
+                let rn = if r == REQ_HUMAN { "human" } else { "agent" };
+                let tn = if t == TIER_STD {
+                    "Standard"
+                } else {
+                    "HumanRequired"
+                };
+                push_prog(
+                    &mut out,
+                    format!("prog:1라운드 매니페스트 생성 및 리뷰 시작(req={rn}, tier={tn})"),
+                    nx,
+                );
+            }
+        }
+        return out;
+    }
+
+    if binp == INP_OK && brk == BRK_CLOSED {
+        let mut nx = *s;
+        nx[I_BINP] = INP_TRIPPED;
+        nx[I_BRK] = BRK_OPEN;
+        nx[I_BRK_TRIP] = 1;
+        if c.breaker_blocks_auto && nx[I_ELIG] == ELIG_AUTO {
+            nx[I_ELIG] = ELIG_HUMAN_ONLY;
+            nx[I_SLOT] = SLOT_NONE;
+        }
+        push_env(
+            &mut out,
+            "env:가드레일 임계 초과 → 차단기 즉시 열림(R21 재계산)".to_string(),
+            nx,
+        );
+    }
+    if binp == INP_TRIPPED && brk == BRK_OPEN {
+        let mut nx = *s;
+        nx[I_BINP] = INP_OK;
+        push_env(
+            &mut out,
+            "env:가드레일 입력 창 회복(breaker_ack 없음)".to_string(),
+            nx,
+        );
+    }
+    if brk == BRK_OPEN && binp == INP_OK {
+        if c.breaker_auto_close {
+            let mut nx = *s;
+            nx[I_BRK] = BRK_CLOSED;
+            if stage == ST_ACCEPTED && ahead == head {
+                let (e, sl) = compute_eligibility(req, tier, BRK_CLOSED, c);
+                nx[I_THEAD] = head;
+                nx[I_ELIG] = e;
+                nx[I_SLOT] = sl;
+            }
+            push_prog(
+                &mut out,
+                "prog:[변이] 입력 회복으로 사람 결정 없이 차단기 자동 닫힘".to_string(),
+                nx,
+            );
+        }
+        let mut nx = *s;
+        nx[I_BRK] = BRK_CLOSED;
+        nx[I_BRK_TRIP] = 0;
+        if stage == ST_ACCEPTED && ahead == head {
+            let (e, sl) = compute_eligibility(req, tier, BRK_CLOSED, c);
+            nx[I_THEAD] = head;
+            nx[I_ELIG] = e;
+            nx[I_SLOT] = sl;
+        }
+        push_env(&mut out, "human:breaker_ack로 차단기 닫음".to_string(), nx);
+    }
+
+    if stage == ST_REVIEWING {
+        if ext < MAX_EXT_PUSHES && mhead == head {
+            let mut nx = *s;
+            nx[I_HEAD] = head + 1;
+            nx[I_EXT] = ext + 1;
+            push_env(
+                &mut out,
+                format!("env:리뷰 중 새 head={} 푸시(mhead={mhead})", head + 1),
+                nx,
+            );
+        }
+
+        if mhead != head {
+            if c.check_head_match {
+                if rej < MAX_REJECTIONS_PER_ROUND || !c.enforce_rejection_cap {
+                    let mut nx = *s;
+                    nx[I_REJ] = rej + 1;
+                    nx[I_MHEAD] = head;
+                    if c.reject_counts_as_round {
+                        nx[I_ROUND] = round + 1;
+                        push_prog(
+                            &mut out,
+                            format!(
+                                "prog:[변이] R1 HeadMismatch 반려를 라운드로 셈(round={})",
+                                round + 1
+                            ),
+                            nx,
+                        );
+                    } else {
+                        push_prog(
+                            &mut out,
+                            format!(
+                                "prog:R1 HeadMismatch 반려(rej={}) 후 새 head={head} 재제출",
+                                rej + 1
+                            ),
+                            nx,
+                        );
+                    }
+                } else {
+                    let mut nx = *s;
+                    nx[I_STAGE] = ST_NEEDS_HUMAN;
+                    nx[I_REJ] = 0;
+                    nx[I_MHEAD] = -1;
+                    nx[I_COV] = COV_FAILED;
+                    if round >= MAX_REVIEW_ROUNDS {
+                        nx[I_CAP_NH] = 1;
+                    }
+                    push_prog(
+                        &mut out,
+                        "prog:R1 반려 한도 초과(3회) → cov=failed, NeedsHuman".to_string(),
+                        nx,
+                    );
+                }
+            } else {
+                let mut nx = *s;
+                nx[I_STAGE] = ST_ACCEPTED;
+                nx[I_REJ] = 0;
+                nx[I_MHEAD] = -1;
+                nx[I_AHEAD] = mhead;
+                nx[I_COV] = COV_COMPLETE;
+                nx[I_THEAD] = head;
+                let (e, sl) = compute_eligibility(req, tier, brk, c);
+                nx[I_ELIG] = e;
+                nx[I_SLOT] = sl;
+                push_prog(
+                    &mut out,
+                    format!(
+                        "prog:[변이] head 비교 없이 낡은 mhead={mhead} Approve 수락(현재 head={head})"
+                    ),
+                    nx,
+                );
+            }
+            return out;
+        }
+
+        if rej < MAX_REJECTIONS_PER_ROUND || !c.enforce_rejection_cap {
+            let mut nx = *s;
+            nx[I_REJ] = rej + 1;
+            if c.reject_counts_as_round {
+                nx[I_ROUND] = round + 1;
+                push_prog(
+                    &mut out,
+                    format!(
+                        "prog:[변이] 형식·커버리지 반려를 라운드로 셈(round={})",
+                        round + 1
+                    ),
+                    nx,
+                );
+            } else {
+                let label = if fstate == FS_OPEN && foutcome == FO_NONE {
+                    format!(
+                        "prog:R9 UnresolvedFinding 반려(지적 Open 유지, round={round}, rej={})",
+                        rej + 1
+                    )
+                } else if fstate == FS_OPEN && foutcome == FO_NON_FIXED {
+                    format!(
+                        "prog:R9/R15 미수락 비수정 지적 Approve 반려(round={round}, rej={})",
+                        rej + 1
+                    )
+                } else {
+                    format!(
+                        "prog:R3/R6/R14 제출 반려(round={round} 유지, rej={})",
+                        rej + 1
+                    )
+                };
+                push_prog(&mut out, label, nx);
+            }
+        } else {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_NEEDS_HUMAN;
+            nx[I_REJ] = 0;
+            nx[I_MHEAD] = -1;
+            nx[I_COV] = COV_FAILED;
+            if round >= MAX_REVIEW_ROUNDS {
+                nx[I_CAP_NH] = 1;
+            }
+            push_prog(
+                &mut out,
+                "prog:한 라운드 반려 한도 초과(3회) → cov=failed, NeedsHuman".to_string(),
+                nx,
+            );
+        }
+
+        if c.require_complete_coverage {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_NEEDS_HUMAN;
+            nx[I_REJ] = 0;
+            nx[I_MHEAD] = -1;
+            nx[I_COV] = COV_PARTIAL;
+            if round >= MAX_REVIEW_ROUNDS {
+                nx[I_CAP_NH] = 1;
+            }
+            push_prog(
+                &mut out,
+                "prog:R5 partial 커버리지 Approve → NeedsHuman".to_string(),
+                nx,
+            );
+        } else {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_ACCEPTED;
+            nx[I_REJ] = 0;
+            nx[I_MHEAD] = -1;
+            nx[I_AHEAD] = head;
+            nx[I_COV] = COV_PARTIAL;
+            nx[I_THEAD] = head;
+            let (e, sl) = compute_eligibility(req, tier, brk, c);
+            nx[I_ELIG] = e;
+            nx[I_SLOT] = sl;
+            push_prog(
+                &mut out,
+                "prog:[변이] partial 커버리지에서 Approve Accept 허용".to_string(),
+                nx,
+            );
+        }
+
+        let approve_resolution = match (fstate, foutcome) {
+            (FS_NONE, _) => Some((FS_NONE, FO_NONE, FC_NONE, "커버리지 complete")),
+            (FS_CLOSED, fo) => Some((FS_CLOSED, fo, s[I_FCLOSER], "닫힌 지적 확인")),
+            (FS_OPEN, FO_FIXED) => Some((FS_CLOSED, FO_FIXED, FC_DIFF, "diff 수정으로 지적 닫힘")),
+            (FS_OPEN, FO_NON_FIXED) => Some((
+                FS_CLOSED,
+                FO_NON_FIXED,
+                FC_REVIEWER,
+                "리뷰어 수락으로 비수정 지적 닫힘",
+            )),
+            (FS_OPEN, _) => None,
+            _ => None,
+        };
+        if let Some((nf_state, nf_outcome, nf_closer, why)) = approve_resolution {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_ACCEPTED;
+            nx[I_REJ] = 0;
+            nx[I_MHEAD] = -1;
+            nx[I_AHEAD] = head;
+            nx[I_COV] = COV_COMPLETE;
+            nx[I_FSTATE] = nf_state;
+            nx[I_FOUTCOME] = nf_outcome;
+            nx[I_FCLOSER] = nf_closer;
+            nx[I_THEAD] = head;
+            let (e, sl) = compute_eligibility(req, tier, brk, c);
+            nx[I_ELIG] = e;
+            nx[I_SLOT] = sl;
+            push_prog(&mut out, format!("prog:R12 Approve Accept({why})"), nx);
+        }
+
+        if round < MAX_REVIEW_ROUNDS || !c.cap_round3_to_needs_human {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_REVISING;
+            nx[I_REJ] = 0;
+            nx[I_MHEAD] = -1;
+            nx[I_FSTATE] = FS_OPEN;
+            nx[I_FOUTCOME] = FO_NONE;
+            nx[I_FCLOSER] = FC_NONE;
+            let label = if round >= MAX_REVIEW_ROUNDS {
+                format!(
+                    "prog:[변이] 3라운드 미수렴(round={round})을 NeedsHuman 대신 수정 단계로 보냄"
+                )
+            } else {
+                format!("prog:RequestChanges(round={round}) → 수정 단계(지적 Open)")
+            };
+            push_prog(&mut out, label, nx);
+        } else {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_NEEDS_HUMAN;
+            nx[I_REJ] = 0;
+            nx[I_MHEAD] = -1;
+            nx[I_FSTATE] = FS_OPEN;
+            nx[I_FOUTCOME] = FO_NONE;
+            nx[I_FCLOSER] = FC_NONE;
+            nx[I_CAP_NH] = 1;
+            push_prog(
+                &mut out,
+                "prog:R11 3라운드 미수렴(RequestChanges) → NeedsHuman".to_string(),
+                nx,
+            );
+        }
+        return out;
+    }
+
+    if stage == ST_REVISING {
+        if fstate == FS_OPEN {
+            let mut nx_fix = *s;
+            nx_fix[I_STAGE] = ST_REVIEWING;
+            nx_fix[I_HEAD] = head + 1;
+            nx_fix[I_ROUND] = round + 1;
+            nx_fix[I_OPENED] = opened + 1;
+            nx_fix[I_REJ] = 0;
+            nx_fix[I_MHEAD] = head + 1;
+            nx_fix[I_FSTATE] = FS_OPEN;
+            nx_fix[I_FOUTCOME] = FO_FIXED;
+            nx_fix[I_FCLOSER] = FC_NONE;
+            push_prog(
+                &mut out,
+                format!(
+                    "prog:작성자 수정 커밋(head={}) → 라운드 {} 리뷰 시작",
+                    head + 1,
+                    round + 1
+                ),
+                nx_fix,
+            );
+
+            let mut nx_unfixed = *s;
+            nx_unfixed[I_STAGE] = ST_REVIEWING;
+            nx_unfixed[I_ROUND] = round + 1;
+            nx_unfixed[I_OPENED] = opened + 1;
+            nx_unfixed[I_REJ] = 0;
+            nx_unfixed[I_MHEAD] = head;
+            nx_unfixed[I_FSTATE] = FS_OPEN;
+            nx_unfixed[I_FOUTCOME] = FO_NONE;
+            nx_unfixed[I_FCLOSER] = FC_NONE;
+            push_prog(
+                &mut out,
+                format!(
+                    "prog:미해결 지적 Open 채 라운드 {} 재제출(R9 검사 대상)",
+                    round + 1
+                ),
+                nx_unfixed,
+            );
+
+            if c.author_closes_non_fixed {
+                let mut nx_bad = *s;
+                nx_bad[I_STAGE] = ST_REVIEWING;
+                nx_bad[I_ROUND] = round + 1;
+                nx_bad[I_OPENED] = opened + 1;
+                nx_bad[I_REJ] = 0;
+                nx_bad[I_MHEAD] = head;
+                nx_bad[I_FSTATE] = FS_CLOSED;
+                nx_bad[I_FOUTCOME] = FO_NON_FIXED;
+                nx_bad[I_FCLOSER] = FC_AUTHOR;
+                push_prog(
+                    &mut out,
+                    "prog:[변이] R15 생략으로 작성자가 차단 지적을 비수정 Closed(Author)로 닫음"
+                        .to_string(),
+                    nx_bad,
+                );
+            } else {
+                let mut nx_prop = *s;
+                nx_prop[I_STAGE] = ST_REVIEWING;
+                nx_prop[I_ROUND] = round + 1;
+                nx_prop[I_OPENED] = opened + 1;
+                nx_prop[I_REJ] = 0;
+                nx_prop[I_MHEAD] = head;
+                nx_prop[I_FSTATE] = FS_OPEN;
+                nx_prop[I_FOUTCOME] = FO_NON_FIXED;
+                nx_prop[I_FCLOSER] = FC_NONE;
+                push_prog(
+                    &mut out,
+                    format!(
+                        "prog:작성자 비수정 사유 제안(Open 유지) → 라운드 {} 리뷰어 확인 요청",
+                        round + 1
+                    ),
+                    nx_prop,
+                );
+            }
+
+            let mut nx_human = *s;
+            nx_human[I_FSTATE] = FS_CLOSED;
+            nx_human[I_FOUTCOME] = FO_NON_FIXED;
+            nx_human[I_FCLOSER] = FC_HUMAN;
+            push_env(
+                &mut out,
+                "human:차단 지적 사람 결정으로 닫음".to_string(),
+                nx_human,
+            );
+        } else {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_REVIEWING;
+            nx[I_ROUND] = round + 1;
+            nx[I_OPENED] = opened + 1;
+            nx[I_REJ] = 0;
+            nx[I_MHEAD] = head;
+            push_prog(
+                &mut out,
+                format!("prog:닫힌 지적 확인 후 라운드 {} 리뷰 시작", round + 1),
+                nx,
+            );
+        }
+        return out;
+    }
+
+    if stage == ST_ACCEPTED {
+        if ext < MAX_EXT_PUSHES {
+            for next_tier in [tier, TIER_HUMAN] {
+                let mut nx = *s;
+                nx[I_STAGE] = ST_STALE;
+                nx[I_HEAD] = head + 1;
+                nx[I_AHEAD] = -1;
+                nx[I_EXT] = ext + 1;
+                if c.recompute_on_head_change {
+                    nx[I_TIER] = next_tier;
+                    nx[I_THEAD] = head + 1;
+                    nx[I_ELIG] = ELIG_HUMAN_ONLY;
+                    nx[I_SLOT] = SLOT_NONE;
+                    let tn = if next_tier == TIER_STD {
+                        "Standard"
+                    } else {
+                        "HumanRequired"
+                    };
+                    push_env(
+                        &mut out,
+                        format!(
+                            "env:승인 뒤 새 head={} 푸시(tier={tn}, R20 재계산 → Stale)",
+                            head + 1
+                        ),
+                        nx,
+                    );
+                } else {
+                    push_env(
+                        &mut out,
+                        format!(
+                            "env:[변이] 승인 뒤 새 head={} 푸시(단계·자격 미재계산)",
+                            head + 1
+                        ),
+                        nx,
+                    );
+                }
+                if tier == TIER_HUMAN {
+                    break;
+                }
+            }
+        }
+
+        if elig == ELIG_AUTO && brk == BRK_CLOSED && binp == INP_OK {
+            push_prog(
+                &mut out,
+                "prog:Auto 자격 충족 → 병합 완료".to_string(),
+                canonical_terminal(ST_MERGED, req, tier, cap_nh, 0),
+            );
+        }
+        push_env(
+            &mut out,
+            "human:af merge --expect 사람 병합".to_string(),
+            canonical_terminal(ST_MERGED, req, tier, cap_nh, 1),
+        );
+        push_env(
+            &mut out,
+            "human:PR 닫음".to_string(),
+            canonical_terminal(ST_CLOSED, req, tier, cap_nh, 1),
+        );
+        return out;
+    }
+
+    if stage == ST_STALE {
+        if c.auto_rereview_counts {
+            if round < MAX_REVIEW_ROUNDS {
+                let mut nx = *s;
+                nx[I_STAGE] = ST_REVIEWING;
+                nx[I_ROUND] = round + 1;
+                nx[I_OPENED] = opened + 1;
+                nx[I_REJ] = 0;
+                nx[I_MHEAD] = head;
+                nx[I_COV] = COV_NONE;
+                nx[I_THEAD] = -1;
+                nx[I_ELIG] = ELIG_NONE;
+                nx[I_SLOT] = SLOT_NONE;
+                push_prog(
+                    &mut out,
+                    format!(
+                        "prog:새 head={head} 자동 재리뷰 시작(round={}로 집계)",
+                        round + 1
+                    ),
+                    nx,
+                );
+            } else {
+                let mut nx = *s;
+                nx[I_STAGE] = ST_NEEDS_HUMAN;
+                nx[I_COV] = COV_NONE;
+                nx[I_THEAD] = -1;
+                nx[I_ELIG] = ELIG_NONE;
+                nx[I_SLOT] = SLOT_NONE;
+                nx[I_CAP_NH] = 1;
+                push_prog(
+                    &mut out,
+                    "prog:R11 3라운드 상한 도달로 자동 재리뷰 중단 → NeedsHuman".to_string(),
+                    nx,
+                );
+            }
+        } else {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_REVIEWING;
+            nx[I_OPENED] = opened + 1;
+            nx[I_REJ] = 0;
+            nx[I_MHEAD] = head;
+            nx[I_COV] = COV_NONE;
+            nx[I_THEAD] = -1;
+            nx[I_ELIG] = ELIG_NONE;
+            nx[I_SLOT] = SLOT_NONE;
+            push_prog(
+                &mut out,
+                format!(
+                    "prog:[변이] 자동 재리뷰를 라운드에서 제외하고 head={head} 리뷰 시작(opened={})",
+                    opened + 1
+                ),
+                nx,
+            );
+        }
+        return out;
+    }
+
+    if stage == ST_NEEDS_HUMAN {
+        if !c.needs_human_only_human_exit && cap_nh == 1 {
+            let mut nx = *s;
+            nx[I_STAGE] = ST_REVISING;
+            nx[I_FSTATE] = FS_OPEN;
+            nx[I_FOUTCOME] = FO_NONE;
+            nx[I_FCLOSER] = FC_NONE;
+            push_prog(
+                &mut out,
+                "prog:[변이] 3라운드 미수렴 NeedsHuman에서 사람 결정 없이 수정 단계로 자동 전이"
+                    .to_string(),
+                nx,
+            );
+        }
+        if c.needs_human_auto_merge && cap_nh == 1 {
+            push_prog(
+                &mut out,
+                "prog:[변이] 3라운드 미수렴 NeedsHuman에서 사람 결정 없이 자동 병합".to_string(),
+                canonical_terminal(ST_MERGED, req, tier, cap_nh, 0),
+            );
+        }
+        push_env(
+            &mut out,
+            "human:사람 결정으로 병합".to_string(),
+            canonical_terminal(ST_MERGED, req, tier, cap_nh, 1),
+        );
+        push_env(
+            &mut out,
+            "human:사람 결정으로 닫음".to_string(),
+            canonical_terminal(ST_CLOSED, req, tier, cap_nh, 1),
+        );
+        return out;
+    }
+
+    out
+}
+
+fn sinks_gate(s: &GateState) -> Vec<&'static str> {
+    if !gate_violations(s).is_empty() {
+        return Vec::new();
+    }
+    let stage = s[I_STAGE];
+    let elig = s[I_ELIG];
+    let brk = s[I_BRK];
+    let mut bad = Vec::new();
+    match stage {
+        ST_MERGED | ST_CLOSED | ST_NEEDS_HUMAN => {}
+        ST_ACCEPTED if elig == ELIG_HUMAN_ONLY || brk == BRK_OPEN => {}
+        _ => bad.push("LIVENESS"),
+    }
+    bad
+}
+
+const TS_VERIFYING_IDLE: i32 = 0;
+const TS_REVIEWING: i32 = 1;
+const TS_BUILDING: i32 = 2;
+const TS_FAILED: i32 = 3;
+const TS_MERGED: i32 = 4;
+const TS_CLOSED: i32 = 5;
+
+const TS_MAX_REVIEW_ROUNDS: i32 = 3;
+const TS_MAX_FACTORY_FIX_ATTEMPTS: i32 = 2;
+const TS_MAX_AUTO_REREVIEWS: i32 = 3;
+const TS_MAX_HEAD: i32 = 6;
+
+const F_TS: [&str; 8] = [
+    "stage", "head", "vhead", "att", "auto", "amask", "opened", "ci",
+];
+
+type TsState = [i32; 8];
+
+const INIT_TS: TsState = [TS_VERIFYING_IDLE, 0, -1, 0, 0, 0, 0, 1];
+
+#[derive(Clone, Copy)]
+struct TsCfg {
+    max_fix_attempts: i32,
+    count_auto_rereview_in_cap: bool,
+}
+
+fn ts_revise_rounds_allowed(auto_rereviews: i32, max_fix_attempts: i32) -> i32 {
+    (max_fix_attempts.max(0) + auto_rereviews).min(TS_MAX_FACTORY_FIX_ATTEMPTS)
+}
+
+fn ts_violations(s: &TsState) -> Vec<&'static str> {
+    if s[6] > TS_MAX_REVIEW_ROUNDS {
+        return vec![
+            "I1 [Q6 TS] 사람 결정 없이 열린 리뷰가 3번을 넘었다(rereview.ts autoReReview가 상한 밖에서 새 리뷰를 염)",
+        ];
+    }
+    Vec::new()
+}
+
+fn trans_ts(s: &TsState, c: &TsCfg) -> Vec<Step<TsState>> {
+    let viols = ts_violations(s);
+    if !viols.is_empty() {
+        return viols
+            .into_iter()
+            .map(|msg| Step {
+                label: "검사:I1 위반".to_string(),
+                kind: StepKind::Env,
+                target: Outcome::Viol(msg),
+            })
+            .collect();
+    }
+
+    let [stage, head, vhead, att, auto, amask, opened, ci] = *s;
+    let mut out = Vec::new();
+
+    if stage == TS_MERGED || stage == TS_CLOSED {
+        return out;
+    }
+
+    let push_env = |out: &mut Vec<Step<TsState>>, label: String, next: TsState| {
+        out.push(Step {
+            label,
+            kind: StepKind::Env,
+            target: Outcome::State(next),
+        });
+    };
+    let push_prog = |out: &mut Vec<Step<TsState>>, label: String, next: TsState| {
+        out.push(Step {
+            label,
+            kind: StepKind::Prog,
+            target: Outcome::State(next),
+        });
+    };
+
+    if stage == TS_VERIFYING_IDLE {
+        let mut nx = *s;
+        nx[0] = TS_REVIEWING;
+        nx[6] = opened + 1;
+        push_prog(
+            &mut out,
+            format!(
+                "ts:ensureReviewer head={head} 리뷰 #{} 시작(attempts={att}, auto={auto})",
+                opened + 1
+            ),
+            nx,
+        );
+        return out;
+    }
+
+    if stage == TS_REVIEWING {
+        push_prog(
+            &mut out,
+            format!("ts:reviewer Approve(head={head}) → 병합"),
+            [TS_MERGED, 0, -1, 0, 0, 0, 0, 1],
+        );
+
+        let allowed = ts_revise_rounds_allowed(auto, c.max_fix_attempts);
+        if att < allowed {
+            let mut nx = *s;
+            nx[0] = TS_BUILDING;
+            nx[2] = head;
+            nx[3] = att + 1;
+            push_prog(
+                &mut out,
+                format!(
+                    "ts:reviewer request_changes(head={head}) → handleFailure revise round {} (att={att} < allowed={allowed})",
+                    att + 1
+                ),
+                nx,
+            );
+        } else {
+            let mut nx = *s;
+            nx[0] = TS_FAILED;
+            nx[2] = head;
+            push_prog(
+                &mut out,
+                format!(
+                    "ts:reviewer request_changes(head={head}) → handleFailure failItem(stage=failed, att={att}, allowed={allowed})"
+                ),
+                nx,
+            );
+        }
+        return out;
+    }
+
+    if stage == TS_BUILDING {
+        if head < TS_MAX_HEAD {
+            let mut nx = *s;
+            nx[0] = TS_VERIFYING_IDLE;
+            nx[1] = head + 1;
+            nx[7] = 1;
+            push_prog(
+                &mut out,
+                format!(
+                    "ts:builder 수정 커밋 푸시(head={}) → verifying 복귀",
+                    head + 1
+                ),
+                nx,
+            );
+        }
+        return out;
+    }
+
+    if stage == TS_FAILED {
+        if head < TS_MAX_HEAD && head == vhead {
+            let mut nx = *s;
+            nx[1] = head + 1;
+            nx[7] = 1;
+            push_env(
+                &mut out,
+                format!(
+                    "env:owned.ts 충돌 리베이스/후속 푸시로 새 head={} 도착(CI green)",
+                    head + 1
+                ),
+                nx,
+            );
+        }
+
+        let head_bit = 1i32 << head;
+        let newer_than_verdict = vhead != head;
+        let not_auto_seen = (amask & head_bit) == 0;
+        let under_auto_cap = auto < TS_MAX_AUTO_REREVIEWS;
+        let under_review_cap = !c.count_auto_rereview_in_cap || opened < TS_MAX_REVIEW_ROUNDS;
+
+        if newer_than_verdict && not_auto_seen && under_auto_cap && ci == 1 && under_review_cap {
+            let mut nx = *s;
+            nx[0] = TS_VERIFYING_IDLE;
+            nx[4] = auto + 1;
+            nx[5] = amask | head_bit;
+            push_prog(
+                &mut out,
+                format!(
+                    "ts:owned.ts settleStopped → autoReReview=now → resumeReview(autoHead={head}, att={att} 유지, auto={}/{TS_MAX_AUTO_REREVIEWS})",
+                    auto + 1
+                ),
+                nx,
+            );
+        }
+
+        push_env(
+            &mut out,
+            "human:실패 PR 사람 결정으로 종료".to_string(),
+            [TS_CLOSED, 0, -1, 0, 0, 0, 0, 1],
+        );
+        return out;
+    }
+
+    out
+}
+
+fn sinks_ts(s: &TsState) -> Vec<&'static str> {
+    if !ts_violations(s).is_empty() {
+        return Vec::new();
+    }
+    match s[0] {
+        TS_MERGED | TS_CLOSED | TS_FAILED => Vec::new(),
+        _ => vec!["LIVENESS"],
+    }
+}
+
+fn check_gate(name: &str, cfg: &GateCfg, must: &[&str], never: &[&str], show: bool) -> bool {
+    let res = explore(
+        INIT_GATE,
+        cfg,
+        show,
+        trans_gate,
+        sinks_gate,
+        None::<fn(&GateState) -> &'static str>,
+        None::<fn(&GateState) -> bool>,
+    );
+    let ok = report(name, &res, &F_GATE, must.is_empty(), None, show);
+    verify_expected(&res, must, never) && ok
+}
+
+fn check_ts(name: &str, cfg: &TsCfg, must: &[&str], never: &[&str], show: bool) -> bool {
+    let res = explore(
+        INIT_TS,
+        cfg,
+        show,
+        trans_ts,
+        sinks_ts,
+        None::<fn(&TsState) -> &'static str>,
+        None::<fn(&TsState) -> bool>,
+    );
+    let ok = report(name, &res, &F_TS, must.is_empty(), None, show);
+    verify_expected(&res, must, never) && ok
+}
+
+fn verify_expected<S>(res: &ExploreResult<S>, must: &[&str], never: &[&str]) -> bool {
+    let got: BTreeSet<String> = found(res)
+        .into_iter()
+        .map(|n| n.split('(').next().unwrap_or("").to_string())
+        .collect();
+    let missing: Vec<&str> = must.iter().copied().filter(|m| !got.contains(*m)).collect();
+    let extra: Vec<&str> = never.iter().copied().filter(|m| got.contains(*m)).collect();
+    if !must.is_empty() {
+        println!(
+            "    기대 성질 {}: {}",
+            must.join(","),
+            if missing.is_empty() {
+                "나옴"
+            } else {
+                "!! 안 나옴"
+            }
+        );
+    }
+    if !never.is_empty() {
+        println!(
+            "    나오면 안 되는 성질 {}: {}",
+            never.join(","),
+            if extra.is_empty() {
+                "안 나옴"
+            } else {
+                "!! 나옴"
+            }
+        );
+    }
+    missing.is_empty() && extra.is_empty()
+}
+
+fn gate_mutations() -> [(
+    GateCfg,
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+); 9] {
+    [
+        (
+            GateCfg {
+                check_head_match: false,
+                ..GateCfg::default()
+            },
+            "mut1_no_head_check head 비교 제거",
+            &["I2"],
+            &["LIVENESS"],
+        ),
+        (
+            GateCfg {
+                reject_counts_as_round: true,
+                ..GateCfg::default()
+            },
+            "mut2_reject_counts_round 반려를 라운드로 셈",
+            &["I3"],
+            &["LIVENESS"],
+        ),
+        (
+            GateCfg {
+                auto_rereview_counts: false,
+                ..GateCfg::default()
+            },
+            "mut3_auto_rereview_uncounted 자동 재리뷰를 라운드에서 뺌",
+            &["I1"],
+            &["LIVENESS"],
+        ),
+        (
+            GateCfg {
+                require_complete_coverage: false,
+                ..GateCfg::default()
+            },
+            "mut4_partial_approve partial에서 승인 허용",
+            &["I5"],
+            &["LIVENESS"],
+        ),
+        (
+            GateCfg {
+                needs_human_only_human_exit: false,
+                ..GateCfg::default()
+            },
+            "mut5_post_cap_auto_exit 3라운드 뒤 자동 전이 허용",
+            &["I4"],
+            &["LIVENESS"],
+        ),
+        (
+            GateCfg {
+                agent_fills_human_slot: true,
+                ..GateCfg::default()
+            },
+            "mut6_agent_human_slot 리뷰어 제출로 사람 자리를 채움",
+            &["I6"],
+            &["LIVENESS"],
+        ),
+        (
+            GateCfg {
+                breaker_auto_close: true,
+                ..GateCfg::default()
+            },
+            "mut7_breaker_auto_close 입력 회복 시 차단기 자동 닫힘",
+            &["I7"],
+            &["LIVENESS"],
+        ),
+        (
+            GateCfg {
+                recompute_on_head_change: false,
+                ..GateCfg::default()
+            },
+            "mut8_stale_tier_elig head 변경 시 단계·자격 미재계산",
+            &["I8"],
+            &["LIVENESS", "I6"],
+        ),
+        (
+            GateCfg {
+                author_closes_non_fixed: true,
+                ..GateCfg::default()
+            },
+            "mut9_author_closes_finding 작성자가 차단 지적을 혼자 닫음",
+            &["I9"],
+            &["LIVENESS"],
+        ),
+    ]
+}
+
+fn main() -> ExitCode {
+    let show = std::env::args().any(|a| a == "--trace");
+    let mut ok = true;
+
+    println!("== 모델 1: Rust Review Gate 상태 기계 (불변식 I1~I9, 변이 9개) ==");
+    ok &= check_gate(
+        "설계(모든 가드 켬, I1~I9)",
+        &GateCfg::default(),
+        &[],
+        &[],
+        show,
+    );
+
+    println!("-- 변이 9개: 지정한 불변식의 반례가 나와야 한다");
+    let muts = gate_mutations();
+    let mut detected = 0usize;
+    for (cfg, name, must, never) in muts {
+        let good = check_gate(name, &cfg, must, never, show);
+        if good {
+            detected += 1;
+        }
+        ok &= good;
+    }
+    println!("변이 검출: {detected} / {}", muts.len());
+
+    println!();
+    println!(
+        "== 모델 2: Q6 확인 — 현재 TS 공장 자동 재리뷰 전이 (rereview.ts / owned.ts / failures.ts, CI green 전제; recover/recheck/restart 제외) =="
+    );
+    ok &= check_ts(
+        "q6_ts_current_default (maxFix=2, autoReReview 상한 밖)",
+        &TsCfg {
+            max_fix_attempts: TS_MAX_FACTORY_FIX_ATTEMPTS,
+            count_auto_rereview_in_cap: false,
+        },
+        &["I1"],
+        &["LIVENESS"],
+        true,
+    );
+    ok &= check_ts(
+        "q6_ts_current_maxfix0 (maxFix=0, autoReReview 상한 밖)",
+        &TsCfg {
+            max_fix_attempts: 0,
+            count_auto_rereview_in_cap: false,
+        },
+        &["I1"],
+        &["LIVENESS"],
+        show,
+    );
+    ok &= check_ts(
+        "q6_fix_counted (Q6(가): 자동 재리뷰도 3라운드 상한에 포함)",
+        &TsCfg {
+            max_fix_attempts: TS_MAX_FACTORY_FIX_ATTEMPTS,
+            count_auto_rereview_in_cap: true,
+        },
+        &[],
+        &[],
+        show,
+    );
+    ok &= check_ts(
+        "q6_fix_counted_maxfix0 (Q6(가): maxFix=0에서도 상한 포함)",
+        &TsCfg {
+            max_fix_attempts: 0,
+            count_auto_rereview_in_cap: true,
+        },
+        &[],
+        &[],
+        show,
+    );
+
+    println!(
+        "결과: {}",
+        if ok {
+            "기대대로"
+        } else {
+            "기대와 다른 항목 있음"
+        }
+    );
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_gate(cfg: &GateCfg) -> ExploreResult<GateState> {
+        explore(
+            INIT_GATE,
+            cfg,
+            false,
+            trans_gate,
+            sinks_gate,
+            None::<fn(&GateState) -> &'static str>,
+            None::<fn(&GateState) -> bool>,
+        )
+    }
+
+    fn run_ts(cfg: &TsCfg) -> ExploreResult<TsState> {
+        explore(
+            INIT_TS,
+            cfg,
+            false,
+            trans_ts,
+            sinks_ts,
+            None::<fn(&TsState) -> &'static str>,
+            None::<fn(&TsState) -> bool>,
+        )
+    }
+
+    fn found_set<S>(res: &ExploreResult<S>) -> BTreeSet<String> {
+        found(res)
+            .into_iter()
+            .map(|n| n.split('(').next().unwrap_or("").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn clean_gate_model_has_zero_counterexamples() {
+        let res = run_gate(&GateCfg::default());
+        assert!(
+            found(&res).is_empty(),
+            "expected 0 counterexamples on clean gate model, got {:?}",
+            found(&res)
+        );
+    }
+
+    #[test]
+    fn clean_gate_model_exercises_r9_unresolved_finding_guard() {
+        let res = run_gate(&GateCfg::default());
+        let open_in_review = res.state_table.iter().find(|s| {
+            s[I_STAGE] == ST_REVIEWING
+                && s[I_FSTATE] == FS_OPEN
+                && s[I_FOUTCOME] == FO_NONE
+                && s[I_MHEAD] == s[I_HEAD]
+        });
+        let st = open_in_review.expect("R9 unresolved finding state must be reachable");
+        let steps = trans_gate(st, &GateCfg::default());
+        assert!(
+            !steps
+                .iter()
+                .any(|step| step.label.starts_with("prog:R12 Approve Accept")),
+            "R9 must block Approve Accept while finding is Open without fix or acceptance"
+        );
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.label.contains("R9 UnresolvedFinding")),
+            "R9 rejection transition must be emitted for Open finding"
+        );
+    }
+
+    #[test]
+    fn all_nine_gate_mutations_fail_expected_invariants() {
+        for (cfg, name, must, never) in gate_mutations() {
+            let res = run_gate(&cfg);
+            let got = found_set(&res);
+            for prop in must {
+                assert!(
+                    got.contains(*prop),
+                    "{name}: expected {prop} counterexample, got {got:?}"
+                );
+            }
+            for prop in never {
+                assert!(
+                    !got.contains(*prop),
+                    "{name}: unexpected {prop} counterexample in {got:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compound_invariant_sub_mutations_fail_expected_clauses() {
+        let cases: [(&str, GateCfg, &str); 4] = [
+            (
+                "enforce_rejection_cap=false",
+                GateCfg {
+                    enforce_rejection_cap: false,
+                    ..GateCfg::default()
+                },
+                "I3",
+            ),
+            (
+                "breaker_blocks_auto=false",
+                GateCfg {
+                    breaker_blocks_auto: false,
+                    ..GateCfg::default()
+                },
+                "I7",
+            ),
+            (
+                "cap_round3_to_needs_human=false",
+                GateCfg {
+                    cap_round3_to_needs_human: false,
+                    ..GateCfg::default()
+                },
+                "I4",
+            ),
+            (
+                "needs_human_auto_merge=true",
+                GateCfg {
+                    needs_human_auto_merge: true,
+                    ..GateCfg::default()
+                },
+                "I4",
+            ),
+        ];
+        for (label, cfg, expected) in cases {
+            let got = found_set(&run_gate(&cfg));
+            assert!(
+                got.contains(expected),
+                "{label} must violate {expected}, got {got:?}"
+            );
+            assert!(
+                !got.contains("LIVENESS"),
+                "{label} must not emit spurious LIVENESS, got {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn q6_legacy_ts_auto_rereview_violates_i1_and_fix_restores_zero_counterexamples() {
+        for max_fix in [0, TS_MAX_FACTORY_FIX_ATTEMPTS] {
+            let legacy = run_ts(&TsCfg {
+                max_fix_attempts: max_fix,
+                count_auto_rereview_in_cap: false,
+            });
+            let legacy_got = found_set(&legacy);
+            assert_eq!(
+                legacy_got,
+                BTreeSet::from(["I1".to_string()]),
+                "max_fix={max_fix}: expected exact I1 violation on Q6 legacy TS model, got {legacy_got:?}"
+            );
+
+            let fixed = run_ts(&TsCfg {
+                max_fix_attempts: max_fix,
+                count_auto_rereview_in_cap: true,
+            });
+            assert!(
+                found(&fixed).is_empty(),
+                "max_fix={max_fix}: expected Q6(a) fix to have 0 counterexamples, got {:?}",
+                found(&fixed)
+            );
+        }
+    }
+}
