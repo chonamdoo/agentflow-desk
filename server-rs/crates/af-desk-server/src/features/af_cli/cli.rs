@@ -642,15 +642,11 @@ fn pinned_body_str<'a>(
     key: &str,
     valid: fn(&str) -> bool,
 ) -> Result<Option<&'a str>, AfOpArgvError> {
-    match body.get(key).and_then(Value::as_str) {
-        Some(raw) if !raw.trim().is_empty() => {
-            if valid(raw) {
-                Ok(Some(raw))
-            } else {
-                Err(("invalid_request", format!("Invalid {key}")))
-            }
-        }
-        _ => Ok(None),
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) if raw.trim().is_empty() => Ok(None),
+        Some(Value::String(raw)) if valid(raw) => Ok(Some(raw)),
+        Some(_) => Err(("invalid_request", format!("Invalid {key}"))),
     }
 }
 
@@ -1934,5 +1930,83 @@ mod tests {
             let err = build_af_op_argv(op, &body).expect_err("must reject");
             assert_eq!(err.0, code, "{op} {body}");
         }
+    }
+
+    #[test]
+    fn build_af_op_argv_rejects_non_string_targets_and_treats_null_as_absent() {
+        let rejected = [
+            ("abort-run", json!({"project": "p1", "run": 7})),
+            ("close", json!({"project": "p1", "run": [RUN]})),
+            ("close", json!({"project": "p1", "run": {"id": RUN}})),
+            ("claim", json!({"project": "p1", "card": true})),
+            ("abort", json!({"project": "p1", "card": 1})),
+            ("abort", json!({"project": "p1", "request_id": [REQ]})),
+            ("abort", json!({"project": "p1", "requestId": {"id": REQ}})),
+            (
+                "abort",
+                json!({"project": "p1", "card": "c1", "request_id": false}),
+            ),
+        ];
+        for (op, body) in rejected {
+            let err = build_af_op_argv(op, &body).expect_err("must reject");
+            assert_eq!(err.0, "invalid_request", "{op} {body}");
+        }
+
+        let (argv, _) = build_af_op_argv(
+            "abort",
+            &json!({"project": "p1", "card": "c1", "run": null, "request_id": null}),
+        )
+        .expect("null targets are absent")
+        .expect("some argv");
+        assert_eq!(argv, vec!["abort", "--origin", "card:c1"]);
+    }
+
+    fn with_byte(s: &str, index: usize, byte: u8) -> String {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes[index] = byte;
+        String::from_utf8(bytes).expect("ascii")
+    }
+
+    fn swap_bytes(s: &str, a: usize, b: usize) -> String {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.swap(a, b);
+        String::from_utf8(bytes).expect("ascii")
+    }
+
+    #[test]
+    fn is_uuidv7_requires_the_rfc_variant_nibble() {
+        for variant in [b'8', b'9', b'a', b'b'] {
+            assert!(super::is_uuidv7(&with_byte(RUN, 19, variant)));
+        }
+        for variant in [b'0', b'7', b'c', b'f', b'A'] {
+            let run = with_byte(RUN, 19, variant);
+            assert!(!super::is_uuidv7(&run), "{run}");
+            let err = build_af_op_argv("abort-run", &json!({"project": "p1", "run": run}))
+                .expect_err("must reject");
+            assert_eq!(err.0, "invalid_request");
+        }
+    }
+
+    #[test]
+    fn uuid_checks_reject_misplaced_hyphens() {
+        for (a, b) in [
+            (7, 8),
+            (8, 9),
+            (12, 13),
+            (13, 14),
+            (18, 19),
+            (22, 23),
+            (23, 24),
+        ] {
+            let run = swap_bytes(RUN, a, b);
+            assert!(!super::is_uuidv7(&run), "{run}");
+            let req = swap_bytes(REQ, a, b);
+            assert!(!super::is_canonical_uuid(&req), "{req}");
+        }
+        let no_hyphens = RUN.replace('-', "0");
+        assert!(!super::is_uuidv7(&no_hyphens));
+        assert!(!super::is_canonical_uuid(&REQ.replace('-', "0")));
+        assert!(super::is_uuidv7(RUN));
+        assert!(super::is_canonical_uuid(REQ));
     }
 }
