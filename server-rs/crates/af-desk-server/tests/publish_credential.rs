@@ -277,6 +277,10 @@ if [ "$VERB" = "state-root" ]; then
   exit 0
 fi
 env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+if [ "$VERB" = "host" ]; then
+  printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n'
+  exit 0
+fi
 if [ "$VERB" = "publish" ]; then
   printf 'protocol=https\nhost=github.com\n\n' | git credential fill > "$CAPTURE_DIR/git-fill-github.txt" 2>&1
   printf 'protocol=https\nhost=evil.example\n\n' | git credential fill > "$CAPTURE_DIR/git-fill-other.txt" 2>&1 || true
@@ -1049,6 +1053,10 @@ if [ "$VERB" = "state-root" ]; then
   exit 0
 fi
 env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+if [ "$VERB" = "host" ]; then
+  printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n'
+  exit 0
+fi
 if [ "$VERB" = "publish" ]; then
   printf 'published ok raw=%s\n' "${{GH_TOKEN:-}}"
   exit 0
@@ -1648,5 +1656,102 @@ printf '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}
     assert!(!worker_env.contains_key(PUBLISH_GIT_USERNAME_ENV));
     assert!(!process_env_contains(SYNTHETIC_TOKEN));
 
+    server.shutdown().await;
+}
+
+const HOST_PROBE_CHILD_ENV: &str = "AF_A1_HOST_PROBE_CHILD";
+const AMBIENT_GH_FOR_HOST_PROBE: &str = "ghp_AmbientHostProbeToken0123456789";
+
+#[cfg(unix)]
+#[tokio::test]
+async fn start_host_id_probes_strip_ambient_gh_token_under_publish_isolation() {
+    let test_name = "start_host_id_probes_strip_ambient_gh_token_under_publish_isolation";
+    if std::env::var(HOST_PROBE_CHILD_ENV).ok().as_deref() != Some("1") {
+        let out = StdCommand::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", test_name, "--nocapture"])
+            .env(HOST_PROBE_CHILD_ENV, "1")
+            .env("GH_TOKEN", AMBIENT_GH_FOR_HOST_PROBE)
+            .env_remove(CODEDEN_GIT_CREDENTIAL_FILE_ENV)
+            .env_remove("AGENT_FLOW_STATE_ROOT")
+            .env_remove("AF_BIN")
+            .output()
+            .expect("spawn child test");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let guard = TempGuard::new("host-probe-isolation");
+    let root = guard.path();
+    let etc_dir = root.join("etc-afdesk");
+    let data_vol = root.join("data-vol");
+    let home_dir = data_vol.join("desk-home");
+    let lock_home = data_vol.join("lock-home");
+    let state_root = data_vol.join("af-state");
+    let repo_dir = data_vol.join("repos").join("demo");
+    let capture_dir = root.join("captures");
+    for dir in [&home_dir, &lock_home, &state_root, &capture_dir] {
+        fs::create_dir_all(dir).expect("mkdir");
+    }
+    init_git_repo(&repo_dir);
+    let cred_file = write_credential_file(
+        &etc_dir.join("git-credential"),
+        &format!("{SYNTHETIC_TOKEN}\n"),
+        0o400,
+    );
+    let fake_af = write_executable(
+        &root.join("bin").join("af"),
+        &format!(
+            r#"#!/bin/sh
+set -u
+printf '%s %s\n' "${{1:-}}" "${{GH_TOKEN:-unset}}" >> "{capture}/gh-by-verb.txt"
+case "${{1:-}}" in
+  state-root) printf '{{"resolved":"%s"}}\n' "{state_root}" ;;
+  host) printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n' ;;
+  *) printf '{{"ok":true}}\n' ;;
+esac
+"#,
+            capture = capture_dir.display(),
+            state_root = state_root.display(),
+        ),
+    );
+    write_tools_lock(&home_dir, &fake_af);
+    write_tools_lock(&state_root, &fake_af);
+
+    let server = spawn_server_with_publish_credential(
+        test_config(home_dir.clone(), lock_home, HostMode::Normal),
+        None,
+        Some(PublishCredentialOptions {
+            file: Some(cred_file),
+            data_volume_root: Some(data_vol.clone()),
+            ..PublishCredentialOptions::default()
+        }),
+    )
+    .await
+    .expect("spawn server");
+
+    let (st, body) = send_json_request(
+        server.port(),
+        "POST",
+        "/api/af/start",
+        &json!({ "project": repo_dir.display().to_string(), "task": "hello" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let seen = fs::read_to_string(capture_dir.join("gh-by-verb.txt")).expect("gh capture");
+    let verbs: Vec<&str> = seen.lines().filter_map(|l| l.split(' ').next()).collect();
+    assert!(verbs.contains(&"host"), "host id probe did not run: {seen}");
+    assert!(verbs.contains(&"start"), "start did not run: {seen}");
+    for line in seen.lines() {
+        assert!(
+            line.ends_with(" unset"),
+            "af child inherited ambient GH_TOKEN under publish isolation: {line}"
+        );
+    }
     server.shutdown().await;
 }

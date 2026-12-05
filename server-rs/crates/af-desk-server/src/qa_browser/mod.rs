@@ -20,6 +20,7 @@ use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
+use crate::capability::{CAPABILITY_UNAVAILABLE_CODE, Capability, Reason};
 use policy::Viewport;
 use process::{BrowserProcess, PrivateDirectory, find_browser, prepare_profiles};
 use session::Session;
@@ -51,6 +52,10 @@ impl QaBrowserManager {
         });
         manager.spawn_reaper(shutdown);
         Ok(manager)
+    }
+
+    pub(crate) fn has_browser_binary(&self) -> bool {
+        self.browser.try_read().is_ok_and(|binary| binary.is_some())
     }
 
     pub(crate) fn mobile_baselines(&self) -> &Mutex<mobile::BaselineStore> {
@@ -85,12 +90,13 @@ impl QaBrowserManager {
         if *self.shutdown.borrow() {
             return Err(QaError::shutting_down());
         }
-        let binary = self
-            .browser
-            .read()
-            .await
-            .clone()
-            .ok_or_else(|| QaError::unavailable("Headless browser is unavailable"))?;
+        let binary = self.browser.read().await.clone().ok_or_else(|| {
+            QaError::unavailable(
+                Capability::QaHeadlessBrowser,
+                Reason::MissingDependency,
+                "Headless browser is unavailable",
+            )
+        })?;
         let id = Uuid::new_v4();
         let profile = PrivateDirectory::create(self.profiles.join(id.to_string()))
             .map_err(|_| QaError::browser("Could not create browser profile"))?;
@@ -190,6 +196,7 @@ pub(crate) struct QaError {
     pub status: StatusCode,
     pub code: &'static str,
     pub message: String,
+    pub capability: Option<(Capability, Reason)>,
 }
 
 impl QaError {
@@ -198,6 +205,7 @@ impl QaError {
             status,
             code,
             message: message.into(),
+            capability: None,
         }
     }
 
@@ -213,12 +221,11 @@ impl QaError {
         )
     }
 
-    fn unavailable(message: &str) -> Self {
-        Self::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "capability_unavailable",
-            message,
-        )
+    fn unavailable(capability: Capability, reason: Reason, message: &str) -> Self {
+        Self {
+            capability: Some((capability, reason)),
+            ..Self::new(reason.status(), CAPABILITY_UNAVAILABLE_CODE, message)
+        }
     }
 
     fn shutting_down() -> Self {

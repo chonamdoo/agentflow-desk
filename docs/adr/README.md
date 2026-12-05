@@ -1,0 +1,37 @@
+# ADR 색인
+
+이 폴더의 아키텍처 결정 기록(ADR) 목록이다. 상태는 각 파일 머리말 값을 옮겼다(2026-12-05 기준). 머리말 형식은 둘이다. 0001–0020은 YAML `status:`, 0021–0025, 0027, 0028은 `- **상태**:` 목록이다. 형식은 통일하지 않았다.
+
+| 번호 | 제목 | 상태 | 한 줄 요약 | 대체 관계 |
+|---|---|---|---|---|
+| [0001](0001-coding-and-design-principles.md) | 기본 점검 기준 및 8가지 설계·작성 원칙 | accepted | 10항목 점검, 8원칙, 주석 금지, 레이아웃 실측 | — |
+| [0002](0002-deletable-harness-working-bots-and-rust-core.md) | 삭제 가능한 하네스, 동작하는 봇, 순수 Rust 코어 및 계약 정합 결정 | accepted | Class A 영구 코어와 Class B 삭제 가능 하네스를 나누고 계약 정합 결정을 고정 | §3은 0006이 `server-rs/`에 한해 부분 대체 |
+| [0003](0003-ui-copy-and-naming.md) | UI 문구와 명칭 기준 | accepted | 화면 문구와 이름 짓기 기준 | — |
+| [0004](0004-bot-templates-routing-coding-delegation-and-channels.md) | 봇 템플릿·모델 라우팅·코딩 위임 단일 코어 경화·채널 보안 및 업스트림 동기화 결정 | accepted | 봇 템플릿, 모델 라우팅, `af` 위임, 채널 보안 | §2.5(업스트림 동기화)는 0006이 대체 |
+| [0005](0005-unified-product-ia-conversational-bots-and-invisible-core.md) | 단일 제품 IA, 지속 대화형 봇, 프로젝트 경계 없는 봇·스킬 및 비가시 코어 경계 | accepted | 하나의 제품 IA와 대화형 봇, 코어를 화면에 드러내지 않는 경계 | — |
+| [0006](0006-end-codeden-upstream-and-strangler-rust-api-migration.md) | CodeDen 업스트림 동기화 종료 및 Strangler Fig 기반 격리 Rust API(`server-rs/`) 단계적 이관 | accepted | upstream 추종 종료, TS 서버를 `server-rs/`로 단계 이관. TS 서버 은퇴는 `1c2b7368e`에서 끝남 | 0002 §3 부분 대체, 0004 §2.5와 `IMPLEMENTER-GUIDE.md` §2.2 대체 |
+| [0007](0007-openbot-custom-workflow-evaluation.md) | 외부 커스텀 워크플로 설계 기능 도입 여부 평가 | accepted | 외부 오픈소스의 워크플로 설계 기능을 들일지 평가한 기록 | — |
+| [0008](0008-design-system-ssot-and-shared-components.md) | 디자인 시스템 단일 진실 공급원(SSOT) 및 교차 화면 공용 컴포넌트 원칙 | accepted | Web·GPUI 토큰과 공용 컴포넌트를 한 곳에 둔다 | — |
+| [0009](0009-live-model-discovery-role-prompts-and-schedule-calendar.md) | 무턴 실시간 모델 탐색, 워크플로우·단계별 모델 라우팅, 역할 프롬프트 주입, 스케줄 캘린더 및 빈 워크스페이스 상태 | accepted | 모델 탐색, 단계별 라우팅, 역할 프롬프트, 일정 화면 | "매 턴 system 주입" 문구는 0015가 개정 |
+| [0010](0010-skills-over-mcp-central-distribution.md) | MCP 스킬은 서명된 배포 채널이고, 실행은 고정된 바이트로만 한다 | accepted | 스킬 배포는 서명된 MCP 채널, 실행은 고정 바이트 | — |
+| [0011](0011-agy-routing-through-per-turn-desk-mcp-tools.md) | agy 봇의 위임·룸 전달은 턴마다 여는 Desk MCP 도구로만 받는다 | accepted (2026-12-05, `proposed`에서 변경) | agy 패스의 위임·룸 전달을 응답 태그가 아닌 Desk MCP 도구 호출로 받는다 | — |
+| [0012](0012-unified-agent-instructions-and-workspace-permission-defaults.md) | AgentFlow 단일 공통 지침(`INSTRUCTIONS.md`) SSOT 및 워크스페이스 권한 기본값(옵션 1) | accepted | 공통 지침 파일 하나와 워크스페이스 권한 기본값 | "매 턴 system 주입" 문구는 0015가 개정 |
+| [0013](0013-provider-adapter-interface-and-registry.md) | 프로바이더는 정적 레지스트리와 계약 어댑터로만 추가한다 | accepted | 프로바이더 추가 경로를 정적 레지스트리와 어댑터로 한정 | — |
+| [0014](0014-declarative-architecture-ci-and-self-improvement-rules.md) | 선언형 아키텍처·개발패턴 CI 자동 검증 및 자가개선 규칙 제안 (`af-arch-lint`) | accepted | 아키텍처 규칙을 선언하고 `af-arch-lint`로 검사 | — |
+| [0015](0015-prompt-cache-and-context.md) | 프롬프트는 정적 층과 턴 층으로 나누고, 전달·점유·재시드는 관측한 값으로만 판정한다 | accepted | 프롬프트 층 분리와 관측값 기반 판정 | 0009·0012의 "매 턴 system 주입" 문구 개정 |
+| [0016](0016-pm-readonly-briefing-mcp-and-codemode-experiments.md) | PM 봇 공통 읽기 전용 브리핑 MCP(`afdesk_ro`)와 Codex·Pi Code Mode 실험 경계 | accepted | PM 봇용 읽기 전용 MCP와 Code Mode 실험 경계 | — |
+| [0017](0017-ops-hardening-cache-hygiene-and-eval-boundaries.md) | 운영 진단 경계, 아키텍처 CI 강제, 프롬프트 캐시 위생, QA 노드 격리 및 스킬 평가 상한 | accepted | 읽기 전용 진단, CI Stage 9 아키텍처 검사, 캐시 위생, 평가 상한 | — |
+| [0018](0018-live-mobile-qa-pairing.md) | 모바일 연결 QA는 두 네이티브 앱에서 실제 Desk 프로젝트를 조회해야 통과한다 | accepted | 모바일 QA는 실기기·실제 조회로만 통과 | — |
+| [0019](0019-platform-stack-rust-gpui-web-native-mobile-zero-python.md) | 플랫폼 공식 기술 스택 확정(Rust · GPUI · Web · 네이티브 모바일) 및 저장소 내 Python 제거 정책 | accepted | 공식 스택 확정, 추적 `.py` 0건 | — |
+| [0020](0020-production-runtime-stability-and-release-verification.md) | 프로덕션 런타임 안정성, 이식 가능한 최적화, 경계·장애 시험 및 통합 후 릴리스 검증 관문 | accepted | 패닉 금지, 이식 가능한 최적화, 장애 시험, 릴리스 검증 | — |
+| [0021](0021-bot-and-room-deep-drill-policy.md) | 봇 & 그룹 대화 딥 드릴(Deep Drill) 공통 UI 및 엣지 케이스 정책 | 채택 (Accepted) | 봇·룸 딥 드릴 UI와 엣지 케이스 | — |
+| [0022](0022-context-compaction-multisession-and-efficiency-gates.md) | 컨텍스트 압축, 멀티 세션 경계, 런타임 효율화 및 선결 검증 게이트 정책 | 채택 (Accepted) | 컨텍스트 압축, 멀티 세션 경계, 선결 검증 게이트 | — |
+| [0023](0023-large-codebase-context-scoping-and-harness-boundaries.md) | 대규모 코드베이스 컨텍스트 스코핑, CLI 위임 및 하네스 경계 정책 | 채택 (Accepted) | 지침 스코핑, CLI 네이티브 기능 위임, 주기적 Unship | — |
+| [0024](0024-scoped-bot-workspace-write.md) | 범위 지정 봇 작업 폴더 쓰기(B+ 계획) 및 격리 작업 공간 경계 | 채택 (Accepted) | 봇 쓰기를 지정 작업 폴더로 한정 | — |
+| [0025](0025-room-reply-target-and-af-delegation.md) | 그룹 룸 답장 대상(`replyTarget`), 작업 공간 표시 및 `af` 코딩 코어 위임 | 채택 (Accepted) | 룸 답장 대상, 작업 공간 표시, `af` 위임 | — |
+| [0027](0027-desk-capability-flags-and-fail-closed-gate.md) | Desk 서버 기능 표지(`capabilities`)와 라우팅 전 거절 관문 | 채택 (Accepted) | 할 수 없는 경로를 표 하나로 거절하고 snapshot으로 알림 | — |
+| [0028](0028-agy-first-class-provider-and-terms-boundary.md) | agy 1급 프로바이더 편입과 약관 경계 | 채택 (Accepted) | agy를 `claude`, `codex`와 같은 급으로 두고 에이전트 실행은 `agy acp` 한 경로로, 약관의 금지 사항은 코드와 CI 검사로 막는다 | — |
+
+## 예약·진행 중 번호
+
+- 0026: 예약. GPUI 화면 갤러리와 레이아웃 게이트(`design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md`)가 쓴다. 아직 파일 없음.

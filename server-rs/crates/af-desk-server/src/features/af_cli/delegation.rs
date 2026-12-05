@@ -17,8 +17,8 @@ use tokio::sync::watch;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::{
-    AfCallKind, AfInvokeOptions, build_af_op_argv, invoke_af_with_options,
-    resolve_af_executable_with_default_xdg,
+    AfCallKind, AfInvokeOptions, build_af_op_argv, desk_host_id, invoke_af_with_options,
+    resolve_af_executable_with_default_xdg, with_host_arg,
 };
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::run_db;
@@ -157,6 +157,16 @@ fn build_prefill_payload(params: &AfDelegationParams) -> Value {
         }
     }
     prefill
+}
+
+const DELEGATION_STEP_PREFIX: &str = "af_delegate_";
+
+fn delegation_step_id(request_id: &str) -> String {
+    format!("{DELEGATION_STEP_PREFIX}{request_id}")
+}
+
+fn delegation_core_origin(step_id: &str) -> String {
+    format!("bot:{step_id}")
 }
 
 fn origin_receipt_fields(origin: &DelegationOrigin) -> Value {
@@ -588,41 +598,22 @@ pub async fn start_af_delegation(
     }
 
     let request_id = new_uuid();
-    let (origin_str, bot_id, run_id, step_id) = match &params.origin {
+    let step_id = delegation_step_id(&request_id);
+    let origin_str = delegation_core_origin(&step_id);
+    let (bot_id, run_id) = match &params.origin {
         DelegationOrigin::Room {
             room_id,
             card_id,
             bot_id,
         } => {
-            let origin_tag = match card_id.as_deref() {
-                Some(cid) => format!("room:{room_id}:card:{cid}"),
-                None => format!("room:{room_id}"),
-            };
             let run_key = match card_id.as_deref() {
                 Some(cid) => format!("room:{room_id}:{cid}"),
                 None => format!("room:{room_id}:{request_id}"),
             };
-            (
-                origin_tag,
-                bot_id.clone(),
-                run_key,
-                format!("af_delegate:{request_id}"),
-            )
+            (bot_id.clone(), run_key)
         }
-        DelegationOrigin::Bot {
-            bot_id,
-            conversation_id,
-        } => {
-            let origin_tag = match conversation_id.as_deref() {
-                Some(cid) => format!("bot:{bot_id}:conv:{cid}"),
-                None => format!("bot:{bot_id}"),
-            };
-            (
-                origin_tag,
-                bot_id.clone(),
-                format!("bot:{bot_id}:{request_id}"),
-                format!("af_delegate:{request_id}"),
-            )
+        DelegationOrigin::Bot { bot_id, .. } => {
+            (bot_id.clone(), format!("bot:{bot_id}:{request_id}"))
         }
     };
 
@@ -743,19 +734,6 @@ pub async fn start_af_delegation(
     };
     sync_db_events_and_notify(db, realtime).await;
 
-    let invoke_res = invoke_af_with_options(AfInvokeOptions {
-        home_dir: data_dir,
-        cwd: &project_path,
-        argv: &argv,
-        kind: AfCallKind::Write,
-        human: false,
-        timeout_override: None,
-        kill_grace_override: None,
-        state_root_override: None,
-        publish_credential: None,
-    })
-    .await;
-
     let fail_pending = |reason_code: &'static str, detail: String| UpdateAfDelegationStatusInput {
         delegation_id: pending_record.delegation_id.clone(),
         status: AF_DELEGATION_STATUS_FAILED.to_string(),
@@ -773,6 +751,34 @@ pub async fn start_af_delegation(
             &params.origin,
         )),
     };
+
+    let Some(host_id) = desk_host_id(data_dir, &project_path, None).await else {
+        let reason =
+            "이 데스크톱의 호스트 id를 `af host id`로 얻지 못해 af start를 부르지 않았습니다."
+                .to_string();
+        let upd = fail_pending("host_id_unavailable", reason.clone());
+        let _ = run_db(db, move |d| d.update_af_delegation_status(&upd)).await;
+        sync_db_events_and_notify(db, realtime).await;
+        return AfDelegationOutcome::FallbackPrefill {
+            fallback_reason_code: "host_id_unavailable",
+            reason,
+            prefill,
+        };
+    };
+    let argv = with_host_arg(argv, &host_id);
+
+    let invoke_res = invoke_af_with_options(AfInvokeOptions {
+        home_dir: data_dir,
+        cwd: &project_path,
+        argv: &argv,
+        kind: AfCallKind::Write,
+        human: false,
+        timeout_override: None,
+        kill_grace_override: None,
+        state_root_override: None,
+        publish_credential: None,
+    })
+    .await;
 
     let start_out = match invoke_res {
         Ok(out) if out.timed_out => {
@@ -1015,7 +1021,9 @@ fn reconstruct_delegation_origin(rec: &af_desk_db::AfDelegationRecord) -> Delega
                         bot_id: rec.bot_id.clone(),
                     };
                 }
-            } else if let Some(rest) = origin_str.strip_prefix("bot:") {
+            } else if let Some(rest) = origin_str.strip_prefix("bot:")
+                && !rest.starts_with(DELEGATION_STEP_PREFIX)
+            {
                 let mut parts = rest.split(":conv:");
                 let bot_id = parts.next().unwrap_or(&rec.bot_id).trim();
                 let conv_id = parts
@@ -1608,6 +1616,73 @@ async fn finalize_delegation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches_core_origin_grammar(origin: &str) -> bool {
+        let Some((prefix, rest)) = origin.split_once(':') else {
+            return false;
+        };
+        !prefix.is_empty()
+            && prefix.bytes().all(|b| b.is_ascii_lowercase())
+            && (1..=64).contains(&rest.len())
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
+    #[test]
+    fn delegation_origin_is_bot_step_id_in_core_grammar_and_unique_per_request() {
+        let first = new_uuid();
+        let second = new_uuid();
+        let step = delegation_step_id(&first);
+        let origin = delegation_core_origin(&step);
+        assert!(matches_core_origin_grammar(&origin), "{origin}");
+        assert!(matches_core_origin_grammar(&format!("x:{step}")), "{step}");
+        assert_eq!(origin.strip_prefix("bot:"), Some(step.as_str()));
+        assert_ne!(origin, delegation_core_origin(&delegation_step_id(&second)));
+    }
+
+    fn legacy_record(run_id: &str, origin: &str) -> af_desk_db::AfDelegationRecord {
+        af_desk_db::AfDelegationRecord {
+            delegation_id: "d1".to_string(),
+            request_id: "r1".to_string(),
+            bot_id: "bot-real".to_string(),
+            run_id: run_id.to_string(),
+            step_id: "s1".to_string(),
+            repo_id: "p1".to_string(),
+            task_sha256: String::new(),
+            repeat_failed_task_key: String::new(),
+            taint: 0,
+            af_run_id: None,
+            status: "RUNNING".to_string(),
+            observed_at: None,
+            run_done_event_sha256: None,
+            tamper_verdict_sha256: None,
+            receipt_json: Some(json!({ "origin": origin })),
+        }
+    }
+
+    #[test]
+    fn reconstruct_origin_treats_core_step_origin_as_step_not_bot() {
+        let step_origin = delegation_core_origin(&delegation_step_id(&new_uuid()));
+        match reconstruct_delegation_origin(&legacy_record("room:room-9:card-9", &step_origin)) {
+            DelegationOrigin::Room { room_id, .. } => assert_eq!(room_id, "room-9"),
+            other => panic!("expected room from run key, got {other:?}"),
+        }
+        match reconstruct_delegation_origin(&legacy_record("bot:bot-real:req", &step_origin)) {
+            DelegationOrigin::Bot { bot_id, .. } => assert_eq!(bot_id, "bot-real"),
+            other => panic!("expected record bot, got {other:?}"),
+        }
+        match reconstruct_delegation_origin(&legacy_record("bot:x:req", "bot:legacy-bot:conv:c1")) {
+            DelegationOrigin::Bot {
+                bot_id,
+                conversation_id,
+            } => {
+                assert_eq!(bot_id, "legacy-bot");
+                assert_eq!(conversation_id.as_deref(), Some("c1"));
+            }
+            other => panic!("expected legacy bot, got {other:?}"),
+        }
+    }
 
     #[test]
     fn parse_af_start_output_handles_ndjson_and_branch_worktree() {

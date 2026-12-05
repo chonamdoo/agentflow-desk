@@ -196,13 +196,15 @@ af scope exec --run <run> --role worker [--task <attempt.task>] --attempt <attem
 
 순수 함수 시험은 `attach_plan.rs`에 둔다: 같은 board에 같은 결정, 결정 순서의 안정성, 표의 건너뜀 사유.
 
-### 4.3 수동 라이브 확인 (사람이 한 번, 시험으로 쓰지 않는다)
+### 4.3 사람 측정 (선택, 수락 조건 아님)
+
+A2의 수락은 §4.1의 상태를 가진 가짜 `af`와 가짜 프로바이더로 도는 §4.2 시험만으로 한다(비용 0). 아래는 유료 프로바이더 턴이 드는 확인이라 시험과 수락에 넣지 않는다. 실제 프로바이더 확인을 사람이 터미널에서 한 번 하고 시험·CI에서 빼는 선례는 `af-review-parallel-subscription-aware.md`의 H9다.
 
 준비: 연습용 저장소, `af doctor`가 범위 등급을 낸다(이 기계는 등급 D, 없으면 `af scope init`), 프로바이더 로그인은 사람이 해 둔 상태.
 
 1. **비용 0.** `af start --request-id $(uuidgen | tr A-Z a-z) --origin card:livecheck1 --host $(af host id) --composition core-stage1@1 "README에 한 줄을 더한다"` 뒤 2분 동안 `af status --board --run <run>`을 세 번 본다. 기대: `card_state`가 내내 `IDLE`이고 `scope.leaves`가 비어 있다. 모델 호출이 없다. 이것이 E1의 실행 확인이다.
 2. **유료.** 같은 run에 `af work --run <run>`으로 사람이 붙이거나(A2 전), A2를 켠 Desk로 붙인다. 기대: `WORKING` → 턴이 끝나면 `IDLE` 또는 `NEEDS_YOU` → 끝에 `desired == "done"`. `waiting.kind == "controller"`에서 멈추면 A5가 1차 출하에 들어와야 한다. 비용은 프로바이더 턴 1회 이상이고 금액은 `[미확인]`이다. 작은 작업으로 한다.
-3. 끝나면 `af abort --run <run>`(끝나지 않았을 때)과 워크트리 정리를 하고, 1·2의 출력을 A2의 PR에 붙인다.
+3. 끝나면 `af abort --run <run>`(끝나지 않았을 때)과 워크트리 정리를 한다. 1·2의 출력은 사람이 측정했을 때만 A2의 PR에 참고로 붙인다. 없어도 A2의 수락에는 영향이 없다.
 
 ## 5. 슬라이스
 
@@ -211,7 +213,7 @@ af scope exec --run <run> --role worker [--task <attempt.task>] --attempt <attem
 | # | 내용 | 사용자가 얻는 것 | 수락 명령 | 의존 |
 |---|---|---|---|---|
 | A1 | 호출기의 `spawn_af_supervised`·`scope_exec_argv`, `af host id` 읽기, `af start`에 `--host`, 상태를 가진 가짜 `af`, origin을 코어 문법에 맞춤(E9) | 실제 `af`가 위임의 `start`를 거절하지 않는다. 카드에 호스트가 찍힌다 | `cargo test -p af-desk-server --test af_attach_loop_e2e invoker_` (T7, 가짜 `af` 자체 시험), `cargo test -p af-desk-server features::af_cli::cli` | D1. E9의 origin 형식은 Phase 2A 작업과 맞춘다 |
-| A2 | `attach_plan.rs`, `attach.rs`, `StartupStep::SpawnAfAttachLoop`, 헤드리스 워커, 거부·P3·부팅·종료 | **봇·룸 위임이 사람 손 없이 `run.done`까지 간다** | `cargo test -p af-desk-server --test af_attach_loop_e2e attach_` (T1~T6, T8~T12)와 §4.3의 출력 | A1, D2, D4, D5 |
+| A2 | `attach_plan.rs`, `attach.rs`, `StartupStep::SpawnAfAttachLoop`, 헤드리스 워커, 거부·P3·부팅·종료 | **봇·룸 위임이 사람 손 없이 `run.done`까지 간다** | `cargo test -p af-desk-server --test af_attach_loop_e2e attach_` (T1~T6, T8~T12. 상태를 가진 가짜 `af`와 가짜 프로바이더, §4.1, 비용 0). §4.3은 사람 측정(선택)이고 수락 조건이 아니다 | A1, D2, D4, D5 |
 | — | **여기까지가 1차 출하다** | | | |
 | A3 | 되풀이 제한, 정체 상한, `attach_failed`·`attach_stalled`의 INBOX 표시, `attach_status()`를 `GET /api/af/state`에 싣기 | 왜 안 붙는지 화면에서 안다 | `cargo test -p af-desk-server --test af_attach_loop_e2e backoff_` (T13, T14) | A2, D6 |
 | A4 | 붙인 워커를 Desk 세션으로 잇기(§7.4: 보기, 메시지, interrupt, 도구 승인) | 붙은 워커에 말을 걸 수 있다 | `cargo test -p af-desk-server --test af_attach_loop_e2e session_` `[제안: 시험 목록은 그때 정한다]` | A2 |

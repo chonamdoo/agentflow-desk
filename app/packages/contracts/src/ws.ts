@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { Capabilities } from "./capabilities";
 import { ErrorInfo, Id, Timestamp } from "./common";
 import { Automation } from "./entities/automation";
 import { InboxItem } from "./entities/inbox";
@@ -259,6 +260,7 @@ export const Snapshot = z.object({
   af: AfStateSchema.optional(),
   hostMode: HostMode.optional(),
   features: z.object({ automations: z.boolean().optional() }).optional(),
+  capabilities: Capabilities.optional().catch(undefined),
 });
 export type Snapshot = z.infer<typeof Snapshot>;
 

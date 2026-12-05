@@ -991,6 +991,41 @@
             "upstream": null
           },
           "revoked": false
+        },
+        {
+          "version": "1.0.3",
+          "source": {
+            "path": "skills/desk/control-desk/1.0.3",
+            "baseCommit": "4964f4876425b332348b04d73bcedbd72c098b2c"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "0009b775a52b84a8abe324f35ba145e79458eda4fc0d5319832184304724a638",
+              "bytes": 7362
+            },
+            {
+              "relPath": "references/desk-feature-map.md",
+              "sha256": "3daf1f6964d45f01d6ea2e7b15a4c4bd66e5537f28177104169887e58fb7e271",
+              "bytes": 5163
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "7f85f52fb171e6af71fa30f5963e5182ee4c07b89b2b199869477a8f642c4ff6"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "2210a92e230196978e978d7563583197763946635788846974297f09757286a4",
+            "bytes": 7102
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": false
         }
       ]
     },
@@ -1773,6 +1808,41 @@
           "tree": {
             "algo": "desk-tree-v1",
             "sha256": "9edb8864beb73a02de6fda046df96e28324dda89d5e6da28327c3d5e578f80b2"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "366cf7b5539f32d61138db8f0dbb17b4f323ac1acba88e00ba52bfc6c2ef18bb",
+            "bytes": 10230
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
+          "revoked": true
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/multi-platform-ui-design/1.0.1",
+            "baseCommit": "628d572cea24bc6b97b7f53495bec0baba4c682f"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "d3a390c0cb036d09a5835e77c31f1afc9716be4245de015f3a963c6ddedb6aec",
+              "bytes": 10565
+            },
+            {
+              "relPath": "references/platform-token-mapping.md",
+              "sha256": "ec4d908d1e912664a91c71c41f80e485f6abd11bf14871136f48c4caa9b46b79",
+              "bytes": 15062
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "e5d7b6b7472ab203088d95d4ee3b9128f4d1029586decd0d52cbeba707777b6d"
           },
           "body": {
             "algo": "desk-body-v1",

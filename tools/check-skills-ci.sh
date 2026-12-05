@@ -5,6 +5,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 SKILLS_ROOT="${REPO_ROOT}/skills/desk"
+SKILLS_LOCK="${REPO_ROOT}/skills/skills.lock.json"
+BASE_REF="origin/main"
+BASE_LOCK=""
+NO_BASE=0
 THRESHOLD="0.55"
 ALLOWLIST_PATH=""
 REQUIRE_SKILLEVALUATOR=0
@@ -19,6 +23,11 @@ Usage: tools/check-skills-ci.sh [OPTIONS]
 
 Options:
   --skills-root <dir>          Skills directory to inspect (default: skills/desk)
+  --skills-lock <file>         Skills lock whose revoked releases leave overlap pairs and skip tier1 (default: skills/skills.lock.json)
+  --base-ref <rev>             Git revision whose skills/skills.lock.json is the base lock (default: origin/main);
+                               a revision that resolves to HEAD counts as no base
+  --base-lock <file>           Base lock file; overrides --base-ref
+  --no-base                    No base lock: skip the base comparison and run tier1 on every revoked release
   --threshold <float>          Description similarity threshold in (0, 1] (default: 0.55)
   --allowlist <file>           Optional overlap allowlist JSON (default: skills/overlap-allowlist.json if present)
   --mcp-catalog <file>         Additional MCP tool catalog JSON to check (repeatable)
@@ -36,6 +45,25 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || { echo "Missing value for --skills-root" >&2; exit 2; }
       SKILLS_ROOT="$2"
       shift 2
+      ;;
+    --skills-lock)
+      [[ $# -ge 2 ]] || { echo "Missing value for --skills-lock" >&2; exit 2; }
+      SKILLS_LOCK="$2"
+      shift 2
+      ;;
+    --base-ref)
+      [[ $# -ge 2 ]] || { echo "Missing value for --base-ref" >&2; exit 2; }
+      BASE_REF="$2"
+      shift 2
+      ;;
+    --base-lock)
+      [[ $# -ge 2 ]] || { echo "Missing value for --base-lock" >&2; exit 2; }
+      BASE_LOCK="$2"
+      shift 2
+      ;;
+    --no-base)
+      NO_BASE=1
+      shift
       ;;
     --threshold)
       [[ $# -ge 2 ]] || { echo "Missing value for --threshold" >&2; exit 2; }
@@ -103,12 +131,14 @@ fi
 cargo build --manifest-path "${CARGO_MANIFEST}" \
   -p af-skills-mcp --bin desk-skills \
   -p af-desk-server --bin dump-mcp-catalog \
-  -p af-desk-tools --bin af-skills-ci-helper --bin af-feature-map-check
+  -p af-desk-tools --bin af-skills-ci-helper --bin af-feature-map-check \
+  -p af-skill-bundle --bin af-skills
 
 DESK_SKILLS_BIN="${TARGET_DIR}/debug/desk-skills"
 DUMP_MCP_BIN="${TARGET_DIR}/debug/dump-mcp-catalog"
 SKILLS_CI_HELPER_BIN="${TARGET_DIR}/debug/af-skills-ci-helper"
 FEATURE_MAP_CHECK_BIN="${TARGET_DIR}/debug/af-feature-map-check"
+AF_SKILLS_BIN="${TARGET_DIR}/debug/af-skills"
 if [[ ! -x "${DESK_SKILLS_BIN}" ]]; then
   echo "ERROR: desk-skills binary not found at ${DESK_SKILLS_BIN}" >&2
   exit 1
@@ -124,6 +154,41 @@ fi
 if [[ ! -x "${FEATURE_MAP_CHECK_BIN}" ]]; then
   echo "ERROR: af-feature-map-check binary not found at ${FEATURE_MAP_CHECK_BIN}" >&2
   exit 1
+fi
+if [[ ! -x "${AF_SKILLS_BIN}" ]]; then
+  echo "ERROR: af-skills binary not found at ${AF_SKILLS_BIN}" >&2
+  exit 1
+fi
+
+if [[ "${NO_BASE}" -eq 0 && -z "${BASE_LOCK}" ]]; then
+  BASE_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --verify -q "${BASE_REF}^{commit}" || true)"
+  if [[ -z "${BASE_COMMIT}" ]]; then
+    git -C "${REPO_ROOT}" fetch --no-tags origin "${BASE_REF#origin/}" || true
+    BASE_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --verify -q "${BASE_REF}^{commit}" || true)"
+  fi
+  if [[ -z "${BASE_COMMIT}" ]]; then
+    echo "ERROR: cannot resolve base ref ${BASE_REF}" >&2
+    exit 1
+  fi
+  if [[ "${BASE_COMMIT}" == "$(git -C "${REPO_ROOT}" rev-parse HEAD)" ]]; then
+    echo "==> Base ref ${BASE_REF} resolves to HEAD; treating it as no base"
+    NO_BASE=1
+  else
+    BASE_LOCK="${TMP_DIR}/base-skills.lock.json"
+    if ! git -C "${REPO_ROOT}" show "${BASE_COMMIT}:skills/skills.lock.json" > "${BASE_LOCK}"; then
+      echo "ERROR: cannot read skills/skills.lock.json at base ref ${BASE_REF} (${BASE_COMMIT})" >&2
+      exit 1
+    fi
+  fi
+fi
+if [[ "${NO_BASE}" -eq 1 ]]; then
+  BASE_LOCK="${TMP_DIR}/empty-base-skills.lock.json"
+  printf '{"schema":1,"skills":[]}\n' > "${BASE_LOCK}"
+  echo "==> [1.5/4] No base lock: verifying skills lock digests only; tier1 skips no revoked release"
+  "${AF_SKILLS_BIN}" verify --repo-root "${REPO_ROOT}" --lock "${SKILLS_LOCK}"
+else
+  echo "==> [1.5/4] Verifying skills lock against base lock (${BASE_LOCK})"
+  "${AF_SKILLS_BIN}" verify --repo-root "${REPO_ROOT}" --lock "${SKILLS_LOCK}" --base-lock "${BASE_LOCK}"
 fi
 
 ALLOWLIST_ARGS=()
@@ -146,6 +211,7 @@ OVERLAP_REPORT_JSON="${TMP_DIR}/overlap-report.json"
 set +e
 "${DESK_SKILLS_BIN}" check-overlap \
   --skills-root "${SKILLS_ROOT}" \
+  --skills-lock "${SKILLS_LOCK}" \
   --threshold "${THRESHOLD}" \
   "${MCP_CATALOG_ARGS[@]}" \
   ${ALLOWLIST_ARGS[@]+"${ALLOWLIST_ARGS[@]}"} \
@@ -172,7 +238,7 @@ fi
 
 echo "==> [2.5/4] Verifying Desk Feature Map selector and route integrity"
 "${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}"
-"${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}" --feature-map "skills/desk/control-desk/1.0.2/references/desk-feature-map.md"
+"${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}" --feature-map "skills/desk/control-desk/1.0.3/references/desk-feature-map.md"
 "${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}" --self-test
 
 SKILLEVALUATOR_BIN=""
@@ -198,7 +264,9 @@ if [[ ! -s "${ALL_RELEASES_TSV}" ]]; then
   exit 1
 fi
 
-echo "==> [3/4] Running skillevaluator tier1 (--no-llm) on every release from Rust catalog SSOT"
+echo "==> [3/4] Running skillevaluator tier1 (--no-llm) on every non-revoked release from Rust catalog SSOT"
+TIER1_RELEASES_TSV="${TMP_DIR}/tier1-releases.tsv"
+"${SKILLS_CI_HELPER_BIN}" tier1-releases "${ALL_RELEASES_TSV}" "${SKILLS_LOCK}" "${BASE_LOCK}" "${TIER1_RELEASES_TSV}"
 RELEASE_INDEX=0
 while IFS=$'\t' read -r skill_id skill_ver release_dir; do
   [[ -n "${skill_id}" ]] || continue
@@ -210,7 +278,7 @@ while IFS=$'\t' read -r skill_id skill_ver release_dir; do
 
   echo "    tier1: ${skill_id}@${skill_ver}"
   "${SKILLEVALUATOR_BIN}" tier1 "${staged_release_dir}" --no-llm -r cli -o "${report_dir}"
-done < "${ALL_RELEASES_TSV}"
+done < "${TIER1_RELEASES_TSV}"
 
 echo "==> [4/4] Checking skillevaluator tier2 embedding deduplication"
 if [[ "${ENABLE_TIER2_EMBEDDINGS}" -eq 0 ]]; then

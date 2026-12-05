@@ -1173,3 +1173,200 @@ async fn ssh_attach_live_ws_closes_when_session_ttl_expires() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn ssh_attach_session_cannot_revoke_mobile_devices() {
+    let root = temp_dir("attach-revoke");
+    let srv = spawn_server(
+        make_config(
+            &root.join("data"),
+            &root.join("lock"),
+            true,
+            HostMode::Normal,
+            "inst-attach-revoke",
+            Some(0),
+            None,
+        ),
+        None,
+    )
+    .await
+    .expect("spawn server");
+    let (attach_port, _code, _exchanged, cookie_pair) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+
+    let local_auth = format!("Bearer {TEST_TOKEN}");
+    let issued = send_req(
+        srv.port(),
+        "POST",
+        "/api/network/mobile-pair",
+        &[("authorization", &local_auth)],
+        Some(&json!({ "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(issued.status, StatusCode::OK, "{}", issued.text);
+    let exchanged = send_req(
+        srv.port(),
+        "POST",
+        "/api/auth/pair/exchange",
+        &[],
+        Some(&json!({
+            "code": issued.json["code"],
+            "env": issued.json["environmentId"],
+            "deviceId": "dev-phone-a",
+            "deviceName": "dev-phone-a",
+            "platform": "ios",
+        })),
+    )
+    .await;
+    assert_eq!(exchanged.status, StatusCode::OK, "{}", exchanged.text);
+    let session_id = exchanged.json["sessionId"].as_str().expect("sessionId");
+    let mobile_auth = format!(
+        "Bearer {}",
+        exchanged.json["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+    );
+
+    let attach_headers = [
+        ("host", FORWARD_HOST),
+        ("origin", FORWARD_ORIGIN),
+        ("cookie", cookie_pair.as_str()),
+    ];
+    for target in [session_id, "current"] {
+        let refused = send_req(
+            attach_port,
+            "DELETE",
+            &format!("/api/mobile/devices/{target}"),
+            &attach_headers,
+            None,
+        )
+        .await;
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "{target}: {}",
+            refused.text
+        );
+    }
+    for path in [
+        format!("/api/network/devices/{session_id}"),
+        "/api/network/devices".to_string(),
+    ] {
+        let refused = send_req(attach_port, "DELETE", &path, &attach_headers, None).await;
+        assert_eq!(
+            refused.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            refused.text
+        );
+    }
+
+    let alive = send_req(
+        srv.port(),
+        "GET",
+        "/api/snapshot",
+        &[("authorization", &mobile_auth)],
+        None,
+    )
+    .await;
+    assert_eq!(alive.status, StatusCode::OK, "mobile session must survive");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn attach_ws_upgrade_with_delayed_body(
+    attach_port: u16,
+    cookie_pair: &str,
+    before_body: impl std::future::Future<Output = ()>,
+) -> (u16, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = TcpStream::connect(("127.0.0.1", attach_port))
+        .await
+        .expect("connect attach port");
+    let head = format!(
+        "GET /ws/browser HTTP/1.1\r\nHost: {FORWARD_HOST}\r\nOrigin: {FORWARD_ORIGIN}\r\nCookie: {cookie_pair}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.expect("write head");
+    let mut interim = Vec::new();
+    let mut byte = [0u8; 1];
+    while !interim.ends_with(b"\r\n\r\n") {
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
+            .await
+            .expect("100 Continue after auth passes")
+            .expect("read interim");
+        assert_eq!(
+            read, 1,
+            "connection closed before 100 Continue: {interim:?}"
+        );
+        interim.push(byte[0]);
+    }
+    assert!(
+        interim.starts_with(b"HTTP/1.1 100"),
+        "server must start reading the body only after auth passes: {}",
+        String::from_utf8_lossy(&interim)
+    );
+    before_body.await;
+    stream.write_all(b"{}").await.expect("write body");
+    let mut raw = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("response before timeout")
+            .expect("read");
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..read]);
+    }
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line in {text:?}"));
+    let body = text
+        .split_once("\r\n\r\n")
+        .and_then(|(_, body)| serde_json::from_str(body).ok())
+        .unwrap_or(Value::Null);
+    (status, body)
+}
+
+#[tokio::test]
+async fn ssh_attach_ws_revoked_mid_request_gets_401_before_capability_gate() {
+    let root = temp_dir("ws-revoke-gate");
+    let srv = spawn_server(
+        make_config(
+            &root.join("data"),
+            &root.join("lock"),
+            true,
+            HostMode::Normal,
+            "inst-ws-revoke-gate",
+            Some(0),
+            None,
+        ),
+        None,
+    )
+    .await
+    .expect("spawn server");
+
+    let (attach_port, _code, exchanged, cookie_pair) =
+        issue_and_exchange_attach(&srv, FORWARD_HOST, FORWARD_ORIGIN).await;
+
+    let (status, body) =
+        attach_ws_upgrade_with_delayed_body(attach_port, &cookie_pair, async {}).await;
+    assert_eq!(status, 501, "{body}");
+    assert_eq!(body["error"]["capability"], "workbench.browser", "{body}");
+
+    let state = srv.state();
+    let session_id = exchanged.session_id.clone();
+    let (status, body) = attach_ws_upgrade_with_delayed_body(attach_port, &cookie_pair, async {
+        assert!(state.ssh_attach.revoke_session(&session_id));
+    })
+    .await;
+    assert_eq!(status, 401, "{body}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

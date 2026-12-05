@@ -348,7 +348,7 @@ interface AgentFlowApiService {
     @GET("/api/mobile/devices")
     suspend fun getMobileDevices(): Response<MobileDevicesResponseDto>
 
-    /** 200 when this device had no key; 409 `biometric_key_exists` otherwise. */
+    /** 200 when this device had no key or the same key; 409 `pairing_key_changed` when it had a different one. */
     @POST("/api/mobile/biometric-key")
     suspend fun registerBiometricKey(
         @Body request: BiometricKeyRequestDto,

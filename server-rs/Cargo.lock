@@ -38,8 +38,10 @@ version = "0.1.0"
 dependencies = [
  "af-arch-lint",
  "af-desk-db",
+ "af-desk-server",
  "af-redact",
  "af-skill-bundle",
+ "af-skills-mcp",
  "af-skills-sync",
  "bytes",
  "chrono",
@@ -68,6 +70,7 @@ name = "af-desk-tools"
 version = "0.1.0"
 dependencies = [
  "af-redact",
+ "af-skill-bundle",
  "chrono",
  "serde",
  "serde_json",

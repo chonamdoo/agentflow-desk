@@ -53,7 +53,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 82);
+    assert_eq!(releases.len(), 84);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
@@ -1162,8 +1162,8 @@ fn resolves_multi_platform_ui_design_on_ui_queries_and_pin_without_backend_pollu
     let expected = reviewed_releases()
         .expect("reviewed releases")
         .iter()
-        .find(|r| r.id == "multi-platform-ui-design" && r.release.version == "1.0.0")
-        .expect("multi-platform-ui-design@1.0.0 embedded");
+        .find(|r| r.id == "multi-platform-ui-design" && r.release.version == "1.0.1")
+        .expect("multi-platform-ui-design@1.0.1 embedded");
     assert!(
         expected
             .files

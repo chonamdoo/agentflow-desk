@@ -1,11 +1,13 @@
 ---
-status: proposed
+status: accepted
 date: 2026-12-01
 scope: agentflow-desk (server-rs/crates/af-desk-server)
 issue: chonamdoo/agentflow-desk#179
 ---
 
 # ADR-0011: agy 봇의 위임·룸 전달은 턴마다 여는 Desk MCP 도구로만 받는다
+
+> 상태를 `proposed`에서 `accepted`로 바꿨다(2026-12-05). 구현이 병합됐다: #184(`ef0ccfeee`). agy 프로바이더가 `BotRouting::DeskMcpTools`를 선언하고(`server-rs/crates/af-desk-server/src/providers/agy.rs:100`), 봇·룸 실행이 이 값으로 Desk MCP 도구 경로를 고른다(`bot_chat_runner.rs:2892`, `room_runner.rs:1926`). 이슈 #179는 닫혔다.
 
 **결정 한 줄:** agy(Antigravity CLI)가 실행하는 봇 패스에서는 Desk가 응답 텍스트의 `<subagent_plan>`·`<handoff>`·`<room_control>`·`<handoff_summary>` 태그로 위임이나 전달을 정하지 않는다. 위임이나 명시적 룸 전달이 가능한 패스(2.1)에서만 Desk가 `127.0.0.1`에 MCP 서버 `afdesk`를 열어 ACP `session/new`의 `mcpServers`로 넘긴다. agy가 `delegate_subagents`를 호출해야 하위 에이전트에 위임하고, `room_route`를 호출해야 지정 봇 전달·조기 종료·사용자 확인 대기가 일어난다. 파이프라인·스탠드업 룸이 정해진 순서대로 다음 봇으로 가는 동작은 그대로다. claude·codex 등 다른 프로바이더는 기존 태그 규약을 그대로 쓴다. 하위 에이전트 위임(P1), 룸 조정자·파이프라인 전달(P2), 딥 드릴(P3)은 지금처럼 동작한다.
 

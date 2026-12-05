@@ -18,7 +18,7 @@ related: design/SPEC/notes/review-gate-rust-fable52.md (Desk 로컬 리뷰 게�
 
 1. 리뷰어 실행과 승인 판정은 계속 af 코어만 한다. Desk는 설정을 고르고 `af` 동사를 부르고 원장에서 나온 결과를 보여 준다. Desk에 두 번째 리뷰어 실행기를 만들지 않는다.
 2. 구독이 하나뿐일 때는 **명시적 단일 리뷰 강등 모드**를 권한다(§3 D1의 (b)). 기본값은 지금과 같은 "승인 2, 서로 다른 프로바이더"이고, 사람이 프로젝트 단위로 바닥을 낮췄을 때만 승인 1로 끝난다. 원장, board, 화면에 `single`이 남는다. 이것은 계약 변경이므로 사람이 정한다.
-3. 같은 프로바이더의 모델 두 개나 계정 두 개는 독립 단위 하나다. 승인 2로 세지 않는다. agy는 이번 범위에서 리뷰어가 아니다. 그래서 지금 슬롯은 최대 2개이고 동시 실행 수 선택지는 1과 2다.
+3. 같은 프로바이더의 모델 두 개나 계정 두 개는 독립 단위 하나다. 승인 2로 세지 않는다. agy 리뷰어는 `agy-integration-tos-2026-12.md` §6의 조건(측정 R-1~R-6, 능력 표지 `afdesk/8`)이 채워진 저장소에서만 슬롯이 된다(2026-12-05 결정). 그 전에는 슬롯이 최대 2개이고 동시 실행 수 선택지는 1과 2다. 채워지면 슬롯은 최대 3개이고 선택지는 1, 2, 3이다.
 4. 병렬 실행은 슬롯마다 자식 `af` 프로세스 하나가 리뷰어 하나를 감독하는 방식으로 넣는다. 결과는 모든 슬롯이 끝난 뒤 슬롯 번호 순서로 한 번에 적는다. 그래서 원장은 순차 실행과 바이트가 같다.
 5. 슬롯 설정은 프로젝트 프로필의 개인 덮어쓰기(`.local.yaml`)로 전달하고, 그 파일은 새 `af review set` 동사가 쓴다. `af start`에 리뷰어 플래그를 더하지 않는다.
 6. 구독 판정은 af의 실행 가능 여부와 Desk의 로그인 확인을 둘 다 통과한 것만 "쓸 수 있음"으로 본다. 화면의 판정은 안내일 뿐이고 승인의 근거는 원장의 `evidence.review`뿐이다.
@@ -50,6 +50,8 @@ related: design/SPEC/notes/review-gate-rust-fable52.md (Desk 로컬 리뷰 게�
 | **H. 리뷰 도중 한 슬롯이 사용량 한도나 장애** | 변하지 않는다 | 위와 같다 | 위와 같다 | 시도를 소모하지 않는 장애면 `provider.error`만 남고 그 슬롯의 `evidence.review`는 없다. 결정은 `blocked(provider_unavailable{retry_after})`이고 board의 `waiting.kind`는 `provider_backoff` | "한도 대기 중"과 남은 시간. 사람이 할 일 없음 | 없음 |
 | **I. run 사이에 구독 수가 줄었다** (저장은 2 슬롯, 지금은 1) | 저장값을 조용히 바꾸지 않는다 | 저장값 그대로 | 저장값 그대로 | 시작 전에는 아무것도 적지 않는다 | 시작 전 점검이 차이를 보여 주고 세 갈래를 낸다: 다시 로그인 / (프로젝트 바닥이 `single`일 때만) 슬롯을 1개로 줄여 저장 / 그대로 시작(리뷰에서 멈춘다) | 없음 |
 | **J. run 사이에 구독 수가 늘었다** (저장은 1 슬롯, 지금은 2) | 저장값 그대로 | 저장값 그대로 | 저장값 그대로 | 없음 | "교차 리뷰를 켤 수 있습니다" 제안 한 줄. 누르면 슬롯 2, 동시 실행 수 2로 저장 | 없음 |
+
+2026-12-05 갱신: E, F 행의 agy 제외는 `afdesk/8`이 없는 저장소에만 해당한다. `afdesk/8`이 있으면 E는 독립 단위 2(D와 같다), F는 독립 단위 3이다(`agy-integration-tos-2026-12.md` §4.4).
 
 라운드 계산(REVIEW.md §1, `af` 정책 `review_rounds_max`): 같은 head를 본 병렬 리뷰어 N명은 **1라운드**다. G와 H의 재시도는 판정이 없으므로 라운드가 아니다(코어 주석 "An unusable verdict is retried once without consuming a round"). 라운드는 `request-changes`가 하나라도 나와 재작업으로 돌아갈 때만 하나 쓴다. Desk의 `MAX_REVIEW_ROUNDS = 3`(`server-rs/crates/af-review-gate/src/rounds.rs:14`)과 같은 셈법이다.
 
@@ -108,6 +110,8 @@ related: design/SPEC/notes/review-gate-rust-fable52.md (Desk 로컬 리뷰 게�
 
 범위 밖이다. 들이려면 넷이 먼저 있어야 한다: 훅과 세션 저장을 끄는 격리 플래그 `[미확인: agy CLI에 있는지]`, 격리된 HOME에 인증을 건네는 방법, 판정 줄과 장애/인증 분류 규칙, `af install --toolchain agy=`의 pin. 이것은 `--provider`를 2종으로 고정한 결정(`CONTRACTS.md` §3.4, ADR-0002 C-2)과 ADR-0013의 어댑터 경계를 건드리므로 별도 에픽으로 둔다. 그때까지 화면은 동시 실행 수 3을 내지 않는다.
 
+**2026-12-05 갱신:** 이 절은 `agy-integration-tos-2026-12.md` §6으로 대체됐다. 네 선행 조건의 닫는 방법과 측정은 그 문서에 있다.
+
 ### D3. 병렬 실행의 상한을 어디에 두는가
 
 | 안 | 장점 | 단점 |
@@ -150,7 +154,7 @@ AGENTS.md 3항과 IMPLEMENTER-GUIDE §5의 3·4·5에 걸린다. 아래는 승�
 | H2 | `CONTRACTS.md` §19 `af-board/1` | run 행에 `"review": {"floor", "required", "max_parallel", "independence", "slots": [{"reviewer", "model_requested", "model_observed", "effort", "verdict", "seq"}]}`. 전부 원장에서 계산한다. 리뷰 노드가 없는 run은 `null` | 더하기만 한다. 화면은 이 필드만 읽는다 |
 | H3 | `CONTRACTS.md` §4.5(감독자), §13(장애점 이름). 정본 §16.2 | "리뷰 job의 주인은 슬롯마다 자식 `af`(슬롯 실행기)를 띄울 수 있다. 슬롯 실행기는 §4.5의 감독자 규칙을 그대로 지키고 원장에 쓰지 않는다. 동시에 살아 있는 슬롯 실행기는 고정된 프로필의 `review.max_parallel`(없으면 1) 이하다. 사실은 모든 슬롯이 끝난 뒤 슬롯 번호 순으로 한 번에 적는다." 장애점 `review.all_launched` 추가, `review.between_slots`의 뜻 일반화(§5.5) | 중단 절차의 순서는 바꾸지 않는다. 모델에 성질을 먼저 더한다(§5.4). FU-D2에서 계약은 이 한도를 "job 주인이 띄워 살아 있는 실행기"와 "run 전체에서 동시에 살아 있는 승인된 리뷰어"로 나눠 적고, run에 리뷰 job 주인을 하나로 했다(`review-job` 소유, `CONTRACTS.md` §4.5) |
 | H4 | `CONTRACTS.md` §16.3(동사), §14·§25.4(능력 표지) | `af review show --json`(읽기 전용), `af review set`(선언 쓰기), `af project set --review-floor`. 능력 표지 `afdesk/6`. relay 대상에 없으면 78 `kit_too_old` | 새 동사 둘과 표지 하나 |
-| H5 | 없음(범위 확정) | agy 리뷰어는 이번에 넣지 않는다 | 동시 실행 수 선택지는 1, 2 |
+| H5 | `agy-integration-tos-2026-12.md` §10의 K3b, K7, K11 | **2026-12-05 번복.** agy 리뷰어를 조건부로 넣는다: ACP 런처, OS 샌드박스의 리뷰어 프로필, 호출자 HOME 예외. 측정 R-1~R-6이 통과하고 kit에 `afdesk/8`이 있는 저장소에서만 풀에 든다. 그 전에는 풀 밖이다 | 동시 실행 수 선택지는 `afdesk/8` 전에는 1, 2. 뒤에는 1, 2, 3 |
 | H6 | 없음(범위 확정) | 같은 프로바이더의 모델 2개, 계정 2개는 승인 2로 세지 않는다. 보조 슬롯은 뒤로 미룬다 | 구독 1개의 선택지는 (a) 또는 (b)뿐 |
 | H7 | 없음(Desk 기본값) | 독립 단위가 2개면 Desk는 동시 실행 수 2를 기본으로 권한다. af의 기본은 1로 둔다 | 두 프로바이더의 한도를 동시에 쓴다 |
 | H8 | 없음(Desk 동작) | 쓸 수 있는 리뷰어가 0이어도 "그래도 시작"을 허용한다(af는 시작을 막지 않는다, `start.rs:5167-5168`) | 막는 쪽을 고르면 로그인 전에 작업 단계를 미리 돌릴 수 없다 |
@@ -381,7 +385,7 @@ H1이 (a)로 정해지면 A-4, `POST floor`, 강등 안내의 [단일 리뷰 허
 | H2 | `af-board/1` run 행에 `review` 필드를 더한다 | §4 H2 |
 | H3 | 슬롯 실행기, `review.max_parallel`(af 기본 1), 장애점 `review.all_launched`, `review.between_slots` 뜻 일반화 | §4 H3, §5.2 |
 | H4 | `af review show --json`, `af review set`, `af project set --review-floor`, 능력 표지 `afdesk/6` | §4 H4 |
-| H5 | agy 리뷰어는 이번 범위에서 뺀다 | §3 D2 |
+| H5 | **2026-12-05 번복.** agy 리뷰어를 조건부로 넣는다. 측정 R-1~R-6 통과와 능력 표지 `afdesk/8`이 조건이고, 그 전에는 풀 밖이다. H6(같은 프로바이더의 모델 2개, 계정 2개는 승인 2로 세지 않는다)은 그대로다 | `agy-integration-tos-2026-12.md` §6, §17의 결정 2 |
 | H6 | 같은 프로바이더의 모델 2개, 계정 2개는 승인 2로 세지 않는다 | §2.2, `af:crates/af-cli/src/review.rs:421-445` |
 | H7 | 독립 단위가 2개면 Desk 기본 동시 실행 수는 2, af 기본은 1 | §4 H7 |
 | H8 | 쓸 수 있는 리뷰어가 0이어도 "그래도 시작"을 허용한다 | §4 H8, `af:crates/af-cli/src/start.rs:5167-5168` |

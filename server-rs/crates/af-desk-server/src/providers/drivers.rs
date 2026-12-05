@@ -18,7 +18,8 @@ use crate::providers::claude::{
     matches_claude_session_not_found_signature, parse_claude_output,
 };
 use crate::providers::codex::{
-    CODEX_SESSION_NOT_FOUND_SIGNATURES, codex_object_has_assistant_message, ingest_codex_value,
+    CODEX_SESSION_NOT_FOUND_SIGNATURES, codex_assistant_message_text,
+    codex_object_has_assistant_message, ingest_codex_value,
     matches_codex_session_not_found_signature, parse_codex_output,
 };
 use crate::providers::{
@@ -48,6 +49,7 @@ pub(crate) trait JsonStreamIngestor: Send {
     fn captures_claude_terminal(&self) -> bool {
         false
     }
+    fn observe_stream_terminal(&self, _val: &Value, _terminal: &mut StreamTerminal) {}
 }
 
 struct OfficialStreamIngestor {
@@ -92,6 +94,79 @@ impl JsonStreamIngestor for OfficialStreamIngestor {
     fn captures_claude_terminal(&self) -> bool {
         matches!(self.dialect, StreamDialect::ClaudeStreamJson)
     }
+
+    fn observe_stream_terminal(&self, val: &Value, terminal: &mut StreamTerminal) {
+        if !matches!(self.dialect, StreamDialect::CodexJsonl) {
+            return;
+        }
+        if is_fatal_cli_error_record(val) {
+            terminal.record_fatal_error(val);
+        } else if let Some(text) = codex_assistant_message_text(val) {
+            terminal.record_text(&text);
+            terminal.transient_error = None;
+        } else if json_object_has_error_signal(val) {
+            if !terminal.saw_text {
+                terminal.record_transient_error(val);
+            }
+        } else if val.get("type").and_then(Value::as_str) == Some("turn.completed") {
+            terminal.completed = true;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct StreamTerminal {
+    pub(crate) text: Option<String>,
+    pub(crate) fatal_error: Option<String>,
+    pub(crate) transient_error: Option<String>,
+    pub(crate) saw_text: bool,
+    pub(crate) completed: bool,
+    pub(crate) saw_json_record: bool,
+}
+
+impl StreamTerminal {
+    pub(crate) fn record_text(&mut self, text: &str) {
+        self.text = Some(cap_stream_terminal_text(text, MAX_CLI_STDOUT_BYTES));
+        self.saw_text = true;
+        self.completed = false;
+    }
+
+    pub(crate) fn record_fatal_error(&mut self, record: &Value) {
+        if self.fatal_error.is_none() {
+            self.fatal_error = Some(cap_stream_terminal_text(
+                &record.to_string(),
+                MAX_CLI_STDERR_BYTES,
+            ));
+        }
+    }
+
+    pub(crate) fn record_transient_error(&mut self, record: &Value) {
+        self.transient_error = Some(cap_stream_terminal_text(
+            &record.to_string(),
+            MAX_CLI_STDERR_BYTES,
+        ));
+    }
+
+    pub(crate) fn error_record(&self) -> Option<&str> {
+        self.fatal_error
+            .as_deref()
+            .or(self.transient_error.as_deref())
+    }
+
+    fn lose_record(&mut self) {
+        if !self.completed {
+            self.text = None;
+        }
+    }
+}
+
+pub(crate) fn is_fatal_cli_error_record(val: &Value) -> bool {
+    val.get("is_error").and_then(Value::as_bool) == Some(true)
+        || val.get("type").and_then(Value::as_str) == Some("turn.failed")
+}
+
+fn cap_stream_terminal_text(text: &str, cap: usize) -> String {
+    finalize_capped_stream_bytes(text.as_bytes(), cap, text.len() > cap, "stdout")
 }
 
 pub(crate) type ActivityLabelSink = Arc<std::sync::Mutex<Option<String>>>;
@@ -239,6 +314,7 @@ pub(crate) struct OneShotProcessOutput {
     pub(crate) stderr_bytes: Vec<u8>,
     pub(crate) usage: Option<CliUsageSnapshot>,
     pub(crate) claude_terminal: Option<Value>,
+    pub(crate) stream_terminal: StreamTerminal,
     pub(crate) streamed_files: Option<bool>,
 }
 
@@ -353,6 +429,7 @@ where
         stderr: stderr_bytes,
         usage,
         claude_terminal,
+        stream_terminal,
     } = match collected {
         Ok(Ok(output)) => {
             pgid_guard.disarm();
@@ -416,6 +493,7 @@ where
         stderr_bytes,
         usage,
         claude_terminal,
+        stream_terminal,
         streamed_files,
     })
 }
@@ -470,6 +548,7 @@ where
         stderr_bytes,
         usage: streamed_usage,
         claude_terminal,
+        stream_terminal,
         streamed_files,
     } = execute_managed_one_shot_with_evidence(
         cli,
@@ -533,9 +612,17 @@ where
             Err(err)
         }
         StreamDialect::CodexJsonl => {
-            if status.success() && !is_cli_error_output_for_dialect(dialect, &stdout) {
-                let parsed =
+            let failed = if truncated {
+                stream_terminal.error_record().is_some()
+            } else {
+                is_cli_error_output_for_dialect(dialect, &stdout)
+            };
+            if status.success() && !failed {
+                let mut parsed =
                     parse_captured_output_for_dialect(dialect, &stdout, truncated, streamed_files);
+                if truncated && stream_terminal.saw_json_record {
+                    parsed.text = stream_terminal.text.unwrap_or_default();
+                }
                 let machine_fallback =
                     parsed.text == stdout.trim() && !parse_json_objects_rev(&stdout).is_empty();
                 return Ok(ProviderCliOutput {
@@ -545,13 +632,17 @@ where
                     routing_call: None,
                 });
             }
+            let error_output = match stream_terminal.error_record() {
+                Some(record) if truncated => record,
+                _ => stdout.as_str(),
+            };
             let stderr_text = String::from_utf8_lossy(&stderr_bytes);
             let base =
-                classify_cli_turn_error(provider_label, &stdout, &stderr_text, status.code());
+                classify_cli_turn_error(provider_label, error_output, &stderr_text, status.code());
             let mut err = classify_one_shot_session_not_found(
                 SupportedProvider::Codex,
                 base,
-                &stdout,
+                error_output,
                 &stderr_text,
                 resume_requested,
                 CODEX_SESSION_NOT_FOUND_SIGNATURES,
@@ -1272,16 +1363,7 @@ pub(crate) fn is_cli_error_output_for_dialect(dialect: StreamDialect, stdout: &s
     if objects.is_empty() {
         return false;
     }
-    if objects
-        .iter()
-        .any(|val| val.get("is_error").and_then(Value::as_bool) == Some(true))
-    {
-        return true;
-    }
-    if objects
-        .iter()
-        .any(|val| val.get("type").and_then(Value::as_str) == Some("turn.failed"))
-    {
+    if objects.iter().any(is_fatal_cli_error_record) {
         return true;
     }
     if matches!(dialect, StreamDialect::CodexJsonl) {
@@ -1378,6 +1460,7 @@ pub(crate) struct StreamingUsageTracker {
     record: Vec<u8>,
     nesting: JsonNestingScanner,
     pub(crate) claude_terminal: Option<Value>,
+    pub(crate) stream_terminal: StreamTerminal,
     sink: Option<UsageSnapshotSink>,
     pub(crate) file_sink: Option<FileEvidenceSink>,
     pub(crate) activity_sink: Option<ActivityLabelSink>,
@@ -1402,6 +1485,7 @@ impl StreamingUsageTracker {
             record: Vec::new(),
             nesting: JsonNestingScanner::default(),
             claude_terminal: None,
+            stream_terminal: StreamTerminal::default(),
             sink,
             file_sink: None,
             activity_sink: None,
@@ -1464,6 +1548,9 @@ impl StreamingUsageTracker {
         self.nesting.scan(line);
         let open = self.nesting.depth != 0 || self.nesting.in_string;
         if open && !multiline && !discarded && self.impossible_opening_line(line, newline) {
+            if newline && self.nesting.in_string {
+                self.stream_terminal.lose_record();
+            }
             self.record.clear();
             self.nesting.reset();
             self.frame = if newline {
@@ -1489,6 +1576,7 @@ impl StreamingUsageTracker {
                 > cap
             {
                 self.mark_file_stream_truncated();
+                self.stream_terminal.lose_record();
                 self.record.clear();
                 discarded = true;
             } else {
@@ -1538,6 +1626,7 @@ impl StreamingUsageTracker {
         self.observe_activity_record(&value);
         self.ingest_parsed_json(&value);
         self.sync_evidence_usage();
+        self.observe_stream_terminal(&value);
         if self.ingestor.captures_claude_terminal() {
             let terminal = match value {
                 Value::Array(items) => items.into_iter().rev().find(is_claude_terminal_record),
@@ -1551,6 +1640,27 @@ impl StreamingUsageTracker {
                 self.claude_terminal = Some(result);
             }
         }
+    }
+
+    fn observe_stream_terminal(&mut self, value: &Value) {
+        self.stream_terminal.saw_json_record = true;
+        match value {
+            Value::Array(items) => {
+                for item in items.iter().filter(|item| item.is_object()) {
+                    self.ingestor
+                        .observe_stream_terminal(item, &mut self.stream_terminal);
+                }
+            }
+            Value::Object(_) => self
+                .ingestor
+                .observe_stream_terminal(value, &mut self.stream_terminal),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+        }
+    }
+
+    pub(crate) fn abandon_stdout_drain(&mut self) {
+        self.mark_file_stream_truncated();
+        self.stream_terminal.lose_record();
     }
 
     fn observe_activity_record(&mut self, value: &Value) {
@@ -1740,6 +1850,7 @@ impl StreamingUsageTracker {
 
     pub(crate) fn flush_remaining(&mut self) {
         let frame = std::mem::take(&mut self.frame);
+        let open_record = self.nesting.depth != 0 || self.nesting.in_string;
         self.nesting.reset();
         if let StreamFrame::Json {
             discarded: false, ..
@@ -1751,6 +1862,9 @@ impl StreamingUsageTracker {
                 }
                 Err(_) => {
                     self.mark_file_stream_truncated();
+                    if open_record {
+                        self.stream_terminal.lose_record();
+                    }
                     let buf = std::mem::take(&mut self.record);
                     self.replay_multiline_subblocks(&buf);
                     self.record = buf;
@@ -2179,6 +2293,7 @@ pub(crate) struct CollectedChildOutput {
     pub(crate) stderr: Vec<u8>,
     pub(crate) usage: Option<CliUsageSnapshot>,
     pub(crate) claude_terminal: Option<Value>,
+    pub(crate) stream_terminal: StreamTerminal,
 }
 
 async fn wait_cancel_opt(cancel_rx: Option<oneshot::Receiver<()>>) {
@@ -2309,7 +2424,7 @@ where
                     post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
                 } else {
                     if stdout_reader.is_some() {
-                        tracker.mark_file_stream_truncated();
+                        tracker.abandon_stdout_drain();
                     }
                     stdout_reader = None;
                     stderr_reader = None;
@@ -2326,6 +2441,7 @@ where
 
     tracker.flush_remaining();
     let claude_terminal = tracker.claude_terminal.take();
+    let stream_terminal = std::mem::take(&mut tracker.stream_terminal);
     let usage = tracker.finish();
     let (stdout_kept, stdout_truncated) = stdout_retainer.finish();
     let stdout_text =
@@ -2340,6 +2456,7 @@ where
         stderr: stderr_bytes,
         usage,
         claude_terminal,
+        stream_terminal,
     })
 }
 
@@ -2642,5 +2759,271 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
         let (kept_huge, truncated_huge) = bounded.finish();
         assert!(truncated_huge);
         assert_eq!(kept_huge.len(), 64);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stream_terminal_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    const PAST_STDOUT_CAP: &str = r#"pad=$(printf '%01024d' 0)
+i=0
+while [ "$i" -lt 1100 ]; do
+  printf '{"type":"item.completed","item":{"id":"pad-%s","type":"command_execution","command":"echo %s"}}\n' "$i" "$pad"
+  i=$((i + 1))
+done
+"#;
+
+    async fn run_fake_codex(body: &str) -> Result<ProviderCliOutput, CliTurnError> {
+        let dir = std::env::temp_dir().join(format!("af-codex-terminal-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bin = dir.join("fake-codex");
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}")).expect("write fake codex");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake codex");
+        let cli = ProviderCli {
+            binary: bin,
+            path: std::env::var("PATH").unwrap_or_default(),
+            cwd: dir.clone(),
+        };
+        let spawn = ProcessSpec {
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+        };
+        let output = run_one_shot(
+            &cli,
+            &spawn,
+            StreamDialect::CodexJsonl,
+            StartupTimeout::Standard,
+            TurnHandles {
+                provider_label: "codex",
+                heartbeat_interval: Duration::from_millis(200),
+                usage_sink: None,
+                file_sink: None,
+                activity_sink: None,
+                cancel_rx: None,
+            },
+            |_| {},
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        output
+    }
+
+    #[tokio::test]
+    async fn codex_truncated_stream_keeps_last_assistant_message_across_tool_items() {
+        let body = format!(
+            r#"printf '%s\n' '{{"type":"thread.started","thread_id":"t-last"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"first"}}}}'
+{PAST_STDOUT_CAP}printf '%s\n' '{{"type":"item.completed","item":{{"id":"m2","type":"agent_message","text":"second"}}}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"c1","type":"command_execution","command":"ls"}}}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"m3","type":"agent_message","text":"final answer"}}}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"c2","type":"command_execution","command":"pwd"}}}}'
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+"#
+        );
+        let output = run_fake_codex(&body).await.expect("turn succeeds");
+        assert_eq!(output.parsed.text, "final answer");
+        assert_eq!(output.parsed.resume_token.as_deref(), Some("t-last"));
+        assert!(!output.machine_fallback);
+    }
+
+    #[tokio::test]
+    async fn codex_turn_failed_after_stdout_cap_fails_even_on_exit_zero() {
+        let body = format!(
+            r#"printf '%s\n' '{{"type":"thread.started","thread_id":"t-failed"}}'
+{PAST_STDOUT_CAP}printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"partial"}}}}'
+printf '%s\n' '{{"type":"turn.failed","error":{{"message":"stream disconnected"}}}}'
+"#
+        );
+        let Err(err) = run_fake_codex(&body).await else {
+            panic!("turn.failed after the cap must fail the turn");
+        };
+        assert_ne!(err.code, "empty_cli_response");
+    }
+
+    #[tokio::test]
+    async fn codex_is_error_result_after_stdout_cap_fails_even_on_exit_zero() {
+        let body = format!(
+            r#"printf '%s\n' '{{"type":"thread.started","thread_id":"t-is-error"}}'
+{PAST_STDOUT_CAP}printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"partial"}}}}'
+printf '%s\n' '{{"type":"result","is_error":true,"result":"usage limit reached"}}'
+"#
+        );
+        let Err(err) = run_fake_codex(&body).await else {
+            panic!("an is_error result after the cap must fail the turn");
+        };
+        assert_ne!(err.code, "empty_cli_response");
+    }
+
+    #[tokio::test]
+    async fn codex_dropped_final_message_after_cap_does_not_fall_back_to_stale_message() {
+        let body = format!(
+            r#"printf '%s\n' '{{"type":"thread.started","thread_id":"t-dropped"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"intermediate"}}}}'
+{PAST_STDOUT_CAP}printf '%s\n' '{{"type":"item.completed","item":{{"id":"m2","type":"agent_message","text":"final'
+"#
+        );
+        let output = run_fake_codex(&body)
+            .await
+            .expect("exit zero without error");
+        assert_eq!(output.parsed.text, "");
+    }
+
+    #[tokio::test]
+    async fn codex_final_message_over_stdout_cap_is_capped_on_a_utf8_boundary() {
+        let body = r#"printf '%s\n' '{"type":"thread.started","thread_id":"t-big"}'
+head=$(printf '%1048539s' '' | tr ' ' 'x')
+tail=$(printf '%100s' '' | tr ' ' 'x')
+printf '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"%s한%s"}}\n' "$head" "$tail"
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}'
+"#;
+        let output = run_fake_codex(body).await.expect("turn succeeds");
+        let text = output.parsed.text;
+        assert!(text.len() <= MAX_CLI_STDOUT_BYTES, "{}", text.len());
+        assert_eq!(
+            text,
+            format!(
+                "{}\n[stdout truncated at 1048576 bytes]",
+                "x".repeat(1_048_539)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_transient_error_in_prefix_keeps_final_message_after_cap() {
+        let body = format!(
+            r#"printf '%s\n' '{{"type":"thread.started","thread_id":"t-transient"}}'
+printf '%s\n' '{{"type":"error","message":"reconnecting"}}'
+{PAST_STDOUT_CAP}printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"recovered answer"}}}}'
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+"#
+        );
+        let output = run_fake_codex(&body).await.expect("turn succeeds");
+        assert_eq!(output.parsed.text, "recovered answer");
+    }
+
+    fn codex_stream_terminal(stream: &str) -> StreamingUsageTracker {
+        let mut tracker = StreamingUsageTracker::new(StreamDialect::CodexJsonl, None);
+        tracker.feed_bytes(stream.as_bytes());
+        tracker.flush_remaining();
+        tracker
+    }
+
+    const INTERMEDIATE: &str = r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"intermediate"}}"#;
+    const FINAL: &str =
+        r#"{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"final"}}"#;
+    const TURN_COMPLETED: &str =
+        r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#;
+
+    #[test]
+    fn codex_eof_partial_record_without_newline_drops_the_final_text() {
+        let tracker = codex_stream_terminal(&format!(
+            "{INTERMEDIATE}\n{}",
+            r#"{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"final"}"#
+        ));
+        assert_eq!(tracker.stream_terminal.text, None);
+    }
+
+    #[test]
+    fn codex_oversized_multiline_record_drops_the_final_text() {
+        let big = "x".repeat(MAX_USAGE_MULTILINE_BYTES + 1024);
+        let tracker = codex_stream_terminal(&format!(
+            "{INTERMEDIATE}\n{{\"type\":\"item.completed\",\n\"item\":{{\"id\":\"m2\",\"type\":\"agent_message\",\"text\":\"{big}\"}}}}\n{TURN_COMPLETED}\n"
+        ));
+        assert_eq!(tracker.stream_terminal.text, None);
+        assert!(tracker.stream_terminal.completed);
+    }
+
+    #[test]
+    fn codex_log_lines_do_not_drop_the_final_text() {
+        let tracker = codex_stream_terminal(&format!(
+            "{FINAL}\n[warn] telemetry flush skipped\n{{not json}}\n"
+        ));
+        assert_eq!(tracker.stream_terminal.text.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn codex_drop_after_turn_completed_keeps_the_final_text() {
+        let mut tracker = codex_stream_terminal(&format!("{FINAL}\n{TURN_COMPLETED}\n"));
+        tracker.abandon_stdout_drain();
+        assert_eq!(tracker.stream_terminal.text.as_deref(), Some("final"));
+
+        tracker.feed_bytes(br#"{"type":"item.completed","item":{"type":"#);
+        tracker.flush_remaining();
+        assert_eq!(tracker.stream_terminal.text.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn codex_drain_abandoned_before_turn_completed_drops_the_final_text() {
+        let mut tracker = codex_stream_terminal(&format!("{FINAL}\n"));
+        tracker.abandon_stdout_drain();
+        assert_eq!(tracker.stream_terminal.text, None);
+    }
+
+    #[test]
+    fn codex_transient_error_after_final_message_then_turn_completed_succeeds() {
+        let tracker = codex_stream_terminal(&format!(
+            "{FINAL}\n{}\n{TURN_COMPLETED}\n",
+            r#"{"type":"error","message":"reconnecting"}"#
+        ));
+        assert_eq!(tracker.stream_terminal.error_record(), None);
+        assert_eq!(tracker.stream_terminal.text.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn codex_transient_error_without_any_message_fails() {
+        let tracker = codex_stream_terminal(&format!(
+            "{}\n{TURN_COMPLETED}\n",
+            r#"{"type":"error","message":"reconnecting"}"#
+        ));
+        assert!(tracker.stream_terminal.error_record().is_some());
+    }
+
+    #[test]
+    fn codex_fatal_errors_stay_failed_after_later_text() {
+        for fatal in [
+            r#"{"type":"result","is_error":true,"result":"usage limit reached"}"#,
+            r#"{"type":"turn.failed","error":{"message":"stream disconnected"}}"#,
+        ] {
+            let tracker = codex_stream_terminal(&format!("{fatal}\n{FINAL}\n{TURN_COMPLETED}\n"));
+            assert!(tracker.stream_terminal.error_record().is_some(), "{fatal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_plain_text_over_stdout_cap_keeps_its_text() {
+        let body = r#"line=$(printf '%1000s' '' | tr ' ' 'p')
+i=0
+while [ "$i" -lt 1200 ]; do
+  printf 'plain %s\n' "$line"
+  i=$((i + 1))
+done
+"#;
+        let output = run_fake_codex(body).await.expect("turn succeeds");
+        assert!(output.parsed.text.starts_with("plain ppp"));
+        assert!(
+            output
+                .parsed
+                .text
+                .ends_with("[stdout truncated at 1048576 bytes]")
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_banner_before_jsonl_past_cap_keeps_the_final_message() {
+        let body = format!(
+            r#"printf '%s\n' 'Reading prompt from stdin...'
+printf '%s\n' '{{"type":"thread.started","thread_id":"t-banner"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"early"}}}}'
+{PAST_STDOUT_CAP}printf '%s\n' '{{"type":"item.completed","item":{{"id":"m2","type":"agent_message","text":"final answer"}}}}'
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+"#
+        );
+        let output = run_fake_codex(&body).await.expect("turn succeeds");
+        assert_eq!(output.parsed.text, "final answer");
     }
 }

@@ -112,7 +112,6 @@ actions!(
     ]
 );
 
-const MAX_WALKTHROUGH_VISIBLE_NODES: usize = 24;
 const INSPECTOR_WIDTH_PX: f32 = 296.0;
 const COMPOSER_FONT_SIZE_PX: f32 = 13.0;
 const COMPOSER_LINE_HEIGHT_PX: f32 = 20.0;
@@ -1108,21 +1107,6 @@ pub struct BotRunItemView {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BotWalkthroughNodeView {
-    pub node_id: String,
-    pub label: String,
-    pub kind: String,
-    pub summary: String,
-    pub file_paths: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BotWalkthroughView {
-    pub total_node_count: usize,
-    pub nodes: Vec<BotWalkthroughNodeView>,
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct BotBrowserViewState {
     pub read_enabled: bool,
@@ -1414,81 +1398,6 @@ pub fn resolve_builtin_pack_copy(bot: &BotListItemView) -> Option<&'static Built
     } else {
         None
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WalkthroughStageSummary {
-    pub kind: &'static str,
-    pub label: &'static str,
-    pub hint: &'static str,
-    pub tone: StatusTone,
-    pub count: usize,
-}
-
-const PIPELINE_STAGES: [(&str, &str, &str, StatusTone); 5] = [
-    ("entry", "본체", "봇 기본 지침", StatusTone::Running),
-    (
-        "guard",
-        "안전 규칙",
-        "확인 기준에서 설정",
-        StatusTone::Failed,
-    ),
-    ("module", "실행", "작업 실행 시 생성", StatusTone::Done),
-    ("store", "산출물", "완료 산출물·증거", StatusTone::Sealed),
-    ("ui", "페이지", "생성된 결과 페이지", StatusTone::Needs),
-];
-
-pub fn summarize_walkthrough_stages(
-    graph: Option<&BotWalkthroughView>,
-) -> [WalkthroughStageSummary; 5] {
-    let mut counts = [0usize; 5];
-    if let Some(view) = graph {
-        for node in &view.nodes {
-            let kind = node.kind.trim().to_ascii_lowercase();
-            for (idx, (stage_kind, _, _, _)) in PIPELINE_STAGES.iter().enumerate() {
-                if kind == *stage_kind {
-                    counts[idx] += 1;
-                    break;
-                }
-            }
-        }
-    }
-    std::array::from_fn(|idx| {
-        let (kind, label, hint, tone) = PIPELINE_STAGES[idx];
-        WalkthroughStageSummary {
-            kind,
-            label,
-            hint,
-            tone,
-            count: counts[idx],
-        }
-    })
-}
-
-fn nodes_for_walkthrough_stage<'a>(
-    nodes: &'a [BotWalkthroughNodeView],
-    stage_kind: &str,
-) -> Vec<&'a BotWalkthroughNodeView> {
-    nodes
-        .iter()
-        .filter(|node| node.kind.trim().eq_ignore_ascii_case(stage_kind))
-        .collect()
-}
-
-fn walkthrough_kind_label(kind: &str) -> &'static str {
-    match kind.trim().to_ascii_lowercase().as_str() {
-        "entry" => "본체",
-        "guard" => "안전 규칙",
-        "module" => "실행",
-        "store" => "산출물",
-        "ui" => "페이지",
-        "test" => "검증",
-        _ => "노드",
-    }
-}
-
-fn is_walkthrough_human_gate(kind: &str) -> bool {
-    matches!(kind.trim().to_ascii_lowercase().as_str(), "guard" | "ui")
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -2278,7 +2187,6 @@ pub struct BotsPane {
     settings_by_bot: HashMap<String, (Instant, BotChatSettings)>,
     updating_execution_modes: HashSet<String>,
     upgrading_template_bot_ids: HashSet<String>,
-    walkthrough_by_bot: HashMap<String, BotWalkthroughView>,
     genui_blocks_by_bot: HashMap<String, Vec<GenUiBlock>>,
     browser_state_by_bot: HashMap<String, BotBrowserViewState>,
     routines_by_bot: HashMap<String, Vec<BotRoutineSummary>>,
@@ -2308,7 +2216,6 @@ pub struct BotsPane {
     pub room_reply_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     committing_room_card_ids: HashSet<String>,
     selected_run_id: Option<String>,
-    selected_node_id: Option<String>,
     dismissed_confirm_card_ids: Vec<String>,
     pub inspector_open: bool,
     pub inspector_tab: BotsInspectorTab,
@@ -2456,7 +2363,6 @@ impl BotsPane {
             settings_by_bot: HashMap::new(),
             updating_execution_modes: HashSet::new(),
             upgrading_template_bot_ids: HashSet::new(),
-            walkthrough_by_bot: HashMap::new(),
             genui_blocks_by_bot: HashMap::new(),
             browser_state_by_bot: HashMap::new(),
             routines_by_bot: HashMap::new(),
@@ -2486,7 +2392,6 @@ impl BotsPane {
             room_reply_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             committing_room_card_ids: HashSet::new(),
             selected_run_id: None,
-            selected_node_id: None,
             dismissed_confirm_card_ids: Vec::new(),
             inspector_open: false,
             inspector_tab: BotsInspectorTab::Overview,
@@ -2790,7 +2695,6 @@ impl BotsPane {
                 self.bump_bot_request_generation(&next_id);
             }
             self.selected_run_id = None;
-            self.selected_node_id = None;
             self.context_menu = None;
             self.pending_scroll_to_bottom = false;
             self.follow_submitted_scroll_bot_id = None;
@@ -2818,7 +2722,6 @@ impl BotsPane {
         self.settings_by_bot.remove(bot_id);
         self.updating_execution_modes.remove(bot_id);
         self.upgrading_template_bot_ids.remove(bot_id);
-        self.walkthrough_by_bot.remove(bot_id);
         self.genui_blocks_by_bot.remove(bot_id);
         self.browser_state_by_bot.remove(bot_id);
         self.routines_by_bot.remove(bot_id);
@@ -2851,7 +2754,6 @@ impl BotsPane {
         self.prune_bot_caches(bot_id);
         if was_selected {
             self.selected_run_id = None;
-            self.selected_node_id = None;
             self.context_menu = None;
             self.pending_scroll_to_bottom = false;
             self.follow_submitted_scroll_bot_id = None;
@@ -3826,7 +3728,6 @@ impl BotsPane {
         self.selected_bot_id = Some(bot_id.clone());
         self.computer_action_in_flight = false;
         self.selected_run_id = None;
-        self.selected_node_id = None;
         self.diagnostics_open = false;
         self.context_menu = None;
         self.room_reply_picker_open = false;
@@ -5030,32 +4931,6 @@ impl BotsPane {
                 }
             })
             .collect()
-    }
-
-    pub fn set_walkthrough(
-        &mut self,
-        bot_id: &str,
-        graph: Option<BotWalkthroughView>,
-        cx: &mut Context<Self>,
-    ) {
-        match graph {
-            Some(view) => {
-                self.walkthrough_by_bot.insert(bot_id.to_string(), view);
-            }
-            None => {
-                self.walkthrough_by_bot.remove(bot_id);
-            }
-        }
-        if self.selected_bot_id.as_deref() == Some(bot_id)
-            && let Some(sel) = &self.selected_node_id
-            && !self
-                .walkthrough_by_bot
-                .get(bot_id)
-                .is_some_and(|g| g.nodes.iter().any(|n| &n.node_id == sel))
-        {
-            self.selected_node_id = None;
-        }
-        cx.notify();
     }
 
     pub fn set_genui_blocks(
@@ -6315,7 +6190,6 @@ impl BotsPane {
         self.active_room_id = None;
         self.selected_bot_id = Some(target_bot_id.clone());
         self.selected_run_id = None;
-        self.selected_node_id = None;
         self.pending_scroll_to_bottom = false;
         self.follow_submitted_scroll_bot_id = None;
         self.text_selection.borrow_mut().clear();
@@ -6464,12 +6338,6 @@ impl BotsPane {
             .and_then(|id| self.messages_by_bot.get(id))
             .map(Vec::as_slice)
             .unwrap_or(&[])
-    }
-
-    fn active_walkthrough(&self) -> Option<&BotWalkthroughView> {
-        self.selected_bot_id
-            .as_deref()
-            .and_then(|id| self.walkthrough_by_bot.get(id))
     }
 
     fn active_genui_blocks(&self) -> &[GenUiBlock] {
@@ -7897,7 +7765,6 @@ impl Render for BotsPane {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let active_bot = self.active_bot().cloned();
         let active_runs = self.active_runs().to_vec();
-        let active_walkthrough = self.active_walkthrough().cloned();
         let active_genui_blocks = self.active_genui_blocks().to_vec();
 
         let mut root = div()
@@ -8016,7 +7883,6 @@ impl Render for BotsPane {
                 body = body.child(self.render_inspector_column(
                     bot,
                     &active_runs,
-                    active_walkthrough.as_ref(),
                     inspector_w,
                     palette,
                     cx,
@@ -13770,7 +13636,6 @@ impl BotsPane {
         &self,
         bot: &BotListItemView,
         runs: &[BotRunItemView],
-        walkthrough: Option<&BotWalkthroughView>,
         inspector_w: f32,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
@@ -13951,7 +13816,6 @@ impl BotsPane {
                 .child(self.render_schedules_card(bot, palette))
                 .child(self.render_workflows_card(bot, palette))
                 .child(render_inspector_description_card(bot, pack_copy, palette))
-                .child(self.render_inspector_walkthrough_card(walkthrough, palette, cx))
                 .child(self.render_diagnostics_card(bot, runs, palette, cx))
                 .child(self.render_delete_bot_card(bot, palette)),
             BotsInspectorTab::Permissions => body_col
@@ -15777,256 +15641,6 @@ impl BotsPane {
                 );
             }
             card = card.child(trace_box);
-        }
-
-        card
-    }
-
-    fn render_inspector_walkthrough_card(
-        &self,
-        walkthrough: Option<&BotWalkthroughView>,
-        palette: &'static ThemePalette,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let stages = summarize_walkthrough_stages(walkthrough);
-        let visible_nodes: &[BotWalkthroughNodeView] = walkthrough
-            .map(|g| {
-                let cap = g.nodes.len().min(MAX_WALKTHROUGH_VISIBLE_NODES);
-                &g.nodes[..cap]
-            })
-            .unwrap_or(&[]);
-        let total_count = walkthrough.map(|g| g.total_node_count).unwrap_or(0);
-        let hidden_count = total_count.saturating_sub(visible_nodes.len());
-
-        let selected_node = self.selected_node_id.as_deref().and_then(|sel| {
-            walkthrough.and_then(|g| g.nodes.iter().find(|n| n.node_id == sel).cloned())
-        });
-
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.fg3))
-                    .child("작업 진행 단계"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(10.0))
-                            .text_color(rgb(palette.fg4))
-                            .child(format!("{}/{total_count}", visible_nodes.len())),
-                    )
-                    .when(self.selected_node_id.is_some(), |d| {
-                        d.child(
-                            div()
-                                .id("bots-walkthrough-clear-btn")
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded_full()
-                                .bg(rgb(palette.s2))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_size(px(10.0))
-                                .text_color(rgb(palette.fg2))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.selected_node_id = None;
-                                    cx.notify();
-                                }))
-                                .child("해제"),
-                        )
-                    }),
-            );
-
-        let mut pipeline = div().flex().flex_col().gap(px(6.0));
-        for (stage_ix, stage) in stages.iter().enumerate() {
-            let active = stage.count > 0;
-            let accent_hex = palette.tone_hex(stage.tone);
-            let stage_nodes = nodes_for_walkthrough_stage(visible_nodes, stage.kind);
-            let count_label = if active {
-                format!("{}개", stage.count)
-            } else {
-                "대기".to_string()
-            };
-
-            let mut stage_card = div()
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(10.0))
-                .bg(if active {
-                    rgb(palette.s1)
-                } else {
-                    rgb(palette.sunk)
-                })
-                .border_1()
-                .border_color(if active {
-                    palette.tint_border(accent_hex)
-                } else {
-                    rgba(palette.line)
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(
-                                    div()
-                                        .size(px(8.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(rgb(accent_hex)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if active {
-                                            rgb(palette.fg)
-                                        } else {
-                                            rgb(palette.fg3)
-                                        })
-                                        .child(stage.label),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded_full()
-                                .bg(if active {
-                                    palette.tint_bg(accent_hex)
-                                } else {
-                                    rgb(palette.s2)
-                                })
-                                .font_family(crate::theme::MONO_FONT_FAMILY)
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if active {
-                                    rgb(accent_hex)
-                                } else {
-                                    rgb(palette.fg4)
-                                })
-                                .child(count_label),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(rgb(palette.fg3))
-                        .child(stage.hint),
-                );
-
-            if !stage_nodes.is_empty() {
-                let mut node_list = div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(4.0))
-                    .pt(px(2.0));
-                for (node_ix, node) in stage_nodes.iter().enumerate() {
-                    let is_selected =
-                        self.selected_node_id.as_deref() == Some(node.node_id.as_str());
-                    let node_id_for_click = node.node_id.clone();
-                    let label = if node.file_paths.is_empty() {
-                        node.label.clone()
-                    } else {
-                        format!("{} ({})", node.label, node.file_paths.len())
-                    };
-                    node_list = node_list.child(
-                        div()
-                            .id(("bots-wt-stage-node", stage_ix * 64 + node_ix))
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(7.0))
-                            .bg(if is_selected {
-                                rgb(palette.s3)
-                            } else {
-                                rgb(palette.s2)
-                            })
-                            .hover(|s| s.bg(rgb(palette.s3)))
-                            .border_1()
-                            .border_color(if is_selected {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line)
-                            })
-                            .text_size(px(10.5))
-                            .font_weight(if is_selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(rgb(palette.fg))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_node_id = if this.selected_node_id.as_deref()
-                                    == Some(node_id_for_click.as_str())
-                                {
-                                    None
-                                } else {
-                                    Some(node_id_for_click.clone())
-                                };
-                                cx.notify();
-                            }))
-                            .child(label),
-                    );
-                }
-                stage_card = stage_card.child(node_list);
-            }
-
-            pipeline = pipeline.child(stage_card);
-        }
-
-        let mut card = div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .rounded(px(12.0))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .child(header)
-            .when(hidden_count > 0, |d| {
-                d.child(status_pill(
-                    palette,
-                    "+",
-                    format!("{hidden_count}개 생략"),
-                    StatusTone::Needs,
-                ))
-            })
-            .child(pipeline);
-
-        if let Some(node) = selected_node {
-            card = card.child(render_walkthrough_node_detail(node, palette));
-        } else if !visible_nodes.is_empty() {
-            card = card.child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(rgb(palette.fg4))
-                    .child("노드를 클릭하면 연결 파일과 상세 설명을 볼 수 있습니다."),
-            );
         }
 
         card
@@ -19183,103 +18797,6 @@ fn render_inspector_description_card(
         )
 }
 
-fn render_walkthrough_node_detail(
-    node: BotWalkthroughNodeView,
-    palette: &'static ThemePalette,
-) -> gpui::Div {
-    let human_gate = is_walkthrough_human_gate(&node.kind);
-    let gate_help = if human_gate {
-        "사람 승인 필요"
-    } else {
-        "자동 실행"
-    };
-    let gate_tone = if human_gate {
-        StatusTone::Needs
-    } else {
-        StatusTone::Done
-    };
-
-    let mut files_col = div().flex().flex_col().gap(px(4.0)).child(
-        div()
-            .text_size(px(10.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(palette.fg3))
-            .child("연결 파일"),
-    );
-    for path in &node.file_paths {
-        files_col = files_col.child(
-            div()
-                .w_full()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(6.0))
-                .bg(rgb(palette.sunk))
-                .border_1()
-                .border_color(rgba(palette.line))
-                .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(10.5))
-                .text_color(rgb(palette.fg))
-                .child(path.clone()),
-        );
-    }
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(7.0))
-        .p(px(10.0))
-        .rounded(px(10.0))
-        .bg(rgb(palette.s2))
-        .border_1()
-        .border_color(rgba(palette.line2))
-        .child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .child(node.label),
-                        )
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded_full()
-                                .bg(rgb(palette.sunk))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .font_family(crate::theme::MONO_FONT_FAMILY)
-                                .text_size(px(10.0))
-                                .text_color(rgb(palette.fg3))
-                                .child(walkthrough_kind_label(&node.kind)),
-                        ),
-                )
-                .child(status_pill(palette, "◈", gate_help, gate_tone)),
-        )
-        .when(!node.summary.trim().is_empty(), |d| {
-            d.child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(palette.fg2))
-                    .child(node.summary),
-            )
-        })
-        .when(!node.file_paths.is_empty(), |d| d.child(files_col))
-}
-
 fn browser_step_kind_ko(kind: &str) -> &'static str {
     match kind {
         "open" => "열기",
@@ -20721,84 +20238,6 @@ mod tests {
     }
 
     #[test]
-    fn summarize_walkthrough_stages_counts_all_five_stages() {
-        let empty = summarize_walkthrough_stages(None);
-        assert_eq!(
-            empty.map(|s| (s.kind, s.label, s.hint, s.count)),
-            [
-                ("entry", "본체", "봇 기본 지침", 0),
-                ("guard", "안전 규칙", "확인 기준에서 설정", 0),
-                ("module", "실행", "작업 실행 시 생성", 0),
-                ("store", "산출물", "완료 산출물·증거", 0),
-                ("ui", "페이지", "생성된 결과 페이지", 0),
-            ]
-        );
-
-        let graph = BotWalkthroughView {
-            total_node_count: 7,
-            nodes: vec![
-                BotWalkthroughNodeView {
-                    node_id: "n1".into(),
-                    label: "SOUL".into(),
-                    kind: "entry".into(),
-                    summary: "본체".into(),
-                    file_paths: vec!["SOUL.md".into()],
-                },
-                BotWalkthroughNodeView {
-                    node_id: "n2".into(),
-                    label: "Policy".into(),
-                    kind: "GUARD".into(),
-                    summary: "가드".into(),
-                    file_paths: vec![],
-                },
-                BotWalkthroughNodeView {
-                    node_id: "n3".into(),
-                    label: "Run 1".into(),
-                    kind: "module".into(),
-                    summary: "실행".into(),
-                    file_paths: vec!["run.json".into()],
-                },
-                BotWalkthroughNodeView {
-                    node_id: "n4".into(),
-                    label: "Run 2".into(),
-                    kind: "module".into(),
-                    summary: "실행".into(),
-                    file_paths: vec![],
-                },
-                BotWalkthroughNodeView {
-                    node_id: "n5".into(),
-                    label: "Report".into(),
-                    kind: "store".into(),
-                    summary: "산출물".into(),
-                    file_paths: vec!["report.md".into()],
-                },
-                BotWalkthroughNodeView {
-                    node_id: "n6".into(),
-                    label: "Page".into(),
-                    kind: "ui".into(),
-                    summary: "페이지".into(),
-                    file_paths: vec!["page.html".into()],
-                },
-                BotWalkthroughNodeView {
-                    node_id: "n7".into(),
-                    label: "Check".into(),
-                    kind: "test".into(),
-                    summary: "검증".into(),
-                    file_paths: vec![],
-                },
-            ],
-        };
-
-        let summary = summarize_walkthrough_stages(Some(&graph));
-        assert_eq!(summary.map(|s| s.count), [1, 1, 2, 1, 1]);
-        assert!(is_walkthrough_human_gate("guard"));
-        assert!(is_walkthrough_human_gate("ui"));
-        assert!(!is_walkthrough_human_gate("entry"));
-        assert!(!is_walkthrough_human_gate("module"));
-        assert!(!is_walkthrough_human_gate("store"));
-    }
-
-    #[test]
     fn maps_server_bot_states_and_run_fsm_states() {
         let active_bot = sample_bot(
             "b1",
@@ -20970,13 +20409,6 @@ mod tests {
             }
         }
 
-        for (_, label, hint, _) in &PIPELINE_STAGES {
-            for term in forbidden {
-                assert!(!label.contains(term), "forbidden `{term}` in stage label");
-                assert!(!hint.contains(term), "forbidden `{term}` in stage hint");
-            }
-        }
-
         for mode in BotApprovalMode::ALL {
             for term in forbidden {
                 assert!(!mode.label().contains(term));
@@ -21057,27 +20489,7 @@ mod tests {
     }
 
     #[test]
-    fn walkthrough_stage_grouping_composer_rows_and_avatar_index() {
-        let nodes = vec![
-            BotWalkthroughNodeView {
-                node_id: "entry-1".into(),
-                label: "SOUL".into(),
-                kind: "entry".into(),
-                summary: "지침".into(),
-                file_paths: vec!["bots/content/SOUL.md".into()],
-            },
-            BotWalkthroughNodeView {
-                node_id: "guard-1".into(),
-                label: "Approval Gate".into(),
-                kind: "GUARD".into(),
-                summary: "승인".into(),
-                file_paths: vec!["bots/content/policy.json".into()],
-            },
-        ];
-        assert_eq!(nodes_for_walkthrough_stage(&nodes, "entry").len(), 1);
-        assert_eq!(nodes_for_walkthrough_stage(&nodes, "guard").len(), 1);
-        assert!(nodes_for_walkthrough_stage(&nodes, "store").is_empty());
-
+    fn composer_rows_and_avatar_index() {
         assert_eq!(estimate_composer_rows(""), 3);
         assert_eq!(estimate_composer_rows("한 줄"), 3);
         assert_eq!(estimate_composer_rows("1\n2\n3\n4\n5"), 5);
@@ -21214,11 +20626,6 @@ mod tests {
                 "humanized pack `{}` summary leaked: `{humanized_summary}`",
                 pack.pack_id
             );
-        }
-
-        for (_, label, hint, _) in &PIPELINE_STAGES {
-            assert!(detect_artifact_leakage(label).is_empty());
-            assert!(detect_artifact_leakage(hint).is_empty());
         }
 
         for mode in BotApprovalMode::ALL {
