@@ -94,7 +94,7 @@ Local dual reviews submit structured JSON matching `af-review-gate`'s `ReviewSub
 Skip mechanical/generated files unless explicitly relevant:
 - Lockfiles: `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `Cargo.lock`, `go.sum`
 - Build artifacts & dependencies: `dist/`, `build/`, `target/`, `node_modules/`, `.next/`, `out/`
-- Generated outputs: `*.min.js`, `*.map`, `*.gen.ts`, `**/__snapshots__/**`, `drizzle/meta/*snapshot.json`
+- Generated outputs: `*.min.js`, `*.map`, `*.gen.ts`, `**/__snapshots__/**`, `server-rs/crates/af-desk-db/migrations/*/snapshot.json`
 
 ## 5. 5-Tier Enforcement Hierarchy
 

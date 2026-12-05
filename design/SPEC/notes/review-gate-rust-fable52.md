@@ -470,7 +470,7 @@ R12는 v1의 번호를 지키려고 그대로 뒀다. 적용 순서는 표의 �
 | `Standard` | 그 밖 | 438/571(76.7%) |
 
 - 문서의 정의 `[제안]`: 확장자가 `md`, `txt`, `rst`이거나 래스터 이미지이고, 에이전트 지침(`CLAUDE.md`, `AGENTS.md`, `REVIEW.md`), 계약(`design/SPEC/CONTRACTS.md`), 스킬(`skills/**`, `SKILL.md`), 점으로 시작하는 폴더 아래가 아닌 파일. TS 공장의 `isDocFile`(`policy.ts:139-147`)과 같은 뜻에 계약과 스킬을 더 뺐다. 시험 파일은 문서가 아니다.
-- `always_human_globs`의 기본값 `[제안]`: `policy_paths` 전부, CI(`.github/**`, `tools/check-skills-ci.sh`, `tools/test-skills-ci-smoke.sh`), 마이그레이션(`app/apps/server/drizzle/**`, `**/migrations/**`, `server-rs/crates/af-desk-db/src/migrate.rs`), 계약과 모델(`design/SPEC/CONTRACTS.md`, `design/model/**`), 배포·서명·라이선스(`deploy/**`, `mobile/ios/AgentFlowApp/AgentFlow.entitlements`, `skills/skills.lock.json`, `LICENSE*`, `THIRD_PARTY_NOTICES.md`).
+- `always_human_globs`의 기본값 `[제안]`: `policy_paths` 전부, CI(`.github/**`, `tools/check-skills-ci.sh`, `tools/test-skills-ci-smoke.sh`), 마이그레이션(`app/apps/server/drizzle/**`, `server-rs/crates/af-desk-db/migrations/**`, `**/migrations/**`, `server-rs/crates/af-desk-db/src/migrate.rs`. 마이그레이션은 #219 뒤 `server-rs/crates/af-desk-db/migrations/`에 있다), 계약과 모델(`design/SPEC/CONTRACTS.md`, `design/model/**`), 배포·서명·라이선스(`deploy/**`, `mobile/ios/AgentFlowApp/AgentFlow.entitlements`, `skills/skills.lock.json`, `LICENSE*`, `THIRD_PARTY_NOTICES.md`).
 - 이 목록은 소유자가 적는 것이다. 목록 파일은 정책 경로라서 바꾸는 변경은 R10으로 사람에게 간다.
 - 리뷰어의 `escalate` 요청(B7)은 단계를 올리기만 한다. `apply_raise(tier, request)`는 `max`를 돌려주는 한 함수이고, 이 함수를 지워도 결정적 단계는 그대로다. 기준 글의 둘째 분류기에 해당한다.
 - 두 사람이 승인하는 단계는 두지 않는다. 이 저장소의 사람 주체는 한 명이다(E29).
