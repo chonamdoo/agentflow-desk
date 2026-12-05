@@ -662,6 +662,26 @@ fn prune_old_backup_files(backups_dir: &std::path::Path, keep_latest: usize) {
     }
 }
 
+fn may_release_estop_without_biometric(actor: &str) -> bool {
+    actor.starts_with("desktop_owner:") || actor.starts_with("ssh_attach:")
+}
+
+fn browser_ops_unavailable_response(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    json_response_opts(
+        StatusCode::NOT_IMPLEMENTED,
+        &json!({
+            "error": {
+                "code": "capability_unavailable",
+                "message": "Bot browser runs are not available in this build.",
+                "capability": "bots.browser",
+                "reason": "not_built",
+            }
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
 fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
     RoomRunnerRuntime {
         db: Arc::clone(ctx.db),
@@ -2213,6 +2233,13 @@ pub async fn handle(
                 .or_else(|| body.get("estop"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            if !enabled && !may_release_estop_without_biometric(ctx.actor) {
+                return Some(ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "biometric_required",
+                    "Releasing the E-STOP from this session requires a verified biometric signature, which this host cannot check yet. Release it from the desktop.",
+                ));
+            }
             let res = run_db(ctx.db, move |db| db.set_estop(enabled)).await;
             if enabled {
                 ctx.realtime.computer_use.terminate_all_helpers().await;
@@ -2708,6 +2735,9 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if body.get("domain").and_then(Value::as_str) == Some("browser_ops") {
+                return Some(browser_ops_unavailable_response(ctx));
+            }
             let prompt_text = body
                 .get("prompt")
                 .or_else(|| body.get("content"))
