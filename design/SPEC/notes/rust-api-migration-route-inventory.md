@@ -1,5 +1,7 @@
 # Rust API Migration Route Inventory (`server-rs/` Strangler Fig Waves 0–4)
 
+> Historical record, superseded (2026-12-05). The TS server this file inventories was removed in `1c2b7368e`; routes now live under `server-rs/crates/af-desk-server/src/` (`routes_batch1`–`routes_batch4`, `features/`). `/api/auth/sign-in`, listed below as public, is gone from the Rust server too since #222 (`server-rs/crates/af-desk-server/tests/mobile_auth_surface.rs::t6_password_sign_in_route_is_gone_and_not_exempt_from_auth`). Do not use this file as a current route list.
+
 - **Authority:** [`docs/adr/0006-end-codeden-upstream-and-strangler-rust-api-migration.md`](../../../docs/adr/0006-end-codeden-upstream-and-strangler-rust-api-migration.md)
 - **Inventory Date:** 2026-11-27
 - **Scope:** Every file in `app/apps/server/src/routes/*.ts` (44 non-test `.ts` modules: 40 endpoint modules + 4 middleware/helper modules; excluding 11 `*.test.ts` and 1 `*.harness.ts`), `app/apps/server/src/studios/studio-routes.ts` (mounted by `api.ts`), and top-level mounts in `app/apps/server/src/server.ts`, `realtime/terminal-routes.ts`, `realtime/browser-routes.ts`, and `mcp/endpoint.ts`.
