@@ -2938,6 +2938,7 @@ async fn dispatch_authenticated(
             ssh_attach: Some(&state.ssh_attach),
             ingress_mode: &ingress_mode,
             attach_session: attach_session.as_ref(),
+            actor: &actor,
             origin: origin_header,
             peer_ip: Some(peer_ip),
             bearer_token,
