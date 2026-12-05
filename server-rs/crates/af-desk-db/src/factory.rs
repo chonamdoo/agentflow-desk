@@ -1,4 +1,5 @@
-use af_factory_core::{ItemEvent, ItemState, next as next_factory_item_state};
+use af_factory_core::{FactoryLimits, ItemEvent, ItemState, next as next_factory_item_state};
+use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -209,6 +210,16 @@ impl DeskDb {
         mode: &str,
         limits: Option<&Value>,
     ) -> Result<Value, DbError> {
+        self.set_project_factory_mode_at(project_id, mode, limits, Utc::now().timestamp())
+    }
+
+    pub fn set_project_factory_mode_at(
+        &self,
+        project_id: &str,
+        mode: &str,
+        limits: Option<&Value>,
+        enabled_at_ts: i64,
+    ) -> Result<Value, DbError> {
         let Some(canonical_mode) = normalize_factory_autonomy_mode(mode) else {
             return Err(DbError::InvalidInput {
                 code: "invalid_autonomy_mode",
@@ -224,6 +235,11 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let current_project = get_project_on_conn(tx, &pid)?;
+                let was_autonomous = matches!(
+                    current_project.autonomy_mode.as_str(),
+                    "software_factory" | "dark_factory"
+                );
+                let is_autonomous = matches!(canonical_mode, "software_factory" | "dark_factory");
                 tx.execute(
                     "UPDATE projects SET autonomy_mode = ?1, updated_at = ?2 WHERE id = ?3",
                     params![canonical_mode, now, pid],
@@ -255,6 +271,28 @@ impl DeskDb {
                         } else {
                             map.insert("limits".to_string(), lim.clone());
                         }
+                    }
+                    if is_autonomous {
+                        if !was_autonomous || !map.contains_key("factoryEnabledAt") {
+                            map.insert(
+                                "factoryEnabledAt".to_string(),
+                                Value::from(enabled_at_ts),
+                            );
+                        }
+                    } else {
+                        map.remove("factoryEnabledAt");
+                        map.remove("worker");
+                    }
+                    let effective_limits = map
+                        .get("limits")
+                        .or(current_project.factory_limits.as_ref())
+                        .and_then(|v| serde_json::from_value::<FactoryLimits>(v.clone()).ok())
+                        .unwrap_or_default();
+                    if map.get("pausedReason").and_then(Value::as_str)
+                        == Some("daily_budget_required")
+                        && effective_limits.has_valid_daily_budget()
+                    {
+                        map.insert("pausedReason".to_string(), Value::Null);
                     }
                 }
                 let loop_state = if current_project.kill_switch {
@@ -440,18 +478,19 @@ impl DeskDb {
                     "factory.loop.updated",
                     &json!({ "projectId": pid, "state": "idle", "action": act }),
                 )?;
-        Ok(json!({
-            "ok": true,
-            "projectId": pid,
-            "state": "idle",
-            "action": act,
-            "executed": false,
-            "queuedCount": queued_count,
-            "reason": reason,
-            "worker": factory_worker_status(),
-            "loop": loop_obj,
-            "updatedAt": now
-        }))
+                let worker = extract_worker_status(Some(&loop_obj));
+                Ok(json!({
+                    "ok": true,
+                    "projectId": pid,
+                    "state": "idle",
+                    "action": act,
+                    "executed": false,
+                    "queuedCount": queued_count,
+                    "reason": reason,
+                    "worker": worker,
+                    "loop": loop_obj,
+                    "updatedAt": now
+                }))
             })
         })
     }
@@ -459,10 +498,10 @@ impl DeskDb {
     pub fn record_factory_tick_request(
         &self,
         project_id: &str,
-        worker: &Value,
+        live_worker: Option<&Value>,
     ) -> Result<Value, DbError> {
         let pid = project_id.to_string();
-        let worker_val = worker.clone();
+        let live_worker_val = live_worker.cloned();
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
@@ -506,12 +545,15 @@ impl DeskDb {
                 let state = existing_state
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "idle".to_string());
+                let mut loop_obj = parse_existing_loop_object(existing_loop);
+                let worker_val = live_worker_val
+                    .clone()
+                    .unwrap_or_else(|| extract_worker_status(Some(&loop_obj)));
                 let reason = worker_val
                     .get("reason")
                     .and_then(Value::as_str)
                     .unwrap_or(FACTORY_WORKER_DETACHED_REASON)
                     .to_string();
-                let mut loop_obj = parse_existing_loop_object(existing_loop);
                 if let Some(map) = loop_obj.as_object_mut() {
                     map.insert(
                         "mode".to_string(),
@@ -522,7 +564,9 @@ impl DeskDb {
                     map.insert("queuedCount".to_string(), Value::from(queued_count));
                     map.insert("executed".to_string(), Value::Bool(false));
                     map.insert("reason".to_string(), Value::String(reason.clone()));
-                    map.insert("worker".to_string(), worker_val.clone());
+                    if let Some(live) = live_worker_val.as_ref() {
+                        map.insert("worker".to_string(), live.clone());
+                    }
                 }
                 let loop_json = serde_json::to_string(&loop_obj)?;
                 tx.execute(

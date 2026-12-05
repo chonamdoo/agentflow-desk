@@ -254,7 +254,14 @@ pub async fn handle(
                     });
                 }
                 (&Method::DELETE, None) => {
+                    let pid_stop = id.clone();
                     let res = run_db(ctx.db, move |db| db.archive_project(&id)).await;
+                    if res.is_ok()
+                        && let Some(ref srv) = ctx.server_state
+                        && let Some(ref sup) = srv.factory_supervisor
+                    {
+                        sup.stop_project_task(&pid_stop);
+                    }
                     return Some(match res {
                         Ok(()) => json_response_opts(
                             StatusCode::OK,

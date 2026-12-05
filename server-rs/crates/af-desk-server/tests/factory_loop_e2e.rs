@@ -10,8 +10,8 @@ use af_desk_server::boot_hold::StartupStep;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::Batch4State;
 use af_desk_server::factory::loop_task::{
-    DEFAULT_INTAKE_INTERVAL_SECS, FactoryLoopConfig, FactoryPorts, FactorySupervisor,
-    FactoryWorkerStatus, PassTrigger,
+    DEFAULT_INTAKE_INTERVAL_SECS, DEFAULT_VIEWER_LOGIN_TTL_SECS, FactoryLoopConfig, FactoryPorts,
+    FactorySupervisor, FactoryWorkerStatus, PassTrigger,
 };
 use af_desk_server::factory::ports::{
     FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall, IssueSnapshot, IssueState, RepoRef,
@@ -208,6 +208,7 @@ async fn intake_t7_untrusted_author_ignored_until_admitted_and_trusted_queued() 
         FactoryLoopConfig {
             pass_interval: Duration::from_secs(60),
             intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+            viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
             spawn_background_tasks: false,
         },
     )
@@ -241,7 +242,7 @@ async fn intake_t7_untrusted_author_ignored_until_admitted_and_trusted_queued() 
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(state["worker"]["attached"], true);
+    assert_eq!(state["worker"]["attached"], false);
     assert_eq!(state["worker"]["reason"], "build_disabled");
 
     let items = state["items"].as_array().expect("items");
@@ -359,6 +360,7 @@ async fn intake_t8_duplicate_issue_and_title_edit_keeps_single_item() {
         FactoryLoopConfig {
             pass_interval: Duration::from_secs(60),
             intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+            viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
             spawn_background_tasks: false,
         },
     )
@@ -438,6 +440,7 @@ async fn intake_t11_boot_hold_and_estop_stop_at_gatekeeper_with_zero_port_calls(
         FactoryLoopConfig {
             pass_interval: Duration::from_secs(60),
             intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+            viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
             spawn_background_tasks: false,
         },
     )
@@ -551,6 +554,7 @@ async fn intake_t11_boot_hold_and_estop_stop_at_gatekeeper_with_zero_port_calls(
         FactoryLoopConfig {
             pass_interval: Duration::from_secs(60),
             intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+            viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
             spawn_background_tasks: false,
         },
         rx,
@@ -597,6 +601,7 @@ async fn intake_h5_gh_unauthenticated_reports_worker_reason_without_intake() {
         FactoryLoopConfig {
             pass_interval: Duration::from_secs(60),
             intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+            viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
             spawn_background_tasks: false,
         },
     )
@@ -662,7 +667,7 @@ async fn intake_h5_gh_unauthenticated_reports_worker_reason_without_intake() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
         recovered_state["worker"],
-        json!({ "attached": true, "reason": "build_disabled" })
+        json!({ "attached": false, "reason": "build_disabled" })
     );
     assert_eq!(recovered_state["items"].as_array().expect("items").len(), 1);
 
@@ -707,6 +712,7 @@ async fn intake_steps_3_4_8_10_batch_limit_new_day_digest_and_closed_issue_clean
         FactoryLoopConfig {
             pass_interval: Duration::from_secs(60),
             intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+            viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
             spawn_background_tasks: false,
         },
     )
@@ -795,6 +801,7 @@ async fn intake_tick_route_wakes_background_supervisor_task() {
         FactoryLoopConfig {
             pass_interval: Duration::from_secs(300),
             intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+            viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
             spawn_background_tasks: true,
         },
     )
@@ -813,10 +820,11 @@ async fn intake_tick_route_wakes_background_supervisor_task() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(tick["worker"]["reason"], "build_disabled");
+    assert_eq!(tick["worker"]["attached"], false);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut found = false;
+    let mut final_worker = Value::Null;
     while tokio::time::Instant::now() < deadline {
         let (st, state) = http_req(
             srv.port(),
@@ -827,10 +835,12 @@ async fn intake_tick_route_wakes_background_supervisor_task() {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        if state["items"]
+        let has_issue = state["items"]
             .as_array()
-            .is_some_and(|items| items.iter().any(|i| i["workKey"] == "issue:acme/demo#601"))
+            .is_some_and(|items| items.iter().any(|i| i["workKey"] == "issue:acme/demo#601"));
+        if has_issue && state["worker"] == json!({ "attached": false, "reason": "build_disabled" })
         {
+            final_worker = state["worker"].clone();
             found = true;
             break;
         }
@@ -840,8 +850,148 @@ async fn intake_tick_route_wakes_background_supervisor_task() {
         found,
         "background supervisor task must intake issue #601 after tick"
     );
+    assert_eq!(
+        final_worker,
+        json!({ "attached": false, "reason": "build_disabled" })
+    );
     assert!(af.calls().is_empty());
 
     srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn intake_restart_tick_preserves_gh_unauthenticated_and_manual_delete_stops_tasks() {
+    let root = unique_temp_dir("restart-lifecycle");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+    let token = "factory-e2e-restart-token-0123456";
+
+    let gh1 = Arc::new(FakeGithub::unauthenticated("not logged in"));
+    let af1 = Arc::new(FakeAf::new());
+    let clock1 = Arc::new(FakeClock::new(1_764_892_800));
+    let inbox1 = Arc::new(FakeInbox::new());
+
+    let srv1 = spawn_server_with_factory_ports(
+        test_config(&root, token, HostMode::Normal),
+        FactoryPorts {
+            github: gh1.clone(),
+            af: af1.clone(),
+            clock: clock1.clone(),
+            inbox: inbox1.clone(),
+        },
+        FactoryLoopConfig {
+            pass_interval: Duration::from_secs(60),
+            intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+            viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+            spawn_background_tasks: false,
+        },
+    )
+    .await
+    .expect("spawn srv1");
+
+    let pid =
+        setup_factory_project(&srv1, token, &repo_dir, json!({ "dailyBudgetUsd": 20.0 })).await;
+    let sup1 = srv1.factory_supervisor().expect("sup1");
+    let pass1 = sup1
+        .run_pass(&pid, PassTrigger::Tick)
+        .await
+        .expect("unauth pass");
+    assert_eq!(pass1.worker, FactoryWorkerStatus::gh_unauthenticated());
+    srv1.shutdown().await;
+
+    let gh2 = Arc::new(FakeGithub::unauthenticated("still not logged in"));
+    let af2 = Arc::new(FakeAf::new());
+    let clock2 = Arc::new(FakeClock::new(1_764_892_900));
+    let inbox2 = Arc::new(FakeInbox::new());
+    let srv2 = spawn_server_with_factory_ports(
+        test_config(&root, token, HostMode::Normal),
+        FactoryPorts {
+            github: gh2.clone(),
+            af: af2.clone(),
+            clock: clock2.clone(),
+            inbox: inbox2.clone(),
+        },
+        FactoryLoopConfig {
+            pass_interval: Duration::from_secs(60),
+            intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+            viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+            spawn_background_tasks: false,
+        },
+    )
+    .await
+    .expect("spawn srv2");
+    let sup2 = srv2.factory_supervisor().expect("sup2");
+    assert!(!sup2.has_project_task(&pid));
+    assert_eq!(
+        sup2.worker_status_for_project(&pid),
+        FactoryWorkerStatus::detached()
+    );
+
+    let (st, tick_before_pass) = http_req(
+        srv2.port(),
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/tick"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        tick_before_pass["worker"],
+        json!({ "attached": false, "reason": "gh_unauthenticated" })
+    );
+
+    let (st, state_after_tick) = http_req(
+        srv2.port(),
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        state_after_tick["worker"],
+        json!({ "attached": false, "reason": "gh_unauthenticated" })
+    );
+
+    let (st, _) = http_req(
+        srv2.port(),
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "manual" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!sup2.has_project_task(&pid));
+    assert_eq!(sup2.active_project_task_count(), 0);
+
+    let (st, _) = http_req(
+        srv2.port(),
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "software_factory" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(sup2.has_project_task(&pid));
+
+    let (st, del) = http_req(
+        srv2.port(),
+        token,
+        Method::DELETE,
+        &format!("/api/projects/{pid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(del["ok"], true);
+    assert!(!sup2.has_project_task(&pid));
+    assert_eq!(sup2.active_project_task_count(), 0);
+
+    srv2.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

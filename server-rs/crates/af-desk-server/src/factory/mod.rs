@@ -112,17 +112,9 @@ pub async fn handle(
                     if let Some(obj) = v.as_object_mut() {
                         match ctx.state.factory_supervisor() {
                             Some(sup) => {
-                                let has_persisted_worker = obj
-                                    .get("loop")
-                                    .and_then(|l| l.get("loop"))
-                                    .and_then(|inner| inner.get("worker"))
-                                    .and_then(Value::as_object)
-                                    .is_some();
-                                if !has_persisted_worker {
-                                    obj.insert(
-                                        "worker".to_string(),
-                                        sup.worker_status_for_project(&project_id).to_json(),
-                                    );
+                                if let Some(live) = sup.live_worker_status_for_project(&project_id)
+                                {
+                                    obj.insert("worker".to_string(), live.to_json());
                                 }
                             }
                             None => {
@@ -360,14 +352,23 @@ async fn handle_project_autonomy_put(
     }
 
     let pid_notify = project_id.clone();
+    let enabled_at_ts = ctx
+        .state
+        .factory_supervisor()
+        .map(|sup| sup.clock_now())
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
     let res = run_db(ctx.db, move |db| {
-        db.set_project_factory_mode(&project_id, mode, limits.as_ref())
+        db.set_project_factory_mode_at(&project_id, mode, limits.as_ref(), enabled_at_ts)
     })
     .await;
     match res {
         Ok(v) => {
             if let Some(sup) = ctx.state.factory_supervisor() {
-                sup.notify_project(&pid_notify);
+                if requires_autonomous_gate {
+                    sup.notify_project(&pid_notify);
+                } else {
+                    sup.stop_project_task(&pid_notify);
+                }
             }
             json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
         }
@@ -446,6 +447,12 @@ async fn handle_project_resume(
         Ok(v) => {
             if let Some(sup) = ctx.state.factory_supervisor() {
                 sup.set_project_kill_switch(&pid_notify, false);
+                let is_autonomous = v["project"]["autonomyMode"]
+                    .as_str()
+                    .is_some_and(|m| matches!(m, "software_factory" | "dark_factory"));
+                if is_autonomous {
+                    sup.notify_project(&pid_notify);
+                }
             }
             json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
         }
@@ -481,9 +488,11 @@ async fn handle_project_tick_or_scout(
         && let Some(sup) = ctx.state.factory_supervisor()
     {
         let pid_notify = project_id.clone();
-        let worker = sup.worker_status_for_project(&project_id).to_json();
+        let live_worker = sup
+            .live_worker_status_for_project(&project_id)
+            .map(|w| w.to_json());
         let res = run_db(ctx.db, move |db| {
-            db.record_factory_tick_request(&project_id, &worker)
+            db.record_factory_tick_request(&project_id, live_worker.as_ref())
         })
         .await;
         return match res {
@@ -502,12 +511,10 @@ async fn handle_project_tick_or_scout(
     match res {
         Ok(mut v) => {
             if let Some(sup) = ctx.state.factory_supervisor()
+                && let Some(live) = sup.live_worker_status_for_project(&pid_scout)
                 && let Some(obj) = v.as_object_mut()
             {
-                obj.insert(
-                    "worker".to_string(),
-                    sup.worker_status_for_project(&pid_scout).to_json(),
-                );
+                obj.insert("worker".to_string(), live.to_json());
             }
             json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
         }
@@ -614,7 +621,7 @@ async fn handle_project_admit(
         return match res {
             Ok(v) => {
                 if let Some(sup) = ctx.state.factory_supervisor() {
-                    sup.notify_project(&pid_notify);
+                    sup.notify_project_if_tracked(&pid_notify);
                 }
                 json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
             }
@@ -637,7 +644,7 @@ async fn handle_project_admit(
     match res {
         Ok(v) => {
             if let Some(sup) = ctx.state.factory_supervisor() {
-                sup.notify_project(&pid_notify);
+                sup.notify_project_if_tracked(&pid_notify);
             }
             json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
         }
@@ -785,7 +792,7 @@ async fn handle_factory_item_action(
             Some(match res {
                 Ok(v) => {
                     if let Some(sup) = ctx.state.factory_supervisor() {
-                        sup.notify_project(&pid_notify);
+                        sup.notify_project_if_tracked(&pid_notify);
                     }
                     json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
                 }
@@ -825,7 +832,7 @@ async fn handle_factory_item_action(
             Some(match res {
                 Ok(v) => {
                     if let Some(sup) = ctx.state.factory_supervisor() {
-                        sup.notify_project(&pid_notify);
+                        sup.notify_project_if_tracked(&pid_notify);
                     }
                     json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
                 }

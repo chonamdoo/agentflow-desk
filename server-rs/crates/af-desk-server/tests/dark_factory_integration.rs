@@ -531,7 +531,7 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
         token,
         Method::PUT,
         &format!("/api/projects/{pid}/autonomy"),
-        Some(json!({ "mode": "autopilot", "limits": { "maxConcurrent": 2 } })),
+        Some(json!({ "mode": "autopilot", "limits": { "maxConcurrent": 2, "dailyBudgetUsd": 20.0 } })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -769,7 +769,10 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
     assert_eq!(tick_honest["state"], "idle");
     assert_eq!(tick_honest["executed"], false);
     assert_eq!(tick_honest["queuedCount"], 1);
-    assert_eq!(tick_honest["loop"]["limits"], json!({ "maxConcurrent": 2 }));
+    assert_eq!(
+        tick_honest["loop"]["limits"],
+        json!({ "maxConcurrent": 2, "dailyBudgetUsd": 20.0 })
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -785,7 +788,7 @@ async fn worker_status() {
         .await
         .expect("spawn server");
     let port = srv.port();
-    let build_disabled = json!({ "attached": true, "reason": "build_disabled" });
+    let build_disabled = json!({ "attached": false, "reason": "build_disabled" });
     let detached = json!({ "attached": false, "reason": "no_autonomous_worker_attached" });
 
     let (st, created) = http_req(
@@ -809,7 +812,7 @@ async fn worker_status() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(fresh["loop"], Value::Null);
-    assert_eq!(fresh["worker"], build_disabled);
+    assert_eq!(fresh["worker"], detached);
 
     let (st, _) = http_req(
         port,
@@ -834,11 +837,34 @@ async fn worker_status() {
         token,
         Method::PUT,
         &format!("/api/projects/{pid}/autonomy"),
-        Some(json!({ "mode": "software_factory" })),
+        Some(json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 20.0 } })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(sf["mode"], "software_factory");
+
+    let settle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut settled = false;
+    while tokio::time::Instant::now() < settle_deadline {
+        let (st, current) = http_req(
+            port,
+            token,
+            Method::GET,
+            &format!("/api/projects/{pid}/factory"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if current["worker"] == build_disabled {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        settled,
+        "supervisor pass should record build_disabled with attached=false"
+    );
 
     let (st, tick) = http_req(
         port,
@@ -888,6 +914,28 @@ async fn worker_status() {
     assert_eq!(scout["executed"], false);
     assert_eq!(scout["reason"], "scout_not_implemented");
     assert_eq!(scout["worker"], build_disabled);
+
+    let (st, manual_down) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "manual" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(manual_down["mode"], "manual");
+
+    let (st, after_manual) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_manual["worker"], detached);
 
     srv.shutdown().await;
 
