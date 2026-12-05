@@ -144,7 +144,7 @@ pub struct LayoutNode {
 | # | 이름 | 실패 조건 | 예외 | 출처 |
 |---|---|---|---|---|
 | L01 | `window-overflow` | 보이는 노드가 창 밖으로 나간다. 모달은 창 가장자리에서 24px 안쪽 상자를 벗어난다 | 스크롤 컨테이너의 내용 | `tests/ui_layout_audit.rs:124,267-306` |
-| L02 | `text-crush` | `Text` 노드(2자 이상)가 `width < 28px && height > 44px` | 없음 | `ADR-0001:72`, `skills/desk/control-desk/1.0.2/SKILL.md:40` |
+| L02 | `text-crush` | `Text` 노드(2자 이상)가 `width < 28px && height > 44px` | 없음 | `ADR-0001:72`, `skills/desk/control-desk/1.0.3/SKILL.md:40` |
 | L03 | `text-clipped` | `Text`의 bounds가 조상 클립의 교집합을 0.5px 넘게 벗어난다 | 그 축의 스크롤 컨테이너 안, 말줄임이 켜진 글자 | `regression-scenarios.md` UI-3("프로젝트 제" 잘림) |
 | L04 | `sibling-overlap` | 같은 부모의 `InFlow` 형제 둘이 가로·세로 모두 0.5px 넘게 겹친다 | `Absolute`, `Overlay` | 사용자 보고(겹침) |
 | L05 | `child-overflow` | `InFlow` 자식이 스크롤이 아닌 부모의 bounds를 0.5px 넘게 벗어난다 | 없음 | `ADR-0001:65`(배경이 마지막 카드보다 짧음) |
