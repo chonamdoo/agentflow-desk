@@ -15,10 +15,10 @@ use af_desk_db::{
     CreateAfDelegationInput, DeskDb, UpdateAfDelegationStatusInput,
 };
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::event_hub::Batch4State;
 use af_desk_server::features::af_cli::delegation::{
     AfDelegationPollContext, DelegationOrigin, poll_af_delegation_until_terminal,
 };
-use af_desk_server::routes_batch4::Batch4State;
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::session_runner::{extract_cli_error, retry_queue_drain_db};
 use http::{Method, StatusCode};

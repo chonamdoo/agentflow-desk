@@ -12,11 +12,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_desk_db::write::now_millis;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::event_hub::{Batch4State, sync_db_events_and_notify};
 use af_desk_server::model_discovery::{
     ModelDiscoveryCache, ProvidersUpdatedEvent, parse_agy_models_output,
 };
 use af_desk_server::routes_batch3::Batch3State;
-use af_desk_server::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use af_desk_server::schedule::{RoutineSchedulerState, run_scheduler_tick_sync};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{

@@ -30,6 +30,7 @@ use crate::bot_chat_runner::{
     strip_prefix_case_insensitive, strip_rewritten_prompt_tags, tool_profile_for_bot,
 };
 use crate::chat_attachments::SavedChatAttachment;
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
     AccountRuntimeEnv, BotRouting, BotTurnContext, BotWriteMode, EffectiveInstructions,
@@ -38,7 +39,6 @@ use crate::providers::{
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
-use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ToolProfile,
     UsagePersistenceTarget, UsageSnapshotSink, compute_static_prefix_sha256,

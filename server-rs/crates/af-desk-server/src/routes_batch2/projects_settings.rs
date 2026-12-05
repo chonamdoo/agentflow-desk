@@ -243,7 +243,7 @@ pub async fn handle(
                     if res.is_ok()
                         && let Some(ref srv) = ctx.server_state
                     {
-                        crate::routes_batch4::sync_db_events_and_notify(ctx.db, &srv.batch4_state)
+                        crate::event_hub::sync_db_events_and_notify(ctx.db, &srv.batch4_state)
                             .await;
                     }
                     return Some(match res {

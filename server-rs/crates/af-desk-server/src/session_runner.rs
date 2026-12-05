@@ -33,6 +33,7 @@ use crate::bot_chat_runner::{
     mentions_estopped_bot, model_context_window_for_id, prepare_bot_chat_turn,
     resolve_mentioned_bot, should_reseed_bot_resume,
 };
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::prompt_compaction::{
     CompactionMessage, compact_structured_checkpoint, render_handoff_summary_block,
 };
@@ -49,7 +50,6 @@ use crate::providers::{
 use crate::routes_batch1::run_db;
 use crate::routes_batch2::providers_secrets::select_active_account_for_provider;
 use crate::routes_batch3::{ActiveTurnHandle, Batch3State};
-use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::turn_files::FileEvidence;
 
 pub(crate) use crate::providers::drivers::append_capped_chunk;
@@ -7505,7 +7505,7 @@ done
 
     #[test]
     fn emit_turn_progress_broadcasts_exact_camel_case_schema() {
-        let realtime = crate::routes_batch4::Batch4State::default();
+        let realtime = crate::event_hub::Batch4State::default();
         let mut rx = realtime.subscribe_ephemeral();
         let trace = InvocationTrace {
             invocation_id: "inv-child".to_string(),
@@ -9144,7 +9144,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
         *state.test_provider_bin.lock().expect("lock") = Some(cli);
-        let realtime = std::sync::Arc::new(crate::routes_batch4::Batch4State::default());
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (mut sess, _) = db
             .create_session(&json!({
@@ -9326,7 +9326,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
         *state.test_provider_bin.lock().expect("lock") = Some(agy_mock);
-        let realtime = std::sync::Arc::new(crate::routes_batch4::Batch4State::default());
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let turn_val = db
             .append_session_turn_message(
@@ -9419,7 +9419,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
         *state.test_provider_bin.lock().expect("lock") = Some(agy_mock);
-        let realtime = std::sync::Arc::new(crate::routes_batch4::Batch4State::default());
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
             .create_session(&json!({
@@ -10781,7 +10781,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
         *state.test_provider_bin.lock().expect("lock") = Some(claude_mock.clone());
-        let realtime = std::sync::Arc::new(crate::routes_batch4::Batch4State::default());
+        let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (proj, _) = db
             .create_project(&json!({

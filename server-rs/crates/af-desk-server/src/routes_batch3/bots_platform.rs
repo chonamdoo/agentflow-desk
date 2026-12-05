@@ -36,6 +36,7 @@ use crate::chat_attachments::{
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, spawn_bot_chat_turn,
 };
+use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::delegation::{
     AfDelegationOutcome, AfDelegationParams, DelegationOrigin, abort_af_delegation_best_effort,
     start_af_delegation,
@@ -51,7 +52,6 @@ use crate::routes_batch3::qa_summary_turn::{
     parse_turn_skill_selection,
 };
 use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
-use crate::routes_batch4::sync_db_events_and_notify;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-flow"];
@@ -4699,7 +4699,7 @@ async fn handle_bot_subroute(
             let res = run_db(ctx.db, move |db| db.create_bot_routine(&bid, &body)).await;
             return Some(match res {
                 Ok(routine) => {
-                    crate::routes_batch4::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     json_response_opts(
                         StatusCode::CREATED,
                         &json!({ "routine": routine, "routineId": routine.get("routineId").cloned().unwrap_or(Value::Null), "botId": bot_id }),
@@ -4761,7 +4761,7 @@ async fn handle_bot_subroute(
                 let res = run_db(ctx.db, move |db| db.patch_bot_routine(&bid, &rid, &body)).await;
                 return Some(match res {
                     Ok(routine) => {
-                        crate::routes_batch4::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         let resp_routine_id = routine
                             .get("routineId")
                             .and_then(Value::as_str)
@@ -4796,7 +4796,7 @@ async fn handle_bot_subroute(
                 let res = run_db(ctx.db, move |db| db.delete_bot_routine(&bot_id, &rid)).await;
                 return Some(match res {
                     Ok(v) => {
-                        crate::routes_batch4::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        crate::event_hub::sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                         json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
                     }
                     Err(err) => db_error_response(err, &b1),
@@ -5175,10 +5175,10 @@ mod tests {
     use super::*;
     use crate::auth::IngressMode;
     use crate::config::HostMode;
+    use crate::event_hub::Batch4State;
     use crate::model_discovery::ModelDiscoveryCache;
     use crate::routes_batch2::Batch2State;
     use crate::routes_batch3::Batch3State;
-    use crate::routes_batch4::Batch4State;
     use crate::routes_wave0::HostRuntimeState;
     use af_desk_db::DeskDb;
     use http_body_util::BodyExt;

@@ -16,6 +16,7 @@ use af_desk_server::bot_chat_runner::{
     run_bot_turn_with_semaphore, shared_bot_turn_semaphore,
 };
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::event_hub::Batch4State;
 use af_desk_server::providers::{
     AccountRuntimeEnv, CodexCodeModeExperiment, IsolationScope, ReadOnlyMcpAttachment,
     ResolvedPermission, SupportedProvider, TurnExecutionEvidence, TurnExecutionEvidenceSink,
@@ -33,7 +34,6 @@ use af_desk_server::readonly_brief_mcp::{
     persist_readonly_brief_turn_audit, readonly_brief_tool_definitions,
 };
 use af_desk_server::routes_batch3::Batch3State;
-use af_desk_server::routes_batch4::Batch4State;
 use af_desk_server::server::spawn_server;
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use chrono::{Duration as ChronoDuration, Utc};

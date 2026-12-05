@@ -23,9 +23,10 @@ use uuid::Uuid;
 
 use crate::computer_use::protocol::ComputerActionRequest;
 use crate::computer_use::{ComputerRouteError, compute_action_payload_sha256};
+use crate::event_hub::sync_db_events_and_notify;
 use crate::qa_browser::{QaError, mobile};
 use crate::routes_batch1::run_db;
-use crate::routes_batch4::{Batch4HttpContext, sync_db_events_and_notify};
+use crate::routes_batch4::Batch4HttpContext;
 use crate::routes_wave0::json_response_opts;
 
 pub const MCP_SERVER_NAME: &str = "agentflow-desk-mcp";
@@ -1446,7 +1447,8 @@ mod tests {
 
     use super::{handle, mcp_tools_list_payload};
     use crate::computer_use::ComputerUseManager;
-    use crate::routes_batch4::{Batch4HttpContext, Batch4State};
+    use crate::event_hub::Batch4State;
+    use crate::routes_batch4::Batch4HttpContext;
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()

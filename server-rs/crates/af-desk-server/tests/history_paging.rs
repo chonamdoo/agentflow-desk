@@ -13,8 +13,8 @@ use af_desk_server::bot_chat_runner::{
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::disk_guard::{DiskGuard, StorageGate};
+use af_desk_server::event_hub::Batch4State;
 use af_desk_server::lock::DeskServerLock;
-use af_desk_server::routes_batch4::Batch4State;
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::storage_maintenance_task::run_storage_maintenance_tick;
 use bytes::Bytes;

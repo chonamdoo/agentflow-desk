@@ -39,6 +39,7 @@ use crate::boot_hold::{
 };
 use crate::computer_use::ComputerUseManager;
 use crate::config::{Config, HostMode};
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::http1::{
     BoxBody, ChunkSizeTracker, ChunkSizeWatch, HEADER_READ_TIMEOUT, MAX_HEADER_BYTES, MAX_HEADERS,
@@ -63,9 +64,8 @@ use crate::routes_batch2::automations_github_qa::{QaContext, handle_local_qa};
 use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
 use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
 use crate::routes_batch4::{
-    Batch4HttpContext, Batch4HttpOutcome, Batch4State, Batch4WsParams, NativeWsFuture,
-    ReadyzContext, handle_readyz, sync_db_events_and_notify, try_handle_batch4_http,
-    try_handle_batch4_ws,
+    Batch4HttpContext, Batch4HttpOutcome, Batch4WsParams, NativeWsFuture, ReadyzContext,
+    handle_readyz, try_handle_batch4_http, try_handle_batch4_ws,
 };
 use crate::routes_wave0::{
     HostRuntimeState, ResumeHandler, Wave0Context, command_resume_handler, json_error_opts,
@@ -843,7 +843,7 @@ impl RunningServer {
     /// Subscribes to realtime events broadcast by the server.
     pub fn subscribe_realtime_events(
         &self,
-    ) -> tokio::sync::broadcast::Receiver<crate::routes_batch4::RealtimeEvent> {
+    ) -> tokio::sync::broadcast::Receiver<crate::event_hub::RealtimeEvent> {
         self.state.batch4_state.subscribe()
     }
 

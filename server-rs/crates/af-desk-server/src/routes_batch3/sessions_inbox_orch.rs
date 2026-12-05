@@ -19,9 +19,9 @@ use crate::chat_attachments::{
     register_saved_attachments_as_artifacts_on_db, rehydrate_saved_attachments,
     rehydrate_saved_attachments_from_body, validate_chat_attachments,
 };
+use crate::event_hub::sync_db_events_and_notify;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
-use crate::routes_batch4::sync_db_events_and_notify;
 use crate::routes_wave0::json_response_opts;
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn, spawn_session_turn};
 
@@ -1818,10 +1818,10 @@ mod tests {
 
         use crate::auth::IngressMode;
         use crate::config::HostMode;
+        use crate::event_hub::Batch4State;
         use crate::model_discovery::ModelDiscoveryCache;
         use crate::routes_batch2::Batch2State;
         use crate::routes_batch3::{Batch3Context, Batch3State};
-        use crate::routes_batch4::Batch4State;
         use crate::routes_wave0::HostRuntimeState;
 
         let migrations =

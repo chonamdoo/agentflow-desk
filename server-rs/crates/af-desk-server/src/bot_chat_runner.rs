@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_routing::{RoutingCall, RoutingToolset};
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::claude::ingest_claude_value;
 use crate::providers::drivers::{
     JsonStreamIngestor, ProviderCli, StreamingUsageTracker, TurnHandles, bind_api_key_env_for_spec,
@@ -41,7 +42,6 @@ use crate::providers::{
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3State;
-use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
     FileEvidenceSink, InvocationTrace, ParsedCliOutput, ProviderCliOutput, ToolProfile,

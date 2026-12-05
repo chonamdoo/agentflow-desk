@@ -11,8 +11,8 @@ use chrono::{Duration as ChronoDuration, Utc};
 use tokio::sync::watch;
 
 use crate::disk_guard::{DiskGuard, StorageGate};
+use crate::event_hub::Batch4State;
 use crate::routes_batch1::run_db;
-use crate::routes_batch4::Batch4State;
 
 const STORAGE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 

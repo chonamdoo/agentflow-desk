@@ -15,13 +15,13 @@ use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, build_af_op_argv, invoke_af_with_options,
     resolve_af_executable_with_default_xdg,
 };
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::run_db;
-use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 
 const DEFAULT_DELEGATION_POLL_MS: u64 = 2_000;
 const MIN_DELEGATION_POLL_MS: u64 = 20;

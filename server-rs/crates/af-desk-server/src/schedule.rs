@@ -17,9 +17,9 @@ use tokio::sync::watch;
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, execute_bot_turn, prepare_bot_chat_turn,
 };
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
-use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const MAX_CALENDAR_WINDOW_MS: i64 = 62 * 86_400_000;
@@ -2318,8 +2318,8 @@ mod tests {
             BotChatRuntime, RoutineSchedulerState, collect_due_routine_slots,
             dispatch_bot_routine_run,
         };
+        use crate::event_hub::Batch4State;
         use crate::routes_batch3::Batch3State;
-        use crate::routes_batch4::Batch4State;
 
         let dir = std::env::temp_dir().join(format!("sched-dispatch-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
@@ -2458,8 +2458,8 @@ mod tests {
         use af_desk_db::DeskDb;
 
         use super::{BotChatRuntime, dispatch_bot_routine_run};
+        use crate::event_hub::Batch4State;
         use crate::routes_batch3::Batch3State;
-        use crate::routes_batch4::Batch4State;
 
         let dir = std::env::temp_dir().join(format!("sched-perm-deny-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");

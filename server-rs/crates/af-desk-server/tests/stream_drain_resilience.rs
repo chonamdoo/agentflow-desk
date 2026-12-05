@@ -13,9 +13,8 @@ use af_desk_db::write_realtime::{
     RUNNER_DIGEST_RETENTION_WINDOW, RunnerBotMeta, RunnerCommitOutcome, RunnerStructuredEventInput,
 };
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::routes_batch4::{
-    Batch4State, ReadyzContext, handle_readyz, sync_db_events_and_notify,
-};
+use af_desk_server::event_hub::{Batch4State, sync_db_events_and_notify};
+use af_desk_server::routes_batch4::{ReadyzContext, handle_readyz};
 use af_desk_server::routes_wave0::HostRuntimeState;
 use af_desk_server::server::spawn_server;
 use futures_util::{SinkExt, StreamExt};
