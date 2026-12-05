@@ -363,6 +363,8 @@ af --remote <별칭> <동사> [인자…]
 {"schema":1,"state":"admitted", … 위와 같고 …, "child":{"pid":1240,"start_time":567901},"argv0":"claude"}
 ```
 
+(`afdesk/6`) `review-*` 잎의 영수증에는 선택 필드 `provider`(그 슬롯의 프로바이더 이름, `claude`·`codex`)가 있다. 첫 영수증(`preparing`, §5.1의 5단계)부터 쓴다. 다른 잎에는 쓰지 않는다. 기준 코드의 `LeafReceipt`(`af:crates/af-cli/src/scope.rs`)는 모르는 필드를 거부하지 않으므로 옛 판이 읽어도 깨지지 않는다(§2의 1). 리뷰 잎 이름의 `<n>`은 슬롯 번호라 job마다 프로바이더가 바뀔 수 있으므로, 프로바이더를 가리는 근거는 이 필드뿐이다. `argv0`로 가리지 않는다(`preparing`에는 없고, 감싸는 실행 파일이면 이름이 다르다).
+
 `supervisor_alive` = `boot_id`가 지금과 같고, 기존의 `still_running(pid, start_time)`(`af:af-sandbox/src/supervise.rs:173`)이 참이다. 그 함수는 좀비를 죽은 것으로 본다. 직접 `/proc`을 읽어 다시 구현하지 않는다. 영수증이 없는 잎은 감독자가 죽은 것으로 본다. 판정의 근거는 커널이고 영수증은 "누가 띄웠나"의 기록이다.
 
 ### 4.5 감독자
@@ -379,7 +381,7 @@ af --remote <별칭> <동사> [인자…]
 - **슬롯 실행기 (병렬 리뷰, `afdesk/6`).** 리뷰 job의 주인(워커 잎 밖, control 잎의 `af continue`, §5.2)은 리뷰어 슬롯마다 자식 `af`(슬롯 실행기)를 하나씩 띄울 수 있다. 감독자는 프로세스당 명령 하나만 감독하므로, 슬롯 실행기 하나가 리뷰어 하나를 이 절의 감독자 규칙대로 감독한다.
   - **워커 잎 안에서 불린 `af continue`는 슬롯 실행기를 쓰지 않는다.** 지금의 순차 루프로 돌고 `review.max_parallel`을 1로 본다. 잎 안의 af는 잎을 만들지 않고(§4.3) 신호는 직접 띄운 자식의 프로세스 그룹에만 보내므로(§4.3의 (3)), 손자 리뷰어의 종료를 이 규칙 안에서 보장할 수 없기 때문이다. 원장은 슬롯 번호 순 채택 규칙(아래) 때문에 어느 쪽으로 돌든 같다.
   - 슬롯 실행기는 job 주인의 자식이라 그 control 잎의 구성원이다. 리뷰어는 슬롯 실행기가 §5.1의 1–7로 잎 `review-<seq>-<n>`에 넣는다. 6단계의 재확인(표지 포함)은 **슬롯마다** 한다.
-  - **4단계는 리뷰 잎에 맞춰 본다.** `worker-*` 대신, 구성원이 있거나 영수증의 감독자가 살아 있는 `review-*` 잎 가운데 **같은 프로바이더의 리뷰어**가 든 잎이 없어야 한다(job과 `seq`를 가리지 않는다). 그런 감독자는 2초까지 기다려 보고, 그래도 있으면 `already_running`으로 거부한다. `supervisor_alive`가 거짓인 잎은 끝내고 지운 뒤 다시 본다. 리뷰어의 scratch, home, pid 파일이 프로바이더 이름으로 갈리므로 이 검사가 "한 프로바이더에 리뷰어 하나"를 지킨다.
+  - **4단계는 리뷰 잎에 맞춰 본다.** `worker-*` 대신, 구성원이 있거나 영수증의 감독자가 살아 있는 `review-*` 잎 가운데 **같은 프로바이더의 리뷰어**가 든 잎이 없어야 한다(job과 `seq`를 가리지 않는다). 같은 프로바이더인지는 그 잎 영수증의 `provider`(§4.4)로만 가린다. 영수증이 없거나, 읽을 수 없거나, `provider`가 없는 살아 있는 `review-*` 잎은 **같은 프로바이더로 본다**(닫힌 쪽으로 실패). 그런 감독자는 2초까지 기다려 보고, 그래도 있으면 `already_running`으로 거부한다. `supervisor_alive`가 거짓인 잎은 끝내고 지운 뒤 다시 본다. 리뷰어의 scratch, home, pid 파일이 프로바이더 이름으로 갈리므로 이 검사가 "한 프로바이더에 리뷰어 하나"를 지킨다.
   - 슬롯 실행기는 자신에게 `PR_SET_PDEATHSIG(SIGTERM)`을 건다(위의 "자기 부모가 죽으면"). job 주인이 죽어도 슬롯 실행기는 바로 죽지 않고, 위 규칙으로 자기 잎을 정리한 뒤 끝난다. 그 사이에 게이트를 지날 수도 있다. 리뷰어는 `pre_exec`의 `PR_SET_PDEATHSIG(SIGKILL)`로 슬롯 실행기와 함께 죽는다. 이 창에서 새 job이 같은 프로바이더의 리뷰어를 띄우지 못하게 하는 것은 4단계 검사다. 남은 잎은 게이트와 조정이 끝낸다.
   - **슬롯 실행기는 원장에 쓰지 않는다.** 유출 검사를 지난 결과만 `review-<seq>/slot-<n>/collected.json`에 원자적 rename으로 남긴다. 리뷰어 출력의 원문과 호스트 세션 토큰은 슬롯 실행기 밖으로 나가지 않는다.
   - job 주인은 슬롯 번호 순으로 띄운다. 동시에 살아 있는 슬롯 실행기 수는 그 run의 고정된 프로필의 `review.max_parallel` 이하다(없으면 1). 고정된 프로필은 기준 코드의 리뷰가 이미 읽는 것이다: `bundle.pinned.profile.stacks`의 첫 항목과, run 디렉터리 `bundle/`에 둔 사본을 그 `digest`로 확인한 해석 결과(`af:crates/af-cli/src/review.rs`의 `run_profile`). 띄우기 전마다 표지와 job 소유를 다시 본다.
@@ -866,8 +868,21 @@ card_state(req, run):
 **리뷰 바닥(`review_floor`, `afdesk/6`).** run이 `run.done`에 닿는 데 필요한 독립 리뷰어 승인 수의 하한이다. 판정기(J)이고 사람만 낮춘다.
 
 - **원본.** 전체 제어 원장에서 그 프로젝트의 가장 최근 `project.config.review_floor`. 적는 것은 `af project set --review-floor`(사람만, §16.3)뿐이다. 없으면 `cross_provider`다. 프로필 키로 두지 않는다(체크아웃 안의 파일이라 워커가 고친 것이 병합되면 사람 동사 없이 완료 전제가 낮아진다).
-- **고정.** `af start`가 genesis(`run.created`, §3.4의 7단계)에 그때의 값을 적는다. 선택 필드 `review_floor`는 값이 `single`일 때만 쓴다(§2의 1. `cross_provider`는 쓰지 않으므로 기본 바닥의 원장은 옛 판과 바이트가 같다). 필드가 없는 run(기존 원장, 기본 바닥, `afdesk/6`이 없는 kit)은 `cross_provider`로 읽는다. 실행 중에 프로젝트의 값이 바뀌어도 그 run의 판정은 바뀌지 않는다. 더하는 곳(§2의 4): `af:af-core/src/record.rs`의 `run.created` 구조체, `af:af-core/src/next.rs`의 필요한 승인 수(아래).
+- **고정.** `af start`가 genesis(`run.created`, §3.4의 7단계)에 그때의 값을 적는다. 선택 필드 `review_floor`는 값이 `single`일 때만 쓴다(§2의 1. `cross_provider`는 쓰지 않으므로 기본 바닥의 원장은 옛 판과 바이트가 같다). 필드가 없는 run(기존 원장, 기본 바닥, `afdesk/6`이 없는 kit)은 `cross_provider`로 읽는다. 실행 중에 프로젝트의 값이 바뀌어도 그 run의 판정은 바뀌지 않는다. 더하는 곳(§2의 4): `af:af-core/src/record.rs`의 `run.created` 구조체, 그리고 아래 "바닥을 읽는 곳"의 전부.
 - **필요한 승인 수.** 고정된 바닥이 `single`이면 1, 아니면 `max(min_approvals, 2)`. 승인은 지금처럼 센다: 리뷰 노드의 지금 invocation 창에서 같은 `sha`·`tree_hash`의 `evidence.review`를 `reviewer`(프로바이더 실행 파일)별 최신 판정으로 모으고, `unavailable`은 승인에 넣지 않는다(`af:af-core/src/next.rs`의 리뷰 결정). `request-changes`가 하나라도 있으면 바닥과 무관하게 재작업이다. 그래프의 `min_approvals`와 등록 검사 V10(`min_approvals < 2` 거부)은 그대로다.
+- **바닥을 읽는 곳.** 기준 코드에서 2를 박아 둔 곳을 모두 고정된 바닥의 필요한 승인 수(`required`)로 바꾼다. 하나라도 빠지면 `single` 바닥에 리뷰어 하나인 run(시나리오 B)이 `run.done`에 닿지 못한다.
+
+  | 곳(`af:` 기준 `7860e265`) | 지금 | 바뀜 |
+  |---|---|---|
+  | `crates/af-cli/src/review.rs:756` `job()`의 `min` | `min_approvals.max(2)` | `required` |
+  | `crates/af-cli/src/review.rs:1546` 풀 검사 | `slots.len() < min`이면 `min`개의 `unavailable:pool_below_min` | 위의 `min`을 따른다(코드 변경 없음) |
+  | `crates/af-core/src/next.rs:749` 재시도 전 예산 승인 | `admission(…, min_approvals.max(2))` | `admission(…, required)` |
+  | `crates/af-core/src/next.rs:2217` 리뷰 노드의 결정 | `min_approvals.max(2)` | `required` |
+  | `crates/af-core/src/next.rs:2400` `done_step` | `approvals.len() < 2`면 `missing: ["review"]` | `approvals.len() < required` |
+  | `crates/af-cli/src/start.rs:5172` 시작 출력 `reviewers.required`와 `W-REVIEW` 배너(`:5178`의 `pool.len() >= 2`, `:5186-5207`의 "of 2 required") | 2 | 다음 run에 고정될 바닥의 `required`(문구만, 판정 없음) |
+  | `crates/af-cli/src/doctor.rs:758`·`:776` `host.reviewers` | `pool.len() >= 2`, "of 2 required" | 그 프로젝트의 지금 바닥의 `required`(문구만) |
+
+  바뀌지 않는 곳: `crates/af-core/src/graph.rs:1918`의 V10(그래프 값은 그대로 2 이상), `crates/af-cli/src/review.rs:1569`의 예산 승인(띄울 슬롯 수 `slots.len()`을 센다. 바닥은 하한이라 독립 단위가 둘이면 둘 다 띄운다), `crates/af-cli/src/start.rs:2838`의 `reviewers.max(2)`(재작업 프롬프트에 넣을 리뷰 묶음의 자리를 잡는 렌더 하한이다. 승인 수가 아니고, 크게 잡을 뿐이라 리뷰어 하나에서도 막지 않는다).
 - **독립 단위.** 같은 프로바이더의 모델 둘이나 계정 둘은 독립 리뷰어 하나다. 승인 둘로 세지 않는다. 실행 파일의 동일성은 기준 코드의 `distinct()`(경로, (dev, inode), sha256)가 정한다.
 - **바닥은 하한이다.** 바닥이 `single`이어도 독립 단위가 둘이면 둘 다 띄운다. `unavailable`, 인증 실패, 시간 초과, 유출, 장애는 승인이 아니고, 띄우지 못한 슬롯을 다른 리뷰어가 대신하지 않는다. 실행 중의 구독·로그인 상태로 필요한 승인 수가 낮아지지 않는다.
 - **달성한 독립성**은 새 레코드 없이, 리뷰 노드가 `approve`로 끝날 때 `next()`가 채택한 approve 사실에서 계산한다(§19의 `review.independence`).
@@ -942,7 +957,7 @@ af review set [--project <id|경로>] --slot <provider>[:<model>[:<effort>]]… 
 - `project list`의 출력은 JSON 객체 하나다: `{"projects":[{"id","path","kit":{"version","capabilities","differs_from_machine"},"max_live_runs"}]}`.
 - `project set --review-floor`(`afdesk/6`): 사람만 부를 수 있다(§5.3). 범위 안에서 부르면 2(`forbidden_in_leaf`·`forbidden_role`), 사람이 아닌 주체는 거부하고 쓰지 않는다. 전체 제어 원장에 `project.config{id, max_live_runs, review_floor}`를 적는다(§15.2). 한 옵션만 줘도 다른 값은 가장 최근 `project.config`의 값(`max_live_runs`가 없으면 2, `review_floor`가 없었으면 적지 않는다)을 옮겨 적는다. 이미 시작한 run에는 닿지 않는다(genesis 고정).
 - `review show --json`(`afdesk/6`): 읽기 전용이다. lock을 잡지 않고, 모델을 부르지 않고, 원장에 쓰지 않는다. 표준 출력은 JSON 하나: `{"units":[{"provider","pinned","version","launcher","credential":"env"|"seeded_login"|"host_session"|"none"}],"backend","floor","required","declared":{"slots":[…],"max_parallel"},"profile":"<id>"}`. `units`는 `distinct()`를 지난 고정된 프로바이더 실행 파일이다. `credential`은 인증 수단이 **있는지**만 본다(환경 변수가 설정됐는지, 복사할 로그인 파일이 있는지). 내용을 읽거나 내보내지 않는다. 이 출력은 안내이고 승인의 근거는 원장의 `evidence.review`뿐이다.
-- `review set`(`afdesk/6`): 리뷰가 읽는 프로필(첫 스택의 프로필)의 개인 덮어쓰기 `.agent-flow/profiles/<id>.local.yaml`에서 `execution.reviewers`와 `review.max_parallel`만 바꾼다. 나머지 바이트와 주석은 남긴다. 원자적으로 쓴다. `--slot`이 하나도 없음, 실행기가 없는 프로바이더, 같은 프로바이더 두 번, 1보다 작거나 슬롯 수보다 큰 `--max-parallel`, 쓴 값이 해석 결과에 보이지 않음(`<id>@<stack>.local.yaml`이 같은 키를 덮는다)은 2로 거부하고 아무것도 쓰지 않는다. 범위 안에서 부르면 2(`forbidden_in_leaf`·`forbidden_role`, §5.3). 원장과 제어 원장에는 쓰지 않는다. 리뷰어 설정의 범위는 프로젝트다(워크플로별 리뷰어는 없다). `af start`는 리뷰어 플래그를 받지 않는다(§3.4 그대로).
+- `review set`(`afdesk/6`): 다음 `af start`가 고정할 스택(`af stack check`와 같은 선택)마다, 그 스택 프로필의 개인 덮어쓰기 `.agent-flow/profiles/<프로필>.local.yaml`에서 `execution.reviewers`와 `review.max_parallel`만 바꾼다. 여러 스택이 같은 프로필이면 그 파일은 한 번 쓴다. 나머지 바이트와 주석은 남긴다. 기준 코드는 고정한 스택들이 같은 `execution` 절로 해석되지 않으면 run을 만들지 않으므로(`af:crates/af-cli/src/start.rs`의 `run_sections_agree`, `stack_conflict`), 한 스택만 바꾸면 다음 `af start`가 막힌다. 그래서 먼저 모든 파일의 새 바이트를 만들고, 그것으로 스택마다 프로필을 다시 해석해 (1) 쓴 값이 해석 결과에 보이는지(그 스택의 `<프로필>@<스택>.local.yaml`이 같은 키를 덮지 않는지), (2) 모든 스택의 `execution` 절과 `review.max_parallel`이 같은지 본다. 둘 다 맞을 때만 파일마다 원자적 rename으로 쓴다. 파일 사이에서 끊기면 다음 `af start`는 `stack_conflict`로 아무것도 만들지 않고, 같은 `review set`을 다시 부르면 맞춰진다. `--slot`이 하나도 없음, 실행기가 없는 프로바이더, 같은 프로바이더 두 번, 1보다 작거나 슬롯 수보다 큰 `--max-parallel`, (1) 또는 (2)가 틀림은 2로 거부하고 아무것도 쓰지 않는다. 범위 안에서 부르면 2(`forbidden_in_leaf`·`forbidden_role`, §5.3). 원장과 제어 원장에는 쓰지 않는다. 리뷰어 설정의 범위는 프로젝트다(워크플로별 리뷰어는 없다). `af start`는 리뷰어 플래그를 받지 않는다(§3.4 그대로).
 - `gc`: `desired`가 `aborted`나 `done`이고 조정이 수렴한(`cleanup.pending`이 빈) run만. 아니면 2. 지금 코드의 워크트리 정리 경로를 부른다.
 
 ### 16.4 `af status --all` (M1)
@@ -1398,6 +1413,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | 4 | `§19` run 행에 `review{floor, required, max_parallel, independence, slots[]}`를 더하고 안정 필드로 분류했다(H2) | 화면의 "이 run에 쓰인 리뷰어"와 단일 리뷰 표지를 설정이 아니라 원장에서 계산한 값으로 보이기 위함 | agentFlow A-5, Desk D-6 |
 | 5 | 계약을 바꾸지 않는 결정을 적어 둔다: agy 리뷰어는 범위 밖(H5), 독립 단위가 둘이면 Desk의 동시 실행 수 기본값은 2이고 af 기본값은 1(H7), 쓸 수 있는 리뷰어가 0이어도 "그래도 시작"을 허용(H8), 실제 프로바이더로 병렬 리뷰를 돌리는 확인은 사람이 터미널에서 하고 시험과 CI에 넣지 않는다(H9) | 2026-12-05 사람 결정 | Desk D-2, D-4, D-5 |
 | 6 | 리뷰 1회차 반영: `§4.5` 4단계를 같은 프로바이더의 `review-*` 잎 검사로 맞추고, 슬롯 실행기의 `PR_SET_PDEATHSIG(SIGTERM)`가 즉시 종료가 아님을 적고, 채택 직전의 `desired == live` 재확인, 워커 잎 안의 `af continue`는 순차 루프, 고정된 프로필의 근거(`bundle.pinned.profile`, `run_profile`)를 적었다. `§2.1`·`§3.4`의 7단계·`§15.1`에 `run.created.review_floor?`(`single`일 때만 쓴다)를, `§15.2`에 승인 셈의 창(invocation·`sha`·`tree_hash`)을, `§19`에 `independence`가 최근 리뷰 결정 `approve`의 채택 사실에서만 나온다는 것을 적었다. `§14`·`§25.4`에서 `af project set --review-floor`가 그 프로젝트 kit의 `afdesk/6`을 요구하게 했다. `§5.3`·`§16.3`에서 `review set`을 범위 안 거부 대상에 넣고 인자 검사(`--slot` 하나 이상, `--max-parallel` 1 이상 슬롯 수 이하, stack 덮어쓰기에 가려짐, `--project`)를 더했다 | 리뷰 1회차(Opus, Gemini)의 지적: PDEATHSIG를 즉시 종료로 모델링해 I13이 거짓으로 성립했고, 채택 직전 재확인이 검사되지 않았으며, 원장 필드와 kit 요구가 빠져 있었다. 모델 15: 4,547 상태·41,143 전이(`max_parallel` 1: 3,275·28,227), 반례 0, 변이 4/4(I11, I12, I12, I13), 겹침 2 | agentFlow A-2, A-3, A-4, A-5 |
+| 7 | 리뷰 2회차 반영: `§4.4`에 `review-*` 잎 영수증의 `provider`(첫 영수증부터)를 더하고, `§4.5` 4단계가 그것으로만 프로바이더를 가리며 알 수 없으면 같은 프로바이더로 본다고 적었다. `§15.2`에 바닥을 읽는 곳의 전부(`review.rs:756`·`:1546`, `next.rs:749`·`:2217`·`:2400` `done_step`, 시작·`doctor`의 문구)와 바뀌지 않는 곳(V10, `review.rs:1569`, `start.rs:2838`)을 적었다. `§16.3`의 `review set`이 고정할 스택마다의 프로필을 쓰고, 쓰기 전에 덮어쓰기와 스택 사이의 `execution` 일치를 본다고 고쳤다 | 리뷰 2회차(Opus, Gemini)의 지적: 잎 이름의 슬롯 번호와 `argv0`로는 프로바이더를 가릴 수 없고, `done_step`이 빠지면 `single` 바닥의 run이 `done`에서 막히며, 첫 스택만 쓰면 여러 스택 저장소에서 `stack_conflict`가 난다. 모델 15는 I13을 가입 순간에 검사해 변이에서 C·L1·L2의 부산물이 없어졌다. 수치는 6번 행과 같다(I13 변이만 41,329 전이) | agentFlow A-2, A-3, A-4 |
 
 ### 2026-11-28, 설계 결정 (4축 봇 런타임 Phase 1 계약 정합 — Spawner·이벤트 해시·하네스 바인딩 범위·DDL)
 
