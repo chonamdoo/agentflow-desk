@@ -481,10 +481,10 @@ async fn batch2_control_crud_af_compositions_secrets_ssrf_and_qa() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let gid = grant["id"].as_str().expect("gid").to_string();
-    let (st, _) = send_req(port, "GET", &format!("/api/remote-image/{gid}"), None).await;
-    assert_eq!(st, StatusCode::BAD_GATEWAY);
-    let (st, _) = send_req(port, "GET", &format!("/api/remote-image/{gid}"), None).await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, body) = send_req(port, "GET", &format!("/api/remote-image/{gid}"), None).await;
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["error"]["code"], "capability_unavailable");
+    assert_eq!(body["error"]["capability"], "images.remote_fetch");
 
     let (st, _) = send_req(port, "POST", "/api/auth/ws-ticket", Some(&json!({}))).await;
     assert_eq!(st, StatusCode::OK);

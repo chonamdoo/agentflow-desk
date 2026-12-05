@@ -18,6 +18,7 @@ export * from "./automations-api";
 export * from "./automations-sharing";
 export * from "./bots/browser";
 export * from "./browser-api";
+export * from "./capabilities";
 export * from "./checks";
 export * from "./common";
 export * from "./connectors";

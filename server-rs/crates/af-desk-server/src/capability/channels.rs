@@ -1,0 +1,30 @@
+use super::{Capability, Row, Verb, not_built, route};
+
+pub(super) const ROWS: &[Row] = &[
+    Row {
+        capability: Capability::ChannelsDelivery,
+        routes: &[
+            route(Verb::Any, "/api/webhooks"),
+            route(Verb::Any, "/api/webhooks/**"),
+            route(Verb::Any, "/api/channels/inbound"),
+            route(Verb::Any, "/api/channels/inbound/**"),
+            route(Verb::Get, "/api/channels/ingress"),
+            route(Verb::Get, "/api/channels/status"),
+            route(Verb::Any, "/api/channels/connectors/*/send"),
+            route(Verb::Any, "/api/channels/connectors/*/test"),
+            route(Verb::Any, "/api/channels/connectors/*/webhook"),
+        ],
+        state: not_built,
+    },
+    Row {
+        capability: Capability::ConnectorsRuntime,
+        routes: &[
+            route(Verb::Post, "/api/connectors/*/test"),
+            route(Verb::Post, "/api/connectors/*/oauth/**"),
+            route(Verb::Post, "/api/connectors/*/sync"),
+            route(Verb::Post, "/api/connectors/*/send-request"),
+            route(Verb::Post, "/api/connectors/*/send-execute"),
+        ],
+        state: not_built,
+    },
+];

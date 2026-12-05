@@ -1,0 +1,92 @@
+import { describe, expect, it } from "vitest";
+import {
+  Capabilities,
+  CapabilityUnavailableError,
+  capabilityState,
+  defaultSettings,
+  Snapshot,
+} from "../src";
+
+const baseSnapshot = {
+  seq: 0,
+  serverVersion: "0.0.0",
+  generatedAt: "2026-12-05T00:00:00.000Z",
+  settings: defaultSettings(),
+  projects: [],
+  sessions: [],
+  inbox: [],
+  automations: [],
+  runner: {
+    state: "disconnected",
+    runnerId: null,
+    version: null,
+    providers: [],
+    lastError: null,
+    responsive: false,
+  },
+};
+
+describe("capability contract", () => {
+  it("round-trips the snapshot capabilities field", () => {
+    const capabilities = {
+      schema: 1,
+      items: {
+        "github.pr_merge": { state: "unavailable", reason: "not_built" },
+        "bots.computer_control": { state: "available" },
+      },
+    };
+    const parsed = Snapshot.parse(JSON.parse(JSON.stringify({ ...baseSnapshot, capabilities })));
+    expect(parsed.capabilities).toEqual(capabilities);
+    expect(capabilityState(parsed.capabilities, "bots.computer_control")).toEqual({
+      state: "available",
+    });
+    expect(capabilityState(parsed.capabilities, "github.pr_merge")).toEqual({
+      state: "unavailable",
+      reason: "not_built",
+    });
+  });
+
+  it("treats a missing id, a missing field and an unknown schema as unavailable", () => {
+    const closed = { state: "unavailable", reason: "not_built" };
+    const known = Capabilities.parse({ schema: 1, items: {} });
+    expect(capabilityState(known, "voice.speech")).toEqual(closed);
+    expect(capabilityState(undefined, "voice.speech")).toEqual(closed);
+    const future = Capabilities.parse({
+      schema: 2,
+      items: { "voice.speech": { state: "available" } },
+    });
+    expect(capabilityState(future, "voice.speech")).toEqual(closed);
+  });
+
+  it("does not let an unreadable capabilities value break the snapshot", () => {
+    const parsed = Snapshot.parse({ ...baseSnapshot, capabilities: { schema: "x" } });
+    expect(parsed.capabilities).toBeUndefined();
+    const odd = Capabilities.parse({
+      schema: 1,
+      items: { "voice.speech": { state: "sleeping" } },
+    });
+    expect(capabilityState(odd, "voice.speech")).toEqual({
+      state: "unavailable",
+      reason: "not_built",
+    });
+  });
+
+  it("parses the rejection envelope and refuses reasons outside the closed set", () => {
+    const body = {
+      error: {
+        code: "capability_unavailable",
+        message: "This feature is not available in this build.",
+        capability: "github.pr_merge",
+        reason: "not_built",
+      },
+    };
+    expect(CapabilityUnavailableError.parse(JSON.parse(JSON.stringify(body)))).toEqual(body);
+    expect(
+      CapabilityUnavailableError.safeParse({ error: { ...body.error, reason: "later" } }).success,
+    ).toBe(false);
+    expect(
+      CapabilityUnavailableError.safeParse({ error: { code: "not_found", message: "Not found" } })
+        .success,
+    ).toBe(false);
+  });
+});

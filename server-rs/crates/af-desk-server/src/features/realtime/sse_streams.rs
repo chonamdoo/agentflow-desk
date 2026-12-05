@@ -13,6 +13,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
 use super::ws_hub::TerminalProgressGate;
+use crate::capability::ProbeCtx;
 use crate::config::HostMode;
 use crate::http1::{BoxBody, BoxBodyError};
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
@@ -411,6 +412,7 @@ pub async fn handle_ag_ui_stream(bot_id: &str, ctx: &Batch4HttpContext<'_>) -> B
                 skip_csp: ctx.skip_csp,
                 host_mode: HostMode::Normal,
                 raw_query: ctx.raw_query,
+                capability_probe: ProbeCtx::default(),
             };
             return Batch4HttpOutcome::Buffered(db_error_response(err, &b1));
         }

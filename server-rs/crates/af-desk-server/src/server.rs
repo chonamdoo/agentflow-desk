@@ -37,6 +37,7 @@ use crate::body_limit::{
 use crate::boot_hold::{
     StartupPlan, StartupStep, boot_hold_response, is_boot_hold_blocked_start_path,
 };
+use crate::capability::{self, ProbeCtx};
 use crate::computer_use::ComputerUseManager;
 use crate::config::{Config, HostMode};
 use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
@@ -2539,6 +2540,19 @@ async fn handle_http_request(
             }
             return Ok(resp);
         }
+        if !auth_parts.proxy_only
+            && state.db.is_some()
+            && let Some(resp) = capability::gate(
+                &parts.method,
+                &auth_parts.decoded_path,
+                &ProbeCtx::new(Some(&state.computer_use)),
+                csp_host,
+                skip_csp,
+            )
+        {
+            let resp = boxed_response(attach_cookie(resp, auth_parts.set_cookie));
+            return Ok(ws_rejected_response(resp, is_head));
+        }
         let pre_ws_watch = if let Some(attach_sess) = auth_parts.attach_session.as_ref() {
             let revoke_rx = state.ssh_attach.subscribe_revocations();
             if !state.ssh_attach.is_session_active(&attach_sess.session_id) {
@@ -2732,6 +2746,23 @@ async fn dispatch_authenticated(
         )));
     }
 
+    if !proxy_only
+        && state.upstream.is_none()
+        && state.db.is_some()
+        && let Some(resp) = capability::gate(
+            &parts.method,
+            &decoded_path,
+            &ProbeCtx::new(Some(&state.computer_use)),
+            csp_host_ref,
+            skip_csp,
+        )
+    {
+        return Ok(finalize_local_response(
+            attach_cookie(resp, set_cookie),
+            parts.method == Method::HEAD,
+        ));
+    }
+
     let wave0_ctx = Wave0Context {
         version: &state.config.version,
         started_at: state.started_at,
@@ -2906,6 +2937,7 @@ async fn dispatch_authenticated(
             skip_csp,
             host_mode: state.host_state.current_mode(),
             raw_query: parts.uri.query(),
+            capability_probe: ProbeCtx::new(Some(&state.computer_use)),
         };
         if let Some(resp) = try_handle_batch1(&parts.method, &decoded_path, &batch1_ctx).await {
             return Ok(finalize_local_response(
