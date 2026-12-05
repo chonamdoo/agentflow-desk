@@ -956,7 +956,7 @@ fn p0_hard_rules_gpui_vertical_crush_full_auto_allow_always_ledger_write_and_use
         .flex()
         .child(
             div()
-                .min_w(px(80.0))
+                .min_w(px(dim::TITLE_MIN_W))
                 .flex_1()
                 .min_w_0()
                 .child("title"),
@@ -2108,4 +2108,245 @@ val = 10 // 2
         "expected 2 python suppression violations: {bad_v:?}"
     );
     assert!(bad_v.iter().all(|v| v.rule == "ADR-0001-LINT-SUPPRESSION"));
+}
+
+const GPUI_PANE: &str = "experiments/desk-gpui/crates/desk-gpui/src/settings_pane.rs";
+const DIRECT_DESIGN_VALUE: &str = "gpui-direct-design-value";
+
+fn direct_design_values(path: &str, body: &str) -> Vec<Violation> {
+    lint_diff_text(&make_added_file_diff(path, body), false)
+        .into_iter()
+        .filter(|v| v.rule == DIRECT_DESIGN_VALUE)
+        .collect()
+}
+
+#[test]
+fn gpui_direct_design_value_flags_each_pattern_class() {
+    for (pattern, body) in [
+        ("P1", "fn f() -> Div { div().p(px(13.0)) }"),
+        ("P1", "fn f() -> Div { div().p(px(space::S2U * 2.0)) }"),
+        ("P1", "fn f() -> Div { div().text_size(px(11.5)) }"),
+        ("P1", "fn f() -> Div { div().w(rems(0.5)) }"),
+        ("P1", "fn f() -> Div { div().line_height(px(18.0)) }"),
+        ("P1", "fn f() -> Div { div().opacity(0.45) }"),
+        ("P1", "fn f() -> Size<Pixels> { size(px(12.0), px(18.0)) }"),
+        (
+            "P1",
+            "fn f() -> Point<Pixels> { gpui::point(px(4.0), px(6.0)) }",
+        ),
+        ("P1", "fn f(w: Pixels) -> Pixels { px(w.max(12.0)) }"),
+        ("P1", "fn f() -> Div { div().w(px(\n    240.0,\n)) }"),
+        (
+            "P1",
+            "fn f(on: bool) -> Div { div().opacity(if on { 1.0 } else { 0.5 }) }",
+        ),
+        (
+            "P2",
+            "const PAD: f32 = 13.0;\nfn f() -> Div { div().p(px(PAD)) }",
+        ),
+        (
+            "P2",
+            "impl Pane {\n    const GAP: f32 = 7.0;\n    fn f() -> Div { div().gap(px(Self::GAP)) }\n}",
+        ),
+        (
+            "P2",
+            "static WIDTH: f32 = 240.0;\nfn f() -> Div { div().w(px(WIDTH)) }",
+        ),
+        ("P3", "fn f() -> Rgba { rgb(0x112233) }"),
+        ("P3", "fn f() -> Hsla { hsla(0.5, 0.2, 0.3, 1.0) }"),
+        (
+            "P3",
+            "fn f() -> Rgba { Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } }",
+        ),
+        ("P4", "fn f() -> Div { div().p_2() }"),
+        ("P4", "fn f() -> Div { div().px_3p5() }"),
+        ("P4", "fn f() -> Div { div().pt_0p5() }"),
+        ("P4", "fn f() -> Div { div().gap_1() }"),
+        ("P4", "fn f() -> Div { div().gap_x_2() }"),
+        ("P4", "fn f() -> Div { div().w_64() }"),
+        ("P4", "fn f() -> Div { div().w_px() }"),
+        ("P4", "fn f() -> Div { div().size_4() }"),
+        ("P4", "fn f() -> Div { div().min_w_4() }"),
+        ("P4", "fn f() -> Div { div().max_h_96() }"),
+        ("P4", "fn f() -> Div { div().top_1() }"),
+        ("P4", "fn f() -> Div { div().inset_2() }"),
+        ("P4", "fn f() -> Div { div().m_neg_1() }"),
+        ("P4", "fn f() -> Div { div().text_xs() }"),
+        ("P4", "fn f() -> Div { div().text_3xl() }"),
+        ("P4", "fn f() -> Div { div().rounded_md() }"),
+        ("P4", "fn f() -> Div { div().rounded_xs() }"),
+        ("P4", "fn f() -> Div { div().rounded_tl_lg() }"),
+        ("P4", "fn f() -> Div { div().border_2() }"),
+        ("P4", "fn f() -> Div { div().border_t_4() }"),
+    ] {
+        let found = direct_design_values(GPUI_PANE, body);
+        assert!(
+            found.iter().any(|v| v.message.starts_with(pattern)),
+            "expected {pattern} {DIRECT_DESIGN_VALUE} for {body:?}, got {found:?}"
+        );
+    }
+}
+
+#[test]
+fn gpui_direct_design_value_allows_tokens_variables_and_closed_exceptions() {
+    for body in [
+        "fn f() -> Div { div().p(px(0.0)).m(px(0.)).w(px(0)) }",
+        "fn f() -> Div { div().p_0().m_0().gap_0().border_0().min_w_0() }",
+        "fn f() -> Div { div().w_full().h_auto().w_1_2().h_2_3().size_full().ml_auto() }",
+        "fn f() -> Div { div().flex_1().rounded_full().rounded_none() }",
+        "fn f() -> Div { div().border_1().border_b_1().border_t_1().border_x_1().border_y_1() }",
+        "fn f() -> Div { div().p(px(space::S2U)).gap(px(space::S3U)).rounded(px(radius::MD)) }",
+        "fn f() -> Div { div().text_size(px(type_scale::UI)).line_height(relative(1.4)) }",
+        "fn f(w: Pixels, h: f32) -> Div { div().w(w).h(px(h)).opacity(self.alpha) }",
+        "fn f() -> Div { div().text_color(palette.fg).text_ellipsis().text_center() }",
+        "fn f() -> Duration { Duration::from_millis(200) }",
+        "const MAX_ITEMS: usize = 24;\nfn f(v: Vec<u8>) -> usize { v.into_iter().take(MAX_ITEMS).count() }",
+        "fn f() -> &'static str { \"px(13.0) and .p_2()\" }",
+        "fn f(pair: (f32, f32)) -> Pixels { px(pair.1) }",
+        "fn character_index_for_point(&self, at: Point<Pixels>) -> usize { 3 }",
+        "fn size(buf: [u8; 4]) -> usize { buf.len() }",
+        "fn f(palette: &ThemePalette) -> Hsla { rgb(palette.bg).into() }",
+        "pub fn header_bg(self, palette: &ThemePalette) -> Rgba {\n    palette.tint_bg(palette.accent)\n}",
+        "#[cfg(test)]\nmod tests {\n    fn probe() -> Pixels { px(13.0) }\n}",
+    ] {
+        let found = direct_design_values(GPUI_PANE, body);
+        assert!(
+            found.is_empty(),
+            "expected no {DIRECT_DESIGN_VALUE} for {body:?}, got {found:?}"
+        );
+    }
+}
+
+#[test]
+fn gpui_direct_design_value_target_paths_and_dim_module() {
+    let raw = "fn f() -> Div { div().p(px(13.0)).p_2().text_xs() }";
+    for path in [
+        "experiments/desk-gpui/crates/desk-gpui/src/theme.rs",
+        "experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs",
+        "experiments/desk-gpui/crates/desk-gpui/src/ui_components/buttons.rs",
+        "experiments/desk-gpui/crates/desk-gpui/src/gallery/runner.rs",
+        "experiments/desk-gpui/crates/desk-gpui/tests/ui_layout_audit.rs",
+        "experiments/desk-gpui/crates/desk-gpui/src/chat_transport_tests.rs",
+        "experiments/desk-gpui/crates/desk-protocol/src/lib.rs",
+        "server-rs/crates/af-desk-server/src/lib.rs",
+    ] {
+        let found = direct_design_values(path, raw);
+        assert!(
+            found.is_empty(),
+            "expected {path} outside {DIRECT_DESIGN_VALUE}, got {found:?}"
+        );
+    }
+
+    for path in [
+        GPUI_PANE,
+        "experiments/desk-gpui/crates/desk-gpui/src/main.rs",
+        "experiments/desk-gpui/crates/desk-gpui/src/add_bot_modal/mod.rs",
+        "experiments/desk-gpui/crates/desk-gpui/src/features/qa/pane.rs",
+    ] {
+        assert_eq!(
+            direct_design_values(path, raw).len(),
+            3,
+            "expected P1 and two P4 findings for {path}"
+        );
+    }
+
+    let tokens = "experiments/desk-gpui/crates/desk-gpui/src/design_tokens.rs";
+    let dim_only = "pub mod dim {\n    pub const UNSENT_PANEL_MAX_H: f32 = 180.0;\n    pub fn panel_max() -> Pixels { px(180.0) }\n}\npub mod surface {\n    pub const COMPOSER: Inset = Inset { x: space::S3_5U, top: space::S3U, bottom: space::S3U };\n}";
+    let found = direct_design_values(tokens, dim_only);
+    assert!(
+        found.is_empty(),
+        "dim module must allow literals: {found:?}"
+    );
+
+    let outside_dim =
+        "pub mod dim {\n    pub const ROW_H: f32 = 28.0;\n}\npub fn row() -> Pixels { px(28.0) }";
+    let found = direct_design_values(tokens, outside_dim);
+    assert_eq!(
+        found.len(),
+        1,
+        "literal outside dim must be flagged: {found:?}"
+    );
+    assert_eq!(found[0].line, 4);
+}
+
+fn gpui_pane_diff(added_body: &str) -> String {
+    format!(
+        "diff --git a/{GPUI_PANE} b/{GPUI_PANE}\n--- a/{GPUI_PANE}\n+++ b/{GPUI_PANE}\n@@ -1,3 +1,6 @@\n fn legacy() -> Div {{\n     div().p(px(12.0)).gap_1()\n }}\n+fn fresh() -> Div {{\n+    {added_body}\n+}}\n"
+    )
+}
+
+fn gpui_pane_file(added_body: &str) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    files.insert(
+        GPUI_PANE.to_string(),
+        format!(
+            "fn legacy() -> Div {{\n    div().p(px(12.0)).gap_1()\n}}\nfn fresh() -> Div {{\n    {added_body}\n}}\n"
+        ),
+    );
+    files
+}
+
+#[test]
+fn gpui_direct_design_value_checks_added_lines_only() {
+    let clean = "div().p(px(space::S2U))";
+    let found: Vec<Violation> =
+        lint_diff_text_with_files(&gpui_pane_diff(clean), &gpui_pane_file(clean), false)
+            .into_iter()
+            .filter(|v| v.rule == DIRECT_DESIGN_VALUE)
+            .collect();
+    assert!(
+        found.is_empty(),
+        "untouched legacy lines must not fail: {found:?}"
+    );
+
+    let raw = "div().p(px(13.0))";
+    let found: Vec<Violation> =
+        lint_diff_text_with_files(&gpui_pane_diff(raw), &gpui_pane_file(raw), false)
+            .into_iter()
+            .filter(|v| v.rule == DIRECT_DESIGN_VALUE)
+            .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "only the added raw value must fail: {found:?}"
+    );
+    assert_eq!(found[0].line, 5);
+}
+
+#[test]
+fn real_git_repo_staged_gpui_panel_with_new_px_literal_fails() {
+    let repo = TempDir::new("gpui-design-value");
+    run_git_cmd(repo.path(), &["init", "-b", "main"]);
+    let pane = "experiments/desk-gpui/crates/desk-gpui/src/reports_pane.rs";
+    let legacy = "pub fn header() -> Div {\n    div().p(px(12.0)).gap_1()\n}\n";
+    repo.write(pane, legacy);
+    run_git_cmd(repo.path(), &["add", "."]);
+    run_git_cmd(repo.path(), &["commit", "-m", "init"]);
+    let root_str = repo.path().to_str().expect("utf8 path");
+
+    repo.write(
+        pane,
+        &format!("{legacy}pub fn body() -> Div {{\n    div().p(px(space::S3U))\n}}\n"),
+    );
+    run_git_cmd(repo.path(), &["add", pane]);
+    let staged_ok = run_cli(&["--staged", "--repo-root", root_str], &[]);
+    assert_eq!(
+        staged_ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&staged_ok.stderr)
+    );
+
+    repo.write(
+        pane,
+        &format!("{legacy}pub fn body() -> Div {{\n    div().p(px(13.0))\n}}\n"),
+    );
+    run_git_cmd(repo.path(), &["add", pane]);
+    let staged_fail = run_cli(&["--staged", "--repo-root", root_str], &[]);
+    assert_eq!(staged_fail.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&staged_fail.stderr);
+    assert!(
+        stderr.contains(&format!("[{DIRECT_DESIGN_VALUE}] {pane}:5: P1")),
+        "{stderr}"
+    );
 }
