@@ -2938,3 +2938,109 @@ fn real_git_repo_staged_gpui_panel_with_new_px_literal_fails() {
         "{stderr}"
     );
 }
+
+#[test]
+fn gpui_direct_design_value_syn_known_gaps_closure_and_generics() {
+    for allowed in [
+        "fn f() -> f32 { let g = |Rgba { r, .. },| r; 0.0 }",
+        "fn f(apply: impl Fn()) -> f32 { apply(|Rgba { r, .. },| r) }",
+        "fn f() -> f32 { let g = |c: &dyn Iterator<Item = u8>, Rgba { r, .. }: Rgba| r; 0.0 }",
+        "fn f() -> f32 { let g = |Rgba { r, .. }: Rgba, c: &dyn Iterator<Item = u8>| r; 0.0 }",
+        "const PAD: Foo<Item = Bar<13>> = theme::PAD;\nfn f() -> Pixels { px(PAD) }",
+    ] {
+        let found = direct_design_values(GPUI_PANE, allowed);
+        assert!(
+            found.is_empty(),
+            "expected no {DIRECT_DESIGN_VALUE} for {allowed:?}, got {found:?}"
+        );
+    }
+
+    for (pattern, body) in [
+        (
+            "P3",
+            "fn f(y: u8) { foo(|x,| Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }, |z| z) }",
+        ),
+        (
+            "P3",
+            "fn f(palette: &ThemePalette) -> Rgba { let _ = |x,| Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }; palette.bg }",
+        ),
+        (
+            "P2",
+            "const PAD: Foo<Item = Bar> = 13.0;\nfn f() -> Pixels { px(PAD) }",
+        ),
+    ] {
+        let found = direct_design_values(GPUI_PANE, body);
+        assert!(
+            found.iter().any(|v| v.message.starts_with(pattern)),
+            "expected {pattern} {DIRECT_DESIGN_VALUE} for {body:?}, got {found:?}"
+        );
+    }
+}
+
+#[test]
+fn gpui_direct_design_value_syn_known_gaps_bitor_and_field_or_pattern() {
+    for allowed in [
+        "fn f(t: Theme) -> f32 { let Theme { accent: Rgba { r, .. } | Rgba { g: r, .. } } = t; r }",
+        "fn f(t: Theme) -> f32 { match t { Theme { accent: Rgba { r, .. } | Rgba { g: r, .. } } => r } }",
+        "fn f(t: Theme) -> bool { matches!(t, Theme { accent: Rgba { r, .. } | Rgba { g: r, .. } }) }",
+    ] {
+        let found = direct_design_values(GPUI_PANE, allowed);
+        assert!(
+            found.is_empty(),
+            "expected no {DIRECT_DESIGN_VALUE} for {allowed:?}, got {found:?}"
+        );
+    }
+
+    for body in [
+        "fn f(other: Rgba) -> Rgba { (Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } | other) }",
+        "fn f(other: Rgba) -> [Rgba; 1] { [Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } | other] }",
+        "fn f(other: Rgba) -> Rgba { (other | Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) }",
+    ] {
+        let found = direct_design_values(GPUI_PANE, body);
+        assert!(
+            found.iter().any(|v| v.message.starts_with("P3")),
+            "expected P3 {DIRECT_DESIGN_VALUE} for {body:?}, got {found:?}"
+        );
+    }
+}
+
+#[test]
+fn gpui_direct_design_value_syn_macros_and_fallbacks() {
+    for allowed in [
+        "fn f(c: Rgba) -> bool { matches!(c, Rgba { r, .. } | Rgba { g: r, .. }) }",
+        "fn f(t: Theme) { let _ = serde_json::json!({ \"k\": 1 }); let Theme { accent: Rgba { r, .. } | Rgba { g: r, .. } } = t; let _ = r; }",
+    ] {
+        let found = direct_design_values(GPUI_PANE, allowed);
+        assert!(
+            found.is_empty(),
+            "expected no {DIRECT_DESIGN_VALUE} for {allowed:?}, got {found:?}"
+        );
+    }
+
+    let vec_repeat = direct_design_values(GPUI_PANE, "fn f() -> Vec<Pixels> { vec![px(13.0); 4] }");
+    assert_eq!(vec_repeat.len(), 1, "{vec_repeat:?}");
+    assert!(vec_repeat[0].message.contains("`13.0`"));
+
+    for (pattern, body) in [
+        (
+            "P3",
+            "fn f(c: Rgba) -> bool { matches!(c, Rgba { a, .. } if a > 0.5 && c == Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) }",
+        ),
+        (
+            "P3",
+            "fn f() { let _ = serde_json::json!({ \"color\": Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } }); }",
+        ),
+        ("P1", "fn f() -> Pixels { px(custom_dsl!(@raw => 13.0)) }"),
+        ("P1", "fn wip( { div().p(px(13.0)) }"),
+        (
+            "P3",
+            "fn wip( { let _ = Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }; }",
+        ),
+    ] {
+        let found = direct_design_values(GPUI_PANE, body);
+        assert!(
+            found.iter().any(|v| v.message.starts_with(pattern)),
+            "expected {pattern} {DIRECT_DESIGN_VALUE} for {body:?}, got {found:?}"
+        );
+    }
+}
