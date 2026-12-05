@@ -15,8 +15,8 @@ use std::time::Instant;
 use gpui::observe::ObservedNode;
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, ClickEvent, Context, IntoElement,
-    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div,
-    point, px, size,
+    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
+    px, size,
 };
 use serde_json::{Value, json};
 
@@ -113,8 +113,11 @@ struct Compare {
 impl Compare {
     fn rects(&mut self, label: &str, probe: &[Bounds<Pixels>], tree: &[&ObservedNode]) {
         if probe.len() != tree.len() {
-            self.failures
-                .push(format!("{label}: probe has {} rects, tree has {}", probe.len(), tree.len()));
+            self.failures.push(format!(
+                "{label}: probe has {} rects, tree has {}",
+                probe.len(),
+                tree.len()
+            ));
             return;
         }
         for (i, (p, t)) in probe.iter().zip(tree).enumerate() {
@@ -123,8 +126,11 @@ impl Compare {
                 self.coords += 1;
                 self.max_diff = self.max_diff.max(d);
                 if d > 0.01 {
-                    self.failures
-                        .push(format!("{label}#{i}: probe {:?} tree {:?}", rect(p), rect(&t.bounds)));
+                    self.failures.push(format!(
+                        "{label}#{i}: probe {:?} tree {:?}",
+                        rect(p),
+                        rect(&t.bounds)
+                    ));
                 }
             }
         }
@@ -194,12 +200,23 @@ fn run(window: &mut Window, cx: &mut App) -> Result<Value, String> {
             let key = format!("project.header/chat@{win_w:.0}x{win_h:.0}/{mode:?}").to_lowercase();
             let measured = probe.borrow();
             let bar_ix = children(&nodes, 0);
-            let groups = bar_ix.first().map(|&b| children(&nodes, b)).unwrap_or_default();
+            let groups = bar_ix
+                .first()
+                .map(|&b| children(&nodes, b))
+                .unwrap_or_default();
             let pick = |ix: &[usize]| ix.iter().map(|&i| &nodes[i]).collect::<Vec<_>>();
             cmp.rects(&format!("{key} groups"), &measured.groups, &pick(&groups));
             if let [left, right] = groups.as_slice() {
-                cmp.rects(&format!("{key} left_tabs"), &measured.left_tabs, &pick(&children(&nodes, *left)));
-                cmp.rects(&format!("{key} right_items"), &measured.right_items, &pick(&children(&nodes, *right)));
+                cmp.rects(
+                    &format!("{key} left_tabs"),
+                    &measured.left_tabs,
+                    &pick(&children(&nodes, *left)),
+                );
+                cmp.rects(
+                    &format!("{key} right_items"),
+                    &measured.right_items,
+                    &pick(&children(&nodes, *right)),
+                );
             }
             let delete = nodes
                 .iter()
@@ -255,25 +272,23 @@ impl Render for SpikeRoot {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let out = self.out.clone();
         canvas(
-            move |_, window, cx| {
-                match catch_unwind(AssertUnwindSafe(|| run(window, cx))) {
-                    Ok(Ok(value)) => {
-                        let text = serde_json::to_string_pretty(&value).unwrap_or_default();
-                        if let Err(err) = std::fs::write(&out, text + "\n") {
-                            eprintln!("FAIL: write {out}: {err}");
-                            std::process::exit(1);
-                        }
-                        println!("wrote {out}");
-                        std::process::exit(0);
-                    }
-                    Ok(Err(err)) => {
-                        eprintln!("FAIL: {err}");
+            move |_, window, cx| match catch_unwind(AssertUnwindSafe(|| run(window, cx))) {
+                Ok(Ok(value)) => {
+                    let text = serde_json::to_string_pretty(&value).unwrap_or_default();
+                    if let Err(err) = std::fs::write(&out, text + "\n") {
+                        eprintln!("FAIL: write {out}: {err}");
                         std::process::exit(1);
                     }
-                    Err(_) => {
-                        eprintln!("FAIL: panic during spike");
-                        std::process::exit(1);
-                    }
+                    println!("wrote {out}");
+                    std::process::exit(0);
+                }
+                Ok(Err(err)) => {
+                    eprintln!("FAIL: {err}");
+                    std::process::exit(1);
+                }
+                Err(_) => {
+                    eprintln!("FAIL: panic during spike");
+                    std::process::exit(1);
                 }
             },
             |_, _, _, _| {},
@@ -315,7 +330,11 @@ fn header_variant(job: PixelJob) -> gpui::Div {
     let noop = || -> ProjectHeaderClickHandler {
         Box::new(|_: &ClickEvent, _: &mut Window, _: &mut App| {})
     };
-    let tabs = [ProjectHeaderTab::Chat, ProjectHeaderTab::TasksPr, ProjectHeaderTab::Qa];
+    let tabs = [
+        ProjectHeaderTab::Chat,
+        ProjectHeaderTab::TasksPr,
+        ProjectHeaderTab::Qa,
+    ];
     let branches = [
         Some("main"),
         Some("feature/very-long-branch-name-for-clip-verification"),
@@ -376,7 +395,11 @@ impl Render for PixelRoot {
         div()
             .size_full()
             .bg(gpui::rgb(palette.surface_card))
-            .child(div().w(px(job.win_w - SIDEBAR_WIDTH_PX)).child(header_variant(job)))
+            .child(
+                div()
+                    .w(px(job.win_w - SIDEBAR_WIDTH_PX))
+                    .child(header_variant(job)),
+            )
             .child(
                 canvas(
                     |_, _, _| {},
@@ -404,7 +427,10 @@ fn capture(job: PixelJob, state: Rc<RefCell<PixelState>>, window: &mut Window, c
         std::process::exit(1);
     };
     let bg = bytes.get(0..4).map(|p| p.to_vec()).unwrap_or_default();
-    let painted = bytes.chunks_exact(4).filter(|p| *p != bg.as_slice()).count();
+    let painted = bytes
+        .chunks_exact(4)
+        .filter(|p| *p != bg.as_slice())
+        .count();
     {
         let mut st = state.borrow_mut();
         if st.next == 1 || std::env::var_os("GALLERY_SPIKE_PNG_ALL").is_some() {
@@ -473,7 +499,10 @@ fn open_next(state: Rc<RefCell<PixelState>>, cx: &mut App) {
         (job, st.origin)
     };
     let (job, origin) = job;
-    let bounds = Bounds::new(point(px(origin.0), px(origin.1)), size(px(job.win_w), px(job.win_h)));
+    let bounds = Bounds::new(
+        point(px(origin.0), px(origin.1)),
+        size(px(job.win_w), px(job.win_h)),
+    );
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -499,7 +528,9 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let first = args.next();
     if first.as_deref() == Some("--pixels") {
-        let out_dir = args.next().unwrap_or_else(|| "gallery-spike-pixels".to_string());
+        let out_dir = args
+            .next()
+            .unwrap_or_else(|| "gallery-spike-pixels".to_string());
         if let Err(err) = std::fs::create_dir_all(&out_dir) {
             eprintln!("FAIL: mkdir {out_dir}: {err}");
             std::process::exit(1);
