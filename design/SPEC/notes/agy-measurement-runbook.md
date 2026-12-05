@@ -801,6 +801,13 @@ function redact(value, key = "") {
   if (typeof value === "string" && value.length > 4000) return value.slice(0, 4000) + "…[truncated]";
   return value;
 }
+function maskLine(line) {
+  return line
+    .replace(/https?:\/\/\S+/g, "[url]")
+    .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "[email]")
+    .replace(/\b[0-9a-fA-F]{32,}\b/g, "[hex]")
+    .replace(/[A-Za-z0-9+/_-]{32,}={0,2}/g, "[token]");
+}
 writeFileSync(opt.log, "");
 const log = (dir, message) => appendFileSync(opt.log, JSON.stringify({ t: Date.now(), dir, message: redact(message) }) + "\n");
 
@@ -979,7 +986,7 @@ if (groupMembers().length > 0) { stop.sigkill_sent = true; signalGroup("SIGKILL"
 summary.stop = stop;
 for (let i = 0; i < 20 && !exited; i += 1) await sleep(100);
 summary.survivors = groupMembers();
-summary.stderr_tail = stderrText.split("\n").filter(Boolean).slice(-5).map((line) => redact(line.slice(0, 200)));
+summary.stderr_tail = stderrText.split("\n").filter(Boolean).slice(-5).map((line) => maskLine(line).slice(0, 200));
 log("summary", summary);
 console.log(JSON.stringify(redact(summary), null, 2));
 process.exit(summary.errors.length > 0 ? 1 : 0);
