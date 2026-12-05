@@ -1,5 +1,5 @@
-use crate::features::realtime::ws_hub::broadcast;
+use crate::features::read_api::projects::list_projects;
 
 pub fn publish() {
-    broadcast();
+    list_projects();
 }
