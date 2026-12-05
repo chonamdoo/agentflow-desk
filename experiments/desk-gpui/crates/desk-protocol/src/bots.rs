@@ -16,7 +16,9 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-pub(crate) fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn deserialize_double_option<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -201,11 +203,9 @@ impl BotSubagentSpec {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
         };
-        let effort = clean(&self.effort).and_then(|raw| {
-            match raw.to_ascii_lowercase().as_str() {
-                "low" | "medium" | "high" | "xhigh" => Some(raw.to_ascii_lowercase()),
-                _ => None,
-            }
+        let effort = clean(&self.effort).and_then(|raw| match raw.to_ascii_lowercase().as_str() {
+            "low" | "medium" | "high" | "xhigh" => Some(raw.to_ascii_lowercase()),
+            _ => None,
         });
         Some(Self {
             harness,
@@ -1034,9 +1034,15 @@ struct BotMessagesPageWire {
     has_more: Option<bool>,
     #[serde(default)]
     has_more_before: Option<bool>,
-    #[serde(default, deserialize_with = "crate::rooms::deserialize_opt_cursor_string")]
+    #[serde(
+        default,
+        deserialize_with = "crate::rooms::deserialize_opt_cursor_string"
+    )]
     next_before_seq: Option<String>,
-    #[serde(default, deserialize_with = "crate::rooms::deserialize_opt_cursor_string")]
+    #[serde(
+        default,
+        deserialize_with = "crate::rooms::deserialize_opt_cursor_string"
+    )]
     oldest_seq: Option<String>,
 }
 
@@ -1185,7 +1191,8 @@ pub fn merge_bot_chat_messages_preserving_revision(
         }
     }
 
-    let mut combined = Vec::with_capacity(prepended_prefix.len() + merged.len() + trailing_suffix.len());
+    let mut combined =
+        Vec::with_capacity(prepended_prefix.len() + merged.len() + trailing_suffix.len());
     combined.extend(prepended_prefix);
     combined.extend(merged);
     combined.extend(trailing_suffix);
@@ -1593,7 +1600,10 @@ impl DeskClient {
         Ok(detail)
     }
 
-    pub async fn list_bot_routines(&self, bot_id: &str) -> Result<Vec<BotRoutineSummary>, DeskError> {
+    pub async fn list_bot_routines(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<BotRoutineSummary>, DeskError> {
         #[derive(Deserialize)]
         struct Envelope {
             #[serde(default)]
@@ -1945,9 +1955,9 @@ impl DeskClient {
             ));
         }
         let encoded = percent_encode_path_segment(trimmed);
-        let url = self
-            .config()
-            .http_url(&format!("api/bots/packs/install-approvals/{encoded}/approve"))?;
+        let url = self.config().http_url(&format!(
+            "api/bots/packs/install-approvals/{encoded}/approve"
+        ))?;
         let empty = serde_json::Map::new();
         self.bots_send_json(Method::POST, url, Some(&empty)).await
     }
@@ -2018,7 +2028,9 @@ impl DeskClient {
             if let Ok(parsed) = serde_json::from_str::<BotImportPreviewResponse>(&text) {
                 return Ok(parsed);
             }
-            return Err(DeskError::Transport(format!("import preview rejected (400): {text}")));
+            return Err(DeskError::Transport(format!(
+                "import preview rejected (400): {text}"
+            )));
         }
         decode_json_response(response).await
     }
@@ -2093,7 +2105,8 @@ impl DeskClient {
             ));
         }
         let url = self.bot_scoped_url(bot_id, Some("routines"))?;
-        let envelope: BotRoutineEnvelope = self.bots_send_json(Method::POST, url, Some(req)).await?;
+        let envelope: BotRoutineEnvelope =
+            self.bots_send_json(Method::POST, url, Some(req)).await?;
         envelope
             .routine
             .ok_or_else(|| DeskError::Protocol("routine record missing from response".to_string()))
@@ -2123,7 +2136,11 @@ impl DeskClient {
     }
 
     /// Calls `DELETE /api/bots/:botId/routines/:routineId` to delete a bot routine.
-    pub async fn delete_bot_routine(&self, bot_id: &str, routine_id: &str) -> Result<bool, DeskError> {
+    pub async fn delete_bot_routine(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<bool, DeskError> {
         let trimmed_routine = routine_id.trim();
         if trimmed_routine.is_empty() || trimmed_routine == "." || trimmed_routine == ".." {
             return Err(DeskError::InvalidConfig(
@@ -2892,8 +2909,11 @@ mod tests {
         assert!(safe.validate_forced_t1().is_ok());
 
         let mut elevated = safe.clone();
-        elevated.forced.as_mut().expect("forced").enabled_capabilities =
-            vec!["shell.exec".to_string()];
+        elevated
+            .forced
+            .as_mut()
+            .expect("forced")
+            .enabled_capabilities = vec!["shell.exec".to_string()];
         assert!(elevated.validate_forced_t1().is_err());
 
         let mut blocked = safe;
@@ -2973,7 +2993,10 @@ mod tests {
         assert_eq!(serialized_cfg["subAgents"][0]["model"], "gpt-5.4");
         assert_eq!(serialized_cfg["subAgents"][0]["effort"], "high");
         assert_eq!(serialized_cfg["subAgents"][0]["accountId"], "acct-codex-1");
-        assert_eq!(serialized_cfg["subAgents"][0]["role"], "코드 구현 및 테스트");
+        assert_eq!(
+            serialized_cfg["subAgents"][0]["role"],
+            "코드 구현 및 테스트"
+        );
         assert!(serialized_cfg["subAgents"][1].get("model").is_none());
         assert_eq!(
             serde_json::from_value::<BotSubagentConfig>(serialized_cfg).unwrap(),
@@ -3200,17 +3223,35 @@ mod tests {
 
         assert_eq!(page.conversation_id.as_deref(), Some("conv-active"));
         assert_eq!(page.messages[0].phase, BotMessagePhase::Pending);
-        assert!(!is_final_phase(page.messages[0].phase, page.messages[0].is_final));
+        assert!(!is_final_phase(
+            page.messages[0].phase,
+            page.messages[0].is_final
+        ));
         assert_eq!(page.messages[1].phase, BotMessagePhase::Pass1);
-        assert!(!is_final_phase(page.messages[1].phase, page.messages[1].is_final));
+        assert!(!is_final_phase(
+            page.messages[1].phase,
+            page.messages[1].is_final
+        ));
         assert_eq!(page.messages[2].phase, BotMessagePhase::Done);
-        assert!(is_final_phase(page.messages[2].phase, page.messages[2].is_final));
+        assert!(is_final_phase(
+            page.messages[2].phase,
+            page.messages[2].is_final
+        ));
         assert_eq!(page.messages[3].phase, BotMessagePhase::Failed);
-        assert!(is_final_phase(page.messages[3].phase, page.messages[3].is_final));
+        assert!(is_final_phase(
+            page.messages[3].phase,
+            page.messages[3].is_final
+        ));
         assert_eq!(page.messages[4].phase, BotMessagePhase::Unknown);
-        assert!(!is_final_phase(page.messages[4].phase, page.messages[4].is_final));
+        assert!(!is_final_phase(
+            page.messages[4].phase,
+            page.messages[4].is_final
+        ));
         assert_eq!(page.messages[5].phase, BotMessagePhase::Unknown);
-        assert!(!is_final_phase(page.messages[5].phase, page.messages[5].is_final));
+        assert!(!is_final_phase(
+            page.messages[5].phase,
+            page.messages[5].is_final
+        ));
 
         let long_rev1 = BotChatMessage {
             message_id: "m-pick".to_string(),
@@ -3267,7 +3308,10 @@ mod tests {
             attachments: Vec::new(),
         };
         let v = serde_json::to_value(&with_conv).expect("serialize with conv");
-        assert_eq!(v.get("conversationId").and_then(Value::as_str), Some("conv-42"));
+        assert_eq!(
+            v.get("conversationId").and_then(Value::as_str),
+            Some("conv-42")
+        );
 
         let without_conv = BotChatSendRequest {
             conversation_id: None,

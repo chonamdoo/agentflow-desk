@@ -1210,9 +1210,10 @@ async fn bot_templates_import_preview_and_2step_commit_round_trip() {
                         }),
                     )
                 }
-                ("POST", "/api/bots/packs/install-approvals/appr-install-1/approve") => {
-                    (200, json!({ "approved": true, "approvalId": "appr-install-1" }))
-                }
+                ("POST", "/api/bots/packs/install-approvals/appr-install-1/approve") => (
+                    200,
+                    json!({ "approved": true, "approvalId": "appr-install-1" }),
+                ),
                 ("POST", "/api/bots/packs/commit") => {
                     assert_eq!(parsed_body["approvalId"], "appr-install-1");
                     assert_eq!(parsed_body["intentId"], "intent-yaml-1");
@@ -1329,7 +1330,10 @@ async fn delete_bot_sends_percent_encoded_delete_and_maps_errors() {
                     auth = Some(v.trim().to_string());
                 }
             }
-            assert_eq!(auth.as_deref(), Some(format!("Bearer {TEST_TOKEN}").as_str()));
+            assert_eq!(
+                auth.as_deref(),
+                Some(format!("Bearer {TEST_TOKEN}").as_str())
+            );
             let (status, payload) = match (method.as_str(), path.as_str()) {
                 ("DELETE", "/api/bots/bot%20alpha%2F1") => (
                     200,
@@ -1425,41 +1429,40 @@ async fn transcript_paging_and_tool_output_blob_round_trip() {
                         "totalCount": 120
                     }),
                 ),
-                (
-                    "GET",
-                    "/api/bots/bot-9/messages?limit=40&beforeSeq=50&conversationId=conv-7",
-                ) => (
-                    200,
-                    json!({
-                        "ok": true,
-                        "botId": "bot-9",
-                        "conversationId": "conv-7",
-                        "messages": [
-                            {
-                                "messageId": "bm-49",
-                                "role": "assistant",
-                                "content": "이전 1:1 답변",
-                                "pageSeq": 49,
-                                "contentRevision": 4,
-                                "toolOutputBlobId": "blob-abc",
-                                "truncated": true
-                            }
-                        ],
-                        "items": [
-                            {
-                                "messageId": "bm-49",
-                                "role": "assistant",
-                                "content": "이전 1:1 답변",
-                                "pageSeq": "49",
-                                "contentRevision": 4,
-                                "toolOutputBlobId": "blob-abc",
-                                "truncated": true
-                            }
-                        ],
-                        "hasMore": true,
-                        "nextBeforeSeq": 49
-                    }),
-                ),
+                ("GET", "/api/bots/bot-9/messages?limit=40&beforeSeq=50&conversationId=conv-7") => {
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "botId": "bot-9",
+                            "conversationId": "conv-7",
+                            "messages": [
+                                {
+                                    "messageId": "bm-49",
+                                    "role": "assistant",
+                                    "content": "이전 1:1 답변",
+                                    "pageSeq": 49,
+                                    "contentRevision": 4,
+                                    "toolOutputBlobId": "blob-abc",
+                                    "truncated": true
+                                }
+                            ],
+                            "items": [
+                                {
+                                    "messageId": "bm-49",
+                                    "role": "assistant",
+                                    "content": "이전 1:1 답변",
+                                    "pageSeq": "49",
+                                    "contentRevision": 4,
+                                    "toolOutputBlobId": "blob-abc",
+                                    "truncated": true
+                                }
+                            ],
+                            "hasMore": true,
+                            "nextBeforeSeq": 49
+                        }),
+                    )
+                }
                 ("GET", "/api/bots/tool-output/blob-abc") => (
                     200,
                     json!({

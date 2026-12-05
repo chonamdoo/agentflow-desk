@@ -4001,7 +4001,9 @@ impl BackendController {
                         prompt.clone()
                     };
                     match client.create_bot_run(&bot_id, &fallback_prompt, None).await {
-                        Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
+                        Ok(_) => {
+                            fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
+                        }
                         Err(err) => Err(err.to_string()),
                     }
                 }
