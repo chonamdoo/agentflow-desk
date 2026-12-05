@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use af_skill_bundle::lock::{
     SkillLock, SkillRelease, SkillReleaseBody, SkillReleaseFile, SkillReleaseProvenance,
     SkillReleaseSource, SkillReleaseTree, parse_skill_lock_str, read_skill_lock_file,
-    verify_lock_against_repo, verify_release_files,
+    verify_base_lock_immutability, verify_lock_against_repo, verify_release_files,
 };
 use af_skill_bundle::materialize::{ClientTarget, materialize_release, verify_materialized};
 use af_skill_bundle::qa_summary::{
@@ -129,6 +129,33 @@ fn b1_and_b2_canonical_edit_and_base_lock_rewrite_fail_verify() {
     assert_eq!(err_b2.code(), "release_rewritten");
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn base_lock_revocation_is_one_way() {
+    let mut base =
+        read_skill_lock_file(&repo_root().join("skills/skills.lock.json")).expect("lock");
+    base.skills[0].releases[0].revoked = true;
+
+    let mut unrevoked = base.clone();
+    unrevoked.skills[0].releases[0].revoked = false;
+    let err = verify_base_lock_immutability(&unrevoked, &base).unwrap_err();
+    assert_eq!(err.code(), "release_unrevoked");
+
+    let mut newly_revoked = base.clone();
+    newly_revoked.skills[0].releases[0].revoked = false;
+    let mut revoked_later = newly_revoked.clone();
+    revoked_later.skills[0].releases[0].revoked = true;
+    verify_base_lock_immutability(&revoked_later, &newly_revoked)
+        .expect("false to true stays allowed");
+    verify_base_lock_immutability(&base, &base).expect("revoked kept revoked");
+
+    let mut val: Value = serde_json::to_value(&base).expect("json");
+    val["skills"][0]["releases"][0]
+        .as_object_mut()
+        .expect("release obj")
+        .remove("revoked");
+    assert!(parse_skill_lock_str(&val.to_string()).is_err());
 }
 
 #[cfg(unix)]

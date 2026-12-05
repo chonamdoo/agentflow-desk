@@ -472,6 +472,15 @@ pub fn verify_base_lock_immutability(
                     ),
                 ));
             }
+            if base_rel.revoked && !cur_rel.revoked {
+                return Err(SkillBundleError::rejected(
+                    "release_unrevoked",
+                    format!(
+                        "Revoked release {}@{} cannot be unrevoked",
+                        entry.id, base_rel.version
+                    ),
+                ));
+            }
         }
     }
     Ok(())
