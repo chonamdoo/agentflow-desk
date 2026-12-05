@@ -144,7 +144,7 @@ pub struct LayoutNode {
 | # | 이름 | 실패 조건 | 예외 | 출처 |
 |---|---|---|---|---|
 | L01 | `window-overflow` | 보이는 노드가 창 밖으로 나간다. 모달은 창 가장자리에서 24px 안쪽 상자를 벗어난다 | 스크롤 컨테이너의 내용 | `tests/ui_layout_audit.rs:124,267-306` |
-| L02 | `text-crush` | `Text` 노드(2자 이상)가 `width < 28px && height > 44px` | 없음 | `ADR-0001:72`, `skills/desk/control-desk/1.0.1/SKILL.md:40` |
+| L02 | `text-crush` | `Text` 노드(2자 이상)가 `width < 28px && height > 44px` | 없음 | `ADR-0001:72`, `skills/desk/control-desk/1.0.3/SKILL.md:40` |
 | L03 | `text-clipped` | `Text`의 bounds가 조상 클립의 교집합을 0.5px 넘게 벗어난다 | 그 축의 스크롤 컨테이너 안, 말줄임이 켜진 글자 | `regression-scenarios.md` UI-3("프로젝트 제" 잘림) |
 | L04 | `sibling-overlap` | 같은 부모의 `InFlow` 형제 둘이 가로·세로 모두 0.5px 넘게 겹친다 | `Absolute`, `Overlay` | 사용자 보고(겹침) |
 | L05 | `child-overflow` | `InFlow` 자식이 스크롤이 아닌 부모의 bounds를 0.5px 넘게 벗어난다 | 없음 | `ADR-0001:65`(배경이 마지막 카드보다 짧음) |
@@ -245,7 +245,7 @@ pub mod dim {
 
 규칙은 `af-adr-lint`에 더한다. 이미 GPUI 디자인 시스템 대상 판정과 색 리터럴 규칙이 거기 있고(`rules.rs:1264-1275,2045-2056`), 커밋 전 `tools/lint-diff.sh`와 CI 2단계(`tools/check-adr-ci.sh:52-57`)가 그 바이너리를 부른다.
 
-- 규칙 id `gpui-direct-design-value` `[제안]`. 대상: `experiments/desk-gpui/crates/desk-gpui/src/**`에서 `theme.rs`, `design_tokens.rs`의 `dim` 모듈, `src/gallery/**`, 시험 코드를 뺀 전부. 지금 색 규칙이 빼 주는 `ui_components.rs`와 `ui_components/`는 T3부터 대상에 넣는다.
+- 규칙 id `gpui-direct-design-value`(#224 `f3ddb7826`에서 구현, `server-rs/crates/af-adr-lint/src/design_values.rs:8`). 대상: `experiments/desk-gpui/crates/desk-gpui/src/**`에서 `theme.rs`, `design_tokens.rs`의 `dim` 모듈, `src/gallery/**`, 시험 코드를 뺀 전부. 지금 색 규칙이 빼 주는 `ui_components.rs`와 `ui_components/`는 T3부터 대상에 넣는다.
 - 잡는 것(렉서 기준이라 문자열 안은 보지 않는다):
   - **P1** 디자인 인자 자리의 숫자 리터럴: `px(…)`, `rems(…)`, `text_size(…)`, `line_height(…)`, `opacity(…)`, `size(…)`, `point(…)` 인자 안의 0이 아닌 수. `px(space::S2U * 2.0)`도 걸린다.
   - **P2** 같은 파일의 `const`/`static`이 숫자 리터럴로 초기화되고 그 이름이 P1의 인자 자리에 쓰인 것.

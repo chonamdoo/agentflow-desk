@@ -1,7 +1,7 @@
 ---
 status: accepted
 date: 2026-12-03
-scope: agentflow-desk (server-rs/crates/af-desk-server, server-rs/crates/af-desk-db, app/apps/server/drizzle)
+scope: agentflow-desk (server-rs/crates/af-desk-server, server-rs/crates/af-desk-db, server-rs/crates/af-desk-db/migrations)
 issue: chonamdoo/agentflow-desk#210
 baseline: main@4dd916d2
 ---
