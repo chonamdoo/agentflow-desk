@@ -237,16 +237,20 @@ pub struct Row {
     pub state: fn(&ProbeCtx<'_>) -> State,
 }
 
+pub trait ComputerUseHelper {
+    fn helper_installed(&self) -> bool;
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct ProbeCtx<'a> {
-    computer_use_helper_installed: bool,
+    computer_use: Option<&'a (dyn ComputerUseHelper + Sync)>,
     qa_browser: Option<&'a QaBrowserManager>,
 }
 
 impl<'a> ProbeCtx<'a> {
-    pub fn new(computer_use_helper_installed: bool) -> Self {
+    pub fn new(computer_use: Option<&'a (dyn ComputerUseHelper + Sync)>) -> Self {
         Self {
-            computer_use_helper_installed,
+            computer_use,
             qa_browser: None,
         }
     }
@@ -256,7 +260,8 @@ impl<'a> ProbeCtx<'a> {
     }
 
     fn computer_use_helper_installed(&self) -> bool {
-        self.computer_use_helper_installed
+        self.computer_use
+            .is_some_and(|helper| helper.helper_installed())
     }
 }
 

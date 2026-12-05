@@ -207,6 +207,12 @@ impl Default for ComputerUseManager {
     }
 }
 
+impl crate::capability::ComputerUseHelper for ComputerUseManager {
+    fn helper_installed(&self) -> bool {
+        self.helper_binary().is_some()
+    }
+}
+
 impl ComputerUseManager {
     pub fn new() -> Self {
         let (status_tx, _) = broadcast::channel(128);
