@@ -62,8 +62,14 @@ run_json() {
   desired=$(read_file "$d/desired" live)
   provider=$(read_file "$d/provider" claude)
   extra=""
+  if [ -f "$d/waiting_kind" ]; then
+    wk=$(cat "$d/waiting_kind")
+    if [ -n "$wk" ]; then
+      extra=$(printf '%s,"waiting":{"kind":"%s"}' "$extra" "$wk")
+    fi
+  fi
   if [ "$desired" = done ]; then
-    extra=$(printf ',"run_done_event_sha256":"%s","summary":{"sha":"%s","run_done_event_sha256":"%s"}' "$DONE_SHA" "$HEAD_SHA" "$DONE_SHA")
+    extra=$(printf '%s,"run_done_event_sha256":"%s","summary":{"sha":"%s","run_done_event_sha256":"%s"}' "$extra" "$DONE_SHA" "$HEAD_SHA" "$DONE_SHA")
   fi
   printf '{"run":"%s","origin":"%s","host":%s,"provider":"%s","desired":"%s","card_state":"%s","attempt":{"task":"t1","n":%s},"turns":%s,"worktree":"%s","branch":"af/%s","exec_args":%s%s}' \
     "$1" "$(cat "$d/origin")" "$(host_json_of "$1")" "$provider" "$desired" "$(card_state_of "$1")" \

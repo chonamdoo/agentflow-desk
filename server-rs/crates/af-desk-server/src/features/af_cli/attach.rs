@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,9 @@ use tokio::task::JoinHandle;
 use crate::config::HostMode;
 use crate::features::af_cli::attach_plan::{
     ATTACH_FIRST_INPUT, AttachDecision, AttachSkipReason, AttachTarget, BoardSnapshot,
-    LocalAttachState, parse_all_board_snapshot, plan_attach,
+    DEFAULT_BACKOFF_MS, DEFAULT_FAST_EXIT_THRESHOLD_MS, DEFAULT_MAX_FAST_EXITS,
+    DEFAULT_MAX_STALL_TURNS, LocalAttachState, ProgressFingerprint, parse_all_board_snapshot,
+    plan_attach, progress_fingerprint_for_card,
 };
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, AfSupervisedSpawn, desk_host_id, invoke_af_with_options,
@@ -38,10 +41,37 @@ const DEFAULT_EXIT_REWAKE_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_ADMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_LOG_BYTES: usize = 256 * 1024;
+const MAX_STDERR_TAIL_BYTES: usize = 2048;
 const STATUS_POLL_STEP: Duration = Duration::from_millis(20);
 const REFUSAL_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(150);
 const NO_SCOPE_GUIDANCE: &str = "Run `af scope init` and start a new run (no_scope).";
+
+#[derive(Clone)]
+pub struct AttachClock(Arc<dyn Fn() -> u64 + Send + Sync>);
+
+impl AttachClock {
+    pub fn system() -> Self {
+        Self(Arc::new(now_epoch_ms))
+    }
+
+    pub fn from_fn<F>(f: F) -> Self
+    where
+        F: Fn() -> u64 + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for AttachClock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AttachClock(..)")
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AfAttachConfig {
@@ -50,6 +80,12 @@ pub struct AfAttachConfig {
     pub shutdown_wait_timeout: Duration,
     pub admit_wait_timeout: Duration,
     pub max_log_bytes: usize,
+    pub fast_exit_threshold_ms: u64,
+    pub max_fast_exits: u32,
+    pub backoff_ms: u64,
+    pub max_stall_turns: u32,
+    pub class_b_off_override: Option<bool>,
+    pub clock: AttachClock,
 }
 
 impl Default for AfAttachConfig {
@@ -60,8 +96,37 @@ impl Default for AfAttachConfig {
             shutdown_wait_timeout: DEFAULT_SHUTDOWN_WAIT_TIMEOUT,
             admit_wait_timeout: DEFAULT_ADMIT_WAIT_TIMEOUT,
             max_log_bytes: DEFAULT_MAX_LOG_BYTES,
+            fast_exit_threshold_ms: DEFAULT_FAST_EXIT_THRESHOLD_MS,
+            max_fast_exits: DEFAULT_MAX_FAST_EXITS,
+            backoff_ms: DEFAULT_BACKOFF_MS,
+            max_stall_turns: DEFAULT_MAX_STALL_TURNS,
+            class_b_off_override: None,
+            clock: AttachClock::system(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RunAttachState {
+    Idle,
+    Attached,
+    BackingOff,
+    Failed,
+    Stalled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunAttachStatus {
+    pub state: RunAttachState,
+    pub reason: Option<String>,
+    pub consecutive_fast_exits: u32,
+    pub consecutive_stalled_turns: u32,
+    pub total_attaches: u64,
+    pub backoff_until_ms: Option<u64>,
+    pub last_exit_code: Option<i32>,
+    pub last_stderr_tail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -73,6 +138,7 @@ pub struct AttachStatus {
     pub active_runs: Vec<String>,
     pub no_scope_runs: BTreeMap<String, String>,
     pub self_refusals: BTreeMap<String, String>,
+    pub runs: BTreeMap<String, RunAttachStatus>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -100,6 +166,38 @@ struct LiveSupervisor {
     watcher: JoinHandle<()>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct RunAttachRecord {
+    composite_key: String,
+    consecutive_fast_exits: u32,
+    consecutive_stalled_turns: u32,
+    total_attaches: u64,
+    backoff_until_ms: Option<u64>,
+    last_exit_code: Option<i32>,
+    last_stderr_tail: Option<String>,
+    admitted_at_ms: Option<u64>,
+    attached_fingerprint: Option<ProgressFingerprint>,
+    pending_exit_fingerprint: Option<ProgressFingerprint>,
+    stalled: bool,
+    stalled_fingerprint: Option<ProgressFingerprint>,
+}
+
+impl RunAttachRecord {
+    fn clear_fast_exit_state(&mut self) {
+        self.consecutive_fast_exits = 0;
+        self.backoff_until_ms = None;
+        self.last_exit_code = None;
+        self.last_stderr_tail = None;
+    }
+
+    fn clear_stall_state(&mut self) {
+        self.consecutive_stalled_turns = 0;
+        self.stalled = false;
+        self.stalled_fingerprint = None;
+        self.pending_exit_fingerprint = None;
+    }
+}
+
 #[derive(Default)]
 struct AttachInner {
     host_id: Option<String>,
@@ -107,9 +205,65 @@ struct AttachInner {
     live_children: BTreeMap<String, LiveSupervisor>,
     no_scope_runs: BTreeMap<String, String>,
     self_refusals: BTreeMap<String, String>,
+    run_self_refusals: BTreeMap<String, String>,
+    run_states: BTreeMap<String, RunAttachRecord>,
     pending_wake_cwd: Option<PathBuf>,
     pending_wake_host_id: Option<String>,
     loop_handle: Option<JoinHandle<()>>,
+}
+
+struct StderrTailBuffer {
+    lines: VecDeque<String>,
+    total_bytes: usize,
+    max_bytes: usize,
+}
+
+impl StderrTailBuffer {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            total_bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn push_redacted(&mut self, redacted_line: &str) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        let trimmed = truncate_tail_utf8(redacted_line, self.max_bytes);
+        let entry_bytes = trimmed.len().saturating_add(1);
+        while self.total_bytes.saturating_add(entry_bytes) > self.max_bytes {
+            let Some(popped) = self.lines.pop_front() else {
+                break;
+            };
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(popped.len().saturating_add(1));
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.lines.push_back(trimmed);
+    }
+
+    fn snapshot(&self) -> Option<String> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let joined = self.lines.iter().cloned().collect::<Vec<_>>().join("\n");
+        let trimmed = joined.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+}
+
+fn truncate_tail_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut start = s.len().saturating_sub(max_bytes);
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s[start..].to_string()
 }
 
 struct CappedLogWriter {
@@ -132,11 +286,10 @@ impl CappedLogWriter {
         })
     }
 
-    fn write_redacted_line(&mut self, line: &str) {
+    fn write_pre_redacted_line(&mut self, redacted: &str) {
         if self.written >= self.max_bytes {
             return;
         }
-        let redacted = redact_sensitive_text_untruncated(line);
         let bytes = redacted.as_bytes();
         let remaining = self.max_bytes.saturating_sub(self.written);
         let take = bytes.len().min(remaining);
@@ -265,10 +418,53 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn parse_class_b_off_env(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
 fn class_b_is_off() -> bool {
-    std::env::var("AFDESK_B_OFF")
-        .ok()
-        .is_some_and(|v| v.trim() == "1")
+    parse_class_b_off_env(std::env::var("AFDESK_B_OFF").ok().as_deref())
+}
+
+struct BoardRunMeta {
+    composite_key: String,
+    host: Option<String>,
+    desired: Option<String>,
+    card_state: String,
+    fingerprint: ProgressFingerprint,
+}
+
+fn collect_board_run_meta(board: &BoardSnapshot) -> BTreeMap<String, BoardRunMeta> {
+    let mut meta = BTreeMap::new();
+    for project in &board.projects {
+        let runs_by_id: BTreeMap<&str, _> =
+            project.runs.iter().map(|r| (r.run.as_str(), r)).collect();
+        for card in &project.cards {
+            let Some(run_row) = card
+                .run
+                .as_deref()
+                .and_then(|rid| runs_by_id.get(rid).copied())
+            else {
+                continue;
+            };
+            meta.insert(
+                run_row.run.clone(),
+                BoardRunMeta {
+                    composite_key: format!("{}:{}", project.id, card.key),
+                    host: card
+                        .host
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    desired: run_row.desired.clone(),
+                    card_state: card.card_state.clone(),
+                    fingerprint: progress_fingerprint_for_card(card, run_row),
+                },
+            );
+        }
+    }
+    meta
 }
 
 fn collect_existing_worktrees(board: &BoardSnapshot) -> BTreeSet<String> {
@@ -298,6 +494,7 @@ fn collect_board_runs(board: &BoardSnapshot) -> BTreeSet<String> {
 fn spawn_pipe_logger<R>(
     reader: Option<R>,
     writer: Option<Arc<Mutex<CappedLogWriter>>>,
+    tail: Option<Arc<Mutex<StderrTailBuffer>>>,
 ) -> JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -308,10 +505,16 @@ where
         };
         let mut lines = BufReader::new(r).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            let redacted = redact_sensitive_text_untruncated(&line);
             if let Some(ref w) = writer
                 && let Ok(mut guard) = w.lock()
             {
-                guard.write_redacted_line(&line);
+                guard.write_pre_redacted_line(&redacted);
+            }
+            if let Some(ref t) = tail
+                && let Ok(mut guard) = t.lock()
+            {
+                guard.push_redacted(&redacted);
             }
         }
     })
@@ -418,6 +621,242 @@ impl AfAttachSupervisor {
         self.term_signals_sent.load(Ordering::SeqCst)
     }
 
+    pub fn now_ms(&self) -> u64 {
+        self.config.clock.now_ms()
+    }
+
+    fn is_class_b_off(&self) -> bool {
+        self.config
+            .class_b_off_override
+            .unwrap_or_else(class_b_is_off)
+    }
+
+    fn is_backoff_enabled(&self, b_off: bool) -> bool {
+        !b_off
+            && self.config.fast_exit_threshold_ms > 0
+            && self.config.max_fast_exits > 0
+            && self.config.backoff_ms > 0
+    }
+
+    fn is_stall_cap_enabled(&self, b_off: bool) -> bool {
+        !b_off && self.config.max_stall_turns > 0
+    }
+
+    pub fn reset_run_limits(&self, run_id: &str) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let Some(rec) = guard.run_states.get_mut(run_id) else {
+            return false;
+        };
+        rec.clear_fast_exit_state();
+        rec.clear_stall_state();
+        true
+    }
+
+    fn record_admitted(&self, run_id: &str, admitted_at_ms: u64) {
+        if let Ok(mut guard) = self.inner.lock()
+            && let Some(rec) = guard.run_states.get_mut(run_id)
+            && rec.admitted_at_ms.is_none()
+        {
+            rec.admitted_at_ms = Some(admitted_at_ms);
+            rec.total_attaches = rec.total_attaches.saturating_add(1);
+        }
+    }
+
+    fn record_worker_exit(
+        &self,
+        guard: &mut AttachInner,
+        run_id: &str,
+        admitted_at_ms: u64,
+        exited_at_ms: u64,
+        exit_code: Option<i32>,
+        stderr_tail: Option<String>,
+    ) {
+        let b_off = self.is_class_b_off();
+        let backoff_enabled = self.is_backoff_enabled(b_off);
+        let stall_enabled = self.is_stall_cap_enabled(b_off);
+        let Some(rec) = guard.run_states.get_mut(run_id) else {
+            return;
+        };
+        rec.admitted_at_ms = None;
+        let attached_fp = rec.attached_fingerprint.take();
+        if backoff_enabled {
+            let elapsed_ms = exited_at_ms.saturating_sub(admitted_at_ms);
+            if elapsed_ms <= self.config.fast_exit_threshold_ms {
+                rec.consecutive_fast_exits = rec.consecutive_fast_exits.saturating_add(1);
+                rec.last_exit_code = exit_code;
+                rec.last_stderr_tail = stderr_tail;
+                if rec.consecutive_fast_exits >= self.config.max_fast_exits {
+                    rec.backoff_until_ms =
+                        Some(exited_at_ms.saturating_add(self.config.backoff_ms));
+                }
+            } else {
+                rec.clear_fast_exit_state();
+            }
+        } else {
+            rec.clear_fast_exit_state();
+        }
+        if stall_enabled {
+            rec.pending_exit_fingerprint = attached_fp;
+        } else {
+            rec.clear_stall_state();
+        }
+    }
+
+    fn reconcile_run_states(
+        &self,
+        guard: &mut AttachInner,
+        board_meta: &BTreeMap<String, BoardRunMeta>,
+        host_id: &str,
+        now_ms: u64,
+        b_off: bool,
+    ) {
+        let backoff_enabled = self.is_backoff_enabled(b_off);
+        let stall_enabled = self.is_stall_cap_enabled(b_off);
+        let live_keys: BTreeSet<String> = guard.live_children.keys().cloned().collect();
+        guard.run_states.retain(|run_id, _| {
+            if live_keys.contains(run_id) {
+                return true;
+            }
+            let Some(meta) = board_meta.get(run_id) else {
+                return false;
+            };
+            meta.host.as_deref() == Some(host_id)
+                && meta.desired.as_deref().is_none_or(|d| d == "live")
+                && matches!(meta.card_state.as_str(), "IDLE" | "WORKING")
+        });
+
+        for (run_id, rec) in &mut guard.run_states {
+            let is_live = live_keys.contains(run_id);
+            if let Some(meta) = board_meta.get(run_id) {
+                rec.composite_key = meta.composite_key.clone();
+            }
+            if !backoff_enabled {
+                rec.clear_fast_exit_state();
+            } else {
+                if is_live
+                    && let Some(admitted_at_ms) = rec.admitted_at_ms
+                    && now_ms.saturating_sub(admitted_at_ms) > self.config.fast_exit_threshold_ms
+                {
+                    rec.clear_fast_exit_state();
+                }
+                if rec.backoff_until_ms.is_some_and(|until| until <= now_ms) {
+                    rec.backoff_until_ms = None;
+                }
+            }
+
+            if !stall_enabled {
+                rec.clear_stall_state();
+                continue;
+            }
+            if is_live {
+                continue;
+            }
+            let Some(meta) = board_meta.get(run_id) else {
+                continue;
+            };
+            if meta.card_state == "WORKING" {
+                continue;
+            }
+            if let Some(prev_fp) = rec.pending_exit_fingerprint.take() {
+                if meta.fingerprint == prev_fp {
+                    rec.consecutive_stalled_turns = rec.consecutive_stalled_turns.saturating_add(1);
+                    if rec.consecutive_stalled_turns >= self.config.max_stall_turns {
+                        rec.stalled = true;
+                        rec.stalled_fingerprint = Some(meta.fingerprint.clone());
+                    }
+                } else {
+                    rec.clear_stall_state();
+                }
+            } else if rec.stalled
+                && rec
+                    .stalled_fingerprint
+                    .as_ref()
+                    .is_some_and(|sfp| *sfp != meta.fingerprint)
+            {
+                rec.clear_stall_state();
+            }
+        }
+    }
+
+    fn build_run_statuses(
+        &self,
+        guard: &AttachInner,
+        now_ms: u64,
+        b_off: bool,
+    ) -> BTreeMap<String, RunAttachStatus> {
+        let mut run_ids = BTreeSet::new();
+        run_ids.extend(guard.live_children.keys().cloned());
+        run_ids.extend(guard.no_scope_runs.keys().cloned());
+        run_ids.extend(guard.run_self_refusals.keys().cloned());
+        run_ids.extend(guard.run_states.keys().cloned());
+
+        let backoff_enabled = self.is_backoff_enabled(b_off);
+        let stall_enabled = self.is_stall_cap_enabled(b_off);
+        let mut out = BTreeMap::new();
+        for run_id in run_ids {
+            let rec = guard.run_states.get(&run_id);
+            let consecutive_fast_exits = if backoff_enabled {
+                rec.map_or(0, |r| r.consecutive_fast_exits)
+            } else {
+                0
+            };
+            let consecutive_stalled_turns = if stall_enabled {
+                rec.map_or(0, |r| r.consecutive_stalled_turns)
+            } else {
+                0
+            };
+            let total_attaches = rec.map_or(0, |r| r.total_attaches);
+            let backoff_until_ms = backoff_enabled
+                .then(|| {
+                    rec.and_then(|r| r.backoff_until_ms)
+                        .filter(|until| now_ms < *until)
+                })
+                .flatten();
+            let last_exit_code = backoff_enabled
+                .then(|| rec.and_then(|r| r.last_exit_code))
+                .flatten();
+            let last_stderr_tail = backoff_enabled
+                .then(|| rec.and_then(|r| r.last_stderr_tail.clone()))
+                .flatten();
+
+            let (state, reason) = if guard.live_children.contains_key(&run_id) {
+                (RunAttachState::Attached, None)
+            } else if guard.no_scope_runs.contains_key(&run_id) {
+                (RunAttachState::Failed, Some("no_scope".to_string()))
+            } else if let Some(refusal) = guard.run_self_refusals.get(&run_id) {
+                (RunAttachState::Failed, Some(refusal.clone()))
+            } else if stall_enabled && rec.is_some_and(|r| r.stalled) {
+                (RunAttachState::Stalled, Some("attach_stalled".to_string()))
+            } else if backoff_until_ms.is_some() {
+                (
+                    RunAttachState::BackingOff,
+                    Some("attach_failed".to_string()),
+                )
+            } else if backoff_enabled && consecutive_fast_exits >= self.config.max_fast_exits {
+                (RunAttachState::Failed, Some("attach_failed".to_string()))
+            } else {
+                (RunAttachState::Idle, None)
+            };
+
+            out.insert(
+                run_id,
+                RunAttachStatus {
+                    state,
+                    reason,
+                    consecutive_fast_exits,
+                    consecutive_stalled_turns,
+                    total_attaches,
+                    backoff_until_ms,
+                    last_exit_code,
+                    last_stderr_tail,
+                },
+            );
+        }
+        out
+    }
+
     pub fn spawn_loop(self: &Arc<Self>) {
         let supervisor = Arc::clone(self);
         let mut shutdown_rx = self.shutdown_rx.clone();
@@ -472,6 +911,10 @@ impl AfAttachSupervisor {
     }
 
     pub fn attach_status(&self) -> AttachStatus {
+        self.attach_status_at(self.now_ms())
+    }
+
+    pub fn attach_status_at(&self, now_ms: u64) -> AttachStatus {
         let mode_normal = self.host_mode.current_mode() == HostMode::Normal;
         let running = mode_normal
             && !self.shutting_down.load(Ordering::SeqCst)
@@ -484,6 +927,7 @@ impl AfAttachSupervisor {
                 active_runs: Vec::new(),
                 no_scope_runs: BTreeMap::new(),
                 self_refusals: BTreeMap::new(),
+                runs: BTreeMap::new(),
             };
         };
         let reason = if !mode_normal {
@@ -491,6 +935,8 @@ impl AfAttachSupervisor {
         } else {
             guard.reason.clone()
         };
+        let b_off = self.is_class_b_off();
+        let runs = self.build_run_statuses(&guard, now_ms, b_off);
         AttachStatus {
             running,
             host_id: guard.host_id.clone(),
@@ -498,11 +944,12 @@ impl AfAttachSupervisor {
             active_runs: guard.live_children.keys().cloned().collect(),
             no_scope_runs: guard.no_scope_runs.clone(),
             self_refusals: guard.self_refusals.clone(),
+            runs,
         }
     }
 
     pub async fn tick_once(self: &Arc<Self>) -> AttachTickReport {
-        self.tick_once_at(now_epoch_ms()).await
+        self.tick_once_at(self.now_ms()).await
     }
 
     pub async fn tick_once_at(self: &Arc<Self>, now_ms: u64) -> AttachTickReport {
@@ -595,6 +1042,8 @@ impl AfAttachSupervisor {
 
         let present_runs = collect_board_runs(&board);
         let existing_worktrees = collect_existing_worktrees(&board);
+        let board_meta = collect_board_run_meta(&board);
+        let b_off = self.is_class_b_off();
 
         let local = {
             let Ok(mut guard) = self.inner.lock() else {
@@ -604,12 +1053,29 @@ impl AfAttachSupervisor {
                 .no_scope_runs
                 .retain(|run, _| present_runs.contains(run));
             guard.self_refusals.clear();
+            guard.run_self_refusals.clear();
+            self.reconcile_run_states(&mut guard, &board_meta, &host_id, now_ms, b_off);
+            let stalled_runs = guard
+                .run_states
+                .iter()
+                .filter(|(_, rec)| rec.stalled)
+                .map(|(run_id, _)| run_id.clone())
+                .collect();
+            let backoff_until_ms = guard
+                .run_states
+                .values()
+                .filter_map(|rec| {
+                    rec.backoff_until_ms
+                        .map(|until| (rec.composite_key.clone(), until))
+                })
+                .collect();
             LocalAttachState {
                 live_runs: guard.live_children.keys().cloned().collect(),
                 no_scope_runs: guard.no_scope_runs.keys().cloned().collect(),
+                stalled_runs,
                 existing_worktrees,
-                backoff_until_ms: BTreeMap::new(),
-                b_off: class_b_is_off(),
+                backoff_until_ms,
+                b_off,
             }
         };
 
@@ -626,8 +1092,8 @@ impl AfAttachSupervisor {
                 AttachDecision::Skip {
                     project_id,
                     card_key,
+                    run,
                     reason,
-                    ..
                 } => {
                     let key = format!("{project_id}:{card_key}");
                     if matches!(
@@ -639,6 +1105,11 @@ impl AfAttachSupervisor {
                         guard
                             .self_refusals
                             .insert(key.clone(), reason.as_str().to_string());
+                        if let Some(run_id) = run {
+                            guard
+                                .run_self_refusals
+                                .insert(run_id, reason.as_str().to_string());
+                        }
                     }
                     report.skipped.push((key, reason.as_str().to_string()));
                 }
@@ -669,6 +1140,9 @@ impl AfAttachSupervisor {
                     guard
                         .self_refusals
                         .insert(card_composite.clone(), "provider_not_locked".to_string());
+                    guard
+                        .run_self_refusals
+                        .insert(target.run.clone(), "provider_not_locked".to_string());
                 }
                 report
                     .skipped
@@ -689,6 +1163,9 @@ impl AfAttachSupervisor {
                     guard
                         .self_refusals
                         .insert(card_composite.clone(), reason.to_string());
+                    guard
+                        .run_self_refusals
+                        .insert(target.run.clone(), reason.to_string());
                 }
                 report.skipped.push((card_composite, reason.to_string()));
                 return;
@@ -735,8 +1212,10 @@ impl AfAttachSupervisor {
         let log_writer = CappedLogWriter::open(&log_path, self.config.max_log_bytes)
             .ok()
             .map(|w| Arc::new(Mutex::new(w)));
-        let stdout_task = spawn_pipe_logger(stdout_pipe, log_writer.clone());
-        let stderr_task = spawn_pipe_logger(stderr_pipe, log_writer);
+        let stderr_tail_buf = Arc::new(Mutex::new(StderrTailBuffer::new(MAX_STDERR_TAIL_BYTES)));
+        let stdout_task = spawn_pipe_logger(stdout_pipe, log_writer.clone(), None);
+        let stderr_task =
+            spawn_pipe_logger(stderr_pipe, log_writer, Some(Arc::clone(&stderr_tail_buf)));
 
         let (obs_tx, obs_rx) = oneshot::channel::<ScopeObservation>();
         let (done_tx, done_rx) = oneshot::channel::<()>();
@@ -744,13 +1223,20 @@ impl AfAttachSupervisor {
         let supervisor = Arc::clone(self);
         let run_id = target.run.clone();
         let rewake_delay = self.config.exit_rewake_delay;
+        let spawned_at_ms = self.now_ms();
         let mut pending_stop = None;
         match self.inner.lock() {
             Ok(mut guard) if !self.is_stopping(&self.shutdown_rx) => {
+                let rec = guard.run_states.entry(target.run.clone()).or_default();
+                rec.composite_key = card_composite;
+                rec.admitted_at_ms = None;
+                rec.attached_fingerprint = Some(target.fingerprint);
                 let status_file_for_task = status_file.clone();
                 let watcher = tokio::spawn(async move {
                     let mut obs_tx = Some(obs_tx);
                     let mut admitted = false;
+                    let mut admitted_at_ms: Option<u64> = None;
+                    let mut terminated_by_shutdown = false;
                     let mut refusal_code: Option<String> = None;
 
                     let exit_code = loop {
@@ -760,6 +1246,9 @@ impl AfAttachSupervisor {
                             match status {
                                 ScopeStatusLine::Admitted => {
                                     admitted = true;
+                                    let ts = supervisor.now_ms();
+                                    admitted_at_ms = Some(ts);
+                                    supervisor.record_admitted(&run_id, ts);
                                     if let Some(tx) = obs_tx.take() {
                                         let _ = tx.send(ScopeObservation::Admitted);
                                     }
@@ -779,6 +1268,7 @@ impl AfAttachSupervisor {
                                     break wait_res.ok().and_then(|s| s.code());
                                 }
                                 _ = &mut term_rx => {
+                                    terminated_by_shutdown = true;
                                     break terminate_owned_child_gracefully(
                                         &mut child,
                                         &supervisor.term_signals_sent,
@@ -796,6 +1286,8 @@ impl AfAttachSupervisor {
                                         match status {
                                             ScopeStatusLine::Admitted => {
                                                 admitted = true;
+                                                admitted_at_ms = Some(spawned_at_ms);
+                                                supervisor.record_admitted(&run_id, spawned_at_ms);
                                                 if let Some(tx) = obs_tx.take() {
                                                     let _ = tx.send(ScopeObservation::Admitted);
                                                 }
@@ -817,6 +1309,7 @@ impl AfAttachSupervisor {
                                     break code;
                                 }
                                 _ = &mut term_rx => {
+                                    terminated_by_shutdown = true;
                                     let code = terminate_owned_child_gracefully(
                                         &mut child,
                                         &supervisor.term_signals_sent,
@@ -837,6 +1330,8 @@ impl AfAttachSupervisor {
 
                     drain_pipe_loggers(stdout_task, stderr_task).await;
                     let _ = fs::remove_file(&status_file_for_task);
+                    let exited_at_ms = supervisor.now_ms();
+                    let stderr_tail = stderr_tail_buf.lock().ok().and_then(|buf| buf.snapshot());
 
                     if let Ok(mut guard) = supervisor.inner.lock() {
                         guard.live_children.remove(&run_id);
@@ -846,6 +1341,22 @@ impl AfAttachSupervisor {
                             guard
                                 .no_scope_runs
                                 .insert(run_id.clone(), NO_SCOPE_GUIDANCE.to_string());
+                        }
+                        if admitted
+                            && !terminated_by_shutdown
+                            && !supervisor.is_stopping(&supervisor.shutdown_rx)
+                        {
+                            supervisor.record_worker_exit(
+                                &mut guard,
+                                &run_id,
+                                admitted_at_ms.unwrap_or(spawned_at_ms),
+                                exited_at_ms,
+                                exit_code,
+                                stderr_tail,
+                            );
+                        } else if let Some(rec) = guard.run_states.get_mut(&run_id) {
+                            rec.admitted_at_ms = None;
+                            rec.attached_fingerprint = None;
                         }
                     }
 
@@ -1174,6 +1685,7 @@ mod tests {
                 shutdown_wait_timeout: Duration::from_secs(5),
                 admit_wait_timeout: Duration::from_secs(3),
                 max_log_bytes: 64 * 1024,
+                ..AfAttachConfig::default()
             },
         );
         supervisor.set_after_watcher_spawn_hook(Some(Arc::new(|| {
@@ -1200,5 +1712,37 @@ mod tests {
 
         supervisor.shutdown().await;
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_config_matches_class_b_backoff_and_stall_constants() {
+        let cfg = AfAttachConfig::default();
+        assert_eq!(cfg.fast_exit_threshold_ms, 10_000);
+        assert_eq!(cfg.max_fast_exits, 3);
+        assert_eq!(cfg.backoff_ms, 300_000);
+        assert_eq!(cfg.max_stall_turns, 5);
+        assert_eq!(cfg.class_b_off_override, None);
+    }
+
+    #[test]
+    fn parse_class_b_off_env_accepts_only_one() {
+        assert!(parse_class_b_off_env(Some("1")));
+        assert!(parse_class_b_off_env(Some(" 1 \n")));
+        assert!(!parse_class_b_off_env(Some("0")));
+        assert!(!parse_class_b_off_env(Some("true")));
+        assert!(!parse_class_b_off_env(None));
+    }
+
+    #[test]
+    fn stderr_tail_buffer_caps_bytes_safely_for_multibyte_utf8() {
+        let mut buf = StderrTailBuffer::new(16);
+        buf.push_redacted("첫번째 줄");
+        buf.push_redacted("두번째 줄 오류");
+        let snap = buf.snapshot().expect("tail snapshot");
+        assert!(snap.len() <= 16, "tail exceeded cap: {}", snap.len());
+        assert!(
+            snap.contains("오류"),
+            "tail must keep newest suffix: {snap}"
+        );
     }
 }
