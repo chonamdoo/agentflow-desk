@@ -111,7 +111,7 @@
 
 ### 3.2 영속 SQLite 스키마 (`app/apps/server/src/db/schema-p5.ts`, 단일 마이그레이션)
 
-`app/apps/server/src/db/schema.ts` 배럴에 연결하고 단일 Drizzle 마이그레이션(`app/apps/server/drizzle/`)으로 생성한다. `CONTRACTS.md` §9에 따라 열 이름에 `abort`·`cancel`·`pause`·`hold`·`card_state`·`approval_answer`·`desired`를 넣지 않는다(비코딩 봇 도메인 허용 목록 외 신규 금지).
+`app/apps/server/src/db/schema.ts` 배럴에 연결하고 단일 Drizzle 마이그레이션(`app/apps/server/drizzle/`, #219 뒤 `server-rs/crates/af-desk-db/migrations/`)으로 생성한다. `CONTRACTS.md` §9에 따라 열 이름에 `abort`·`cancel`·`pause`·`hold`·`card_state`·`approval_answer`·`desired`를 넣지 않는다(비코딩 봇 도메인 허용 목록 외 신규 금지).
 
 ```sql
 CREATE TABLE bot_mcp_tasks (
@@ -331,7 +331,7 @@ CREATE TABLE bot_exec_hosts (
 | **Rust 코어·크기·의존성** | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo build --release && stat -f%z target/release/af-provider-exec && cargo tree -p af-provider-exec` | 경고 0, 전 테스트 통과, 릴리스 `< 1,048,576` B, 외부 크레이트 0 |
 | **형식 모델** | `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model && cargo run --release --manifest-path design/model/Cargo.toml --bin gates_model` | 반례 0, 모델 diff 0 |
 | **Desk 빌드·타입·린트·Anti-Slop** | `pnpm --dir app build && pnpm --dir app typecheck && pnpm --dir app lint` (`lint-anti-slop.mjs` 포함 6종 린터) | 오류·위반 0 |
-| **스키마·테스트** | `pnpm --dir app --filter @codeden/server exec drizzle-kit check && pnpm --dir app test` | 단일 마이그레이션 체인, 실패 0, 신규 skip 0 |
+| **스키마·테스트** | `cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db && pnpm --dir app test` (`@codeden/server`와 `drizzle-kit check`는 `1c2b7368e`에서 없어졌다. 마이그레이션은 `server-rs/crates/af-desk-db/migrations/`) | 단일 마이그레이션 체인, 실패 0, 신규 skip 0 |
 | **Electron 메모리 (`E5`)** | `node --expose-gc app/scripts/bench-desk-memory.mjs --scenario bots-all --json` | quiet 10×600 tick RSS +15 MB 이하·기울기 ≤ 1 MB/h, 브라우저 3 + hibernation 2회 +20 MB 이하, tray 렌더러 0 |
 | **4-Way Unship 적합성** | 패키징된 CLI·Electron에서 **기준선(native + 3개 shim 각각 실제 호출 성공)** 증명 후, 임시 사본에서 `rm -rf` 4회(개별 3회 + 전체 1회)마다 frozen install·build·start·call·restart 실행 | 매회 컴파일/테스트 통과, 남은 확장·native 정상 동작, 삭제 경로 `capability_unavailable`, 비종결 task → `NEEDS_YOU` 고아 0, 정적 참조 `ext-mcp-` 0건 |
 | **GitHub CI 확인** | `gh api repos/<owner>/<repo>/actions/workflows --jq '.workflows[] \| .path + " " + .state'` | CI는 켜져 있다(2026-12-05 기준 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 없어야 한다 |
