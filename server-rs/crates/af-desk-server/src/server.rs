@@ -41,6 +41,7 @@ use crate::capability::{self, ProbeCtx};
 use crate::computer_use::ComputerUseManager;
 use crate::config::{Config, HostMode};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::http1::{
     BoxBody, ChunkSizeTracker, ChunkSizeWatch, HEADER_READ_TIMEOUT, MAX_HEADER_BYTES, MAX_HEADERS,
@@ -89,6 +90,28 @@ struct BoundListenAddr {
     port: u16,
 }
 
+struct ServerBootstrapOptions {
+    resume_handler: Option<ResumeHandler>,
+    trust_anchors: af_skills_sync::TrustAnchors,
+    isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
+    publish_credential_override: Option<PublishCredentialOptions>,
+    test_tailscale_bin: Option<PathBuf>,
+    af_attach_config: Option<AfAttachConfig>,
+}
+
+impl ServerBootstrapOptions {
+    fn defaults(resume_handler: Option<ResumeHandler>) -> Self {
+        Self {
+            resume_handler,
+            trust_anchors: af_skills_sync::TrustAnchors::compiled(),
+            isolated_discovery: None,
+            publish_credential_override: None,
+            test_tailscale_bin: None,
+            af_attach_config: Some(AfAttachConfig::default()),
+        }
+    }
+}
+
 fn format_local_mcp_host(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(addr) if addr.is_unspecified() => "127.0.0.1".to_string(),
@@ -131,6 +154,7 @@ pub struct ServerState {
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
     pub ssh_attach: Arc<SshAttachManager>,
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
+    pub af_attach: Option<Arc<AfAttachSupervisor>>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     pub executed_startup_steps: Vec<StartupStep>,
     pub shutdown_tx: watch::Sender<bool>,
@@ -183,11 +207,7 @@ impl ServerState {
                 ip: Some(local_addr.ip()),
                 port: local_addr.port(),
             },
-            resume_handler,
-            af_skills_sync::TrustAnchors::compiled(),
-            None,
-            None,
-            None,
+            ServerBootstrapOptions::defaults(resume_handler),
         )
         .await
     }
@@ -198,17 +218,15 @@ impl ServerState {
         resume_handler: Option<ResumeHandler>,
         trust_anchors: af_skills_sync::TrustAnchors,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let mut opts = ServerBootstrapOptions::defaults(resume_handler);
+        opts.trust_anchors = trust_anchors;
         Self::from_config_inner(
             config,
             BoundListenAddr {
                 ip: None,
                 port: bound_port,
             },
-            resume_handler,
-            trust_anchors,
-            None,
-            None,
-            None,
+            opts,
         )
         .await
     }
@@ -220,17 +238,15 @@ impl ServerState {
         resume_handler: Option<ResumeHandler>,
         publish_credential: Option<PublishCredentialOptions>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let mut opts = ServerBootstrapOptions::defaults(resume_handler);
+        opts.publish_credential_override = publish_credential;
         Self::from_config_inner(
             config,
             BoundListenAddr {
                 ip: None,
                 port: bound_port,
             },
-            resume_handler,
-            af_skills_sync::TrustAnchors::compiled(),
-            None,
-            publish_credential,
-            None,
+            opts,
         )
         .await
     }
@@ -238,12 +254,16 @@ impl ServerState {
     async fn from_config_inner(
         config: Config,
         bound_addr: BoundListenAddr,
-        resume_handler: Option<ResumeHandler>,
-        trust_anchors: af_skills_sync::TrustAnchors,
-        isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
-        publish_credential_override: Option<PublishCredentialOptions>,
-        test_tailscale_bin: Option<PathBuf>,
+        opts: ServerBootstrapOptions,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let ServerBootstrapOptions {
+            resume_handler,
+            trust_anchors,
+            isolated_discovery,
+            publish_credential_override,
+            test_tailscale_bin,
+            af_attach_config,
+        } = opts;
         let bound_port = bound_addr.port;
         if config.legacy_upstream.is_some()
             && (config.resume_cmd.is_some() || resume_handler.is_some())
@@ -528,6 +548,28 @@ impl ServerState {
             }
             _ => None,
         };
+        let af_attach = match (
+            &data_dir,
+            config.legacy_upstream.is_none(),
+            af_attach_config,
+        ) {
+            (Some(dir), true, Some(attach_cfg))
+                if startup_plan.allows(StartupStep::SpawnAfAttachLoop) =>
+            {
+                executed_startup_steps.push(StartupStep::SpawnAfAttachLoop);
+                let supervisor = AfAttachSupervisor::new(
+                    dir.clone(),
+                    host_state.mode_handle(),
+                    publish_credential.clone(),
+                    shutdown_tx.subscribe(),
+                    attach_cfg,
+                );
+                supervisor.spawn_loop();
+                batch3_state.set_af_attach(Some(Arc::clone(&supervisor)));
+                Some(supervisor)
+            }
+            _ => None,
+        };
         Ok(Self {
             config,
             auth,
@@ -549,6 +591,7 @@ impl ServerState {
             publish_credential,
             ssh_attach,
             skills_sync,
+            af_attach,
             qa_browser,
             executed_startup_steps,
             shutdown_tx,
@@ -767,6 +810,10 @@ impl RunningServer {
         self.state.qa_browser.is_some()
     }
 
+    pub fn af_attach(&self) -> Option<Arc<AfAttachSupervisor>> {
+        self.state.af_attach.clone()
+    }
+
     pub fn computer_use(&self) -> &Arc<ComputerUseManager> {
         &self.state.computer_use
     }
@@ -891,7 +938,19 @@ pub async fn spawn_server_with_trust_anchors(
     resume_handler: Option<ResumeHandler>,
     trust_anchors: af_skills_sync::TrustAnchors,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    spawn_server_inner(config, resume_handler, trust_anchors, None, None, None).await
+    let mut opts = ServerBootstrapOptions::defaults(resume_handler);
+    opts.trust_anchors = trust_anchors;
+    spawn_server_inner(config, opts).await
+}
+
+pub async fn spawn_server_with_attach_config(
+    config: Config,
+    resume_handler: Option<ResumeHandler>,
+    af_attach_config: Option<AfAttachConfig>,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    let mut opts = ServerBootstrapOptions::defaults(resume_handler);
+    opts.af_attach_config = af_attach_config;
+    spawn_server_inner(config, opts).await
 }
 
 pub async fn spawn_server_with_tailscale_bin(
@@ -899,15 +958,9 @@ pub async fn spawn_server_with_tailscale_bin(
     resume_handler: Option<ResumeHandler>,
     test_tailscale_bin: Option<PathBuf>,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    spawn_server_inner(
-        config,
-        resume_handler,
-        af_skills_sync::TrustAnchors::compiled(),
-        None,
-        None,
-        test_tailscale_bin,
-    )
-    .await
+    let mut opts = ServerBootstrapOptions::defaults(resume_handler);
+    opts.test_tailscale_bin = test_tailscale_bin;
+    spawn_server_inner(config, opts).await
 }
 
 /// Spawns a server with explicit publish credential options.
@@ -916,15 +969,9 @@ pub async fn spawn_server_with_publish_credential(
     resume_handler: Option<ResumeHandler>,
     publish_credential: Option<PublishCredentialOptions>,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    spawn_server_inner(
-        config,
-        resume_handler,
-        af_skills_sync::TrustAnchors::compiled(),
-        None,
-        publish_credential,
-        None,
-    )
-    .await
+    let mut opts = ServerBootstrapOptions::defaults(resume_handler);
+    opts.publish_credential_override = publish_credential;
+    spawn_server_inner(config, opts).await
 }
 
 /// Spawns a server with isolated `HOME`, `PATH`, and optional live model discovery suppression for tests.
@@ -934,24 +981,14 @@ pub async fn spawn_server_with_isolated_discovery(
     bin_dir: PathBuf,
     disable_live_discovery: bool,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    spawn_server_inner(
-        config,
-        None,
-        af_skills_sync::TrustAnchors::compiled(),
-        Some((home, bin_dir, disable_live_discovery)),
-        None,
-        None,
-    )
-    .await
+    let mut opts = ServerBootstrapOptions::defaults(None);
+    opts.isolated_discovery = Some((home, bin_dir, disable_live_discovery));
+    spawn_server_inner(config, opts).await
 }
 
 async fn spawn_server_inner(
     config: Config,
-    resume_handler: Option<ResumeHandler>,
-    trust_anchors: af_skills_sync::TrustAnchors,
-    isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
-    publish_credential: Option<PublishCredentialOptions>,
-    test_tailscale_bin: Option<PathBuf>,
+    opts: ServerBootstrapOptions,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
     let listener = bind_listener(&config.host, config.port).await?;
     let local_addr = listener.local_addr()?;
@@ -962,15 +999,14 @@ async fn spawn_server_inner(
                 ip: Some(local_addr.ip()),
                 port: local_addr.port(),
             },
-            resume_handler,
-            trust_anchors,
-            isolated_discovery,
-            publish_credential,
-            test_tailscale_bin,
+            opts,
         )
         .await?,
     );
     if let Err(err) = ServerState::start_ingresses(&state).await {
+        if let Some(attach) = &state.af_attach {
+            attach.shutdown().await;
+        }
         state.ssh_attach.shutdown().await;
         state.tailscale_serve.shutdown().await;
         state.release_lock();
@@ -1122,6 +1158,9 @@ where
     if drain_res.is_err() {
         join_set.abort_all();
         while join_set.join_next().await.is_some() {}
+    }
+    if let Some(attach) = &state.af_attach {
+        attach.shutdown().await;
     }
     if let Some(manager) = &state.qa_browser {
         manager.shutdown().await;

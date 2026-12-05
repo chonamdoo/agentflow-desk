@@ -306,6 +306,7 @@ pub async fn handle(
             ctx.data_dir.to_path_buf()
         };
         let publish_cred = ctx_publish_credential(ctx);
+        let mut started_host_id: Option<String> = None;
         if op == "start" {
             let Some(host_id) = desk_host_id(ctx.data_dir, &cwd, publish_cred).await else {
                 return Some(json_error_opts(
@@ -317,6 +318,7 @@ pub async fn handle(
                 ));
             };
             argv = with_host_arg(argv, &host_id);
+            started_host_id = Some(host_id);
         }
         if op == "install" && !argv.iter().any(|a| a == "--root") {
             argv.push("--root".to_string());
@@ -350,6 +352,15 @@ pub async fn handle(
             publish_credential: publish_cred,
         })
         .await;
+        if op == "start"
+            && let Ok(ref out) = res
+            && !out.timed_out
+            && out.code == Some(0)
+            && let Some(state) = ctx.server_state.as_deref()
+            && let Some(attach) = state.af_attach.as_deref()
+        {
+            attach.notify_start(Some(&cwd), started_host_id.as_deref());
+        }
         if op == "project-remove"
             && let Ok(ref out) = res
             && should_reconcile_project_remove(out, force_cleanup)
@@ -899,6 +910,18 @@ pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
             if body.get("noApproval").and_then(Value::as_bool) == Some(true) {
                 out.push("--no-approval".to_string());
             }
+            if let Some(exec_args) = body
+                .get("execArgs")
+                .or_else(|| body.get("exec_args"))
+                .and_then(Value::as_array)
+            {
+                for item in exec_args {
+                    if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
+                        out.push("--exec-arg".to_string());
+                        out.push(s.to_string());
+                    }
+                }
+            }
             if let Some(extra) = body.get("argv").and_then(Value::as_array) {
                 for item in extra {
                     if let Some(s) = item.as_str() {
@@ -1078,6 +1101,87 @@ fn read_tools_lock_af_path(lock_file: &Path) -> Result<PathBuf, AfInvokeError> {
     let af_path = PathBuf::from(af_path_str);
     verify_locked_executable(&af_path)?;
     Ok(af_path)
+}
+
+fn read_tools_lock_provider_path(
+    lock_file: &Path,
+    provider: SupportedProvider,
+) -> Result<PathBuf, AfInvokeError> {
+    if !provider.descriptor().capabilities.af_coding_delegation {
+        return Err(AfInvokeError {
+            code: "unsupported_af_coding_provider",
+            message: format!("Provider '{}' is not an af coding worker", provider.id()),
+        });
+    }
+    let raw = fs::read_to_string(lock_file).map_err(|err| AfInvokeError {
+        code: if err.kind() == std::io::ErrorKind::NotFound {
+            "tools_lock_missing"
+        } else {
+            "tools_lock_invalid"
+        },
+        message: format!("Failed to read {}: {err}", lock_file.display()),
+    })?;
+    let val: Value = serde_json::from_str(&raw).map_err(|err| AfInvokeError {
+        code: "tools_lock_invalid",
+        message: format!("Invalid JSON in {}: {err}", lock_file.display()),
+    })?;
+    if val.get("schema").and_then(Value::as_i64) != Some(1) {
+        return Err(AfInvokeError {
+            code: "tools_lock_invalid",
+            message: format!(
+                "tools.lock.json schema must equal 1 in {}",
+                lock_file.display()
+            ),
+        });
+    }
+    let provider_path_str = val
+        .get("providers")
+        .and_then(|p| p.get(provider.id()))
+        .and_then(|entry| entry.get("path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AfInvokeError {
+            code: "tools_lock_provider_missing",
+            message: format!(
+                "Missing providers.{}.path in {}",
+                provider.id(),
+                lock_file.display()
+            ),
+        })?;
+    let provider_path = PathBuf::from(provider_path_str);
+    verify_locked_executable(&provider_path)?;
+    Ok(provider_path)
+}
+
+pub fn resolve_locked_provider_executable(
+    home_dir: &Path,
+    state_root_hint: Option<&Path>,
+    provider: SupportedProvider,
+) -> Result<PathBuf, AfInvokeError> {
+    let home_lock = home_dir.join("tools.lock.json");
+    if fs::symlink_metadata(&home_lock).is_ok() {
+        return read_tools_lock_provider_path(&home_lock, provider);
+    }
+    if let Some(root) = state_root_hint {
+        let root_lock = root.join("tools.lock.json");
+        if fs::symlink_metadata(&root_lock).is_ok() {
+            return read_tools_lock_provider_path(&root_lock, provider);
+        }
+    }
+    let (_, state_root_env) = read_effective_af_env(home_dir, state_root_hint)?;
+    if let Some(root) =
+        resolve_explicit_state_root_with_env(state_root_hint, state_root_env.as_deref())?
+    {
+        let root_lock = root.join("tools.lock.json");
+        if fs::symlink_metadata(&root_lock).is_ok() {
+            return read_tools_lock_provider_path(&root_lock, provider);
+        }
+    }
+    Err(AfInvokeError {
+        code: "tools_lock_missing",
+        message: format!("Missing tools.lock.json at {}", home_lock.display()),
+    })
 }
 
 fn read_env_var_opt(name: &str, err_code: &'static str) -> Result<Option<String>, AfInvokeError> {

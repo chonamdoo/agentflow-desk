@@ -246,16 +246,33 @@ pub fn command_resume_handler_with_budgets(
     })
 }
 
+#[derive(Clone)]
+pub struct HostModeHandle {
+    mode: Arc<RwLock<HostMode>>,
+}
+
+impl HostModeHandle {
+    pub fn current_mode(&self) -> HostMode {
+        self.mode.read().map(|g| *g).unwrap_or(HostMode::Normal)
+    }
+}
+
 pub struct HostRuntimeState {
-    mode: RwLock<HostMode>,
+    mode: Arc<RwLock<HostMode>>,
     resuming: AtomicBool,
 }
 
 impl HostRuntimeState {
     pub fn new(initial_mode: HostMode) -> Self {
         Self {
-            mode: RwLock::new(initial_mode),
+            mode: Arc::new(RwLock::new(initial_mode)),
             resuming: AtomicBool::new(false),
+        }
+    }
+
+    pub fn mode_handle(&self) -> HostModeHandle {
+        HostModeHandle {
+            mode: Arc::clone(&self.mode),
         }
     }
 

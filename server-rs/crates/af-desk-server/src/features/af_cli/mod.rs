@@ -1,3 +1,5 @@
+pub mod attach;
+pub mod attach_plan;
 pub mod cli;
 pub mod compositions;
 pub mod delegation;

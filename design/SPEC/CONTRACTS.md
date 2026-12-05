@@ -622,7 +622,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 - **상태 뿌리는 데스크톱이 정하지 않는다.** 서버는 뜰 때 `af state-root`(§25.1)를 **사용자의 로그인 셸 환경에서**(`af tools resolve`와 같은 방법, §14) 한 번 불러 그 출력(`resolved`)을 얻고, 그 뒤의 모든 호출에 `AGENT_FLOW_STATE_ROOT=<그 값>`으로 넘긴다. 정하는 규칙은 af 안에만 있고, 데스크톱은 터미널이 얻었을 값을 옮길 뿐이다. 서버 자신의 환경에 `AGENT_FLOW_STATE_ROOT`가 있으면(시험, 사용자의 명시) 그것이 먼저다. 6.1판의 "호출기가 상태 뿌리를 명시한다"는 이 뜻으로 바뀐다.
 - `human: true`인 호출에만 `AF_HUMAN_SURFACE=1`을 붙인다(§5.3). 투영기, 붙이기 루프, PM의 도구에서 온 호출에는 붙이지 않는다.
 - `onLine`: af가 끝나기 전에 낸 줄을 넘긴다. `start`는 `{"requested":…}` 줄에서 응답하고, 호출기는 그 프로세스를 끝까지 지켜본다(결과는 로그와 다음 스냅숏으로 드러난다).
-- 기한: 쓰기 60초(`start`는 600초, `hold --global`은 600초), 읽기 10초. 넘으면 SIGTERM, 2초 뒤 SIGKILL.
+- 기한: 쓰기 60초(`start`는 600초, `hold --global`은 600초), 읽기 10초. 넘으면 SIGTERM, 2초 뒤 SIGKILL. 감독자를 띄우는 `spawn_af_supervised`(`scopeExecArgv` 전용)는 기한 없이 실행하는 예외이며 서버 정상 종료 시 감독자 프로세스에만 SIGTERM을 보낸다.
 - 호출마다 `<home>/af-calls.jsonl`에 `{"seq","kind","argv","exe","code","human"}` 한 줄.
 - **`publish` 전용 Git 자격 주입 (#135, K3).** 헤드리스 호스트에서 호출기는 `af publish` 호출에 한해 GitHub 쓰기 자격을 자식 환경(`GH_TOKEN` 및 인라인 git credential helper, `credential.helper=` 비움)에 싣는다. 토큰은 루트 볼륨(`/etc/afdesk/git-credential`, 소유자 `afdesk`, `0400`)에서 서버 기동 시 읽어 **서버 메모리에만** 보관하며 `process.env`, 러너(별도 유닛)·워커 환경, 로그, `af-calls.jsonl`, 원격 URL, `.git/config`, 데이터 볼륨에는 두지 않는다. 자격 파일 경로가 데이터 볼륨이나 저장소 아래면 서버는 뜨지 않는다.
 - **스킬 동기화 호출(#178, ADR-0010 §2.6).** `server-rs`의 동기화기(`af-skills-sync`)는 `af`를 직접 실행하지 않고 호출기를 거쳐 호출 하나씩만 낸다: `skill user put <name> --from <dir> --signature <file>`, `skill user remove <name>`(둘 다 `human` 없음, cwd `<home>`, 쓰기 기한 60초), 소유자 화면 조작 `POST /api/skills/sync/trust-key`가 부르는 `skill user trust-key add <file>`(`human: true`, 빌드에 들어 있는 신뢰 키 id만, 모바일 세션 거절). 상태를 바꾸는 것은 이 `af` 동사뿐이고 동기화기는 코어 사용자 계층을 직접 쓰지 않는다. 기능은 삭제 가능한 B 장치이며 새 비활성화 스위치는 없다: `AFDESK_B_OFF=1`, `<home>/skills-sync.json`의 `enabled: false`, 파일 없음이 끈다. 릴리스 검증은 한 주기 안에서 전부 아니면 전무이지만 적용은 `af` 호출 단위라, 한 주기에 `put`이 여러 건이면 일부만 적용될 수 있고 적용 실패는 `GET /api/skills/sync/status`의 `rejected[]`에 남는다. 되감기 방지 기록(마지막으로 받은 채널 revision과 상태 해시)과 철회된 적이 있는 릴리스의 집합은 서명 키나 전송 설정과 무관하게 채널 이름별로 하나만 두며, 어느 신뢰 키가 서명했든 새 상태의 revision은 기록보다 커야 하거나(같으면 상태 해시가 같아야 하거나) 거절된다. 키를 바꿔 서명하는 정상적인 교체는 더 큰 revision으로만 받아들이고, 서명 키는 상태 표시용 정보(`lastSigner`)로만 남는다. 한 번 철회된 릴리스는 이후 상태에서 철회 표시가 빠져도 다시 적용하지 않는다. 철회를 받았는데 동기화기의 적용 기록에 그 이름이 없으면(기록이 뒤처졌을 수 있다) 코어의 목록 동사가 생기기 전까지는 이름만으로 `skill user remove <name>`을 한 번 부른다. 이 호출은 같은 이름의 사람이 서명해 설치한 사본이나 더 새로운 정상 사본도 지울 수 있으며, `GET /api/skills/sync/status`의 `removed[]`에 `reason: "lag_removal"`로 남는다(적용 기록으로 지운 것은 `"revoked"`). 코어의 기록을 비교하는 방식은 후속이다. 캐시 정리는 활성·보존·적용된 릴리스만 남기고 나머지와 철회된 릴리스를 지운다(봇 고정본 기준은 후속).
@@ -651,7 +651,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 ### 7.3 붙이기 루프
 
-`card_state == "IDLE"`이고 `host`가 이 데스크톱의 호스트 id(§15.3)인 카드에 러너가 `af scope exec`로 워커를 붙인다. 거부는 건너뛴다. 대상의 원본은 제어 원장이다(`start.requested.host`, `host.claimed`). 서버 DB에 두지 않는다.
+`card_state == "IDLE"`이고 `host`가 이 데스크톱의 호스트 id(§15.3)인 카드에 호스트(서버 또는 러너)가 `af scope exec`로 워커를 붙인다. 거부는 건너뛴다. 대상의 원본은 제어 원장이다(`start.requested.host`, `host.claimed`). 서버 DB에 두지 않는다.
 
 ### 7.4 세션 입출력
 
@@ -865,7 +865,7 @@ card_state(req, run):
 
 카드의 호스트 = 그 origin의 가장 최근 `host.claimed.host`, 없으면 가장 최근 `start.requested.host`, 없으면 없음(아무 데스크톱도 붙이지 않는다. 사람이 `afx work`로 붙인다).
 
-워커의 실행 인자 = `<tools.lock.json의 그 프로바이더 경로> <start.requested.exec_args…>`. `af work`, 러너, 다시 붙이기, 리뷰어가 **같은 값**을 제어 원장에서 읽는다. 프리셋의 이름(모델 등급, 자율 수준)은 호스트의 화면 편의이고 원장에 들어가는 것은 푼 결과뿐이다. 단, 프로젝트 프로필의 `execution.reviewers` 슬롯이 `model` 또는 `effort`를 명시한 경우, 리뷰어 실행 시에는 상속된 워커 `exec_args`의 `--model`/`-m`/`--effort`(또는 `-c model_reasoning_effort=...`)보다 프로필에 명시된 값이 우선한다.
+워커의 실행 인자 = `<tools.lock.json의 그 프로바이더 경로> <start.requested.exec_args…>`. `af work`, 러너, 다시 붙이기, 리뷰어가 **같은 값**을 제어 원장에서 읽는다. 프리셋의 이름(모델 등급, 자율 수준)은 호스트의 화면 편의이고 원장에 들어가는 것은 푼 결과뿐이다. 단, 프로젝트 프로필의 `execution.reviewers` 슬롯이 `model` 또는 `effort`를 명시한 경우, 리뷰어 실행 시에는 상속된 워커 `exec_args`의 `--model`/`-m`/`--effort`(또는 `-c model_reasoning_effort=...`)보다 프로필에 명시된 값이 우선한다. 헤드리스 실행의 전송 인자와 첫 입력은 `exec_args` 규칙의 밖이며, 1차 헤드리스 붙이기는 `exec_args`가 비대화형 권한 방식을 정한 카드만 붙이고 나머지는 자체 거부 `needs_interactive_session`으로 둔다.
 
 **리뷰 바닥(`review_floor`, `afdesk/6`).** run이 `run.done`에 닿는 데 필요한 독립 리뷰어 승인 수의 하한이다. 판정기(J)이고 사람만 낮춘다.
 

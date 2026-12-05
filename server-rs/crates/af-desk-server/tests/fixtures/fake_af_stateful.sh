@@ -49,7 +49,8 @@ exec_args_json_of() {
   printf '['
   if [ -f "$st/runs/$1/exec_args" ]; then
     while IFS= read -r line; do
-      printf '%s"%s"' "$sep" "$line"
+      escaped=$(printf '%s' "$line" | sed 's/\\/\\\\/g; s/"/\\"/g')
+      printf '%s"%s"' "$sep" "$escaped"
       sep=","
     done < "$st/runs/$1/exec_args"
   fi
@@ -59,20 +60,22 @@ exec_args_json_of() {
 run_json() {
   d="$st/runs/$1"
   desired=$(read_file "$d/desired" live)
+  provider=$(read_file "$d/provider" claude)
   extra=""
   if [ "$desired" = done ]; then
     extra=$(printf ',"run_done_event_sha256":"%s","summary":{"sha":"%s","run_done_event_sha256":"%s"}' "$DONE_SHA" "$HEAD_SHA" "$DONE_SHA")
   fi
-  printf '{"run":"%s","origin":"%s","host":%s,"desired":"%s","card_state":"%s","attempt":{"task":"t1","n":%s},"turns":%s,"worktree":"%s","branch":"af/%s","exec_args":%s%s}' \
-    "$1" "$(cat "$d/origin")" "$(host_json_of "$1")" "$desired" "$(card_state_of "$1")" \
+  printf '{"run":"%s","origin":"%s","host":%s,"provider":"%s","desired":"%s","card_state":"%s","attempt":{"task":"t1","n":%s},"turns":%s,"worktree":"%s","branch":"af/%s","exec_args":%s%s}' \
+    "$1" "$(cat "$d/origin")" "$(host_json_of "$1")" "$provider" "$desired" "$(card_state_of "$1")" \
     "$(read_file "$d/attempt_n" 1)" "$(read_file "$d/turns" 0)" "$(cat "$d/worktree")" "$1" \
     "$(exec_args_json_of "$1")" "$extra"
 }
 
 card_json() {
   d="$st/runs/$1"
-  printf '{"key":"%s","origin":"%s","card_state":"%s","host":%s,"run":"%s"}' \
-    "$(cat "$d/origin")" "$(cat "$d/origin")" "$(card_state_of "$1")" "$(host_json_of "$1")" "$1"
+  provider=$(read_file "$d/provider" claude)
+  printf '{"key":"%s","origin":"%s","provider":"%s","card_state":"%s","host":%s,"run":"%s"}' \
+    "$(cat "$d/origin")" "$(cat "$d/origin")" "$provider" "$(card_state_of "$1")" "$(host_json_of "$1")" "$1"
 }
 
 all_runs() {
@@ -126,15 +129,16 @@ case "$cmd" in
     exit 2
     ;;
   start)
-    request=""; origin=""; host=""; task=""; exec_args=""
+    request=""; origin=""; host=""; task=""; exec_args=""; provider=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --request-id) request="$2"; shift 2 ;;
         --origin) origin="$2"; shift 2 ;;
         --host) host="$2"; shift 2 ;;
+        --provider) provider="$2"; shift 2 ;;
         --exec-arg) exec_args="${exec_args}${2}
 "; shift 2 ;;
-        --title|--provider|--composition|--model|--effort|--route|--flow|--reason|--spec|--profile)
+        --title|--composition|--model|--effort|--route|--flow|--reason|--spec|--profile)
           shift 2 ;;
         --*) shift ;;
         *) task="$1"; shift ;;
@@ -170,6 +174,7 @@ case "$cmd" in
     printf '%s' "$origin" > "$d/origin"
     printf '%s' "$request" > "$d/request"
     printf '%s' "$task" > "$d/task"
+    printf '%s' "${provider:-claude}" > "$d/provider"
     printf '%s' "$exec_args" > "$d/exec_args"
     printf 1 > "$d/attempt_n"
     printf 0 > "$d/turns"
@@ -191,8 +196,8 @@ case "$cmd" in
     done
     if [ "$all" -eq 1 ]; then
       runs=$(all_runs)
-      printf '{"schema":"af-board/1","projects":[{"id":"fake","runs":[%s],"cards":[%s]}],"global":{}}\n' \
-        "$(join_json run_json "$runs")" "$(join_json card_json "$runs")"
+      printf '{"schema":"af-board/1","projects":[{"id":"fake","path":"%s","board":{"runs":[%s],"cards":[%s]}}],"global":{}}\n' \
+        "$st" "$(join_json run_json "$runs")" "$(join_json card_json "$runs")"
       exit 0
     fi
     if [ -z "$run" ] || [ ! -d "$st/runs/$run" ]; then
@@ -272,7 +277,9 @@ case "$cmd" in
     child=""
     on_term() {
       printf 'TERM\n' >> "$d/signals"
-      [ -n "$child" ] && kill "$child" 2>/dev/null
+      if [ ! -f "$st/supervisor_term_keeps_worker" ]; then
+        [ -n "$child" ] && kill "$child" 2>/dev/null
+      fi
       rm -f "$d/worker_pid" "$gate"
       rmdir "$d/lock" 2>/dev/null
       exit 143

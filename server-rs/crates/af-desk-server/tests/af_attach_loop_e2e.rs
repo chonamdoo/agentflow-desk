@@ -8,11 +8,15 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_db::rooms::RoomActionProposalInsert;
+use af_desk_server::boot_hold::StartupStep;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
+use af_desk_server::features::af_cli::attach_plan::ATTACH_FIRST_INPUT;
 use af_desk_server::features::af_cli::cli::{
     AfSupervisedSpawn, scope_exec_argv, spawn_af_supervised,
 };
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::routes_wave0::HostRuntimeState;
+use af_desk_server::server::{RunningServer, spawn_server, spawn_server_with_attach_config};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -158,6 +162,14 @@ fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
     while !check() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+async fn wait_until_async(what: &str, mut check: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !check() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -1246,4 +1258,981 @@ fn invoker_fake_af_call_records_stay_whole_under_concurrency() {
     }
     assert_eq!(records, 24);
     let _ = fs::remove_dir_all(&root);
+}
+
+fn install_fake_provider(dir: &Path, name: &str, body: &str) -> PathBuf {
+    fs::create_dir_all(dir).expect("create fake provider dir");
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake provider");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake provider");
+    path
+}
+
+fn write_tools_lock_with_providers(
+    home: &Path,
+    af_bin: &Path,
+    claude_bin: &Path,
+    codex_bin: &Path,
+) {
+    fs::write(
+        home.join("tools.lock.json"),
+        json!({
+            "schema": 1,
+            "af": { "path": af_bin.display().to_string() },
+            "providers": {
+                "claude": { "path": claude_bin.display().to_string() },
+                "codex": { "path": codex_bin.display().to_string() }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write tools.lock.json");
+}
+
+struct AttachFixture {
+    server: Option<RunningServer>,
+    root: PathBuf,
+    lock_home: PathBuf,
+    data_dir: PathBuf,
+    af: FakeAf,
+}
+
+impl AttachFixture {
+    async fn start_with(
+        tag: &str,
+        host_mode: HostMode,
+        attach_cfg: Option<AfAttachConfig>,
+        claude_body: &str,
+        codex_body: &str,
+    ) -> Self {
+        let root = temp_root(tag);
+        let lock_home = root.join("lock");
+        let data_dir = root.join("data");
+        fs::create_dir_all(&lock_home).expect("create lock dir");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+        let bin_dir = root.join("bin");
+        let af = FakeAf::install(&bin_dir);
+        let claude_bin = install_fake_provider(&bin_dir, "claude", claude_body);
+        let codex_bin = install_fake_provider(&bin_dir, "codex", codex_body);
+        let state_root = root.join("state-a");
+        fs::create_dir_all(&state_root).expect("create state root");
+        af.knob("state_root", &state_root.display().to_string());
+        write_tools_lock_with_providers(&data_dir, &af.bin, &claude_bin, &codex_bin);
+        let server = spawn_server_with_attach_config(
+            Config {
+                port: 0,
+                host: "127.0.0.1".to_string(),
+                token: TOKEN.to_string(),
+                allowed_origins: Vec::new(),
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home: lock_home.clone(),
+                data_dir: Some(data_dir.clone()),
+                web_dir: None,
+                migrations_dir: Some(migrations_dir()),
+                version: "attach-loop-e2e".to_string(),
+                instance_id: "attach-loop-e2e".to_string(),
+                attach_port: None,
+                headless_host: false,
+                host_mode,
+                resume_cmd: None,
+            },
+            None,
+            attach_cfg,
+        )
+        .await
+        .expect("spawn server");
+        Self {
+            server: Some(server),
+            root,
+            lock_home,
+            data_dir,
+            af,
+        }
+    }
+
+    fn server(&self) -> &RunningServer {
+        self.server.as_ref().expect("server running")
+    }
+
+    async fn shutdown_server(&mut self) {
+        if let Some(srv) = self.server.take() {
+            srv.shutdown().await;
+        }
+    }
+
+    async fn restart_server(&mut self, host_mode: HostMode, attach_cfg: Option<AfAttachConfig>) {
+        self.shutdown_server().await;
+        let server = spawn_server_with_attach_config(
+            Config {
+                port: 0,
+                host: "127.0.0.1".to_string(),
+                token: TOKEN.to_string(),
+                allowed_origins: Vec::new(),
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home: self.lock_home.clone(),
+                data_dir: Some(self.data_dir.clone()),
+                web_dir: None,
+                migrations_dir: Some(migrations_dir()),
+                version: "attach-loop-e2e".to_string(),
+                instance_id: "attach-loop-e2e".to_string(),
+                attach_port: None,
+                headless_host: false,
+                host_mode,
+                resume_cmd: None,
+            },
+            None,
+            attach_cfg,
+        )
+        .await
+        .expect("restart server");
+        self.server = Some(server);
+    }
+
+    fn create_git_repo(&self, name: &str) -> PathBuf {
+        let repo_dir = self.root.join(name);
+        fs::create_dir_all(&repo_dir).expect("create repo dir");
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed");
+        repo_dir
+    }
+
+    fn open_db(&self) -> DeskDb {
+        DeskDb::open(&self.data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db")
+    }
+
+    async fn request(&self, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        let port = self.server().port();
+        let socket = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .expect("handshake");
+        tokio::spawn(conn);
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .body(Full::new(Bytes::from(body.to_string())))
+            .expect("build request");
+        let resp = sender.send_request(req).await.expect("send request");
+        let status = resp.status();
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect body")
+            .to_bytes();
+        (status, serde_json::from_slice(&raw).expect("parse json"))
+    }
+
+    async fn commit_room_delegation(&self, repo: &Path, exec_args: &[&str]) -> Value {
+        let (st, proj) = self
+            .request(
+                Method::POST,
+                "/api/projects",
+                json!({
+                    "id": "proj-attach",
+                    "name": "Attach Repo",
+                    "path": repo.display().to_string(),
+                    "defaultBranch": "main"
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{proj}");
+        let (st, bot) = self
+            .request(
+                Method::POST,
+                "/api/bots",
+                json!({
+                    "botId": "bot-attach",
+                    "slug": "attach-coder",
+                    "displayName": "코딩 봇",
+                    "role": "coding",
+                    "agentHarness": "claude"
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{bot}");
+        let (st, room) = self
+            .request(
+                Method::POST,
+                "/api/bots/rooms",
+                json!({
+                    "roomId": "room-attach",
+                    "name": "붙이기 룸",
+                    "mode": "coordinator",
+                    "members": ["bot-attach"],
+                    "autoRun": false
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{room}");
+        let card = self
+            .open_db()
+            .create_p4_room_action_proposal_card(
+                "room-attach",
+                None,
+                Some("bot-attach"),
+                &RoomActionProposalInsert {
+                    reason: "새 브랜치에서 구현 시작".to_string(),
+                    prompt: Some("Add endpoint".to_string()),
+                    options_json: r#"[{"optionId":"opt-code","actionKind":"start_coding_new_branch","label":"코딩 시작"}]"#.to_string(),
+                    expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+                },
+            )
+            .expect("create card");
+        let card_id = card["cardId"].as_str().expect("card id").to_string();
+        let (st, commit) = self
+            .request(
+                Method::POST,
+                &format!("/api/bots/rooms/room-attach/cards/{card_id}/commit"),
+                json!({
+                    "actionKind": "start_coding_new_branch",
+                    "params": {
+                        "projectId": "proj-attach",
+                        "branchName": "feat/attach",
+                        "task": "Implement attach",
+                        "provider": "claude",
+                        "execArgs": exec_args
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{commit}");
+        commit
+    }
+
+    fn start_fake_run(
+        &self,
+        origin: &str,
+        host: Option<&str>,
+        provider: &str,
+        exec_args: &[&str],
+    ) -> String {
+        let mut args = vec!["start", "--origin", origin, "--provider", provider];
+        if let Some(h) = host {
+            args.extend(["--host", h]);
+        }
+        for ea in exec_args {
+            args.extend(["--exec-arg", ea]);
+        }
+        args.push("task");
+        let out = self.af.run(&args);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let first = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .map(ToString::to_string)
+            .expect("requested line");
+        let val: Value = serde_json::from_str(&first).expect("requested json");
+        val["run"].as_str().expect("run id").to_string()
+    }
+}
+
+impl Drop for AttachFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.root.join("data-workspaces"));
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn manual_attach_config() -> AfAttachConfig {
+    AfAttachConfig {
+        poll_interval: Duration::from_secs(300),
+        exit_rewake_delay: Duration::from_secs(300),
+        shutdown_wait_timeout: Duration::from_secs(5),
+        admit_wait_timeout: Duration::from_secs(3),
+        max_log_bytes: 256 * 1024,
+    }
+}
+
+#[tokio::test]
+async fn attach_idle_and_hosted_here() {
+    let mut fx = AttachFixture::start_with(
+        "t1",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    let ready = fx.start_fake_run(
+        "card:t1ready",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "acceptEdits"],
+    );
+    let interactive = fx.start_fake_run("card:t1inter", Some(FAKE_HOST_ID), "claude", &[]);
+    let unsupported = fx.start_fake_run(
+        "card:t1agy",
+        Some(FAKE_HOST_ID),
+        "agy",
+        &["--permission-mode", "acceptEdits"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let report = attach.tick_once().await;
+    assert_eq!(report.attached_runs, vec![ready.clone()]);
+
+    wait_until_async("t1 ready run done", || {
+        fx.af.board_run(&ready)["desired"] == "done"
+    })
+    .await;
+    assert_eq!(fx.af.board_run(&ready)["turns"], 1);
+    assert_eq!(fx.af.board_run(&interactive)["turns"], 0);
+    assert_eq!(fx.af.board_run(&unsupported)["turns"], 0);
+
+    let scope_calls = fx.af.calls_of(("scope", "exec"));
+    assert_eq!(scope_calls.len(), 1, "{scope_calls:?}");
+    assert_eq!(scope_calls[0].flag("--run"), Some(ready.as_str()));
+
+    let status = attach.attach_status();
+    assert_eq!(
+        status
+            .self_refusals
+            .get("fake:card:t1inter")
+            .map(String::as_str),
+        Some("needs_interactive_session")
+    );
+    assert_eq!(
+        status
+            .self_refusals
+            .get("fake:card:t1agy")
+            .map(String::as_str),
+        Some("unsupported")
+    );
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_skips_no_host_and_other_host() {
+    let mut fx = AttachFixture::start_with(
+        "t2",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    let hostless = fx.start_fake_run(
+        "card:t2none",
+        None,
+        "claude",
+        &["--permission-mode", "acceptEdits"],
+    );
+    let other = fx.start_fake_run(
+        "card:t2other",
+        Some("0190a1b2-c3d4-7e5f-8a9b-000000009999"),
+        "claude",
+        &["--permission-mode", "acceptEdits"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let report = attach.tick_once().await;
+    assert!(report.attached_runs.is_empty(), "{report:?}");
+    assert!(fx.af.calls_of(("scope", "exec")).is_empty());
+    assert_eq!(fx.af.board_run(&hostless)["turns"], 0);
+    assert_eq!(fx.af.board_run(&other)["turns"], 0);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_refusals_are_skips() {
+    let mut fx = AttachFixture::start_with("t3", HostMode::Normal, None, "exit 0", "exit 0").await;
+    let repo = fx.create_git_repo("repo-t3");
+    let commit = fx
+        .commit_room_delegation(&repo, &["--permission-mode", "acceptEdits"])
+        .await;
+    assert_eq!(commit["execution"]["delegated"], true, "{commit}");
+    let delegation_id = commit["execution"]["delegationId"]
+        .as_str()
+        .expect("delegation id")
+        .to_string();
+    let run = commit["execution"]["afRunId"]
+        .as_str()
+        .expect("af run id")
+        .to_string();
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let mode_state = HostRuntimeState::new(HostMode::Normal);
+    let supervisor = AfAttachSupervisor::new(
+        fx.data_dir.clone(),
+        mode_state.mode_handle(),
+        None,
+        rx,
+        manual_attach_config(),
+    );
+
+    for code in ["run_not_live", "on_hold", "already_running", "busy"] {
+        fx.af.knob("next_refusal", code);
+        let report = supervisor.tick_once().await;
+        assert_eq!(
+            report.refused_runs,
+            vec![(run.clone(), code.to_string())],
+            "refusal {code}"
+        );
+        let rec = fx
+            .open_db()
+            .get_af_delegation(&delegation_id)
+            .expect("read delegation");
+        assert_eq!(
+            rec.status, "RUNNING",
+            "refusal {code} must not fail delegation"
+        );
+        assert_eq!(
+            fx.open_db().inbox_counts().expect("inbox").total,
+            0,
+            "refusal {code} must not create inbox items"
+        );
+    }
+
+    let after_busy = supervisor.tick_once().await;
+    assert_eq!(after_busy.attached_runs, vec![run.clone()]);
+    wait_until_async("t3 run completes after busy retry", || {
+        fx.af.board_run(&run)["desired"] == "done"
+    })
+    .await;
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 5);
+    supervisor.shutdown().await;
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_no_scope_reported_once() {
+    let mut fx = AttachFixture::start_with(
+        "t4",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    let run = fx.start_fake_run(
+        "card:t4noscope",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "acceptEdits"],
+    );
+    fx.af.knob("next_refusal", "no_scope");
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let first = attach.tick_once().await;
+    assert_eq!(
+        first.refused_runs,
+        vec![(run.clone(), "no_scope".to_string())]
+    );
+    let status = attach.attach_status();
+    let msg = status
+        .no_scope_runs
+        .get(&run)
+        .expect("no_scope guidance recorded");
+    assert!(msg.contains("af scope init"), "{msg}");
+
+    let second = attach.tick_once().await;
+    assert!(second.attached_runs.is_empty());
+    assert!(second.refused_runs.is_empty());
+    let third = attach.tick_once().await;
+    assert!(third.attached_runs.is_empty());
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 1);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_worker_exit_is_not_failure() {
+    let flag_name = format!("fail-once-{}", uuid::Uuid::new_v4());
+    let flag_path = std::env::temp_dir().join(&flag_name);
+    fs::write(&flag_path, "1").expect("write fail-once flag");
+    let claude_script = format!(
+        "if [ -f \"{}\" ]; then rm -f \"{}\"; exit 7; fi\nexit 0",
+        flag_path.display(),
+        flag_path.display()
+    );
+    let mut fx =
+        AttachFixture::start_with("t5", HostMode::Normal, None, &claude_script, "exit 0").await;
+    let repo = fx.create_git_repo("repo-t5");
+    let commit = fx
+        .commit_room_delegation(&repo, &["--permission-mode", "acceptEdits"])
+        .await;
+    assert_eq!(commit["execution"]["delegated"], true, "{commit}");
+    let delegation_id = commit["execution"]["delegationId"]
+        .as_str()
+        .expect("delegation id")
+        .to_string();
+    let run = commit["execution"]["afRunId"]
+        .as_str()
+        .expect("af run id")
+        .to_string();
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let mode_state = HostRuntimeState::new(HostMode::Normal);
+    let supervisor = AfAttachSupervisor::new(
+        fx.data_dir.clone(),
+        mode_state.mode_handle(),
+        None,
+        rx,
+        manual_attach_config(),
+    );
+
+    let first = supervisor.tick_once().await;
+    assert_eq!(first.attached_runs, vec![run.clone()]);
+    wait_until_async("failed worker exits and returns card to IDLE", || {
+        supervisor.attach_status().active_runs.is_empty()
+            && fx.af.board_run(&run)["card_state"] == "IDLE"
+    })
+    .await;
+    assert_eq!(fx.af.board_run(&run)["turns"], 0);
+    let rec = fx
+        .open_db()
+        .get_af_delegation(&delegation_id)
+        .expect("read delegation");
+    assert_eq!(rec.status, "RUNNING");
+    assert_eq!(fx.open_db().inbox_counts().expect("inbox").total, 0);
+
+    let second = supervisor.tick_once().await;
+    assert_eq!(second.attached_runs, vec![run.clone()]);
+    wait_until_async("t5 delegation reaches DONE_VERIFIED", || {
+        fx.open_db()
+            .get_af_delegation(&delegation_id)
+            .map(|r| r.status == "DONE_VERIFIED")
+            .unwrap_or(false)
+    })
+    .await;
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 2);
+    let _ = fs::remove_file(&flag_path);
+    supervisor.shutdown().await;
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_delegation_done_only_via_attach() {
+    let attach_cfg = AfAttachConfig {
+        poll_interval: Duration::from_secs(60),
+        exit_rewake_delay: Duration::from_millis(50),
+        shutdown_wait_timeout: Duration::from_secs(5),
+        admit_wait_timeout: Duration::from_secs(3),
+        max_log_bytes: 256 * 1024,
+    };
+    let mut fx_on = AttachFixture::start_with(
+        "t6-on",
+        HostMode::Normal,
+        Some(attach_cfg),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    fx_on.af.knob("turns_to_done", "2");
+    let repo_on = fx_on.create_git_repo("repo-t6-on");
+    let commit_on = fx_on
+        .commit_room_delegation(&repo_on, &["--permission-mode", "acceptEdits"])
+        .await;
+    assert_eq!(commit_on["execution"]["delegated"], true, "{commit_on}");
+    let del_on = commit_on["execution"]["delegationId"]
+        .as_str()
+        .expect("delegation id")
+        .to_string();
+    let run_on = commit_on["execution"]["afRunId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+
+    wait_until_async("t6 with attach loop reaches DONE_VERIFIED", || {
+        fx_on
+            .open_db()
+            .get_af_delegation(&del_on)
+            .map(|r| r.status == "DONE_VERIFIED")
+            .unwrap_or(false)
+    })
+    .await;
+    assert_eq!(fx_on.af.board_run(&run_on)["turns"], 2);
+    assert_eq!(fx_on.af.calls_of(("scope", "exec")).len(), 2);
+    fx_on.shutdown_server().await;
+
+    let mut fx_off =
+        AttachFixture::start_with("t6-off", HostMode::Normal, None, "exit 0", "exit 0").await;
+    fx_off.af.knob("turns_to_done", "2");
+    let repo_off = fx_off.create_git_repo("repo-t6-off");
+    let commit_off = fx_off
+        .commit_room_delegation(&repo_off, &["--permission-mode", "acceptEdits"])
+        .await;
+    assert_eq!(commit_off["execution"]["delegated"], true, "{commit_off}");
+    let del_off = commit_off["execution"]["delegationId"]
+        .as_str()
+        .expect("delegation id")
+        .to_string();
+    let run_off = commit_off["execution"]["afRunId"]
+        .as_str()
+        .expect("run id")
+        .to_string();
+
+    wait_until_async("t6 twin poller runs at least twice", || {
+        fx_off.af.calls_of(("status", "")).len() >= 2
+    })
+    .await;
+    assert_eq!(fx_off.af.board_run(&run_off)["turns"], 0);
+    assert!(fx_off.af.calls_of(("scope", "exec")).is_empty());
+    let rec_off = fx_off
+        .open_db()
+        .get_af_delegation(&del_off)
+        .expect("read twin delegation");
+    assert_eq!(rec_off.status, "RUNNING");
+    fx_off.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_survives_db_wipe_and_restart() {
+    let mut fx = AttachFixture::start_with(
+        "t8",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "2");
+    let run = fx.start_fake_run(
+        "card:t8wipe",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "acceptEdits"],
+    );
+
+    let attach1 = fx.server().af_attach().expect("attach1");
+    assert_eq!(attach1.tick_once().await.attached_runs, vec![run.clone()]);
+    wait_until_async("turn 1 finished", || {
+        fx.af.board_run(&run)["turns"] == 1 && fx.af.board_run(&run)["card_state"] == "IDLE"
+    })
+    .await;
+    fx.shutdown_server().await;
+
+    for db_file in ["agentflow.db", "agentflow.db-wal", "agentflow.db-shm"] {
+        let _ = fs::remove_file(fx.data_dir.join(db_file));
+    }
+    let stale_status = fx.data_dir.join("af-attach").join("stale-old.json");
+    fs::create_dir_all(stale_status.parent().expect("parent")).expect("create af-attach");
+    fs::write(&stale_status, "{\"scope\":\"admitted\"}\n").expect("write stale status");
+
+    fx.restart_server(HostMode::Normal, Some(manual_attach_config()))
+        .await;
+    assert!(
+        !stale_status.exists(),
+        "stale status file under af-attach must be removed on boot"
+    );
+
+    let attach2 = fx.server().af_attach().expect("attach2");
+    assert_eq!(attach2.tick_once().await.attached_runs, vec![run.clone()]);
+    wait_until_async("turn 2 completes after db wipe and restart", || {
+        fx.af.board_run(&run)["turns"] == 2 && fx.af.board_run(&run)["desired"] == "done"
+    })
+    .await;
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_blocked_in_boot_hold_and_quarantine() {
+    for (tag, mode) in [
+        ("t9-bh", HostMode::BootHold),
+        ("t9-q", HostMode::Quarantine),
+    ] {
+        let mut fx =
+            AttachFixture::start_with(tag, mode, Some(manual_attach_config()), "exit 0", "exit 0")
+                .await;
+        assert!(
+            !fx.server()
+                .executed_startup_steps()
+                .contains(&StartupStep::SpawnAfAttachLoop),
+            "mode={mode:?} must not execute SpawnAfAttachLoop"
+        );
+        assert!(
+            fx.server().af_attach().is_none(),
+            "mode={mode:?} must not spawn AfAttachSupervisor"
+        );
+
+        let run = fx.start_fake_run(
+            "card:t9blocked",
+            Some(FAKE_HOST_ID),
+            "claude",
+            &["--permission-mode", "acceptEdits"],
+        );
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let mode_state = HostRuntimeState::new(mode);
+        let direct = AfAttachSupervisor::new(
+            fx.data_dir.clone(),
+            mode_state.mode_handle(),
+            None,
+            rx,
+            manual_attach_config(),
+        );
+        let report = direct.tick_once().await;
+        assert!(report.attached_runs.is_empty(), "mode={mode:?}");
+        assert!(
+            fx.af.calls_of(("scope", "exec")).is_empty(),
+            "mode={mode:?} must produce 0 scope exec calls"
+        );
+        assert_eq!(fx.af.board_run(&run)["turns"], 0);
+        fx.shutdown_server().await;
+    }
+}
+
+#[tokio::test]
+async fn attach_shutdown_terms_supervisor_only() {
+    let root_marker = temp_root("t10-worker");
+    fs::create_dir_all(&root_marker).expect("create marker dir");
+    let worker_pid_file = root_marker.join("worker.pid");
+    let worker_signals_file = root_marker.join("worker.signals");
+    let worker_release_file = root_marker.join("worker.release");
+    let worker_done_file = root_marker.join("worker.done");
+    let worker_script = format!(
+        "trap 'printf \"TERM\\n\" >> \"{sigs}\"' TERM\n\
+         trap 'printf \"INT\\n\" >> \"{sigs}\"' INT\n\
+         trap 'printf \"HUP\\n\" >> \"{sigs}\"' HUP\n\
+         printf '%s' \"$$\" > \"{pid}\"\n\
+         i=0\n\
+         while [ ! -f \"{rel}\" ] && [ \"$i\" -lt 300 ]; do\n\
+           sleep 0.02\n\
+           i=$((i + 1))\n\
+         done\n\
+         printf 'clean_exit\\n' > \"{done}\"\n\
+         exit 0",
+        sigs = worker_signals_file.display(),
+        pid = worker_pid_file.display(),
+        rel = worker_release_file.display(),
+        done = worker_done_file.display(),
+    );
+
+    let mut fx = AttachFixture::start_with(
+        "t10",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        &worker_script,
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("supervisor_term_keeps_worker", "1");
+    let run = fx.start_fake_run(
+        "card:t10shut",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "acceptEdits"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    assert_eq!(attach.tick_once().await.attached_runs, vec![run.clone()]);
+    wait_until_async("t10 worker started", || {
+        worker_pid_file.is_file() && fx.af.board_run(&run)["card_state"] == "WORKING"
+    })
+    .await;
+
+    fx.shutdown_server().await;
+
+    fs::write(&worker_release_file, "go").expect("release worker");
+    wait_until_async("t10 worker exits cleanly", || worker_done_file.is_file()).await;
+
+    assert_eq!(
+        fx.af.run_file(&run, "signals").trim(),
+        "TERM",
+        "supervisor must receive SIGTERM on normal shutdown"
+    );
+    let worker_signals = fs::read_to_string(&worker_signals_file).unwrap_or_default();
+    assert!(
+        worker_signals.is_empty(),
+        "worker pid must not receive any signal from Desk, got: {worker_signals:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&worker_done_file)
+            .unwrap_or_default()
+            .trim(),
+        "clean_exit"
+    );
+    let _ = fs::remove_dir_all(&root_marker);
+}
+
+#[tokio::test]
+async fn attach_abort_goes_through_af() {
+    let mut fx = AttachFixture::start_with(
+        "t11",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "while [ ! -f never-created ]; do sleep 0.05; done",
+        "exit 0",
+    )
+    .await;
+    let repo = fx.create_git_repo("repo-t11");
+    let (st, start_resp) = fx
+        .request(
+            Method::POST,
+            "/api/af/start",
+            json!({
+                "project": repo.display().to_string(),
+                "card": "t11abort",
+                "task": "long work",
+                "execArgs": ["--permission-mode", "acceptEdits"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{start_resp}");
+    let run = only_run_dir(&fx.af);
+
+    wait_until_async("t11 run enters WORKING", || {
+        fx.af.board_run(&run)["card_state"] == "WORKING"
+    })
+    .await;
+
+    let (st, abort_resp) = fx
+        .request(
+            Method::POST,
+            "/api/af/abort-run",
+            json!({
+                "project": repo.display().to_string(),
+                "run": run
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{abort_resp}");
+    assert_eq!(abort_resp["code"], 0, "{abort_resp}");
+    assert_eq!(fx.af.calls_of(("abort", "")).len(), 1);
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    wait_until_async("t11 cancelled and supervisor exited", || {
+        fx.af.board_run(&run)["card_state"] == "CANCELLED"
+            && attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+
+    let after = attach.tick_once().await;
+    assert!(after.attached_runs.is_empty(), "{after:?}");
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 1);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_no_human_marker_and_first_input() {
+    let record_dir = temp_root("t12-rec");
+    fs::create_dir_all(&record_dir).expect("create record dir");
+    let claude_rec = record_dir.join("claude.log");
+    let codex_rec = record_dir.join("codex.log");
+    let synthetic_secret = ["ghp", "_1234567890abcdefghijklmnopqrstuvwxyz"].concat();
+    let make_script = |out: &Path| {
+        format!(
+            "printf 'HUMAN %s\\n' \"${{AF_HUMAN_SURFACE:-unset}}\" > \"{p}\"\n\
+             for a in \"$@\"; do printf 'ARG %s\\n' \"$a\" >> \"{p}\"; done\n\
+             printf 'leaked %s\\n' \"{secret}\"\n\
+             exit 0",
+            p = out.display(),
+            secret = synthetic_secret
+        )
+    };
+    let mut fx = AttachFixture::start_with(
+        "t12",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        &make_script(&claude_rec),
+        &make_script(&codex_rec),
+    )
+    .await;
+
+    let run_claude = fx.start_fake_run(
+        "card:t12claude",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &[
+            "--permission-mode",
+            "acceptEdits",
+            "--model",
+            "claude-sonnet-4-5",
+        ],
+    );
+    let run_codex = fx.start_fake_run(
+        "card:t12codex",
+        Some(FAKE_HOST_ID),
+        "codex",
+        &["-c", "approval_policy=\"never\"", "-m", "gpt-5.4"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let report = attach.tick_once().await;
+    assert_eq!(report.attached_runs.len(), 2, "{report:?}");
+
+    wait_until_async("t12 both workers finish", || {
+        fx.af.board_run(&run_claude)["turns"] == 1
+            && fx.af.board_run(&run_codex)["turns"] == 1
+            && attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+
+    for verb in [("host", "id"), ("status", ""), ("scope", "exec")] {
+        let calls = fx.af.calls_of(verb);
+        assert!(!calls.is_empty(), "expected calls for {verb:?}");
+        for call in calls {
+            assert_eq!(
+                call.human, "unset",
+                "{verb:?} must not set AF_HUMAN_SURFACE: {call:?}"
+            );
+        }
+    }
+
+    let parse_worker_rec = |path: &Path| -> (String, Vec<String>) {
+        let raw = fs::read_to_string(path).expect("read worker rec");
+        let mut human = String::new();
+        let mut args = Vec::new();
+        for line in raw.lines() {
+            if let Some(v) = line.strip_prefix("HUMAN ") {
+                human = v.to_string();
+            } else if let Some(v) = line.strip_prefix("ARG ") {
+                args.push(v.to_string());
+            }
+        }
+        (human, args)
+    };
+
+    let (claude_human, claude_args) = parse_worker_rec(&claude_rec);
+    assert_eq!(claude_human, "unset");
+    assert!(claude_args.iter().any(|a| a == ATTACH_FIRST_INPUT));
+    assert!(!ATTACH_FIRST_INPUT.to_ascii_lowercase().contains("continue"));
+    assert!(
+        claude_args.windows(4).any(|w| {
+            w == [
+                "--permission-mode",
+                "acceptEdits",
+                "--model",
+                "claude-sonnet-4-5",
+            ]
+        }),
+        "claude exec_args missing: {claude_args:?}"
+    );
+
+    let (codex_human, codex_args) = parse_worker_rec(&codex_rec);
+    assert_eq!(codex_human, "unset");
+    assert_eq!(
+        codex_args.last().map(String::as_str),
+        Some(ATTACH_FIRST_INPUT)
+    );
+    assert!(
+        codex_args
+            .windows(4)
+            .any(|w| w == ["-c", "approval_policy=\"never\"", "-m", "gpt-5.4"]),
+        "codex exec_args missing: {codex_args:?}"
+    );
+
+    let log_file = fx
+        .data_dir
+        .join("af-attach")
+        .join("logs")
+        .join(format!("{run_claude}-1.log"));
+    let log_raw = fs::read_to_string(&log_file).expect("read attach log");
+    assert!(
+        !log_raw.contains(&synthetic_secret),
+        "attach log must redact secrets: {log_raw}"
+    );
+
+    let _ = fs::remove_dir_all(&record_dir);
+    fx.shutdown_server().await;
 }

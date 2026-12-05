@@ -60,6 +60,7 @@ pub struct Batch3State {
     pub progress_heartbeat_interval: Mutex<Option<Duration>>,
     pub local_mcp_endpoint: Mutex<Option<String>>,
     pub model_discovery: Mutex<Option<Arc<crate::model_discovery::ModelDiscoveryCache>>>,
+    pub af_attach: Mutex<Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
 }
@@ -155,6 +156,21 @@ impl Batch3State {
             .lock()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    pub fn set_af_attach(
+        &self,
+        attach: Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>,
+    ) {
+        if let Ok(mut guard) = self.af_attach.lock() {
+            *guard = attach;
+        }
+    }
+
+    pub fn notify_af_start(&self, cwd: Option<&Path>, host_id: Option<&str>) {
+        if let Some(attach) = self.af_attach.lock().ok().and_then(|guard| guard.clone()) {
+            attach.notify_start(cwd, host_id);
+        }
     }
 }
 
