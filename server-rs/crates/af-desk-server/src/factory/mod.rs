@@ -398,7 +398,9 @@ async fn handle_project_autonomy_put(
             }
         };
     let core_mode = loop_task::parse_autonomy_mode(mode);
-    if let Err(err) = validate_limits_for_mode(core_mode, &effective_limits) {
+    if requires_autonomous_gate
+        && let Err(err) = validate_limits_for_mode(core_mode, &effective_limits)
+    {
         return limit_validation_error_response(err, ctx);
     }
 

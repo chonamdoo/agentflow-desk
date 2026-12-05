@@ -285,7 +285,9 @@ fn read_verified_file(path: &Path) -> Result<String, VisionError> {
         )));
     }
     let file = open_read_no_follow(path)?;
-    let fd_meta = file.metadata().map_err(|err| VisionError::Io(err.to_string()))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|err| VisionError::Io(err.to_string()))?;
     if !fd_meta.is_file() {
         return Err(VisionError::InvalidPath(format!(
             "Vision target is not a regular file: {}",
@@ -563,11 +565,22 @@ mod tests {
 
     #[test]
     fn rejects_traversal_absolute_and_non_vision_override_paths() {
-        for bad in ["../VISION.md", "/etc/passwd", "a/../../outside.md", "foo\0bar"] {
+        for bad in [
+            "../VISION.md",
+            "/etc/passwd",
+            "a/../../outside.md",
+            "foo\0bar",
+        ] {
             let err = validate_relative_vision_path(bad).expect_err("must reject");
             assert!(matches!(err, VisionError::InvalidPath(_)), "path={bad}");
         }
-        for disallowed in [".git/config", "package.json", ".envrc", "README.md", ".agent-flow/other.md"] {
+        for disallowed in [
+            ".git/config",
+            "package.json",
+            ".envrc",
+            "README.md",
+            ".agent-flow/other.md",
+        ] {
             let err = validate_allowed_vision_override_path(disallowed)
                 .expect_err("non-vision override must be rejected");
             assert!(
@@ -624,7 +637,10 @@ mod tests {
         let err_put = write_project_vision(&root, DEFAULT_VISION_REL_PATH, None, "overwrite")
             .expect_err("writing through symlinked root vision must fail");
         assert!(matches!(err_put, VisionError::SymlinkRejected(_)));
-        assert_eq!(fs::read_to_string(&secret).expect("secret intact"), "SECRET");
+        assert_eq!(
+            fs::read_to_string(&secret).expect("secret intact"),
+            "SECRET"
+        );
 
         fs::remove_file(root.join("VISION.md")).expect("remove symlink");
         symlink(&outside, root.join(".agent-flow")).expect("symlink .agent-flow dir");

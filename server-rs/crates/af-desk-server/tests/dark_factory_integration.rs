@@ -1011,6 +1011,38 @@ async fn autonomy_put_requires_daily_budget_for_autonomous_modes_and_preserves_s
     assert_eq!(st, StatusCode::OK);
     assert_eq!(manual_ok["mode"], "manual");
 
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        &format!("/api/projects/{pid}"),
+        Some(json!({ "factoryLimits": { "autoMerge": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, downgrade) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "manual" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "manual downgrade must not be blocked by stored limits: {downgrade}"
+    );
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        &format!("/api/projects/{pid}"),
+        Some(json!({ "factoryLimits": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
     for autonomous_mode in ["software_factory", "dark_factory"] {
         let (st, err) = http_req(
             port,
