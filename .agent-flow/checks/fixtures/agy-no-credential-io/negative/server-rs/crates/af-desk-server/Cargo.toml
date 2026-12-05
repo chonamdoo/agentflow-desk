@@ -1,0 +1,10 @@
+[package]
+name = "af-desk-server-fixture"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+security-framework.workspace = true
+
+[dependencies.keyring]
+version = "3"

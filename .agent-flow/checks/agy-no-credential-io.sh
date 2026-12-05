@@ -247,7 +247,7 @@ function has_agy_const_ref(code,    k) {
 }
 
 function has_bare_fs_io_call(code,    k) {
-  for (k in bare_fs_imports) {
+  for (k in bare_fs_io_imports) {
     if (index(code, k) > 0 && code ~ ("(^|[^A-Za-z0-9_.])" k "[[:space:]]*\\(")) {
       return 1
     }
@@ -255,20 +255,66 @@ function has_bare_fs_io_call(code,    k) {
   return 0
 }
 
-function record_bare_fs_imports(code,    tmp, parts, n, j, item) {
+function has_bare_fs_probe_call(code,    k) {
+  for (k in bare_fs_probe_imports) {
+    if (index(code, k) > 0 && code ~ ("(^|[^A-Za-z0-9_.])" k "[[:space:]]*\\(")) {
+      return 1
+    }
+  }
+  return 0
+}
+
+function parse_fs_use_statement(stmt,    tmp, parts, n, j, entry, orig, alias_name, words, nw) {
+  tmp = stmt
+  sub(/^.*fs::/, "", tmp)
+  gsub(/[\{\};]/, " ", tmp)
+  n = split(tmp, parts, /,/)
+  for (j = 1; j <= n; j++) {
+    entry = trim_ws(parts[j])
+    if (entry == "") {
+      continue
+    }
+    nw = split(entry, words, /[[:space:]]+/)
+    orig = words[1]
+    alias_name = orig
+    if (nw >= 3 && words[2] == "as") {
+      alias_name = words[3]
+    }
+    if (orig == "read" || orig == "read_to_string" || orig == "read_dir" || orig == "read_link" || orig == "copy" || orig == "rename" || orig == "hard_link") {
+      bare_fs_io_imports[alias_name] = 1
+    } else if (orig == "exists" || orig == "try_exists" || orig == "metadata" || orig == "symlink_metadata") {
+      bare_fs_probe_imports[alias_name] = 1
+    }
+  }
+}
+
+function record_bare_fs_imports(code) {
+  if (in_fs_use) {
+    fs_use_buf = fs_use_buf " " code
+    if (index(code, ";") > 0) {
+      parse_fs_use_statement(fs_use_buf)
+      in_fs_use = 0
+      fs_use_buf = ""
+    }
+    return
+  }
   if (index(code, "fs::") == 0 || code !~ /(^|[^A-Za-z0-9_])use[[:space:]]+(std::|tokio::)?fs::/) {
     return
   }
-  tmp = code
-  sub(/^.*fs::/, "", tmp)
-  gsub(/[\{\};]/, " ", tmp)
-  n = split(tmp, parts, /[,[:space:]]+/)
-  for (j = 1; j <= n; j++) {
-    item = parts[j]
-    if (item == "read" || item == "read_to_string" || item == "read_dir" || item == "read_link" || item == "copy" || item == "rename" || item == "hard_link") {
-      bare_fs_imports[item] = 1
-    }
+  if (index(code, ";") > 0) {
+    parse_fs_use_statement(code)
+  } else {
+    in_fs_use = 1
+    fs_use_buf = code
   }
+}
+
+function is_allowlisted_probe_fn(path, fn_name) {
+  return (path == "server-rs/crates/af-desk-server/src/agy_account.rs" && fn_name == "is_agy_dir_initialized")
+}
+
+function is_allowlisted_is_dir_fn(path, fn_name) {
+  return (path == "server-rs/crates/af-desk-server/src/agy_account.rs" && (fn_name == "is_agy_dir_initialized" || fn_name == "resolve_agy_account_env"))
 }
 
 function check_cargo_toml(path,    line_no, raw, nocmt) {
@@ -277,8 +323,10 @@ function check_cargo_toml(path,    line_no, raw, nocmt) {
     line_no++
     nocmt = raw
     sub(/#.*$/, "", nocmt)
-    if (nocmt ~ /^[[:space:]]*(security-framework|security-framework-sys|keyring|secret-service)[[:space:]]*=/) {
+    if (nocmt ~ /^[[:space:]]*(security-framework|security-framework-sys|keyring|secret-service)([[:space:]]*\.[[:space:]]*[A-Za-z0-9_-]+)*[[:space:]]*=/) {
       emit_violation(path, line_no, "keychain crate dependency is forbidden (T1)")
+    } else if (nocmt ~ /^[[:space:]]*\[[^\]]*(\.|^\[)[[:space:]]*(security-framework|security-framework-sys|keyring|secret-service)([[:space:]]*\]|\.)/) {
+      emit_violation(path, line_no, "keychain crate dependency table is forbidden (T1)")
     }
   }
   close(path)
@@ -292,18 +340,21 @@ function reset_fn_state() {
   fn_has_agy_path = 0
   fn_io_line = 0
   fn_probe_line = 0
+  fn_is_dir_line = 0
   fn_has_sec_lit = 0
   fn_cmd_line = 0
   fn_emitted_io = 0
   fn_emitted_probe = 0
+  fn_emitted_is_dir = 0
   fn_emitted_sec = 0
 }
 
 BEGIN {
   cfg_test_re = "^#\\[[[:space:]]*cfg[[:space:]]*\\([[:space:]]*test[[:space:]]*\\)[[:space:]]*\\]"
   agy_path_re = "\"[^\"]*(\\.gemini|antigravity-cli)[^\"]*\""
-  fs_io_re = "(^|[^A-Za-z0-9_])((std::|tokio::)?fs::(read|read_to_string|read_dir|read_link|copy|rename|hard_link)|((std::|tokio::)?fs::)?(File::open|OpenOptions::new))[[:space:]]*\\("
-  fs_probe_re = "(^|[^A-Za-z0-9_])((std::|tokio::)?fs::(metadata|symlink_metadata)|\\.exists)[[:space:]]*\\("
+  fs_io_re = "(^|[^A-Za-z0-9_])((std::|tokio::)?fs::(read|read_to_string|read_dir|read_link|copy|rename|hard_link)|((std::|tokio::)?fs::)?(File::open|File::options|OpenOptions::new))[[:space:]]*\\(|\\.(read_dir|read_link)[[:space:]]*\\("
+  fs_probe_re = "(^|[^A-Za-z0-9_])(std::|tokio::)?fs::(exists|try_exists|metadata|symlink_metadata)[[:space:]]*\\(|\\.(exists|try_exists|metadata|symlink_metadata|is_file)[[:space:]]*\\("
+  fs_is_dir_re = "\\.is_dir[[:space:]]*\\("
   keychain_api_re = "(^|[^A-Za-z0-9_])(security_framework|SecItemCopyMatching|SecKeychainFindGenericPassword|SecKeychainFindInternetPassword|SecKeychainItemCopyContent|SecKeychainCopyDefault|SecKeychainSearchCreateFromAttributes|CredReadW|CredReadA|CredEnumerateW|CredEnumerateA)([^A-Za-z0-9_]|$)"
   keychain_use_re = "(^|[^A-Za-z0-9_])(keyring|secret_service)::|^[[:space:]]*(pub[[:space:]]+)?use[[:space:]]+(keyring|secret_service)([^A-Za-z0-9_]|$)"
   keychain_subcmd_re = "\"(find-generic-password|find-internet-password|dump-keychain)\""
@@ -326,8 +377,11 @@ BEGIN {
   pending_cfg_item = 0
   in_cfg_test = 0
   cfg_depth = 0
+  in_fs_use = 0
+  fs_use_buf = ""
   split("", agy_consts)
-  split("", bare_fs_imports)
+  split("", bare_fs_io_imports)
+  split("", bare_fs_probe_imports)
   reset_fn_state()
   state["block_comment"] = 0
   state["in_str"] = 0
@@ -446,8 +500,9 @@ BEGIN {
     }
 
     line_has_agy_path = (line_has_agy_lit || has_agy_const_ref(clean))
-    line_has_fs_io = ((index(clean, "fs::") > 0 || index(clean, "File::open") > 0 || index(clean, "OpenOptions::new") > 0) && clean ~ fs_io_re) || has_bare_fs_io_call(clean)
-    line_has_fs_probe = ((index(clean, "exists") > 0 || index(clean, "metadata") > 0) && clean ~ fs_probe_re)
+    line_has_fs_io = ((index(clean, "fs::") > 0 || index(clean, "File::open") > 0 || index(clean, "File::options") > 0 || index(clean, "OpenOptions::new") > 0 || index(clean, ".read_dir") > 0 || index(clean, ".read_link") > 0) && clean ~ fs_io_re) || has_bare_fs_io_call(clean)
+    line_has_fs_probe = ((index(clean, "exists") > 0 || index(clean, "metadata") > 0 || index(clean, ".is_file") > 0) && clean ~ fs_probe_re) || has_bare_fs_probe_call(clean)
+    line_has_fs_is_dir = (index(clean, ".is_dir") > 0 && clean ~ fs_is_dir_re)
     line_has_sec_lit = (index(nocmt, "security") > 0 && nocmt ~ sec_lit_re)
     line_has_cmd_new = (index(clean, "Command::new") > 0 && clean ~ cmd_new_re)
 
@@ -458,10 +513,17 @@ BEGIN {
       }
     }
 
-    if (line_has_agy_path && line_has_fs_probe && cur_fn_name != "is_agy_dir_initialized") {
-      emit_violation(path, line_no, "filesystem probe on .gemini or antigravity-cli path is only allowlisted in is_agy_dir_initialized (T1)")
+    if (line_has_agy_path && line_has_fs_probe && !is_allowlisted_probe_fn(path, cur_fn_name)) {
+      emit_violation(path, line_no, "filesystem probe on .gemini or antigravity-cli path is only allowlisted in agy_account::is_agy_dir_initialized (T1)")
       if (in_fn) {
         fn_emitted_probe = 1
+      }
+    }
+
+    if (line_has_agy_path && line_has_fs_is_dir && !is_allowlisted_is_dir_fn(path, cur_fn_name)) {
+      emit_violation(path, line_no, "directory probe on .gemini or antigravity-cli path is only allowlisted in agy_account.rs (T1)")
+      if (in_fn) {
+        fn_emitted_is_dir = 1
       }
     }
 
@@ -475,6 +537,9 @@ BEGIN {
       if (line_has_fs_probe && !fn_probe_line) {
         fn_probe_line = line_no
       }
+      if (line_has_fs_is_dir && !fn_is_dir_line) {
+        fn_is_dir_line = line_no
+      }
       if (line_has_sec_lit) {
         fn_has_sec_lit = 1
       }
@@ -485,9 +550,13 @@ BEGIN {
         emit_violation(path, fn_io_line, "file read/copy/rename in function touching .gemini or antigravity-cli path is forbidden (T1)")
         fn_emitted_io = 1
       }
-      if (!fn_emitted_probe && fn_has_agy_path && fn_probe_line > 0 && cur_fn_name != "is_agy_dir_initialized") {
-        emit_violation(path, fn_probe_line, "filesystem probe on .gemini or antigravity-cli path is only allowlisted in is_agy_dir_initialized (T1)")
+      if (!fn_emitted_probe && fn_has_agy_path && fn_probe_line > 0 && !is_allowlisted_probe_fn(path, cur_fn_name)) {
+        emit_violation(path, fn_probe_line, "filesystem probe on .gemini or antigravity-cli path is only allowlisted in agy_account::is_agy_dir_initialized (T1)")
         fn_emitted_probe = 1
+      }
+      if (!fn_emitted_is_dir && fn_has_agy_path && fn_is_dir_line > 0 && !is_allowlisted_is_dir_fn(path, cur_fn_name)) {
+        emit_violation(path, fn_is_dir_line, "directory probe on .gemini or antigravity-cli path is only allowlisted in agy_account.rs (T1)")
+        fn_emitted_is_dir = 1
       }
       if (!fn_emitted_sec && fn_has_sec_lit && fn_cmd_line > 0) {
         emit_violation(path, fn_cmd_line, "invoking security CLI in function referencing security binary is forbidden (T1)")

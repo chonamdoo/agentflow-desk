@@ -259,6 +259,8 @@ function reset_fn_state() {
   fn_depth = 0
   fn_has_agy_bin_lit = 0
   fn_has_agy_shell_cmd = 0
+  fn_has_cmd_arg_agy = 0
+  fn_any_cmd_line = 0
   fn_cmd_line = 0
   fn_cmd_is_shell_or_var = 0
   fn_emitted_launch = 0
@@ -273,7 +275,7 @@ BEGIN {
   agy_bin_lit_re = "\"([^\"]*/)?agy\""
   agy_shell_str_re = "\"([^\"]*[[:space:];&|/])?agy([[:space:]]+[^\"]*)?\""
   cmd_new_re = "Command::new[[:space:]]*\\("
-  cmd_new_non_agy_literal_re = "Command::new[[:space:]]*\\([[:space:]]*\"(git|kill|/bin/kill|curl|df|/usr/bin/sips|open|tccutil|sudo|/usr/bin/id|id|tasklist)\""
+  cmd_new_non_agy_literal_re = "Command::new[[:space:]]*\\([[:space:]]*\"(git|kill|/bin/kill|curl|df|/usr/bin/sips|tccutil|/usr/bin/id|id|tasklist)\""
   cmd_arg_agy_re = "\\.(arg|args)[[:space:]]*\\([^)]*\"([^\"]*/)?agy\""
   count = 0
   printf "{\"schemaVersion\":\"af-arch-check/1\",\"violations\":["
@@ -435,23 +437,40 @@ BEGIN {
         }
       }
 
+      if (index(nocmt, "agy") > 0 && nocmt ~ cmd_arg_agy_re) {
+        emit_violation(path, line_no, "launching agy binary via command wrapper outside allowlisted modules is forbidden (T2)")
+        if (in_fn) {
+          fn_has_cmd_arg_agy = 1
+          fn_emitted_launch = 1
+        }
+      }
+
       if (in_fn) {
         if (index(nocmt, "agy") > 0) {
           if (nocmt ~ agy_bin_lit_re) {
             fn_has_agy_bin_lit = 1
           }
-          if (nocmt ~ agy_shell_str_re || nocmt ~ cmd_arg_agy_re) {
+          if (nocmt ~ agy_shell_str_re) {
             fn_has_agy_shell_cmd = 1
           }
         }
-        if (has_cmd_call && clean ~ cmd_new_re && nocmt !~ cmd_new_non_agy_literal_re) {
-          if (!fn_cmd_line) {
-            fn_cmd_line = line_no
+        if (has_cmd_call && clean ~ cmd_new_re) {
+          if (!fn_any_cmd_line) {
+            fn_any_cmd_line = line_no
           }
-          fn_cmd_is_shell_or_var = 1
+          if (nocmt !~ cmd_new_non_agy_literal_re) {
+            if (!fn_cmd_line) {
+              fn_cmd_line = line_no
+            }
+            fn_cmd_is_shell_or_var = 1
+          }
         }
         if (!fn_emitted_launch && fn_cmd_is_shell_or_var && (fn_has_agy_bin_lit || fn_has_agy_shell_cmd)) {
           emit_violation(path, fn_cmd_line, "launching agy binary outside allowlisted modules is forbidden (T2)")
+          fn_emitted_launch = 1
+        }
+        if (!fn_emitted_launch && fn_any_cmd_line > 0 && fn_has_cmd_arg_agy) {
+          emit_violation(path, fn_any_cmd_line, "launching agy binary via command wrapper outside allowlisted modules is forbidden (T2)")
           fn_emitted_launch = 1
         }
         if (fn_depth <= 0) {
