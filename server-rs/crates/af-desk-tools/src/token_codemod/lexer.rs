@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Ident,
@@ -198,8 +200,10 @@ impl Lexer<'_> {
         let mut chars = rest.char_indices();
         let (_, first) = chars.next()?;
         if first == '\\' {
-            let close = rest[1..].find('\'')?;
-            return Some(quote + 1 + 1 + close + 1);
+            let (escaped_at, escaped) = chars.next()?;
+            let after_escape = escaped_at + escaped.len_utf8();
+            let close = rest[after_escape..].find('\'')?;
+            return Some(quote + 1 + after_escape + close + 1);
         }
         let (second_at, second) = chars.next()?;
         (second == '\'').then_some(quote + 1 + second_at + 1)
@@ -263,9 +267,117 @@ pub fn parse_number(text: &str) -> Option<f32> {
     body.parse::<f32>().ok()
 }
 
+pub fn outer_attribute_end(src: &str, tokens: &[Token], hash: usize) -> Option<usize> {
+    let open = hash + 1;
+    let is_outer = tokens.get(hash).is_some_and(|t| t.is_punct(src, "#"))
+        && tokens.get(open).is_some_and(|t| t.is_punct(src, "["));
+    if !is_outer {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (offset, token) in tokens[open..].iter().enumerate() {
+        if token.is_punct(src, "[") {
+            depth += 1;
+        } else if token.is_punct(src, "]") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(open + offset + 1);
+            }
+        }
+    }
+    None
+}
+
+pub fn attributes_before(src: &str, tokens: &[Token], item: usize) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut end = item;
+    while end > 0 && tokens[end - 1].is_punct(src, "]") {
+        let mut depth = 0usize;
+        let mut open = None;
+        for k in (0..end).rev() {
+            if tokens[k].is_punct(src, "]") {
+                depth += 1;
+            } else if tokens[k].is_punct(src, "[") {
+                depth -= 1;
+                if depth == 0 {
+                    open = Some(k);
+                    break;
+                }
+            }
+        }
+        let Some(open) = open.filter(|o| *o > 0 && tokens[o - 1].is_punct(src, "#")) else {
+            break;
+        };
+        found.push(open + 1..end - 1);
+        end = open - 1;
+    }
+    found
+}
+
+pub fn is_cfg_attribute(src: &str, body: &[Token]) -> bool {
+    body.first().is_some_and(|t| t.is_ident(src, "cfg"))
+}
+
+pub fn is_test_attribute(src: &str, body: &[Token]) -> bool {
+    let texts: Vec<&str> = body.iter().map(|t| t.text(src)).collect();
+    match texts.as_slice() {
+        ["test"] | ["cfg", "(", "test", ")"] => return true,
+        [.., ":", ":", "test"] => return true,
+        ["cfg", "(", "all", "(", rest @ ..] => {
+            let mut depth = 0usize;
+            for text in rest {
+                match *text {
+                    "(" => depth += 1,
+                    ")" if depth == 0 => break,
+                    ")" => depth -= 1,
+                    "test" if depth == 0 => return true,
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escaped_quote_char_literals_do_not_swallow_code() {
+        let src = "let q = ['\\'','\"']; let b = [b'\\'',b'\"']; let r = ['\\\\', '\\u{2019}']; px(7.0); matches!(c, '\\''|'\"'); \"px(8.0)\"";
+        let numbers: Vec<&str> = texts(src)
+            .into_iter()
+            .filter(|(k, _)| *k == Kind::Number)
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(numbers, vec!["7.0"]);
+    }
+
+    #[test]
+    fn reads_test_and_cfg_attributes() {
+        let src = "#[cfg(test)] #[allow(x)] fn a() {} #[cfg(all(feature = \"x\", test))] fn b() {} #[cfg(not(test))] fn c() {} #[tokio::test] fn d() {}";
+        let tokens = tokenize(src);
+        let fns: Vec<usize> = (0..tokens.len())
+            .filter(|i| tokens[*i].is_ident(src, "fn"))
+            .collect();
+        let test_flags: Vec<bool> = fns
+            .iter()
+            .map(|i| {
+                attributes_before(src, &tokens, *i)
+                    .into_iter()
+                    .any(|r| is_test_attribute(src, &tokens[r]))
+            })
+            .collect();
+        assert_eq!(test_flags, vec![true, true, false, true]);
+        let cfg_count = attributes_before(src, &tokens, fns[0])
+            .into_iter()
+            .filter(|r| is_cfg_attribute(src, &tokens[r.clone()]))
+            .count();
+        assert_eq!(cfg_count, 1);
+        assert_eq!(outer_attribute_end(src, &tokens, 0), Some(7));
+    }
 
     fn texts(src: &str) -> Vec<(Kind, &str)> {
         tokenize(src)

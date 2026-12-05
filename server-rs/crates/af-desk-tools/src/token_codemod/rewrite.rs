@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
+use super::imports::{ImportEdit, file_scope_uses, import_edit, imported_modules};
 use super::lexer::{Kind, Token, tokenize};
 use super::scan::{matching_brace, scan_source};
 use super::table::TokenTable;
 
-const THEME_PATH: [&str; 2] = ["crate", "theme"];
 const QUALIFIED_PREFIX: &str = "crate::theme::";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,11 +18,33 @@ pub struct Substitution {
     pub value: f32,
 }
 
-pub fn plan_source(src: &str, table: &TokenTable) -> Result<Vec<Substitution>, String> {
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Plan {
+    pub substitutions: Vec<Substitution>,
+    pub import: Option<ImportEdit>,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.substitutions.is_empty() && self.import.is_none()
+    }
+}
+
+struct Candidate {
+    line: usize,
+    range: Range<usize>,
+    token: String,
+    value: f32,
+    at_file_scope: bool,
+}
+
+pub fn plan_source(src: &str, table: &TokenTable) -> Result<Plan, String> {
     let tokens = tokenize(src);
-    let imported = imported_theme_modules(src, &tokens);
+    let uses = file_scope_uses(src, &tokens);
+    let imported = imported_modules(&uses, false);
+    let conditional = imported_modules(&uses, true);
     let nested = inline_module_ranges(src, &tokens);
-    let mut plan = Vec::new();
+    let mut candidates = Vec::new();
     for site in scan_source(src, table).px_literals {
         if !site.resolution.class.substitutable() || site.negative {
             continue;
@@ -39,103 +61,74 @@ pub fn plan_source(src: &str, table: &TokenTable) -> Result<Vec<Substitution>, S
                 site.line, site.value
             ));
         }
-        let root = token.split("::").next().unwrap_or_default();
-        let at_file_scope = !nested.iter().any(|r| r.contains(&site.literal.start));
-        let after = if at_file_scope && imported.contains(root) {
-            token.clone()
-        } else {
-            format!("{QUALIFIED_PREFIX}{token}")
-        };
-        plan.push(Substitution {
+        candidates.push(Candidate {
             line: site.line,
-            before: src[site.literal.clone()].to_string(),
+            at_file_scope: !nested.iter().any(|r| r.contains(&site.literal.start)),
             range: site.literal,
-            after,
             token,
             value: site.value,
         });
     }
-    Ok(plan)
+    let needed: BTreeSet<String> = candidates
+        .iter()
+        .filter(|c| c.at_file_scope)
+        .map(|c| root_module(&c.token).to_string())
+        .filter(|root| !imported.contains(root) && !conditional.contains(root))
+        .collect();
+    let import = if needed.is_empty() {
+        None
+    } else {
+        import_edit(src, &uses, &needed)
+    };
+    let short_ok =
+        |root: &str| imported.contains(root) || (import.is_some() && needed.contains(root));
+    let substitutions = candidates
+        .into_iter()
+        .map(|c| {
+            let after = if c.at_file_scope && short_ok(root_module(&c.token)) {
+                c.token.clone()
+            } else {
+                format!("{QUALIFIED_PREFIX}{}", c.token)
+            };
+            Substitution {
+                line: c.line,
+                before: src[c.range.clone()].to_string(),
+                range: c.range,
+                after,
+                token: c.token,
+                value: c.value,
+            }
+        })
+        .collect();
+    Ok(Plan {
+        substitutions,
+        import,
+    })
 }
 
-pub fn apply_plan(src: &str, plan: &[Substitution]) -> String {
+fn root_module(token: &str) -> &str {
+    token.split("::").next().unwrap_or_default()
+}
+
+pub fn apply_plan(src: &str, plan: &Plan) -> String {
+    let mut edits: Vec<(&Range<usize>, &str)> = plan
+        .substitutions
+        .iter()
+        .map(|s| (&s.range, s.after.as_str()))
+        .collect();
+    if let Some(import) = &plan.import {
+        edits.push((&import.range, import.after.as_str()));
+    }
+    edits.sort_by_key(|(range, _)| (range.start, range.end));
     let mut out = String::with_capacity(src.len());
     let mut cursor = 0usize;
-    for sub in plan {
-        out.push_str(&src[cursor..sub.range.start]);
-        out.push_str(&sub.after);
-        cursor = sub.range.end;
+    for (range, text) in edits {
+        out.push_str(&src[cursor..range.start]);
+        out.push_str(text);
+        cursor = range.end;
     }
     out.push_str(&src[cursor..]);
     out
-}
-
-fn imported_theme_modules(src: &str, tokens: &[Token]) -> BTreeSet<String> {
-    let mut modules = BTreeSet::new();
-    let mut depth = 0usize;
-    for (i, token) in tokens.iter().enumerate() {
-        if token.is_punct(src, "{") {
-            depth += 1;
-        } else if token.is_punct(src, "}") {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && token.is_ident(src, "use") {
-            collect_theme_use(src, &tokens[i + 1..], &mut modules);
-        }
-    }
-    modules
-}
-
-fn collect_theme_use(src: &str, rest: &[Token], modules: &mut BTreeSet<String>) {
-    let mut k = 0usize;
-    for segment in THEME_PATH {
-        let matches = rest.get(k).is_some_and(|t| t.is_ident(src, segment))
-            && rest.get(k + 1).is_some_and(|t| t.is_punct(src, ":"))
-            && rest.get(k + 2).is_some_and(|t| t.is_punct(src, ":"));
-        if !matches {
-            return;
-        }
-        k += 3;
-    }
-    let Some(head) = rest.get(k) else {
-        return;
-    };
-    if head.kind == Kind::Ident {
-        let is_plain = rest.get(k + 1).is_some_and(|t| t.is_punct(src, ";"));
-        if is_plain {
-            modules.insert(head.text(src).to_string());
-        }
-        return;
-    }
-    if !head.is_punct(src, "{") {
-        return;
-    }
-    let mut depth = 0usize;
-    for (offset, token) in rest[k..].iter().enumerate() {
-        if token.is_punct(src, "{") {
-            depth += 1;
-            continue;
-        }
-        if token.is_punct(src, "}") {
-            depth -= 1;
-            if depth == 0 {
-                return;
-            }
-            continue;
-        }
-        if depth != 1 || token.kind != Kind::Ident {
-            continue;
-        }
-        let at = k + offset;
-        let prev_ok = rest
-            .get(at - 1)
-            .is_some_and(|t| t.is_punct(src, "{") || t.is_punct(src, ","));
-        let next_ok = rest
-            .get(at + 1)
-            .is_some_and(|t| t.is_punct(src, ",") || t.is_punct(src, "}"));
-        if prev_ok && next_ok {
-            modules.insert(token.text(src).to_string());
-        }
-    }
 }
 
 fn inline_module_ranges(src: &str, tokens: &[Token]) -> Vec<Range<usize>> {
@@ -173,13 +166,38 @@ mod tests {
     }
 
     #[test]
-    fn qualifies_tokens_unless_imported_at_file_scope() {
+    fn adds_missing_modules_to_the_file_scope_theme_import() {
         let src = "use crate::theme::space;\nfn f() {\n    use crate::theme::radius;\n    div().gap(px(8.0)).rounded(px(7.0));\n}\n";
-        let expected = "use crate::theme::space;\nfn f() {\n    use crate::theme::radius;\n    div().gap(px(space::S2U)).rounded(px(crate::theme::radius::SM));\n}\n";
+        let expected = "use crate::theme::{radius, space};\nfn f() {\n    use crate::theme::radius;\n    div().gap(px(space::S2U)).rounded(px(radius::SM));\n}\n";
         assert_eq!(rewrite(src), expected);
 
-        let grouped =
-            "use crate::theme::{space::S2U, radius as r};\nfn f() {\n    div().gap(px(8.0));\n}\n";
-        assert!(rewrite(grouped).contains("px(crate::theme::space::S2U)"));
+        let grouped = "use crate::theme::{ThemePalette, radius as r};\nfn f() {\n    div().gap(px(8.0));\n}\n";
+        let expected = "use crate::theme::{ThemePalette, radius as r, space};\nfn f() {\n    div().gap(px(space::S2U));\n}\n";
+        assert_eq!(rewrite(grouped), expected);
+    }
+
+    #[test]
+    fn inserts_a_sorted_theme_import_when_none_exists() {
+        let src = "use gpui::px;\n\nuse crate::state::Model;\nuse crate::ui_components::chip;\n\nfn f() {\n    div().gap(px(8.0)).rounded(px(7.0));\n}\n";
+        let expected = "use gpui::px;\n\nuse crate::state::Model;\nuse crate::theme::{radius, space};\nuse crate::ui_components::chip;\n\nfn f() {\n    div().gap(px(space::S2U)).rounded(px(radius::SM));\n}\n";
+        assert_eq!(rewrite(src), expected);
+
+        let no_crate_use = "use gpui::px;\n\nfn f() {\n    div().gap(px(8.0));\n}\n";
+        let expected = "use gpui::px;\n\nuse crate::theme::space;\n\nfn f() {\n    div().gap(px(space::S2U));\n}\n";
+        assert_eq!(rewrite(no_crate_use), expected);
+    }
+
+    #[test]
+    fn conditional_imports_do_not_count_and_test_items_are_left_alone() {
+        let src = "#[cfg(test)]\nuse crate::theme::space;\nuse crate::theme::radius;\n\nfn f() {\n    div().gap(px(8.0));\n}\n\n#[cfg(test)]\nfn helper() {\n    div().gap(px(8.0));\n}\n";
+        let expected = "#[cfg(test)]\nuse crate::theme::space;\nuse crate::theme::radius;\n\nfn f() {\n    div().gap(px(crate::theme::space::S2U));\n}\n\n#[cfg(test)]\nfn helper() {\n    div().gap(px(8.0));\n}\n";
+        assert_eq!(rewrite(src), expected);
+    }
+
+    #[test]
+    fn inline_modules_get_qualified_paths() {
+        let src = "use crate::theme::space;\nmod inner {\n    fn f() {\n        div().gap(px(8.0));\n    }\n}\n";
+        let expected = "use crate::theme::space;\nmod inner {\n    fn f() {\n        div().gap(px(crate::theme::space::S2U));\n    }\n}\n";
+        assert_eq!(rewrite(src), expected);
     }
 }

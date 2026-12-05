@@ -1,3 +1,4 @@
+pub mod imports;
 pub mod lexer;
 pub mod report;
 pub mod rewrite;
@@ -7,14 +8,17 @@ pub mod table;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use report::FileSummary;
-use rewrite::{Substitution, apply_plan, plan_source};
+use rewrite::{Plan, apply_plan, plan_source};
 use scan::scan_source;
 use table::TokenTable;
 
 pub const DEFAULT_ROOT: &str = "experiments/desk-gpui/crates/desk-gpui/src";
 const THEME_FILE: &str = "theme.rs";
+const RUSTFMT: &str = "rustfmt";
+const RUSTFMT_ARGS: [&str; 2] = ["--edition", "2024"];
 const EXCLUDED_FILES: [&str; 3] = ["theme.rs", "design_tokens.rs", "ui_components.rs"];
 const EXCLUDED_DIRS: [&str; 2] = ["ui_components/", "gallery/"];
 const TEST_DIR_SEGMENTS: [&str; 6] = [
@@ -175,6 +179,7 @@ fn run(options: &Options, stdout: &mut dyn Write) -> Result<(), String> {
         Mode::DryRun | Mode::Apply => {
             let apply = options.mode == Mode::Apply;
             let mut total = 0usize;
+            let mut imports = 0usize;
             let mut touched = 0usize;
             for rel in &files {
                 let src = read(&options.root, rel)?;
@@ -183,19 +188,59 @@ fn run(options: &Options, stdout: &mut dyn Write) -> Result<(), String> {
                     continue;
                 }
                 write_plan(stdout, rel, &plan).map_err(io)?;
-                total += plan.len();
+                total += plan.substitutions.len();
+                imports += usize::from(plan.import.is_some());
                 touched += 1;
                 if apply {
                     let path = options.root.join(rel);
-                    fs::write(&path, apply_plan(&src, &plan))
+                    let rewritten = keep_rustfmt_clean(&src, apply_plan(&src, &plan))
+                        .map_err(|e| format!("{rel}: {e}"))?;
+                    fs::write(&path, rewritten)
                         .map_err(|e| format!("write {}: {e}", path.display()))?;
                 }
             }
             let verb = if apply { "applied" } else { "dry-run" };
-            writeln!(stdout, "{verb}: {total} substitutions in {touched} files").map_err(io)?;
+            writeln!(
+                stdout,
+                "{verb}: {total} substitutions and {imports} import edits in {touched} files"
+            )
+            .map_err(io)?;
         }
     }
     Ok(())
+}
+
+fn keep_rustfmt_clean(original: &str, rewritten: String) -> Result<String, String> {
+    if rustfmt(original)? != original {
+        return Ok(rewritten);
+    }
+    rustfmt(&rewritten)
+}
+
+fn rustfmt(src: &str) -> Result<String, String> {
+    let mut child = Command::new(RUSTFMT)
+        .args(RUSTFMT_ARGS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("run {RUSTFMT}: {e}"))?;
+    child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("{RUSTFMT} stdin unavailable"))?
+        .write_all(src.as_bytes())
+        .map_err(|e| format!("write to {RUSTFMT}: {e}"))?;
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("wait for {RUSTFMT}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{RUSTFMT} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|e| format!("{RUSTFMT} output: {e}"))
 }
 
 fn selected_files(options: &Options) -> Result<Vec<String>, String> {
@@ -220,8 +265,16 @@ fn read(root: &Path, rel: &str) -> Result<String, String> {
     fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))
 }
 
-fn write_plan(out: &mut dyn Write, rel: &str, plan: &[Substitution]) -> std::io::Result<()> {
-    for sub in plan {
+fn write_plan(out: &mut dyn Write, rel: &str, plan: &Plan) -> std::io::Result<()> {
+    if let Some(import) = &plan.import {
+        writeln!(
+            out,
+            "{rel}:{}: import crate::theme::{{{}}}",
+            import.line,
+            import.added.join(", ")
+        )?;
+    }
+    for sub in &plan.substitutions {
         writeln!(
             out,
             "{rel}:{}: px({}) -> px({})",

@@ -5,6 +5,7 @@ use crate::theme::{ThemePalette, radius, space};
 pub fn render(palette: &ThemePalette) -> impl Styled {
     let label = "px(10.0)";
     let raw = r#"px(6.0)"#;
+    let quote = ['\'', '"'];
     let limit = px(120.0).max(px(4.0));
     div()
         .gap(px(6.0))
@@ -25,6 +26,11 @@ pub fn render(palette: &ThemePalette) -> impl Styled {
         .top(px(-2.0))
         .left(px(0.0))
         .gap(px(8.0))
+        .pl(px(12.))
+        .pr(px(12.00))
+        .mb(px(1.2e1))
+        .ml(px(12.0_f32))
+        .gap(gpui::px(4.0))
         .p(px(space::S2U * 2.0))
         .p_2()
         .rounded_md()
@@ -34,6 +40,7 @@ pub fn render(palette: &ThemePalette) -> impl Styled {
         .max_h(limit)
         .child(label)
         .child(raw)
+        .child(quote.len().to_string())
         .child(palette.name())
 }
 
@@ -46,6 +53,11 @@ mod inner {
             .rounded(px(9.0))
             .child(super::render_label())
     }
+}
+
+#[cfg(test)]
+fn probe() -> impl Styled {
+    div().gap(px(6.0))
 }
 
 #[cfg(test)]

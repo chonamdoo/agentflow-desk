@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::lexer::{Kind, Token, parse_number, tokenize};
+use super::lexer::{Kind, Token, is_test_attribute, outer_attribute_end, parse_number, tokenize};
 use super::table::{TokenEntry, TokenTable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -67,6 +67,7 @@ const BORDER: [&str; 7] = [
     "border", "border_t", "border_b", "border_l", "border_r", "border_x", "border_y",
 ];
 
+const GPUI_CRATE: &str = "gpui";
 const REM_PX: f32 = 16.0;
 const BOX_SUFFIX_REMS: [(&str, f32); 29] = [
     ("0p5", 0.125),
@@ -312,15 +313,15 @@ pub struct FileScan {
 
 pub fn scan_source(src: &str, table: &TokenTable) -> FileScan {
     let tokens = tokenize(src);
-    let skipped = test_module_ranges(src, &tokens);
+    let skipped = test_item_ranges(src, &tokens);
     let in_test = |offset: usize| skipped.iter().any(|r| r.contains(&offset));
     let mut scan = FileScan::default();
     for i in 0..tokens.len() {
         if in_test(tokens[i].start) {
             continue;
         }
-        if is_px_call(src, &tokens, i) {
-            match px_literal_arg(src, &tokens, i) {
+        if let Some(call_start) = px_call_start(src, &tokens, i) {
+            match px_literal_arg(src, &tokens, call_start, i) {
                 Some(site) if site.value != 0.0 => {
                     let mut site = site;
                     site.resolution = resolve(table, site.usage.group(), site.value);
@@ -340,13 +341,19 @@ pub fn scan_source(src: &str, table: &TokenTable) -> FileScan {
     scan
 }
 
-fn is_px_call(src: &str, tokens: &[Token], i: usize) -> bool {
+fn px_call_start(src: &str, tokens: &[Token], i: usize) -> Option<usize> {
     let token = tokens[i];
     if !token.is_ident(src, "px") || !tokens.get(i + 1).is_some_and(|t| t.is_punct(src, "(")) {
-        return false;
+        return None;
+    }
+    let punct_at = |k: usize, text: &str| tokens.get(k).is_some_and(|t| t.is_punct(src, text));
+    if i >= 2 && punct_at(i - 1, ":") && punct_at(i - 2, ":") {
+        let is_gpui_path =
+            i >= 3 && tokens[i - 3].is_ident(src, GPUI_CRATE) && !(i >= 4 && punct_at(i - 4, ":"));
+        return is_gpui_path.then(|| i - 3);
     }
     let prev = i.checked_sub(1).map(|p| tokens[p]);
-    !prev.is_some_and(|p| p.is_punct(src, ".") || p.is_ident(src, "fn"))
+    (!prev.is_some_and(|p| p.is_punct(src, ".") || p.is_ident(src, "fn"))).then_some(i)
 }
 
 fn closing_paren(src: &str, tokens: &[Token], open: usize) -> Option<usize> {
@@ -364,7 +371,7 @@ fn closing_paren(src: &str, tokens: &[Token], open: usize) -> Option<usize> {
     None
 }
 
-fn px_literal_arg(src: &str, tokens: &[Token], i: usize) -> Option<PxSite> {
+fn px_literal_arg(src: &str, tokens: &[Token], call_start: usize, i: usize) -> Option<PxSite> {
     let close = closing_paren(src, tokens, i + 1)?;
     let inner = &tokens[i + 2..close];
     let (negative, number) = match inner {
@@ -379,7 +386,7 @@ fn px_literal_arg(src: &str, tokens: &[Token], i: usize) -> Option<PxSite> {
     }
     let magnitude = parse_number(number.text(src))?;
     let value = if negative { -magnitude } else { magnitude };
-    let method = method_receiving(src, tokens, i, close);
+    let method = method_receiving(src, tokens, call_start, close);
     let usage = method.as_deref().map_or(Usage::Other, Usage::from_method);
     let start = if negative {
         inner[0].start
@@ -505,67 +512,44 @@ pub fn helper_value(name: &str) -> Option<(Usage, f32)> {
     None
 }
 
-pub fn test_module_ranges(src: &str, tokens: &[Token]) -> Vec<Range<usize>> {
+pub fn test_item_ranges(src: &str, tokens: &[Token]) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
-        if !is_cfg_test_attr(src, tokens, i) {
+        let Some(attr_end) = outer_attribute_end(src, tokens, i) else {
             i += 1;
             continue;
-        }
-        let mut j = i + 7;
-        while tokens.get(j).is_some_and(|t| t.is_punct(src, "#")) {
-            j = skip_attribute(src, tokens, j);
-        }
-        if tokens.get(j).is_some_and(|t| t.is_ident(src, "pub")) {
-            j += 1;
-            if tokens.get(j).is_some_and(|t| t.is_punct(src, "(")) {
-                j = closing_paren(src, tokens, j).map_or(tokens.len(), |c| c + 1);
-            }
-        }
-        let is_inline_mod = tokens.get(j).is_some_and(|t| t.is_ident(src, "mod"))
-            && tokens.get(j + 1).is_some_and(|t| t.kind == Kind::Ident)
-            && tokens.get(j + 2).is_some_and(|t| t.is_punct(src, "{"));
-        if is_inline_mod {
-            let open = j + 2;
-            let close = matching_brace(src, tokens, open).unwrap_or(tokens.len() - 1);
-            ranges.push(tokens[open].start..tokens[close].end);
-            i = close + 1;
+        };
+        if !is_test_attribute(src, &tokens[i + 2..attr_end - 1]) {
+            i = attr_end;
             continue;
         }
-        i = j.max(i + 1);
+        let mut item = attr_end;
+        while let Some(next) = outer_attribute_end(src, tokens, item) {
+            item = next;
+        }
+        let last = item_end(src, tokens, item).unwrap_or(tokens.len() - 1);
+        ranges.push(tokens[i].start..tokens[last].end);
+        i = last + 1;
     }
     ranges
 }
 
-fn is_cfg_test_attr(src: &str, tokens: &[Token], i: usize) -> bool {
-    let Some(window) = tokens.get(i..i + 7) else {
-        return false;
-    };
-    let expected = ["#", "[", "cfg", "(", "test", ")", "]"];
-    window
-        .iter()
-        .zip(expected)
-        .all(|(t, text)| t.text(src) == text)
-}
-
-fn skip_attribute(src: &str, tokens: &[Token], hash: usize) -> usize {
-    let open = hash + 1;
-    if !tokens.get(open).is_some_and(|t| t.is_punct(src, "[")) {
-        return hash + 1;
-    }
-    let mut depth = 0usize;
-    for (offset, token) in tokens[open..].iter().enumerate() {
-        if token.is_punct(src, "[") {
-            depth += 1;
-        } else if token.is_punct(src, "]") {
-            depth -= 1;
-            if depth == 0 {
-                return open + offset + 1;
+fn item_end(src: &str, tokens: &[Token], start: usize) -> Option<usize> {
+    let mut nesting = 0usize;
+    for (offset, token) in tokens.get(start..)?.iter().enumerate() {
+        let at = start + offset;
+        match token.text(src) {
+            "(" | "[" if token.kind == Kind::Punct => nesting += 1,
+            ")" | "]" if token.kind == Kind::Punct => nesting = nesting.saturating_sub(1),
+            ";" if token.kind == Kind::Punct && nesting == 0 => return Some(at),
+            "{" if token.kind == Kind::Punct && nesting == 0 => {
+                return matching_brace(src, tokens, at);
             }
+            _ => {}
         }
     }
-    tokens.len()
+    None
 }
 
 pub fn matching_brace(src: &str, tokens: &[Token], open: usize) -> Option<usize> {
@@ -581,4 +565,37 @@ pub fn matching_brace(src: &str, tokens: &[Token], open: usize) -> Option<usize>
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THEME: &str = "pub mod space {\n    pub const S2U: f32 = 8.0;\n}\n";
+
+    fn table() -> TokenTable {
+        TokenTable::parse(THEME).expect("theme")
+    }
+
+    #[test]
+    fn gpui_path_calls_keep_their_receiving_method() {
+        let src =
+            "fn f() {\n    div().gap(gpui::px(8.0)).gap(other::px(8.0)).gap(::gpui::px(8.0));\n}\n";
+        let scan = scan_source(src, &table());
+        let sites: Vec<(Usage, Option<&str>)> = scan
+            .px_literals
+            .iter()
+            .map(|s| (s.usage, s.resolution.token.as_deref()))
+            .collect();
+        assert_eq!(sites, vec![(Usage::Gap, Some("space::S2U"))]);
+    }
+
+    #[test]
+    fn test_only_items_are_not_scanned() {
+        let src = "fn live() {\n    div().gap(px(8.0));\n}\n#[cfg(test)]\nfn helper() {\n    div().gap(px(8.0));\n}\n#[cfg(all(test, feature = \"x\"))]\nimpl Probe {\n    fn f() {\n        div().p_2().gap(px(8.0));\n    }\n}\n#[cfg(test)]\nconst EDGE: Pixels = px(8.0);\n#[test]\nfn case() {\n    div().gap(px(8.0));\n}\n#[cfg(not(test))]\nfn shipped() {\n    div().gap(px(8.0));\n}\n";
+        let scan = scan_source(src, &table());
+        let lines: Vec<usize> = scan.px_literals.iter().map(|s| s.line).collect();
+        assert_eq!(lines, vec![2, 22]);
+        assert!(scan.helpers.is_empty());
+    }
 }

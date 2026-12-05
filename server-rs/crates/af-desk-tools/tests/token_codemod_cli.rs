@@ -4,7 +4,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_af-token-codemod");
-const TARGETS: [&str; 2] = ["pane.rs", "nested/inner.rs"];
+const TARGETS: [&str; 4] = [
+    "pane.rs",
+    "nested/inner.rs",
+    "nested/plain.rs",
+    "nested/wide.rs",
+];
 const QUALIFIED_PREFIX: &str = "crate::theme::";
 
 fn fixture() -> PathBuf {
@@ -103,7 +108,8 @@ fn px_arguments(src: &str) -> Vec<String> {
 }
 
 fn evaluate(arg: &str, theme: &BTreeMap<String, f32>) -> String {
-    if let Ok(value) = arg.parse::<f32>() {
+    let numeric = arg.trim_end_matches("f32").replace('_', "");
+    if let Ok(value) = numeric.parse::<f32>() {
         return format!("value:{value}");
     }
     let path = arg.strip_prefix(QUALIFIED_PREFIX).unwrap_or(arg);
@@ -143,7 +149,7 @@ fn apply_keeps_every_px_value_and_matches_expected_output() {
         assert_eq!(after, expected, "{rel}: output differs from expected");
     }
     assert!(
-        out.ends_with("applied: 16 substitutions in 2 files\n"),
+        out.ends_with("applied: 25 substitutions and 3 import edits in 4 files\n"),
         "{out}"
     );
 
@@ -156,7 +162,10 @@ fn apply_keeps_every_px_value_and_matches_expected_output() {
     }
 
     let again = stdout(&run(&root, "--apply"));
-    assert_eq!(again, "applied: 0 substitutions in 0 files\n");
+    assert_eq!(
+        again,
+        "applied: 0 substitutions and 0 import edits in 0 files\n"
+    );
 }
 
 #[test]
@@ -165,14 +174,22 @@ fn dry_run_is_deterministic_and_writes_nothing() {
     let first = stdout(&run(&root, "--dry-run"));
     let second = stdout(&run(&root, "--dry-run"));
     assert_eq!(first, second);
-    assert!(first.contains("pane.rs:10: px(6.0) -> px(space::S1_5U)\n"));
-    assert!(first.contains("pane.rs:45: px(12.0) -> px(crate::theme::space::S3U)\n"));
-    assert!(
-        first
-            .contains("nested/inner.rs:9: px(12.0) -> px(crate::theme::type_scale::legacy::T12)\n")
-    );
+    let expected_lines = [
+        "pane.rs:3: import crate::theme::{border, type_scale}",
+        "pane.rs:11: px(6.0) -> px(space::S1_5U)",
+        "pane.rs:33: px(4.0) -> px(space::S1U)",
+        "pane.rs:52: px(12.0) -> px(crate::theme::space::S3U)",
+        "nested/inner.rs:9: px(12.0) -> px(type_scale::legacy::T12)",
+        "nested/plain.rs:4: import crate::theme::{radius, space}",
+    ];
+    for line in expected_lines {
+        assert!(
+            first.lines().any(|l| l == line),
+            "missing `{line}`:\n{first}"
+        );
+    }
     assert!(!first.contains("ui_components.rs"));
-    assert!(first.ends_with("dry-run: 16 substitutions in 2 files\n"));
+    assert!(first.ends_with("dry-run: 25 substitutions and 3 import edits in 4 files\n"));
 
     for rel in TARGETS {
         assert_eq!(
@@ -189,8 +206,9 @@ fn report_classifies_value_by_usage() {
     let report = stdout(&run(&root, "--report"));
     assert_eq!(report, stdout(&run(&root, "--report")));
     let expected_lines = [
-        "files: 2",
-        "padding      spacing           4            2            2            0            0            0            0",
+        "files: 4",
+        "padding      spacing           7            5            2            0            0            0            0",
+        "margin       spacing           3            3            0            0            0            0            0",
         "spacing            16 off-scale    -                               1",
         "size              240 dim          -                               1",
         "text               13 off-scale    -                               1",
@@ -200,7 +218,7 @@ fn report_classifies_value_by_usage() {
         "(not a method argument)               1",
         "[px expression] px(...) holding a non-zero literal inside an expression: 1",
         "border       border            1            0            0            0            1            0            0",
-        "totals: px-literal=25 px-expression=1 helper=4 substitutable-now=16",
+        "totals: px-literal=34 px-expression=1 helper=4 substitutable-now=25",
     ];
     for line in expected_lines {
         assert!(

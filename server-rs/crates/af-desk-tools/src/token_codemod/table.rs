@@ -1,4 +1,4 @@
-use super::lexer::{Kind, Token, parse_number, tokenize};
+use super::lexer::{Kind, Token, attributes_before, is_cfg_attribute, parse_number, tokenize};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TokenEntry {
@@ -27,22 +27,29 @@ impl TokenTable {
         let mut i = 0usize;
         while i < tokens.len() {
             let token = tokens[i];
+            let item_depth = modules.last().map_or(0, |(_, body)| *body);
             if token.is_punct(theme_src, "{") {
                 depth += 1;
             } else if token.is_punct(theme_src, "}") {
-                depth = depth.saturating_sub(1);
-                if modules.last().is_some_and(|(_, d)| *d == depth) {
+                if modules.last().is_some_and(|(_, body)| *body == depth) {
                     modules.pop();
                 }
-            } else if let Some(name) = inline_module_name(theme_src, &tokens, i) {
-                modules.push((name.to_string(), depth));
-                depth += 1;
-                i += 3;
-                continue;
-            } else if !modules.is_empty()
-                && let Some(entry) = f32_const(theme_src, &tokens, i, &modules)
+                depth = depth.saturating_sub(1);
+            } else if token.is_ident(theme_src, "pub")
+                && depth == item_depth
+                && !is_conditional(theme_src, &tokens, i)
             {
-                entries.push(entry);
+                if let Some(name) = inline_module_name(theme_src, &tokens, i + 1) {
+                    depth += 1;
+                    modules.push((name.to_string(), depth));
+                    i += 4;
+                    continue;
+                }
+                if !modules.is_empty()
+                    && let Some(entry) = f32_const(theme_src, &tokens, i + 1, &modules)
+                {
+                    entries.push(entry);
+                }
             }
             i += 1;
         }
@@ -66,6 +73,12 @@ impl TokenTable {
             .find(|e| e.path() == path)
             .map(|e| e.value)
     }
+}
+
+fn is_conditional(src: &str, tokens: &[Token], item: usize) -> bool {
+    attributes_before(src, tokens, item)
+        .into_iter()
+        .any(|body| is_cfg_attribute(src, &tokens[body]))
 }
 
 fn inline_module_name<'a>(src: &'a str, tokens: &[Token], i: usize) -> Option<&'a str> {
@@ -129,5 +142,13 @@ mod tests {
             ]
         );
         assert_eq!(table.value_of("space::legacy::PX3"), Some(3.0));
+    }
+
+    #[test]
+    fn ignores_private_nested_conditional_and_test_consts() {
+        let src = "pub mod space {\n    pub const S2U: f32 = 8.0;\n    const PRIVATE: f32 = 9.0;\n    pub(crate) const CRATE: f32 = 10.0;\n    pub fn step() -> f32 {\n        pub const LOCAL: f32 = 11.0;\n        LOCAL\n    }\n    #[cfg(target_os = \"macos\")]\n    pub const MAC: f32 = 12.0;\n    mod hidden {\n        pub const HIDDEN: f32 = 13.0;\n    }\n    #[cfg(test)]\n    pub mod fixtures {\n        pub const FIXTURE: f32 = 14.0;\n    }\n}\n#[cfg(test)]\nmod tests {\n    pub mod space {\n        pub const TEST_ONLY: f32 = 15.0;\n    }\n}\n";
+        let table = TokenTable::parse(src).expect("table");
+        let paths: Vec<String> = table.entries().iter().map(TokenEntry::path).collect();
+        assert_eq!(paths, vec!["space::S2U".to_string()]);
     }
 }
