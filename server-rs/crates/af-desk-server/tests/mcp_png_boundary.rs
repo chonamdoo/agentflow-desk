@@ -5,10 +5,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_server::computer_use::ComputerUseManager;
+use af_desk_server::event_hub::Batch4State;
+use af_desk_server::routes_batch4::Batch4HttpContext;
 use af_desk_server::routes_batch4::mcp_endpoint::{
     McpToolOutput, build_qa_mobile_screenshot_output, handle, redact_mcp_output,
 };
-use af_desk_server::routes_batch4::{Batch4HttpContext, Batch4State};
 use af_redact::{
     INVALID_IMAGE_MARKER, SecretVerdict, VerifiedPngBytes, crc32, encode_base64, gate_image_block,
     inspect_json_for_persistence,

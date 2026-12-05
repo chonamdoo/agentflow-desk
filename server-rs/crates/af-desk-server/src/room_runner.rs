@@ -30,6 +30,7 @@ use crate::bot_chat_runner::{
     strip_prefix_case_insensitive, strip_rewritten_prompt_tags, tool_profile_for_bot,
 };
 use crate::chat_attachments::SavedChatAttachment;
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::providers::drivers::{ProviderCli, TurnHandles, run_turn};
 use crate::providers::{
     AccountRuntimeEnv, BotRouting, BotTurnContext, BotWriteMode, EffectiveInstructions,
@@ -38,7 +39,6 @@ use crate::providers::{
 };
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::{ActiveRoomRunHandle, Batch3State};
-use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::session_runner::{
     CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, ToolProfile,
     UsagePersistenceTarget, UsageSnapshotSink, compute_static_prefix_sha256,
@@ -1354,47 +1354,46 @@ async fn run_room_cli_pass(
         params.write_mode,
         params.turn_context,
     );
-    let staged_ro_attachments =
-        if effective_permission.policy() == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
-            && (!params.attachments.is_empty() || !params.extra_readable_dirs.is_empty())
+    let staged_ro_attachments = if effective_permission.policy()
+        == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
+        && (!params.attachments.is_empty() || !params.extra_readable_dirs.is_empty())
+    {
+        let att_clone = params.attachments.to_vec();
+        let dir_clone = params.extra_readable_dirs.to_vec();
+        match tokio::task::spawn_blocking(move || {
+            crate::workspace_isolation::StagedReadOnlyAttachments::stage_for_turn(
+                &att_clone, &dir_clone,
+            )
+        })
+        .await
         {
-            let att_clone = params.attachments.to_vec();
-            let dir_clone = params.extra_readable_dirs.to_vec();
-            match tokio::task::spawn_blocking(move || {
-                crate::workspace_isolation::StagedReadOnlyAttachments::stage_for_turn(
-                    &att_clone,
-                    &dir_clone,
-                )
-            })
-            .await
-            {
-                Ok(Ok(staged)) => staged,
-                Ok(Err(err)) => {
-                    return TurnExecutionResult::Failed(BotTurnFailure {
-                        error: CliTurnError::new(
-                            "attachment_staging_failed",
-                            format!("첨부 파일 읽기 전용 격리에 실패했습니다: {err}"),
-                        ),
-                        provider: Some(params.provider.id().to_string()),
-                        model: params.model.map(ToString::to_string),
-                        tokens_used: 0,
-                    });
-                }
-                Err(err) => {
-                    return TurnExecutionResult::Failed(BotTurnFailure {
-                        error: CliTurnError::new(
-                            "attachment_staging_failed",
-                            format!("첨부 파일 읽기 전용 격리 작업이 실패했습니다: {err}"),
-                        ),
-                        provider: Some(params.provider.id().to_string()),
-                        model: params.model.map(ToString::to_string),
-                        tokens_used: 0,
-                    });
-                }
+            Ok(Ok(staged)) => staged,
+            Ok(Err(err)) => {
+                return TurnExecutionResult::Failed(BotTurnFailure {
+                    error: CliTurnError::new(
+                        "attachment_staging_failed",
+                        format!("첨부 파일 읽기 전용 격리에 실패했습니다: {err}"),
+                    ),
+                    provider: Some(params.provider.id().to_string()),
+                    model: params.model.map(ToString::to_string),
+                    tokens_used: 0,
+                });
             }
-        } else {
-            None
-        };
+            Err(err) => {
+                return TurnExecutionResult::Failed(BotTurnFailure {
+                    error: CliTurnError::new(
+                        "attachment_staging_failed",
+                        format!("첨부 파일 읽기 전용 격리 작업이 실패했습니다: {err}"),
+                    ),
+                    provider: Some(params.provider.id().to_string()),
+                    model: params.model.map(ToString::to_string),
+                    tokens_used: 0,
+                });
+            }
+        }
+    } else {
+        None
+    };
     let (launch_attachments, launch_extra_dirs): (&[SavedChatAttachment], &[PathBuf]) =
         if effective_permission.policy()
             == crate::session_runner::TurnPermissionPolicy::BotWorkspaceWrite
@@ -1469,29 +1468,28 @@ async fn run_room_cli_pass(
     let prefix_sha256 = compute_static_prefix_sha256(params.instructions.as_deref());
     let started_at_ms = chrono::Utc::now().timestamp_millis();
     let _write_lease = if effective_permission.is_workspace_writable() {
-        let lease_outcome =
-            crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
-                &params.cli.cwd,
-                Some(cancel_rx),
-                crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
-                || {
-                    emit_room_progress(
-                        params.runtime,
-                        &params.snapshot.room_id,
-                        params.snapshot.active_chain_id.as_deref(),
-                        params.bot_id,
-                        params.display_name,
-                        provider_id,
-                        params.model,
-                        params.hop_number,
-                        params.effective_max_hops,
-                        "waiting_workspace",
-                        "작업 폴더 대기 중…",
-                        CliProgressSignal::PHASE_START,
-                    );
-                },
-            )
-            .await;
+        let lease_outcome = crate::workspace_isolation::acquire_workspace_write_lease_cancellable(
+            &params.cli.cwd,
+            Some(cancel_rx),
+            crate::workspace_isolation::DEFAULT_WORKSPACE_WRITE_LEASE_TIMEOUT,
+            || {
+                emit_room_progress(
+                    params.runtime,
+                    &params.snapshot.room_id,
+                    params.snapshot.active_chain_id.as_deref(),
+                    params.bot_id,
+                    params.display_name,
+                    provider_id,
+                    params.model,
+                    params.hop_number,
+                    params.effective_max_hops,
+                    "waiting_workspace",
+                    "작업 폴더 대기 중…",
+                    CliProgressSignal::PHASE_START,
+                );
+            },
+        )
+        .await;
         match lease_outcome {
             crate::workspace_isolation::LeaseAcquireOutcome::Acquired(lease) => Some(lease),
             crate::workspace_isolation::LeaseAcquireOutcome::Cancelled => {
@@ -1919,8 +1917,11 @@ async fn execute_single_room_bot_cli(
         chain_summary.as_deref(),
     );
     let effective_targeted_single = targeted_single && !reply_all;
-    let mode_policy =
-        RoomModePolicy::resolve_with_reply_all(&snapshot.mode, effective_targeted_single, reply_all);
+    let mode_policy = RoomModePolicy::resolve_with_reply_all(
+        &snapshot.mode,
+        effective_targeted_single,
+        reply_all,
+    );
     let allow_readonly_lookup = tool_profile == ToolProfile::ReadOnlyExplorer;
     let uses_mcp = provider.descriptor().capabilities.bot_routing == BotRouting::DeskMcpTools;
     let routing = if uses_mcp {
@@ -2461,13 +2462,12 @@ async fn run_room_deep_drill_entry_pass1(
     let estop_epoch = params.estop_epoch;
     let bot_id = bot["botId"].as_str().unwrap_or_default().to_string();
     let bot_id_for_db = bot_id.clone();
-    let Ok((raw_provider, raw_model, account_id, instructions)) =
-        run_db(&runtime.db, move |db| {
-            let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
-            let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
-            Ok((provider, model, account_id, instructions))
-        })
-        .await
+    let Ok((raw_provider, raw_model, account_id, instructions)) = run_db(&runtime.db, move |db| {
+        let (provider, model, account_id) = resolve_bot_provider(db, &bot_id_for_db)?;
+        let instructions = db.get_bot_instructions_md(&bot_id_for_db)?;
+        Ok((provider, model, account_id, instructions))
+    })
+    .await
     else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
@@ -2488,10 +2488,9 @@ async fn run_room_deep_drill_entry_pass1(
         account_id.as_deref(),
         raw_model,
     );
-    let Ok(room_cwd) = crate::workspace_isolation::ensure_room_workspace_dir(
-        &runtime.data_dir,
-        &snapshot.room_id,
-    ) else {
+    let Ok(room_cwd) =
+        crate::workspace_isolation::ensure_room_workspace_dir(&runtime.data_dir, &snapshot.room_id)
+    else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
             tokens_used: 0,
@@ -2504,8 +2503,7 @@ async fn run_room_deep_drill_entry_pass1(
             tokens_used: 0,
         };
     };
-    let Ok(account_env) =
-        resolve_room_account_env(runtime, provider, account_id.as_deref()).await
+    let Ok(account_env) = resolve_room_account_env(runtime, provider, account_id.as_deref()).await
     else {
         return DeepDrillEntryOutcome::Completed {
             rewritten_prompt: None,
@@ -3262,18 +3260,15 @@ async fn execute_room_chain(
                     Some(next_id) => current_bot_id = next_id,
                     None => {
                         if outcome.room["state"].as_str() == Some("COMPLETED")
-                            && let Some((
-                                steered_msg_id,
-                                steered_content,
-                                steered_reply_target_val,
-                            )) = latest_unhandled_steer_after_seq(
-                                outcome.room["messages"]
-                                    .as_array()
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[]),
-                                expected_chain_id.as_deref(),
-                                pre_turn_max_seq,
-                            )
+                            && let Some((steered_msg_id, steered_content, steered_reply_target_val)) =
+                                latest_unhandled_steer_after_seq(
+                                    outcome.room["messages"]
+                                        .as_array()
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]),
+                                    expected_chain_id.as_deref(),
+                                    pre_turn_max_seq,
+                                )
                         {
                             let rid_reopen = req.room_id.clone();
                             let prev_chain = expected_chain_id.clone();
@@ -3416,7 +3411,8 @@ async fn commit_room_bot_turn_with_recovery(
                 );
                 let rid = commit.room_id.clone();
                 let cid = commit.expected_chain_id.clone();
-                let notice = "실행 실패 · 응답 저장 중 오류가 발생해 대화를 대기 상태로 복구했습니다.";
+                let notice =
+                    "실행 실패 · 응답 저장 중 오류가 발생해 대화를 대기 상태로 복구했습니다.";
                 if let Ok(true) = run_db(&runtime.db, move |db| {
                     db.recover_p4_room_to_idle_on_commit_failure(&rid, cid.as_deref(), notice)
                 })
@@ -3519,8 +3515,11 @@ struct TransitionContext<'a> {
 }
 
 fn decide_next_transition(ctx: &TransitionContext<'_>) -> RoomTurnNext {
-    let policy =
-        RoomModePolicy::resolve_with_reply_all(&ctx.snapshot.mode, ctx.targeted_single, ctx.reply_all);
+    let policy = RoomModePolicy::resolve_with_reply_all(
+        &ctx.snapshot.mode,
+        ctx.targeted_single,
+        ctx.reply_all,
+    );
     if policy.targeted_single {
         return RoomTurnNext::Completed;
     }
@@ -4518,13 +4517,13 @@ mod tests {
         });
 
         let case4_bots = [regular.clone(), dd_one.clone(), dd_two.clone()];
-        let entry_case4 = select_room_deep_drill_entry_bot(&case4_bots, "bot-pm")
-            .expect("case 4 entry bot");
+        let entry_case4 =
+            select_room_deep_drill_entry_bot(&case4_bots, "bot-pm").expect("case 4 entry bot");
         assert_eq!(entry_case4["botId"], "bot-dd-1");
 
         let case3_bots = [regular.clone()];
-        let entry_case3 = select_room_deep_drill_entry_bot(&case3_bots, "bot-pm")
-            .expect("case 3 entry bot");
+        let entry_case3 =
+            select_room_deep_drill_entry_bot(&case3_bots, "bot-pm").expect("case 3 entry bot");
         assert_eq!(entry_case3["botId"], "bot-pm");
 
         assert!(!should_run_bot_deep_drill(&regular, false));
@@ -4721,10 +4720,7 @@ mod tests {
 
         let (matched, task) =
             resolve_room_mentioned_bots("@beta @alpha @beta 보안 검토해줘", &bots);
-        let ids: Vec<&str> = matched
-            .iter()
-            .filter_map(|b| b["botId"].as_str())
-            .collect();
+        let ids: Vec<&str> = matched.iter().filter_map(|b| b["botId"].as_str()).collect();
         assert_eq!(ids, vec!["bot-beta", "bot-alpha"]);
         assert_eq!(task, "보안 검토해줘");
 

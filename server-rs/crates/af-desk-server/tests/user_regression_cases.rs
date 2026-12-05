@@ -12,11 +12,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_desk_db::write::now_millis;
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::event_hub::{Batch4State, sync_db_events_and_notify};
 use af_desk_server::model_discovery::{
     ModelDiscoveryCache, ProvidersUpdatedEvent, parse_agy_models_output,
 };
 use af_desk_server::routes_batch3::Batch3State;
-use af_desk_server::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use af_desk_server::schedule::{RoutineSchedulerState, run_scheduler_tick_sync};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{
@@ -34,8 +34,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 const TEST_TOKEN: &str = "user-regression-test-token-0123456789abcdef";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-type WsClient =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+type WsClient = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -152,15 +151,27 @@ async fn workflow_progress_kill_switch_matches_factory_settings() {
     let root = unique_temp_dir("factory-kill-switch");
     let server = spawn_in_process_server(&root, None).await;
     let port = server.port();
-    let (status, _) = http_req(port, Method::PATCH, "/api/settings",
-        Some(json!({ "factory": { "enabled": true } }))).await;
+    let (status, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "factory": { "enabled": true } })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let mut revision = 0;
     for enabled in [true, false] {
-        let (status, changed) = http_req(port, Method::POST, "/api/factory/kill-switch",
-            Some(if enabled { json!({ "active": true }) } else {
+        let (status, changed) = http_req(
+            port,
+            Method::POST,
+            "/api/factory/kill-switch",
+            Some(if enabled {
+                json!({ "active": true })
+            } else {
                 json!({ "active": false, "expectedRevision": revision })
-            })).await;
+            }),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
         revision += 1;
         assert_eq!(changed["revision"], revision);
@@ -172,9 +183,14 @@ async fn workflow_progress_kill_switch_matches_factory_settings() {
         assert_eq!(settings["factory"]["enabled"], true);
         let settings_file = root.join("data/settings.json");
         let before = fs::read(&settings_file).expect("persisted factory settings");
-        for bad in [None, Some(json!({})), Some(json!({"active": "false"})),
-                    Some(json!({"active": 0})), Some(json!({"active": null})),
-                    Some(json!({"active": true, "mode": "drain"}))] {
+        for bad in [
+            None,
+            Some(json!({})),
+            Some(json!({"active": "false"})),
+            Some(json!({"active": 0})),
+            Some(json!({"active": null})),
+            Some(json!({"active": true, "mode": "drain"})),
+        ] {
             let (status, _) = http_req(port, Method::POST, "/api/factory/kill-switch", bad).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert_eq!(fs::read(&settings_file).unwrap(), before);
@@ -198,35 +214,58 @@ async fn global_factory_reordered_resume_and_stale_settings_cannot_undo_stop() {
     let root = unique_temp_dir("factory-delayed-resume");
     let server = spawn_in_process_server(&root, None).await;
     let port = server.port();
-    let (status, stale_settings) = http_req(port, Method::PATCH, "/api/settings", Some(json!({
-        "theme": "light", "factory": { "enabled": true, "lessonsAutoInject": true }
-    }))).await;
+    let (status, stale_settings) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "theme": "light", "factory": { "enabled": true, "lessonsAutoInject": true }
+        })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(stale_settings["factory"]["killSwitch"], false);
-    let (status, first) = http_req(port, Method::POST, SWITCH, Some(json!({ "active": true }))).await;
+    let (status, first) =
+        http_req(port, Method::POST, SWITCH, Some(json!({ "active": true }))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(first, json!({ "ok": true, "killSwitch": true, "revision": 1 }));
+    assert_eq!(
+        first,
+        json!({ "ok": true, "killSwitch": true, "revision": 1 })
+    );
 
     let mut old_connection = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     let resume = json!({ "active": false, "expectedRevision": first["revision"] }).to_string();
-    let headers = format!("POST {SWITCH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", resume.len());
+    let headers = format!(
+        "POST {SWITCH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        resume.len()
+    );
     old_connection.write_all(headers.as_bytes()).await.unwrap();
     let (prefix, last_byte) = resume.as_bytes().split_at(resume.len() - 1);
     old_connection.write_all(prefix).await.unwrap();
 
-    let (status, stopped) = http_req(port, Method::POST, SWITCH, Some(json!({ "active": true }))).await;
+    let (status, stopped) =
+        http_req(port, Method::POST, SWITCH, Some(json!({ "active": true }))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(stopped, json!({ "ok": true, "killSwitch": true, "revision": 2 }));
+    assert_eq!(
+        stopped,
+        json!({ "ok": true, "killSwitch": true, "revision": 2 })
+    );
     old_connection.write_all(last_byte).await.unwrap();
     let mut response = String::new();
     old_connection.read_to_string(&mut response).await.unwrap();
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
     assert_eq!(head.split_ascii_whitespace().nth(1), Some("409"));
-    assert_eq!(serde_json::from_str::<Value>(body).unwrap()["error"]["code"], "factory_revision_conflict");
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap()["error"]["code"],
+        "factory_revision_conflict"
+    );
 
     for patch in [
-        stale_settings, json!({ "factory": null }), json!({ "factory": false }),
-        json!({ "factory": [] }), json!({ "factory": { "killSwitch": false } }),
+        stale_settings,
+        json!({ "factory": null }),
+        json!({ "factory": false }),
+        json!({ "factory": [] }),
+        json!({ "factory": { "killSwitch": false } }),
         json!({ "factory": { "killSwitch": true } }),
         json!({ "factory": { "killSwitchRevision": 1 }, "theme": "dark" }),
     ] {
@@ -235,46 +274,103 @@ async fn global_factory_reordered_resume_and_stale_settings_cannot_undo_stop() {
         assert_eq!(error["error"]["code"], "invalid_settings_patch");
     }
     for (payload, expected_status, code) in [
-        (json!({ "on": false }), StatusCode::BAD_REQUEST, "invalid_request"),
-        (json!({ "active": false }), StatusCode::CONFLICT, "factory_revision_required"),
-        (json!({ "active": false, "expectedRevision": "2" }), StatusCode::BAD_REQUEST, "invalid_request"),
-        (json!({ "active": false, "expectedRevision": -1 }), StatusCode::BAD_REQUEST, "invalid_request"),
+        (
+            json!({ "on": false }),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            json!({ "active": false }),
+            StatusCode::CONFLICT,
+            "factory_revision_required",
+        ),
+        (
+            json!({ "active": false, "expectedRevision": "2" }),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
+        (
+            json!({ "active": false, "expectedRevision": -1 }),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+        ),
     ] {
         let (status, error) = http_req(port, Method::POST, SWITCH, Some(payload)).await;
         assert_eq!(status, expected_status);
         assert_eq!(error["error"]["code"], code);
     }
-    let (status, error) = http_req_with_token(port, Method::POST, SWITCH,
-        Some(json!({ "active": false, "expectedRevision": 2 })), "invalid-test-token").await;
+    let (status, error) = http_req_with_token(
+        port,
+        Method::POST,
+        SWITCH,
+        Some(json!({ "active": false, "expectedRevision": 2 })),
+        "invalid-test-token",
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(error["error"]["code"], "unauthorized");
-    let (status, provider) = http_req(port, Method::PATCH, "/api/providers/gemini", Some(json!({
-        "enabled": false, "factory": { "killSwitch": false, "killSwitchRevision": 0 }
-    }))).await;
+    let (status, provider) = http_req(
+        port,
+        Method::PATCH,
+        "/api/providers/gemini",
+        Some(json!({
+            "enabled": false, "factory": { "killSwitch": false, "killSwitchRevision": 0 }
+        })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(provider["disabled"], json!(["gemini"]));
-    let (status, updated) = http_req(port, Method::PATCH, "/api/settings", Some(json!({
-        "factory": { "lessonsAutoInject": false }, "locale": "en"
-    }))).await;
+    let (status, updated) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "factory": { "lessonsAutoInject": false }, "locale": "en"
+        })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated["theme"], "light");
     assert_eq!(updated["locale"], "en");
     assert_eq!(updated["providers"]["disabled"], json!(["gemini"]));
-    assert_eq!(updated["factory"], json!({
-        "enabled": true, "killSwitch": true, "killSwitchRevision": 2, "lessonsAutoInject": false
-    }));
+    assert_eq!(
+        updated["factory"],
+        json!({
+            "enabled": true, "killSwitch": true, "killSwitchRevision": 2, "lessonsAutoInject": false
+        })
+    );
     server.shutdown().await;
 
     let server = spawn_in_process_server(&root, None).await;
     let port = server.port();
-    assert_eq!(http_req(port, Method::GET, SWITCH, None).await, (StatusCode::OK, stopped));
+    assert_eq!(
+        http_req(port, Method::GET, SWITCH, None).await,
+        (StatusCode::OK, stopped)
+    );
     let (status, snapshot) = http_req(port, Method::GET, "/api/snapshot", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(snapshot["settings"], updated);
-    let resume = || http_req(port, Method::POST, SWITCH, Some(json!({ "active": false, "expectedRevision": 2 })));
+    let resume = || {
+        http_req(
+            port,
+            Method::POST,
+            SWITCH,
+            Some(json!({ "active": false, "expectedRevision": 2 })),
+        )
+    };
     let (a, b) = tokio::join!(resume(), resume());
-    let (released, conflict) = if a.0 == StatusCode::OK { (a, b) } else { (b, a) };
-    assert_eq!(released, (StatusCode::OK, json!({ "ok": true, "killSwitch": false, "revision": 3 })));
+    let (released, conflict) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(
+        released,
+        (
+            StatusCode::OK,
+            json!({ "ok": true, "killSwitch": false, "revision": 3 })
+        )
+    );
     assert_eq!(conflict.0, StatusCode::CONFLICT);
     assert_eq!(conflict.1["error"]["code"], "factory_revision_conflict");
     assert_eq!(http_req(port, Method::GET, SWITCH, None).await, released);
@@ -289,23 +385,46 @@ async fn global_factory_migrates_legacy_state_and_fails_closed_on_unreadable_set
     let data = root.join("data");
     fs::create_dir_all(&data).unwrap();
     let file = data.join("settings.json");
-    fs::write(&file, br#"{"factory":{"killSwitch":true},"custom":{"keep":7}}"#).unwrap();
+    fs::write(
+        &file,
+        br#"{"factory":{"killSwitch":true},"custom":{"keep":7}}"#,
+    )
+    .unwrap();
     let server = spawn_in_process_server(&root, None).await;
     let port = server.port();
     let state = json!({ "ok": true, "killSwitch": true, "revision": 0 });
-    assert_eq!(http_req(port, Method::GET, SWITCH, None).await, (StatusCode::OK, state));
-    let (status, changed) = http_req(port, Method::POST, SWITCH, Some(json!({ "active": true }))).await;
+    assert_eq!(
+        http_req(port, Method::GET, SWITCH, None).await,
+        (StatusCode::OK, state)
+    );
+    let (status, changed) =
+        http_req(port, Method::POST, SWITCH, Some(json!({ "active": true }))).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(changed, json!({ "ok": true, "killSwitch": true, "revision": 1 }));
+    assert_eq!(
+        changed,
+        json!({ "ok": true, "killSwitch": true, "revision": 1 })
+    );
     let persisted: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert_eq!(persisted["custom"], json!({ "keep": 7 }));
     assert_eq!(persisted["factory"]["killSwitchRevision"], 1);
-    for invalid in ["{", r#"{"factory":{"killSwitch":true,"killSwitchRevision":"1"}}"#] {
+    for invalid in [
+        "{",
+        r#"{"factory":{"killSwitch":true,"killSwitchRevision":"1"}}"#,
+    ] {
         fs::write(&file, invalid).unwrap();
         for (method, path, body) in [
-            (Method::GET, SWITCH, None), (Method::GET, "/api/settings", None),
-            (Method::POST, SWITCH, Some(json!({ "active": false, "expectedRevision": 0 }))),
-            (Method::PATCH, "/api/settings", Some(json!({ "theme": "dark" }))),
+            (Method::GET, SWITCH, None),
+            (Method::GET, "/api/settings", None),
+            (
+                Method::POST,
+                SWITCH,
+                Some(json!({ "active": false, "expectedRevision": 0 })),
+            ),
+            (
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "theme": "dark" })),
+            ),
         ] {
             let (status, error) = http_req(port, method, path, body).await;
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -324,8 +443,13 @@ async fn workflow_progress_project_stop_rejects_invalid_body_without_changing_lo
     fs::create_dir_all(repo.join(".git")).unwrap();
     let server = spawn_in_process_server(&root, None).await;
     let port = server.port();
-    let (status, project) = http_req(port, Method::POST, "/api/projects",
-        Some(json!({"name": "Factory Stop", "path": repo}))).await;
+    let (status, project) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name": "Factory Stop", "path": repo})),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
     let id = project["project"]["id"].as_str().unwrap();
     let factory = format!("/api/projects/{id}/factory");
@@ -337,10 +461,19 @@ async fn workflow_progress_project_stop_rejects_invalid_body_without_changing_lo
         (json!({"active": null}), StatusCode::BAD_REQUEST),
         (json!({"activ": false}), StatusCode::BAD_REQUEST),
         (json!({"on": false}), StatusCode::BAD_REQUEST),
-        (json!({"active": true, "on": false}), StatusCode::BAD_REQUEST),
-        (json!({"mode": "now", "typo": true}), StatusCode::BAD_REQUEST),
+        (
+            json!({"active": true, "on": false}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"mode": "now", "typo": true}),
+            StatusCode::BAD_REQUEST,
+        ),
         (json!({"drainLimitMin": 60}), StatusCode::BAD_REQUEST),
-        (json!({"mode": "drain", "drainLimitMin": 0}), StatusCode::BAD_REQUEST),
+        (
+            json!({"mode": "drain", "drainLimitMin": 0}),
+            StatusCode::BAD_REQUEST,
+        ),
         (json!({"mode": "drain"}), StatusCode::CONFLICT),
     ] {
         let (status, _) = http_req(port, Method::POST, &stop, Some(body)).await;
@@ -404,7 +537,15 @@ async fn turn_diff_keeps_recorded_patches_separate_from_the_dirty_worktree() {
     let path = repo.join("shared.txt");
     fs::write(&path, "baseline\n").unwrap();
     for args in [&["init"][..], &["add", "shared.txt"]] {
-        assert!(Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success());
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
     }
     fs::write(&path, "unrelated working tree change\n").unwrap();
     let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
@@ -421,19 +562,30 @@ async fn turn_diff_keeps_recorded_patches_separate_from_the_dirty_worktree() {
     drop(db);
 
     let (status, current) = http_req(
-        server.port(), Method::POST, &format!("/api/sessions/{}/diff", session.id),
+        server.port(),
+        Method::POST,
+        &format!("/api/sessions/{}/diff", session.id),
         Some(json!({"kind":"uncommitted"})),
-    ).await;
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(current["diff"].as_str().unwrap().contains("+unrelated working tree change"));
+    assert!(
+        current["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+unrelated working tree change")
+    );
     let (status, history) = request_session_diff(server.port(), &session.id).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(history["scope"], json!({"kind":"session"}));
     assert_eq!(history["source"], "recordedEvidence");
     assert!(history.get("diff").is_none());
-    assert_eq!(history["fileEvidence"], json!({
-        "files": [first["files"][0], first["files"][1], second["files"][0]], "truncated":false
-    }));
+    assert_eq!(
+        history["fileEvidence"],
+        json!({
+            "files": [first["files"][0], first["files"][1], second["files"][0]], "truncated":false
+        })
+    );
     assert_eq!(history["files"].as_array().unwrap().len(), 2);
     assert_eq!(history["files"][0]["patch"], first["files"][1]["patch"]);
     assert_eq!(history["files"][1]["patch"], second["files"][0]["patch"]);
@@ -442,10 +594,13 @@ async fn turn_diff_keeps_recorded_patches_separate_from_the_dirty_worktree() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["scope"], json!({"kind":"turn","turnId":turn}));
         assert_eq!(body["fileEvidence"], *evidence);
-        assert_eq!(body["files"], json!([{
-            "path":"shared.txt", "change":"modify", "patch":evidence["files"][index]["patch"],
-            "additions":1, "deletions":1, "binary":false
-        }]));
+        assert_eq!(
+            body["files"],
+            json!([{
+                "path":"shared.txt", "change":"modify", "patch":evidence["files"][index]["patch"],
+                "additions":1, "deletions":1, "binary":false
+            }])
+        );
     }
     server.shutdown().await;
     fs::remove_dir_all(root).unwrap();
@@ -473,9 +628,12 @@ async fn turn_diff_without_a_workdir_distinguishes_missing_evidence_from_missing
     let (status, body) = request_turn_diff(server.port(), &session.id, &recorded).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["fileEvidence"], evidence);
-    assert_eq!(body["files"], json!([{
-        "path":"empty", "change":"add", "patch":"", "additions":0, "deletions":0, "binary":false
-    }]));
+    assert_eq!(
+        body["files"],
+        json!([{
+            "path":"empty", "change":"add", "patch":"", "additions":0, "deletions":0, "binary":false
+        }])
+    );
     let (status, body) = request_turn_diff(server.port(), &session.id, &legacy).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "turn_file_evidence_unavailable");
@@ -497,7 +655,9 @@ async fn turn_diff_aggregates_same_turn_messages_and_error_items_in_position_ord
     let root = unique_temp_dir("turn-diff-messages");
     let server = spawn_in_process_server(&root, None).await;
     let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
-    let (session, _) = db.create_session(&json!({"cwd": root.join("missing")})).unwrap();
+    let (session, _) = db
+        .create_session(&json!({"cwd": root.join("missing")}))
+        .unwrap();
     let (status, body) = request_session_diff(server.port(), &session.id).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "session_file_evidence_unavailable");
@@ -537,26 +697,49 @@ async fn turn_diff_aggregates_same_turn_messages_and_error_items_in_position_ord
         )?;
         Ok(())
     }).unwrap();
-    let side_turn = db.append_session_turn_message(
-        &session.id, "messages", &json!({"text":"side","threadId":"side-thread"}),
-    ).unwrap();
+    let side_turn = db
+        .append_session_turn_message(
+            &session.id,
+            "messages",
+            &json!({"text":"side","threadId":"side-thread"}),
+        )
+        .unwrap();
     let side_id = side_turn["turnId"].as_str().unwrap();
     db.complete_session_turn(
-        &session.id, "side-thread", side_id, "side reply", None,
+        &session.id,
+        "side-thread",
+        side_id,
+        "side reply",
+        None,
         Some(json!({"files":[record("side")],"truncated":true})),
-    ).unwrap();
-    assert_eq!(request_turn_diff(server.port(), &session.id, &legacy).await.0, StatusCode::CONFLICT);
+    )
+    .unwrap();
+    assert_eq!(
+        request_turn_diff(server.port(), &session.id, &legacy)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
     let (status, body) = request_turn_diff(server.port(), &session.id, &turn).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["fileEvidence"], json!({
-        "files":[record("first"), record("second"), record("third")], "truncated":false
-    }));
+    assert_eq!(
+        body["fileEvidence"],
+        json!({
+            "files":[record("first"), record("second"), record("third")], "truncated":false
+        })
+    );
     let (status, body) = request_session_diff(server.port(), &session.id).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["fileEvidence"], json!({
-        "files":[record("first"), record("second"), record("third"), record("side")], "truncated":true
-    }));
-    assert_eq!(request_session_diff(server.port(), "absent").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body["fileEvidence"],
+        json!({
+            "files":[record("first"), record("second"), record("third"), record("side")], "truncated":true
+        })
+    );
+    assert_eq!(
+        request_session_diff(server.port(), "absent").await.0,
+        StatusCode::NOT_FOUND
+    );
     drop(db);
     server.shutdown().await;
     fs::remove_dir_all(root).unwrap();
@@ -567,16 +750,20 @@ async fn turn_diff_bounds_the_chronological_prefix_across_messages() {
     let root = unique_temp_dir("turn-diff-budget");
     let server = spawn_in_process_server(&root, None).await;
     let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
-    let (session, _) = db.create_session(&json!({"cwd": root.join("missing")})).unwrap();
+    let (session, _) = db
+        .create_session(&json!({"cwd": root.join("missing")}))
+        .unwrap();
     let patch = "+".repeat(4095);
     let records = |start: usize, count: usize| {
-        let files: Vec<_> = (start..start + count).map(|i| {
-            if i < 5 {
-                json!({"path":i.to_string(),"action":"add","state":"applied","patch":patch})
-            } else {
-                json!({"path":i.to_string(),"action":"read","state":"read"})
-            }
-        }).collect();
+        let files: Vec<_> = (start..start + count)
+            .map(|i| {
+                if i < 5 {
+                    json!({"path":i.to_string(),"action":"add","state":"applied","patch":patch})
+                } else {
+                    json!({"path":i.to_string(),"action":"read","state":"read"})
+                }
+            })
+            .collect();
         json!({"files":files, "truncated":false})
     };
     record_completed_turn(&db, &session.id, Some(&records(0, 4)));
@@ -617,10 +804,7 @@ impl Drop for SubprocessServer {
     }
 }
 
-async fn spawn_server_subprocess(
-    root: &Path,
-    extra_env: &[(&str, String)],
-) -> SubprocessServer {
+async fn spawn_server_subprocess(root: &Path, extra_env: &[(&str, String)]) -> SubprocessServer {
     let lock_home = root.join("lock");
     let data_dir = root.join("data");
     let home_dir = root.join("home");
@@ -695,9 +879,7 @@ async fn connect_and_subscribe_ws(port: u16, from_seq: i64) -> WsClient {
     let mut req = url.into_client_request().expect("ws client request");
     req.headers_mut().insert(
         "authorization",
-        format!("Bearer {TEST_TOKEN}")
-            .parse()
-            .expect("auth header"),
+        format!("Bearer {TEST_TOKEN}").parse().expect("auth header"),
     );
     let (mut ws, _) = tokio_tungstenite::connect_async(req)
         .await
@@ -707,8 +889,8 @@ async fn connect_and_subscribe_ws(port: u16, from_seq: i64) -> WsClient {
         .expect("hello timeout")
         .expect("hello frame")
         .expect("hello ok");
-    let hello_json: Value = serde_json::from_str(hello.to_text().expect("hello text"))
-        .expect("parse hello json");
+    let hello_json: Value =
+        serde_json::from_str(hello.to_text().expect("hello text")).expect("parse hello json");
     assert_eq!(hello_json["type"], "hello");
 
     ws.send(Message::Text(
@@ -761,8 +943,13 @@ async fn wait_for_ws_events<F>(
 async fn wait_for_turn_completed(port: u16, session_id: &str, expected_assistant_count: usize) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let (st, detail) =
-            http_req(port, Method::GET, &format!("/api/sessions/{session_id}"), None).await;
+        let (st, detail) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/sessions/{session_id}"),
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         let items = detail["items"].as_array().expect("items array");
         let assistant_count = items
@@ -1045,7 +1232,11 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
     assert_eq!(rpcs.len(), 2);
     for ((_, args), turn_rpcs) in turns.iter().zip(&rpcs) {
         assert_eq!(args, &["acp", "--stdio", "--process-per-session"]);
-        assert!(!args.iter().any(|a| a == "-p" || a == "--print" || a == "--effort"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "-p" || a == "--print" || a == "--effort")
+        );
         assert!(
             turn_rpcs.iter().any(|rpc| {
                 rpc["method"] == "session/set_config_option"
@@ -1067,7 +1258,6 @@ async fn regression_1_agy_embedded_effort_never_passes_effort_flag_and_parses_no
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
-
 
 #[tokio::test]
 async fn regression_2_all_three_providers_auto_discover_new_models_swr_v2_cache_and_ws_broadcast() {
@@ -1164,7 +1354,9 @@ async fn regression_2_all_three_providers_auto_discover_new_models_swr_v2_cache_
 
     let (sst, snap) = http_req(srv.port(), Method::GET, "/api/snapshot", None).await;
     assert_eq!(sst, StatusCode::OK);
-    let providers = snap["runner"]["providers"].as_array().expect("providers array");
+    let providers = snap["runner"]["providers"]
+        .as_array()
+        .expect("providers array");
     let find_model_ids = |prov_id: &str| -> Vec<String> {
         providers
             .iter()
@@ -1358,7 +1550,8 @@ async fn regression_2_all_three_providers_auto_discover_new_models_swr_v2_cache_
 
     let stale_ts = (chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
     let mut persisted: Value = serde_json::from_str(
-        &fs::read_to_string(swr_data_dir.join("provider-models-cache.json")).expect("read v2 cache"),
+        &fs::read_to_string(swr_data_dir.join("provider-models-cache.json"))
+            .expect("read v2 cache"),
     )
     .expect("parse v2 cache");
     for prov in ["claude", "codex", "agy"] {
@@ -1520,10 +1713,7 @@ async fn regression_3_codex_exec_and_resume_include_skip_git_repo_check_in_non_g
         "--skip-git-repo-check".to_string()
     ]));
     assert!(
-        turns[2]
-            .1
-            .iter()
-            .any(|arg| arg == "--skip-git-repo-check"),
+        turns[2].1.iter().any(|arg| arg == "--skip-git-repo-check"),
         "Home orchestrator codex exec must pass --skip-git-repo-check: {:?}",
         turns[2].1
     );
@@ -1531,7 +1721,6 @@ async fn regression_3_codex_exec_and_resume_include_skip_git_repo_check_in_non_g
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
-
 
 #[tokio::test]
 async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_db_messages() {
@@ -1767,10 +1956,9 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
     let _ = fs::remove_dir_all(&root);
 }
 
-
 #[tokio::test]
 async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_next_turn_on_new_provider()
-{
+ {
     let root = unique_temp_dir("reg5-switch");
     let proj_dir = root.join("repo");
     fs::create_dir_all(&proj_dir).expect("proj dir");
@@ -1824,7 +2012,8 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
     assert_eq!(m1, StatusCode::OK);
     wait_for_turn_completed(port, sid, 1).await;
 
-    let (_, before_patch) = http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
+    let (_, before_patch) =
+        http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
     assert_eq!(before_patch["session"]["resumeToken"], "cli-resume-tok-1");
 
     let (pst, patched) = http_req(
@@ -1930,7 +2119,8 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
         assert_eq!(resumed_prompt, "turn three resumes");
     }
 
-    let (_, after_resume) = http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
+    let (_, after_resume) =
+        http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
     let before_items = before_patch["items"].as_array().unwrap();
     let after_items = after_resume["items"].as_array().unwrap();
     assert_eq!(&after_items[..before_items.len()], before_items);
@@ -1940,13 +2130,16 @@ async fn regression_5_switching_provider_resets_resume_token_emits_ws_and_runs_n
         .collect();
     assert_eq!(
         saved_prompts,
-        [first_prompt.as_str(), "turn two on codex", "turn three resumes"]
+        [
+            first_prompt.as_str(),
+            "turn two on codex",
+            "turn three resumes"
+        ]
     );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
-
 
 #[tokio::test]
 async fn rate_limit_broadcast_and_retry_through_sqlite_and_fake_cli() {
@@ -1974,11 +2167,19 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
     let state = Arc::new(Batch3State::default());
     *state.test_provider_bin.lock().unwrap() = Some(fake_cli);
     let realtime = Arc::new(Batch4State::default());
-    let (session, _) = db.create_session(&json!({"provider":"claude", "role":"agent"})).unwrap();
+    let (session, _) = db
+        .create_session(&json!({"provider":"claude", "role":"agent"}))
+        .unwrap();
     let sid = session.id;
-    let prior = db.append_session_turn_message(&sid, "message", &json!({
-        "text": "retained question {\"token\":\"synthetic-pipeline-secret\"}"
-    })).unwrap();
+    let prior = db
+        .append_session_turn_message(
+            &sid,
+            "message",
+            &json!({
+                "text": "retained question {\"token\":\"synthetic-pipeline-secret\"}"
+            }),
+        )
+        .unwrap();
     db.complete_session_turn(
         &sid,
         prior["threadId"].as_str().unwrap(),
@@ -1986,10 +2187,13 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
         "prior answer",
         Some("old-native-token"),
         None,
-    ).unwrap();
+    )
+    .unwrap();
     let prior_items = serde_json::to_value(db.list_items(&sid).unwrap()).unwrap();
     let launch_turn = |text: &str| {
-        let turn = db.append_session_turn_message(&sid, "message", &json!({"text":text})).unwrap();
+        let turn = db
+            .append_session_turn_message(&sid, "message", &json!({"text":text}))
+            .unwrap();
         spawn_session_turn(SpawnTurnParams {
             db: db.clone(),
             state: state.clone(),
@@ -2013,14 +2217,18 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
                 break event;
             }
         }
-    }).await.expect("rate limit broadcast");
+    })
+    .await
+    .expect("rate limit broadcast");
     assert_eq!(notice.session_id.as_deref(), Some(sid.as_str()));
     assert_eq!(notice.payload["resetsAt"], "2026-11-30T00:00:00Z");
     assert_eq!(notice.payload["lastPrompt"], "continue now");
     let events_after_failure = db.list_events_after(notice.seq - 1, 1).unwrap();
     assert_eq!(events_after_failure[0].payload, notice.payload);
 
-    let (switched, _) = db.update_session(&sid, &json!({"provider":"codex"})).unwrap();
+    let (switched, _) = db
+        .update_session(&sid, &json!({"provider":"codex"}))
+        .unwrap();
     assert_eq!(switched.resume_token, None);
     launch_turn(notice.payload["lastPrompt"].as_str().unwrap());
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -2031,11 +2239,16 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
                 break;
             }
         }
-    }).await.expect("retried turn completion");
+    })
+    .await
+    .expect("retried turn completion");
     let items = db.list_items(&sid).unwrap();
     assert_eq!(serde_json::to_value(&items[..2]).unwrap(), prior_items);
     assert_eq!(items.last().unwrap().item["text"], "retried answer");
-    assert_eq!(db.get_session(&sid).unwrap().resume_token.as_deref(), Some("new-native-token"));
+    assert_eq!(
+        db.get_session(&sid).unwrap().resume_token.as_deref(),
+        Some("new-native-token")
+    );
 }
 
 #[tokio::test]
@@ -2143,9 +2356,7 @@ printf '%s\n' '{"ok":true,"digest":"0123456789abcdef0123456789abcdef0123456789ab
         .as_array()
         .expect("sessions")
         .iter()
-        .filter(|s| {
-            s["projectId"].as_str() == Some(project_id) && s["archivedAt"].is_null()
-        })
+        .filter(|s| s["projectId"].as_str() == Some(project_id) && s["archivedAt"].is_null())
         .count();
     assert_eq!(active_in_project, 0);
     assert_eq!(snap_after_archive["archivedSessionCounts"][project_id], 1);
@@ -2210,7 +2421,10 @@ printf '%s\n' '{"ok":true,"digest":"0123456789abcdef0123456789abcdef0123456789ab
     .await;
 
     let (_, snap_after_home) = http_req(port, Method::GET, "/api/snapshot", None).await;
-    assert_eq!(snap_after_home["roleSessions"]["orchestrator"], second_orch_id);
+    assert_eq!(
+        snap_after_home["roleSessions"]["orchestrator"],
+        second_orch_id
+    );
 
     let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir()))
         .expect("open test db");
@@ -2290,10 +2504,9 @@ printf '%s\n' '{"ok":true,"digest":"0123456789abcdef0123456789abcdef0123456789ab
     let _ = fs::remove_dir_all(&root);
 }
 
-
 #[tokio::test]
 async fn regression_7_schedule_calendar_routine_crud_estop_and_scheduler_tick_emit_ws_schedule_updated()
-{
+ {
     let root = unique_temp_dir("reg7-schedule");
     let srv = spawn_in_process_server(&root, None).await;
     let port = srv.port();
@@ -2357,7 +2570,10 @@ async fn regression_7_schedule_calendar_routine_crud_estop_and_scheduler_tick_em
             .any(|r| r["routineId"].as_str() == Some(routine_id) && r["paused"] == false)
     );
     assert!(
-        !cal1["occurrences"].as_array().expect("occurrences").is_empty(),
+        !cal1["occurrences"]
+            .as_array()
+            .expect("occurrences")
+            .is_empty(),
         "expected projected daily occurrences"
     );
     assert!(
@@ -2454,8 +2670,7 @@ async fn regression_7_schedule_calendar_routine_crud_estop_and_scheduler_tick_em
 
     wait_for_ws_events(&mut ws, &mut ws_events, Duration::from_secs(5), |evs| {
         let estop_ev = evs.iter().any(|ev| {
-            ev["type"].as_str() == Some("bots.estop.updated")
-                && ev["payload"]["estop"] == true
+            ev["type"].as_str() == Some("bots.estop.updated") && ev["payload"]["estop"] == true
         });
         let sched_ev = evs.iter().any(|ev| {
             ev["type"].as_str() == Some("schedule.updated")
@@ -2509,7 +2724,9 @@ async fn regression_7_schedule_calendar_routine_crud_estop_and_scheduler_tick_em
     let tick_realtime = Arc::new(Batch4State::default());
     let mut rt_rx = tick_realtime.subscribe();
     let tick_bot = tick_db
-        .create_bot(&json!({ "displayName": "Tick Bot", "role": "Scheduler", "kind": "specialist" }))
+        .create_bot(
+            &json!({ "displayName": "Tick Bot", "role": "Scheduler", "kind": "specialist" }),
+        )
         .expect("create tick bot");
     let tick_bot_id = tick_bot["botId"].as_str().expect("tick bot id");
     let tick_routine = tick_db
@@ -2551,7 +2768,6 @@ async fn regression_7_schedule_calendar_routine_crud_estop_and_scheduler_tick_em
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
-
 
 #[tokio::test]
 async fn regression_8_custom_af_workflow_multi_provider_step_routing_and_claude_weekly_limit() {
@@ -2777,7 +2993,12 @@ exit 64
     let mut expected_plan_args = af_desk_server::agy_acp::AGY_ACP_ARGS.to_vec();
     expected_plan_args.push("--sandbox");
     assert_eq!(plan_inv.args, expected_plan_args);
-    assert!(!plan_inv.args.iter().any(|a| a == "-p" || a == "--print" || a == "--effort"));
+    assert!(
+        !plan_inv
+            .args
+            .iter()
+            .any(|a| a == "-p" || a == "--print" || a == "--effort")
+    );
     let plan_acp = plan_inv.acp_turn.expect("agy workflow step runs over ACP");
     assert_eq!(plan_acp.prompt, "Draft plan");
     assert_eq!(plan_acp.model.as_deref(), Some("gemini-4-neon-high"));
@@ -2891,18 +3112,20 @@ exit 64
         .await;
         assert_eq!(limited_status, StatusCode::OK);
         wait_for_ws_events(&mut ws, &mut ws_events, Duration::from_secs(10), |events| {
-            events.iter().any(|event| {
-                event["type"] == "provider.limit_reached" && event["sessionId"] == sid
-            })
+            events
+                .iter()
+                .any(|event| event["type"] == "provider.limit_reached" && event["sessionId"] == sid)
         })
         .await;
-        let failure = ws_events.iter().find(|event| {
-            event["type"] == "agent.turn.failed" && event["sessionId"] == sid
-        }).expect("turn failure event");
+        let failure = ws_events
+            .iter()
+            .find(|event| event["type"] == "agent.turn.failed" && event["sessionId"] == sid)
+            .expect("turn failure event");
         assert_eq!(failure["payload"]["error"]["code"], "usage_limit_reached");
-        let limit = ws_events.iter().find(|event| {
-            event["type"] == "provider.limit_reached" && event["sessionId"] == sid
-        }).expect("provider limit event");
+        let limit = ws_events
+            .iter()
+            .find(|event| event["type"] == "provider.limit_reached" && event["sessionId"] == sid)
+            .expect("provider limit event");
         assert!(failure["seq"].as_i64().unwrap() < limit["seq"].as_i64().unwrap());
         let payload = &limit["payload"];
         assert_eq!(payload["sessionId"], sid);
@@ -2912,7 +3135,12 @@ exit 64
         assert_eq!(payload["role"], "agent");
         assert_eq!(payload["resetsAt"], "Monday 00:00 UTC");
         assert_eq!(payload["lastPrompt"], retry_prompt);
-        assert!(payload["message"].as_str().unwrap().contains("weekly limit"));
+        assert!(
+            payload["message"]
+                .as_str()
+                .unwrap()
+                .contains("weekly limit")
+        );
 
         let (patch_status, patched) = http_req(
             port,
@@ -2944,7 +3172,9 @@ exit 64
 async fn codex_quota_probe_reads_only_account_metadata_and_preserves_profile_identity() {
     let root = unique_temp_dir("codex-quota");
     let script = root.join("bin/codex");
-    write_executable(&script, r#"#!/bin/sh
+    write_executable(
+        &script,
+        r#"#!/bin/sh
 set -eu
 [ "$1" = app-server ]
 case "$CODEX_HOME" in */team-a) pct=31 ;; */team-b) pct=87 ;; *) exit 1 ;; esac
@@ -2958,41 +3188,94 @@ while IFS= read -r msg; do
     *) exit 2;;
   esac
 done
-"#);
-    let srv = spawn_server_subprocess(&root, &[
-        ("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1".into()),
-        ("AFDESK_TEST_DISCOVERY_BIN_CODEX", script.display().to_string()),
-        ("OPENAI_API_KEY", "test-must-not-inherit".into()),
-    ]).await;
-    for (id, provider) in [("team-a", "codex"), ("team-b", "codex"), ("team-c", "claude")] {
-        let (code, _) = http_req(srv.port(), Method::POST, "/api/provider-accounts", Some(json!({
-            "id": id, "label": id, "providerKind": provider, "authMode":"subscription_cli",
-            "profileIsolation":"isolated_dir","profileDir":format!("profiles/{id}")
-        }))).await;
+"#,
+    );
+    let srv = spawn_server_subprocess(
+        &root,
+        &[
+            ("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1".into()),
+            (
+                "AFDESK_TEST_DISCOVERY_BIN_CODEX",
+                script.display().to_string(),
+            ),
+            ("OPENAI_API_KEY", "test-must-not-inherit".into()),
+        ],
+    )
+    .await;
+    for (id, provider) in [
+        ("team-a", "codex"),
+        ("team-b", "codex"),
+        ("team-c", "claude"),
+    ] {
+        let (code, _) = http_req(
+            srv.port(),
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": id, "label": id, "providerKind": provider, "authMode":"subscription_cli",
+                "profileIsolation":"isolated_dir","profileDir":format!("profiles/{id}")
+            })),
+        )
+        .await;
         assert_eq!(code, StatusCode::CREATED);
     }
     let (_, before) = http_req(srv.port(), Method::GET, "/api/usage/limits", None).await;
     assert_eq!(before["windows"], json!([]));
-    let (status, response) = http_req(srv.port(), Method::POST, "/api/provider-accounts/probe-all", None).await;
+    let (status, response) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/provider-accounts/probe-all",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(response["results"].as_array().unwrap().len(), 2);
-    assert!(response["results"].as_array().unwrap().iter().all(|r| r["ok"] == true));
+    assert!(
+        response["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["ok"] == true)
+    );
     let (_, limits) = http_req(srv.port(), Method::GET, "/api/usage/limits", None).await;
     let windows = limits["windows"].as_array().unwrap();
     assert_eq!(windows.len(), 6);
     for (id, pct) in [("team-a", 31.0), ("team-b", 87.0)] {
-        let record = |period: &str| windows.iter().find(|w| w["accountId"] == id && w["windowId"] == period).unwrap();
+        let record = |period: &str| {
+            windows
+                .iter()
+                .find(|w| w["accountId"] == id && w["windowId"] == period)
+                .unwrap()
+        };
         assert_eq!(record("weekly")["usedPercent"].as_f64(), Some(pct));
-        assert!(record("weekly")["resetsAt"].as_str().unwrap().starts_with("2100-01-01"));
+        assert!(
+            record("weekly")["resetsAt"]
+                .as_str()
+                .unwrap()
+                .starts_with("2100-01-01")
+        );
         assert_eq!(record("5h")["status"], "limited");
         assert_eq!(record("account")["status"], "restricted");
     }
     write_executable(&script, "#!/bin/sh\nexit 1\n");
-    let (_, failed) = http_req(srv.port(), Method::POST, "/api/provider-accounts/team-a/probe", None).await;
+    let (_, failed) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/provider-accounts/team-a/probe",
+        None,
+    )
+    .await;
     assert_eq!(failed["ok"], false);
     let (_, limits) = http_req(srv.port(), Method::GET, "/api/usage/limits", None).await;
-    assert!(limits["windows"].as_array().unwrap().iter().any(|w|
-        w["accountId"] == "team-a" && w["windowId"] == "weekly" && w["status"] == "stale"));
+    assert!(
+        limits["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["accountId"] == "team-a"
+                && w["windowId"] == "weekly"
+                && w["status"] == "stale")
+    );
     drop(srv);
     fs::remove_dir_all(root).unwrap();
 }
