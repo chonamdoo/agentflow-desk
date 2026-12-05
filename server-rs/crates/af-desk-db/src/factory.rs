@@ -1,4 +1,4 @@
-use af_factory_core::{FactoryLimits, ItemEvent, ItemState, next as next_factory_item_state};
+use af_factory_core::{ItemEvent, ItemState, next as next_factory_item_state};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -282,17 +282,6 @@ impl DeskDb {
                     } else {
                         map.remove("factoryEnabledAt");
                         map.remove("worker");
-                    }
-                    let effective_limits = map
-                        .get("limits")
-                        .or(current_project.factory_limits.as_ref())
-                        .and_then(|v| serde_json::from_value::<FactoryLimits>(v.clone()).ok())
-                        .unwrap_or_default();
-                    if map.get("pausedReason").and_then(Value::as_str)
-                        == Some("daily_budget_required")
-                        && effective_limits.has_valid_daily_budget()
-                    {
-                        map.insert("pausedReason".to_string(), Value::Null);
                     }
                 }
                 let loop_state = if current_project.kill_switch {
@@ -1797,5 +1786,48 @@ mod tests {
         assert_eq!(again.autonomy_mode, "assisted");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_project_factory_mode_null_limits_clears_without_fallback_to_prior_limits() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Clear Limits", "path": "/tmp/clear-limits" }))
+            .expect("create project");
+
+        db.set_project_factory_mode_at(
+            &proj.id,
+            "software_factory",
+            Some(&json!({ "dailyBudgetUsd": 25.0, "maxConcurrent": 2 })),
+            1_764_892_800,
+        )
+        .expect("set initial limits");
+        db.merge_factory_loop_state(
+            &proj.id,
+            "paused",
+            &json!({ "pausedReason": "daily_budget_required" }),
+        )
+        .expect("seed pausedReason");
+
+        let cleared = db
+            .set_project_factory_mode_at(
+                &proj.id,
+                "software_factory",
+                Some(&Value::Null),
+                1_764_892_900,
+            )
+            .expect("clear limits with null");
+        assert_eq!(cleared["factoryLimits"], Value::Null);
+        assert!(cleared["loop"].get("limits").is_none());
+        assert_eq!(cleared["loop"]["pausedReason"], "daily_budget_required");
+
+        let reloaded = db.get_project(&proj.id).expect("reload project");
+        assert_eq!(reloaded.factory_limits, None);
+        let state = db.get_factory_project_state(&proj.id).expect("state");
+        assert!(state["loop"]["loop"].get("limits").is_none());
+        assert_eq!(
+            state["loop"]["loop"]["pausedReason"],
+            "daily_budget_required"
+        );
     }
 }

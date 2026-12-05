@@ -497,7 +497,12 @@ async fn handle_project_tick_or_scout(
         .await;
         return match res {
             Ok(v) => {
-                sup.request_tick(&pid_notify);
+                let is_autonomous = v["loop"]["mode"]
+                    .as_str()
+                    .is_some_and(|m| matches!(m, "software_factory" | "dark_factory"));
+                if is_autonomous {
+                    sup.request_tick(&pid_notify).await;
+                }
                 json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),

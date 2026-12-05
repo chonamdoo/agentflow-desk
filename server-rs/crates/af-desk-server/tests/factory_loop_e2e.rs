@@ -968,6 +968,19 @@ async fn intake_restart_tick_preserves_gh_unauthenticated_and_manual_delete_stop
     assert!(!sup2.has_project_task(&pid));
     assert_eq!(sup2.active_project_task_count(), 0);
 
+    let (st, manual_tick_err) = http_req(
+        srv2.port(),
+        token,
+        Method::POST,
+        &format!("/api/projects/{pid}/factory/tick"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(manual_tick_err["error"]["code"], "factory_loop_not_active");
+    assert!(!sup2.has_project_task(&pid));
+    assert_eq!(sup2.active_project_task_count(), 0);
+
     let (st, _) = http_req(
         srv2.port(),
         token,
