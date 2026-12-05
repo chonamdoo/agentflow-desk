@@ -158,6 +158,28 @@ fn base_lock_revocation_is_one_way() {
     assert!(parse_skill_lock_str(&val.to_string()).is_err());
 }
 
+#[test]
+fn base_lock_rejects_a_release_born_revoked() {
+    let current = read_skill_lock_file(&repo_root().join("skills/skills.lock.json")).expect("lock");
+    let mut base = current.clone();
+    let born = base.skills[0].releases.pop().expect("release");
+
+    let mut born_revoked = current.clone();
+    born_revoked.skills[0]
+        .releases
+        .iter_mut()
+        .find(|r| r.version == born.version)
+        .expect("born release")
+        .revoked = true;
+    let err = verify_base_lock_immutability(&born_revoked, &base).unwrap_err();
+    assert_eq!(err.code(), "release_born_revoked");
+
+    verify_base_lock_immutability(&current, &base).expect("new non-revoked release is allowed");
+    base.skills.remove(0);
+    let err = verify_base_lock_immutability(&born_revoked, &base).unwrap_err();
+    assert_eq!(err.code(), "release_born_revoked");
+}
+
 #[cfg(unix)]
 #[test]
 fn verify_rejects_symlinks_and_extra_files_and_bad_frontmatter() {

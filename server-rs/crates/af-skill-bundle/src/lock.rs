@@ -483,6 +483,24 @@ pub fn verify_base_lock_immutability(
             }
         }
     }
+    let base_keys: BTreeSet<(&str, &str)> = base
+        .skills
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .releases
+                .iter()
+                .map(move |rel| (entry.id.as_str(), rel.version.as_str()))
+        })
+        .collect();
+    for ((id, version), rel) in &current_map {
+        if rel.revoked && !base_keys.contains(&(*id, *version)) {
+            return Err(SkillBundleError::rejected(
+                "release_born_revoked",
+                format!("New release {id}@{version} cannot be added already revoked"),
+            ));
+        }
+    }
     Ok(())
 }
 
