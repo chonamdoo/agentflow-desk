@@ -19,6 +19,7 @@ use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
     redacted_marker,
 };
+use af_skills_mcp::overlap::compare_semver;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -58,7 +59,7 @@ const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-f
 const DEEP_RESEARCH_SKILL_ID: &str = "deep-research";
 const DEEP_RESEARCH_SKILL_VERSION: &str = "1.0.0";
 const MULTI_PLATFORM_UI_DESIGN_SKILL_ID: &str = "multi-platform-ui-design";
-const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.0";
+const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.1";
 
 pub fn is_market_research_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     let template_match = origin_template_id
@@ -109,34 +110,62 @@ pub fn ensure_default_skills_for_bot(
         return Ok(false);
     };
     let releases = af_skill_bundle::registry::reviewed_releases().map_err(|e| e.to_string())?;
-    let Some(release) = releases
-        .iter()
-        .find(|r| r.id == skill_id && r.release.version == skill_version)
-    else {
-        return Ok(false);
-    };
-    if release.release.revoked {
-        return Ok(false);
-    }
     let existing = db.list_bot_skills(bot_id).map_err(|e| e.to_string())?;
-    let already_installed = existing.iter().any(|skill| {
-        skill
-            .get("skillId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| id == skill_id)
-    });
-    if already_installed {
-        return Ok(false);
-    }
+    let installed_tree = existing
+        .iter()
+        .find(|skill| skill.get("skillId").and_then(Value::as_str) == Some(skill_id))
+        .map(|skill| {
+            skill
+                .get("treeSha256")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        });
+    let release = match installed_tree {
+        None => {
+            let Some(release) = releases
+                .iter()
+                .find(|r| r.id == skill_id && r.release.version == skill_version)
+            else {
+                return Ok(false);
+            };
+            if release.release.revoked {
+                return Ok(false);
+            }
+            release
+        }
+        Some(tree) => {
+            let on_revoked = releases
+                .iter()
+                .any(|r| r.id == skill_id && r.release.revoked && r.release.tree.sha256 == tree);
+            if !on_revoked {
+                return Ok(false);
+            }
+            let Some(release) = releases
+                .iter()
+                .filter(|r| r.id == skill_id && !r.release.revoked)
+                .max_by(|a, b| compare_stable_first(&a.release.version, &b.release.version))
+            else {
+                return Ok(false);
+            };
+            release
+        }
+    };
     db.install_bot_skill_release(
         bot_id,
         bots_root,
         skill_id,
-        skill_version,
+        &release.release.version,
         &release.release.tree.sha256,
     )
     .map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+pub fn compare_stable_first(left: &str, right: &str) -> std::cmp::Ordering {
+    let is_stable = |v: &str| !v.split('+').next().unwrap_or(v).contains('-');
+    is_stable(left)
+        .cmp(&is_stable(right))
+        .then_with(|| compare_semver(left, right))
 }
 
 pub fn backfill_default_bot_skills_on_boot(

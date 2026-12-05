@@ -12,6 +12,7 @@ af-arch-lint = { path = "../af-arch-lint" }
 af-desk-db = { path = "../af-desk-db" }
 af-redact = { path = "../af-redact" }
 af-skill-bundle = { path = "../af-skill-bundle" }
+af-skills-mcp = { path = "../af-skills-mcp" }
 af-skills-sync = { path = "../af-skills-sync" }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
