@@ -8,7 +8,7 @@ use af_desk_db::{
     normalize_provider_id, read_disabled_providers, read_settings_json,
 };
 use bytes::Bytes;
-use futures_util::{stream, StreamExt};
+use futures_util::{StreamExt, stream};
 use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
@@ -185,11 +185,12 @@ pub async fn handle(
                 let mut results = Vec::new();
                 for (provider, id, account) in candidates {
                     pending.push(async move {
-                        let outcome =
-                            probe_account_quota(provider, &id, account, ctx).await;
+                        let outcome = probe_account_quota(provider, &id, account, ctx).await;
                         batch_quota_probe_result(&id, outcome)
                     });
-                    if pending.len() == 4 && let Some(Some(result)) = pending.next().await {
+                    if pending.len() == 4
+                        && let Some(Some(result)) = pending.next().await
+                    {
                         results.push(result);
                     }
                 }
@@ -346,12 +347,7 @@ pub async fn handle(
                                     ctx.skip_csp,
                                 ));
                             };
-                            json_response_opts(
-                                StatusCode::OK,
-                                &payload,
-                                ctx.csp_host,
-                                ctx.skip_csp,
-                            )
+                            json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                         }
                         Err(err) => db_error_response(err, &b1),
                     });
@@ -471,33 +467,13 @@ pub async fn handle(
                     ctx.skip_csp,
                 ));
             }
-            (&Method::GET, Some("history")) => {
-                return Some(json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "provider": id, "entries": [] }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-            (&Method::POST, Some("history/hide")) => {
-                let _ = parse_json_body_or_empty_obj(ctx.body, ctx);
-                return Some(json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": true, "hidden": 0 }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
             _ => {}
         }
     }
 
     if path == "/setup/status" && *method == Method::GET {
         let query = parse_query_map(ctx.raw_query);
-        let refresh = matches!(
-            query.get("refresh").map(String::as_str),
-            Some("1" | "true")
-        );
+        let refresh = matches!(query.get("refresh").map(String::as_str), Some("1" | "true"));
         let settings = read_settings_json(ctx.data_dir);
         let setup_completed = is_setup_completed(&settings);
         let status = ctx
@@ -528,24 +504,6 @@ pub async fn handle(
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "tool": tool, "command": command, "args": args }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-
-    if path == "/setup/claude-sdk" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "installed": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-
-    if path == "/setup/claude-sdk/install" && *method == Method::POST {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true, "installed": true }),
             ctx.csp_host,
             ctx.skip_csp,
         ));
@@ -673,18 +631,6 @@ pub async fn handle(
             ctx.skip_csp,
         ));
     }
-    if matches!(
-        path,
-        "/updates/install" | "/updates/restart" | "/updates/rollback"
-    ) && *method == Method::POST
-    {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
 
     None
 }
@@ -706,7 +652,10 @@ pub(crate) fn detect_current_host_kind() -> &'static str {
     }
 }
 
-fn infer_account_auth_state(account: &Value, secrets_map: &BTreeMap<String, String>) -> &'static str {
+fn infer_account_auth_state(
+    account: &Value,
+    secrets_map: &BTreeMap<String, String>,
+) -> &'static str {
     let enabled = account
         .get("enabled")
         .and_then(Value::as_bool)
@@ -755,7 +704,8 @@ fn is_host_quota_subscription_for(account: &Value, provider: SupportedProvider) 
 }
 
 fn eligible_quota_subscription_for(account: &Value, provider: SupportedProvider) -> bool {
-    let matches_provider = provider.descriptor().quota_refresh == QuotaRefreshPolicy::AutomaticProbe
+    let matches_provider = provider.descriptor().quota_refresh
+        == QuotaRefreshPolicy::AutomaticProbe
         && account["providerKind"]
             .as_str()
             .is_some_and(|raw| SupportedProvider::from_id(raw) == Ok(provider));
@@ -805,19 +755,36 @@ async fn probe_account_quota(
     {
         return Ok(None);
     }
-    let Some(cache) = ctx.model_discovery else { return Ok(None); };
+    let Some(cache) = ctx.model_discovery else {
+        return Ok(None);
+    };
     let account_id = id.to_owned();
     let provider_id = provider.id().to_owned();
     let started = now_iso();
     let key = account_id.clone();
     let generation = run_db(ctx.db, move |db| db.begin_codex_quota_probe(&key)).await?;
-    let observed = cache.probe_account_quota(provider, ctx.data_dir, account).await;
+    let observed = cache
+        .probe_account_quota(provider, ctx.data_dir, account)
+        .await;
     let fresh = observed.is_some();
-    let windows = observed.unwrap_or_default().into_iter().map(|w| af_desk_db::RecordRateLimitWindowInput {
-        account_id: account_id.clone(), provider: provider_id.clone(), window_id: w.window_id, status: w.status,
-        used_percent: w.used_percent, resets_at: w.resets_at, observed_at: Some(started.clone()), session_id: None,
-    }).collect();
-    let applied = run_db(ctx.db, move |db| db.apply_codex_quota_probe(&account_id, generation, &started, windows)).await?;
+    let windows = observed
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| af_desk_db::RecordRateLimitWindowInput {
+            account_id: account_id.clone(),
+            provider: provider_id.clone(),
+            window_id: w.window_id,
+            status: w.status,
+            used_percent: w.used_percent,
+            resets_at: w.resets_at,
+            observed_at: Some(started.clone()),
+            session_id: None,
+        })
+        .collect();
+    let applied = run_db(ctx.db, move |db| {
+        db.apply_codex_quota_probe(&account_id, generation, &started, windows)
+    })
+    .await?;
     Ok(Some(applied && fresh))
 }
 
@@ -985,12 +952,8 @@ fn build_login_command_payload(
     match desc.account_env.profile_dir {
         ProfileDirEnv::AgyHome => {
             let env_agy_home = std::env::var("AGY_HOME").ok();
-            let resolved = resolve_agy_account_env(
-                data_dir,
-                &home_dir,
-                env_agy_home.as_deref(),
-                account,
-            );
+            let resolved =
+                resolve_agy_account_env(data_dir, &home_dir, env_agy_home.as_deref(), account);
             Some(json!({
                 "accountId": account_id,
                 "command": desc.setup.login_command,
@@ -1058,24 +1021,46 @@ mod tests {
     fn batch_quota_probe_keeps_account_errors_alongside_other_results() {
         let results: Vec<_> = [
             ("skipped", Ok(None)),
-            ("reservation-failed", Err(af_desk_db::DbError::Io(std::io::Error::other("reservation failed")))),
+            (
+                "reservation-failed",
+                Err(af_desk_db::DbError::Io(std::io::Error::other(
+                    "reservation failed",
+                ))),
+            ),
             ("fresh", Ok(Some(true))),
-        ].into_iter().filter_map(|(id, outcome)| super::batch_quota_probe_result(id, outcome)).collect();
+        ]
+        .into_iter()
+        .filter_map(|(id, outcome)| super::batch_quota_probe_result(id, outcome))
+        .collect();
         assert_eq!(results.len(), 2);
         assert_eq!(results[0]["id"], "reservation-failed");
         assert_eq!(results[0]["ok"], false);
-        assert!(results[0]["error"].as_str().unwrap().contains("reservation failed"));
+        assert!(
+            results[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("reservation failed")
+        );
         assert_eq!(results[1], json!({ "id": "fresh", "ok": true }));
     }
 
     #[test]
     fn host_api_key_does_not_shadow_a_verified_codex_subscription() {
         let mut account = json!({ "id":"work", "providerKind":"codex", "authMode":"api_key", "profileIsolation":"host_default" });
-        assert!(!super::is_host_quota_subscription_for(&account, crate::providers::SupportedProvider::Codex));
+        assert!(!super::is_host_quota_subscription_for(
+            &account,
+            crate::providers::SupportedProvider::Codex
+        ));
         account["authMode"] = json!("subscription_cli");
-        assert!(super::is_host_quota_subscription_for(&account, crate::providers::SupportedProvider::Codex));
+        assert!(super::is_host_quota_subscription_for(
+            &account,
+            crate::providers::SupportedProvider::Codex
+        ));
         account["profileIsolation"] = json!("isolated_dir");
-        assert!(!super::is_host_quota_subscription_for(&account, crate::providers::SupportedProvider::Codex));
+        assert!(!super::is_host_quota_subscription_for(
+            &account,
+            crate::providers::SupportedProvider::Codex
+        ));
     }
 
     #[test]
@@ -1161,5 +1146,86 @@ mod tests {
             "archivedAt": null,
         });
         assert!(super::eligible_quota_subscription(&agy_acc).is_none());
+    }
+
+    #[tokio::test]
+    async fn removed_gated_stub_routes_return_none() {
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use af_desk_db::DeskDb;
+        use http::{Method, StatusCode};
+
+        use crate::auth::IngressMode;
+        use crate::config::HostMode;
+        use crate::routes_batch2::{Batch2Context, Batch2State};
+        use crate::routes_wave0::HostRuntimeState;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "af-providers-secrets-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("create temp test dir");
+        let db = Arc::new(DeskDb::open(&root.join("agentflow.db"), None).expect("open db"));
+        let state = Arc::new(Batch2State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress_mode = IngressMode::Local;
+        let ctx = Batch2Context {
+            db: &db,
+            state: &state,
+            server_state: None,
+            tailscale_serve: None,
+            ssh_attach: None,
+            ingress_mode: &ingress_mode,
+            attach_session: None,
+            actor: "test",
+            origin: None,
+            peer_ip: None,
+            bearer_token: None,
+            tailscale_ingress_host: None,
+            tailscale_authenticated: false,
+            data_dir: &root,
+            host_state: &host_state,
+            model_discovery: None,
+            install_token: "test-token",
+            version: "0.0.0-test",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            content_type: Some("application/json"),
+            body: b"{}",
+        };
+
+        for (method, path) in [
+            (Method::GET, "/providers/claude/history"),
+            (Method::POST, "/providers/claude/history/hide"),
+            (Method::GET, "/setup/claude-sdk"),
+            (Method::POST, "/setup/claude-sdk/install"),
+            (Method::POST, "/updates/install"),
+            (Method::POST, "/updates/restart"),
+            (Method::POST, "/updates/rollback"),
+        ] {
+            let resp = super::handle(&method, path, &ctx).await;
+            assert!(
+                resp.is_none(),
+                "{method} {path} should return None after stub deletion"
+            );
+        }
+
+        for path in ["/updates", "/updates/notes"] {
+            let resp = super::handle(&Method::GET, path, &ctx).await;
+            assert_eq!(
+                resp.map(|r| r.status()),
+                Some(StatusCode::OK),
+                "GET {path} should remain reachable"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
