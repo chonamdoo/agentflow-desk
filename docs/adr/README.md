@@ -1,6 +1,6 @@
 # ADR 색인
 
-이 폴더의 아키텍처 결정 기록(ADR) 목록이다. 상태는 각 파일 머리말 값을 옮겼다(2026-12-05 기준). 머리말 형식은 둘이다. 0001–0020은 YAML `status:`, 0021–0025는 `- **상태**:` 목록이다. 형식은 통일하지 않았다.
+이 폴더의 아키텍처 결정 기록(ADR) 목록이다. 상태는 각 파일 머리말 값을 옮겼다(2026-12-05 기준). 머리말 형식은 둘이다. 0001–0020은 YAML `status:`, 0021–0025와 0028은 `- **상태**:` 목록이다. 형식은 통일하지 않았다.
 
 | 번호 | 제목 | 상태 | 한 줄 요약 | 대체 관계 |
 |---|---|---|---|---|
@@ -29,9 +29,9 @@
 | [0023](0023-large-codebase-context-scoping-and-harness-boundaries.md) | 대규모 코드베이스 컨텍스트 스코핑, CLI 위임 및 하네스 경계 정책 | 채택 (Accepted) | 지침 스코핑, CLI 네이티브 기능 위임, 주기적 Unship | — |
 | [0024](0024-scoped-bot-workspace-write.md) | 범위 지정 봇 작업 폴더 쓰기(B+ 계획) 및 격리 작업 공간 경계 | 채택 (Accepted) | 봇 쓰기를 지정 작업 폴더로 한정 | — |
 | [0025](0025-room-reply-target-and-af-delegation.md) | 그룹 룸 답장 대상(`replyTarget`), 작업 공간 표시 및 `af` 코딩 코어 위임 | 채택 (Accepted) | 룸 답장 대상, 작업 공간 표시, `af` 위임 | — |
+| [0028](0028-agy-first-class-provider-and-terms-boundary.md) | agy 1급 프로바이더 편입과 약관 경계 | 채택 (Accepted) | agy를 `claude`, `codex`와 같은 급으로 두고 에이전트 실행은 `agy acp` 한 경로로, 약관의 금지 사항은 코드와 CI 검사로 막는다 | — |
 
 ## 예약·진행 중 번호
 
 - 0026: 예약. GPUI 화면 갤러리와 레이아웃 게이트(`design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md`)가 쓴다. 아직 파일 없음.
 - 0027: 진행 중. Desk 서버 기능 표지(capability) 슬라이스가 쓴다. 아직 main에 없음.
-- 0028: 진행 중. `0028-agy-first-class-provider-and-terms-boundary.md`(PR #228). 아직 main에 없음.
