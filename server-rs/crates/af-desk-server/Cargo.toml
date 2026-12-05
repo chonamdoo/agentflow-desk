@@ -13,6 +13,7 @@ test-support = []
 [dependencies]
 af-arch-lint = { path = "../af-arch-lint" }
 af-desk-db = { path = "../af-desk-db" }
+af-factory-core = { path = "../af-factory-core" }
 af-redact = { path = "../af-redact" }
 af-skill-bundle = { path = "../af-skill-bundle" }
 af-skills-mcp = { path = "../af-skills-mcp" }
