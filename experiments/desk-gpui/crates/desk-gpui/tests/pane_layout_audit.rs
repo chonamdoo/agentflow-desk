@@ -211,9 +211,10 @@ use crate::setup_view::{SetupViewState, render_setup_body_observed};
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane, StudiosThinkTab};
 use crate::surface_state::{PinnedAbortEntry, RequestBanner};
 use crate::task_pane::{
-    BotSidebarItem, RoomSidebarItem, SidebarCallbacks, TaskListPane, TaskSessionItem,
+    BotSidebarItem, ProjectSidebarItem, ProjectTaskSidebarItem, RoomSidebarItem, SidebarCallbacks,
+    SidebarSelection, TaskListPane, TaskSessionItem,
 };
-use crate::theme::{ThemeMode, ThemePalette};
+use crate::theme::{ThemeMode, ThemePalette, sidebar_scroll};
 use crate::thread_pane::{ThreadItemView, ThreadPane, ThreadRoleKind, WORK_ITEMS_LIST_MAX_H_PX};
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
@@ -2625,6 +2626,767 @@ fn measure_task_pane(
             }
         }
     }
+}
+
+fn sidebar_scroll_callbacks() -> SidebarCallbacks {
+    SidebarCallbacks {
+        on_select_session: Arc::new(|_| {}),
+        on_new_session: Arc::new(|| {}),
+        on_select_project: Arc::new(|_| {}),
+        on_select_project_task: Arc::new(|_, _| {}),
+        on_new_task_for_project: Arc::new(|_| {}),
+        on_delete_project: Arc::new(|_| {}),
+        on_delete_project_task: Arc::new(|_, _| {}),
+        on_discard_draft: Arc::new(|_| {}),
+        on_add_project: Arc::new(|| {}),
+        on_select_bot: Arc::new(|_| {}),
+        on_delete_bot: Arc::new(|_| {}),
+        on_select_room: Arc::new(|_| {}),
+        on_create_room: Arc::new(|| {}),
+        on_add_bot: Arc::new(|| {}),
+        on_select_home: Arc::new(|| {}),
+        on_select_confirm: Arc::new(|| {}),
+        on_select_connections: Arc::new(|| {}),
+        on_open_workflows: Arc::new(|| {}),
+        on_select_schedule: Arc::new(|| {}),
+        on_select_settings: Arc::new(|| {}),
+        on_open_web: Arc::new(|| {}),
+        on_toggle_theme: Arc::new(|| {}),
+        on_open_task_qa: Arc::new(|_| {}),
+    }
+}
+
+const SIDEBAR_NAV_KEYS: [&str; 6] = [
+    "sidebar-nav-home",
+    "sidebar-nav-confirm",
+    "sidebar-nav-connections",
+    "sidebar-nav-workflows",
+    "sidebar-nav-schedule",
+    "sidebar-nav-health-studio",
+];
+
+fn sidebar_scroll_fixture(pane: &mut TaskListPane) {
+    pane.projects = (0..8)
+        .map(|p| ProjectSidebarItem {
+            id: format!("p{p}"),
+            name: format!("프로젝트 {p} · 사이드바 스크롤 실측"),
+            branch: None,
+            working_count: 0,
+            merge_ready_count: 0,
+            pending_confirm_count: 0,
+            held: false,
+            tasks: (0..5)
+                .map(|t| ProjectTaskSidebarItem {
+                    id: format!("p{p}-t{t}"),
+                    project_id: format!("p{p}"),
+                    session_id: Some(format!("s-{p}-{t}")),
+                    title: format!("대화 {t} — 목록이 늘어날 때 스크롤"),
+                    status_key: "idle".to_string(),
+                    is_card_state: false,
+                    is_draft: false,
+                })
+                .collect(),
+        })
+        .collect();
+    pane.bots = (0..10)
+        .map(|b| BotSidebarItem {
+            bot_id: format!("b{b}"),
+            title: format!("봇 {b}"),
+            working: false,
+            needs_confirm: false,
+            paused: false,
+            estopped: false,
+            is_primary: false,
+            permission_hint: None,
+            avatar_seed: Some(format!("b{b}")),
+        })
+        .collect();
+    pane.rooms = (0..8)
+        .map(|r| RoomSidebarItem {
+            room_id: format!("r{r}"),
+            name: format!("그룹 대화 {r}"),
+            mode: "standup".into(),
+            state: "IDLE".into(),
+            hop_count: 0,
+            max_hops: 6,
+            member_count: 2,
+            standup_next_index: 0,
+            member_avatars: vec![("b0".into(), None), ("b1".into(), None)],
+        })
+        .collect();
+    pane.bots_overflow_expanded = true;
+    pane.rooms_overflow_expanded = true;
+    pane.sessions.clear();
+    pane.filter_composer.clear();
+}
+
+struct SidebarFrame {
+    outer: Bounds<Pixels>,
+    map: BTreeMap<&'static str, Bounds<Pixels>>,
+    max_offset: f32,
+    offset_y: f32,
+}
+
+impl SidebarFrame {
+    fn get(&self, key: &str) -> Bounds<Pixels> {
+        self.map.get(key).copied().unwrap_or_default()
+    }
+
+    fn is_split(&self) -> bool {
+        px_f(self.get("sidebar-scroll-region").origin.y)
+            > px_f(self.get("sidebar-scroll-viewport").origin.y) + EPS
+    }
+}
+
+fn sidebar_draw(
+    task_pane: &Entity<TaskListPane>,
+    probe: &ProbeMap,
+    height: f32,
+    draws: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> SidebarFrame {
+    probe.lock().expect("probe").clear();
+    let slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+    window.resize(size(px(SIDEBAR_W), px(height)));
+    for _ in 0..draws {
+        let capture = Rc::clone(&slot);
+        let wrapper = div()
+            .w(px(SIDEBAR_W))
+            .h(px(height))
+            .on_children_prepainted(move |children, _, _| {
+                if let Some(b) = children.first().copied() {
+                    *capture.borrow_mut() = Some(b);
+                }
+            })
+            .child(task_pane.clone());
+        prepaint_sized(wrapper.into_any_element(), SIDEBAR_W, height, window, cx);
+    }
+    let map = probe.lock().expect("probe").clone();
+    let scroll = task_pane.read(cx).sidebar_scroll.clone();
+    SidebarFrame {
+        outer: slot.borrow().unwrap_or_default(),
+        map,
+        max_offset: px_f(scroll.max_offset().height),
+        offset_y: px_f(scroll.offset().y),
+    }
+}
+
+fn within_vertically(item: Bounds<Pixels>, region: Bounds<Pixels>) -> bool {
+    px_f(item.origin.y) + EPS >= px_f(region.origin.y) && bottom_of(item) <= bottom_of(region) + EPS
+}
+
+fn new_sidebar_scroll_pane(
+    cx: &mut App,
+    theme: ThemeMode,
+    probe: &ProbeMap,
+    fixture: fn(&mut TaskListPane),
+) -> Entity<TaskListPane> {
+    cx.new(|cx| {
+        let mut pane = TaskListPane::new(cx, sidebar_scroll_callbacks());
+        pane.theme_mode = theme;
+        pane.layout_probe = Some(Arc::clone(probe));
+        pane.set_on_select_health_studio(Arc::new(|| {}));
+        fixture(&mut pane);
+        pane
+    })
+}
+
+fn sidebar_small_fixture(pane: &mut TaskListPane) {
+    sidebar_scroll_fixture(pane);
+    pane.projects.truncate(1);
+    pane.projects[0].tasks.truncate(1);
+    pane.bots.truncate(1);
+    pane.rooms.truncate(1);
+}
+
+fn sidebar_reset(task_pane: &Entity<TaskListPane>, cx: &mut App) {
+    task_pane.update(cx, |pane, _| {
+        pane.active_selection = SidebarSelection::Home;
+        pane.active_session_id = None;
+        pane.sidebar_scroll.set_offset(point(px(0.0), px(0.0)));
+    });
+}
+
+fn sidebar_set_offset(task_pane: &Entity<TaskListPane>, cx: &mut App, offset_y: f32) {
+    task_pane.update(cx, |pane, _| {
+        pane.sidebar_scroll.set_offset(point(px(0.0), px(offset_y)));
+    });
+}
+
+fn sidebar_select(task_pane: &Entity<TaskListPane>, cx: &mut App, selection: SidebarSelection) {
+    task_pane.update(cx, |pane, _| pane.active_selection = selection);
+}
+
+fn check_sidebar_region_matrix(
+    task_pane: &Entity<TaskListPane>,
+    probe: &ProbeMap,
+    theme: ThemeMode,
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    for (height, expect_split) in [(900.0f32, true), (560.0f32, true), (360.0f32, false)] {
+        let case = format!("sidebar_scroll {SIDEBAR_W:.0}x{height:.0} ({theme:?})");
+        sidebar_reset(task_pane, cx);
+        let top = sidebar_draw(task_pane, probe, height, 3, window, cx);
+        task_pane.update(cx, |pane, _| pane.sidebar_scroll.scroll_to_bottom());
+        let end = sidebar_draw(task_pane, probe, height, 3, window, cx);
+
+        let outer = top.outer;
+        let max_offset = top.max_offset;
+        let region = top.get("sidebar-scroll-region");
+        let region_end = end.get("sidebar-scroll-region");
+        let footer = top.get("sidebar-footer");
+        let footer_end = end.get("sidebar-footer");
+        let nav = top.get("sidebar-primary-nav");
+        let last_room_top = top.get("sidebar-room-last");
+        let last_room_end = end.get("sidebar-room-last");
+        let thumb_top = top.map.get("sidebar-scrollbar-thumb").copied();
+        let thumb_end = end.map.get("sidebar-scrollbar-thumb").copied();
+
+        println!(
+            "[sidebar_scroll] {case}: nav=({:.1}..{:.1}) region=({:.1}..{:.1} h={:.1}) max_offset={max_offset:.1} footer=({:.1}..{:.1}) outer_b={:.1} last_room top=({:.1}..{:.1}) end=({:.1}..{:.1}) thumb top={:?} end={:?}",
+            px_f(nav.origin.y),
+            bottom_of(nav),
+            px_f(region.origin.y),
+            bottom_of(region),
+            px_f(region.size.height),
+            px_f(footer.origin.y),
+            bottom_of(footer),
+            bottom_of(outer),
+            px_f(last_room_top.origin.y),
+            bottom_of(last_room_top),
+            px_f(last_room_end.origin.y),
+            bottom_of(last_room_end),
+            thumb_top.map(|b| (px_f(b.origin.y), bottom_of(b))),
+            thumb_end.map(|b| (px_f(b.origin.y), bottom_of(b))),
+        );
+
+        if px_f(region.size.height) <= 0.0 || px_f(footer.size.height) <= 0.0 {
+            failures.push(format!("{case}: scroll region or footer not measured"));
+            continue;
+        }
+        if top.is_split() != expect_split {
+            failures.push(format!(
+                "{case}: expected split={expect_split}, got split={}",
+                top.is_split()
+            ));
+        }
+        if max_offset <= EPS {
+            failures.push(format!(
+                "{case}: fixture does not overflow the scroll region (max_offset={max_offset:.1})"
+            ));
+        }
+        if within_vertically(last_room_top, region) {
+            failures.push(format!(
+                "{case}: last group room already visible before scrolling; fixture too small"
+            ));
+        }
+        if !within_vertically(last_room_end, region_end) {
+            failures.push(format!(
+                "{case}: last group room ({:.1}..{:.1}) not inside scroll region ({:.1}..{:.1}) after scrolling to end",
+                px_f(last_room_end.origin.y),
+                bottom_of(last_room_end),
+                px_f(region_end.origin.y),
+                bottom_of(region_end)
+            ));
+        }
+        for (label, f, r) in [("top", footer, region), ("end", footer_end, region_end)] {
+            if bottom_of(r) > px_f(f.origin.y) + EPS {
+                failures.push(format!(
+                    "{case}: scroll region bottom {:.1} overlaps footer top {:.1} ({label})",
+                    bottom_of(r),
+                    px_f(f.origin.y)
+                ));
+            }
+            if (bottom_of(f) - bottom_of(outer)).abs() > EPS {
+                failures.push(format!(
+                    "{case}: footer bottom {:.1} is not at sidebar bottom {:.1} ({label})",
+                    bottom_of(f),
+                    bottom_of(outer)
+                ));
+            }
+        }
+        if footer != footer_end {
+            failures.push(format!(
+                "{case}: footer moved while scrolling the list region"
+            ));
+        }
+        match (thumb_top, thumb_end) {
+            (Some(t0), Some(t1)) => {
+                if !within_vertically(t0, region) || !within_vertically(t1, region_end) {
+                    failures.push(format!("{case}: scrollbar thumb outside scroll region"));
+                }
+                if px_f(t1.origin.y) <= px_f(t0.origin.y) + EPS {
+                    failures.push(format!(
+                        "{case}: scrollbar thumb did not move with scroll ({:.1} -> {:.1})",
+                        px_f(t0.origin.y),
+                        px_f(t1.origin.y)
+                    ));
+                }
+            }
+            _ => failures.push(format!("{case}: scrollbar thumb missing on overflow")),
+        }
+
+        let search = top.get("tasks-filter-input");
+        if px_f(search.size.height) <= 0.0
+            || search != end.get("tasks-filter-input")
+            || bottom_of(search) > px_f(top.get("sidebar-nav-home").origin.y) + EPS
+            || bottom_of(search) > px_f(region.origin.y) + EPS
+        {
+            failures.push(format!(
+                "{case}: search box ({:.1}..{:.1}) is not fixed above the nav and scroll region",
+                px_f(search.origin.y),
+                bottom_of(search)
+            ));
+        }
+
+        for key in [
+            "sidebar-project-0",
+            "sidebar-bots-header",
+            "sidebar-bot-0",
+            "sidebar-rooms-header",
+        ] {
+            let item = top.get(key);
+            let item_end = end.get(key);
+            let inside = px_f(item.size.height) > 0.0
+                && px_f(item.origin.y) + EPS >= px_f(region.origin.y)
+                && px_f(item.origin.x) + EPS >= px_f(region.origin.x)
+                && right_of(item) <= right_of(region) + EPS;
+            if !inside || px_f(item_end.origin.y) >= px_f(item.origin.y) - EPS {
+                failures.push(format!(
+                    "{case}: {key} ({:.1} -> {:.1}) is not a scrolling child of the list region (top {:.1})",
+                    px_f(item.origin.y),
+                    px_f(item_end.origin.y),
+                    px_f(region.origin.y)
+                ));
+            }
+        }
+
+        for key in SIDEBAR_NAV_KEYS {
+            let item = top.get(key);
+            let item_end = end.get(key);
+            if px_f(item.size.height) <= 0.0 {
+                failures.push(format!("{case}: nav item {key} not measured"));
+                continue;
+            }
+            if expect_split {
+                if item != item_end {
+                    failures.push(format!(
+                        "{case}: nav item {key} moved while scrolling the list region ({:.1} -> {:.1})",
+                        px_f(item.origin.y),
+                        px_f(item_end.origin.y)
+                    ));
+                }
+                if bottom_of(item) > px_f(region.origin.y) + EPS {
+                    failures.push(format!(
+                        "{case}: nav item {key} bottom {:.1} is inside the list scroll region top {:.1}",
+                        bottom_of(item),
+                        px_f(region.origin.y)
+                    ));
+                }
+            } else {
+                let reachable = px_f(item.size.height) <= px_f(region.size.height) + EPS
+                    && px_f(item.origin.y) + EPS >= px_f(region.origin.y)
+                    && bottom_of(item) <= bottom_of(region) + max_offset + EPS;
+                if !reachable {
+                    failures.push(format!(
+                        "{case}: nav item {key} ({:.1}..{:.1}) unreachable in scroll region ({:.1}..{:.1}, max_offset={max_offset:.1})",
+                        px_f(item.origin.y),
+                        bottom_of(item),
+                        px_f(region.origin.y),
+                        bottom_of(region)
+                    ));
+                }
+                if px_f(item_end.origin.y) >= px_f(item.origin.y) - EPS {
+                    failures.push(format!(
+                        "{case}: nav item {key} did not move when the single scroll region scrolled ({:.1} -> {:.1})",
+                        px_f(item.origin.y),
+                        px_f(item_end.origin.y)
+                    ));
+                }
+            }
+        }
+        if expect_split && px_f(region.size.height) + EPS < sidebar_scroll::LIST_MIN_HEIGHT_PX {
+            failures.push(format!(
+                "{case}: list scroll region height {:.1} below minimum {:.1}",
+                px_f(region.size.height),
+                sidebar_scroll::LIST_MIN_HEIGHT_PX
+            ));
+        }
+    }
+}
+
+fn check_sidebar_threshold(
+    task_pane: &Entity<TaskListPane>,
+    probe: &ProbeMap,
+    theme: ThemeMode,
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    sidebar_reset(task_pane, cx);
+    let tall = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    let nav = tall.get("sidebar-primary-nav");
+    let body_h = px_f(tall.get("sidebar-footer").origin.y) - px_f(nav.origin.y);
+    let chrome_h = px_f(tall.outer.size.height) - body_h;
+    let threshold = chrome_h + px_f(nav.size.height) + sidebar_scroll::LIST_MIN_HEIGHT_PX;
+    for (height, expect_split) in [(threshold + 2.0, true), (threshold - 2.0, false)] {
+        sidebar_reset(task_pane, cx);
+        let frame = sidebar_draw(task_pane, probe, height, 3, window, cx);
+        println!(
+            "[sidebar_scroll] threshold {height:.1} ({theme:?}): nav_h={:.1} chrome_h={chrome_h:.1} split={}",
+            px_f(nav.size.height),
+            frame.is_split()
+        );
+        if frame.is_split() != expect_split {
+            failures.push(format!(
+                "sidebar_scroll threshold {height:.1} ({theme:?}): expected split={expect_split} around nav_h + LIST_MIN = {threshold:.1}"
+            ));
+        }
+    }
+}
+
+fn check_sidebar_no_overflow(
+    theme: ThemeMode,
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let probe = new_probe();
+    let task_pane = new_sidebar_scroll_pane(cx, theme, &probe, sidebar_small_fixture);
+    let frame = sidebar_draw(&task_pane, &probe, 900.0, 3, window, cx);
+    println!(
+        "[sidebar_scroll] no-overflow 900 ({theme:?}): max_offset={:.1} thumb={:?}",
+        frame.max_offset,
+        frame.map.get("sidebar-scrollbar-thumb")
+    );
+    if frame.max_offset > EPS || frame.map.contains_key("sidebar-scrollbar-thumb") {
+        failures.push(format!(
+            "sidebar_scroll no-overflow ({theme:?}): scrollbar thumb shown without overflow (max_offset={:.1})",
+            frame.max_offset
+        ));
+    }
+}
+
+fn check_sidebar_stale_frame_clip(
+    theme: ThemeMode,
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let visible_bottom = |frame: &SidebarFrame| {
+        bottom_of(frame.get("sidebar-scroll-region"))
+            .min(bottom_of(frame.get("sidebar-scroll-region-clip")))
+    };
+    let probe = new_probe();
+    let task_pane = new_sidebar_scroll_pane(cx, theme, &probe, sidebar_scroll_fixture);
+    let cold = sidebar_draw(&task_pane, &probe, 360.0, 1, window, cx);
+    sidebar_draw(&task_pane, &probe, 900.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| {
+        pane.filter_composer.replace_text_in_range(None, "대화");
+    });
+    sidebar_draw(&task_pane, &probe, 360.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| pane.filter_composer.clear());
+    let after_search = sidebar_draw(&task_pane, &probe, 360.0, 1, window, cx);
+    let settled = sidebar_draw(&task_pane, &probe, 360.0, 3, window, cx);
+    for (label, frame) in [("cold start", &cold), ("after search", &after_search)] {
+        let footer_top = px_f(frame.get("sidebar-footer").origin.y);
+        if px_f(frame.get("sidebar-scroll-region-clip").size.height) <= 0.0 {
+            failures.push(format!(
+                "sidebar_scroll stale frame {label} ({theme:?}): scroll region clip was not recorded"
+            ));
+            continue;
+        }
+        println!(
+            "[sidebar_scroll] stale frame {label} 360 ({theme:?}): split={} region_b={:.1} visible_b={:.1} footer_t={footer_top:.1}",
+            frame.is_split(),
+            bottom_of(frame.get("sidebar-scroll-region")),
+            visible_bottom(frame)
+        );
+        if visible_bottom(frame) > footer_top + EPS {
+            failures.push(format!(
+                "sidebar_scroll stale frame {label} ({theme:?}): list paints to {:.1}, below footer top {footer_top:.1}",
+                visible_bottom(frame)
+            ));
+        }
+    }
+    if settled.is_split() {
+        failures.push(format!(
+            "sidebar_scroll after search ({theme:?}): short window did not switch to a single scroll region"
+        ));
+    }
+}
+
+fn check_sidebar_mode_switch(
+    task_pane: &Entity<TaskListPane>,
+    probe: &ProbeMap,
+    theme: ThemeMode,
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    sidebar_reset(task_pane, cx);
+    sidebar_draw(task_pane, probe, 360.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| pane.sidebar_scroll.scroll_to_bottom());
+    let short_end = sidebar_draw(task_pane, probe, 360.0, 3, window, cx);
+    let grown = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    println!(
+        "[sidebar_scroll] mode switch 360->900 ({theme:?}): offset {:.1} -> {:.1}",
+        short_end.offset_y, grown.offset_y
+    );
+    if short_end.offset_y > -EPS || grown.offset_y.abs() > EPS || !grown.is_split() {
+        failures.push(format!(
+            "sidebar_scroll mode switch ({theme:?}): offset {:.1} carried into the split layout (expected reset to 0)",
+            grown.offset_y
+        ));
+    }
+
+    sidebar_reset(task_pane, cx);
+    sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    sidebar_select(task_pane, cx, SidebarSelection::Room("r7".to_string()));
+    sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    let shrunk = sidebar_draw(task_pane, probe, 360.0, 4, window, cx);
+    let room = shrunk.get("sidebar-room-last");
+    let region = shrunk.get("sidebar-scroll-region");
+    println!(
+        "[sidebar_scroll] mode switch reveal 900->360 ({theme:?}): split={} last_room=({:.1}..{:.1}) region=({:.1}..{:.1})",
+        shrunk.is_split(),
+        px_f(room.origin.y),
+        bottom_of(room),
+        px_f(region.origin.y),
+        bottom_of(region)
+    );
+    if shrunk.is_split() || !within_vertically(room, region) {
+        failures.push(format!(
+            "sidebar_scroll mode switch reveal ({theme:?}): selected room not revealed again after switching to a single scroll region"
+        ));
+    }
+
+    sidebar_reset(task_pane, cx);
+    sidebar_draw(task_pane, probe, 560.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| pane.sidebar_scroll.scroll_to_bottom());
+    let mid_end = sidebar_draw(task_pane, probe, 560.0, 3, window, cx);
+    let tall = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    println!(
+        "[sidebar_scroll] grow 560->900 ({theme:?}): offset {:.1} -> {:.1}, max_offset {:.1} -> {:.1}",
+        mid_end.offset_y, tall.offset_y, mid_end.max_offset, tall.max_offset
+    );
+    if (tall.offset_y + tall.max_offset).abs() > EPS {
+        failures.push(format!(
+            "sidebar_scroll grow ({theme:?}): offset {:.1} not clamped to new max {:.1}",
+            tall.offset_y, tall.max_offset
+        ));
+    }
+}
+
+fn check_sidebar_reveal(
+    task_pane: &Entity<TaskListPane>,
+    probe: &ProbeMap,
+    theme: ThemeMode,
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let case = format!("sidebar_scroll reveal {SIDEBAR_W:.0}x900 ({theme:?})");
+    sidebar_reset(task_pane, cx);
+    let before = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    sidebar_select(task_pane, cx, SidebarSelection::Room("r7".to_string()));
+    let reveal_frame = sidebar_draw(task_pane, probe, 900.0, 1, window, cx);
+    let after = sidebar_draw(task_pane, probe, 900.0, 2, window, cx);
+    let room_before = before.get("sidebar-room-last");
+    let room_after = after.get("sidebar-room-last");
+    let region_after = after.get("sidebar-scroll-region");
+    let thumb_before = before.get("sidebar-scrollbar-thumb");
+    let thumb_reveal = reveal_frame.get("sidebar-scrollbar-thumb");
+    let room_reveal = reveal_frame.get("sidebar-room-last");
+    println!(
+        "[sidebar_scroll] {case}: last_room before=({:.1}..{:.1}) after=({:.1}..{:.1}) region=({:.1}..{:.1}) thumb before={:.1} reveal_frame={:.1} after={:.1}",
+        px_f(room_before.origin.y),
+        bottom_of(room_before),
+        px_f(room_after.origin.y),
+        bottom_of(room_after),
+        px_f(region_after.origin.y),
+        bottom_of(region_after),
+        px_f(thumb_before.origin.y),
+        px_f(thumb_reveal.origin.y),
+        px_f(after.get("sidebar-scrollbar-thumb").origin.y)
+    );
+    if within_vertically(room_before, before.get("sidebar-scroll-region")) {
+        failures.push(format!(
+            "{case}: last room visible before selection; fixture too small"
+        ));
+    }
+    if !within_vertically(room_after, region_after) {
+        failures.push(format!(
+            "{case}: selected last room ({:.1}..{:.1}) not scrolled into region ({:.1}..{:.1})",
+            px_f(room_after.origin.y),
+            bottom_of(room_after),
+            px_f(region_after.origin.y),
+            bottom_of(region_after)
+        ));
+    }
+    if room_reveal.origin.y != room_before.origin.y
+        || (px_f(thumb_reveal.origin.y) - px_f(thumb_before.origin.y)).abs() > EPS
+    {
+        failures.push(format!(
+            "{case}: thumb {:.1} ran ahead of content (painted at {:.1}, thumb before {:.1}) in the reveal frame",
+            px_f(thumb_reveal.origin.y),
+            px_f(room_reveal.origin.y),
+            px_f(thumb_before.origin.y)
+        ));
+    }
+
+    sidebar_set_offset(task_pane, cx, 0.0);
+    let manual = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| {
+        pane.active_session_id = Some("s-other".to_string())
+    });
+    let session_change = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    println!(
+        "[sidebar_scroll] {case}: manual scroll offset={:.1}, after room session change offset={:.1}",
+        manual.offset_y, session_change.offset_y
+    );
+    if manual.offset_y.abs() > EPS {
+        failures.push(format!(
+            "{case}: reveal fired again after a manual scroll (offset {:.1})",
+            manual.offset_y
+        ));
+    }
+    if session_change.offset_y.abs() > EPS {
+        failures.push(format!(
+            "{case}: session id change re-revealed the selected room (offset {:.1})",
+            session_change.offset_y
+        ));
+    }
+
+    sidebar_reset(task_pane, cx);
+    sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| pane.sidebar_scroll.scroll_to_bottom());
+    let bottom = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    sidebar_select(task_pane, cx, SidebarSelection::Bot("b0".to_string()));
+    let above = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    let bot_before = bottom.get("sidebar-bot-0");
+    let bot_after = above.get("sidebar-bot-0");
+    let region = above.get("sidebar-scroll-region");
+    println!(
+        "[sidebar_scroll] {case}: bot-0 above viewport before=({:.1}..{:.1}) after=({:.1}..{:.1}) region=({:.1}..{:.1})",
+        px_f(bot_before.origin.y),
+        bottom_of(bot_before),
+        px_f(bot_after.origin.y),
+        bottom_of(bot_after),
+        px_f(region.origin.y),
+        bottom_of(region)
+    );
+    if px_f(bot_before.origin.y) >= px_f(region.origin.y) {
+        failures.push(format!(
+            "{case}: bot-0 not above the viewport before selection"
+        ));
+    }
+    if !within_vertically(bot_after, region) {
+        failures.push(format!(
+            "{case}: selected bot above the viewport ({:.1}..{:.1}) not revealed into region ({:.1}..{:.1})",
+            px_f(bot_after.origin.y),
+            bottom_of(bot_after),
+            px_f(region.origin.y),
+            bottom_of(region)
+        ));
+    }
+
+    sidebar_reset(task_pane, cx);
+    sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    sidebar_select(task_pane, cx, SidebarSelection::Room("r8".to_string()));
+    sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| {
+        let mut room = pane.rooms[0].clone();
+        room.room_id = "r8".to_string();
+        room.name = "새 그룹 대화".to_string();
+        pane.rooms.push(room);
+    });
+    let late = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    let late_room = late.get("sidebar-room-last");
+    let late_region = late.get("sidebar-scroll-region");
+    println!(
+        "[sidebar_scroll] {case}: row added after selection last_room=({:.1}..{:.1}) region=({:.1}..{:.1})",
+        px_f(late_room.origin.y),
+        bottom_of(late_room),
+        px_f(late_region.origin.y),
+        bottom_of(late_region)
+    );
+    if !within_vertically(late_room, late_region) {
+        failures.push(format!(
+            "{case}: room added after it was selected was not revealed ({:.1}..{:.1})",
+            px_f(late_room.origin.y),
+            bottom_of(late_room)
+        ));
+    }
+    task_pane.update(cx, |pane, _| {
+        pane.rooms.retain(|room| room.room_id != "r8");
+    });
+
+    sidebar_reset(task_pane, cx);
+    sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| {
+        pane.active_selection = SidebarSelection::Project("p7".to_string());
+        pane.active_session_id = Some("s-7-new".to_string());
+    });
+    let fallback = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| {
+        let mut task = pane.projects[7].tasks[0].clone();
+        task.id = "p7-new".to_string();
+        task.session_id = Some("s-7-new".to_string());
+        task.title = "새 대화".to_string();
+        pane.projects[7].tasks.insert(0, task);
+    });
+    let session_row = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    sidebar_set_offset(task_pane, cx, 0.0);
+    sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| {
+        pane.active_session_id = Some("s-7-0".to_string())
+    });
+    let session_change = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    println!(
+        "[sidebar_scroll] {case}: project fallback offset={:.1}, after session row loads offset={:.1}, after session change offset={:.1}",
+        fallback.offset_y, session_row.offset_y, session_change.offset_y
+    );
+    if fallback.offset_y > -EPS {
+        failures.push(format!(
+            "{case}: selected project row was not revealed while its session row was loading"
+        ));
+    }
+    if session_row.offset_y > fallback.offset_y - EPS {
+        failures.push(format!(
+            "{case}: session row loaded after selection was not revealed (offset {:.1} -> {:.1})",
+            fallback.offset_y, session_row.offset_y
+        ));
+    }
+    if session_change.offset_y > -EPS {
+        failures.push(format!(
+            "{case}: changing the project session did not reveal the new session row (offset {:.1})",
+            session_change.offset_y
+        ));
+    }
+    task_pane.update(cx, |pane, _| {
+        pane.projects[7].tasks.retain(|task| task.id != "p7-new");
+    });
+    sidebar_reset(task_pane, cx);
+}
+
+fn measure_sidebar_scroll_regions(
+    window: &mut Window,
+    cx: &mut App,
+    theme: ThemeMode,
+    failures: &mut Vec<String>,
+) {
+    let probe = new_probe();
+    let task_pane = new_sidebar_scroll_pane(cx, theme, &probe, sidebar_scroll_fixture);
+    check_sidebar_region_matrix(&task_pane, &probe, theme, window, cx, failures);
+    check_sidebar_threshold(&task_pane, &probe, theme, window, cx, failures);
+    check_sidebar_mode_switch(&task_pane, &probe, theme, window, cx, failures);
+    check_sidebar_reveal(&task_pane, &probe, theme, window, cx, failures);
+    check_sidebar_no_overflow(theme, window, cx, failures);
+    check_sidebar_stale_frame_clip(theme, window, cx, failures);
 }
 
 fn measure_working_card(
@@ -5657,6 +6419,12 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
     }
     measure_turn_diff(window, cx, &mut failures);
     if std::env::args().skip(1).any(|arg| arg == "turn_diff") {
+        return failures;
+    }
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        measure_sidebar_scroll_regions(window, cx, theme, &mut failures);
+    }
+    if std::env::args().skip(1).any(|arg| arg == "sidebar_scroll") {
         return failures;
     }
     let viewports = [
