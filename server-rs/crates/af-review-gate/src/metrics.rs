@@ -129,6 +129,10 @@ pub struct UnitMetricsRecord {
     #[serde(default)]
     pub review_evaluated: bool,
     #[serde(default)]
+    pub review_completed_at_epoch_sec: Option<i64>,
+    #[serde(default)]
+    pub merged_at_epoch_sec: Option<i64>,
+    #[serde(default)]
     pub coverage_terminal: Option<CoverageTerminal>,
     #[serde(default)]
     pub first_pass_approved: bool,
@@ -166,6 +170,8 @@ impl Default for UnitMetricsRecord {
             followup_fix_within_14d: false,
             non_reviewable_escape_e: false,
             review_evaluated: false,
+            review_completed_at_epoch_sec: None,
+            merged_at_epoch_sec: None,
             coverage_terminal: None,
             first_pass_approved: false,
             revise_rounds: 0,
@@ -226,6 +232,9 @@ impl UnitMetricsRecord {
     }
 
     pub fn is_review_participated(&self) -> bool {
+        if self.is_review_completed_after_merge() {
+            return false;
+        }
         self.review_evaluated
             || self.coverage_terminal.is_some()
             || self.first_pass_approved
@@ -241,8 +250,16 @@ impl UnitMetricsRecord {
             && self.coverage_terminal == Some(CoverageTerminal::Complete)
     }
 
+    pub fn is_review_completed_after_merge(&self) -> bool {
+        matches!(
+            (self.review_completed_at_epoch_sec, self.merged_at_epoch_sec),
+            (Some(reviewed_at), Some(merged_at)) if reviewed_at > merged_at
+        )
+    }
+
     pub fn is_unreviewed_merge(&self) -> bool {
-        (!self.review_evaluated && self.coverage_terminal.is_none())
+        self.is_review_completed_after_merge()
+            || (!self.review_evaluated && self.coverage_terminal.is_none())
             || self.coverage_terminal == Some(CoverageTerminal::Failed)
     }
 }

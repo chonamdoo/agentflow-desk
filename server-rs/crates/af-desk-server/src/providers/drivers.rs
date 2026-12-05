@@ -306,7 +306,9 @@ where
     tracker.evidence_sink = evidence_sink;
     enum CollectRaceOutcome {
         Cancelled,
-        Collected(Result<Result<CollectedChildOutput, std::io::Error>, tokio::time::error::Elapsed>),
+        Collected(
+            Box<Result<Result<CollectedChildOutput, std::io::Error>, tokio::time::error::Elapsed>>,
+        ),
     }
     let race_outcome = tokio::select! {
         biased;
@@ -327,28 +329,21 @@ where
                 tracker,
                 on_progress,
             ),
-        ) => CollectRaceOutcome::Collected(outcome),
+        ) => CollectRaceOutcome::Collected(Box::new(outcome)),
     };
 
     let collected = match race_outcome {
         CollectRaceOutcome::Cancelled => {
             let wait_limit = reap_grace + Duration::from_secs(1);
-            tokio::join!(
-                reap_child_process_group(child_pgid, reap_grace),
-                async {
-                    let _ = tokio::time::timeout(wait_limit, child.wait()).await;
-                }
-            );
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
             pgid_guard.disarm();
             let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
-            cli_err.usage = usage_sink
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .map(Box::new);
+            cli_err.usage = usage_sink.lock().ok().and_then(|g| g.clone()).map(Box::new);
             return Err(cli_err);
         }
-        CollectRaceOutcome::Collected(outcome) => outcome,
+        CollectRaceOutcome::Collected(outcome) => *outcome,
     };
 
     let CollectedChildOutput {
@@ -365,12 +360,9 @@ where
         }
         Ok(Err(err)) => {
             let wait_limit = reap_grace + Duration::from_secs(1);
-            tokio::join!(
-                reap_child_process_group(child_pgid, reap_grace),
-                async {
-                    let _ = tokio::time::timeout(wait_limit, child.wait()).await;
-                }
-            );
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
             pgid_guard.disarm();
             let mut cli_err =
                 if err.kind() == ErrorKind::TimedOut && err.to_string() == "cli_startup_timeout" {
@@ -399,12 +391,9 @@ where
         }
         Err(_) => {
             let wait_limit = reap_grace + Duration::from_secs(1);
-            tokio::join!(
-                reap_child_process_group(child_pgid, reap_grace),
-                async {
-                    let _ = tokio::time::timeout(wait_limit, child.wait()).await;
-                }
-            );
+            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
+                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
+            });
             pgid_guard.disarm();
             let mut cli_err = CliTurnError::new(
                 "turn_timeout",
@@ -699,8 +688,9 @@ fn observe_claude_stream_event_evidence(event: &Value, evidence: &mut TurnExecut
         Some("content_block_delta") => {
             if let Some(delta) = obj.get("delta").and_then(Value::as_object) {
                 match delta.get("type").and_then(Value::as_str) {
-                    Some("text_delta" | "thinking_delta" | "signature_delta" | "citations_delta") => {
-                    }
+                    Some(
+                        "text_delta" | "thinking_delta" | "signature_delta" | "citations_delta",
+                    ) => {}
                     Some("input_json_delta") => {
                         evidence.tool_use_count = evidence.tool_use_count.saturating_add(1);
                     }
@@ -2467,13 +2457,12 @@ mod evidence_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn claude_partial_stream_events_emit_non_heartbeat_progress_record_evidence_and_avoid_stdout_truncation() {
+    async fn claude_partial_stream_events_emit_non_heartbeat_progress_record_evidence_and_avoid_stdout_truncation()
+     {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!(
-            "af-claude-partial-stream-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("af-claude-partial-stream-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let bin = dir.join("fake-claude");
         let script = r#"#!/bin/sh
@@ -2509,8 +2498,9 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             env: BTreeMap::new(),
             env_remove: Vec::new(),
         };
-        let evidence_sink: TurnExecutionEvidenceSink =
-            Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(false)));
+        let evidence_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
+            TurnExecutionEvidence::for_turn(false),
+        ));
         let mut signals = Vec::new();
         let output = run_one_shot_with_evidence(
             &cli,
@@ -2541,7 +2531,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
             non_heartbeat_outputs >= 2,
             "expected repeated non-heartbeat progress during partial streaming, got {signals:?}"
         );
-        assert_eq!(output.parsed.text, "<rewritten_prompt>deep</rewritten_prompt>");
+        assert_eq!(
+            output.parsed.text,
+            "<rewritten_prompt>deep</rewritten_prompt>"
+        );
         assert!(
             output
                 .parsed
@@ -2565,8 +2558,9 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
 
     #[test]
     fn claude_stream_event_thinking_and_text_deltas_keep_turn_side_effect_free_before_error() {
-        let sink: TurnExecutionEvidenceSink =
-            Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(false)));
+        let sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
+            TurnExecutionEvidence::for_turn(false),
+        ));
         let mut tracker = StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None);
         tracker.evidence_sink = Some(Arc::clone(&sink));
 
@@ -2599,8 +2593,9 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
         assert_eq!(ev.unknown_tool_or_block_count, 0);
         assert!(ev.is_side_effect_free());
 
-        let tool_sink: TurnExecutionEvidenceSink =
-            Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(false)));
+        let tool_sink: TurnExecutionEvidenceSink = Arc::new(std::sync::Mutex::new(
+            TurnExecutionEvidence::for_turn(false),
+        ));
         let mut tool_tracker = StreamingUsageTracker::new(StreamDialect::ClaudeStreamJson, None);
         tool_tracker.evidence_sink = Some(Arc::clone(&tool_sink));
         let tool_stream = concat!(
@@ -2619,22 +2614,26 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"<
     }
 
     #[test]
-    fn claude_stdout_stream_event_filter_preserves_non_stream_lines_across_split_chunks_and_bounds_huge_lines() {
+    fn claude_stdout_stream_event_filter_preserves_non_stream_lines_across_split_chunks_and_bounds_huge_lines()
+     {
         let mut retainer = StdoutRetainer::new(512, true);
         let stream_a = r#"  {"type":"stream_event","event":{"type":"ping"}}  "#;
         let stream_b = r#"{"event":{"type":"content_block_delta"},"type":"stream_event"}"#;
         let keep_a = r#"{"type":"system","subtype":"init"}"#;
-        let keep_literal = r#"{"type":"result","result":"literal {\"type\":\"stream_event\"} text"}"#;
-        let payload = format!(
-            "{keep_a}\r\n{stream_a}\r\n{stream_b}\nplain line\n  {keep_literal}  \r\n"
-        );
+        let keep_literal =
+            r#"{"type":"result","result":"literal {\"type\":\"stream_event\"} text"}"#;
+        let payload =
+            format!("{keep_a}\r\n{stream_a}\r\n{stream_b}\nplain line\n  {keep_literal}  \r\n");
         for chunk in payload.as_bytes().chunks(11) {
             retainer.push(chunk);
         }
         let (kept, truncated) = retainer.finish();
         assert!(!truncated);
         let text = String::from_utf8(kept).expect("utf8");
-        assert_eq!(text, format!("{keep_a}\r\nplain line\n  {keep_literal}  \r\n"));
+        assert_eq!(
+            text,
+            format!("{keep_a}\r\nplain line\n  {keep_literal}  \r\n")
+        );
 
         let mut bounded = StdoutRetainer::new(64, true);
         let huge = vec![b'a'; PIPE_READ_CHUNK_BYTES + 256];

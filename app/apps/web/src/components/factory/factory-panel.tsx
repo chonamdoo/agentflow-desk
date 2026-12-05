@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import { FactoryNotConnectedError } from "@/lib/api/factory-api";
 import { factoryKeys, useFactoryStatus, useGlobalStopSetting } from "@/lib/factory";
 import { ago, compact, usd } from "@/lib/format";
 import { AutonomyDialog, ExperimentalBadge } from "./autonomy-dialog";
@@ -14,6 +15,7 @@ import { DrainChip } from "./drain-chip";
 import { FactoryRunButtons, OpenFactoryViewButton } from "./factory-actions";
 import { ChecksColumn, IgnoredColumn, RecentColumn } from "./factory-columns";
 import { FactoryGuideButton } from "./factory-guide";
+import { FactoryNotConnectedNotice } from "./factory-not-connected";
 import { KillSwitchButton } from "./kill-switch";
 import { LessonsCard } from "./lessons-card";
 import { LOOP_LABEL, MODE_LABEL } from "./meta";
@@ -85,7 +87,7 @@ export function FactoryPanel({ project }: { project: Project }) {
   const projectId = project.id;
   const client = useClient();
   const queryClient = useQueryClient();
-  const { data: f } = useFactoryStatus(projectId);
+  const { data: f, error: statusError } = useFactoryStatus(projectId);
   const { data: globalFactory } = useGlobalStopSetting();
   // `#spot-checks`: opened from the inbox's spot-check item.
   const hash = useLocation({ select: (l) => l.hash });
@@ -111,6 +113,7 @@ export function FactoryPanel({ project }: { project: Project }) {
     onError: fail("Couldn't build the digest"),
   });
 
+  if (statusError instanceof FactoryNotConnectedError) return <FactoryNotConnectedNotice />;
   if (!f) return <Skeleton className="h-72 w-full rounded-xl" />;
   const globalStopped = globalFactory?.killSwitch ?? f.globalKillSwitch;
   const stopped = f.killSwitch || globalStopped || f.loopState === "stopped";

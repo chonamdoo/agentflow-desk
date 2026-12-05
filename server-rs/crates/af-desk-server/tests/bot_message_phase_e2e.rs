@@ -13,8 +13,8 @@ use af_desk_server::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn_with_registry, run_bot_turn_with_semaphore,
 };
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::event_hub::Batch4State;
 use af_desk_server::routes_batch3::Batch3State;
-use af_desk_server::routes_batch4::Batch4State;
 use af_desk_server::server::{RunningServer, spawn_server};
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -33,7 +33,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 type TestSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 struct ServerFixture {

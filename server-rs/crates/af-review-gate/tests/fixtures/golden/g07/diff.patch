@@ -1,0 +1,182 @@
+diff --git a/src/p157_00.rs b/src/p157_00.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_00.rs
+@@ -0,0 +1,2 @@
++pub fn f_0() -> usize { 0 }
++pub const C_0: usize = 0;
+diff --git a/src/p157_01.rs b/src/p157_01.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_01.rs
+@@ -0,0 +1,2 @@
++pub fn f_1() -> usize { 1 }
++pub const C_1: usize = 1;
+diff --git a/src/p157_02.rs b/src/p157_02.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_02.rs
+@@ -0,0 +1,2 @@
++pub fn f_2() -> usize { 2 }
++pub const C_2: usize = 2;
+diff --git a/src/p157_03.rs b/src/p157_03.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_03.rs
+@@ -0,0 +1,2 @@
++pub fn f_3() -> usize { 3 }
++pub const C_3: usize = 3;
+diff --git a/src/p157_04.rs b/src/p157_04.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_04.rs
+@@ -0,0 +1,2 @@
++pub fn f_4() -> usize { 4 }
++pub const C_4: usize = 4;
+diff --git a/src/p157_05.rs b/src/p157_05.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_05.rs
+@@ -0,0 +1,2 @@
++pub fn f_5() -> usize { 5 }
++pub const C_5: usize = 5;
+diff --git a/src/p157_06.rs b/src/p157_06.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_06.rs
+@@ -0,0 +1,2 @@
++pub fn f_6() -> usize { 6 }
++pub const C_6: usize = 6;
+diff --git a/src/p157_07.rs b/src/p157_07.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_07.rs
+@@ -0,0 +1,2 @@
++pub fn f_7() -> usize { 7 }
++pub const C_7: usize = 7;
+diff --git a/src/p157_08.rs b/src/p157_08.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_08.rs
+@@ -0,0 +1,2 @@
++pub fn f_8() -> usize { 8 }
++pub const C_8: usize = 8;
+diff --git a/src/p157_09.rs b/src/p157_09.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_09.rs
+@@ -0,0 +1,2 @@
++pub fn f_9() -> usize { 9 }
++pub const C_9: usize = 9;
+diff --git a/src/p157_10.rs b/src/p157_10.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_10.rs
+@@ -0,0 +1,2 @@
++pub fn f_10() -> usize { 10 }
++pub const C_10: usize = 10;
+diff --git a/src/p157_11.rs b/src/p157_11.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_11.rs
+@@ -0,0 +1,2 @@
++pub fn f_11() -> usize { 11 }
++pub const C_11: usize = 11;
+diff --git a/src/p157_12.rs b/src/p157_12.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_12.rs
+@@ -0,0 +1,2 @@
++pub fn f_12() -> usize { 12 }
++pub const C_12: usize = 12;
+diff --git a/src/p157_13.rs b/src/p157_13.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_13.rs
+@@ -0,0 +1,2 @@
++pub fn f_13() -> usize { 13 }
++pub const C_13: usize = 13;
+diff --git a/src/p157_14.rs b/src/p157_14.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_14.rs
+@@ -0,0 +1,2 @@
++pub fn f_14() -> usize { 14 }
++pub const C_14: usize = 14;
+diff --git a/src/p157_15.rs b/src/p157_15.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_15.rs
+@@ -0,0 +1,2 @@
++pub fn f_15() -> usize { 15 }
++pub const C_15: usize = 15;
+diff --git a/src/p157_16.rs b/src/p157_16.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_16.rs
+@@ -0,0 +1,2 @@
++pub fn f_16() -> usize { 16 }
++pub const C_16: usize = 16;
+diff --git a/src/p157_17.rs b/src/p157_17.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_17.rs
+@@ -0,0 +1,2 @@
++pub fn f_17() -> usize { 17 }
++pub const C_17: usize = 17;
+diff --git a/src/p157_18.rs b/src/p157_18.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_18.rs
+@@ -0,0 +1,2 @@
++pub fn f_18() -> usize { 18 }
++pub const C_18: usize = 18;
+diff --git a/src/p157_19.rs b/src/p157_19.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_19.rs
+@@ -0,0 +1,2 @@
++pub fn f_19() -> usize { 19 }
++pub const C_19: usize = 19;
+diff --git a/src/p157_20.rs b/src/p157_20.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_20.rs
+@@ -0,0 +1,2 @@
++pub fn f_20() -> usize { 20 }
++pub const C_20: usize = 20;
+diff --git a/src/p157_21.rs b/src/p157_21.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_21.rs
+@@ -0,0 +1,2 @@
++pub fn f_21() -> usize { 21 }
++pub const C_21: usize = 21;
+diff --git a/src/p157_22.rs b/src/p157_22.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_22.rs
+@@ -0,0 +1,2 @@
++pub fn f_22() -> usize { 22 }
++pub const C_22: usize = 22;
+diff --git a/src/p157_23.rs b/src/p157_23.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_23.rs
+@@ -0,0 +1,2 @@
++pub fn f_23() -> usize { 23 }
++pub const C_23: usize = 23;
+diff --git a/src/p157_24.rs b/src/p157_24.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_24.rs
+@@ -0,0 +1,2 @@
++pub fn f_24() -> usize { 24 }
++pub const C_24: usize = 24;
+diff --git a/src/p157_25.rs b/src/p157_25.rs
+new file mode 100644
+--- /dev/null
++++ b/src/p157_25.rs
+@@ -0,0 +1,2 @@
++pub fn f_25() -> usize { 25 }
++pub const C_25: usize = 25;
