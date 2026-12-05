@@ -410,10 +410,7 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         let status = response.status();
         if !status.is_success() {
-            let message = response
-                .text()
-                .await
-                .unwrap_or_else(|_| status.to_string());
+            let message = response.text().await.unwrap_or_else(|_| status.to_string());
             return Err(DeskError::HttpStatus {
                 status: status.as_u16(),
                 message,
@@ -742,7 +739,10 @@ mod tests {
             let n = stream.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
             assert!(req.starts_with("GET /api/bots/bot-7/computer/stream HTTP/1.1"));
-            assert!(req.contains("authorization: Bearer test-token") || req.contains("Authorization: Bearer test-token"));
+            assert!(
+                req.contains("authorization: Bearer test-token")
+                    || req.contains("Authorization: Bearer test-token")
+            );
 
             let payload = concat!(
                 "HTTP/1.1 200 OK\r\n",
@@ -766,7 +766,11 @@ mod tests {
         assert!(first_session.is_active());
         assert_eq!(first_session.active_app.as_deref(), Some("Safari"));
 
-        let second = sse.next_event().await.unwrap().expect("second status event");
+        let second = sse
+            .next_event()
+            .await
+            .unwrap()
+            .expect("second status event");
         let second_session = second.to_session();
         assert!(!second_session.is_active());
         assert_eq!(second_session.takeover_state, "estopped");
@@ -804,7 +808,8 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut req_buf = [0u8; 4096];
             let _ = stream.read(&mut req_buf).await.unwrap();
-            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            let headers =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
             stream.write_all(headers.as_bytes()).await.unwrap();
             stream.write_all(&part1).await.unwrap();
             stream.flush().await.unwrap();
@@ -818,7 +823,12 @@ mod tests {
         let mut sse = client.open_bot_computer_stream("bot-ko").await.unwrap();
         let ev = sse.next_event().await.unwrap().expect("decoded event");
         assert_eq!(ev.last_action_summary.as_deref(), Some(summary));
-        assert!(!ev.last_action_summary.as_deref().unwrap().contains('\u{FFFD}'));
+        assert!(
+            !ev.last_action_summary
+                .as_deref()
+                .unwrap()
+                .contains('\u{FFFD}')
+        );
         assert!(sse.next_event().await.unwrap().is_none());
         server.await.unwrap();
     }

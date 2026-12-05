@@ -6,12 +6,11 @@ use std::sync::Arc;
 
 use desk_protocol::{
     AfState, ComputerStatusDto, CustomModelEntry, GitHubConnectionResponse, ImageEnginesResponse,
-    ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest,
-    NetworkSettingsResponse, Project, ProjectPatchResult, ProjectSettingsPatch, ProviderInfo,
-    RESPONSE_STYLE_PRESETS, RemoteDevice, ResponseStyleSettings, SecretsListResponse,
-    SettingsDocument, TokenSaverLevel, UpdateMode, UpdateNotesResponse, UpdateStatusResponse,
-    VoiceInventoryResponse, is_valid_http_endpoint_host, validate_network_password,
-    validate_secret_key,
+    ImageTestResponse, MAX_RESPONSE_STYLE_CUSTOM_CHARS, NetworkPutRequest, NetworkSettingsResponse,
+    Project, ProjectPatchResult, ProjectSettingsPatch, ProviderInfo, RESPONSE_STYLE_PRESETS,
+    RemoteDevice, ResponseStyleSettings, SecretsListResponse, SettingsDocument, TokenSaverLevel,
+    UpdateMode, UpdateNotesResponse, UpdateStatusResponse, VoiceInventoryResponse,
+    is_valid_http_endpoint_host, validate_network_password, validate_secret_key,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -340,9 +339,15 @@ const SHORTCUT_ENTRIES: &[ShortcutCheatsheetEntry] = &[
 ];
 
 const BUILTIN_SECRET_KEYS: &[(&str, &str)] = &[
-    ("openai.apiKey", "OpenAI API 키 (이미지 생성 · 음성 받아쓰기)"),
+    (
+        "openai.apiKey",
+        "OpenAI API 키 (이미지 생성 · 음성 받아쓰기)",
+    ),
     ("gemini.apiKey", "Gemini API 키 (이미지 생성)"),
-    ("elevenlabs.apiKey", "ElevenLabs API 키 (음성 합성 · 받아쓰기)"),
+    (
+        "elevenlabs.apiKey",
+        "ElevenLabs API 키 (음성 합성 · 받아쓰기)",
+    ),
 ];
 
 const AUTONOMY_LEVEL_CARDS: &[(&str, &str, &str)] = &[
@@ -682,7 +687,11 @@ impl Focusable for SettingsPane {
 
 impl SettingsPane {
     /// Creates a new `SettingsPane` bound to backend callbacks.
-    pub(crate) fn new(cx: &mut Context<Self>, factory_stop: Entity<FactoryStopControl>, callbacks: SettingsPaneCallbacks) -> Self {
+    pub(crate) fn new(
+        cx: &mut Context<Self>,
+        factory_stop: Entity<FactoryStopControl>,
+        callbacks: SettingsPaneCallbacks,
+    ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             factory_stop,
@@ -786,7 +795,11 @@ impl SettingsPane {
             );
         }
         self.raw_providers = parse_picker_providers(raw_providers);
-        self.projects = projects.iter().filter(|p| p.archived_at.is_none()).cloned().collect();
+        self.projects = projects
+            .iter()
+            .filter(|p| p.archived_at.is_none())
+            .cloned()
+            .collect();
         self.project_ci_env
             .retain(|pid, _| self.projects.iter().any(|p| &p.id == pid));
         for p in &self.projects {
@@ -996,12 +1009,7 @@ impl SettingsPane {
         cx.notify();
     }
 
-    fn on_paste(
-        &mut self,
-        _: &SettingsPanePaste,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_paste(&mut self, _: &SettingsPanePaste, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
@@ -1016,12 +1024,7 @@ impl SettingsPane {
         }
     }
 
-    fn on_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(field) = self.active_field else {
             return;
         };
@@ -1151,14 +1154,15 @@ impl SettingsPane {
     }
 
     fn submit_response_style_custom(&mut self, cx: &mut Context<Self>) {
-        let trimmed = match validate_response_style_custom_text(self.response_style_custom_input.text()) {
-            Ok(text) => text,
-            Err(err) => {
-                self.notice = Some((err, true));
-                cx.notify();
-                return;
-            }
-        };
+        let trimmed =
+            match validate_response_style_custom_text(self.response_style_custom_input.text()) {
+                Ok(text) => text,
+                Err(err) => {
+                    self.notice = Some((err, true));
+                    cx.notify();
+                    return;
+                }
+            };
         self.busy = true;
         self.response_style_ui.pending_patch = true;
         self.response_style_ui.custom_editor_open = true;
@@ -1200,10 +1204,7 @@ impl SettingsPane {
             .find(|p| p.id == provider_id)
             .is_some_and(|p| p.models.iter().any(|m| m.id == model_id));
         if listed_collision {
-            self.notice = Some((
-                "이미 기본 목록에 포함된 모델 ID입니다.".to_string(),
-                true,
-            ));
+            self.notice = Some(("이미 기본 목록에 포함된 모델 ID입니다.".to_string(), true));
             cx.notify();
             return;
         }
@@ -1224,7 +1225,10 @@ impl SettingsPane {
             id: model_id,
             label,
         });
-        self.settings.models.custom.insert(provider_id.clone(), list.clone());
+        self.settings
+            .models
+            .custom
+            .insert(provider_id.clone(), list.clone());
         self.custom_model_id.clear();
         self.custom_model_label.clear();
         self.notice = Some(("사용자 지정 모델을 추가했습니다.".to_string(), false));
@@ -1360,7 +1364,10 @@ impl SettingsPane {
             return;
         }
         self.network_password_input.clear();
-        self.notice = Some(("네트워크 비밀번호를 저장하고 있습니다...".to_string(), false));
+        self.notice = Some((
+            "네트워크 비밀번호를 저장하고 있습니다...".to_string(),
+            false,
+        ));
         (self.callbacks.on_set_network_password)(pw);
         cx.notify();
     }
@@ -1394,7 +1401,11 @@ impl SettingsPane {
                 .iter()
                 .find(|p| p.id == next_provider)
                 .and_then(|p| p.models.iter().find(|m| m.id == mid))
-                .and_then(|m| m.default_effort.clone().or_else(|| m.efforts.first().cloned()))
+                .and_then(|m| {
+                    m.default_effort
+                        .clone()
+                        .or_else(|| m.efforts.first().cloned())
+                })
         });
         let defaults = desk_protocol::RoleDefaults {
             provider: next_provider,
@@ -1419,11 +1430,7 @@ impl SettingsPane {
         if current.provider == "auto" {
             return;
         }
-        let Some(provider) = self
-            .raw_providers
-            .iter()
-            .find(|p| p.id == current.provider)
-        else {
+        let Some(provider) = self.raw_providers.iter().find(|p| p.id == current.provider) else {
             return;
         };
         if provider.models.is_empty() {
@@ -1772,7 +1779,10 @@ impl SettingsPane {
             })
     }
 
-    pub(crate) fn factory_stop_row(palette: &'static ThemePalette, control: impl IntoElement) -> gpui::Div {
+    pub(crate) fn factory_stop_row(
+        palette: &'static ThemePalette,
+        control: impl IntoElement,
+    ) -> gpui::Div {
         Self::render_setting_row(
             palette,
             "자동 작업 전체 정지",
@@ -1789,14 +1799,15 @@ impl SettingsPane {
         let mut card = Self::render_section_card(
             palette,
             "컴퓨터 제어",
-            Some("봇이 화면을 확인하고 입력을 제어하는 데 필요한 macOS 권한과 헬퍼 상태를 관리합니다."),
+            Some(
+                "봇이 화면을 확인하고 입력을 제어하는 데 필요한 macOS 권한과 헬퍼 상태를 관리합니다.",
+            ),
         );
 
         let (ax_badge, sr_badge, helper_badge, helper_help, session_locked) =
             if let Some(status) = &self.computer_status {
                 let (ax_g, ax_l, ax_t) = computer_permission_badge(status.accessibility_granted);
-                let (sr_g, sr_l, sr_t) =
-                    computer_permission_badge(status.screen_recording_granted);
+                let (sr_g, sr_l, sr_t) = computer_permission_badge(status.screen_recording_granted);
                 let (hlp_g, hlp_l, hlp_t) = computer_helper_badge(status.helper_available);
                 let help = if status.helper_available {
                     "로컬 컴퓨터 제어 헬퍼가 준비되었습니다."
@@ -1905,12 +1916,10 @@ impl SettingsPane {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fb_fg)
                 .child(feedback.clone());
-            card = card.child(
-                self.probe_children(
-                    "computer-control-feedback",
-                    div().w_full().flex_shrink_0().child(banner),
-                ),
-            );
+            card = card.child(self.probe_children(
+                "computer-control-feedback",
+                div().w_full().flex_shrink_0().child(banner),
+            ));
         }
 
         let (reset_fg, reset_bg, reset_border) = danger_pill_colors(palette);
@@ -1930,8 +1939,10 @@ impl SettingsPane {
             .text_color(reset_fg)
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
-                this.computer_feedback =
-                    Some(("컴퓨터 제어 권한을 초기화하고 있습니다...".to_string(), false));
+                this.computer_feedback = Some((
+                    "컴퓨터 제어 권한을 초기화하고 있습니다...".to_string(),
+                    false,
+                ));
                 (this.callbacks.on_reset_computer_permissions)();
                 cx.notify();
             }))
@@ -1950,8 +1961,10 @@ impl SettingsPane {
                 false,
                 palette,
                 |this, _, cx| {
-                    this.computer_feedback =
-                        Some(("컴퓨터 제어 상태를 다시 확인하고 있습니다...".to_string(), false));
+                    this.computer_feedback = Some((
+                        "컴퓨터 제어 상태를 다시 확인하고 있습니다...".to_string(),
+                        false,
+                    ));
                     (this.callbacks.on_refresh_computer_status)();
                     cx.notify();
                 },
@@ -2096,20 +2109,18 @@ impl SettingsPane {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    div().flex_1().min_w(px(220.0)).child(self.render_input_box(
-                        SettingsInputSpec {
-                            id: "settings-response-style-custom-input",
-                            field: SettingsTextField::ResponseStyleCustom,
-                            placeholder: "예: 초보자도 이해하기 쉽게 핵심부터 짧게 답변해 주세요.",
-                            masked: false,
-                        },
-                        palette,
-                        is_focused,
-                        caret_visible,
-                        cx,
-                    )),
-                )
+                .child(div().flex_1().min_w(px(220.0)).child(self.render_input_box(
+                    SettingsInputSpec {
+                        id: "settings-response-style-custom-input",
+                        field: SettingsTextField::ResponseStyleCustom,
+                        placeholder: "예: 초보자도 이해하기 쉽게 핵심부터 짧게 답변해 주세요.",
+                        masked: false,
+                    },
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                )))
                 .child(Self::render_action_button(
                     "settings-response-style-custom-apply",
                     "말투 적용",
@@ -2273,9 +2284,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.followups.enabled;
                         this.settings.followups.enabled = next;
-                        this.dispatch_settings_patch(
-                            json!({ "followups": { "enabled": next } }),
-                        );
+                        this.dispatch_settings_patch(json!({ "followups": { "enabled": next } }));
                         cx.notify();
                     },
                     cx,
@@ -2315,9 +2324,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.sessions.pr_feedback;
                         this.settings.sessions.pr_feedback = next;
-                        this.dispatch_settings_patch(
-                            json!({ "sessions": { "prFeedback": next } }),
-                        );
+                        this.dispatch_settings_patch(json!({ "sessions": { "prFeedback": next } }));
                         cx.notify();
                     },
                     cx,
@@ -2336,9 +2343,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.sessions.auto_retry;
                         this.settings.sessions.auto_retry = next;
-                        this.dispatch_settings_patch(
-                            json!({ "sessions": { "autoRetry": next } }),
-                        );
+                        this.dispatch_settings_patch(json!({ "sessions": { "autoRetry": next } }));
                         cx.notify();
                     },
                     cx,
@@ -2388,8 +2393,16 @@ impl SettingsPane {
                 "총괄(Orchestrator)",
                 self.settings.token_saver.roles.orchestrator,
             ),
-            ("pm", "프로젝트 매니저(PM)", self.settings.token_saver.roles.pm),
-            ("agent", "코딩 에이전트", self.settings.token_saver.roles.agent),
+            (
+                "pm",
+                "프로젝트 매니저(PM)",
+                self.settings.token_saver.roles.pm,
+            ),
+            (
+                "agent",
+                "코딩 에이전트",
+                self.settings.token_saver.roles.agent,
+            ),
         ] {
             let mut row_pills = div().flex().flex_wrap().gap(px(4.0));
             row_pills = row_pills.child(Self::render_pill_button(
@@ -2434,10 +2447,7 @@ impl SettingsPane {
                 ));
             }
             token_card = token_card.child(Self::render_setting_row(
-                palette,
-                role_label,
-                None,
-                row_pills,
+                palette, role_label, None, row_pills,
             ));
         }
         col = col.child(token_card);
@@ -2465,9 +2475,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.automations.enabled;
                         this.settings.automations.enabled = next;
-                        this.dispatch_settings_patch(
-                            json!({ "automations": { "enabled": next } }),
-                        );
+                        this.dispatch_settings_patch(json!({ "automations": { "enabled": next } }));
                         cx.notify();
                     },
                     cx,
@@ -2477,7 +2485,9 @@ impl SettingsPane {
             .child(Self::render_setting_row(
                 palette,
                 "비활성 작업트리 자동 정리",
-                Some(format!("미사용 {after_days}일 경과 시 정리 (PR 열림/미커밋 제외)")),
+                Some(format!(
+                    "미사용 {after_days}일 경과 시 정리 (PR 열림/미커밋 제외)"
+                )),
                 div()
                     .flex()
                     .items_center()
@@ -2581,9 +2591,7 @@ impl SettingsPane {
                         |this, _, cx| {
                             this.settings.updates.mode = UpdateMode::Auto;
                             this.settings.updates.check = None;
-                            this.dispatch_settings_patch(
-                                json!({ "updates": { "mode": "auto" } }),
-                            );
+                            this.dispatch_settings_patch(json!({ "updates": { "mode": "auto" } }));
                             cx.notify();
                         },
                         cx,
@@ -2660,8 +2668,16 @@ impl SettingsPane {
             Some("각 역할의 기본 모델과 한도 도달 시 자동 전환 정책을 설정합니다."),
         );
         for (role, label, help) in [
-            ("orchestrator", "총괄(Orchestrator)", "프로젝트 전체를 조율하는 진입 창구"),
-            ("pm", "프로젝트 매니저(PM)", "프로젝트별 분류, 계획 및 후속 처리"),
+            (
+                "orchestrator",
+                "총괄(Orchestrator)",
+                "프로젝트 전체를 조율하는 진입 창구",
+            ),
+            (
+                "pm",
+                "프로젝트 매니저(PM)",
+                "프로젝트별 분류, 계획 및 후속 처리",
+            ),
             ("agent", "코딩 에이전트", "새 코딩 세션의 기본값"),
         ] {
             let def = self.settings.providers.role_defaults(role);
@@ -2670,10 +2686,7 @@ impl SettingsPane {
             } else {
                 def.provider.clone()
             };
-            let model_label = def
-                .model
-                .clone()
-                .unwrap_or_else(|| "기본 모델".to_string());
+            let model_label = def.model.clone().unwrap_or_else(|| "기본 모델".to_string());
             roles_card = roles_card.child(Self::render_setting_row(
                 palette,
                 label,
@@ -2707,7 +2720,10 @@ impl SettingsPane {
         roles_card = roles_card.child(Self::render_setting_row(
             palette,
             "사용 한도 도달 시 자동 전환",
-            Some("총괄·PM의 프로바이더가 한도에 도달하면 준비된 다른 프로바이더로 전환합니다.".to_string()),
+            Some(
+                "총괄·PM의 프로바이더가 한도에 도달하면 준비된 다른 프로바이더로 전환합니다."
+                    .to_string(),
+            ),
             Self::render_toggle_button(
                 "settings-auto-switch-limit",
                 auto_switch,
@@ -2756,7 +2772,11 @@ impl SettingsPane {
         for (job_key, job_label, checked) in [
             ("followups", "후속 제안 생성", jobs.followups),
             ("sessionTitles", "세션 제목 자동 생성", jobs.session_titles),
-            ("noticeSummaries", "PM 알림 한 줄 요약", jobs.notice_summaries),
+            (
+                "noticeSummaries",
+                "PM 알림 한 줄 요약",
+                jobs.notice_summaries,
+            ),
             ("handoffSummaries", "핸드오프 요약", jobs.handoff_summaries),
         ] {
             util_card = util_card.child(Self::render_setting_row(
@@ -2797,11 +2817,8 @@ impl SettingsPane {
             "모델 표시 · 숨김 및 새로고침",
             Some("피커에서 숨길 모델을 토글하거나 프로바이더별 최신 모델 목록을 다시 불러옵니다."),
         );
-        let enabled_providers: Vec<PickerProvider> = self
-            .enabled_raw_providers()
-            .into_iter()
-            .cloned()
-            .collect();
+        let enabled_providers: Vec<PickerProvider> =
+            self.enabled_raw_providers().into_iter().cloned().collect();
         if enabled_providers.is_empty() {
             visibility_card = visibility_card.child(
                 div()
@@ -2932,34 +2949,30 @@ impl SettingsPane {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    div().flex_1().min_w(px(180.0)).child(self.render_input_box(
-                        SettingsInputSpec {
-                            id: "settings-custom-model-id",
-                            field: SettingsTextField::CustomModelId,
-                            placeholder: "모델 ID (예: claude-custom-1)",
-                            masked: false,
-                        },
-                        palette,
-                        is_focused,
-                        caret_visible,
-                        cx,
-                    )),
-                )
-                .child(
-                    div().flex_1().min_w(px(140.0)).child(self.render_input_box(
-                        SettingsInputSpec {
-                            id: "settings-custom-model-label",
-                            field: SettingsTextField::CustomModelLabel,
-                            placeholder: "표시 이름 (선택)",
-                            masked: false,
-                        },
-                        palette,
-                        is_focused,
-                        caret_visible,
-                        cx,
-                    )),
-                )
+                .child(div().flex_1().min_w(px(180.0)).child(self.render_input_box(
+                    SettingsInputSpec {
+                        id: "settings-custom-model-id",
+                        field: SettingsTextField::CustomModelId,
+                        placeholder: "모델 ID (예: claude-custom-1)",
+                        masked: false,
+                    },
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                )))
+                .child(div().flex_1().min_w(px(140.0)).child(self.render_input_box(
+                    SettingsInputSpec {
+                        id: "settings-custom-model-label",
+                        field: SettingsTextField::CustomModelLabel,
+                        placeholder: "표시 이름 (선택)",
+                        masked: false,
+                    },
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                )))
                 .child(Self::render_action_button(
                     "settings-custom-model-add",
                     "추가",
@@ -3005,20 +3018,18 @@ impl SettingsPane {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    div().flex_1().min_w(px(220.0)).child(self.render_input_box(
-                        SettingsInputSpec {
-                            id: "settings-http-host-input",
-                            field: SettingsTextField::HttpEndpointHost,
-                            placeholder: "예: api.example.com",
-                            masked: false,
-                        },
-                        palette,
-                        is_focused,
-                        caret_visible,
-                        cx,
-                    )),
-                )
+                .child(div().flex_1().min_w(px(220.0)).child(self.render_input_box(
+                    SettingsInputSpec {
+                        id: "settings-http-host-input",
+                        field: SettingsTextField::HttpEndpointHost,
+                        placeholder: "예: api.example.com",
+                        masked: false,
+                    },
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                )))
                 .child(Self::render_action_button(
                     "settings-http-host-add",
                     "호스트 추가",
@@ -3045,14 +3056,16 @@ impl SettingsPane {
         let mut autonomy_card = Self::render_section_card(
             palette,
             "기본 실행 권한",
-            Some("사람이 연 코딩 세션은 기본으로 작업트리 안 편집을 자동 허용합니다. 무인 스케줄·외부 봇은 별도로 보호됩니다."),
+            Some(
+                "사람이 연 코딩 세션은 기본으로 작업트리 안 편집을 자동 허용합니다. 무인 스케줄·외부 봇은 별도로 보호됩니다.",
+            ),
         );
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let mut level_grid = div().w_full().min_w_0().flex().flex_wrap().gap(px(8.0));
         for (lvl, title, desc) in AUTONOMY_LEVEL_CARDS {
-            let active =
-                normalize_autonomy_level(Some(&self.settings.autonomy.default)).unwrap_or("auto")
-                    == *lvl;
+            let active = normalize_autonomy_level(Some(&self.settings.autonomy.default))
+                .unwrap_or("auto")
+                == *lvl;
             let is_full = *lvl == "full";
             let (glyph, badge_label, badge_tone) = autonomy_badge_spec(lvl);
             let lvl_owned = (*lvl).to_string();
@@ -3100,28 +3113,30 @@ impl SettingsPane {
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
-                    .child(self.probe_children(
-                        "autonomy-card-hdr",
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(140.0))
-                                    .max_w_full()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(title_color)
-                                    .child(*title),
-                            )
-                            .child(status_pill(palette, glyph, badge_label, badge_tone)),
-                    ))
+                    .child(
+                        self.probe_children(
+                            "autonomy-card-hdr",
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(140.0))
+                                        .max_w_full()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(title_color)
+                                        .child(*title),
+                                )
+                                .child(status_pill(palette, glyph, badge_label, badge_tone)),
+                        ),
+                    )
                     .child(
                         div()
                             .w_full()
@@ -3133,13 +3148,13 @@ impl SettingsPane {
             );
         }
         autonomy_card = autonomy_card.child(self.probe_children("autonomy-grid", level_grid));
-        let any_full_active =
-            normalize_autonomy_level(Some(&self.settings.autonomy.default)) == Some("full")
-                || self
-                    .selected_project_id
-                    .as_ref()
-                    .and_then(|pid| self.projects.iter().find(|p| &p.id == pid))
-                    .is_some_and(|p| self.effective_project_autonomy(p) == "full");
+        let any_full_active = normalize_autonomy_level(Some(&self.settings.autonomy.default))
+            == Some("full")
+            || self
+                .selected_project_id
+                .as_ref()
+                .and_then(|pid| self.projects.iter().find(|p| &p.id == pid))
+                .is_some_and(|p| self.effective_project_autonomy(p) == "full");
         let guard_notice = if any_full_active {
             div()
                 .w_full()
@@ -3163,8 +3178,10 @@ impl SettingsPane {
                 .text_color(rgb(palette.fg2))
                 .child("기본 권장 모드는 작업트리 안 편집만 자동 허용합니다. 필요할 때 위에서 '전체 허용 (위험 · 모든 확인 건너뛰기)'을 원클릭으로 켤 수 있으며, 무인 스케줄·외부 봇은 별도로 보호됩니다.")
         };
-        autonomy_card =
-            autonomy_card.child(self.probe_children("autonomy-guard-notice", div().w_full().min_w_0().child(guard_notice)));
+        autonomy_card = autonomy_card.child(self.probe_children(
+            "autonomy-guard-notice",
+            div().w_full().min_w_0().child(guard_notice),
+        ));
         col = col.child(autonomy_card);
 
         let mut proj_card = Self::render_section_card(
@@ -3221,7 +3238,10 @@ impl SettingsPane {
                     .child(Self::render_setting_row(
                         palette,
                         "CI=true 환경으로 실행 (agentCiEnv)",
-                        Some("설치/테스트 도구가 대화형 프롬프트에서 멈추지 않도록 합니다.".to_string()),
+                        Some(
+                            "설치/테스트 도구가 대화형 프롬프트에서 멈추지 않도록 합니다."
+                                .to_string(),
+                        ),
                         Self::render_toggle_button(
                             "settings-proj-ci-env",
                             ci_on,
@@ -3374,9 +3394,7 @@ impl SettingsPane {
         ));
 
         for (key, desc) in BUILTIN_SECRET_KEYS {
-            let configured = entries
-                .iter()
-                .any(|e| e.key == *key && e.is_configured());
+            let configured = entries.iter().any(|e| e.key == *key && e.is_configured());
             let key_fill = (*key).to_string();
             let key_del = (*key).to_string();
             secrets_card = secrets_card.child(Self::render_setting_row(
@@ -3447,34 +3465,30 @@ impl SettingsPane {
                 .flex_wrap()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    div().flex_1().min_w(px(180.0)).child(self.render_input_box(
-                        SettingsInputSpec {
-                            id: "settings-secret-key-input",
-                            field: SettingsTextField::SecretKey,
-                            placeholder: "시크릿 키 (예: provider.my.apiKey)",
-                            masked: false,
-                        },
-                        palette,
-                        is_focused,
-                        caret_visible,
-                        cx,
-                    )),
-                )
-                .child(
-                    div().flex_1().min_w(px(180.0)).child(self.render_input_box(
-                        SettingsInputSpec {
-                            id: "settings-secret-value-input",
-                            field: SettingsTextField::SecretValue,
-                            placeholder: "API 키 값 입력",
-                            masked: true,
-                        },
-                        palette,
-                        is_focused,
-                        caret_visible,
-                        cx,
-                    )),
-                )
+                .child(div().flex_1().min_w(px(180.0)).child(self.render_input_box(
+                    SettingsInputSpec {
+                        id: "settings-secret-key-input",
+                        field: SettingsTextField::SecretKey,
+                        placeholder: "시크릿 키 (예: provider.my.apiKey)",
+                        masked: false,
+                    },
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                )))
+                .child(div().flex_1().min_w(px(180.0)).child(self.render_input_box(
+                    SettingsInputSpec {
+                        id: "settings-secret-value-input",
+                        field: SettingsTextField::SecretValue,
+                        placeholder: "API 키 값 입력",
+                        masked: true,
+                    },
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                )))
                 .child(Self::render_action_button(
                     "settings-secret-save",
                     "시크릿 저장",
@@ -3486,10 +3500,7 @@ impl SettingsPane {
         );
         col = col.child(secrets_card);
 
-        let gh_connected = self
-            .github_connection
-            .as_ref()
-            .is_some_and(|g| g.connected);
+        let gh_connected = self.github_connection.as_ref().is_some_and(|g| g.connected);
         let gh_help = match &self.github_connection {
             Some(gh) if gh.connected => format!(
                 "계정: {} ({})",
@@ -3603,9 +3614,7 @@ impl SettingsPane {
                     |this, _, cx| {
                         let next = !this.settings.notifications.sound;
                         this.settings.notifications.sound = next;
-                        this.dispatch_settings_patch(
-                            json!({ "notifications": { "sound": next } }),
-                        );
+                        this.dispatch_settings_patch(json!({ "notifications": { "sound": next } }));
                         cx.notify();
                     },
                     cx,
@@ -3649,18 +3658,17 @@ impl SettingsPane {
         let mut img_card = Self::render_section_card(
             palette,
             "이미지 생성 엔진",
-            Some("에이전트가 사용할 이미지 생성 엔진, 기본 해상도, 품질 및 일일 상한을 설정합니다."),
+            Some(
+                "에이전트가 사용할 이미지 생성 엔진, 기본 해상도, 품질 및 일일 상한을 설정합니다.",
+            ),
         );
         if let Some(resp) = &self.image_engines
             && !resp.engines.is_empty()
         {
             let mut engines_grid = div().w_full().flex().flex_wrap().gap(px(8.0));
             for eng in &resp.engines {
-                let is_active = resp
-                    .active
-                    .as_ref()
-                    .and_then(|a| a.engine.as_deref())
-                    == Some(eng.id.as_str());
+                let is_active =
+                    resp.active.as_ref().and_then(|a| a.engine.as_deref()) == Some(eng.id.as_str());
                 engines_grid = engines_grid.child(
                     div()
                         .flex_1()
@@ -4253,10 +4261,7 @@ impl SettingsPane {
 
         let net_enabled = self.network_status.as_ref().is_some_and(|n| n.enabled);
         let net_port = self.network_status.as_ref().map(|n| n.port).unwrap_or(0);
-        let has_pw = self
-            .network_status
-            .as_ref()
-            .is_some_and(|n| n.has_password);
+        let has_pw = self.network_status.as_ref().is_some_and(|n| n.has_password);
 
         let mut net_card = Self::render_section_card(
             palette,
@@ -4304,20 +4309,18 @@ impl SettingsPane {
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        div().flex_1().min_w(px(220.0)).child(self.render_input_box(
-                            SettingsInputSpec {
-                                id: "settings-network-password-input",
-                                field: SettingsTextField::NetworkPassword,
-                                placeholder: "새 비밀번호 (8자 이상)",
-                                masked: true,
-                            },
-                            palette,
-                            is_focused,
-                            caret_visible,
-                            cx,
-                        )),
-                    )
+                    .child(div().flex_1().min_w(px(220.0)).child(self.render_input_box(
+                        SettingsInputSpec {
+                            id: "settings-network-password-input",
+                            field: SettingsTextField::NetworkPassword,
+                            placeholder: "새 비밀번호 (8자 이상)",
+                            masked: true,
+                        },
+                        palette,
+                        is_focused,
+                        caret_visible,
+                        cx,
+                    )))
                     .child(Self::render_action_button(
                         "settings-network-password-save",
                         if has_pw {
@@ -4745,9 +4748,7 @@ impl SettingsPane {
 
         let body = match self.active_tab {
             SettingsTab::General => self.render_general_tab(palette, is_focused, caret_visible, cx),
-            SettingsTab::Models => {
-                self.render_models_tab(palette, is_focused, caret_visible, cx)
-            }
+            SettingsTab::Models => self.render_models_tab(palette, is_focused, caret_visible, cx),
             SettingsTab::Environment => {
                 self.render_environment_tab(palette, is_focused, caret_visible, cx)
             }
@@ -4770,33 +4771,35 @@ impl SettingsPane {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(self.probe_children(
-                "settings-header",
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(icon_svg(
-                                IconName::Settings,
-                                15.0,
-                                Hsla::from(rgb(palette.fg2)),
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child("환경 및 상세 설정"),
-                            ),
-                    ),
-            ))
+            .child(
+                self.probe_children(
+                    "settings-header",
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon_svg(
+                                    IconName::Settings,
+                                    15.0,
+                                    Hsla::from(rgb(palette.fg2)),
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .child("환경 및 상세 설정"),
+                                ),
+                        ),
+                ),
+            )
             .child(self.probe_children("settings-tabs", tabs_bar))
             .when_some(notice_banner, |d, b| d.child(b))
             .child(self.probe_children("settings-body", body))
@@ -5134,9 +5137,7 @@ pub fn measure_settings_pane_layout_in_window(
     use std::collections::BTreeMap;
     use std::rc::Rc;
 
-    use desk_protocol::{
-        ActiveImageEngine, ImageEngineInfo, ImageUsageSummary, SecretEntryStatus,
-    };
+    use desk_protocol::{ActiveImageEngine, ImageEngineInfo, ImageUsageSummary, SecretEntryStatus};
     use gpui::{AvailableSpace, point};
 
     let sample_providers = vec![
@@ -5299,7 +5300,8 @@ pub fn measure_settings_pane_layout_in_window(
         (1440.0, 900.0),
     ];
     let themes = [ThemeMode::Dark, ThemeMode::Light];
-    let mut measurements = Vec::with_capacity(themes.len() * SettingsTab::ALL.len() * viewports.len());
+    let mut measurements =
+        Vec::with_capacity(themes.len() * SettingsTab::ALL.len() * viewports.len());
     let bounds_overlap = |a: &Bounds<Pixels>, b: &Bounds<Pixels>| -> bool {
         let al = f32::from(a.left());
         let ar = f32::from(a.right());
@@ -5336,11 +5338,11 @@ pub fn measure_settings_pane_layout_in_window(
 
                 for (win_w, win_h) in viewports {
                     let container_w = (win_w - 260.0).min(win_w);
-                    let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
+                    let outer_slot: Rc<RefCell<Option<Bounds<Pixels>>>> =
+                        Rc::new(RefCell::new(None));
                     let children_slot: Rc<RefCell<Vec<Bounds<Pixels>>>> =
                         Rc::new(RefCell::new(Vec::new()));
-                    let probe_slot: SettingsLayoutProbe =
-                        Rc::new(RefCell::new(Vec::new()));
+                    let probe_slot: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
 
                     let outer_capture = Rc::clone(&outer_slot);
                     let inner_capture = Rc::clone(&children_slot);
@@ -5380,12 +5382,14 @@ pub fn measure_settings_pane_layout_in_window(
                         p.layout_probe = None;
                     });
 
-                    let root_bounds = outer_slot
-                        .borrow()
-                        .ok_or_else(|| format!("missing root bounds for {tab:?} at {win_w}x{win_h}"))?;
+                    let root_bounds = outer_slot.borrow().ok_or_else(|| {
+                        format!("missing root bounds for {tab:?} at {win_w}x{win_h}")
+                    })?;
                     let inner_children = children_slot.borrow();
                     if inner_children.is_empty() {
-                        return Err(format!("missing inner children for {tab:?} at {win_w}x{win_h}"));
+                        return Err(format!(
+                            "missing inner children for {tab:?} at {win_w}x{win_h}"
+                        ));
                     }
 
                     let outer_left = 24.0_f32;
@@ -5405,9 +5409,12 @@ pub fn measure_settings_pane_layout_in_window(
                             "horizontal overflow on {tab:?} at {win_w}x{win_h} ({mode:?}): root=[{root_left}..{root_right}] outer=[{outer_left}..{outer_right}]"
                         ));
                     }
-                    if let (Some(first_c), Some(last_c)) = (inner_children.first(), inner_children.last()) {
+                    if let (Some(first_c), Some(last_c)) =
+                        (inner_children.first(), inner_children.last())
+                    {
                         let top_pad = f32::from(first_c.top()) - f32::from(root_bounds.top());
-                        let bottom_pad = f32::from(root_bounds.bottom()) - f32::from(last_c.bottom());
+                        let bottom_pad =
+                            f32::from(root_bounds.bottom()) - f32::from(last_c.bottom());
                         if (top_pad - bottom_pad).abs() > 1.5 {
                             return Err(format!(
                                 "asymmetric vertical padding on {tab:?} ({autonomy_default}) at {win_w}x{win_h} ({mode:?}): top={top_pad:.1} bottom={bottom_pad:.1}"
@@ -5731,7 +5738,10 @@ mod tests {
             "응답 말투",
             "말투 적용",
         ] {
-            assert!(prod_src.contains(required), "missing updated copy: {required}");
+            assert!(
+                prod_src.contains(required),
+                "missing updated copy: {required}"
+            );
         }
     }
 
@@ -5770,19 +5780,41 @@ mod tests {
         proj.autonomy = Some("  FULL ".to_string());
         assert_eq!(resolve_project_autonomy(&proj, "auto"), "full");
 
-        assert_eq!(normalize_autonomy_level(Some("ReadOnly")), Some("read_only"));
-        assert_eq!(normalize_autonomy_level(Some(" read-only ")), Some("read_only"));
-        assert_eq!(normalize_autonomy_level(Some("SUPERVISED")), Some("supervised"));
+        assert_eq!(
+            normalize_autonomy_level(Some("ReadOnly")),
+            Some("read_only")
+        );
+        assert_eq!(
+            normalize_autonomy_level(Some(" read-only ")),
+            Some("read_only")
+        );
+        assert_eq!(
+            normalize_autonomy_level(Some("SUPERVISED")),
+            Some("supervised")
+        );
     }
 
     #[test]
     fn computer_control_badges_and_feedback_sanitization() {
-        assert_eq!(computer_permission_badge(true), ("✓", "허용됨", StatusTone::Done));
-        assert_eq!(computer_permission_badge(false), ("◉", "권한 필요", StatusTone::Needs));
-        assert_eq!(computer_helper_badge(true), ("✓", "준비됨", StatusTone::Done));
-        assert_eq!(computer_helper_badge(false), ("⊘", "설치 필요", StatusTone::Failed));
+        assert_eq!(
+            computer_permission_badge(true),
+            ("✓", "허용됨", StatusTone::Done)
+        );
+        assert_eq!(
+            computer_permission_badge(false),
+            ("◉", "권한 필요", StatusTone::Needs)
+        );
+        assert_eq!(
+            computer_helper_badge(true),
+            ("✓", "준비됨", StatusTone::Done)
+        );
+        assert_eq!(
+            computer_helper_badge(false),
+            ("⊘", "설치 필요", StatusTone::Failed)
+        );
 
-        let (ok_msg, ok_err) = sanitize_computer_feedback_ko(Ok("손쉬운 사용 설정 화면을 열었습니다.".to_string()));
+        let (ok_msg, ok_err) =
+            sanitize_computer_feedback_ko(Ok("손쉬운 사용 설정 화면을 열었습니다.".to_string()));
         assert!(!ok_err);
         assert_eq!(ok_msg, "손쉬운 사용 설정 화면을 열었습니다.");
 
@@ -5790,12 +5822,14 @@ mod tests {
         assert!(!raw_ok_err);
         assert_eq!(raw_ok, "요청을 처리했습니다.");
 
-        let (raw_err, is_err) = sanitize_computer_feedback_ko(Err("HTTP 500 Internal Server Error".to_string()));
+        let (raw_err, is_err) =
+            sanitize_computer_feedback_ko(Err("HTTP 500 Internal Server Error".to_string()));
         assert!(is_err);
         assert!(!raw_err.contains("HTTP"));
         assert!(raw_err.contains("컴퓨터 제어"));
 
-        let (ko_err, ko_is_err) = sanitize_computer_feedback_ko(Err("권한 초기화에 실패했습니다.".to_string()));
+        let (ko_err, ko_is_err) =
+            sanitize_computer_feedback_ko(Err("권한 초기화에 실패했습니다.".to_string()));
         assert!(ko_is_err);
         assert_eq!(ko_err, "권한 초기화에 실패했습니다.");
     }
@@ -5827,7 +5861,10 @@ mod tests {
         );
         let at_limit = "가".repeat(MAX_RESPONSE_STYLE_CUSTOM_CHARS);
         assert_eq!(
-            validate_response_style_custom_text(&at_limit).unwrap().chars().count(),
+            validate_response_style_custom_text(&at_limit)
+                .unwrap()
+                .chars()
+                .count(),
             MAX_RESPONSE_STYLE_CUSTOM_CHARS
         );
         let over_limit = "가".repeat(MAX_RESPONSE_STYLE_CUSTOM_CHARS + 1);
