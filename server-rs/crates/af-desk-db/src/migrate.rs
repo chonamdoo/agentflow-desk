@@ -193,6 +193,7 @@ fn init_connection(
     ensure_usage_ledger_schema(conn)?;
     crate::self_improvement::ensure_self_improvement_schema(conn)?;
     crate::work_items::ensure_work_items_schema(conn)?;
+    crate::factory::ensure_factory_schema(conn)?;
 
     let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
     let mut fk_rows = fk_stmt.query([])?;
@@ -224,7 +225,7 @@ fn has_table(conn: &Connection, name: &str) -> Result<bool, DbError> {
     Ok(hit.is_some())
 }
 
-fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, DbError> {
+pub(crate) fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>, DbError> {
     let mut stmt = conn.prepare(&format!(
         "PRAGMA table_info(\"{}\")",
         table.replace('"', "")
@@ -421,7 +422,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn add_column_if_missing(
+pub(crate) fn add_column_if_missing(
     conn: &Connection,
     cols: &mut HashSet<String>,
     table: &str,

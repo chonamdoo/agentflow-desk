@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::migrate::{DbError, DeskDb};
+use crate::migrate::{DbError, DeskDb, add_column_if_missing, table_columns};
 use crate::models::ProjectRecord;
 use crate::read::get_project_on_conn;
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
@@ -22,6 +22,70 @@ pub fn migrate_legacy_project_autonomy_mode_on_conn(
            AND lower(trim(autonomy_mode)) IN ('read_only', 'readonly', 'read-only', 'supervised', 'auto', 'full')",
         [],
     )
+}
+
+pub(crate) fn ensure_factory_schema(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS factory_item_events (
+            project_id TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            event TEXT NOT NULL,
+            at TEXT NOT NULL,
+            PRIMARY KEY (project_id, item_id, seq),
+            CHECK (json_valid(event))
+        );
+        CREATE INDEX IF NOT EXISTS factory_item_events_project_at
+            ON factory_item_events (project_id, at);
+        CREATE TABLE IF NOT EXISTS factory_review_gate_reports (
+            project_id TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            head_sha TEXT NOT NULL,
+            round INTEGER NOT NULL,
+            manifest_sha256 TEXT NOT NULL,
+            report TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, item_id, run_id, head_sha, round),
+            CHECK (json_valid(report))
+        );",
+    )?;
+
+    let mut item_cols = table_columns(conn, "factory_items")?;
+    add_column_if_missing(
+        conn,
+        &mut item_cols,
+        "factory_items",
+        "rev",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let res = conn.execute_batch(
+        "UPDATE factory_items
+         SET work_key = 'issue-dup:' || substr(work_key, 7) || ':' || id
+         WHERE work_key LIKE 'issue:%'
+           AND EXISTS (
+               SELECT 1 FROM factory_items AS newer
+               WHERE newer.project_id = factory_items.project_id
+                 AND newer.work_key = factory_items.work_key
+                 AND (newer.updated_at > factory_items.updated_at
+                      OR (newer.updated_at = factory_items.updated_at
+                          AND newer.id > factory_items.id))
+           );
+         CREATE UNIQUE INDEX IF NOT EXISTS factory_items_project_issue_uniq
+             ON factory_items (project_id, work_key)
+             WHERE work_key LIKE 'issue:%';",
+    );
+    match res {
+        Ok(()) => conn.execute_batch("COMMIT;")?,
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(err.into());
+        }
+    }
+    Ok(())
 }
 
 /// Canonical Dark Factory project autonomy modes.
