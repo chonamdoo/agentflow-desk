@@ -205,6 +205,16 @@ fn t15_human_required_drizzle_migration_disable_to_fail() {
         )
     }));
 
+    let desk_db_diff = single_file_diff(
+        "server-rs/crates/af-desk-db/migrations/20261205_idx/migration.sql",
+        "CREATE INDEX idx_items ON items(id);",
+    );
+    let desk_db_manifest = build_manifest_for(&desk_db_diff, "head15b", &policy);
+    assert_eq!(
+        classify_tier(&desk_db_manifest, &policy).tier,
+        RiskTier::HumanRequired
+    );
+
     let input = base_eligibility_input(
         &manifest,
         tier,

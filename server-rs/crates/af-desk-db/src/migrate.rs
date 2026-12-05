@@ -151,6 +151,7 @@ pub fn find_migrations_dir(explicit: Option<&Path>) -> Result<PathBuf, DbError> 
     }
     if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
         let base = PathBuf::from(manifest);
+        candidates.push(base.join("migrations"));
         candidates.push(base.join("../../../app/apps/server/drizzle"));
     }
     for cand in candidates {

@@ -1,0 +1,24 @@
+{
+  "reviewer": {
+    "provider": "local",
+    "model": "deterministic-fixture",
+    "session": "s-golden"
+  },
+  "head_sha": "head-g16",
+  "round": 1,
+  "verdict": "approve",
+  "coverage": [
+    {
+      "path": "app/apps/server/drizzle/20261205_add_idx/migration.sql",
+      "state": {
+        "status": "reviewed"
+      }
+    }
+  ],
+  "findings": [],
+  "responses": [],
+  "escalate": null,
+  "requested_at": null,
+  "submitted_at": null,
+  "raw_sha256": "raw-head-g16"
+}

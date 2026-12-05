@@ -20,6 +20,7 @@ dependencies = [
 name = "af-desk-db"
 version = "0.1.0"
 dependencies = [
+ "af-desk-db",
  "af-redact",
  "af-skill-bundle",
  "chrono",

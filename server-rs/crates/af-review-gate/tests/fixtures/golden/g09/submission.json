@@ -1,0 +1,30 @@
+{
+  "reviewer": {
+    "provider": "local",
+    "model": "deterministic-fixture",
+    "session": "s-golden"
+  },
+  "head_sha": "9f6251152",
+  "round": 1,
+  "verdict": "approve",
+  "coverage": [
+    {
+      "path": "docs/adr/0018-first.md",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "docs/adr/0018-second.md",
+      "state": {
+        "status": "reviewed"
+      }
+    }
+  ],
+  "findings": [],
+  "responses": [],
+  "escalate": null,
+  "requested_at": null,
+  "submitted_at": null,
+  "raw_sha256": "raw-9f6251152"
+}

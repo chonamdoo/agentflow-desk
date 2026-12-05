@@ -62,7 +62,7 @@ impl Drop for TempGuard {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn write_credential_file(path: &Path, content: &str, mode: u32) -> PathBuf {
@@ -385,9 +385,9 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
             json!({ "project": repo_dir.display().to_string(), "run": "run-cd5-1" }),
         ),
         (
-            "/api/af/abort",
+            "/api/af/abort-run",
             "abort",
-            json!({ "project": repo_dir.display().to_string(), "run": "run-cd5-1" }),
+            json!({ "project": repo_dir.display().to_string(), "run": "019a1b2c-3d4e-7f80-9123-456789abcdef" }),
         ),
         ("/api/af/board", "board", json!({})),
         (

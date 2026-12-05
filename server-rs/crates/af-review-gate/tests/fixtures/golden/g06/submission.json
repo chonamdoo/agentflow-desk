@@ -1,0 +1,24 @@
+{
+  "reviewer": {
+    "provider": "local",
+    "model": "deterministic-fixture",
+    "session": "s-golden"
+  },
+  "head_sha": "head-g6-r1",
+  "round": 2,
+  "verdict": "approve",
+  "coverage": [
+    {
+      "path": "src/p125.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    }
+  ],
+  "findings": [],
+  "responses": [],
+  "escalate": null,
+  "requested_at": null,
+  "submitted_at": null,
+  "raw_sha256": "raw-head-g6-r1"
+}

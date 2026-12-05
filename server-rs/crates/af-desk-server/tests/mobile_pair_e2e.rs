@@ -39,7 +39,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
@@ -313,13 +313,15 @@ async fn mobile_pair_e2e_flow_and_revocation() {
         .expect("pairUri expiresAt")
         .parse()
         .expect("expiresAt epoch ms");
-    let body_expires_ms = chrono::DateTime::parse_from_rfc3339(
-        pair_post["expiresAt"].as_str().expect("expiresAt"),
-    )
-    .expect("rfc3339 expiresAt")
-    .timestamp_millis();
+    let body_expires_ms =
+        chrono::DateTime::parse_from_rfc3339(pair_post["expiresAt"].as_str().expect("expiresAt"))
+            .expect("rfc3339 expiresAt")
+            .timestamp_millis();
     assert_eq!(uri_expires_ms, body_expires_ms);
-    let query_keys: Vec<String> = parsed_uri.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    let query_keys: Vec<String> = parsed_uri
+        .query_pairs()
+        .map(|(k, _)| k.into_owned())
+        .collect();
     assert_eq!(
         query_keys,
         ["host", "code", "env", "version", "scope", "expiresAt"]
@@ -351,7 +353,10 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(sas_only_exchange["error"]["code"], "invalid_pair_code");
 
-    let compact_sas: String = verification_code.chars().filter(char::is_ascii_hexdigit).collect();
+    let compact_sas: String = verification_code
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .collect();
     let (st, compact_sas_exchange) = send_http(
         port,
         "POST",
@@ -657,15 +662,7 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     assert_eq!(ex_2["scope"], "mobile:readonly");
     let token_2 = ex_2["sessionToken"].as_str().expect("token_2").to_string();
 
-    let (st, ro_snap) = send_http(
-        port,
-        "GET",
-        "/api/snapshot",
-        None,
-        Some(&token_2),
-        None,
-    )
-    .await;
+    let (st, ro_snap) = send_http(port, "GET", "/api/snapshot", None, Some(&token_2), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(ro_snap.get("seq").is_some());
 
@@ -705,15 +702,8 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(qa_node_denied["error"]["code"], "forbidden");
 
-    let (st, net_cds_denied) = send_http(
-        port,
-        "GET",
-        "/api/network",
-        None,
-        Some(&token_2),
-        None,
-    )
-    .await;
+    let (st, net_cds_denied) =
+        send_http(port, "GET", "/api/network", None, Some(&token_2), None).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(net_cds_denied["error"]["code"], "forbidden");
 
@@ -729,15 +719,7 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(bad_put_net["error"]["code"], "invalid_network_field");
 
-    let (st, get_net) = send_http(
-        port,
-        "GET",
-        "/api/network",
-        None,
-        Some(TEST_TOKEN),
-        None,
-    )
-    .await;
+    let (st, get_net) = send_http(port, "GET", "/api/network", None, Some(TEST_TOKEN), None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(get_net.get("passwordHash").is_none());
 

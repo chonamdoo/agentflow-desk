@@ -1,0 +1,8 @@
+{
+  "decision": "reject",
+  "coverage_total": 20,
+  "coverage_reviewed": 3,
+  "coverage_unmentioned": 17,
+  "coverage_terminal": "failed",
+  "expected_reason": "coverage_incomplete"
+}

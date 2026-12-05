@@ -301,6 +301,17 @@ pub struct FactoryProjectState {
     pub digests: Vec<FactoryDigestRecord>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub lessons: Vec<FactoryLessonRecord>,
+    #[serde(default)]
+    pub worker: Option<FactoryWorkerStatus>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryWorkerStatus {
+    #[serde(default)]
+    pub attached: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub reason: String,
 }
 
 /// Builder or reviewer scorecard metrics row.
@@ -786,7 +797,9 @@ impl DeskClient {
     /// Fetches a single automation via `GET /api/automations/:id`.
     pub async fn get_automation(&self, automation_id: &str) -> Result<AutomationRecord, DeskError> {
         let encoded = validate_segment(automation_id, "automation_id")?;
-        let url = self.config().http_url(&format!("api/automations/{encoded}"))?;
+        let url = self
+            .config()
+            .http_url(&format!("api/automations/{encoded}"))?;
         self.bots_send_json(Method::GET, url, Option::<&()>::None)
             .await
     }
@@ -798,14 +811,18 @@ impl DeskClient {
         patch: &UpdateAutomationRequest,
     ) -> Result<AutomationRecord, DeskError> {
         let encoded = validate_segment(automation_id, "automation_id")?;
-        let url = self.config().http_url(&format!("api/automations/{encoded}"))?;
+        let url = self
+            .config()
+            .http_url(&format!("api/automations/{encoded}"))?;
         self.bots_send_json(Method::PATCH, url, Some(patch)).await
     }
 
     /// Deletes an automation via `DELETE /api/automations/:id`.
     pub async fn delete_automation(&self, automation_id: &str) -> Result<Value, DeskError> {
         let encoded = validate_segment(automation_id, "automation_id")?;
-        let url = self.config().http_url(&format!("api/automations/{encoded}"))?;
+        let url = self
+            .config()
+            .http_url(&format!("api/automations/{encoded}"))?;
         self.bots_send_json(Method::DELETE, url, Option::<&()>::None)
             .await
     }
@@ -1086,9 +1103,9 @@ impl DeskClient {
     ) -> Result<Value, DeskError> {
         let pid = validate_segment(project_id, "project_id")?;
         let iid = validate_segment(item_id, "item_id")?;
-        let url = self
-            .config()
-            .http_url(&format!("api/projects/{pid}/factory/items/{iid}/spot-check"))?;
+        let url = self.config().http_url(&format!(
+            "api/projects/{pid}/factory/items/{iid}/spot-check"
+        ))?;
         let body = json!({
             "state": state,
             "note": note,
@@ -1117,7 +1134,9 @@ impl DeskClient {
         project_id: &str,
     ) -> Result<ProjectVisionResponse, DeskError> {
         let pid = validate_segment(project_id, "project_id")?;
-        let url = self.config().http_url(&format!("api/projects/{pid}/vision"))?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{pid}/vision"))?;
         self.bots_send_json(Method::GET, url, Option::<&()>::None)
             .await
     }
@@ -1129,7 +1148,9 @@ impl DeskClient {
         vision: &str,
     ) -> Result<ProjectVisionResponse, DeskError> {
         let pid = validate_segment(project_id, "project_id")?;
-        let url = self.config().http_url(&format!("api/projects/{pid}/vision"))?;
+        let url = self
+            .config()
+            .http_url(&format!("api/projects/{pid}/vision"))?;
         let body = json!({ "vision": vision });
         self.bots_send_json(Method::PUT, url, Some(&body)).await
     }
@@ -1222,7 +1243,9 @@ impl DeskClient {
         let url = self
             .config()
             .http_url(&format!("api/studios/{sid}/deliverables"))?;
-        let env: DeliverableEnvelope = self.bots_send_json(Method::POST, url, Some(payload)).await?;
+        let env: DeliverableEnvelope = self
+            .bots_send_json(Method::POST, url, Some(payload))
+            .await?;
         Ok(env.deliverable)
     }
 
@@ -1425,7 +1448,11 @@ mod tests {
 
     use super::*;
 
-    async fn serve_once(expected_prefix: &'static str, status: &'static str, body: String) -> String {
+    async fn serve_once(
+        expected_prefix: &'static str,
+        status: &'static str,
+        body: String,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
