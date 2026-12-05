@@ -39,6 +39,7 @@ const ARRAY_EXPRESSION_KEYWORDS: [&str; 12] = [
     "return", "break", "in", "if", "else", "match", "while", "yield", "mut", "move", "let", "for",
 ];
 const SMALL_INTEGER_MAX: u32 = 255;
+const MATCHES_MACRO: &str = "matches!";
 
 const BOX_PREFIXES: [&str; 29] = [
     "p", "pt", "pb", "px", "py", "pl", "pr", "m", "mt", "mb", "mx", "my", "ml", "mr", "inset",
@@ -531,6 +532,10 @@ fn is_struct_pattern(code: &str, name: usize, brace: usize) -> bool {
         if bytes[open] == b'|' {
             return next == Some(b',');
         }
+        if is_matches_macro(code, open) {
+            return find_at_depth_zero(bytes, open + 1, b',', b"")
+                .is_some_and(|comma| comma < unit_start);
+        }
         let Some((group_start, closer)) = pattern_group(code, open) else {
             return false;
         };
@@ -554,9 +559,9 @@ fn pattern_terminator(next: &[u8]) -> Option<Terminator> {
         Some(Terminator::Colon)
     } else if next.starts_with(b"|") && !next.starts_with(b"||") {
         Some(Terminator::Bar)
-    } else if next.starts_with(b"if") {
+    } else if starts_with_word(next, b"if") {
         Some(Terminator::Guard)
-    } else if next.starts_with(b"in") {
+    } else if starts_with_word(next, b"in") {
         Some(Terminator::In)
     } else {
         None
@@ -578,8 +583,16 @@ fn pattern_prefix(code: &str, start: usize) -> PatternPrefix {
             head = rest.len();
         } else if let Some(rest) = before.strip_suffix('@') {
             head = ident_start_before(code.as_bytes(), rest.trim_end().len());
-        } else if is_preceded_by_keyword(code, head, "mut") {
-            head = before.len() - "mut".len();
+        } else if let Some(keyword) = ["mut", "ref"]
+            .into_iter()
+            .find(|keyword| is_preceded_by_keyword(code, head, keyword))
+        {
+            head = before.len() - keyword.len();
+        } else if before.ends_with(']')
+            && let Some(open) = enclosing_opener(code, before.len() - 1)
+            && code[..open].ends_with('#')
+        {
+            head = open - 1;
         } else {
             break;
         }
@@ -597,10 +610,18 @@ fn pattern_prefix(code: &str, start: usize) -> PatternPrefix {
 fn is_pattern_start(code: &str, unit_start: usize, terminator: Terminator) -> bool {
     let p = pattern_prefix(code, unit_start);
     match terminator {
-        Terminator::Assign => p.after_let || matches!(p.prev, Some(b';' | b'{' | b'}')),
+        Terminator::Assign => {
+            p.after_let || matches!(p.prev, Some(b';' | b'{' | b'}')) || p.single_bar
+        }
         Terminator::Colon => matches!(p.prev, Some(b'(' | b',')) || p.single_bar || p.after_let,
-        Terminator::Arrow | Terminator::Guard | Terminator::Bar => {
+        Terminator::Arrow | Terminator::Guard => {
             matches!(p.prev, Some(b'{' | b',' | b'}')) || p.single_bar
+        }
+        Terminator::Bar => {
+            matches!(p.prev, Some(b'{' | b',' | b'}' | b'(' | b'['))
+                || p.single_bar
+                || p.after_let
+                || p.after_for
         }
         Terminator::In => p.after_for,
     }
@@ -637,8 +658,10 @@ fn struct_pattern_start(code: &str, open: usize) -> Option<usize> {
     }
     let head = path_start(code, start);
     let p = pattern_prefix(code, head);
-    let opens_pattern =
-        matches!(p.prev, Some(b'(' | b',' | b'{' | b'}')) || p.single_bar || p.after_let;
+    let opens_pattern = matches!(p.prev, Some(b'(' | b',' | b'{' | b'}' | b':' | b'[' | b';'))
+        || p.single_bar
+        || p.after_let
+        || p.after_for;
     opens_pattern.then_some(head)
 }
 
@@ -677,9 +700,21 @@ fn enclosing_opener(code: &str, before: usize) -> Option<usize> {
 
 fn is_closure_opener(code: &str, bar: usize) -> bool {
     let bytes = code.as_bytes();
-    prev_non_whitespace(bytes, bar)
-        .is_none_or(|p| matches!(bytes[p], b'(' | b',' | b'=' | b'{' | b';'))
-        || is_preceded_by_keyword(code, bar, "move")
+    let opens = prev_non_whitespace(bytes, bar).is_none_or(|p| {
+        matches!(bytes[p], b'(' | b',' | b'=' | b'{' | b';' | b'[' | b':')
+            || bytes[..=p].ends_with(b"=>")
+    }) || ["move", "return"]
+        .into_iter()
+        .any(|keyword| is_preceded_by_keyword(code, bar, keyword));
+    opens && find_at_depth_zero(bytes, bar + 1, b'|', b"=").is_some()
+}
+
+fn is_matches_macro(code: &str, open: usize) -> bool {
+    code.as_bytes()[open] == b'(' && is_preceded_by_keyword(code, open, MATCHES_MACRO)
+}
+
+fn starts_with_word(next: &[u8], word: &[u8]) -> bool {
+    next.starts_with(word) && next.get(word.len()).is_none_or(|&b| !is_ident_byte(b))
 }
 
 fn is_array_length(bytes: &[u8], start: usize, stack: &[Frame]) -> bool {
