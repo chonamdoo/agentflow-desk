@@ -2373,7 +2373,7 @@ fn parse_remote_image_response(
     loop {
         let header_len = buf[offset..]
             .windows(4)
-            .take(MAX_REMOTE_IMAGE_HEADER_BYTES)
+            .take(MAX_REMOTE_IMAGE_HEADER_BYTES.saturating_sub(offset))
             .position(|w| w == b"\r\n\r\n")
             .ok_or_else(|| RemoteImageFailure::failed("The image's server sent no headers"))?;
         let head = String::from_utf8_lossy(&buf[offset..offset + header_len]).into_owned();
@@ -2440,8 +2440,8 @@ fn read_remote_image(
 #[cfg(test)]
 mod remote_image_tests {
     use super::{
-        MAX_REMOTE_IMAGE_INFORMATIONAL_BLOCKS, parse_remote_image_response,
-        remote_image_redirect_target,
+        MAX_REMOTE_IMAGE_HEADER_BYTES, MAX_REMOTE_IMAGE_INFORMATIONAL_BLOCKS,
+        parse_remote_image_response, remote_image_redirect_target,
     };
     use http::StatusCode;
     use url::Url;
@@ -2471,6 +2471,26 @@ mod remote_image_tests {
             assert_eq!(refused.status, StatusCode::BAD_GATEWAY);
             assert_eq!(refused.code, "fetch_failed");
         }
+    }
+
+    #[test]
+    fn remote_image_parser_caps_total_header_bytes_across_blocks() {
+        let filler = format!(
+            "X-Pad: {}\r\n",
+            "a".repeat(MAX_REMOTE_IMAGE_HEADER_BYTES / 4)
+        );
+        let mut buf = Vec::new();
+        for _ in 0..4 {
+            buf.extend_from_slice(format!("HTTP/1.1 103 Early Hints\r\n{filler}\r\n").as_bytes());
+        }
+        buf.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\n\r\nPNG",
+        );
+        let Err(refused) = parse_remote_image_response(buf) else {
+            panic!("headers past the cap across blocks must be refused");
+        };
+        assert_eq!(refused.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(refused.code, "fetch_failed");
     }
 
     #[test]
