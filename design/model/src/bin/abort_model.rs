@@ -2608,7 +2608,13 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
         let slot = k as i32 + 1;
         let x = xs[k];
         let other_x = os[k];
-        if x == 1 && lock == 0 && (!can_go || !c.slot_single_check || !joined15(other_x)) {
+        if x == 1 && lock == 0 && can_go && joined15(other_x) && !c.slot_single_check {
+            viol(
+                format!("gate:슬롯 {slot} 가입"),
+                "I13 한 프로바이더에 리뷰어 둘(이전 job 의 고아 실행기의 잎이 살아 있음)",
+            );
+        }
+        if x == 1 && lock == 0 && (!can_go || !joined15(other_x)) {
             let mut t = *s;
             if can_go {
                 t[6 + k] = 2;
@@ -2636,11 +2642,6 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
                     format!("gate:슬롯 {slot} 승인"),
                     "I11 표지·정지 뒤에 리뷰어가 가입 중에서 살아 있음으로 감",
                 );
-            } else if joined15(other_x) {
-                viol(
-                    format!("gate:슬롯 {slot} 승인"),
-                    "I13 한 슬롯에 리뷰어 둘(이전 job 의 고아 실행기가 살아 있음)",
-                );
             } else {
                 let mut t = *s;
                 t[6 + k] = 3;
@@ -2660,7 +2661,13 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
             );
         }
         let ox = os[k];
-        if ox == 1 && lock == 0 && (!can_go || !c.slot_single_check || !joined15(x)) {
+        if ox == 1 && lock == 0 && can_go && joined15(x) && !c.slot_single_check {
+            viol(
+                format!("슬롯 {slot} 의 고아 실행기:가입"),
+                "I13 한 프로바이더에 리뷰어 둘(새 job 의 슬롯 잎이 살아 있음)",
+            );
+        }
+        if ox == 1 && lock == 0 && (!can_go || !joined15(x)) {
             let mut t = *s;
             if can_go {
                 t[8 + k] = 2;
@@ -2687,11 +2694,6 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
                 viol(
                     format!("슬롯 {slot} 의 고아 실행기:승인"),
                     "I11 표지·정지 뒤에 리뷰어가 가입 중에서 살아 있음으로 감",
-                );
-            } else if joined15(x) {
-                viol(
-                    format!("슬롯 {slot} 의 고아 실행기:승인"),
-                    "I13 한 슬롯에 리뷰어 둘(이전 job 의 고아 실행기가 살아 있음)",
                 );
             } else {
                 let mut t = *s;
