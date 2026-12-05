@@ -69,6 +69,7 @@ public final class AccessibilityDriver: @unchecked Sendable {
     private let hitWindowIdProvider: (@Sendable (CGPoint) -> CGWindowID?)?
     private let elementWindowIdProvider: (@Sendable (AXUIElement) -> CGWindowID?)?
     private let setElementValueProvider: (@Sendable (AXUIElement, String) throws -> Void)?
+    private let signingProvider: @Sendable () -> HelperSigning
     private let configuredActivationTimeout: TimeInterval
     private let configuredActivationPollInterval: TimeInterval
 
@@ -92,7 +93,8 @@ public final class AccessibilityDriver: @unchecked Sendable {
         windowEntriesProvider: (@Sendable () -> [WindowBoundsEntry])? = nil,
         hitWindowIdProvider: (@Sendable (CGPoint) -> CGWindowID?)? = nil,
         elementWindowIdProvider: (@Sendable (AXUIElement) -> CGWindowID?)? = nil,
-        setElementValueProvider: (@Sendable (AXUIElement, String) throws -> Void)? = nil
+        setElementValueProvider: (@Sendable (AXUIElement, String) throws -> Void)? = nil,
+        signingProvider: @escaping @Sendable () -> HelperSigning = { CodeSigningInspector.currentProcessSigning() }
     ) {
         self.isTrustedProvider = isTrustedProvider
         self.isSessionLockedProvider = isSessionLockedProvider
@@ -110,6 +112,7 @@ public final class AccessibilityDriver: @unchecked Sendable {
         self.hitWindowIdProvider = hitWindowIdProvider
         self.elementWindowIdProvider = elementWindowIdProvider
         self.setElementValueProvider = setElementValueProvider
+        self.signingProvider = signingProvider
         self.configuredActivationTimeout = activationTimeout
         self.configuredActivationPollInterval = activationPollInterval
     }
@@ -136,7 +139,8 @@ public final class AccessibilityDriver: @unchecked Sendable {
             accessibility: isAccessibilityTrusted(),
             screenRecording: WindowCapture.hasScreenRecordingPermission(),
             sessionLocked: isSessionLocked(),
-            platform: HelperConstants.platform
+            platform: HelperConstants.platform,
+            signing: signingProvider()
         )
     }
 

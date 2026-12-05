@@ -9,6 +9,7 @@ import { Link } from "@tanstack/react-router";
 import { Bot, Factory, MessageSquare } from "lucide-react";
 import { type ReactNode, useMemo, useState } from "react";
 import { EmptyState } from "@/components/common/bits";
+import { FactoryNotConnectedNotice } from "@/components/factory/factory-not-connected";
 import type { SceneChat } from "@/components/factory-view/floor/floor-scene";
 import { useChatColumn, useNow, useRoomy, useWide } from "@/components/factory-view/hooks";
 import { ItemSheet } from "@/components/factory-view/item-sheet";
@@ -26,6 +27,7 @@ import { useRoleSession } from "@/components/orchestration/role-chat";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
+import { FactoryNotConnectedError } from "@/lib/api/factory-api";
 import { useFactoryStatus } from "@/lib/factory";
 import { useProject, useSessionLookups, useSnapshot, useSnapshotData } from "@/lib/queries";
 
@@ -77,6 +79,7 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
   const factory = project ? isFactoryMode(project.autonomyMode) : false;
   const {
     data: f,
+    error: factoryError,
     isPending: factoryPending,
     isPlaceholderData: factoryPlaceholder,
   } = useFactoryStatus(projectId, factory);
@@ -190,6 +193,12 @@ export function FactoryViewPage({ projectId }: { projectId: string }) {
           {project.name} isn't in software factory or dark factory mode, so there's no factory to
           show.
         </EmptyState>
+      </Frame>
+    );
+  if (factoryError instanceof FactoryNotConnectedError)
+    return (
+      <Frame>
+        <FactoryNotConnectedNotice backToProjectId={projectId} className="m-6" />
       </Frame>
     );
   if (!f || !pipeline)

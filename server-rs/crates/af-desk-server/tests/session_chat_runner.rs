@@ -42,7 +42,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn write_executable(path: &Path, body: &str) {
@@ -65,10 +65,7 @@ impl Drop for ChildServer {
     }
 }
 
-async fn spawn_server_subprocess(
-    root: &Path,
-    fake_provider_bin: &Path,
-) -> ChildServer {
+async fn spawn_server_subprocess(root: &Path, fake_provider_bin: &Path) -> ChildServer {
     use std::io::{BufRead, BufReader};
 
     let lock_home = root.join("lock");
@@ -187,7 +184,11 @@ async fn wait_for_session_idle(port: u16, session_id: &str, min_turns_completed:
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .filter(|t| t["status"] != "running" && t["status"] != "starting" && t["status"] != "queued")
+                    .filter(|t| {
+                        t["status"] != "running"
+                            && t["status"] != "starting"
+                            && t["status"] != "queued"
+                    })
                     .count()
             })
             .unwrap_or(0);
@@ -208,14 +209,24 @@ async fn turn_diff_snapshot_keeps_all_files_from_provider_output_after_restart()
     let repo = root.join("repo");
     fs::create_dir_all(&repo).unwrap();
     let provider = root.join("offline-provider");
-    write_executable(&provider, r#"#!/bin/sh
+    write_executable(
+        &provider,
+        r#"#!/bin/sh
 printf '%s\n' '{"type":"item.completed","item":{"id":"f","type":"file_change","status":"completed","changes":[{"path":"one","kind":"add","diff":"+first"},{"path":"two","kind":"update"}]}}'
 printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_message","text":"reply"}}'
-"#);
+"#,
+    );
     let server = spawn_server_subprocess(&root, &provider).await;
-    let (st, project) = http_req(server.port, Method::POST, "/api/projects", Some(json!({
-        "name":"Turn files","path":repo.display().to_string()
-    }))).await.unwrap();
+    let (st, project) = http_req(
+        server.port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name":"Turn files","path":repo.display().to_string()
+        })),
+    )
+    .await
+    .unwrap();
     assert_eq!(st, StatusCode::CREATED);
     let (st, created) = http_req(server.port, Method::POST, "/api/sessions", Some(json!({
         "projectId":project["project"]["id"],"provider":"codex","cwd":repo.display().to_string(),
@@ -224,7 +235,12 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_mess
     assert_eq!(st, StatusCode::CREATED);
     let sid = created["sessionId"].as_str().unwrap();
     let snap = wait_for_session_idle(server.port, sid, 1).await;
-    let record = snap["items"].as_array().unwrap().iter().find(|r| r["item"]["kind"] == "assistant_message").unwrap();
+    let record = snap["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["item"]["kind"] == "assistant_message")
+        .unwrap();
     let evidence = &record["item"]["fileEvidence"];
     assert_eq!(evidence["files"][0]["path"], "one");
     assert_eq!(evidence["files"][0]["patch"], "+first");
@@ -233,9 +249,16 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_mess
     assert!(evidence["files"][1].get("patch").is_none());
     drop(server);
     let restarted = spawn_server_subprocess(&root, &provider).await;
-    let (st, diff) = http_req(restarted.port, Method::POST, &format!("/api/sessions/{sid}/diff"), Some(json!({
-        "kind":"turn","turnId":record["turnId"]
-    }))).await.unwrap();
+    let (st, diff) = http_req(
+        restarted.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/diff"),
+        Some(json!({
+            "kind":"turn","turnId":record["turnId"]
+        })),
+    )
+    .await
+    .unwrap();
     assert_eq!(st, StatusCode::OK);
     assert_eq!(&diff["fileEvidence"], evidence);
     drop(restarted);
@@ -246,25 +269,46 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"answer","type":"agent_mess
 async fn turn_diff_keeps_applied_event_after_stdout_cap_and_nonzero_exit() {
     let root = unique_temp_dir("turn-files-failure");
     let provider = root.join("offline-provider");
-    write_executable(&provider, r#"#!/bin/sh
+    write_executable(
+        &provider,
+        r#"#!/bin/sh
 awk 'BEGIN { for (i=0; i<257; i++) printf "%4096s\n", "" }'
 printf '%s\n' '{"type":"item.completed","item":{"id":"f","type":"file_change","status":"completed","changes":[{"path":"before-failure","kind":"add","diff":"+kept"}]}}'
 echo 'provider stopped' >&2
 exit 17
-"#);
+"#,
+    );
     let server = spawn_server_subprocess(&root, &provider).await;
-    let (st, created) = http_req(server.port, Method::POST, "/api/sessions", Some(json!({
-        "provider":"codex","cwd":root.display().to_string(),"text":"edit"
-    }))).await.unwrap();
+    let (st, created) = http_req(
+        server.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider":"codex","cwd":root.display().to_string(),"text":"edit"
+        })),
+    )
+    .await
+    .unwrap();
     assert_eq!(st, StatusCode::CREATED);
     let sid = created["sessionId"].as_str().unwrap();
     let snap = wait_for_session_idle(server.port, sid, 1).await;
     assert_eq!(snap["turns"][0]["status"], "failed");
-    let item = snap["items"].as_array().unwrap().iter().find(|r| r["item"]["kind"] == "error").unwrap();
+    let item = snap["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["item"]["kind"] == "error")
+        .unwrap();
     assert_eq!(item["item"]["fileEvidence"]["files"][0]["state"], "applied");
     assert_eq!(item["item"]["fileEvidence"]["truncated"], false);
-    let (st, diff) = http_req(server.port, Method::POST, &format!("/api/sessions/{sid}/diff"),
-        Some(json!({"kind":"turn","turnId":item["turnId"]}))).await.unwrap();
+    let (st, diff) = http_req(
+        server.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/diff"),
+        Some(json!({"kind":"turn","turnId":item["turnId"]})),
+    )
+    .await
+    .unwrap();
     assert_eq!(st, StatusCode::OK);
     assert_eq!(diff["fileEvidence"]["files"].as_array().unwrap().len(), 1);
     assert_eq!(diff["fileEvidence"]["files"][0]["patch"], "+kept");
@@ -366,10 +410,7 @@ async fn post_session_with_initial_text_creates_per_chat_pm_runs_fake_cli_and_re
     assert_eq!(items1[0]["item"]["kind"], "user_message");
     assert_eq!(items1[0]["item"]["input"]["text"], "어이");
     assert_eq!(items1[1]["item"]["kind"], "assistant_message");
-    assert_eq!(
-        items1[1]["item"]["text"],
-        "안녕! 무엇을 도와드릴까요?"
-    );
+    assert_eq!(items1[1]["item"]["text"], "안녕! 무엇을 도와드릴까요?");
 
     let (st, follow) = http_req(
         port,
@@ -624,10 +665,7 @@ fn desk_db_open_repairs_orphaned_running_turns_and_decodes_legacy_messages_item(
         .session_snapshot(&s_run.id, None)
         .expect("session_snapshot");
     assert_eq!(snap.items.len(), 1);
-    assert_eq!(
-        snap.items[0].item["id"],
-        format!("legacy-{}-1", s_run.id)
-    );
+    assert_eq!(snap.items[0].item["id"], format!("legacy-{}-1", s_run.id));
     assert_eq!(snap.items[0].item["kind"], "user_message");
     assert_eq!(snap.items[0].item["status"], "completed");
     assert_eq!(snap.items[0].item["input"]["text"], "어이");
@@ -845,7 +883,12 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
     let mut expected_agy_args = af_desk_server::agy_acp::AGY_ACP_ARGS.to_vec();
     expected_agy_args.push("--sandbox");
     assert_eq!(agy_inv.args, expected_agy_args);
-    assert!(!agy_inv.args.iter().any(|arg| arg == "-p" || arg == "--print"));
+    assert!(
+        !agy_inv
+            .args
+            .iter()
+            .any(|arg| arg == "-p" || arg == "--print")
+    );
     assert_eq!(
         agy_inv.env.get("AGY_HOME").map(String::as_str),
         Some("/tmp/agy-profile")
@@ -1070,11 +1113,16 @@ async fn ws_receives_turn_lifecycle_events_and_resume_recovery_runs_last_user_pr
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
         if seen_types.iter().any(|t| t == "agent.turn.completed")
-            && seen_types.iter().filter(|t| t.as_str() == "agent.item.completed").count() >= 2
+            && seen_types
+                .iter()
+                .filter(|t| t.as_str() == "agent.item.completed")
+                .count()
+                >= 2
         {
             break;
         }
-        let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(500), ws.next()).await else {
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+        else {
             continue;
         };
         if let Ok(txt) = msg.to_text()
@@ -1219,7 +1267,12 @@ async fn empty_message_returns_400_without_interrupting_and_attachment_only_exec
     .expect("snapshot");
     assert_eq!(st, StatusCode::OK);
     assert_eq!(snap_after_err["session"]["status"], "idle");
-    assert!(snap_after_err["turns"].as_array().expect("turns").is_empty());
+    assert!(
+        snap_after_err["turns"]
+            .as_array()
+            .expect("turns")
+            .is_empty()
+    );
 
     let (st, att_resp) = http_req(
         port,
@@ -1386,8 +1439,7 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     assert!(codex_rl_msg.contains("Rate limit reached for requests"));
     assert!(codex_rl_msg.contains("claude, agy"));
 
-    let agy_auth =
-        r#"{"error":{"message":"Unauthorized: token expired","status":401},"session_id":"agy-s-1"}"#;
+    let agy_auth = r#"{"error":{"message":"Unauthorized: token expired","status":401},"session_id":"agy-s-1"}"#;
     let (agy_code, agy_msg) = extract_cli_error("agy", agy_auth, "", Some(1));
     assert_eq!(agy_code, "auth_required");
     assert!(agy_msg.contains("Unauthorized: token expired"));
@@ -1413,7 +1465,8 @@ fn extract_cli_error_parses_claude_codex_agy_without_leaking_json() {
     assert!(!pref_msg.contains('}'));
 
     let prefixed_stderr = r#"API Error: 503 {"type":"error","error":{"message":"Upstream overloaded"},"request_id":"req-9"}"#;
-    let (stderr_pref_code, stderr_pref_msg) = extract_cli_error("agy", "", prefixed_stderr, Some(1));
+    let (stderr_pref_code, stderr_pref_msg) =
+        extract_cli_error("agy", "", prefixed_stderr, Some(1));
     assert_eq!(stderr_pref_code, "cli_exit_nonzero");
     assert_eq!(stderr_pref_msg, "Upstream overloaded");
     assert!(!stderr_pref_msg.contains('{'));
@@ -1818,10 +1871,7 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     let providers = snap["runner"]["providers"]
         .as_array()
         .expect("runner.providers array");
-    let provider_ids: Vec<&str> = providers
-        .iter()
-        .filter_map(|p| p["id"].as_str())
-        .collect();
+    let provider_ids: Vec<&str> = providers.iter().filter_map(|p| p["id"].as_str()).collect();
     assert!(provider_ids.contains(&"claude"));
     assert!(provider_ids.contains(&"codex"));
     assert!(provider_ids.contains(&"agy"));
@@ -1859,7 +1909,10 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     let codex_models = refreshed["models"].as_array().expect("codex models array");
     assert!(codex_models.iter().any(|m| m["id"] == "gpt-5.4"));
 
-    write_executable(&bin_dir.join("agy"), "#!/bin/sh\necho 'broken agy cli' >&2\nexit 1\n");
+    write_executable(
+        &bin_dir.join("agy"),
+        "#!/bin/sh\necho 'broken agy cli' >&2\nexit 1\n",
+    );
     let (st, failed_refresh) = http_req(
         port,
         Method::POST,
@@ -1966,14 +2019,12 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     assert_eq!(codex_host["providerLabel"], "Codex");
     assert_eq!(codex_host["efforts"], json!(["low", "medium", "high"]));
     assert_eq!(codex_host["defaultEffort"], "medium");
-    assert!(
-        host_models.iter().any(|entry| {
-            entry["provider"] == "agy"
-                && entry["providerLabel"] == "Antigravity"
-                && entry["accountId"] == agy_account["id"]
-                && entry["model"] == "agy-model"
-        })
-    );
+    assert!(host_models.iter().any(|entry| {
+        entry["provider"] == "agy"
+            && entry["providerLabel"] == "Antigravity"
+            && entry["accountId"] == agy_account["id"]
+            && entry["model"] == "agy-model"
+    }));
     let (status, error) = http_req(
         port,
         Method::POST,
@@ -2034,21 +2085,17 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
             .iter()
             .any(|option| option["accountId"] == "host:codex")
     );
-    assert!(
-        entries.iter().any(|option| {
-            option["accountId"] == subscription_id
-                && option["model"] == "gpt-5.4"
-                && option["efforts"] == json!(["low", "medium", "high"])
-                && option["defaultEffort"] == "medium"
-        })
-    );
-    assert!(
-        entries.iter().any(|option| {
-            option["accountId"] == agy_account["id"]
-                && option["provider"] == "agy"
-                && option["model"] == "agy-model"
-        })
-    );
+    assert!(entries.iter().any(|option| {
+        option["accountId"] == subscription_id
+            && option["model"] == "gpt-5.4"
+            && option["efforts"] == json!(["low", "medium", "high"])
+            && option["defaultEffort"] == "medium"
+    }));
+    assert!(entries.iter().any(|option| {
+        option["accountId"] == agy_account["id"]
+            && option["provider"] == "agy"
+            && option["model"] == "agy-model"
+    }));
     let selected = json!({"accountId":subscription_id,"model":"gpt-5.4","effort":"low"});
     let invalid = json!({"accountId":subscription_id,"model":"unknown"});
     let bad_effort = json!({"accountId":subscription_id,"model":"gpt-5.4","effort":"xhigh"});
@@ -2186,7 +2233,8 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
     );
 
     let call_count = fs::read_to_string(&calls_log).unwrap().lines().count();
-    let clear_effort_selected = json!({"accountId":subscription_id,"model":"gpt-5.4","effort": Value::Null});
+    let clear_effort_selected =
+        json!({"accountId":subscription_id,"model":"gpt-5.4","effort": Value::Null});
     let (status, _) = http_req(
         port,
         Method::POST,
@@ -2278,7 +2326,7 @@ async fn snapshot_refresh_models_and_codex_session_model_effort_end_to_end() {
 
 #[tokio::test]
 async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_without_mutating_items()
-{
+ {
     let root = unique_temp_dir("role-prompt-e2e");
     let lock_dir = root.join("lock");
     let data_dir = root.join("data");
@@ -2357,11 +2405,17 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
     .expect("create pm codex session");
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(pm_created["session"]["role"], "pm");
-    let pm_sid = pm_created["sessionId"].as_str().expect("pm sid").to_string();
+    let pm_sid = pm_created["sessionId"]
+        .as_str()
+        .expect("pm sid")
+        .to_string();
 
     let pm_snap1 = wait_for_session_idle(port, &pm_sid, 1).await;
     assert_eq!(pm_snap1["items"][0]["item"]["kind"], "user_message");
-    assert_eq!(pm_snap1["items"][0]["item"]["input"]["text"], "너 pm역할하는거지?");
+    assert_eq!(
+        pm_snap1["items"][0]["item"]["input"]["text"],
+        "너 pm역할하는거지?"
+    );
 
     let (st, pm_follow) = http_req(
         port,
@@ -2375,7 +2429,10 @@ async fn pm_and_orchestrator_codex_turns_inject_role_prompt_and_skip_git_check_w
     assert_eq!(pm_follow["status"], "running");
 
     let pm_snap2 = wait_for_session_idle(port, &pm_sid, 2).await;
-    assert_eq!(pm_snap2["items"][2]["item"]["input"]["text"], "현재 상태 알려줘");
+    assert_eq!(
+        pm_snap2["items"][2]["item"]["input"]["text"],
+        "현재 상태 알려줘"
+    );
 
     let (st, orch_created) = http_req(
         port,
@@ -2578,12 +2635,20 @@ async fn resume_recovery_executes_persisted_queued_turns_after_restart() {
     let t1_id = t1["turnId"].as_str().expect("t1 id").to_string();
     let tid = t1["threadId"].as_str().expect("tid").to_string();
     let t2 = db
-        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "재시작 후 대기 턴 1" }))
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "재시작 후 대기 턴 1" }),
+        )
         .expect("t2 queued");
     assert_eq!(t2["status"], "queued");
     let t2_id = t2["turnId"].as_str().expect("t2 id").to_string();
     let t3 = db
-        .append_session_turn_message(&sess.id, "messages", &json!({ "text": "재시작 후 대기 턴 2" }))
+        .append_session_turn_message(
+            &sess.id,
+            "messages",
+            &json!({ "text": "재시작 후 대기 턴 2" }),
+        )
         .expect("t3 queued");
     assert_eq!(t3["status"], "queued");
     let t3_id = t3["turnId"].as_str().expect("t3 id").to_string();
@@ -2791,12 +2856,36 @@ async fn db_first_queue_executes_recovered_and_newly_queued_turns_in_strict_orde
         .filter(|s| !s.trim().is_empty())
         .collect();
     assert_eq!(calls.len(), 3, "{logged}");
-    assert!(calls[0].contains("[User Message]\n턴 B"), "call 0: {}", calls[0]);
-    assert!(!calls[0].contains("턴 C"), "B handoff leaked C: {}", calls[0]);
-    assert!(!calls[0].contains("턴 D"), "B handoff leaked D: {}", calls[0]);
-    assert!(calls[1].contains("[User Message]\n턴 C"), "call 1: {}", calls[1]);
-    assert!(!calls[1].contains("턴 D"), "C handoff leaked D: {}", calls[1]);
-    assert!(calls[2].contains("[User Message]\n턴 D"), "call 2: {}", calls[2]);
+    assert!(
+        calls[0].contains("[User Message]\n턴 B"),
+        "call 0: {}",
+        calls[0]
+    );
+    assert!(
+        !calls[0].contains("턴 C"),
+        "B handoff leaked C: {}",
+        calls[0]
+    );
+    assert!(
+        !calls[0].contains("턴 D"),
+        "B handoff leaked D: {}",
+        calls[0]
+    );
+    assert!(
+        calls[1].contains("[User Message]\n턴 C"),
+        "call 1: {}",
+        calls[1]
+    );
+    assert!(
+        !calls[1].contains("턴 D"),
+        "C handoff leaked D: {}",
+        calls[1]
+    );
+    assert!(
+        calls[2].contains("[User Message]\n턴 D"),
+        "call 2: {}",
+        calls[2]
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

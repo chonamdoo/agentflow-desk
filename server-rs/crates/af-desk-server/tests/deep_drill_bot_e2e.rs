@@ -48,10 +48,7 @@ impl Fixture {
                 lock_home,
                 data_dir: Some(root.join("data")),
                 web_dir: None,
-                migrations_dir: Some(
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../../app/apps/server/drizzle"),
-                ),
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
                 version: "deep-drill-test".to_string(),
                 instance_id: "deep-drill-test".to_string(),
                 attach_port: None,
@@ -695,7 +692,11 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
     assert!(!host_prompt.contains("</rewritten_prompt>"));
 
     let (st_hist, history) = fixture
-        .request(Method::GET, "/api/bots/market-research/messages", Value::Null)
+        .request(
+            Method::GET,
+            "/api/bots/market-research/messages",
+            Value::Null,
+        )
         .await;
     assert_eq!(st_hist, StatusCode::OK, "{history}");
     let msgs = history["messages"].as_array().expect("market history");
@@ -709,15 +710,15 @@ async fn direct_chat_mention_delegates_to_deep_drill_and_injects_clean_pass2_res
     assert!(!final_reply.contains("</rewritten_prompt>"));
     let tool_events = msgs[1]["toolEvents"].as_array().expect("toolEvents");
     assert!(
-        tool_events
-            .iter()
-            .any(|ev| ev["kind"] == "bot" && ev["name"] == "딥 드릴" && ev["detail"] == "협업 분석"),
+        tool_events.iter().any(|ev| ev["kind"] == "bot"
+            && ev["name"] == "딥 드릴"
+            && ev["detail"] == "협업 분석"),
         "{tool_events:?}"
     );
     assert!(
-        tool_events
-            .iter()
-            .any(|ev| ev["kind"] == "tool" && ev["name"] == "web_search" && ev["detail"] == "AI coding tools market"),
+        tool_events.iter().any(|ev| ev["kind"] == "tool"
+            && ev["name"] == "web_search"
+            && ev["detail"] == "AI coding tools market"),
         "{tool_events:?}"
     );
 
@@ -816,7 +817,10 @@ async fn bot_instructions_korean_mention_auto_delegates_without_user_at_and_pers
     );
 
     let pass1_prompt = fixture.invocation(1, "prompt");
-    assert!(pass1_prompt.ends_with("B2B SaaS 온보딩 시장 조사"), "{pass1_prompt}");
+    assert!(
+        pass1_prompt.ends_with("B2B SaaS 온보딩 시장 조사"),
+        "{pass1_prompt}"
+    );
 
     let pass2_prompt = fixture.invocation(2, "prompt");
     assert_eq!(
@@ -829,9 +833,8 @@ async fn bot_instructions_korean_mention_auto_delegates_without_user_at_and_pers
 
     let host_prompt = fixture.invocation(3, "prompt");
     assert!(
-        host_prompt.contains(
-            "[협업 봇 @딥 드릴 분석 결과]\nDeep Drill onboarding primary benchmarks."
-        ),
+        host_prompt
+            .contains("[협업 봇 @딥 드릴 분석 결과]\nDeep Drill onboarding primary benchmarks."),
         "{host_prompt}"
     );
     assert!(!host_prompt.contains("<rewritten_prompt>"));
@@ -850,15 +853,17 @@ async fn bot_instructions_korean_mention_auto_delegates_without_user_at_and_pers
     assert!(!final_reply.contains("<rewritten_prompt>"));
     let tool_events = msgs[1]["toolEvents"].as_array().expect("toolEvents");
     assert!(
-        tool_events
-            .iter()
-            .any(|ev| ev["kind"] == "bot" && ev["name"] == "딥 드릴" && ev["tool"] == "딥 드릴" && ev["status"] == "done" && ev["detail"] == "협업 분석"),
+        tool_events.iter().any(|ev| ev["kind"] == "bot"
+            && ev["name"] == "딥 드릴"
+            && ev["tool"] == "딥 드릴"
+            && ev["status"] == "done"
+            && ev["detail"] == "협업 분석"),
         "{tool_events:?}"
     );
     assert!(
-        tool_events
-            .iter()
-            .any(|ev| ev["kind"] == "tool" && ev["name"] == "web_search" && ev["detail"] == "B2B SaaS onboarding benchmarks"),
+        tool_events.iter().any(|ev| ev["kind"] == "tool"
+            && ev["name"] == "web_search"
+            && ev["detail"] == "B2B SaaS onboarding benchmarks"),
         "{tool_events:?}"
     );
 

@@ -1338,6 +1338,13 @@ async fn handle_tool_call(
             .await
             .map(McpToolOutput::structured),
         "desk.bots.estop" => match parse_optional_estop_flag(&args) {
+            Ok(Some(false)) if !matches!(caller, McpCaller::HostInstallToken) => {
+                Err(DbError::Forbidden {
+                    code: "desktop_owner_required",
+                    message: "Only the host install token can release the E-STOP over MCP."
+                        .to_string(),
+                })
+            }
             Ok(Some(flag)) => {
                 mutated = true;
                 let res = run_db(ctx.db, move |db| db.set_estop(flag)).await;
@@ -1462,7 +1469,7 @@ mod tests {
     }
 
     fn migrations_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+        af_desk_db::test_support::migrations_dir()
     }
 
     async fn call_mcp_with_token(

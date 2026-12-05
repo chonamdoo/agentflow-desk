@@ -1,0 +1,84 @@
+diff --git a/src/g02_000.rs b/src/g02_000.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_000.rs
+@@ -0,0 +1,2 @@
++pub fn f_0() -> usize { 0 }
++pub const C_0: usize = 0;
+diff --git a/src/g02_001.rs b/src/g02_001.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_001.rs
+@@ -0,0 +1,2 @@
++pub fn f_1() -> usize { 1 }
++pub const C_1: usize = 1;
+diff --git a/src/g02_002.rs b/src/g02_002.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_002.rs
+@@ -0,0 +1,2 @@
++pub fn f_2() -> usize { 2 }
++pub const C_2: usize = 2;
+diff --git a/src/g02_003.rs b/src/g02_003.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_003.rs
+@@ -0,0 +1,2 @@
++pub fn f_3() -> usize { 3 }
++pub const C_3: usize = 3;
+diff --git a/src/g02_004.rs b/src/g02_004.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_004.rs
+@@ -0,0 +1,2 @@
++pub fn f_4() -> usize { 4 }
++pub const C_4: usize = 4;
+diff --git a/src/g02_005.rs b/src/g02_005.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_005.rs
+@@ -0,0 +1,2 @@
++pub fn f_5() -> usize { 5 }
++pub const C_5: usize = 5;
+diff --git a/src/g02_006.rs b/src/g02_006.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_006.rs
+@@ -0,0 +1,2 @@
++pub fn f_6() -> usize { 6 }
++pub const C_6: usize = 6;
+diff --git a/src/g02_007.rs b/src/g02_007.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_007.rs
+@@ -0,0 +1,2 @@
++pub fn f_7() -> usize { 7 }
++pub const C_7: usize = 7;
+diff --git a/src/g02_008.rs b/src/g02_008.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_008.rs
+@@ -0,0 +1,2 @@
++pub fn f_8() -> usize { 8 }
++pub const C_8: usize = 8;
+diff --git a/src/g02_009.rs b/src/g02_009.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_009.rs
+@@ -0,0 +1,2 @@
++pub fn f_9() -> usize { 9 }
++pub const C_9: usize = 9;
+diff --git a/src/g02_010.rs b/src/g02_010.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_010.rs
+@@ -0,0 +1,2 @@
++pub fn f_10() -> usize { 10 }
++pub const C_10: usize = 10;
+diff --git a/src/g02_011.rs b/src/g02_011.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g02_011.rs
+@@ -0,0 +1,2 @@
++pub fn f_11() -> usize { 11 }
++pub const C_11: usize = 11;

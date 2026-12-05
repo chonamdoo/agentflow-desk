@@ -249,17 +249,20 @@ public struct PermissionsStatusResult: Codable, Sendable, Equatable {
     public let screenRecording: Bool
     public let sessionLocked: Bool
     public let platform: String
+    public let signing: HelperSigning
 
     public init(
         accessibility: Bool,
         screenRecording: Bool,
         sessionLocked: Bool,
-        platform: String = HelperConstants.platform
+        platform: String = HelperConstants.platform,
+        signing: HelperSigning = .unknown
     ) {
         self.accessibility = accessibility
         self.screenRecording = screenRecording
         self.sessionLocked = sessionLocked
         self.platform = platform
+        self.signing = signing
     }
 }
 

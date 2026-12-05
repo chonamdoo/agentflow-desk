@@ -193,9 +193,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-DRIZZLE_DIR="$REPO_ROOT/app/apps/server/drizzle"
-if [ ! -d "$DRIZZLE_DIR" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -d "$PRIMARY_REPO_ROOT/app/apps/server/drizzle" ]; then
-  DRIZZLE_DIR="$PRIMARY_REPO_ROOT/app/apps/server/drizzle"
+DRIZZLE_DIR="$REPO_ROOT/server-rs/crates/af-desk-db/migrations"
+if [ ! -d "$DRIZZLE_DIR" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -d "$PRIMARY_REPO_ROOT/server-rs/crates/af-desk-db/migrations" ]; then
+  DRIZZLE_DIR="$PRIMARY_REPO_ROOT/server-rs/crates/af-desk-db/migrations"
 fi
 if [ -d "$DRIZZLE_DIR" ]; then
   mkdir -p "$RESOURCES_DIR/drizzle"
@@ -310,28 +310,22 @@ fi
 
 xattr -cr "$APP_DIR" 2>/dev/null || true
 
-CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
-sign_target() {
-  target_path="$1"
-  if [ "$CODESIGN_IDENTITY" = "-" ]; then
-    codesign --force --sign - "$target_path"
-  else
-    codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$target_path"
-  fi
-}
+. "$SCRIPT_DIR/codesign-identity.sh"
+resolve_codesign_identity
+echo "Code signing identity: $CODESIGN_IDENTITY_LABEL"
 
 if command -v codesign >/dev/null 2>&1; then
   for bundled_bin in "$RESOURCES_DIR/bin/"*; do
     if [ -f "$bundled_bin" ] && [ ! -L "$bundled_bin" ]; then
-      sign_target "$bundled_bin"
+      codesign_target "$bundled_bin"
     fi
   done
   if [ -d "$CONTENTS_DIR/Helpers/AgentFlowComputerUse.app" ]; then
-    sign_target "$CONTENTS_DIR/Helpers/AgentFlowComputerUse.app"
+    codesign_target "$CONTENTS_DIR/Helpers/AgentFlowComputerUse.app"
   fi
-  sign_target "$APP_DIR"
+  codesign_target "$APP_DIR"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
-  echo "Built and signed bundle ($CODESIGN_IDENTITY): $APP_DIR"
+  echo "Built and signed bundle ($(codesign_result_label)): $APP_DIR"
 else
   echo "Built unsigned local bundle: $APP_DIR"
 fi

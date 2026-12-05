@@ -4,6 +4,7 @@ author: claude-fable-5-2 (설계 전용. 코드, 계약, 모델, git 상태를 �
 baselines: agentflow-desk@bf7a25fde (main), agentFlow@7860e265 (코어, 읽기만)
 target path: design/SPEC/notes/af-review-parallel-subscription-aware.md
   (작성 시점에 리더 체크아웃 쓰기가 `af hook guard-host-worktree`로 막혀 있어 스크래치패드에 썼다. 옮기는 것은 사람 또는 결속된 run이 한다)
+revised: 2026-12-05 D-0·D-M 구현과 리뷰 2회차에 맞춰 §2.1의 승인 수, §5.2, §5.4, §5.6, §8 D-M의 수락 문구를 고쳤다(계약은 CONTRACTS.md 2026-12-05 변경 기록)
 related: design/SPEC/notes/review-gate-rust-fable52.md (Desk 로컬 리뷰 게이트), gpui-screen-gallery-and-layout-gate.md, dark-factory-rust-loop.md (같은 날 다른 에이전트가 쓰는 중. 이 문서는 고치지 않는다)
 -->
 
@@ -60,7 +61,7 @@ related: design/SPEC/notes/review-gate-rust-fable52.md (Desk 로컬 리뷰 게�
 |---|---|---|---|
 | 리뷰어 풀 | 실행기가 있는 프로바이더는 `claude`, `codex`뿐(`af:crates/af-review/src/launch.rs:17`). `pool()`은 프로바이더당 1명이고 선언은 풀을 좁히기만 한다(`launch.rs:114-131`). 프로필 스키마도 `provider`를 두 값으로 닫는다(`af:crates/af-decl/src/profile.rs:505-510`) | 단계별 재정의는 (provider, model, effort) 한 벌(`experiments/desk-gpui/crates/desk-gpui/src/features/workflows/af_workflow_codec.rs:63-70`). `agy`는 `af_coding_delegation: false`(`server-rs/crates/af-desk-server/src/providers/agy.rs:103`) | 리뷰어별 설정을 담을 자료 구조가 Desk에 없다 |
 | 독립성 | `distinct()`가 경로, (dev, inode), sha256 중 하나라도 같으면 같은 리뷰어로 버린다(`af:crates/af-cli/src/review.rs:421-445`). 정본은 "reviewer id = provider 이름, 독립성 = 서로 다른 provider CLI"(`af:docs/design/agent-flow-v2-design.md:1622`) | 해당 없음 | 계정이나 모델이 달라도 독립 단위는 늘지 않는다 |
-| 승인 수 | 세 곳이 `.max(2)`로 2 미만을 무시한다: `review.rs:756`, `af:crates/af-core/src/next.rs:749`, `next.rs:2217`. 그래프 등록은 `min_approvals < 2`를 V10으로 거부한다(`af:crates/af-core/src/graph.rs:1918`). `next()`는 승인을 `reviewer` 문자열별 최신 판정으로 센다(`next.rs:2218-2255`) | GPUI는 2..5로 묶고(`af_workflow_modal.rs:1184`), Web은 1..5를 허용한다(`app/apps/web/src/components/af/af-workflow-dialog.tsx:1290`) | Web의 1은 `composition_invalid`로 거부되고, 3..5는 풀이 최대 2라 언제나 `pool_below_min`이다. 두 화면 모두 닿을 수 없는 값을 고르게 한다 |
+| 승인 수 | 세 곳이 `.max(2)`로 2 미만을 무시한다: `review.rs:756`, `af:crates/af-core/src/next.rs:749`, `next.rs:2217`. `done_step`도 `approvals.len() < 2`로 따로 막는다(`next.rs:2400`). 시작 출력과 `doctor`의 문구는 "of 2 required"다(`af:crates/af-cli/src/start.rs:5172-5207`, `af:crates/af-cli/src/doctor.rs:758-776`). 바꿀 곳의 전부는 `CONTRACTS.md` §15.2 "바닥을 읽는 곳". 그래프 등록은 `min_approvals < 2`를 V10으로 거부한다(`af:crates/af-core/src/graph.rs:1918`). `next()`는 승인을 `reviewer` 문자열별 최신 판정으로 센다(`next.rs:2218-2255`) | GPUI는 2..5로 묶고(`af_workflow_modal.rs:1184`), Web은 1..5를 허용한다(`app/apps/web/src/components/af/af-workflow-dialog.tsx:1290`) | Web의 1은 `composition_invalid`로 거부되고, 3..5는 풀이 최대 2라 언제나 `pool_below_min`이다. 두 화면 모두 닿을 수 없는 값을 고르게 한다 |
 | 실행 순서 | 순차(`review.rs:2027`). 주석: 감독자는 프로세스당 명령 하나만 감독한다(`af:crates/af-sandbox/src/supervise.rs:17-18`). 결과는 루프가 끝난 뒤 run lock 아래에서 한 번에 적는다(`review.rs:2632-2660`) | 해당 없음 | 병렬 실행이 없다 |
 | 슬롯 격리 | 슬롯마다 `scratch-<provider>`, `home-<provider>`, `ctl/reviewer-<provider>`, 잎 `review-<seq>-<n>`(`review.rs:2053-2054, 2121-2123, 2178`). `ReviewerPaths`(`af:crates/af-sandbox/src/profile.rs:114-118`) | 해당 없음 | 경로 이름이 프로바이더 이름이라 같은 프로바이더 2 슬롯은 충돌한다 |
 | 리뷰어 인증 | 격리된 HOME에서 돈다. claude는 환경 변수 셋(`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`) 또는 호스트가 관리하는 세션만 건네받는다(`af:crates/af-review/src/launch.rs:580-593`, `review.rs:141-166`). codex는 환경 변수 또는 그 job에만 복사한 로그인(`review.rs:267-283`). 인증 실패는 표시용 분류일 뿐 사실은 `unavailable`이다(`launch.rs:631-634`) | 로그인 확인은 CLI 상태 명령(`server-rs/crates/af-desk-server/src/setup_status.rs`, 캐시 300초 `:18`). agy는 세션으로 미룬다(`logged_in: None`, `:936`) | Desk의 "claude 로그인됨"이 "af의 claude 리뷰어가 인증된다"를 뜻하지 않는다(§9 R1) |
@@ -184,7 +185,8 @@ launch    = len(slots) >= required 일 때만. 아니면 지금처럼 required�
 
 - 격리: 슬롯의 scratch, home, pid 파일, 잎, 영수증은 지금 이름 그대로다. 프로바이더당 슬롯이 하나라 충돌이 없다.
 - 리뷰어 출력의 원문은 슬롯 실행기 밖으로 나가지 않는다. `collected.json`에는 유출 검사를 지난 결과만 들어간다. 호스트 세션 토큰은 지금처럼 메모리에만 둔다.
-- 슬롯 실행기에는 `PR_SET_PDEATHSIG`를 건다. job 주인이 죽으면 실행기가 죽고, 실행기의 자식(리뷰어)도 같은 규칙으로 죽는다. 남은 것은 잎과 조정이 끝낸다.
+- 슬롯 실행기에는 `PR_SET_PDEATHSIG(SIGTERM)`를 건다. 즉시 종료가 아니다. job 주인이 죽어도 실행기는 자기 잎을 정리한 뒤 끝나고, 그 사이에 게이트를 지날 수 있다. 이 창에서 같은 프로바이더의 리뷰어가 둘이 되지 않게 하는 것은 게이트 4단계의 같은 프로바이더 `review-*` 잎 검사다(프로바이더는 잎 영수증의 `provider`로 가리고, 알 수 없으면 같은 것으로 본다. `CONTRACTS.md` §4.4, §4.5). 남은 것은 잎과 조정이 끝낸다.
+- 워커 잎 안에서 불린 `af continue`는 슬롯 실행기를 쓰지 않고 순차 루프로 돈다(`max_parallel`을 1로 본다). 잎 안의 af는 잎을 만들지 않아 손자 리뷰어의 종료를 보장할 수 없기 때문이다. 원장은 슬롯 번호 순 채택 때문에 같다(`CONTRACTS.md` §4.5).
 - 한 슬롯이 일찍 `request-changes`를 내도 다른 슬롯을 끝내지 않는다. 지금도 순차 루프는 끝까지 돈다. 재작업에 두 리뷰의 지적을 모두 넘기기 위해서다.
 - `max_parallel = 1`이면 첫 슬라이스에서는 지금의 프로세스 안 루프를 그대로 쓴다. 병렬 경로가 안정된 뒤 순차도 슬롯 실행기로 옮기고 옛 루프를 지운다(§8 A6).
 
@@ -199,15 +201,17 @@ launch    = len(slots) >= required 일 때만. 아니면 지금처럼 required�
 
 ### 5.4 중단 — `abort_model`에 먼저 더할 것
 
-중단의 순서는 바꾸지 않는다. `af abort`는 표지를 공개하고 범위를 끝내며, `review-*` 잎과 control 잎(job 주인과 슬롯 실행기가 든다)은 이미 그 대상이다. 바뀌는 것은 "살아 있는 리뷰어가 동시에 둘"이고 "가입이 둘"이라는 점이다. 그래서 코드보다 먼저 모델 1(`design/model/src/bin/abort_model.rs`, `State1`)에 리뷰어 슬롯 둘을 더한다 `[제안]`.
+중단의 순서는 바꾸지 않는다. `af abort`는 표지를 공개하고 범위를 끝내며, `review-*` 잎과 control 잎(job 주인과 슬롯 실행기가 든다)은 이미 그 대상이다. 바뀌는 것은 "살아 있는 리뷰어가 동시에 둘"이고 "가입이 둘"이라는 점이다. 그래서 코드보다 먼저 `design/model/src/bin/abort_model.rs`에 리뷰어 슬롯 둘을 더했다. 처음에는 모델 1(`State1`)에 넣으려 했으나, 넓힌 상태가 설정 하나에 2,216만 상태·10.3 GB여서 따로 둔 모델 15로 옮겼다(근거와 모델 1에 남긴 경로는 `design/model/README.md`).
 
-- 상태: 슬롯마다 `rv_k ∈ {없음, 가입 중, 살아 있음, 끝남(미수거), 수거됨}`, 그리고 `adopt ∈ {0, 1}`. `members1`은 가입 중과 살아 있음을 구성원으로 센다.
+- 상태: job 주인, 슬롯 실행기 둘(`x_k`: 게이트 전, 가입 중, 리뷰어 살아 있음, `collected.json` 씀, 거부, 수거됨), 이전 job의 고아 실행기(슬롯마다 하나), `adopt ∈ {0, 1}`. 구성원은 job 주인, 살아 있는 실행기, 고아다.
 - 검사할 성질:
   - **I11 (표지 뒤 가입 없음)**: `intent == 1`이거나 run이 일시정지/중단인 상태에서 `rv_k`가 "가입 중"에서 "살아 있음"으로 가는 전이가 없다. 슬롯마다 따로 본다.
   - **I12 (전부 아니면 없음)**: `adopt`가 1이 되는 전이는 `intent == 0`이고 모든 슬롯이 "수거됨"일 때만 있다.
   - **L1e 확장**: `intent == 1`인 끝 상태에 살아 있는 리뷰어 구성원이 없다(기존 `L1e`의 `mem`에 포함).
-- 더할 변이(끄면 반례가 나와야 한다): 둘째 슬롯의 게이트 재검사 끄기(I11 반례), 일부 수거 채택 허용(I12 반례), 슬롯 실행기의 `PDEATHSIG` 끄기(주인이 죽은 뒤 남는 구성원, 기존 `stray` 계열).
-- 수락: `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model`이 0으로 끝나고 "모델 1 변이 검출"의 분모와 분자가 3씩 는다.
+  - **I13 (한 프로바이더에 리뷰어 하나)**: 같은 프로바이더의 리뷰 잎이 살아 있는 동안 다른 리뷰어가 그 프로바이더로 가입하지 않는다(이전 job의 고아 실행기 포함).
+- 변이(끄면 반례가 나와야 한다): 둘째 슬롯의 게이트 재확인 끄기(I11), 일부 수거 채택 허용(I12), 채택 직전의 표지 재확인 끄기(I12), 게이트 4단계의 같은 프로바이더 잎 검사 끄기(I13).
+- 겹침(꺼도 반례가 없어야 한다): job 주인이 띄우기 전에 표지를 보지 않음(게이트가 덮는다), 슬롯 실행기의 `PDEATHSIG` 끄기(4단계 검사가 덮는다). 처음 안의 "PDEATHSIG 끄기 변이"는 PDEATHSIG가 즉시 종료가 아니어서 겹침으로 옮겼다.
+- 수락: `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model`이 0으로 끝나고, 모델 15의 두 설계(`max_parallel` 2, 1)가 반례 0이며 "모델 15 변이 검출: 4 / 4"다. "모델 1 변이 검출"은 25 / 25 그대로다.
 
 `gates_model.rs`에는 리뷰 잎이 없다(검색 0건). 병렬 리뷰가 일시정지와 보류의 성질에 닿는지는 `[미확인]`이고 M0 슬라이스에서 본다.
 
@@ -222,7 +226,7 @@ cgroup이 없는 호스트(macOS)는 종료 보장이 프로세스 그룹까지�
 ### 5.6 새 동사와 기록
 
 - `af review show --json [--project …]` `[제안]`: 읽기 전용, lock 없음, 모델 호출 없음. `{"units": [{"provider", "pinned", "version", "launcher", "credential": "env"|"seeded_login"|"host_session"|"none"}], "backend", "floor", "required", "declared": {"slots": […], "max_parallel"}, "profile": "<id>"}`. `credential`은 수단이 **있는지**만 본다(환경 변수가 설정됐는지, 복사할 로그인 파일이 있는지). 내용을 읽거나 내보내지 않는다.
-- `af review set --slot <provider>[:<model>[:<effort>]]… [--max-parallel <n>]` `[제안]`: 첫 스택 프로필의 `.local.yaml`에서 `execution.reviewers`와 `review.max_parallel`만 바꾼다. 나머지 바이트와 주석은 보존한다. 실행기가 없는 프로바이더, 같은 프로바이더 두 번, `max_parallel`이 슬롯 수보다 크면 2로 거부하고 아무것도 쓰지 않는다. 원장에는 쓰지 않는다.
+- `af review set --slot <provider>[:<model>[:<effort>]]… [--max-parallel <n>]`: 다음 `af start`가 고정할 스택마다 그 프로필의 `.local.yaml`에서 `execution.reviewers`와 `review.max_parallel`만 바꾼다(여러 스택이 `execution`을 다르게 해석하면 `af start`가 `stack_conflict`로 막히기 때문). 쓰기 전에 스택마다 다시 해석해 `<프로필>@<스택>.local.yaml`에 가려지지 않는지와 스택 사이의 일치를 본다. 나머지 바이트와 주석은 보존한다. 실행기가 없는 프로바이더, 같은 프로바이더 두 번, `max_parallel`이 1보다 작거나 슬롯 수보다 큼, 가려짐이나 불일치는 2로 거부하고 아무것도 쓰지 않는다. 범위 안(워커 잎, 워커 역할)에서 부르면 2로 거부한다(pin 입력을 쓰는 동사, `CONTRACTS.md` §5.3). 원장에는 쓰지 않는다.
 - `af project set --review-floor single|cross_provider`: 전체 제어 원장 `project.config`에 `review_floor`. 범위 안의 af가 부르면 거부한다 `[미확인: 지금 `af project set`이 사람 전용을 어떻게 강제하는지]`.
 - genesis: `run.created`(또는 고정된 정책)에 `review_floor`. 없으면 `cross_provider`로 읽는다(기존 원장과 호환).
 - board: H2의 `review` 필드.
@@ -322,7 +326,7 @@ sh tools/lint-diff.sh --staged
 | # | 저장소 | 내용 | 의존 | 수락 명령 |
 |---|---|---|---|---|
 | D-0 | Desk | 계약 개정: `CONTRACTS.md` §4.5, §13, §14, §15.2, §16.3, §19와 변경 기록(H1~H4에서 승인된 것만) | 사람 결정 | `bash tools/check-adr-ci.sh` `[미확인: 이 검사가 CONTRACTS 변경 기록까지 보는지]` |
-| D-M | Desk | `abort_model`에 리뷰어 슬롯 둘, I11, I12, 변이 3개 | D-0 | `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model` |
+| D-M | Desk | `abort_model`의 모델 15: 리뷰어 슬롯 둘과 고아 실행기, I11, I12, I13, 변이 4개, 겹침 2개(§5.4) | D-0 | `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model` |
 | D-1 | Desk | "최소 승인 수" 조절을 2 고정 표시로(GPUI, Web). 계약 변경 없음. 다른 슬라이스와 독립 | 없음 | GPUI와 Web의 해당 단위 시험, `lint-diff` |
 | A-1 | af | `af review show --json` | D-0 | `pytest tests/test_review_show.py` |
 | A-2 | af | 슬롯 실행기, `review.max_parallel`, 장애점 둘 | D-M | T-A1~T-A4, T-A11 |
@@ -354,3 +358,23 @@ H1이 (a)로 정해지면 A-4, `POST floor`, 강등 안내의 [단일 리뷰 허
 | R9 | 바닥이 `cross_provider`인 run이 G로 멈췄을 때, 그 run만 사람이 승인해 단일로 끝내는 길(run 단위 승인)은 넣지 않았다 | 사용자는 다시 로그인하거나 중단하고 새로 시작해야 한다 | 요구가 생기면 기존 승인 레코드 방식으로 별도 설계 |
 | Q1 | D1의 (b)에서 바닥을 프로젝트 단위로 둘지, run을 시작할 때마다 물을지 | 프로젝트 단위는 한 번 허용하면 계속 단일로 끝난다. 화면의 표지로만 알린다 | H1과 함께 결정 |
 | Q2 | 워크플로별로 리뷰어를 다르게 두는 요구가 있는지 | 있으면 D4의 셋째 안(`--reviewer`)을 다시 연다. af의 #282 결정을 뒤집어야 한다 | 사용자 확인 |
+
+## 10. 결정 기록 (2026-12-05, 사용자)
+
+사용자는 "권장안대로 진행"을 지시했다. 아래는 그 지시로 닫힌 항목이다.
+
+| # | 결정 | 근거 |
+|---|---|---|
+| H1 | (b) 명시적 단일 리뷰 강등. 기본 바닥은 `cross_provider`이고 `af project set --review-floor single`을 사람이 실행한 프로젝트만 승인 1로 끝난다 | §3 D1 비교 |
+| H2 | `af-board/1` run 행에 `review` 필드를 더한다 | §4 H2 |
+| H3 | 슬롯 실행기, `review.max_parallel`(af 기본 1), 장애점 `review.all_launched`, `review.between_slots` 뜻 일반화 | §4 H3, §5.2 |
+| H4 | `af review show --json`, `af review set`, `af project set --review-floor`, 능력 표지 `afdesk/6` | §4 H4 |
+| H5 | agy 리뷰어는 이번 범위에서 뺀다 | §3 D2 |
+| H6 | 같은 프로바이더의 모델 2개, 계정 2개는 승인 2로 세지 않는다 | §2.2, `af:crates/af-cli/src/review.rs:421-445` |
+| H7 | 독립 단위가 2개면 Desk 기본 동시 실행 수는 2, af 기본은 1 | §4 H7 |
+| H8 | 쓸 수 있는 리뷰어가 0이어도 "그래도 시작"을 허용한다 | §4 H8, `af:crates/af-cli/src/start.rs:5167-5168` |
+| H9 | 실제 프로바이더 확인은 사람이 터미널에서 한 번 한다. 시험과 CI에는 넣지 않는다 | §4 H9 |
+| Q1 | 바닥은 프로젝트 단위로 둔다 | H1 권고안의 형태(§3 D1) |
+| Q2 | 워크플로별 리뷰어는 이번에 열지 않는다 | 요구 근거 없음. af #282 결정 유지 |
+
+슬라이스 순서는 §8을 따른다. D-0(계약 개정)과 D-M(`abort_model`)이 af 코어 슬라이스보다 먼저다.

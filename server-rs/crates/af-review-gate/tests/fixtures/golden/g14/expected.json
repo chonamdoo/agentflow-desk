@@ -1,0 +1,7 @@
+{
+  "decision": "accept",
+  "before_merge_unreviewed": false,
+  "after_merge_unreviewed": true,
+  "breaker_state_after_merge": "open",
+  "eligibility_after_merge": "human_only"
+}

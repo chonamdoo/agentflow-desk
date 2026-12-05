@@ -5,10 +5,11 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { AppErrorBoundary } from "@/components/common/app-error-boundary";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ApiRequestError, ClientProvider, createClient } from "@/lib/api";
+import { ClientProvider, createClient } from "@/lib/api";
 import { installClipboardFallback } from "@/lib/clipboard";
 import { notifyCopyFailed } from "@/lib/copy";
 import { platform } from "@/lib/platform";
+import { shouldRetryQuery } from "@/lib/query-retry";
 import { startRealtime } from "@/lib/realtime";
 import { router } from "@/router";
 import { applyLocale, useLocaleStore } from "@/stores/locale";
@@ -21,9 +22,7 @@ const queryClient = new QueryClient({
       staleTime: 10_000,
       refetchOnWindowFocus: false,
       // Client errors (missing route, bad request, no checkpoints yet) won't fix themselves.
-      retry: (count, error) =>
-        !(error instanceof ApiRequestError && error.status >= 400 && error.status < 500) &&
-        count < 2,
+      retry: shouldRetryQuery,
     },
   },
 });

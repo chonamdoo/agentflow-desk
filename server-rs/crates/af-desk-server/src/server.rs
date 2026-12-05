@@ -2938,6 +2938,7 @@ async fn dispatch_authenticated(
             ssh_attach: Some(&state.ssh_attach),
             ingress_mode: &ingress_mode,
             attach_session: attach_session.as_ref(),
+            actor: &actor,
             origin: origin_header,
             peer_ip: Some(peer_ip),
             bearer_token,
@@ -3126,8 +3127,7 @@ mod tests {
         fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
         fs::create_dir_all(&lock_home).expect("mkdir lock");
 
-        let migrations_dir =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations_dir = af_desk_db::test_support::migrations_dir();
         let db_path = data_dir.join("agentflow.db");
         {
             let pre_db = DeskDb::open(&db_path, Some(&migrations_dir)).expect("open pre_db");

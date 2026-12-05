@@ -861,6 +861,7 @@ pub struct Batch2Context<'a> {
     pub ssh_attach: Option<&'a Arc<crate::ssh_attach::SshAttachManager>>,
     pub ingress_mode: &'a crate::auth::IngressMode,
     pub attach_session: Option<&'a crate::auth::VerifiedAttachSession>,
+    pub actor: &'a str,
     pub origin: Option<&'a str>,
     pub peer_ip: Option<std::net::IpAddr>,
     pub bearer_token: Option<&'a str>,
