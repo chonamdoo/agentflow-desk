@@ -1184,10 +1184,27 @@ async fn attach_ws_upgrade_with_delayed_body(
         .await
         .expect("connect attach port");
     let head = format!(
-        "GET /ws/browser HTTP/1.1\r\nHost: {FORWARD_HOST}\r\nOrigin: {FORWARD_ORIGIN}\r\nCookie: {cookie_pair}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nContent-Length: 2\r\n\r\n"
+        "GET /ws/browser HTTP/1.1\r\nHost: {FORWARD_HOST}\r\nOrigin: {FORWARD_ORIGIN}\r\nCookie: {cookie_pair}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).await.expect("write head");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut interim = Vec::new();
+    let mut byte = [0u8; 1];
+    while !interim.ends_with(b"\r\n\r\n") {
+        let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut byte))
+            .await
+            .expect("100 Continue after auth passes")
+            .expect("read interim");
+        assert_eq!(
+            read, 1,
+            "connection closed before 100 Continue: {interim:?}"
+        );
+        interim.push(byte[0]);
+    }
+    assert!(
+        interim.starts_with(b"HTTP/1.1 100"),
+        "server must start reading the body only after auth passes: {}",
+        String::from_utf8_lossy(&interim)
+    );
     before_body.await;
     stream.write_all(b"{}").await.expect("write body");
     let mut raw = Vec::new();

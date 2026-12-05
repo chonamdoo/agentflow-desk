@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_desk_server::capability::{Capability, Verb, rows};
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -335,6 +335,10 @@ impl Harness {
         let data_dir = root.join("data");
         fs::create_dir_all(&lock_home).expect("lock home");
         fs::create_dir_all(&data_dir).expect("data dir");
+        let discovery_home = root.join("discovery-home");
+        let discovery_bin = root.join("discovery-bin");
+        fs::create_dir_all(&discovery_home).expect("discovery home");
+        fs::create_dir_all(&discovery_bin).expect("discovery bin");
         let config = Config {
             port: 0,
             host: "127.0.0.1".to_string(),
@@ -355,7 +359,10 @@ impl Harness {
             host_mode: HostMode::Normal,
             resume_cmd: None,
         };
-        let server = spawn_server(config, None).await.expect("spawn server");
+        let server =
+            spawn_server_with_isolated_discovery(config, discovery_home, discovery_bin, true)
+                .await
+                .expect("spawn server");
         server.computer_use().set_dry_run_os_commands(true);
         Self {
             server,

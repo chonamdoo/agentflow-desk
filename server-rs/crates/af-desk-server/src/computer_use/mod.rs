@@ -234,6 +234,7 @@ impl ComputerUseManager {
         mgr
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_helper(&self, helper_bin: Option<PathBuf>) {
         let mut guard = self
             .helper_override
