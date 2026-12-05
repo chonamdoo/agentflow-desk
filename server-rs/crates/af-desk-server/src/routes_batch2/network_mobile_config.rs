@@ -285,7 +285,10 @@ pub async fn handle(
     if let Some(did) = path.strip_prefix("/mobile/devices/")
         && *method == Method::DELETE
     {
-        return Some(revoke_single_device(did, ctx).await);
+        return Some(match resolve_mobile_device_revoke_target(did, ctx) {
+            Ok(target) => revoke_single_device(&target, ctx).await,
+            Err(resp) => *resp,
+        });
     }
     if path == "/mobile/biometric-key" && matches!(*method, Method::POST | Method::DELETE) {
         return Some(handle_mobile_biometric_key(method, ctx));
@@ -3393,6 +3396,47 @@ async fn handle_pair_exchange(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> 
     }
 
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+}
+
+const CURRENT_DEVICE_ALIAS: &str = "current";
+
+fn resolve_mobile_device_revoke_target(
+    did: &str,
+    ctx: &Batch2Context<'_>,
+) -> Result<String, Box<Response<Full<Bytes>>>> {
+    let forbidden = || {
+        Box::new(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This caller cannot revoke this device.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ))
+    };
+    if ctx.actor.starts_with("mobile:") {
+        let session_id = ctx
+            .bearer_token
+            .and_then(|bearer| ctx.state.verify_cds_token(bearer))
+            .map(|verified| verified.session_id)
+            .ok_or_else(forbidden)?;
+        if did != CURRENT_DEVICE_ALIAS && did != session_id {
+            return Err(forbidden());
+        }
+        return Ok(session_id);
+    }
+    if !ctx.actor.starts_with("desktop_owner:") {
+        return Err(forbidden());
+    }
+    if did == CURRENT_DEVICE_ALIAS {
+        return Err(Box::new(json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "device_id_required",
+            "This caller has no device session; pass a device id.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )));
+    }
+    Ok(did.to_string())
 }
 
 async fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
