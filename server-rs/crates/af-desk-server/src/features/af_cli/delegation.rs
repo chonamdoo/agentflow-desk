@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::features::af_cli::cli::{
-    AfCallKind, AfInvokeOptions, build_af_op_argv, invoke_af_with_options,
-    resolve_af_executable_with_default_xdg,
+    AfCallKind, AfInvokeOptions, build_af_op_argv, desk_host_id, invoke_af_with_options,
+    resolve_af_executable_with_default_xdg, with_desk_host,
 };
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::run_db;
@@ -157,6 +157,14 @@ fn build_prefill_payload(params: &AfDelegationParams) -> Value {
         }
     }
     prefill
+}
+
+fn delegation_step_id(request_id: &str) -> String {
+    format!("af_delegate_{request_id}")
+}
+
+fn delegation_core_origin(step_id: &str) -> String {
+    format!("bot:{step_id}")
 }
 
 fn origin_receipt_fields(origin: &DelegationOrigin) -> Value {
@@ -588,52 +596,36 @@ pub async fn start_af_delegation(
     }
 
     let request_id = new_uuid();
-    let (origin_str, bot_id, run_id, step_id) = match &params.origin {
+    let step_id = delegation_step_id(&request_id);
+    let origin_str = delegation_core_origin(&step_id);
+    let (bot_id, run_id) = match &params.origin {
         DelegationOrigin::Room {
             room_id,
             card_id,
             bot_id,
         } => {
-            let origin_tag = match card_id.as_deref() {
-                Some(cid) => format!("room:{room_id}:card:{cid}"),
-                None => format!("room:{room_id}"),
-            };
             let run_key = match card_id.as_deref() {
                 Some(cid) => format!("room:{room_id}:{cid}"),
                 None => format!("room:{room_id}:{request_id}"),
             };
-            (
-                origin_tag,
-                bot_id.clone(),
-                run_key,
-                format!("af_delegate:{request_id}"),
-            )
+            (bot_id.clone(), run_key)
         }
-        DelegationOrigin::Bot {
-            bot_id,
-            conversation_id,
-        } => {
-            let origin_tag = match conversation_id.as_deref() {
-                Some(cid) => format!("bot:{bot_id}:conv:{cid}"),
-                None => format!("bot:{bot_id}"),
-            };
-            (
-                origin_tag,
-                bot_id.clone(),
-                format!("bot:{bot_id}:{request_id}"),
-                format!("af_delegate:{request_id}"),
-            )
+        DelegationOrigin::Bot { bot_id, .. } => {
+            (bot_id.clone(), format!("bot:{bot_id}:{request_id}"))
         }
     };
 
-    let mut start_body = json!({
-        "project": project.id,
-        "requestId": request_id,
-        "origin": origin_str,
-        "title": params.title,
-        "task": params.task,
-        "managed": params.managed,
-    });
+    let mut start_body = with_desk_host(
+        json!({
+            "project": project.id,
+            "requestId": request_id,
+            "origin": origin_str,
+            "title": params.title,
+            "task": params.task,
+            "managed": params.managed,
+        }),
+        desk_host_id(data_dir).await,
+    );
     if let Some(map) = start_body.as_object_mut() {
         if let Some(provider_raw) = params.provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
         {
@@ -1614,6 +1606,30 @@ async fn finalize_delegation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches_core_origin_grammar(origin: &str) -> bool {
+        let Some((prefix, rest)) = origin.split_once(':') else {
+            return false;
+        };
+        !prefix.is_empty()
+            && prefix.bytes().all(|b| b.is_ascii_lowercase())
+            && (1..=64).contains(&rest.len())
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
+    #[test]
+    fn delegation_origin_is_bot_step_id_in_core_grammar_and_unique_per_request() {
+        let first = new_uuid();
+        let second = new_uuid();
+        let step = delegation_step_id(&first);
+        let origin = delegation_core_origin(&step);
+        assert!(matches_core_origin_grammar(&origin), "{origin}");
+        assert!(matches_core_origin_grammar(&format!("x:{step}")), "{step}");
+        assert_eq!(origin.strip_prefix("bot:"), Some(step.as_str()));
+        assert_ne!(origin, delegation_core_origin(&delegation_step_id(&second)));
+    }
 
     #[test]
     fn parse_af_start_output_handles_ndjson_and_branch_worktree() {
