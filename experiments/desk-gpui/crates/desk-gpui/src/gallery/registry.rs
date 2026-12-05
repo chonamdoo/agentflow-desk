@@ -1,0 +1,447 @@
+use std::collections::BTreeSet;
+
+use gpui::{AnyElement, App};
+
+use super::fixtures;
+use crate::settings_pane::SettingsTab;
+use crate::theme::ThemeMode;
+use crate::{CenterMode, ProjectTab};
+
+macro_rules! screens {
+    ($($variant:ident => {
+        key: $key:literal,
+        entries: $entries:expr,
+        frame: $frame:ident,
+        required: [$($class:ident),* $(,)?] $(,)?
+    }),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum ScreenId {
+            $($variant),*
+        }
+
+        impl ScreenId {
+            pub const ALL: &'static [ScreenId] = &[$(ScreenId::$variant),*];
+
+            pub fn key(self) -> &'static str {
+                match self {
+                    $(ScreenId::$variant => $key),*
+                }
+            }
+
+            pub fn entries(self) -> &'static [GalleryEntry] {
+                match self {
+                    $(ScreenId::$variant => $entries),*
+                }
+            }
+
+            pub fn frame(self) -> Frame {
+                match self {
+                    $(ScreenId::$variant => Frame::$frame),*
+                }
+            }
+
+            pub fn required_classes(self) -> &'static [StateClass] {
+                match self {
+                    $(ScreenId::$variant => &[$(StateClass::$class),*]),*
+                }
+            }
+        }
+    };
+}
+
+screens! {
+    BotsChat => {
+        key: "bots.chat",
+        entries: fixtures::bots_chat::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText],
+    },
+    ThreadComposer => {
+        key: "thread.composer",
+        entries: fixtures::thread_composer::ENTRIES,
+        frame: Center,
+        required: [Typical, Blocked],
+    },
+    ProjectHeader => {
+        key: "project.header",
+        entries: fixtures::project_header::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, LongText],
+    },
+    SettingsGeneral => {
+        key: "settings.general",
+        entries: fixtures::settings_general::ENTRIES,
+        frame: Center,
+        required: [Typical],
+    },
+    AddBotModal => {
+        key: "modal.add-bot",
+        entries: fixtures::add_bot_modal::ENTRIES,
+        frame: Modal,
+        required: [Typical, Dense],
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateClass {
+    Empty,
+    Typical,
+    Dense,
+    LongText,
+    Blocked,
+    Busy,
+}
+
+impl StateClass {
+    pub const ALL: [StateClass; 6] = [
+        StateClass::Empty,
+        StateClass::Typical,
+        StateClass::Dense,
+        StateClass::LongText,
+        StateClass::Blocked,
+        StateClass::Busy,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frame {
+    Center,
+    Modal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    pub width: f32,
+    pub height: f32,
+}
+
+pub const DEFAULT_VIEWPORTS: [Viewport; 5] = [
+    Viewport {
+        width: 900.0,
+        height: 640.0,
+    },
+    Viewport {
+        width: 1024.0,
+        height: 700.0,
+    },
+    Viewport {
+        width: 1120.0,
+        height: 720.0,
+    },
+    Viewport {
+        width: 1280.0,
+        height: 800.0,
+    },
+    Viewport {
+        width: 1440.0,
+        height: 900.0,
+    },
+];
+
+pub const DEFAULT_THEMES: [ThemeMode; 2] = [ThemeMode::Dark, ThemeMode::Light];
+
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportSet(pub &'static [Viewport]);
+
+impl ViewportSet {
+    pub const DEFAULT: ViewportSet = ViewportSet(&DEFAULT_VIEWPORTS);
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeSet(pub &'static [ThemeMode]);
+
+impl ThemeSet {
+    pub const DEFAULT: ThemeSet = ThemeSet(&DEFAULT_THEMES);
+}
+
+pub struct FixtureCx<'a> {
+    pub app: &'a mut App,
+    pub theme: ThemeMode,
+}
+
+pub type GalleryView = Box<dyn Fn() -> AnyElement>;
+
+pub struct GalleryEntry {
+    pub screen: ScreenId,
+    pub state: &'static str,
+    pub class: StateClass,
+    pub build: fn(&mut FixtureCx) -> GalleryView,
+    pub viewports: ViewportSet,
+    pub themes: ThemeSet,
+    pub sources: &'static [&'static str],
+}
+
+impl GalleryEntry {
+    pub fn name(&self) -> String {
+        format!("{}/{}", self.screen.key(), self.state)
+    }
+
+    pub fn is_reduced(&self) -> bool {
+        self.viewports.0.len() < DEFAULT_VIEWPORTS.len()
+            || self.themes.0.len() < DEFAULT_THEMES.len()
+    }
+}
+
+pub fn item_key(entry: &GalleryEntry, viewport: Viewport, theme: ThemeMode) -> String {
+    let theme = match theme {
+        ThemeMode::Dark => "dark",
+        ThemeMode::Light => "light",
+    };
+    format!(
+        "{}@{:.0}x{:.0}/{theme}",
+        entry.name(),
+        viewport.width,
+        viewport.height
+    )
+}
+
+pub fn all_entries() -> impl Iterator<Item = &'static GalleryEntry> {
+    ScreenId::ALL
+        .iter()
+        .flat_map(|screen| screen.entries().iter())
+}
+
+macro_rules! navigation_table {
+    ($kind:ident, $all:ident, $screens:ident, { $($variant:ident => [$($screen:ident),* $(,)?]),* $(,)? }) => {
+        pub const $all: &[$kind] = &[$($kind::$variant),*];
+
+        pub fn $screens(value: $kind) -> &'static [ScreenId] {
+            match value {
+                $($kind::$variant => &[$(ScreenId::$screen),*]),*
+            }
+        }
+    };
+}
+
+navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
+    Home => [],
+    Setup => [],
+    WorkspaceEmpty => [],
+    Project => [ProjectHeader],
+    Confirm => [],
+    Bots => [BotsChat],
+    Connections => [],
+    Schedule => [],
+    HealthStudio => [],
+    Reports => [],
+    Automations => [],
+    FactoryIncidents => [],
+    StudiosThink => [],
+    Settings => [SettingsGeneral],
+    AgentConfig => [],
+});
+
+navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
+    Chat => [ThreadComposer],
+    TasksPr => [],
+    Qa => [],
+});
+
+navigation_table!(SettingsTab, SETTINGS_TABS, settings_tab_screens, {
+    General => [SettingsGeneral],
+    Models => [],
+    Environment => [],
+    Media => [],
+    UpdatesNetwork => [],
+    Shortcuts => [],
+});
+
+pub struct NavigationCoverage {
+    pub registered: Vec<String>,
+    pub pending: Vec<String>,
+}
+
+pub fn navigation_coverage() -> NavigationCoverage {
+    let mut registered = Vec::new();
+    let mut pending = Vec::new();
+    let mut sort = |label: String, screens: &[ScreenId]| {
+        if screens.is_empty() {
+            pending.push(label);
+        } else {
+            registered.push(label);
+        }
+    };
+    for mode in CENTER_MODES {
+        sort(format!("CenterMode::{mode:?}"), center_mode_screens(*mode));
+    }
+    for tab in PROJECT_TABS {
+        sort(format!("ProjectTab::{tab:?}"), project_tab_screens(*tab));
+    }
+    for tab in SETTINGS_TABS {
+        sort(format!("SettingsTab::{tab:?}"), settings_tab_screens(*tab));
+    }
+    NavigationCoverage {
+        registered,
+        pending,
+    }
+}
+
+pub fn class_gaps() -> Vec<String> {
+    gaps_over(ScreenId::ALL, ScreenId::entries, ScreenId::required_classes)
+}
+
+pub fn gaps_over(
+    screens: &[ScreenId],
+    entries: fn(ScreenId) -> &'static [GalleryEntry],
+    required: fn(ScreenId) -> &'static [StateClass],
+) -> Vec<String> {
+    screens
+        .iter()
+        .flat_map(|screen| entry_gaps(*screen, entries(*screen), required(*screen)))
+        .collect()
+}
+
+pub fn entry_gaps(
+    screen: ScreenId,
+    entries: &[GalleryEntry],
+    required: &[StateClass],
+) -> Vec<String> {
+    let mut gaps = Vec::new();
+    let mut wanted = vec![StateClass::Typical];
+    wanted.extend(
+        required
+            .iter()
+            .filter(|class| **class != StateClass::Typical),
+    );
+    for class in wanted {
+        if !entries.iter().any(|entry| entry.class == class) {
+            gaps.push(format!("{} lacks {class:?}", screen.key()));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        if entry.screen != screen {
+            gaps.push(format!("{} is listed under {}", entry.name(), screen.key()));
+        }
+        if entry.sources.is_empty() {
+            gaps.push(format!("{} has no sources", entry.name()));
+        }
+        if !seen.insert(entry.state) {
+            gaps.push(format!("{} is registered twice", entry.name()));
+        }
+    }
+    gaps
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{IntoElement, div};
+
+    use super::{
+        FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
+        class_gaps, entry_gaps, gaps_over,
+    };
+
+    fn blank(_: &mut FixtureCx) -> GalleryView {
+        Box::new(|| div().into_any_element())
+    }
+
+    const fn entry(
+        screen: ScreenId,
+        state: &'static str,
+        class: StateClass,
+        sources: &'static [&'static str],
+    ) -> GalleryEntry {
+        GalleryEntry {
+            screen,
+            state,
+            class,
+            build: blank,
+            viewports: ViewportSet::DEFAULT,
+            themes: ThemeSet::DEFAULT,
+            sources,
+        }
+    }
+
+    const SRC: &[&str] = &["bots_pane.rs"];
+
+    const BOTS: [GalleryEntry; 2] = [
+        entry(ScreenId::BotsChat, "typical", StateClass::Typical, SRC),
+        entry(ScreenId::BotsChat, "typical", StateClass::Typical, SRC),
+    ];
+
+    fn table_entries(screen: ScreenId) -> &'static [GalleryEntry] {
+        match screen {
+            ScreenId::BotsChat => &BOTS,
+            _ => &[],
+        }
+    }
+
+    fn table_required(screen: ScreenId) -> &'static [StateClass] {
+        match screen {
+            ScreenId::BotsChat => &[StateClass::Dense],
+            _ => &[],
+        }
+    }
+
+    #[test]
+    fn registered_gallery_has_no_gaps() {
+        assert_eq!(class_gaps(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn gaps_are_collected_across_every_listed_screen() {
+        assert_eq!(
+            gaps_over(
+                &[ScreenId::BotsChat, ScreenId::ProjectHeader],
+                table_entries,
+                table_required,
+            ),
+            vec![
+                "bots.chat lacks Dense".to_string(),
+                "bots.chat/typical is registered twice".to_string(),
+                "project.header lacks Typical".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn complete_entries_have_no_gaps() {
+        let entries = [
+            entry(ScreenId::BotsChat, "typical", StateClass::Typical, SRC),
+            entry(ScreenId::BotsChat, "empty", StateClass::Empty, SRC),
+        ];
+        assert!(entry_gaps(ScreenId::BotsChat, &entries, &[StateClass::Empty]).is_empty());
+    }
+
+    #[test]
+    fn typical_is_required_even_when_not_listed() {
+        let entries = [entry(ScreenId::BotsChat, "empty", StateClass::Empty, SRC)];
+        assert_eq!(
+            entry_gaps(ScreenId::BotsChat, &entries, &[StateClass::Empty]),
+            vec!["bots.chat lacks Typical".to_string()]
+        );
+    }
+
+    #[test]
+    fn missing_required_class_is_a_gap() {
+        let entries = [entry(
+            ScreenId::BotsChat,
+            "typical",
+            StateClass::Typical,
+            SRC,
+        )];
+        assert_eq!(
+            entry_gaps(ScreenId::BotsChat, &entries, &[StateClass::Dense]),
+            vec!["bots.chat lacks Dense".to_string()]
+        );
+    }
+
+    #[test]
+    fn duplicate_wrong_screen_and_sourceless_entries_are_gaps() {
+        let entries = [
+            entry(ScreenId::BotsChat, "typical", StateClass::Typical, SRC),
+            entry(ScreenId::BotsChat, "typical", StateClass::Typical, SRC),
+            entry(ScreenId::ProjectHeader, "chat", StateClass::Typical, SRC),
+            entry(ScreenId::BotsChat, "bare", StateClass::Typical, &[]),
+        ];
+        assert_eq!(
+            entry_gaps(ScreenId::BotsChat, &entries, &[]),
+            vec![
+                "bots.chat/typical is registered twice".to_string(),
+                "project.header/chat is listed under bots.chat".to_string(),
+                "bots.chat/bare has no sources".to_string(),
+            ]
+        );
+    }
+}

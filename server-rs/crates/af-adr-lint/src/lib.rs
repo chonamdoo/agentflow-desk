@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use crate::diff::{DiffSource, load_diff_text, load_file_content, parse_unified_diff};
 use crate::manifests::check_all_manifests;
 use crate::rejection_pairing::check_rejection_test_pairing;
-use crate::rules::{RuleContext, check_file_diff};
+use crate::rules::{RuleContext, check_file_diff, check_gallery_pending_list};
 use crate::token_baseline::check_design_tokens;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,6 +66,7 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
             check_file_diff(file_diff, content.as_deref(), &rule_ctx, &mut violations);
             contents.push(content);
         }
+        check_gallery_pending_list(&file_diffs, &mut violations);
         let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
             .iter()
             .zip(contents.iter())
@@ -120,6 +121,7 @@ pub fn lint_diff_text_with_files(
         check_file_diff(file_diff, content.as_deref(), &rule_ctx, &mut violations);
         contents.push(content);
     }
+    check_gallery_pending_list(&file_diffs, &mut violations);
     let loaded_files: Vec<(&crate::diff::FileDiff, Option<&str>)> = file_diffs
         .iter()
         .zip(contents.iter())

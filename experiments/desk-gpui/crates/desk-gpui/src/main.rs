@@ -21,6 +21,8 @@ mod diff_pane;
 mod factory_incidents_pane;
 mod failover_toast;
 mod features;
+#[cfg(feature = "gallery")]
+mod gallery;
 mod genui_view;
 mod global_search_modal;
 mod health_studio;
@@ -187,8 +189,7 @@ use crate::theme::{
 };
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadCutSelection,
-    ThreadFindInChat, ThreadPane,
-    ThreadSelectAll, can_interrupt_session,
+    ThreadFindInChat, ThreadPane, ThreadSelectAll, can_interrupt_session,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
@@ -462,7 +463,9 @@ fn apply_account_search_action(
 }
 
 fn estimate_latest_turn_context_tokens(current: &UsageSessionSummary) -> Option<u64> {
-    current.latest_turn_context_tokens.filter(|&tokens| tokens > 0)
+    current
+        .latest_turn_context_tokens
+        .filter(|&tokens| tokens > 0)
 }
 
 #[derive(Debug, Default)]
@@ -1509,9 +1512,9 @@ fn resolve_send_message_model_selection(
     if !matches!(provider.as_str(), "claude" | "codex" | "agy") {
         return None;
     }
-    let picker_provider = picker_providers.iter().find(|p| {
-        normalize_session_provider_id(registry, &p.id).eq_ignore_ascii_case(&provider)
-    })?;
+    let picker_provider = picker_providers
+        .iter()
+        .find(|p| normalize_session_provider_id(registry, &p.id).eq_ignore_ascii_case(&provider))?;
     if picker_provider
         .discovery_status
         .as_deref()
@@ -1543,15 +1546,22 @@ fn resolve_send_message_model_selection(
         normalize_session_provider_id(registry, &ctx.provider).eq_ignore_ascii_case(&provider)
     });
     if let Some(ctx) = session_context {
-        let same_model = match ctx.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let same_model = match ctx
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(curr) => {
-                curr == model
-                    || curr == opt.id
-                    || opt.resolved_id.as_deref() == Some(curr)
+                curr == model || curr == opt.id || opt.resolved_id.as_deref() == Some(curr)
             }
             None => opt.is_default,
         };
-        let same_effort = ctx.effort.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        let same_effort = ctx
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             == effort.as_deref();
         if same_provider && same_model && same_effort {
             let needs_mention_override = explicit_override && has_bot_mention_token(message_text);
@@ -2709,9 +2719,11 @@ impl DeskApp {
             pane.on_computer_stop = Some(Arc::new(move |bot_id| {
                 backend_for_bot_computer_stop.stop_bot_computer(bot_id);
             }));
-            pane.on_run_prompt_with_deep_drill = Some(Arc::new(move |bot_id, prompt, deep_drill| {
-                backend_for_bot_prompt_opts.run_bot_prompt_with_options(bot_id, prompt, deep_drill);
-            }));
+            pane.on_run_prompt_with_deep_drill =
+                Some(Arc::new(move |bot_id, prompt, deep_drill| {
+                    backend_for_bot_prompt_opts
+                        .run_bot_prompt_with_options(bot_id, prompt, deep_drill);
+                }));
             pane.on_run_prompt_with_attachments =
                 Some(Arc::new(move |bot_id, prompt, deep_drill, attachments| {
                     backend_for_bot_prompt_attachments.run_bot_prompt_with_options_and_attachments(
@@ -5420,8 +5432,7 @@ impl DeskApp {
                                         || is_active_turn_status(&pane.session_status)
                                 };
                                 if self.last_active_session_was_running || pane_active {
-                                    let t_gen =
-                                        self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                                     self.backend.request_thread(active_sid, t_gen);
                                 }
                             }
@@ -5761,11 +5772,7 @@ impl DeskApp {
                     _ => {}
                 }
                 if self.center_mode == CenterMode::Bots {
-                    let active_room = self
-                        .bots_pane
-                        .read(cx)
-                        .active_room_id()
-                        .map(str::to_string);
+                    let active_room = self.bots_pane.read(cx).active_room_id().map(str::to_string);
                     self.bots_pane.update(cx, |pane, cx| {
                         pane.reset_chat_streams();
                         pane.notify_wake(cx);
@@ -7406,10 +7413,9 @@ impl DeskApp {
                                     .and_then(|e| e.get("projectId"))
                                     .and_then(|p| p.as_str())
                                     .or_else(|| {
-                                        committed
-                                            .prefill
-                                            .as_ref()
-                                            .and_then(|v| v.get("projectId").and_then(|p| p.as_str()))
+                                        committed.prefill.as_ref().and_then(|v| {
+                                            v.get("projectId").and_then(|p| p.as_str())
+                                        })
                                     })
                                     .or_else(|| {
                                         committed.raw.get("projectId").and_then(|p| p.as_str())
@@ -8029,7 +8035,8 @@ impl DeskApp {
                 let allow_model_snapshot = self
                     .backend
                     .should_apply_bot_model_snapshot(&bot_id, requested_at);
-                let has_verified_settings = allow_metadata_snapshot && detail_loaded && settings.is_some();
+                let has_verified_settings =
+                    allow_metadata_snapshot && detail_loaded && settings.is_some();
                 self.bots_pane.update(cx, |pane, cx| {
                     pane.set_runs(&bot_id, run_views, cx);
                     if allow_metadata_snapshot {
@@ -9039,8 +9046,10 @@ impl DeskApp {
                         cx.notify();
                     });
                     self.backend.refresh_mcp_marketplace();
-                    self.backend
-                        .refresh_mcp_preview(self.active_project_id.clone(), self.active_bot_id.clone());
+                    self.backend.refresh_mcp_preview(
+                        self.active_project_id.clone(),
+                        self.active_bot_id.clone(),
+                    );
                     if self.center_mode == CenterMode::AgentConfig {
                         self.agent_config_pane.update(cx, |pane, cx| {
                             pane.reload_all(cx);
@@ -9073,8 +9082,10 @@ impl DeskApp {
                     cx.notify();
                 });
                 if succeeded {
-                    self.backend
-                        .refresh_mcp_preview(self.active_project_id.clone(), self.active_bot_id.clone());
+                    self.backend.refresh_mcp_preview(
+                        self.active_project_id.clone(),
+                        self.active_bot_id.clone(),
+                    );
                     if self.center_mode == CenterMode::AgentConfig {
                         self.agent_config_pane.update(cx, |pane, cx| {
                             pane.reload_all(cx);
@@ -9622,7 +9633,8 @@ impl DeskApp {
                                 project.tasks.retain(|t| {
                                     t.session_id.as_deref() != Some(session_id.as_str())
                                 });
-                                if project.primary_session_id.as_deref() == Some(session_id.as_str())
+                                if project.primary_session_id.as_deref()
+                                    == Some(session_id.as_str())
                                 {
                                     project.primary_session_id =
                                         project.tasks.iter().find_map(|t| t.session_id.clone());
@@ -9658,7 +9670,8 @@ impl DeskApp {
                                 self.active_project_id = prev.prev_active_project_id;
                                 self.sync_self_improvement_project_scope();
                                 self.right_panel.set_diff_open(prev.prev_diff_open);
-                                if prev.prev_active_session_id.as_deref() == Some(session_id.as_str())
+                                if prev.prev_active_session_id.as_deref()
+                                    == Some(session_id.as_str())
                                 {
                                     self.active_session_id = Some(session_id.clone());
                                     *session_slot.lock().expect("sid") = Some(session_id.clone());
@@ -10855,9 +10868,7 @@ impl DeskApp {
                 .sessions_meta
                 .get(&active_sid)
                 .map(|m| m.status.clone());
-            let now_running = meta_status
-                .as_deref()
-                .is_some_and(is_active_turn_status);
+            let now_running = meta_status.as_deref().is_some_and(is_active_turn_status);
             let prev_running = self.last_active_session_was_running;
             self.last_active_session_was_running = now_running;
             let mut should_request_thread = false;
@@ -12541,10 +12552,13 @@ impl DeskApp {
                 })),
                 on_workflows: project_id.clone().map(|pid_for_wf| {
                     Box::new(cx.listener(move |this, _, _, cx| {
-                        let _ = this.backend.ui_tx.try_send(BackendMsg::OpenAfWorkflowModal {
-                            project_id: pid_for_wf.clone(),
-                            select_id: None,
-                        });
+                        let _ = this
+                            .backend
+                            .ui_tx
+                            .try_send(BackendMsg::OpenAfWorkflowModal {
+                                project_id: pid_for_wf.clone(),
+                                select_id: None,
+                            });
                         cx.notify();
                     })) as _
                 }),
@@ -12615,15 +12629,17 @@ impl DeskApp {
                                     item.id.clone(),
                                     palette,
                                 )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let _ = this.backend.ui_tx.try_send(
-                                        BackendMsg::OpenAfWorkflowModal {
-                                            project_id: pid_chip.clone(),
-                                            select_id: Some(sel_id.clone()),
-                                        },
-                                    );
-                                    cx.notify();
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        let _ = this.backend.ui_tx.try_send(
+                                            BackendMsg::OpenAfWorkflowModal {
+                                                project_id: pid_chip.clone(),
+                                                select_id: Some(sel_id.clone()),
+                                            },
+                                        );
+                                        cx.notify();
+                                    },
+                                )),
                             );
                         }
                         if list.customs.is_empty() {
@@ -15724,6 +15740,10 @@ fn current_hms() -> String {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "gallery")]
+    if let Some(code) = gallery::dispatch(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        std::process::exit(code);
+    }
     let app_started_at = Instant::now();
     let mut args = Args::parse();
     args.validate_mode()?;
@@ -18710,7 +18730,8 @@ mod tests {
             ],
         }];
 
-        let next = begin_optimistic_session_archive(&mut pending, &mut projects, "proj-1", "sess-1");
+        let next =
+            begin_optimistic_session_archive(&mut pending, &mut projects, "proj-1", "sess-1");
         assert_eq!(next.as_deref(), Some("sess-2"));
         assert_eq!(projects[0].tasks.len(), 1);
         assert_eq!(projects[0].primary_session_id.as_deref(), Some("sess-2"));
@@ -18721,7 +18742,8 @@ mod tests {
         assert!(rollback_on_err);
         assert!(!is_session_hidden_from_workspace(None, "sess-1", &pending));
 
-        let last_next = begin_optimistic_session_archive(&mut pending, &mut projects, "proj-1", "sess-2");
+        let last_next =
+            begin_optimistic_session_archive(&mut pending, &mut projects, "proj-1", "sess-2");
         assert!(last_next.is_none());
         assert!(projects[0].tasks.is_empty());
         assert!(projects[0].primary_session_id.is_none());
@@ -18804,41 +18826,42 @@ mod tests {
         assert_eq!(mention_override.effort.as_deref(), Some("medium"));
         assert_eq!(mention_override.account_id, "host:claude");
 
-        let make_sub = |id: &str, priority: u32, isolation: ProfileIsolation| ProviderAccountWithStatus {
-            account: ProviderAccount {
-                id: id.to_string(),
-                provider_kind: "claude".to_string(),
-                label: "Work".to_string(),
-                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
-                profile_isolation: isolation,
-                profile_dir: None,
-                vault_secret_ref: None,
-                endpoint_url: None,
-                enabled: true,
-                priority,
-                default_model: None,
-                default_effort: None,
-                created_at: String::new(),
-                updated_at: String::new(),
-                archived_at: None,
-            },
-            status: ProviderAccountStatus {
-                account_id: id.to_string(),
-                auth_state: AccountAuthState::Ready,
-                account_email: None,
-                login_expires_at: None,
-                quota_snapshot: AccountQuotaSnapshot {
-                    windows: Vec::new(),
-                    worst_remaining_percent: None,
-                    status: "ok".to_string(),
-                    resets_at: None,
+        let make_sub =
+            |id: &str, priority: u32, isolation: ProfileIsolation| ProviderAccountWithStatus {
+                account: ProviderAccount {
+                    id: id.to_string(),
+                    provider_kind: "claude".to_string(),
+                    label: "Work".to_string(),
+                    auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                    profile_isolation: isolation,
+                    profile_dir: None,
+                    vault_secret_ref: None,
+                    endpoint_url: None,
+                    enabled: true,
+                    priority,
+                    default_model: None,
+                    default_effort: None,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                    archived_at: None,
                 },
-                cooldown_until: None,
-                last_checked_at: None,
-                host_compatibility: HostCompatibility::LocalAndCloud,
-                error_message: None,
-            },
-        };
+                status: ProviderAccountStatus {
+                    account_id: id.to_string(),
+                    auth_state: AccountAuthState::Ready,
+                    account_email: None,
+                    login_expires_at: None,
+                    quota_snapshot: AccountQuotaSnapshot {
+                        windows: Vec::new(),
+                        worst_remaining_percent: None,
+                        status: "ok".to_string(),
+                        resets_at: None,
+                    },
+                    cooldown_until: None,
+                    last_checked_at: None,
+                    host_compatibility: HostCompatibility::LocalAndCloud,
+                    error_message: None,
+                },
+            };
         let sub_p1 = make_sub("sub-claude-1", 1, ProfileIsolation::IsolatedDir);
         let sub_p2 = make_sub("sub-claude-2", 2, ProfileIsolation::IsolatedDir);
         let accounts = vec![sub_p1, sub_p2];
@@ -18919,11 +18942,7 @@ mod tests {
             Some("proj-b"),
             Some("sess-b1"),
         ));
-        assert!(!last_session_rollback.should_restore_workspace(
-            CenterMode::Settings,
-            None,
-            None,
-        ));
+        assert!(!last_session_rollback.should_restore_workspace(CenterMode::Settings, None, None,));
 
         let first_of_two = PendingSessionArchiveRollback {
             prev_center_mode: CenterMode::Project,
@@ -19037,13 +19056,13 @@ mod tests {
         );
         assert_eq!(
             proj_distinct.as_deref(),
-            Some("[프로젝트 요약]\n모바일 결제 MVP\n\n[시작 지시]\n결제 화면 프로토타입을 먼저 구성해 주세요.")
+            Some(
+                "[프로젝트 요약]\n모바일 결제 MVP\n\n[시작 지시]\n결제 화면 프로토타입을 먼저 구성해 주세요."
+            )
         );
 
-        let proj_same = format_create_new_project_starter_prefill(
-            Some("동일 문구"),
-            Some("동일 문구"),
-        );
+        let proj_same =
+            format_create_new_project_starter_prefill(Some("동일 문구"), Some("동일 문구"));
         assert_eq!(proj_same.as_deref(), Some("동일 문구"));
 
         let projects = vec![
@@ -19084,6 +19103,9 @@ mod tests {
             resolve_delegated_af_run_project(None, Some("proj-a"), &projects).as_deref(),
             Some("proj-a")
         );
-        assert_eq!(resolve_delegated_af_run_project(None, None, &projects), None);
+        assert_eq!(
+            resolve_delegated_af_run_project(None, None, &projects),
+            None
+        );
     }
 }
