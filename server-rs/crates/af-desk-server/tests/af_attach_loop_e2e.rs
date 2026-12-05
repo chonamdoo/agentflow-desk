@@ -13,7 +13,7 @@ use af_desk_db::rooms::RoomActionProposalInsert;
 use af_desk_server::boot_hold::StartupStep;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::features::af_cli::attach::{
-    AfAttachConfig, AfAttachSupervisor, AttachClock, RunAttachState,
+    AfAttachConfig, AfAttachSupervisor, AttachClock, AttachRetryCleared, RunAttachState,
 };
 use af_desk_server::features::af_cli::attach_plan::ATTACH_FIRST_INPUT;
 use af_desk_server::features::af_cli::cli::{
@@ -3756,7 +3756,7 @@ async fn backoff_late_admitted_immediate_exit_counts_as_fast_exit_and_unadmitted
 }
 
 #[tokio::test]
-async fn backoff_reset_run_limits_clears_stalled_and_reattaches() {
+async fn backoff_retry_card_clears_stalled_and_reattaches() {
     let gate_dir = temp_root("r1-reset-stalled");
     fs::create_dir_all(&gate_dir).expect("create reset-stalled gate dir");
     let worker_script = format!(
@@ -3822,7 +3822,10 @@ async fn backoff_reset_run_limits_clears_stalled_and_reattaches() {
     assert_eq!(before_reset.state, RunAttachState::Stalled);
     assert_eq!(before_reset.consecutive_stalled_turns, 5);
 
-    assert!(attach.reset_run_limits(&run));
+    assert_eq!(
+        attach.retry_card(CONTRACT_PROJECT, "card:resetstall"),
+        vec![AttachRetryCleared::Stalled]
+    );
     let after_reset = attach
         .attach_status()
         .runs
@@ -3862,7 +3865,7 @@ async fn backoff_reset_run_limits_clears_stalled_and_reattaches() {
 }
 
 #[tokio::test]
-async fn backoff_reset_run_limits_clears_backing_off_and_reattaches() {
+async fn backoff_retry_card_clears_backing_off_and_reattaches() {
     let gate_dir = temp_root("r1-reset-backoff");
     fs::create_dir_all(&gate_dir).expect("create reset-backoff gate dir");
     let worker_script = format!(
@@ -3929,7 +3932,10 @@ async fn backoff_reset_run_limits_clears_backing_off_and_reattaches() {
     assert_eq!(before_reset.consecutive_fast_exits, 3);
     assert_eq!(before_reset.backoff_until_ms, Some(9_302_000));
 
-    assert!(attach.reset_run_limits(&run));
+    assert_eq!(
+        attach.retry_card(CONTRACT_PROJECT, "card:resetbackoff"),
+        vec![AttachRetryCleared::Backoff]
+    );
     let after_reset = attach
         .attach_status()
         .runs
@@ -4674,6 +4680,52 @@ async fn contract_s11_ws_inbox_frame_on_attach_change() {
         attach.attach_status().active_runs.is_empty()
     })
     .await;
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s19_lagged_frame_receiver_sends_resync() {
+    use futures_util::StreamExt;
+    let (mut fx, _run, _card) = start_stall_fixture("s19", Some(false)).await;
+    let mut ws = connect_contract_ws(&fx).await;
+    let mut next_text = async || -> Value {
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+                .await
+                .expect("ws frame before timeout")
+                .expect("ws open")
+                .expect("ws message");
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+                return serde_json::from_str(text.as_str()).expect("frame json");
+            }
+        }
+    };
+    let hello = next_text().await;
+    assert_eq!(hello["type"], "hello", "{hello}");
+
+    let flood = 200u64;
+    for n in 0..flood {
+        fx.server()
+            .publish_frame(json!({ "type": "flood", "n": n }));
+    }
+
+    let mut resync = None;
+    let mut delivered = 0u64;
+    loop {
+        let frame = next_text().await;
+        if frame["type"] == "resync" {
+            resync.get_or_insert(frame);
+        } else if frame["type"] == "flood" {
+            delivered += 1;
+            if frame["n"] == flood - 1 {
+                break;
+            }
+        }
+    }
+    assert!(delivered < flood, "{delivered}");
+    let resync = resync.expect("resync frame after lag");
+    assert_eq!(resync["reason"], "too_far_behind", "{resync}");
+    assert!(resync["seq"].is_i64(), "{resync}");
     fx.shutdown_server().await;
 }
 

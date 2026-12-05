@@ -889,18 +889,6 @@ impl AfAttachSupervisor {
         !b_off && self.limits().max_stall_turns > 0
     }
 
-    pub fn reset_run_limits(&self, run_id: &str) -> bool {
-        let Ok(mut guard) = self.inner.lock() else {
-            return false;
-        };
-        let Some(rec) = guard.run_states.get_mut(run_id) else {
-            return false;
-        };
-        rec.clear_fast_exit_state();
-        rec.clear_stall_state();
-        true
-    }
-
     fn record_admitted(&self, run_id: &str, admitted_at_ms: u64) {
         if let Ok(mut guard) = self.inner.lock()
             && let Some(rec) = guard.run_states.get_mut(run_id)

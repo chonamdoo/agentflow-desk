@@ -855,6 +855,10 @@ impl RunningServer {
         self.state.batch4_state.set_ws_reconcile_interval(interval);
     }
 
+    pub fn publish_frame(&self, frame: serde_json::Value) {
+        self.state.batch4_state.publish_frame(frame);
+    }
+
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
         if let Some(manager) = &self.state.qa_browser {
             manager.set_test_binary(bin).await;
