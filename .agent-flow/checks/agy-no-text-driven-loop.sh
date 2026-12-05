@@ -272,7 +272,20 @@ function clear_flag_var(v) {
   delete non_mcp_flag_vars[v]
 }
 
-function classify_let_stmt(stmt,    vname) {
+function prune_flag_vars_above(depth,    v) {
+  for (v in mcp_flag_vars) {
+    if (mcp_flag_vars[v] > depth) {
+      delete mcp_flag_vars[v]
+    }
+  }
+  for (v in non_mcp_flag_vars) {
+    if (non_mcp_flag_vars[v] > depth) {
+      delete non_mcp_flag_vars[v]
+    }
+  }
+}
+
+function classify_let_stmt(stmt, def_depth,    vname) {
   if (!match(stmt, /(^|[^A-Za-z0-9_])let[[:space:]]+(mut[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*/)) {
     return
   }
@@ -281,15 +294,15 @@ function classify_let_stmt(stmt,    vname) {
   clear_flag_var(vname)
   if (index(stmt, "BotRouting::DeskMcpTools") > 0) {
     if (stmt ~ /==[[:space:]]*BotRouting::DeskMcpTools/ && stmt !~ /!=/ && stmt !~ /&&/ && stmt !~ /\|\|/ && stmt !~ /(^|[^A-Za-z0-9_])!/) {
-      mcp_flag_vars[vname] = 1
+      mcp_flag_vars[vname] = def_depth
     } else if (stmt ~ /!=[[:space:]]*BotRouting::DeskMcpTools/ && stmt !~ /==/ && stmt !~ /&&/ && stmt !~ /\|\|/) {
-      non_mcp_flag_vars[vname] = 1
+      non_mcp_flag_vars[vname] = def_depth
     }
   } else if (index(stmt, "BotRouting::ResponseTags") > 0) {
     if (stmt ~ /==[[:space:]]*BotRouting::ResponseTags/ && stmt !~ /!=/ && stmt !~ /&&/ && stmt !~ /\|\|/ && stmt !~ /(^|[^A-Za-z0-9_])!/) {
-      non_mcp_flag_vars[vname] = 1
+      non_mcp_flag_vars[vname] = def_depth
     } else if (stmt ~ /!=[[:space:]]*BotRouting::ResponseTags/ && stmt !~ /==/ && stmt !~ /&&/ && stmt !~ /\|\|/) {
-      mcp_flag_vars[vname] = 1
+      mcp_flag_vars[vname] = def_depth
     }
   }
 }
@@ -318,18 +331,47 @@ function is_in_non_mcp_guard(depth, same_line_kind,    d, k) {
   return 0
 }
 
-function detect_open_block_kind(clean, nocmt,    v, cond) {
-  if (index(clean, "SupportedProvider::Agy") > 0 && clean ~ /SupportedProvider::Agy[[:space:]]*=>[[:space:]]*\{/) {
-    return "agy_branch"
+function extract_arm_lhs(s,    idx) {
+  idx = index(s, "=>")
+  if (idx == 0) {
+    return ""
   }
-  if (index(nocmt, "\"agy\"") > 0 && nocmt ~ /"agy"[[:space:]]*=>[[:space:]]*\{/) {
-    return "agy_branch"
+  return trim_ws(substr(s, 1, idx - 1))
+}
+
+function arm_lhs_mentions_agy(lhs_clean, lhs_nocmt) {
+  if (index(lhs_clean, "SupportedProvider::Agy") > 0) {
+    return 1
   }
-  if (index(clean, "BotRouting::DeskMcpTools") > 0 && clean ~ /BotRouting::DeskMcpTools[[:space:]]*=>[[:space:]]*\{/) {
-    return "mcp_then"
+  if (index(lhs_clean, "BotRouting::DeskMcpTools") > 0) {
+    return 1
   }
-  if (index(clean, "BotRouting::ResponseTags") > 0 && clean ~ /BotRouting::ResponseTags[[:space:]]*=>[[:space:]]*\{/) {
-    return "non_mcp_guard"
+  if (index(lhs_nocmt, "\"agy\"") > 0 || index(lhs_nocmt, "\"antigravity\"") > 0) {
+    return 1
+  }
+  return 0
+}
+
+function arm_lhs_is_pure_response_tags(lhs_clean, lhs_nocmt) {
+  if (lhs_clean == "" || index(lhs_clean, "|") > 0) {
+    return 0
+  }
+  if (arm_lhs_mentions_agy(lhs_clean, lhs_nocmt)) {
+    return 0
+  }
+  return (lhs_clean ~ /^BotRouting::ResponseTags([[:space:]]+if[[:space:]]+[^|]+)?$/)
+}
+
+function detect_open_block_kind(clean, nocmt,    v, cond, lhs_c, lhs_n) {
+  if (index(clean, "=>") > 0 && clean ~ /=>[[:space:]]*\{/) {
+    lhs_c = extract_arm_lhs(clean)
+    lhs_n = extract_arm_lhs(nocmt)
+    if (arm_lhs_mentions_agy(lhs_c, lhs_n)) {
+      return "agy_branch"
+    }
+    if (arm_lhs_is_pure_response_tags(lhs_c, lhs_n)) {
+      return "non_mcp_guard"
+    }
   }
   if (index(clean, "if ") > 0 && match(clean, /(^|[^A-Za-z0-9_])if[[:space:]]+[^{]+\{/)) {
     cond = substr(clean, RSTART, RLENGTH)
@@ -352,14 +394,16 @@ function detect_open_block_kind(clean, nocmt,    v, cond) {
         return "mcp_then"
       }
     }
-    if (cond ~ /==[[:space:]]*BotRouting::ResponseTags/ && cond !~ /\|\|/) {
-      return "non_mcp_guard"
-    }
-    if (cond ~ /!=[[:space:]]*BotRouting::DeskMcpTools/ && cond !~ /\|\|/) {
-      return "non_mcp_guard"
-    }
-    if (cond ~ /==[[:space:]]*BotRouting::DeskMcpTools/ && cond !~ /&&/ && cond !~ /\|\|/) {
-      return "mcp_then"
+    if (cond !~ /(^|[^A-Za-z0-9_])![^=]/) {
+      if (cond ~ /==[[:space:]]*BotRouting::ResponseTags/ && cond !~ /\|\|/) {
+        return "non_mcp_guard"
+      }
+      if (cond ~ /!=[[:space:]]*BotRouting::DeskMcpTools/ && cond !~ /\|\|/) {
+        return "non_mcp_guard"
+      }
+      if (cond ~ /==[[:space:]]*BotRouting::DeskMcpTools/ && cond !~ /&&/ && cond !~ /\|\|/) {
+        return "mcp_then"
+      }
     }
     if (cond ~ /SupportedProvider::Agy/ || nocmt ~ /==[[:space:]]*"(agy|antigravity)"/) {
       return "agy_branch"
@@ -368,21 +412,22 @@ function detect_open_block_kind(clean, nocmt,    v, cond) {
   return ""
 }
 
-function line_inline_non_mcp_guard(clean) {
-  return (index(clean, "BotRouting::ResponseTags") > 0 && clean ~ /BotRouting::ResponseTags[[:space:]]*=>/)
+function line_inline_non_mcp_guard(clean, nocmt,    lhs_c, lhs_n) {
+  if (index(clean, "=>") == 0) {
+    return 0
+  }
+  lhs_c = extract_arm_lhs(clean)
+  lhs_n = extract_arm_lhs(nocmt)
+  return arm_lhs_is_pure_response_tags(lhs_c, lhs_n)
 }
 
-function line_inline_agy_branch(clean, nocmt) {
-  if (index(clean, "SupportedProvider::Agy") > 0 && clean ~ /SupportedProvider::Agy[[:space:]]*=>/) {
-    return 1
+function line_inline_agy_branch(clean, nocmt,    lhs_c, lhs_n) {
+  if (index(clean, "=>") == 0) {
+    return 0
   }
-  if (index(clean, "BotRouting::DeskMcpTools") > 0 && clean ~ /BotRouting::DeskMcpTools[[:space:]]*=>/) {
-    return 1
-  }
-  if (index(nocmt, "\"agy\"") > 0 && nocmt ~ /"agy"[[:space:]]*=>/) {
-    return 1
-  }
-  return 0
+  lhs_c = extract_arm_lhs(clean)
+  lhs_n = extract_arm_lhs(nocmt)
+  return arm_lhs_mentions_agy(lhs_c, lhs_n)
 }
 
 function references_symbol(clean, sym) {
@@ -533,7 +578,7 @@ BEGIN {
 
     record_use_aliases(clean, path, line_no)
 
-    if (brace_depth == 0 && clean ~ /(^|[^A-Za-z0-9_])fn[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/) {
+    if (clean ~ /(^|[^A-Za-z0-9_])fn[[:space:]]+[A-Za-z_][A-Za-z0-9_]*/) {
       split("", mcp_flag_vars)
       split("", non_mcp_flag_vars)
     }
@@ -547,7 +592,7 @@ BEGIN {
     }
 
     if (in_let_stmt && index(clean, ";") > 0 && (brace_depth + opens - closes) <= let_start_depth) {
-      classify_let_stmt(let_buf)
+      classify_let_stmt(let_buf, let_start_depth)
       in_let_stmt = 0
       let_buf = ""
     }
@@ -606,6 +651,10 @@ BEGIN {
       }
     }
 
+    if (closes > 0) {
+      prune_flag_vars_above(new_depth)
+    }
+
     is_use_line = (clean ~ /^[[:space:]]*(pub([[:space:]]*\([^)]*\))?[[:space:]]+)?use[[:space:]]+/) || in_use_stmt
     is_subagent_def = (path == "server-rs/crates/af-desk-server/src/bot_chat_runner.rs" && clean ~ /(^|[^A-Za-z0-9_])fn[[:space:]]+parse_subagent_plan[[:space:]]*\(/)
     is_room_def = (path == "server-rs/crates/af-desk-server/src/room_runner.rs" && clean ~ /(^|[^A-Za-z0-9_])fn[[:space:]]+parse_room_response[[:space:]]*\(/)
@@ -617,7 +666,7 @@ BEGIN {
           record_local_alias(clean, subagent_aliases)
           if (path != "server-rs/crates/af-desk-server/src/bot_chat_runner.rs") {
             emit_violation(path, line_no, "parse_subagent_plan may only be called in bot_chat_runner.rs behind a non-agy BotRouting guard (T3)")
-          } else if (line_inline_agy_branch(clean, nocmt) || (!line_inline_non_mcp_guard(clean) && !is_in_non_mcp_guard(new_depth, same_line_kind))) {
+          } else if (line_inline_agy_branch(clean, nocmt) || (!line_inline_non_mcp_guard(clean, nocmt) && !is_in_non_mcp_guard(new_depth, same_line_kind))) {
             emit_violation(path, line_no, "parse_subagent_plan call can reach an agy/DeskMcpTools branch (T3)")
           }
         }
@@ -629,7 +678,7 @@ BEGIN {
           record_local_alias(clean, room_aliases)
           if (path != "server-rs/crates/af-desk-server/src/room_runner.rs") {
             emit_violation(path, line_no, "parse_room_response may only be called in room_runner.rs behind a non-agy BotRouting guard (T3)")
-          } else if (line_inline_agy_branch(clean, nocmt) || (!line_inline_non_mcp_guard(clean) && !is_in_non_mcp_guard(new_depth, same_line_kind))) {
+          } else if (line_inline_agy_branch(clean, nocmt) || (!line_inline_non_mcp_guard(clean, nocmt) && !is_in_non_mcp_guard(new_depth, same_line_kind))) {
             emit_violation(path, line_no, "parse_room_response call can reach an agy/DeskMcpTools branch (T3)")
           }
         }

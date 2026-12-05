@@ -28,3 +28,11 @@ pub fn narrowed_mcp_guard(routing: BotRouting, extra: bool, raw_text: &str) -> S
         parse_room_response(raw_text)
     }
 }
+
+pub fn negated_mcp_else_guard(routing: BotRouting, raw_text: &str) -> String {
+    if !(routing == BotRouting::DeskMcpTools) {
+        raw_text.to_string()
+    } else {
+        parse_room_response(raw_text)
+    }
+}
