@@ -8,6 +8,11 @@ import {
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  extractAttachRetryTarget,
+  findCardAttachBlocked,
+  formatAttachBlockedReason,
+} from "@/components/af/af-attach";
 import { AfCardList } from "@/components/af/af-card-list";
 import { InboxActions } from "@/components/inbox/inbox-actions";
 import { INBOX_KIND_SPEC, InboxEntry } from "@/components/inbox/inbox-entry";
@@ -376,9 +381,19 @@ describe("A3f re-attach button and read-only af inbox guards", () => {
 
   it("renders no resolve or retry controls in InboxActions and RunFailedActions for af: items", async () => {
     const afRunFailed = makeAfInboxItem({
-      id: `af:${PROJECT_ID}:card-1:run_failed`,
+      id: `af:${PROJECT_ID}:card:1:run_failed`,
       kind: "run_failed",
       notify: "failure",
+    });
+    const afAttachStalled = makeAfInboxItem({
+      id: `af:${PROJECT_ID}:card:2:attach_stalled`,
+      kind: "attach_stalled",
+      notify: "needs_you",
+    });
+    const afMessage = makeAfInboxItem({
+      id: `af:${PROJECT_ID}:card:3:message`,
+      kind: "message",
+      notify: "needs_you",
     });
     const base = createMockClient();
     const resolveInbox = vi.spyOn(base, "resolveInbox");
@@ -386,6 +401,8 @@ describe("A3f re-attach button and read-only af inbox guards", () => {
 
     renderWithClient(
       <div data-testid="af-actions-probe">
+        <InboxActions item={afAttachStalled} />
+        <InboxActions item={afMessage} />
         <InboxActions item={afRunFailed} />
         <RunFailedActions
           item={afRunFailed}
@@ -398,21 +415,87 @@ describe("A3f re-attach button and read-only af inbox guards", () => {
     );
 
     const probe = await screen.findByTestId("af-actions-probe");
+    expect(probe.textContent).toBe("");
     expect(probe.querySelectorAll("button").length).toBe(0);
     expect(resolveInbox).not.toHaveBeenCalled();
     expect(retryInbox).not.toHaveBeenCalled();
   });
+
+  it("requires resolution.af project and cardKey without falling back to id parsing", () => {
+    const missingPayload = makeAfInboxItem({
+      id: `af:${PROJECT_ID}:card:stalled:attach_stalled`,
+      kind: "attach_stalled",
+      resolution: null,
+    });
+    expect(extractAttachRetryTarget(missingPayload)).toBeNull();
+  });
 });
 
 describe("A3f board card attach blocked reason line", () => {
+  it("matches card key, raw origin, and stripped origin, and formats backed_off until", () => {
+    const attach: AfAttachState = {
+      running: true,
+      host_id: "host-1",
+      reason: null,
+      active_runs: [],
+      blocked: [
+        {
+          project: PROJECT_ID,
+          card: "card:raw-origin",
+          run: "run-1",
+          code: "backed_off",
+          until: "2026-12-06T01:10:00.000Z",
+          count: 3,
+          inbox_id: `af:${PROJECT_ID}:card:raw-origin:attach_failed`,
+        },
+        {
+          project: PROJECT_ID,
+          card: "stripped-only",
+          run: "run-2",
+          code: "stalled",
+          until: null,
+          count: 5,
+          inbox_id: `af:${PROJECT_ID}:stripped-only:attach_stalled`,
+        },
+      ],
+    };
+
+    const byKeyAndOrigin = findCardAttachBlocked(attach, PROJECT_ID, {
+      key: "card:raw-origin",
+      origin: "card:raw-origin",
+    });
+    expect(byKeyAndOrigin?.code).toBe("backed_off");
+
+    const byRawOrigin = findCardAttachBlocked(attach, PROJECT_ID, {
+      key: "raw-origin",
+      origin: "card:raw-origin",
+    });
+    expect(byRawOrigin?.card).toBe("card:raw-origin");
+
+    const byStrippedOrigin = findCardAttachBlocked(attach, PROJECT_ID, {
+      key: "card:stripped-only",
+      origin: "card:stripped-only",
+    });
+    expect(byStrippedOrigin?.card).toBe("stripped-only");
+
+    expect(byRawOrigin).toBeDefined();
+    const formatted = formatAttachBlockedReason(
+      byRawOrigin as NonNullable<typeof byRawOrigin>,
+      Date.parse("2026-12-06T01:05:00.000Z"),
+    );
+    expect(formatted).toContain("3회");
+    expect(formatted).toContain("in 5 min");
+    expect(formatted).not.toContain("2026-12-06T01:10:00.000Z");
+  });
+
   it("renders blocked reason lines when snapshot.af.attach is present and hides them when attach is absent", async () => {
     const projectState: AfProjectState = {
       id: PROJECT_ID,
       path: "/repos/proj-1",
       cards: [
-        { key: "card-stalled", origin: "card:card-stalled", run: "run-1", card_state: "IDLE" },
-        { key: "card-unknown", origin: "card:card-unknown", run: "run-2", card_state: "IDLE" },
-        { key: "card-clear", origin: "card:card-clear", run: "run-3", card_state: "WORKING" },
+        { key: "card:stalled", origin: "card:stalled", run: "run-1", card_state: "IDLE" },
+        { key: "card:unknown", origin: "card:unknown", run: "run-2", card_state: "IDLE" },
+        { key: "card:clear", origin: "card:clear", run: "run-3", card_state: "WORKING" },
       ],
       runs: [],
     };
@@ -427,16 +510,16 @@ describe("A3f board card attach blocked reason line", () => {
         blocked: [
           {
             project: PROJECT_ID,
-            card: "card-stalled",
+            card: "card:stalled",
             run: "run-1",
             code: "stalled",
             until: null,
             count: 5,
-            inbox_id: `af:${PROJECT_ID}:card-stalled:attach_stalled`,
+            inbox_id: `af:${PROJECT_ID}:card:stalled:attach_stalled`,
           },
           {
             project: PROJECT_ID,
-            card: "card-unknown",
+            card: "card:unknown",
             run: "run-2",
             code: "future_unknown_code",
             until: null,
@@ -454,17 +537,17 @@ describe("A3f board card attach blocked reason line", () => {
       { withRouter: true },
     );
 
-    const stalledCard = within(await screen.findByTestId("af-card-card-stalled"));
+    const stalledCard = within(await screen.findByTestId("af-card-card:stalled"));
     const stalledReason = stalledCard.getByTestId("af-card-attach-blocked");
     expect(stalledReason.getAttribute("data-attach-code")).toBe("stalled");
     expect(stalledReason.textContent).toContain("5턴");
 
-    const unknownCard = within(screen.getByTestId("af-card-card-unknown"));
+    const unknownCard = within(screen.getByTestId("af-card-card:unknown"));
     const unknownReason = unknownCard.getByTestId("af-card-attach-blocked");
     expect(unknownReason.getAttribute("data-attach-code")).toBe("future_unknown_code");
     expect(unknownReason.textContent).toContain("붙이지 못함");
 
-    const clearCard = within(screen.getByTestId("af-card-card-clear"));
+    const clearCard = within(screen.getByTestId("af-card-card:clear"));
     expect(clearCard.queryByTestId("af-card-attach-blocked")).toBeNull();
 
     firstRender.unmount();
@@ -476,7 +559,7 @@ describe("A3f board card attach blocked reason line", () => {
       { withRouter: true },
     );
 
-    await screen.findByTestId("af-card-card-stalled");
+    await screen.findByTestId("af-card-card:stalled");
     expect(screen.queryByTestId("af-card-attach-blocked")).toBeNull();
   });
 });

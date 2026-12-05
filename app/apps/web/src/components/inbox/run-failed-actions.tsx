@@ -1,4 +1,4 @@
-import { AF_INBOX_READ_ONLY_CODE, type InboxItem, inboxAttempts } from "@codeden/contracts";
+import { type InboxItem, inboxAttempts } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { ArrowRightLeft, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
@@ -55,25 +55,16 @@ export function RunFailedActions({
   const handOff = () =>
     session && useUiStore.getState().setHandoff({ sessionId: session.id, provider: null });
   const retry = useMutation({
-    mutationFn: () => {
-      if (isAfInboxItem(item)) {
-        return Promise.reject(
-          new ApiRequestError(409, AF_INBOX_READ_ONLY_CODE, "af inbox items are read-only"),
-        );
-      }
-      return client.retryInbox(item.id);
-    },
+    mutationFn: () => client.retryInbox(item.id),
     // Refused because the provider can't run (e.g. its usage limit, which the setup checks don't
     // know): the work can still continue elsewhere.
     onError: (e: Error) =>
-      e instanceof ApiRequestError && e.code === AF_INBOX_READ_ONLY_CODE
-        ? toast.error("읽기 전용 작업 항목입니다", { description: e.message })
-        : toast.error("Retry failed", {
-            description: e.message,
-            ...(e instanceof ApiRequestError && e.code === "provider_unavailable" && session
-              ? { action: { label: "Continue on another provider", onClick: handOff } }
-              : {}),
-          }),
+      toast.error("Retry failed", {
+        description: e.message,
+        ...(e instanceof ApiRequestError && e.code === "provider_unavailable" && session
+          ? { action: { label: "Continue on another provider", onClick: handOff } }
+          : {}),
+      }),
     onSuccess: () => toast.success("Retrying"),
   });
   if (isAfInboxItem(item) || isComputedPrOutageItem(item)) return null;

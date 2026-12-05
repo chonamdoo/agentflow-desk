@@ -8,6 +8,7 @@ import {
   type InboxItem,
 } from "@codeden/contracts";
 import { ApiRequestError } from "@/lib/api/http";
+import { until } from "@/lib/format";
 import { isAfInboxItem } from "@/lib/inbox";
 
 export function extractAttachRetryTarget(item: InboxItem): AfAttachRetryRequest | null {
@@ -22,29 +23,10 @@ export function extractAttachRetryTarget(item: InboxItem): AfAttachRetryRequest 
   const payloadCard =
     typeof afPayload?.cardKey === "string" && afPayload.cardKey.trim().length > 0
       ? afPayload.cardKey.trim()
-      : typeof afPayload?.card === "string" && afPayload.card.trim().length > 0
-        ? afPayload.card.trim()
-        : null;
+      : null;
 
   if (payloadProject && payloadCard) {
     return { project: payloadProject, card: payloadCard };
-  }
-
-  const suffix = `:${item.kind}`;
-  if (item.id.startsWith("af:") && item.id.endsWith(suffix)) {
-    const middle = item.id.slice("af:".length, -suffix.length);
-    const project = payloadProject ?? item.projectId;
-    if (project && middle.startsWith(`${project}:`)) {
-      const card = middle.slice(project.length + 1);
-      if (card.length > 0) return { project, card };
-    }
-    const sep = middle.indexOf(":");
-    if (sep > 0 && sep < middle.length - 1) {
-      return {
-        project: payloadProject ?? middle.slice(0, sep),
-        card: payloadCard ?? middle.slice(sep + 1),
-      };
-    }
   }
 
   return null;
@@ -99,17 +81,18 @@ export function findCardAttachBlocked(
   card: Pick<AfCard, "key" | "origin">,
 ): AfAttachBlocked | undefined {
   if (!attach) return undefined;
-  const originCard = card.origin?.startsWith("card:")
-    ? card.origin.slice("card:".length)
-    : undefined;
+  const rawOrigin = typeof card.origin === "string" ? card.origin : undefined;
+  const originCard = rawOrigin?.startsWith("card:") ? rawOrigin.slice("card:".length) : undefined;
   return attach.blocked.find(
     (entry) =>
       entry.project === projectId &&
-      (entry.card === card.key || (originCard !== undefined && entry.card === originCard)),
+      (entry.card === card.key ||
+        (rawOrigin !== undefined && entry.card === rawOrigin) ||
+        (originCard !== undefined && entry.card === originCard)),
   );
 }
 
-export function formatAttachBlockedReason(blocked: AfAttachBlocked): string {
+export function formatAttachBlockedReason(blocked: AfAttachBlocked, now?: number): string {
   switch (blocked.code) {
     case "no_scope":
       return "실행 범위가 없어 워커를 붙일 수 없습니다. 실행 범위를 초기화한 뒤 새로 시작해 주세요.";
@@ -122,7 +105,12 @@ export function formatAttachBlockedReason(blocked: AfAttachBlocked): string {
     case "backed_off": {
       const parts = ["빠른 종료가 반복되어 잠시 쉬는 중입니다"];
       if (blocked.count !== null) parts.push(`${blocked.count}회`);
-      if (blocked.until) parts.push(`재시도 예정: ${blocked.until}`);
+      if (blocked.until) {
+        const formattedUntil = Number.isFinite(Date.parse(blocked.until))
+          ? until(blocked.until, now)
+          : blocked.until;
+        parts.push(`재시도 예정: ${formattedUntil}`);
+      }
       return parts.join(" · ");
     }
     case "stalled":
