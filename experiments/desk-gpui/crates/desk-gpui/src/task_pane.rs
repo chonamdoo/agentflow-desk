@@ -259,19 +259,20 @@ pub fn sidebar_reveal_delta(viewport: Bounds<Pixels>, row: Bounds<Pixels>) -> Pi
 type SidebarRevealKey = (SidebarSelection, Option<String>, Option<String>);
 
 struct SidebarReveal {
-    pending: Rc<Cell<bool>>,
+    needed: bool,
     scroll: ScrollHandle,
+    painted_offset_y: Rc<Cell<Option<Pixels>>>,
     emitted: Cell<bool>,
 }
 
 impl SidebarReveal {
     fn wrap_if(&self, active: bool, row: impl IntoElement) -> AnyElement {
-        if !active {
+        if !(self.needed && active) {
             return row.into_any_element();
         }
         self.emitted.set(true);
-        let pending = Rc::clone(&self.pending);
         let scroll = self.scroll.clone();
+        let painted_offset_y = Rc::clone(&self.painted_offset_y);
         div()
             .w_full()
             .flex_shrink_0()
@@ -279,14 +280,12 @@ impl SidebarReveal {
                 let Some(row_bounds) = children.first().copied() else {
                     return;
                 };
-                if !pending.replace(false) {
-                    return;
-                }
                 let delta = sidebar_reveal_delta(scroll.bounds(), row_bounds);
                 if delta == Pixels::ZERO {
                     return;
                 }
                 let offset = scroll.offset();
+                painted_offset_y.set(Some(offset.y));
                 scroll.set_offset(point(offset.x, offset.y + delta));
                 window.request_animation_frame();
             })
@@ -606,8 +605,9 @@ pub struct TaskListPane {
     pub sidebar_scroll: ScrollHandle,
     sidebar_nav_height: Rc<Cell<Option<f32>>>,
     sidebar_body_measure: Rc<Cell<Option<SidebarBodyMeasure>>>,
-    sidebar_reveal_pending: Rc<Cell<bool>>,
+    sidebar_painted_offset_y: Rc<Cell<Option<Pixels>>>,
     sidebar_revealed_for: Option<SidebarRevealKey>,
+    sidebar_rendered_layout: Option<SidebarBodyLayout>,
     callbacks: SidebarCallbacks,
     on_select_health_studio: Option<NavClickHandler>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
@@ -647,8 +647,9 @@ impl TaskListPane {
             sidebar_scroll: ScrollHandle::new(),
             sidebar_nav_height: Rc::new(Cell::new(None)),
             sidebar_body_measure: Rc::new(Cell::new(None)),
-            sidebar_reveal_pending: Rc::new(Cell::new(false)),
+            sidebar_painted_offset_y: Rc::new(Cell::new(None)),
             sidebar_revealed_for: None,
+            sidebar_rendered_layout: None,
             callbacks,
             on_select_health_studio: None,
             layout_probe: None,
@@ -660,17 +661,42 @@ impl TaskListPane {
     }
 
     fn sidebar_reveal_key(&self) -> Option<SidebarRevealKey> {
+        match &self.active_selection {
+            SidebarSelection::Project(_) => Some((
+                self.active_selection.clone(),
+                self.active_session_id.clone(),
+                self.active_draft_project_id.clone(),
+            )),
+            SidebarSelection::Bot(_) | SidebarSelection::Room(_) => {
+                Some((self.active_selection.clone(), None, None))
+            }
+            _ => None,
+        }
+    }
+
+    fn sidebar_reveal_needed(&self) -> bool {
+        let Some((selection, session_id, draft_project_id)) = self.sidebar_revealed_for.as_ref()
+        else {
+            return self.sidebar_reveal_key_applies();
+        };
+        match &self.active_selection {
+            SidebarSelection::Project(_) => {
+                selection != &self.active_selection
+                    || session_id != &self.active_session_id
+                    || draft_project_id != &self.active_draft_project_id
+            }
+            SidebarSelection::Bot(_) | SidebarSelection::Room(_) => {
+                selection != &self.active_selection
+            }
+            _ => false,
+        }
+    }
+
+    fn sidebar_reveal_key_applies(&self) -> bool {
         matches!(
             self.active_selection,
             SidebarSelection::Project(_) | SidebarSelection::Bot(_) | SidebarSelection::Room(_)
         )
-        .then(|| {
-            (
-                self.active_selection.clone(),
-                self.active_session_id.clone(),
-                self.active_draft_project_id.clone(),
-            )
-        })
     }
 
     fn handle_project_delete_click(&mut self, project_id: &str, cx: &mut Context<Self>) {
@@ -1690,14 +1716,21 @@ impl Render for TaskListPane {
         let on_add_project = self.callbacks.on_add_project.clone();
         let on_add_bot = self.callbacks.on_add_bot.clone();
 
-        let reveal_key = self.sidebar_reveal_key();
-        if reveal_key != self.sidebar_revealed_for {
-            self.sidebar_reveal_pending.set(reveal_key.is_some());
-            self.sidebar_revealed_for = reveal_key;
+        if self
+            .sidebar_rendered_layout
+            .is_some_and(|rendered| rendered != body_layout)
+        {
+            self.sidebar_scroll.set_offset(Point::default());
+            self.sidebar_revealed_for = None;
+        }
+        self.sidebar_rendered_layout = Some(body_layout);
+        if !self.sidebar_reveal_key_applies() {
+            self.sidebar_revealed_for = None;
         }
         let reveal = SidebarReveal {
-            pending: Rc::clone(&self.sidebar_reveal_pending),
+            needed: self.sidebar_reveal_needed(),
             scroll: self.sidebar_scroll.clone(),
+            painted_offset_y: Rc::clone(&self.sidebar_painted_offset_y),
             emitted: Cell::new(false),
         };
 
@@ -1910,8 +1943,17 @@ impl Render for TaskListPane {
                         this.handle_project_delete_click(&pid_for_delete, cx);
                     }),
                 );
-                flat_nav = flat_nav
-                    .child(reveal.wrap_if(is_active && !has_visible_active_child, project_row));
+                let project_row =
+                    reveal.wrap_if(is_active && !has_visible_active_child, project_row);
+                flat_nav = if ix == 0 {
+                    flat_nav.child(probe_single_child(
+                        self.layout_probe.clone(),
+                        "sidebar-project-0",
+                        project_row,
+                    ))
+                } else {
+                    flat_nav.child(project_row)
+                };
 
                 if !is_collapsed && !project.tasks.is_empty() {
                     let mut child_stack = div()
@@ -2234,10 +2276,14 @@ impl Render for TaskListPane {
             }
         }
 
-        if !reveal.emitted.get() {
-            self.sidebar_reveal_pending.set(false);
+        if reveal.emitted.get() {
+            self.sidebar_revealed_for = self.sidebar_reveal_key();
         }
 
+        let region_probe = SidebarScrollRegionProbe {
+            painted_offset_y: Rc::clone(&self.sidebar_painted_offset_y),
+            layout_probe: self.layout_probe.clone(),
+        };
         let body = match body_layout {
             SidebarBodyLayout::SplitScroll => div()
                 .flex()
@@ -2245,6 +2291,7 @@ impl Render for TaskListPane {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .overflow_hidden()
                 .child(nav_slot)
                 .child(
                     render_sidebar_scroll_region(
@@ -2252,7 +2299,7 @@ impl Render for TaskListPane {
                         &self.sidebar_scroll,
                         flat_nav,
                         palette,
-                        self.layout_probe.clone(),
+                        region_probe,
                     )
                     .min_h(px(sidebar_scroll::LIST_MIN_HEIGHT_PX)),
                 ),
@@ -2266,7 +2313,7 @@ impl Render for TaskListPane {
                     .child(nav_slot)
                     .child(flat_nav),
                 palette,
-                self.layout_probe.clone(),
+                region_probe,
             ),
         };
 
@@ -2274,13 +2321,22 @@ impl Render for TaskListPane {
     }
 }
 
+struct SidebarScrollRegionProbe {
+    painted_offset_y: Rc<Cell<Option<Pixels>>>,
+    layout_probe: Option<crate::bots_pane::LayoutProbe>,
+}
+
 fn render_sidebar_scroll_region(
     id: &'static str,
     scroll: &ScrollHandle,
     content: impl IntoElement,
     palette: &'static ThemePalette,
-    probe: Option<crate::bots_pane::LayoutProbe>,
+    region_probe: SidebarScrollRegionProbe,
 ) -> gpui::Div {
+    let SidebarScrollRegionProbe {
+        painted_offset_y,
+        layout_probe: probe,
+    } = region_probe;
     let thumb_scroll = scroll.clone();
     let thumb_probe = probe.clone();
     let thumb_color = rgb(palette.fg4);
@@ -2293,11 +2349,12 @@ fn render_sidebar_scroll_region(
         .min_w_0()
         .w_full()
         .when_some(probe, |el, probe| {
-            el.on_children_prepainted(move |children, _, _| {
+            el.on_children_prepainted(move |children, window, _| {
                 if let Some(bounds) = children.first().copied()
                     && let Ok(mut map) = probe.lock()
                 {
                     map.insert("sidebar-scroll-region", bounds);
+                    map.insert("sidebar-scroll-region-clip", window.content_mask().bounds);
                 }
             })
         })
@@ -2311,7 +2368,9 @@ fn render_sidebar_scroll_region(
                         track,
                         thumb_scroll.bounds().size.height,
                         thumb_scroll.max_offset().height,
-                        thumb_scroll.offset().y,
+                        painted_offset_y
+                            .take()
+                            .unwrap_or_else(|| thumb_scroll.offset().y),
                     );
                     if let Some(probe) = thumb_probe.as_ref()
                         && let Ok(mut map) = probe.lock()
