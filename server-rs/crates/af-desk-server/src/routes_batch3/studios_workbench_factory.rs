@@ -14,7 +14,7 @@ use tokio::process::Command;
 
 use crate::artifact_security::{safe_inline_content_type, with_sandboxed_artifact_headers};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
-use crate::routes_batch3::{Batch3Context, check_opt_ssrf_url};
+use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 
 pub async fn handle(
@@ -25,32 +25,8 @@ pub async fn handle(
     if path == "/studios" || path.starts_with("/studios/") {
         return handle_studios(method, path, ctx);
     }
-    if path == "/browser/dev-servers" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "devServers": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    if path.starts_with("/browser/")
-        || (path.starts_with("/sessions/") && path.contains("/browser/"))
-    {
-        return handle_browser(method, path, ctx);
-    }
-    if path.starts_with("/voice") || path.starts_with("/speech") {
-        return handle_voice(method, path, ctx);
-    }
     if path.starts_with("/sessions/") && is_workbench_subpath(path) {
         return handle_workbench(method, path, ctx).await;
-    }
-    if path == "/utility/speech-summary" && *method == Method::POST {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true, "summary": "" }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
     }
     if path.starts_with("/harness-progress") || path.starts_with("/qa-evidence") {
         return handle_harness_qa_evidence(method, path, ctx).await;
@@ -68,10 +44,7 @@ fn is_workbench_subpath(path: &str) -> bool {
     let Some((_, sub)) = rest.split_once('/') else {
         return false;
     };
-    matches!(
-        sub,
-        "checkpoints" | "diff" | "restore" | "git/status" | "git/commit" | "git/push"
-    )
+    matches!(sub, "diff" | "git/status" | "git/commit" | "git/push")
 }
 
 fn is_safe_route_id(id: &str) -> bool {
@@ -423,14 +396,6 @@ fn handle_studios(
             ctx.skip_csp,
         ));
     }
-    if *method == Method::POST && matches!(sub, "/backup/verify" | "/bot/command") {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
 
     if let Some(rest) = sub.strip_prefix('/') {
         let mut parts = rest.splitn(2, '/');
@@ -763,85 +728,6 @@ fn handle_studio_subroute(
     None
 }
 
-fn handle_browser(
-    method: &Method,
-    path: &str,
-    ctx: &Batch3Context<'_>,
-) -> Option<Response<Full<Bytes>>> {
-    if *method == Method::POST
-        && (path.ends_with("/browser/navigate") || path.ends_with("/browser/open"))
-    {
-        let body = match ctx.parse_json_or_empty() {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        if let Err(msg) = check_opt_ssrf_url(&body, &["url", "targetUrl"]) {
-            return Some(ctx.err(StatusCode::FORBIDDEN, "ssrf_blocked", &msg));
-        }
-        let session_key = path.to_string();
-        if let Ok(mut m) = ctx.state.browser_sessions.lock() {
-            m.insert(session_key, body.clone());
-        }
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true, "state": body }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    if *method == Method::GET && path.ends_with("/browser/tabs") {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "tabs": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    if *method == Method::POST && path.ends_with("/browser/approvals") {
-        let mut body = match ctx.parse_json_or_empty() {
-            Ok(v) => v,
-            Err(r) => return Some(*r),
-        };
-        let aid = new_uuid();
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("approvalId".to_string(), Value::String(aid.clone()));
-            obj.insert("status".to_string(), Value::String("pending".to_string()));
-        }
-        if let Ok(mut m) = ctx.state.browser_approvals.lock() {
-            m.insert(aid, body.clone());
-        }
-        return Some(json_response_opts(
-            StatusCode::CREATED,
-            &body,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    None
-}
-
-fn handle_voice(
-    method: &Method,
-    path: &str,
-    ctx: &Batch3Context<'_>,
-) -> Option<Response<Full<Bytes>>> {
-    if *method == Method::GET && (path == "/voice/voices" || path == "/voice/local") {
-        let models: Vec<Value> = ctx
-            .state
-            .voice_models
-            .lock()
-            .map(|m| m.values().cloned().collect())
-            .unwrap_or_default();
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "voices": [], "models": models }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    None
-}
-
 async fn run_git(workdir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
     let mut cmd = Command::new("git");
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
@@ -989,7 +875,9 @@ fn synthesize_added_file_patch(path: &str, content: &str) -> (String, usize) {
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() {
         return (
-            format!("diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"),
+            format!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n"
+            ),
             0,
         );
     }
@@ -1059,7 +947,11 @@ async fn append_untracked_files_to_diff(
     diff_text: &mut String,
     files: &mut Vec<Value>,
 ) {
-    let Ok(out) = run_git(workdir, &["ls-files", "--others", "--exclude-standard", "-z"]).await
+    let Ok(out) = run_git(
+        workdir,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    .await
     else {
         return;
     };
@@ -1068,7 +960,11 @@ async fn append_untracked_files_to_diff(
     }
     let existing_paths: std::collections::HashSet<String> = files
         .iter()
-        .filter_map(|f| f.get("path").and_then(Value::as_str).map(ToString::to_string))
+        .filter_map(|f| {
+            f.get("path")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
         .collect();
     let workdir_owned = workdir.to_path_buf();
     let stdout = out.stdout;
@@ -1166,7 +1062,11 @@ async fn historical_diff(
 ) -> Response<Full<Bytes>> {
     let turn_id = if body["kind"] == "turn" {
         let Some(id) = body["turnId"].as_str().filter(|id| !id.is_empty()) else {
-            return ctx.err(StatusCode::BAD_REQUEST, "invalid_request", "조회할 응답을 지정해 주세요.");
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "조회할 응답을 지정해 주세요.",
+            );
         };
         Some(id)
     } else {
@@ -1174,13 +1074,23 @@ async fn historical_diff(
     };
     let sid = session_id.to_owned();
     let tid = turn_id.map(str::to_owned);
-    let evidence = match run_db(ctx.db, move |db| db.historical_file_evidence(&sid, tid.as_deref())).await {
+    let evidence = match run_db(ctx.db, move |db| {
+        db.historical_file_evidence(&sid, tid.as_deref())
+    })
+    .await
+    {
         Ok(Some(evidence)) => evidence,
         Ok(None) => {
             let (code, message) = if turn_id.is_some() {
-                ("turn_file_evidence_unavailable", "이 응답에는 저장된 파일 기록이 없습니다.")
+                (
+                    "turn_file_evidence_unavailable",
+                    "이 응답에는 저장된 파일 기록이 없습니다.",
+                )
             } else {
-                ("session_file_evidence_unavailable", "이 대화에는 저장된 파일 기록이 없습니다.")
+                (
+                    "session_file_evidence_unavailable",
+                    "이 대화에는 저장된 파일 기록이 없습니다.",
+                )
             };
             return ctx.err(StatusCode::CONFLICT, code, message);
         }
@@ -1221,33 +1131,13 @@ async fn handle_workbench(
         Ok(s) => s,
         Err(err) => return Some(db_error_response(err, &b1)),
     };
-    let workdir = match crate::session_runner::resolve_effective_session_cwd(
-        ctx.db,
-        ctx.data_dir,
-        &session,
-    )
-    .await
-    {
-        Ok(dir) => PathBuf::from(dir),
-        Err((code, msg)) => return Some(ctx.err(StatusCode::NOT_FOUND, code, &msg)),
-    };
-
-    if sub == "checkpoints" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "checkpoints": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-    if sub == "restore" && *method == Method::POST {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
+    let workdir =
+        match crate::session_runner::resolve_effective_session_cwd(ctx.db, ctx.data_dir, &session)
+            .await
+        {
+            Ok(dir) => PathBuf::from(dir),
+            Err((code, msg)) => return Some(ctx.err(StatusCode::NOT_FOUND, code, &msg)),
+        };
 
     if !workdir.is_dir() {
         return Some(ctx.err(
@@ -1599,7 +1489,10 @@ fn resolve_strict_qa_artifact_path(
         }
     }
     if normal_count == 0 {
-        return Err(("invalid_path", "Artifact path must not be empty".to_string()));
+        return Err((
+            "invalid_path",
+            "Artifact path must not be empty".to_string(),
+        ));
     }
     let final_meta = fs::symlink_metadata(&current).map_err(|_| {
         (
@@ -2095,8 +1988,7 @@ mod qa_evidence_security_tests {
             let outside_dir = base.join("outside-dir");
             fs::create_dir_all(&outside_dir).expect("mkdir outside");
             fs::write(outside_dir.join("leak.png"), payload).expect("write leak");
-            std::os::unix::fs::symlink(&outside_dir, root.join("linked-dir"))
-                .expect("symlink dir");
+            std::os::unix::fs::symlink(&outside_dir, root.join("linked-dir")).expect("symlink dir");
             let mut dir_sym = json!({
                 "artifacts": [{
                     "relativePath": "linked-dir/leak.png",
@@ -2133,5 +2025,85 @@ mod qa_evidence_security_tests {
 
         let _ = fs::remove_dir_all(&base);
     }
-}
 
+    #[tokio::test]
+    async fn gated_stub_routes_have_no_dead_arms_in_dispatcher() {
+        use std::sync::Arc;
+
+        use af_desk_db::DeskDb;
+        use http::Method;
+
+        use crate::auth::IngressMode;
+        use crate::config::HostMode;
+        use crate::event_hub::Batch4State;
+        use crate::model_discovery::ModelDiscoveryCache;
+        use crate::routes_batch2::Batch2State;
+        use crate::routes_batch3::{Batch3Context, Batch3State};
+        use crate::routes_wave0::HostRuntimeState;
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let base = std::env::temp_dir().join(format!("af-f4-studios-{}", new_uuid()));
+        fs::create_dir_all(&base).expect("mkdir base");
+        let (session, _) = db
+            .create_session(&json!({ "provider": "claude", "cwd": base }))
+            .expect("create session");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let payload = b"{}";
+
+        let ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &base,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "desktop_owner:local-human",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            body: payload,
+        };
+
+        let sid = session.id.as_str();
+        let cases = [
+            (Method::GET, "/browser/dev-servers".to_string()),
+            (Method::POST, "/browser/open".to_string()),
+            (Method::POST, "/browser/navigate".to_string()),
+            (Method::GET, "/browser/tabs".to_string()),
+            (Method::POST, "/browser/approvals".to_string()),
+            (Method::POST, format!("/sessions/{sid}/browser/open")),
+            (Method::POST, format!("/sessions/{sid}/browser/navigate")),
+            (Method::GET, format!("/sessions/{sid}/browser/tabs")),
+            (Method::POST, format!("/sessions/{sid}/browser/approvals")),
+            (Method::GET, "/voice/voices".to_string()),
+            (Method::GET, "/voice/local".to_string()),
+            (Method::POST, "/utility/speech-summary".to_string()),
+            (Method::POST, "/studios/backup/verify".to_string()),
+            (Method::POST, "/studios/bot/command".to_string()),
+            (Method::GET, format!("/sessions/{sid}/checkpoints")),
+            (Method::POST, format!("/sessions/{sid}/restore")),
+        ];
+
+        for (method, path) in &cases {
+            let resp = super::handle(method, path, &ctx).await;
+            assert!(
+                resp.is_none(),
+                "dead stub arm still matched {method} {path}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
