@@ -35,9 +35,10 @@ const GPUI_PATH_SEGMENT: &str = "gpui";
 const LOCAL_PATH_SEGMENTS: [&str; 2] = ["Self", "self"];
 const UNNAMED_CONST: &str = "_";
 const TYPE_POSITION_KEYWORDS: [&str; 5] = ["impl", "for", "struct", "enum", "trait"];
-const ARRAY_EXPRESSION_KEYWORDS: [&str; 10] = [
-    "return", "break", "in", "if", "else", "match", "while", "yield", "mut", "move",
+const ARRAY_EXPRESSION_KEYWORDS: [&str; 12] = [
+    "return", "break", "in", "if", "else", "match", "while", "yield", "mut", "move", "let", "for",
 ];
+const SMALL_INTEGER_MAX: u32 = 255;
 
 const BOX_PREFIXES: [&str; 29] = [
     "p", "pt", "pb", "px", "py", "pl", "pr", "m", "mt", "mb", "mx", "my", "ml", "mr", "inset",
@@ -81,8 +82,35 @@ struct Finding {
 
 struct ConstDef {
     keyword: usize,
-    literals: Vec<usize>,
+    literals: Vec<InitLiteral>,
+}
+
+#[derive(Clone, Copy)]
+struct InitLiteral {
+    offset: usize,
     nonzero: bool,
+    operand: bool,
+    small_integer: bool,
+}
+
+impl InitLiteral {
+    fn counts(&self, is_color: bool) -> bool {
+        if is_color {
+            !(self.operand && self.small_integer)
+        } else {
+            self.nonzero && !self.operand
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Terminator {
+    Assign,
+    Colon,
+    Arrow,
+    Guard,
+    Bar,
+    In,
 }
 
 #[derive(Clone, Copy)]
@@ -227,16 +255,18 @@ impl Scan<'_> {
         findings: &mut Vec<Finding>,
     ) {
         let bytes = code.as_bytes();
+        let literal = &code[start..end];
+        let context = context(stack);
+        let is_color = matches!(context, Context::Color { .. });
         if self.is_exempt(start)
             || is_tuple_field(bytes, start)
             || is_array_length(bytes, start, stack)
-            || is_non_value_operand(bytes, start, end)
+            || (is_non_value_operand(bytes, start, end) && (!is_color || is_small_integer(literal)))
         {
             return;
         }
-        let literal = &code[start..end];
         let line = self.line(start);
-        match context(stack) {
+        match context {
             Context::Design { call, method, open } => {
                 let is_frame_index = method
                     && call == FRAME_INDEX_METHOD
@@ -313,7 +343,7 @@ impl Scan<'_> {
         let Some(defs) = consts.get(name) else {
             return;
         };
-        if !is_local_reference(code, start) || is_non_value_operand(bytes, start, end) {
+        if !is_local_reference(code, start) {
             return;
         }
         let (call, open, is_color) = match context(stack) {
@@ -321,21 +351,38 @@ impl Scan<'_> {
             Context::Color { call, open } => (call, open, true),
             _ => return,
         };
-        let defs: Vec<&ConstDef> = defs.iter().filter(|def| is_color || def.nonzero).collect();
-        if defs.is_empty() {
+        let counted: Vec<(usize, Vec<InitLiteral>)> = defs
+            .iter()
+            .map(|def| {
+                let literals = def
+                    .literals
+                    .iter()
+                    .copied()
+                    .filter(|literal| literal.counts(is_color))
+                    .collect::<Vec<_>>();
+                (def.keyword, literals)
+            })
+            .filter(|(_, literals)| !literals.is_empty())
+            .collect();
+        if counted.is_empty() {
+            return;
+        }
+        let small_only = counted
+            .iter()
+            .all(|(_, literals)| literals.iter().all(|literal| literal.small_integer));
+        if is_non_value_operand(bytes, start, end) && (!is_color || small_only) {
             return;
         }
         let line = self.line(start);
         let mut trigger_lines = vec![line, self.line(open)];
-        trigger_lines.extend(
-            defs.iter()
-                .flat_map(|def| std::iter::once(def.keyword).chain(def.literals.iter().copied()))
-                .map(|offset| self.line(offset)),
-        );
+        for (keyword, literals) in &counted {
+            trigger_lines.push(self.line(*keyword));
+            trigger_lines.extend(literals.iter().map(|literal| self.line(literal.offset)));
+        }
         findings.push(Finding {
             line,
             trigger_lines,
-            color_call: None,
+            color_call: is_color.then_some(open),
             message: format!(
                 "P2 local constant `{name}` holds a numeric literal and is used inside `{call}(...)`; move the value to theme.rs or design_tokens.rs"
             ),
@@ -359,14 +406,10 @@ impl Scan<'_> {
                 && let Some((name, init)) = const_name_and_initializer(code, end)
                 && name != UNNAMED_CONST
             {
-                let literals = initializer_literals(code, init);
-                if !literals.is_empty() {
-                    consts.entry(name).or_default().push(ConstDef {
-                        keyword: i,
-                        nonzero: literals.iter().any(|&(_, nonzero)| nonzero),
-                        literals: literals.into_iter().map(|(offset, _)| offset).collect(),
-                    });
-                }
+                consts.entry(name).or_default().push(ConstDef {
+                    keyword: i,
+                    literals: initializer_literals(code, init),
+                });
             }
             i = end;
         }
@@ -475,39 +518,142 @@ fn is_struct_pattern(code: &str, name: usize, brace: usize) -> bool {
     let Some(close) = matching_brace(bytes, brace) else {
         return false;
     };
-    let mut enclosing = enclosing_opener(bytes, name);
+    let mut unit_start = path_start(code, name);
     let mut pos = skip_whitespace(bytes, close + 1);
     loop {
-        let next = &bytes[pos..];
-        if next.starts_with(b"=>")
-            || (next.starts_with(b"=") && !next.starts_with(b"=="))
-            || next.starts_with(b":")
-            || next.starts_with(b"|")
-            || (next.starts_with(b"if") && next.get(2).is_none_or(|&b| !is_ident_byte(b)))
-        {
-            return true;
+        if let Some(terminator) = pattern_terminator(&bytes[pos..]) {
+            return is_pattern_start(code, unit_start, terminator);
         }
-        let Some(open) = enclosing else {
+        let Some(open) = enclosing_opener(code, unit_start) else {
             return false;
         };
-        let closer = match bytes[open] {
-            b'(' => b')',
-            b'[' => b']',
-            _ => b'}',
+        let next = bytes.get(pos).copied();
+        if bytes[open] == b'|' {
+            return next == Some(b',');
+        }
+        let Some((group_start, closer)) = pattern_group(code, open) else {
+            return false;
         };
-        if !matches!(next.first(), Some(b')' | b']' | b',')) {
+        if next != Some(b',') && next != Some(closer) {
             return false;
         }
         let Some(group_close) = find_at_depth_zero(bytes, open + 1, closer, b"") else {
             return false;
         };
-        enclosing = enclosing_opener(bytes, open);
+        unit_start = group_start;
         pos = skip_whitespace(bytes, group_close + 1);
     }
 }
 
-fn enclosing_opener(bytes: &[u8], before: usize) -> Option<usize> {
+fn pattern_terminator(next: &[u8]) -> Option<Terminator> {
+    if next.starts_with(b"=>") {
+        Some(Terminator::Arrow)
+    } else if next.starts_with(b"=") && !next.starts_with(b"==") {
+        Some(Terminator::Assign)
+    } else if next.starts_with(b":") {
+        Some(Terminator::Colon)
+    } else if next.starts_with(b"|") && !next.starts_with(b"||") {
+        Some(Terminator::Bar)
+    } else if next.starts_with(b"if") {
+        Some(Terminator::Guard)
+    } else if next.starts_with(b"in") {
+        Some(Terminator::In)
+    } else {
+        None
+    }
+}
+
+struct PatternPrefix {
+    prev: Option<u8>,
+    single_bar: bool,
+    after_let: bool,
+    after_for: bool,
+}
+
+fn pattern_prefix(code: &str, start: usize) -> PatternPrefix {
+    let mut head = start;
+    loop {
+        let before = code[..head].trim_end();
+        if let Some(rest) = before.strip_suffix('&') {
+            head = rest.len();
+        } else if let Some(rest) = before.strip_suffix('@') {
+            head = ident_start_before(code.as_bytes(), rest.trim_end().len());
+        } else if is_preceded_by_keyword(code, head, "mut") {
+            head = before.len() - "mut".len();
+        } else {
+            break;
+        }
+    }
+    let before = code[..head].trim_end();
+    let prev = before.bytes().last();
+    PatternPrefix {
+        prev,
+        single_bar: prev == Some(b'|') && !before.ends_with("||"),
+        after_let: is_preceded_by_keyword(code, head, "let"),
+        after_for: is_preceded_by_keyword(code, head, "for"),
+    }
+}
+
+fn is_pattern_start(code: &str, unit_start: usize, terminator: Terminator) -> bool {
+    let p = pattern_prefix(code, unit_start);
+    match terminator {
+        Terminator::Assign => p.after_let || matches!(p.prev, Some(b';' | b'{' | b'}')),
+        Terminator::Colon => matches!(p.prev, Some(b'(' | b',')) || p.single_bar || p.after_let,
+        Terminator::Arrow | Terminator::Guard | Terminator::Bar => {
+            matches!(p.prev, Some(b'{' | b',' | b'}')) || p.single_bar
+        }
+        Terminator::In => p.after_for,
+    }
+}
+
+fn pattern_group(code: &str, open: usize) -> Option<(usize, u8)> {
+    let bytes = code.as_bytes();
+    match bytes[open] {
+        b'(' => {
+            let end = code[..open].trim_end().len();
+            if end == 0 || !is_ident_byte(bytes[end - 1]) {
+                return Some((open, b')'));
+            }
+            let start = ident_start_before(bytes, end);
+            if ARRAY_EXPRESSION_KEYWORDS.contains(&&code[start..end]) {
+                Some((open, b')'))
+            } else if bytes[start].is_ascii_uppercase() {
+                Some((path_start(code, start), b')'))
+            } else {
+                None
+            }
+        }
+        b'[' => matches!(classify_bracket(code, open), Frame::Array).then_some((open, b']')),
+        _ => struct_pattern_start(code, open).map(|start| (start, b'}')),
+    }
+}
+
+fn struct_pattern_start(code: &str, open: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    let end = code[..open].trim_end().len();
+    let start = ident_start_before(bytes, end);
+    if start == end || !bytes[start].is_ascii_uppercase() {
+        return None;
+    }
+    let head = path_start(code, start);
+    let p = pattern_prefix(code, head);
+    let opens_pattern =
+        matches!(p.prev, Some(b'(' | b',' | b'{' | b'}')) || p.single_bar || p.after_let;
+    opens_pattern.then_some(head)
+}
+
+fn path_start(code: &str, start: usize) -> usize {
+    let mut head = start;
+    while code[..head].ends_with("::") {
+        head = ident_start_before(code.as_bytes(), head - 2);
+    }
+    head
+}
+
+fn enclosing_opener(code: &str, before: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
     let mut depth = 0usize;
+    let mut seen_bar = false;
     for pos in (0..before).rev() {
         match bytes[pos] {
             b')' | b']' | b'}' => depth += 1,
@@ -517,10 +663,23 @@ fn enclosing_opener(bytes: &[u8], before: usize) -> Option<usize> {
                 }
                 depth -= 1;
             }
+            b'|' if depth == 0 && !seen_bar => {
+                if is_closure_opener(code, pos) {
+                    return Some(pos);
+                }
+                seen_bar = true;
+            }
             _ => {}
         }
     }
     None
+}
+
+fn is_closure_opener(code: &str, bar: usize) -> bool {
+    let bytes = code.as_bytes();
+    prev_non_whitespace(bytes, bar)
+        .is_none_or(|p| matches!(bytes[p], b'(' | b',' | b'=' | b'{' | b';'))
+        || is_preceded_by_keyword(code, bar, "move")
 }
 
 fn is_array_length(bytes: &[u8], start: usize, stack: &[Frame]) -> bool {
@@ -669,15 +828,32 @@ fn find_at_depth_zero(bytes: &[u8], from: usize, target: u8, stops: &[u8]) -> Op
     None
 }
 
-fn initializer_literals(code: &str, init: Range<usize>) -> Vec<(usize, bool)> {
+fn initializer_literals(code: &str, init: Range<usize>) -> Vec<InitLiteral> {
     let bytes = code.as_bytes();
     let mut literals = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
     let mut i = init.start;
     while i < init.end {
+        match bytes[i] {
+            b'(' => stack.push(Frame::Other),
+            b'[' => stack.push(classify_bracket(code, i)),
+            b'{' => stack.push(Frame::Block),
+            b')' | b']' | b'}' => {
+                stack.pop();
+            }
+            _ => {}
+        }
         if bytes[i].is_ascii_digit() && is_word_start(bytes, i) {
             let end = numeric_literal_end(bytes, i);
-            if !is_tuple_field(bytes, i) {
-                literals.push((i, !is_zero_literal(&code[i..end])));
+            let is_index = matches!(context(&stack), Context::Allowed);
+            if !is_tuple_field(bytes, i) && !is_array_length(bytes, i, &stack) && !is_index {
+                let literal = &code[i..end];
+                literals.push(InitLiteral {
+                    offset: i,
+                    nonzero: !is_zero_literal(literal),
+                    operand: is_non_value_operand(bytes, i, end),
+                    small_integer: is_small_integer(literal),
+                });
             }
             i = end;
             continue;
@@ -816,6 +992,19 @@ fn is_tuple_field(bytes: &[u8], start: usize) -> bool {
     start >= 2
         && bytes[start - 1] == b'.'
         && (is_ident_byte(bytes[start - 2]) || matches!(bytes[start - 2], b')' | b']'))
+}
+
+fn is_small_integer(literal: &str) -> bool {
+    let compact: String = literal.chars().filter(|c| *c != '_').collect();
+    let digits = NUMERIC_SUFFIXES
+        .iter()
+        .filter(|suffix| !suffix.starts_with('f'))
+        .find_map(|suffix| compact.strip_suffix(suffix))
+        .unwrap_or(&compact);
+    digits.bytes().all(|b| b.is_ascii_digit())
+        && digits
+            .parse::<u32>()
+            .is_ok_and(|value| value <= SMALL_INTEGER_MAX)
 }
 
 fn is_zero_literal(literal: &str) -> bool {
