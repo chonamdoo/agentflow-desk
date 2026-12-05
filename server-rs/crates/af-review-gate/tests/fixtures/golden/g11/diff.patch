@@ -1,0 +1,6 @@
+diff --git a/src/layout.rs b/src/layout.rs
+new file mode 100644
+--- /dev/null
++++ b/src/layout.rs
+@@ -0,0 +1,1 @@
++pub const HEADER_PADDING: u32 = 12;

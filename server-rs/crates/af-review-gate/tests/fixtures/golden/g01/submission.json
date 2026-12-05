@@ -1,0 +1,81 @@
+{
+  "reviewer": {
+    "provider": "local",
+    "model": "deterministic-fixture",
+    "session": "s-golden"
+  },
+  "head_sha": "head-g1",
+  "round": 1,
+  "verdict": "request_changes",
+  "coverage": [
+    {
+      "path": "src/g01_000.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/g01_001.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    },
+    {
+      "path": "src/g01_002.rs",
+      "state": {
+        "status": "reviewed"
+      }
+    }
+  ],
+  "findings": [
+    {
+      "severity": "blocking",
+      "kind": "defect",
+      "lens": "bug",
+      "path": "src/g01_000.rs",
+      "line": 1,
+      "side": "new",
+      "snippet": null,
+      "class": "defect",
+      "message": "bug 1"
+    },
+    {
+      "severity": "blocking",
+      "kind": "defect",
+      "lens": "bug",
+      "path": "src/g01_000.rs",
+      "line": 2,
+      "side": "new",
+      "snippet": null,
+      "class": "defect",
+      "message": "bug 2"
+    },
+    {
+      "severity": "blocking",
+      "kind": "defect",
+      "lens": "bug",
+      "path": "src/g01_001.rs",
+      "line": 1,
+      "side": "new",
+      "snippet": null,
+      "class": "defect",
+      "message": "bug 3"
+    },
+    {
+      "severity": "blocking",
+      "kind": "defect",
+      "lens": "bug",
+      "path": "src/g01_002.rs",
+      "line": 1,
+      "side": "new",
+      "snippet": null,
+      "class": "defect",
+      "message": "bug 4"
+    }
+  ],
+  "responses": [],
+  "escalate": null,
+  "requested_at": null,
+  "submitted_at": null,
+  "raw_sha256": "raw-head-g1"
+}
