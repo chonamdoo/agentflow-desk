@@ -191,9 +191,7 @@ export function BotsPage({
   const [activeWorktree, setActiveWorktree] = useState<WorktreeCockpitSnapshot | null>(
     initialWorktree,
   );
-  const [activeWalkthrough, setActiveWalkthrough] = useState<WalkthroughGraph | null>(
-    initialWalkthrough,
-  );
+  const [activeWalkthrough] = useState<WalkthroughGraph | null>(initialWalkthrough);
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(initialOpenCreate);
@@ -549,9 +547,6 @@ export function BotsPage({
       }
       if (scoped.worktreeSnapshot) {
         setActiveWorktree(scoped.worktreeSnapshot);
-      }
-      if (scoped.walkthrough) {
-        setActiveWalkthrough(scoped.walkthrough);
       }
       if (runs !== null) {
         setBotRunsByBotId((prev) => ({ ...prev, [botId]: runs }));

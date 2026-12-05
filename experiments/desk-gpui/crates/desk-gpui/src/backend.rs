@@ -7204,7 +7204,6 @@ async fn fetch_and_emit_bot_scope(
     let (
         runs_res,
         (),
-        walkthrough_res,
         genui_res,
         detail_res,
         workflows_res,
@@ -7217,7 +7216,6 @@ async fn fetch_and_emit_bot_scope(
     ) = tokio::join!(
         client.list_bot_runs(bot_id),
         fetch_and_emit_bot_messages(client, bot_id, requested_conversation_id, None, tx),
-        client.get_bot_walkthrough(bot_id),
         client.list_bot_genui(bot_id),
         client.get_bot_detail(bot_id),
         client.list_bot_workflows(bot_id),
@@ -7229,7 +7227,6 @@ async fn fetch_and_emit_bot_scope(
         client.preview_mcp_servers(None, Some(bot_id)),
     );
     let runs = runs_res.map_err(|e| e.to_string())?;
-    let walkthrough = walkthrough_res.ok();
     let genui_blocks = genui_res.unwrap_or_default();
     let detail_loaded = detail_res.is_ok();
     let (routines, provider_preference, provider_binding, subagent_config, settings) =
@@ -7272,7 +7269,7 @@ async fn fetch_and_emit_bot_scope(
         .send(BackendMsg::BotScopeLoaded {
             bot_id: bot_id.to_string(),
             runs,
-            walkthrough,
+            walkthrough: None,
             genui_blocks,
             routines,
             workflows,

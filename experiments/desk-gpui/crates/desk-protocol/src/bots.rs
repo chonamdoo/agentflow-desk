@@ -1704,15 +1704,6 @@ impl DeskClient {
         Ok(envelope.cards)
     }
 
-    /// Calls `GET /api/bots/:id/walkthrough` to fetch the bot architecture walkthrough graph.
-    pub async fn get_bot_walkthrough(&self, bot_id: &str) -> Result<WalkthroughGraph, DeskError> {
-        let url = self.bot_scoped_url(bot_id, Some("walkthrough"))?;
-        let response: WalkthroughResponse = self
-            .bots_send_json(Method::GET, url, Option::<&()>::None)
-            .await?;
-        Ok(response.graph)
-    }
-
     /// Calls `GET /api/bots/:id/messages` to fetch persistent multi-turn chat messages.
     pub async fn list_bot_messages(&self, bot_id: &str) -> Result<Vec<BotChatMessage>, DeskError> {
         let url = self.bot_scoped_url(bot_id, Some("messages"))?;

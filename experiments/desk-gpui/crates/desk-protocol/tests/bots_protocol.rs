@@ -468,81 +468,8 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockBotsServerState>>) 
             )
             .await;
         }
-        ("GET", "/api/bots/bot-primary/walkthrough") => {
-            let _ = write_json(
-                &mut stream,
-                200,
-                &json!({
-                    "botId": "bot-primary",
-                    "worktreeId": null,
-                    "graph": {
-                        "nodes": [
-                            {
-                                "nodeId": "bot_bot-primary",
-                                "label": "메인 비서",
-                                "layer": 0,
-                                "kind": "entry",
-                                "filePaths": ["bots/bot-primary/SOUL.md"],
-                                "summary": "Research & triage assistant (active)"
-                            },
-                            {
-                                "nodeId": "guard_send",
-                                "label": "send",
-                                "layer": 1,
-                                "kind": "guard",
-                                "filePaths": ["bots/bot-primary/guards/send"],
-                                "summary": "Guard mode: ask"
-                            }
-                        ],
-                        "edges": [
-                            { "from": "bot_bot-primary", "to": "guard_send", "relation": "enforces" }
-                        ],
-                        "totalNodeCount": 2
-                    }
-                }),
-            )
-            .await;
-        }
-        ("GET", "/api/bots/bot-fresh/walkthrough") => {
-            let _ = write_json(
-                &mut stream,
-                200,
-                &json!({
-                    "botId": "bot-fresh",
-                    "worktreeId": null,
-                    "graph": {
-                        "nodes": [
-                            {
-                                "nodeId": "bot_bot-fresh",
-                                "label": "새 봇",
-                                "layer": 0,
-                                "kind": "entry",
-                                "filePaths": ["bots/bot-fresh/SOUL.md"],
-                                "summary": "Fresh bot (active)"
-                            }
-                        ],
-                        "edges": [],
-                        "totalNodeCount": 1
-                    }
-                }),
-            )
-            .await;
-        }
-        ("GET", "/api/bots/bot%2Fslash%3Fa%3D1%23frag%2520%EB%B4%87/walkthrough") => {
-            let _ = write_json(
-                &mut stream,
-                200,
-                &json!({
-                    "botId": "bot/slash?a=1#frag%20봇",
-                    "worktreeId": null,
-                    "graph": {
-                        "nodes": [],
-                        "edges": [],
-                        "totalNodeCount": 0
-                    }
-                }),
-            )
-            .await;
+        ("GET", "/api/bots/bot%2Fslash%3Fa%3D1%23frag%2520%EB%B4%87/runs") => {
+            let _ = write_json(&mut stream, 200, &json!({ "runs": [] })).await;
         }
         ("GET", "/api/bots/..%2Festop/runs") => {
             let _ = write_json(&mut stream, 200, &json!({ "runs": [] })).await;
@@ -686,19 +613,8 @@ async fn bots_protocol_round_trip_all_nine_endpoints() {
         vec!["Resume run", "Cancel run"]
     );
 
-    let graph = client.get_bot_walkthrough("bot-primary").await.unwrap();
-    assert_eq!(graph.total_node_count, 2);
-    assert_eq!(graph.nodes.len(), 2);
-    assert_eq!(graph.edges.len(), 1);
-    assert_eq!(graph.edges[0].relation, "enforces");
-
-    let fresh_graph = client.get_bot_walkthrough("bot-fresh").await.unwrap();
-    assert_eq!(fresh_graph.total_node_count, 1);
-    assert_eq!(fresh_graph.nodes.len(), 1);
-    assert!(fresh_graph.edges.is_empty());
-
     let recorded = state.lock().await.requests.clone();
-    assert_eq!(recorded.len(), 11);
+    assert_eq!(recorded.len(), 9);
     let expected_auth = format!("Bearer {TEST_TOKEN}");
     for req in &recorded {
         assert_eq!(req.auth.as_deref(), Some(expected_auth.as_str()));
@@ -737,12 +653,11 @@ async fn bots_protocol_percent_encodes_segments_and_rejects_invalid_inputs() {
     let base_url = spawn_mock_bots_server(state.clone()).await;
     let client = make_client(&base_url, TEST_TOKEN);
 
-    let empty_graph = client
-        .get_bot_walkthrough("bot/slash?a=1#frag%20봇")
+    let encoded_runs = client
+        .list_bot_runs("bot/slash?a=1#frag%20봇")
         .await
         .unwrap();
-    assert_eq!(empty_graph.total_node_count, 0);
-    assert!(empty_graph.nodes.is_empty());
+    assert!(encoded_runs.is_empty());
 
     let traversal_runs = client.list_bot_runs("../estop").await.unwrap();
     assert!(traversal_runs.is_empty());
@@ -750,7 +665,7 @@ async fn bots_protocol_percent_encodes_segments_and_rejects_invalid_inputs() {
     let recorded = state.lock().await.requests.clone();
     assert_eq!(
         recorded[0].target,
-        "/api/bots/bot%2Fslash%3Fa%3D1%23frag%2520%EB%B4%87/walkthrough"
+        "/api/bots/bot%2Fslash%3Fa%3D1%23frag%2520%EB%B4%87/runs"
     );
     assert_eq!(recorded[1].target, "/api/bots/..%2Festop/runs");
 
