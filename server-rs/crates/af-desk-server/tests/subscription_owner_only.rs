@@ -414,6 +414,34 @@ async fn non_owner_channel_and_external_events_rejected_and_usage_ledger_records
                 "tainted": true
             }),
         ),
+        (
+            "unrecognized originClass third_party fails closed",
+            json!({
+                "content": "알 수 없는 originClass",
+                "originClass": "third_party"
+            }),
+        ),
+        (
+            "originClass channel fails closed",
+            json!({
+                "content": "채널 originClass",
+                "originClass": "channel"
+            }),
+        ),
+        (
+            "originClass automation fails closed",
+            json!({
+                "content": "자동화 originClass",
+                "originClass": "automation"
+            }),
+        ),
+        (
+            "originClass bot fails closed",
+            json!({
+                "content": "봇 originClass",
+                "originClass": "bot"
+            }),
+        ),
     ] {
         let (st, err_body) = fx
             .api(
@@ -466,6 +494,41 @@ async fn non_owner_channel_and_external_events_rejected_and_usage_ledger_records
             "subscription_owner_only_required"
         );
     }
+
+    let (st, api_sess) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "accountId": "acc-codex-api",
+                "model": "gpt-6.2",
+                "cwd": fx.root.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{api_sess}");
+    let api_sid = api_sess["sessionId"]
+        .as_str()
+        .expect("api sessionId")
+        .to_string();
+
+    let (st, mention_err) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{api_sid}/messages"),
+            Some(json!({
+                "text": "@bot-agy-sub 비소유자 채널 멘션 우회 시도",
+                "channel": "slack",
+                "senderIsOwner": false
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{mention_err}");
+    assert_eq!(
+        mention_err["error"]["code"],
+        "subscription_owner_only_required"
+    );
 
     assert!(
         !agy_log.exists(),
@@ -568,6 +631,20 @@ async fn non_owner_channel_and_external_events_rejected_and_usage_ledger_records
             .expect("count non-owner codex subscription rows"),
         0,
         "api_key rows must not count as non-owner subscription rows"
+    );
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE provider_accounts SET archived_at = 1796491999000 WHERE id = 'acc-codex-api'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("archive api_key account");
+    assert_eq!(
+        db.count_non_owner_subscription_usage_rows("codex")
+            .expect("count non-owner codex subscription rows after archiving api_key"),
+        0,
+        "archiving an api_key account must not reclassify historical non-owner usage rows"
     );
 }
 
@@ -756,6 +833,80 @@ async fn runtime_guards_reject_non_owner_bot_session_and_room_turns_before_spawn
             "timed out waiting for room runtime rejection: {snap:?}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let (owner_api_sess, _) = db
+        .create_session(&json!({
+            "provider": "codex",
+            "startedBy": { "kind": "user" },
+            "cwd": root.display().to_string()
+        }))
+        .expect("create owner session for @bot handoff test");
+    for (label, turn_body, explicit_init) in [
+        (
+            "persisted queued non-owner @bot handoff",
+            json!({
+                "text": "@bot-agy-rt 큐 복구 비소유자 멘션",
+                "initiatorKind": "channel_non_owner"
+            }),
+            None,
+        ),
+        (
+            "explicit external @bot handoff",
+            json!({
+                "text": "@bot-agy-rt 외부 이벤트 멘션"
+            }),
+            Some(TurnInitiatorKind::ExternalEvent),
+        ),
+    ] {
+        let handoff_turn = db
+            .append_session_turn_message(&owner_api_sess.id, "messages", &turn_body)
+            .expect("append @bot handoff turn");
+        let h_tid = handoff_turn["threadId"].as_str().expect("tid").to_string();
+        let h_trid = handoff_turn["turnId"].as_str().expect("trid").to_string();
+        let h_prompt = turn_body["text"].as_str().expect("text").to_string();
+        spawn_session_turn(SpawnTurnParams {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: data_dir.clone(),
+            session: owner_api_sess.clone(),
+            thread_id: h_tid,
+            turn_id: h_trid.clone(),
+            prompt: h_prompt,
+            attachments: Vec::new(),
+            is_queued_recovery: false,
+            initiator: explicit_init,
+        });
+        let handoff_deadline = tokio::time::Instant::now() + TIMEOUT;
+        loop {
+            let loaded = db.get_session(&owner_api_sess.id).expect("load session");
+            if loaded.status == "idle" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < handoff_deadline,
+                "{label}: timed out waiting for @bot handoff rejection"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let handoff_items = db.list_items(&owner_api_sess.id).expect("handoff items");
+        assert!(
+            handoff_items.iter().any(|rec| {
+                rec.turn_id == h_trid
+                    && (rec.item.get("errorCode").and_then(Value::as_str)
+                        == Some("subscription_owner_only_required")
+                        || rec.item.get("code").and_then(Value::as_str)
+                            == Some("subscription_owner_only_required")
+                        || rec
+                            .item
+                            .get("error")
+                            .and_then(|e| e.get("code"))
+                            .and_then(Value::as_str)
+                            == Some("subscription_owner_only_required"))
+            }),
+            "{label}: expected subscription_owner_only_required error for turn {h_trid}: {handoff_items:?}"
+        );
     }
 
     assert!(

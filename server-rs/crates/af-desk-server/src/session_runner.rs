@@ -456,16 +456,30 @@ pub(crate) fn extract_turn_initiator(actor: Option<&str>, body: &Value) -> TurnI
         }
     }
 
+    let mut origin_routine = false;
     if let Some(origin_class) = body
         .get("originClass")
         .and_then(Value::as_str)
         .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         match origin_class.to_ascii_lowercase().as_str() {
-            "guest" => return TurnInitiatorKind::ChannelNonOwner,
-            "external" | "webhook" => return TurnInitiatorKind::ExternalEvent,
-            "system" => return TurnInitiatorKind::NonOwner,
-            _ => {}
+            "owner" | "user" | "human" | "desktop_owner" | "local_human" => {}
+            "owner_routine" | "routine" | "schedule" | "cron" => {
+                origin_routine = true;
+            }
+            "guest" | "channel" | "channel_non_owner" | "channel_guest" | "non_owner_channel" => {
+                return TurnInitiatorKind::ChannelNonOwner;
+            }
+            "external"
+            | "external_event"
+            | "webhook"
+            | "github"
+            | "unapproved_external"
+            | "automation" => {
+                return TurnInitiatorKind::ExternalEvent;
+            }
+            _ => return TurnInitiatorKind::NonOwner,
         }
     }
 
@@ -516,6 +530,10 @@ pub(crate) fn extract_turn_initiator(actor: Option<&str>, body: &Value) -> TurnI
 
     if let Some(raw_kind) = explicit_kind {
         return TurnInitiatorKind::parse_normalized(raw_kind);
+    }
+
+    if origin_routine {
+        return TurnInitiatorKind::OwnerRoutine;
     }
 
     TurnInitiatorKind::Owner
@@ -4682,6 +4700,7 @@ async fn run_session_bot_handoff(
     turn: &SessionTurn<'_>,
     bot: &Value,
     task: String,
+    handoff_initiator: TurnInitiatorKind,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<(String, Option<Value>), CliTurnError> {
     let effective_autonomy =
@@ -4750,10 +4769,6 @@ async fn run_session_bot_handoff(
     let handoff_attachments = turn.attachments.to_vec();
     let handoff_attachment_context =
         crate::chat_attachments::format_attachments_prompt_block(&handoff_attachments);
-    let handoff_initiator = TurnInitiatorKind::from_session_started_by(
-        &turn.session.started_by,
-        turn.session.automation_run_id.as_deref(),
-    );
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
@@ -4874,6 +4889,7 @@ async fn run_session_bot_handoff(
 async fn route_session_bot_mention(
     runtime: &BotChatRuntime,
     turn: &SessionTurn<'_>,
+    effective_initiator: TurnInitiatorKind,
     cancel: &mut oneshot::Receiver<()>,
 ) -> bool {
     if !turn.prompt.contains('@') {
@@ -4882,7 +4898,7 @@ async fn route_session_bot_mention(
     let result = match run_db(&runtime.db, DeskDb::list_bots).await {
         Ok(bots) => {
             if let Some((bot, task)) = resolve_mentioned_bot(turn.prompt, &bots) {
-                run_session_bot_handoff(runtime, turn, bot, task, cancel).await
+                run_session_bot_handoff(runtime, turn, bot, task, effective_initiator, cancel).await
             } else if mentions_estopped_bot(turn.prompt, &bots) {
                 Err(CliTurnError::new(
                     "estop_active",
@@ -5394,13 +5410,33 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             return;
         }
 
+        let session_initiator = TurnInitiatorKind::from_session_started_by(
+            &session.started_by,
+            session.automation_run_id.as_deref(),
+        );
+        let sid_init = session.id.clone();
+        let trid_init = turn_id.clone();
+        let stored_turn_initiator =
+            run_db(&db, move |d| d.turn_initiator_kind(&sid_init, &trid_init))
+                .await
+                .ok()
+                .flatten();
+        let effective_initiator = combine_turn_initiators(
+            session_initiator,
+            combine_turn_initiators(
+                initiator.unwrap_or(TurnInitiatorKind::Owner),
+                stored_turn_initiator.unwrap_or(TurnInitiatorKind::Owner),
+            ),
+        );
+
         let bot_runtime = BotChatRuntime {
             db: db.clone(),
             state: state.clone(),
             realtime: realtime.clone(),
             data_dir: data_dir.clone(),
         };
-        if route_session_bot_mention(&bot_runtime, &turn, &mut cancel_rx).await {
+        if route_session_bot_mention(&bot_runtime, &turn, effective_initiator, &mut cancel_rx).await
+        {
             return;
         }
 
@@ -5438,14 +5474,6 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
                 return;
             }
         };
-        let session_initiator = TurnInitiatorKind::from_session_started_by(
-            &session.started_by,
-            session.automation_run_id.as_deref(),
-        );
-        let effective_initiator = combine_turn_initiators(
-            session_initiator,
-            initiator.unwrap_or(TurnInitiatorKind::Owner),
-        );
         let (account_env, account_env_remove, resolved_account_id) =
             match resolve_session_account_isolation(
                 &db,

@@ -3633,14 +3633,14 @@ fn is_auto_poolable_harness(harness: &str) -> bool {
 
 fn build_auto_account_slots(
     eligible_accounts: &[EligibleAccount],
+    default_account_by_provider: &BTreeMap<String, String>,
     primary_provider: &str,
     primary_account_id: Option<&str>,
 ) -> Vec<ResolvedSubagentSlot> {
     let effective_primary = primary_account_id.or_else(|| {
-        eligible_accounts
-            .iter()
-            .find(|a| a.harness == primary_provider)
-            .map(|a| a.id.as_str())
+        default_account_by_provider
+            .get(primary_provider)
+            .map(String::as_str)
     });
     let mut non_primary = Vec::new();
     let mut matching_primary = Vec::new();
@@ -3648,7 +3648,29 @@ fn build_auto_account_slots(
         .iter()
         .filter(|acc| is_auto_poolable_harness(&acc.harness))
     {
-        let slot = ResolvedSubagentSlot {
+        if acc.harness == primary_provider {
+            if effective_primary != Some(acc.id.as_str()) {
+                continue;
+            }
+            matching_primary.push(ResolvedSubagentSlot {
+                slot: 0,
+                harness: acc.harness.clone(),
+                model: acc.default_model.clone(),
+                account_id: Some(acc.id.clone()),
+                role: acc.label.clone(),
+                effort: acc.default_effort.clone(),
+                profile_dir: acc.profile_dir.clone(),
+            });
+            continue;
+        }
+        if default_account_by_provider
+            .get(&acc.harness)
+            .map(String::as_str)
+            != Some(acc.id.as_str())
+        {
+            continue;
+        }
+        non_primary.push(ResolvedSubagentSlot {
             slot: 0,
             harness: acc.harness.clone(),
             model: acc.default_model.clone(),
@@ -3656,12 +3678,7 @@ fn build_auto_account_slots(
             role: acc.label.clone(),
             effort: acc.default_effort.clone(),
             profile_dir: acc.profile_dir.clone(),
-        };
-        if acc.harness != primary_provider || effective_primary != Some(acc.id.as_str()) {
-            non_primary.push(slot);
-        } else {
-            matching_primary.push(slot);
-        }
+        });
     }
     let mut combined = non_primary;
     combined.extend(matching_primary);
@@ -3747,12 +3764,13 @@ fn resolve_subagent_pool_on_db(
         &windows,
         now_ms,
     );
-    let auto_slots =
-        build_auto_account_slots(&eligible_accounts, primary_provider, primary_account_id);
-    let auto_poolable_accounts = eligible_accounts
-        .iter()
-        .filter(|acc| is_auto_poolable_harness(&acc.harness))
-        .count();
+    let auto_slots = build_auto_account_slots(
+        &eligible_accounts,
+        &default_account_by_provider,
+        primary_provider,
+        primary_account_id,
+    );
+    let auto_poolable_accounts = auto_slots.len();
 
     let slots = match config.mode.as_str() {
         SUBAGENT_MODE_MANUAL => explicit_slots.clone(),
@@ -7155,6 +7173,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                     &BTreeMap::new(),
                     0,
                 ),
+                &mixed_pool.default_account_by_provider,
                 "agy",
                 Some("acc-agy-1"),
             )
@@ -7233,6 +7252,86 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(only_agy_auto.slots.len(), 2);
         assert!(no_agy(&only_agy_auto.slots));
         assert!(no_agy(&only_agy_auto.failover_candidates));
+
+        db.create_provider_account(&json!({
+            "id": "acc-codex-2",
+            "providerKind": "codex",
+            "label": "Codex Secondary",
+            "authMode": "subscription_cli"
+        }))
+        .expect("second codex account");
+        db.create_provider_account(&json!({
+            "id": "acc-claude-2",
+            "providerKind": "claude",
+            "label": "Claude Secondary",
+            "authMode": "subscription_cli"
+        }))
+        .expect("second claude account");
+        db.update_bot(
+            "agy-pool",
+            &json!({
+                "subagentConfig": {
+                    "mode": "auto",
+                    "maxConcurrency": 3,
+                    "failoverOnLimit": true,
+                    "subAgents": []
+                }
+            }),
+        )
+        .expect("auto mode with multi accounts");
+        let multi_same_provider_pool =
+            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
+                .expect("multi same-provider auto pool");
+        assert!(
+            !multi_same_provider_pool.slots.iter().any(|s| matches!(
+                s.account_id.as_deref(),
+                Some("acc-codex-2" | "acc-claude-2")
+            )),
+            "auto slots must never select unselected secondary accounts of any provider: {:?}",
+            multi_same_provider_pool.slots
+        );
+        assert!(
+            !multi_same_provider_pool
+                .failover_candidates
+                .iter()
+                .any(|s| matches!(
+                    s.account_id.as_deref(),
+                    Some("acc-codex-2" | "acc-claude-2")
+                )),
+            "failover candidates must never include unselected secondary accounts: {:?}",
+            multi_same_provider_pool.failover_candidates
+        );
+        let future = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+        db.upsert_rate_limit_window(af_desk_db::RecordRateLimitWindowInput {
+            account_id: "acc-claude-1".to_string(),
+            provider: "claude".to_string(),
+            window_id: "5h".to_string(),
+            status: "limited".to_string(),
+            used_percent: Some(100.0),
+            resets_at: Some(future),
+            observed_at: None,
+            session_id: None,
+        })
+        .expect("rate limit claude-1");
+        let limited_primary_peer =
+            resolve_subagent_pool_on_db(&db, &dir, "agy-pool", "codex", Some("acc-codex-1"), 0)
+                .expect("auto pool when claude-1 is limited");
+        assert!(
+            limited_primary_peer.slots.is_empty(),
+            "rate-limited default claude-1 must not fall through to claude-2: {:?}",
+            limited_primary_peer.slots
+        );
+        assert!(
+            !limited_primary_peer
+                .failover_candidates
+                .iter()
+                .any(|s| matches!(
+                    s.account_id.as_deref(),
+                    Some("acc-codex-2" | "acc-claude-2")
+                )),
+            "rate-limited default claude-1 must not expose secondary accounts in failover: {:?}",
+            limited_primary_peer.failover_candidates
+        );
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");

@@ -58,6 +58,40 @@ fn session_turn_uses_subscription_on_db(
     }))
 }
 
+fn prompt_mentions_subscription_bot_on_db(
+    db: &DeskDb,
+    prompt: Option<&str>,
+    selection: Option<&af_desk_db::write_sessions::ChatTurnModel>,
+) -> Result<bool, DbError> {
+    let Some(text) = prompt.filter(|p| p.contains('@')) else {
+        return Ok(false);
+    };
+    let bots = db.list_bots()?;
+    let Some((bot, _)) = crate::bot_chat_runner::resolve_mentioned_bot(text, &bots) else {
+        return Ok(false);
+    };
+    if let Some(sel) = selection {
+        return session_turn_uses_subscription_on_db(
+            db,
+            &sel.provider,
+            sel.account_id.as_deref(),
+            sel.subscription_only,
+        );
+    }
+    let bot_id = bot["botId"].as_str().unwrap_or_default();
+    let (provider, _, account_id) = crate::bot_chat_runner::resolve_bot_provider(db, bot_id)?;
+    db.is_account_subscription_login(&provider, account_id.as_deref())
+}
+
+fn stamp_turn_initiator(body: &mut Value, initiator: TurnInitiatorKind) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(
+            "initiatorKind".to_string(),
+            Value::String(initiator.as_str().to_string()),
+        );
+    }
+}
+
 fn extract_prompt_text(body: &Value) -> Option<String> {
     if let Some(text) = body
         .get("input")
@@ -207,6 +241,7 @@ async fn dispatch_session_turn_action_locked(
     let act = action.clone();
     let sid_c = sid.clone();
     let data_dir_for_db = ctx.data_dir.to_path_buf();
+    let mut body = body;
     let (val, spawn_info) = run_db(ctx.db, move |db| {
         if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
             let existing = db.get_session(&sid_c)?;
@@ -215,6 +250,7 @@ async fn dispatch_session_turn_action_locked(
                 existing.automation_run_id.as_deref(),
             );
             let effective_initiator = combine_turn_initiators(session_initiator, req_initiator);
+            stamp_turn_initiator(&mut body, effective_initiator);
             if !effective_initiator.is_owner() {
                 let target_provider = selection
                     .as_ref()
@@ -225,11 +261,16 @@ async fn dispatch_session_turn_action_locked(
                     .and_then(|s| s.account_id.as_deref())
                     .or(existing.account_id.as_deref());
                 let sub_only = selection.as_ref().is_some_and(|s| s.subscription_only);
+                let prompt_preview = extract_prompt_text(&body);
                 if session_turn_uses_subscription_on_db(
                     db,
                     target_provider,
                     target_account,
                     sub_only,
+                )? || prompt_mentions_subscription_bot_on_db(
+                    db,
+                    prompt_preview.as_deref(),
+                    selection.as_ref(),
                 )? {
                     return Err(DbError::Forbidden {
                         code: SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE,
@@ -473,13 +514,18 @@ pub async fn handle(
                 .get("accountId")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
+            let initial_prompt = extract_prompt_text(&body);
             let uses_sub = run_db(ctx.db, move |db| {
-                session_turn_uses_subscription_on_db(
+                Ok(session_turn_uses_subscription_on_db(
                     db,
                     &target_provider,
                     target_account.as_deref(),
                     false,
-                )
+                )? || prompt_mentions_subscription_bot_on_db(
+                    db,
+                    initial_prompt.as_deref(),
+                    None,
+                )?)
             })
             .await;
             match uses_sub {
@@ -503,23 +549,25 @@ pub async fn handle(
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let sid_att = session.id.clone();
             let raw_body = body;
-            let (sanitized_body, saved_attachments) = match tokio::task::spawn_blocking(move || {
-                ingest_chat_attachments(&data_dir_for_att, "sessions", &sid_att, &raw_body)
-            })
-            .await
-            {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(att_err)) => {
-                    return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
-                }
-                Err(err) => {
-                    return Some(ctx.err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal_error",
-                        &err.to_string(),
-                    ));
-                }
-            };
+            let (mut sanitized_body, saved_attachments) =
+                match tokio::task::spawn_blocking(move || {
+                    ingest_chat_attachments(&data_dir_for_att, "sessions", &sid_att, &raw_body)
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(att_err)) => {
+                        return Some(ctx.err(att_err.status, att_err.code, &att_err.message));
+                    }
+                    Err(err) => {
+                        return Some(ctx.err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            &err.to_string(),
+                        ));
+                    }
+                };
+            stamp_turn_initiator(&mut sanitized_body, create_initiator);
             let prompt = extract_prompt_text(&sanitized_body).unwrap_or_default();
             let lock = ctx.state.session_lock(&session.id);
             let _guard = lock.lock().await;

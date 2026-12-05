@@ -347,6 +347,27 @@ fn turn_effort_patch_on_conn(
         .unwrap_or(TurnEffortPatch::Unchanged))
 }
 
+fn turn_initiator_kind_on_conn(
+    conn: &Connection,
+    session_id: &str,
+    turn_id: &str,
+) -> Result<Option<crate::write_usage::TurnInitiatorKind>, DbError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(data, '$.initiatorKind') FROM items
+             WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message' ORDER BY position LIMIT 1",
+            params![session_id, turn_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(raw
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::write_usage::TurnInitiatorKind::parse_normalized))
+}
+
 struct MutableSessionRow {
     role: String,
     root_thread_id: Option<String>,
@@ -1312,6 +1333,15 @@ impl DeskDb {
         self.with_conn(|conn| turn_effort_patch_on_conn(conn, session_id, turn_id))
     }
 
+    /// Returns the persisted initiator classification for a session turn, when recorded on the user message item.
+    pub fn turn_initiator_kind(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<crate::write_usage::TurnInitiatorKind>, DbError> {
+        self.with_conn(|conn| turn_initiator_kind_on_conn(conn, session_id, turn_id))
+    }
+
     fn validate_session_turn_action(action: &str) -> Result<(), DbError> {
         match action {
             "messages" | "message" | "send" | "steer" | "respond" | "interrupt" | "stop"
@@ -1608,6 +1638,16 @@ impl DeskDb {
                 });
                 if let Some(cmid) = client_message_id.as_deref() {
                     item_json["clientMessageId"] = Value::String(cmid.to_string());
+                }
+                if let Some(raw_init) = payload
+                    .get("initiatorKind")
+                    .or_else(|| payload.get("initiator_kind"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let kind = crate::write_usage::TurnInitiatorKind::parse_normalized(raw_init);
+                    item_json["initiatorKind"] = Value::String(kind.as_str().to_string());
                 }
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;

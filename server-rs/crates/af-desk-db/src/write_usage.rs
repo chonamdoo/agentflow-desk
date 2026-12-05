@@ -912,7 +912,7 @@ impl DeskDb {
                 "SELECT COUNT(*)
                  FROM usage_ledger ul
                  LEFT JOIN provider_accounts pa
-                   ON pa.id = ul.account_id AND pa.archived_at IS NULL
+                   ON pa.id = ul.account_id
                  WHERE ul.provider = ?1
                    AND ul.initiator_kind NOT IN ('owner', 'owner_routine')
                    AND (pa.auth_mode IS NULL OR pa.auth_mode NOT IN ('api_key', 'local_none'))",
