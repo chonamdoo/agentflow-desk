@@ -60,7 +60,7 @@ screens! {
         key: "thread.composer",
         entries: fixtures::thread_composer::ENTRIES,
         frame: Center,
-        required: [Typical, Blocked],
+        required: [Typical, Blocked, Busy],
     },
     ProjectHeader => {
         key: "project.header",

@@ -31,6 +31,7 @@
 - 실행은 패널 단계다. 패널을 만들어 상태를 넣고 정해진 크기(본문 영역은 창 너비에서 사이드바 260px을 뺀 폭, 모달은 창 전체에 덮개를 깐 자리) 안에 `prepaint_as_root`로 두 번 배치한다. 창은 원점 `(-20000,-20000)`에 `show: false`, `focus: false`로 연다. 커서가 닿지 않아 호버가 생기지 않고 포커스를 빼앗지 않는다(설계 §10.1 P3, §10.9).
 - 창은 크기마다 하나씩 그 크기로 새로 연다. gpui 0.2.2 macOS의 `Window::resize`는 크기 변경을 나중에 처리하므로(`platform/mac/window.rs`의 `resize`), 한 창에서 크기를 바꿔 가며 재면 앞 크기로 잰다. 항목마다 창의 실제 크기가 요청한 크기와 0.5px 안에서 같은지 보고, 다르면 `viewport-mismatch`로 실패한다.
 - G1에서 항목마다 보는 것은 배치가 끝난 측정 대상(본문 패널, 모달은 카드 자체)의 크기가 0이 아닌지다. 패닉, 측정 대상 없음, 0 크기, 선택된 항목 0개는 모두 실패다. 요소 트리 규칙(L01~L14)은 G2부터 붙인다.
+- G2부터는 두 번째 배치에서 요소 트리를 모으고 L01~L03을 건다. 트리가 비면 `tree-empty`, `Typical` 항목의 노드가 20개 미만이면 `tree-sparse`로 실패한다. L01~L03은 관측 모드라 위반 수만 세고 게이트를 실패시키지 않는다.
 
 ### 2.3 등록 누락을 막는 층
 
@@ -48,13 +49,30 @@
 
 - 트리는 gpui 관측 패치(`tools/gallery/gpui-observe.patch`)로 모은다(설계 §11 결정 1, 안 D).
 - 패치는 제품 매니페스트에 걸지 않는다. 같은 판 번호의 경로 패치를 제품 매니페스트에 걸면 `Cargo.lock`의 `gpui` 항목이 바뀌고 `--locked`가 거부한다(설계 §10.3). G2는 게이트가 `experiments/desk-gpui`를 빌드 디렉터리 아래로 복사해 그 사본에만 패치를 거는 방식(D1-b)으로 간다. 별도 매니페스트(D1-a)는 비공개 열거형에 닿지 못해 §2.3의 타입 층이 약해지므로 고르지 않는다.
-- G1의 게이트는 패치 없이 제품 매니페스트에 feature만 켜서 빌드한다. feature에 선택 의존성이 없어 잠금 파일이 바뀌지 않고, 게이트는 실행 전후 `Cargo.lock`의 sha256이 같은지 확인한다.
+- 게이트는 `rsync`로 `target/`을 뺀 사본을 `$CARGO_TARGET_DIR/gallery-copy`에 만들고, 사본을 `--config 'patch.crates-io.gpui.path=…'`와 feature `gallery-observe`로 빌드한다. 빌드 뒤 사본의 잠금 파일이 제품 잠금 파일과 `gpui` 항목의 `source`, `checksum` 두 줄만 다른지 보고, 그 밖의 차이가 있거나 제품 `Cargo.lock`의 sha256이 바뀌면 실패한다.
+- 관측 코드는 feature `gallery-observe`(`gallery`를 켠다) 뒤의 `src/gallery/tree.rs` 한 곳에서만 패치 API를 부른다. 패치 없는 빌드(`--features gallery`)도 컴파일되고 규칙의 단위 시험이 돌지만, `--gallery check`와 `--gallery selftest`는 트리를 못 모으므로 `unavailable`로 코드 3을 낸다. 제품 매니페스트에서 `gallery-observe`를 켜면 패치가 없어 컴파일되지 않는다.
+- 패치는 S0의 트리 관측에 네 가지를 더했다: 요소가 직접 건 클립(`Window::with_content_mask`의 마스크), 클릭·마우스 리스너 유무(`interactive`), 단색 배경색, 글자색. 배치 계산을 바꾸는 줄은 없다.
+- 노드 모델은 설계 §3.2를 따른다. 여기에 요소가 직접 건 클립 `mask`를 더했다. L01이 창 경계에서 잘린 부분을 "보이지 않음"으로 잘못 세지 않도록, 조상 클립을 창 마스크 없이 다시 계산하는 데 쓴다. gpui의 `List`는 스타일 없이 세로로 스크롤하므로 세로 스크롤 컨테이너로 본다.
+- 같은 커밋을 두 번 돌린 트리 JSON이 바이트 단위로 같아야 한다. 게이트는 검사를 두 번 돌려 두 JSON의 sha256을 출력하고, 다르면 `tree-nondeterministic`으로 실패한다.
+
+#### 규칙 L01~L03 (관측 모드)
+
+| # | 판정 | 예외·세는 법 |
+|---|---|---|
+| L01 `window-overflow` | 크기 있는 노드의 보이는 부분(조상 클립과의 교집합)이 본문 자리(창 너비 − 사이드바 × 창 높이)를 0.5px 넘게 벗어난다. 모달 카드는 그 자리에서 `space::S6U`만큼 들인 상자를 벗어나면 위반이다 | 부모가 이미 벗어났으면 자식은 세지 않는다 |
+| L02 `text-crush` | 공백을 뺀 2자 이상의 글자 노드가 너비 28px 미만이면서 높이 44px 초과 | 없음 |
+| L03 `text-clipped` | 글자 노드가 조상 클립과 본문 자리의 교집합을 0.5px 넘게 벗어난다 | 그 축으로 스크롤하는 조상이 있으면 그 조상과 그 위의 클립은 보지 않는다. 말줄임으로 줄어든 글자 |
+
+- `--gallery selftest`는 규칙마다 나쁜 픽스처와 좋은 픽스처 한 쌍(`src/gallery/selftest.rs`의 `PLANTED`)을 900×640 다크로 그린다. 나쁜 쪽에서 그 규칙만 걸리고 좋은 쪽에서 0건이어야 통과다. 규칙 목록(`RULES`)과 픽스처가 1:1이 아니면 실패한다. 게이트가 매번 돌린다.
+- 규칙을 강제로 바꾸는 시점은 G4다(설계 §7.1).
 
 ### 2.5 게이트
 
-- 로컬 명령: `sh tools/gallery-gate.sh [--only '<pattern>'] [--viewport <W>x<H>] [--theme dark|light]`. 정적 층과 실행을 차례로 돌리고 항목 수, 빌드·실행 시간, 잠금 파일 변화 여부를 한 줄로 낸다.
+- 로컬 명령: `sh tools/gallery-gate.sh [--only '<pattern>'] [--viewport <W>x<H>] [--theme dark|light]`. 정적 층, selftest, 검사 두 번을 차례로 돌리고 항목 수, L01~L03 위반 수, 두 트리 JSON의 sha256, 빌드·실행 시간, 잠금 파일 변화 여부를 낸다.
 - macOS가 아니거나, 숨긴 창이 열리지 않거나, 검사가 결과 줄(`gallery check: items=…`) 없이 끝나면 `unavailable`로 코드 3을 낸다. macOS에서는 앱이 끝나면 프로세스가 코드 0으로 바로 끝나므로, 결과 줄이 없는 것을 게이트가 따로 본다. 실행하지 않은 것은 통과가 아니다.
 - G1 실측(2026-12-05, macOS 27.2.1, 배율 2, 디버그 빌드): 화면 5개, 항목 13개, 조합 130개를 그리는 데 약 1.1초, 프로세스 전체 약 1.2초. 설계 §0.1 M6의 목표(전체 규칙 3분)보다 짧다. 규칙이 붙는 G2 이후 다시 잰다.
+- G2 실측(같은 기계): 항목 14개, 조합 140개, 노드 19,060개. 트리 수집과 L01~L03을 합쳐 그리는 데 약 2.1초, 프로세스 전체 약 2.3초. 트리 JSON은 약 6.6MB다. 사본의 첫 빌드는 62초 걸렸다.
+- G2에서 센 위반은 L01 10건, L02 0건, L03 674건이고 전부 `settings.general/typical`에서 나왔다. 실제 앱은 설정 패널을 `main.rs`의 `render_settings_body`에서 `render_block_scroll_viewport("settings-body-scroll", …)` 안에 넣는데, 패널 단계의 갤러리는 이 스크롤 틀 없이 패널만 그려 내용이 창 아래로 내려간다. 창 단계(G4)에서 다시 센다.
 - 렌더가 필요한 게이트는 커밋 훅에 넣지 않는다. CI 배선(macOS 작업)은 G6에서 정한다.
 
 ### 2.6 G1에 오른 화면
@@ -62,21 +80,22 @@
 | 화면 | 상태 | `sources` |
 |---|---|---|
 | `bots.chat` | `typical`, `empty`, `dense`(30건), `long-text-ko` | `bots_pane.rs` |
-| `thread.composer` | `typical`, `send-failed`(복구 패널), `earlier-draft`(이전 초안 칩) | `thread_pane.rs`, `send_recovery.rs` |
+| `thread.composer` | `typical`, `send-failed`(복구 패널), `sending`(전송 중, G2), `earlier-draft`(이전 초안 칩) | `thread_pane.rs`, `send_recovery.rs` |
 | `project.header` | `chat`, `long-branch`, `no-project` | `project_header_bar.rs` |
 | `settings.general` | `typical` | `settings_pane.rs` |
 | `modal.add-bot` | `picker`, `picker-dense`(24개) | `add_bot_modal/mod.rs`, `ui_components.rs` |
 
-- `Busy` 분류의 항목은 G1에 없다. 스레드 컴포저의 `sending` 상태는 전송 중 타이머가 지금 시각을 찍고 1초마다 다시 그려 결과가 실행마다 달라질 수 있어 뺐고, 시계를 고정하는 G2에서 다시 올린다.
+- G2에서 `thread.composer/sending`(`Busy`)을 더했다. 전송 중 카드의 경과 시간은 지금 시각에서 시작 시각을 빼서 그리므로, `ThreadPane`에 `now_override: Option<Instant>` 주입 지점 하나를 두고 `sync_working_timer`와 전송 중 카드를 그리는 줄만 그 값을 읽게 했다. 값이 없으면 `Instant::now()`를 쓰므로 제품 동작은 같다. 픽스처는 시작 시각을 고정하고 12.3초 뒤의 시각으로 그린다(화면 문구 `12초`).
 
 ## 3. 부류 (ADR-0002 §2.3)
 
 | 대상 | 부류 | 삭제 조건 (Unship Trigger) |
 |---|---|---|
-| `src/gallery/`(등록부, 픽스처, 실행기, 정적 층), feature `gallery`, `main.rs`의 모듈 선언과 CLI 분기, `tools/gallery-gate.sh`, `tools/gallery/`의 관측 패치·적용 스크립트·스파이크, `af-adr-lint`의 `rules/gallery_pending.rs` | B (삭제 가능) | 아래 §4. 갤러리를 지우면 `gallery_pending.rs`와 `rules.rs`의 호출 한 줄도 함께 지운다 |
+| `src/gallery/`(등록부, 픽스처, 실행기, 정적 층, 트리 모델, 규칙, selftest), feature `gallery`와 `gallery-observe`, `main.rs`의 모듈 선언과 CLI 분기, `tools/gallery-gate.sh`, `tools/gallery/`의 관측 패치·적용 스크립트·스파이크, `af-adr-lint`의 `rules/gallery_pending.rs` | B (삭제 가능) | 아래 §4. 갤러리를 지우면 `gallery_pending.rs`와 `rules.rs`의 호출 한 줄도 함께 지운다 |
+| `thread_pane.rs`의 `now_override` 주입 지점 | 제품 코드 | 값이 없으면 `Instant::now()`와 같다. 갤러리를 지워도 남겨 둘 수 있고, 지울 때는 필드와 `now()`를 `Instant::now()`로 되돌린다 |
 | `src/gallery/unregistered-sources.txt` | 임시 | 모든 그리는 파일이 등록되면 비우고 지운다(G4) |
 
-삭제 시험: `src/gallery/`, feature 줄, `main.rs`의 `cfg(feature = "gallery")` 두 곳, `tools/gallery/`의 패치 파일을 지운 사본에서 `cargo build --locked`가 통과해야 한다. G1 PR에서 실행했다.
+삭제 시험: `src/gallery/`, feature 줄, `main.rs`의 `cfg(feature = "gallery")` 두 곳, `tools/gallery/`의 패치 파일을 지운 사본에서 `cargo build --locked`가 통과해야 한다. G1 PR과 G2 PR에서 실행했다.
 
 ## 4. 삭제 조건
 
@@ -87,6 +106,5 @@
 
 ## 5. 남은 일
 
-- G2: 관측 패치로 트리 수집(D1-b), 노드 모델, L01~L03과 selftest.
 - G3~G7: 기준 커밋 대조, 나머지 화면 등록과 창 단계, 픽셀 비교, macOS CI, 겹치는 손 assert 삭제(설계 §7.1).
 - G6: 새 그리는 파일의 미등록 검사(`--gallery static`)를 ubuntu CI에 붙인다(§2.3).

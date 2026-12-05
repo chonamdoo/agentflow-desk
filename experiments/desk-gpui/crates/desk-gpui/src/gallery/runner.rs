@@ -1,11 +1,13 @@
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::time::Instant;
 
 use gpui::{
-    App, AppContext, Application, AvailableSpace, Bounds, Context, Div, IntoElement, ParentElement,
-    Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point, px, size,
+    AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Div, IntoElement,
+    ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
+    px, size,
 };
 
 use super::Selection;
@@ -13,6 +15,8 @@ use super::registry::{
     FixtureCx, Frame, GalleryEntry, ScreenId, StateClass, Viewport, all_entries, class_gaps,
     item_key, navigation_coverage,
 };
+use super::rules::{RULES, Rule, Scene, Violation, evaluate};
+use super::tree::{self, LayoutNode, Rect, first_child};
 use crate::SIDEBAR_WIDTH_PX;
 use crate::icons::DeskAssets;
 use crate::theme::{ThemeMode, ThemePalette};
@@ -22,7 +26,11 @@ const FAR_ORIGIN: f32 = -20000.0;
 const MIN_ROOT_EXTENT: f32 = 0.5;
 const VIEWPORT_TOLERANCE: f32 = 0.5;
 const SETTLE_PASSES: usize = 2;
-const UNAVAILABLE: i32 = 3;
+const MIN_TYPICAL_NODES: usize = 20;
+const OBSERVATIONS_SHOWN: usize = 40;
+pub const UNAVAILABLE: i32 = 3;
+pub const TREE_UNAVAILABLE: &str =
+    "element tree collection needs the gpui observe patch; run sh tools/gallery-gate.sh";
 
 struct Item {
     entry: &'static GalleryEntry,
@@ -89,10 +97,20 @@ struct Run {
     failures: Vec<String>,
     render_ms: u128,
     scale: f32,
+    nodes: usize,
+    rule_counts: BTreeMap<Rule, usize>,
+    flagged_items: usize,
+    observations: Vec<String>,
+    json_items: Vec<String>,
+    json_out: Option<String>,
 }
 
 pub fn check(selection: Selection) -> i32 {
     let started = Instant::now();
+    if !tree::AVAILABLE {
+        println!("gallery check: unavailable ({TREE_UNAVAILABLE})");
+        return UNAVAILABLE;
+    }
     let items = selected_items(&selection);
     if items.is_empty() {
         eprintln!("FAIL no-items no gallery item matches the selection");
@@ -106,6 +124,12 @@ pub fn check(selection: Selection) -> i32 {
         failures: Vec::new(),
         render_ms: 0,
         scale: 0.0,
+        nodes: 0,
+        rule_counts: RULES.iter().map(|rule| (*rule, 0)).collect(),
+        flagged_items: 0,
+        observations: Vec::new(),
+        json_items: Vec::new(),
+        json_out: selection.json_out.clone(),
     }));
     Application::new()
         .with_assets(DeskAssets)
@@ -128,28 +152,77 @@ fn open_next(run: Rc<RefCell<Run>>, cx: &mut App) {
         let code = finish(&run.borrow());
         std::process::exit(code);
     };
+    let opened = cx.open_window(hidden_window(viewport), move |_, cx| {
+        cx.new(|_| CheckRoot {
+            run,
+            group,
+            armed: Rc::new(Cell::new(true)),
+        })
+    });
+    if let Err(err) = opened {
+        println!("gallery check: unavailable (hidden window did not open: {err})");
+        std::process::exit(UNAVAILABLE);
+    }
+}
+
+fn hidden_window(viewport: Viewport) -> WindowOptions {
     let bounds = Bounds::new(
         point(px(FAR_ORIGIN), px(FAR_ORIGIN)),
         size(px(viewport.width), px(viewport.height)),
     );
-    let opened = cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            show: false,
-            focus: false,
-            ..Default::default()
-        },
-        move |_, cx| {
-            cx.new(|_| CheckRoot {
-                run,
-                group,
-                armed: Rc::new(Cell::new(true)),
-            })
-        },
-    );
-    if let Err(err) = opened {
-        println!("gallery check: unavailable (hidden window did not open: {err})");
-        std::process::exit(UNAVAILABLE);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        show: false,
+        focus: false,
+        ..Default::default()
+    }
+}
+
+type OneShot = Box<dyn FnOnce(&mut Window, &mut App) -> i32>;
+
+pub fn run_in_hidden_window(
+    viewport: Viewport,
+    job: impl FnOnce(&mut Window, &mut App) -> i32 + 'static,
+) -> i32 {
+    let job: Rc<RefCell<Option<OneShot>>> = Rc::new(RefCell::new(Some(Box::new(job))));
+    Application::new()
+        .with_assets(DeskAssets)
+        .run(move |cx: &mut App| {
+            let opened = cx.open_window(hidden_window(viewport), move |_, cx| {
+                cx.new(|_| OneShotRoot { job })
+            });
+            if let Err(err) = opened {
+                println!("gallery: unavailable (hidden window did not open: {err})");
+                std::process::exit(UNAVAILABLE);
+            }
+        });
+    println!("gallery: unavailable (the app loop ended before the job ran)");
+    UNAVAILABLE
+}
+
+struct OneShotRoot {
+    job: Rc<RefCell<Option<OneShot>>>,
+}
+
+impl Render for OneShotRoot {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let job = self.job.clone();
+        canvas(
+            move |_, window, cx| {
+                let Some(job) = job.borrow_mut().take() else {
+                    return;
+                };
+                match catch_unwind(AssertUnwindSafe(|| job(window, cx))) {
+                    Ok(code) => std::process::exit(code),
+                    Err(_) => {
+                        eprintln!("FAIL build-panic gallery job");
+                        std::process::exit(1);
+                    }
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .size_full()
     }
 }
 
@@ -204,12 +277,8 @@ fn render_group(
         .collect();
     let mut failures = Vec::new();
     let mut rendered = 0usize;
+    let mut outcomes = Vec::new();
     for (entry, viewport, theme) in items {
-        let item = Item {
-            entry,
-            viewport,
-            theme,
-        };
         let key = item_key(entry, viewport, theme);
         current.replace(key.clone());
         let item_started = Instant::now();
@@ -223,9 +292,24 @@ fn render_group(
             ));
             continue;
         }
-        let subject = render_item(&item, window, cx);
+        let view = (entry.build)(&mut FixtureCx { app: cx, theme });
+        let drawn = render_view(entry.screen.frame(), viewport, theme, &*view, window, cx);
         rendered += 1;
         let elapsed = item_started.elapsed().as_millis();
+        if drawn.nodes.is_empty() {
+            failures.push(format!(
+                "FAIL tree-empty {key} the observe patch recorded no nodes"
+            ));
+        } else if entry.class == StateClass::Typical && drawn.nodes.len() < MIN_TYPICAL_NODES {
+            failures.push(format!(
+                "FAIL tree-sparse {key} nodes={} below {MIN_TYPICAL_NODES} for a Typical state",
+                drawn.nodes.len()
+            ));
+        }
+        let violations = drawn.violations();
+        let json = drawn.json(&key, &violations);
+        let subject = drawn.subject;
+        outcomes.push((key.clone(), json, violations, drawn.nodes));
         match subject {
             Some(bounds)
                 if f32::from(bounds.size.width) >= MIN_ROOT_EXTENT
@@ -246,37 +330,86 @@ fn render_group(
         }
     }
     let mut state = run.borrow_mut();
+    for (key, json, violations, nodes) in outcomes {
+        state.nodes += nodes.len();
+        state.flagged_items += usize::from(!violations.is_empty());
+        for violation in &violations {
+            *state.rule_counts.entry(violation.rule).or_insert(0) += 1;
+            state
+                .observations
+                .push(format!("observe {key} {}", violation.describe(&nodes)));
+        }
+        state.json_items.push(json);
+    }
     state.rendered += rendered;
     state.failures.extend(failures);
     state.render_ms += started.elapsed().as_millis();
     state.scale = window.scale_factor();
 }
 
-fn render_item(item: &Item, window: &mut Window, cx: &mut App) -> Option<Bounds<Pixels>> {
-    let height = item.viewport.height;
-    let width = match item.entry.screen.frame() {
-        Frame::Center => item.viewport.width - SIDEBAR_WIDTH_PX,
-        Frame::Modal => item.viewport.width,
+pub struct Rendered {
+    pub subject: Option<Bounds<Pixels>>,
+    pub nodes: Vec<LayoutNode>,
+    pub frame: Rect,
+    pub modal: Option<usize>,
+}
+
+impl Rendered {
+    pub fn violations(&self) -> Vec<Violation> {
+        evaluate(
+            RULES,
+            &Scene {
+                nodes: &self.nodes,
+                frame: self.frame,
+                modal: self.modal,
+            },
+        )
+    }
+
+    fn json(&self, key: &str, violations: &[Violation]) -> String {
+        serde_json::json!({
+            "key": key,
+            "frame": [self.frame.x, self.frame.y, self.frame.w, self.frame.h],
+            "nodes": self.nodes.iter().map(LayoutNode::json).collect::<Vec<_>>(),
+            "violations": violations.iter().map(Violation::json).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+}
+
+pub fn render_view(
+    frame: Frame,
+    viewport: Viewport,
+    theme: ThemeMode,
+    view: &dyn Fn() -> AnyElement,
+    window: &mut Window,
+    cx: &mut App,
+) -> Rendered {
+    let height = viewport.height;
+    let width = match frame {
+        Frame::Center => viewport.width - SIDEBAR_WIDTH_PX,
+        Frame::Modal => viewport.width,
     };
-    let view = (item.entry.build)(&mut FixtureCx {
-        app: cx,
-        theme: item.theme,
-    });
-    let palette = ThemePalette::for_mode(item.theme);
+    let palette = ThemePalette::for_mode(theme);
     let slot: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
-    for _ in 0..SETTLE_PASSES {
+    let mut nodes = Vec::new();
+    for pass in 0..SETTLE_PASSES {
         slot.replace(None);
         let capture = slot.clone();
         let measure = move |children: Vec<Bounds<Pixels>>, _: &mut Window, _: &mut App| {
             capture.replace(children.first().copied());
         };
-        let frame: Div = div().w(px(width)).h(px(height));
-        let root = match item.entry.screen.frame() {
-            Frame::Center => frame.on_children_prepainted(measure).child(view()),
-            Frame::Modal => frame
+        let root: Div = div().w(px(width)).h(px(height));
+        let root = match frame {
+            Frame::Center => root.on_children_prepainted(measure).child(view()),
+            Frame::Modal => root
                 .relative()
                 .child(render_modal_scrim(palette, view()).on_children_prepainted(measure)),
         };
+        let observed = pass + 1 == SETTLE_PASSES;
+        if observed {
+            tree::begin(window);
+        }
         root.into_any_element().prepaint_as_root(
             point(px(0.0), px(0.0)),
             size(
@@ -286,8 +419,25 @@ fn render_item(item: &Item, window: &mut Window, cx: &mut App) -> Option<Bounds<
             window,
             cx,
         );
+        if observed {
+            nodes = tree::take(window);
+        }
     }
-    *slot.borrow()
+    let modal = match frame {
+        Frame::Center => None,
+        Frame::Modal => first_child(&nodes, 0).and_then(|scrim| first_child(&nodes, scrim)),
+    };
+    Rendered {
+        subject: *slot.borrow(),
+        nodes,
+        frame: Rect {
+            x: 0.0,
+            y: 0.0,
+            w: width,
+            h: height,
+        },
+        modal,
+    }
 }
 
 fn finish(run: &Run) -> i32 {
@@ -312,9 +462,29 @@ fn finish(run: &Run) -> i32 {
             .into_iter()
             .map(|gap| format!("FAIL class-gap {gap}")),
     );
+    if let Some(path) = run.json_out.as_deref() {
+        let body = format!("{{\"items\":[{}]}}\n", run.json_items.join(","));
+        if let Err(err) = std::fs::write(path, body) {
+            failures.push(format!("FAIL json-write {path}: {err}"));
+        }
+    }
     for failure in &failures {
         eprintln!("{failure}");
     }
+    for observation in run.observations.iter().take(OBSERVATIONS_SHOWN) {
+        println!("{observation}");
+    }
+    let counts: Vec<String> = run
+        .rule_counts
+        .iter()
+        .map(|(rule, count)| format!("{} {}={count}", rule.code(), rule.name()))
+        .collect();
+    println!(
+        "gallery rules: mode=observe {} flagged_items={} nodes={}",
+        counts.join(" "),
+        run.flagged_items,
+        run.nodes
+    );
     let items: Vec<&Item> = run.groups.iter().flat_map(|(_, items)| items).collect();
     let entries = count_distinct(items.iter().map(|item| item.entry.name()));
     let screens = count_distinct(items.iter().map(|item| item.entry.screen.key().to_string()));
