@@ -598,8 +598,7 @@ public struct RoomDetailView: View {
                                 elapsedSeconds: elapsed,
                                 silenceSeconds: silence
                             ),
-                            isInRoom: true,
-                            onStop: canMutate ? { store.send(.stopRoom) } : nil
+                            isInRoom: true
                         )
                     }
                 } else if let since = state.awaitingReplySince {
@@ -610,8 +609,7 @@ public struct RoomDetailView: View {
                                     roomId: roomId,
                                     elapsedSeconds: max(0, context.date.timeIntervalSince(since))
                                 ),
-                                isInRoom: true,
-                                onStop: canMutate ? { store.send(.stopRoom) } : nil
+                                isInRoom: true
                             )
                         }
                     }
@@ -643,23 +641,12 @@ public struct RoomDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
-            if canMutate {
-                if state.isRunning {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button(state.isStopping ? "중단 중…" : WorkingCopyCatalog.stopLabel) {
-                            store.send(.stopRoom)
-                        }
-                        .disabled(state.isStopping)
-                        .accessibilityIdentifier("room-stop-button")
+            if canMutate, room != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(UserFacingCopy.editRoomMembersTitle) {
+                        editSheetPresented = true
                     }
-                }
-                if room != nil {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button(UserFacingCopy.editRoomMembersTitle) {
-                            editSheetPresented = true
-                        }
-                        .accessibilityIdentifier("room-edit-members-button")
-                    }
+                    .accessibilityIdentifier("room-edit-members-button")
                 }
             }
         }
@@ -741,17 +728,6 @@ public struct RoomDetailView: View {
                                 Text(providerBadge)
                                     .font(AgentFlowFont.monoXxs)
                                     .foregroundStyle(palette.fg3)
-                            }
-                            if isSpeaking && canMutate && !store.state.isStopping {
-                                Button {
-                                    store.send(.stopBot(botId: member.botId))
-                                } label: {
-                                    Text("멈추기")
-                                        .font(AgentFlowFont.xxxs.weight(.semibold))
-                                        .foregroundStyle(palette.failed)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("room-stop-bot-\(member.botId)")
                             }
                         }
                         .padding(.horizontal, 8)
@@ -1275,6 +1251,9 @@ public struct RoomDetailView: View {
                 isSending: store.state.isSending,
                 canSend: canSendNow,
                 isInputDisabled: !canCompose,
+                isRunning: store.state.isRunning || store.state.awaitingReplySince != nil,
+                isStopping: store.state.isStopping,
+                onStop: (canMutate && !store.state.isStopping) ? { store.send(.stopRoom) } : nil,
                 isFocused: $composerFocused,
                 attachments: Binding(
                     get: { store.state.attachments },

@@ -42,7 +42,6 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
-import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -84,6 +83,8 @@ fun ProjectSessionScreen(
         !estopActive &&
         hostMode != HostMode.QUARANTINE &&
         hostMode != HostMode.ADOPTING
+    val isTurnActive = !state.isSending &&
+        (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
 
     Column(
         modifier = modifier
@@ -185,54 +186,47 @@ fun ProjectSessionScreen(
                         }
                     }
                 }
-            } else {
-                val isTurnActive = session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank()
-                if (isTurnActive) {
-                    item(key = "active-turn-indicator") {
-                        val fallbackStartMs = remember(state.sessionId, state.messages.size) {
-                            System.currentTimeMillis()
+            } else if (isTurnActive) {
+                item(key = "active-turn-indicator") {
+                    val fallbackStartMs = remember(state.sessionId, state.messages.size) {
+                        System.currentTimeMillis()
+                    }
+                    val turnStartMs = state.turnStartedAtEpochMs ?: fallbackStartMs
+                    var nowMs by remember(state.sessionId, turnStartMs) {
+                        mutableLongStateOf(System.currentTimeMillis())
+                    }
+                    LaunchedEffect(state.sessionId, turnStartMs, isTurnActive) {
+                        while (true) {
+                            nowMs = System.currentTimeMillis()
+                            delay(1_000L)
                         }
-                        val turnStartMs = state.turnStartedAtEpochMs ?: fallbackStartMs
-                        var nowMs by remember(state.sessionId, turnStartMs) {
-                            mutableLongStateOf(System.currentTimeMillis())
-                        }
-                        LaunchedEffect(state.sessionId, turnStartMs, isTurnActive) {
-                            while (true) {
-                                nowMs = System.currentTimeMillis()
-                                delay(1_000L)
-                            }
-                        }
-                        val elapsedSeconds = ((nowMs - turnStartMs) / 1_000L).coerceAtLeast(0L)
-                        val baseLabel = state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "응답을 생성하고 있습니다…"
-                        val elapsedText = when {
-                            elapsedSeconds <= 0L -> ""
-                            elapsedSeconds < 60L -> " · ${elapsedSeconds}초"
-                            else -> " · ${elapsedSeconds / 60}분 ${elapsedSeconds % 60}초"
-                        }
-                        DsCard {
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = tokens.running,
-                                )
-                                Text(
-                                    text = "$baseLabel$elapsedText",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = tokens.fg2,
-                                )
-                            }
-                            if (canSendRole) {
-                                SecondaryActionButton(
-                                    label = if (state.isInterrupting) "중단 중…" else "실행 중단",
-                                    onClick = onInterrupt,
-                                    enabled = !state.isInterrupting,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
+                    }
+                    val elapsedSeconds = ((nowMs - turnStartMs) / 1_000L).coerceAtLeast(0L)
+                    val baseLabel = if (state.isInterrupting) {
+                        "중단 중…"
+                    } else {
+                        state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "응답을 생성하고 있습니다…"
+                    }
+                    val elapsedText = when {
+                        elapsedSeconds <= 0L -> ""
+                        elapsedSeconds < 60L -> " · ${elapsedSeconds}초"
+                        else -> " · ${elapsedSeconds / 60}분 ${elapsedSeconds % 60}초"
+                    }
+                    DsCard {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = tokens.running,
+                            )
+                            Text(
+                                text = "$baseLabel$elapsedText",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = tokens.fg2,
+                            )
                         }
                     }
                 }
@@ -272,6 +266,9 @@ fun ProjectSessionScreen(
                 isSending = state.isSending,
                 onEdit = onEditInput,
                 onSend = onSendMessage,
+                isRunning = isTurnActive,
+                isStopping = state.isInterrupting,
+                onStop = if (canSendRole && !state.isInterrupting) onInterrupt else null,
                 onOpenPlus = { showAttachmentSheet = true },
                 modelTargetId = state.sessionId,
                 currentModel = session?.model,

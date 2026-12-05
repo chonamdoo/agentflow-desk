@@ -67,6 +67,7 @@ describe("QueuedMessages", () => {
     renderWithClient(<QueuedMessages session={session()} running />, withQueue({ list }));
     const tray = await screen.findByRole("region", { name: "Queued messages" });
     expect(within(tray).getByText("2 queued")).toBeTruthy();
+    expect(within(tray).queryByRole("button", { name: /Stop|멈추기/i })).toBeNull();
     const [first, second] = within(tray).getAllByTestId("queued-message");
     expect(within(first as HTMLElement).getByText("Next")).toBeTruthy();
     expect(within(first as HTMLElement).getByText("Fix the tests too")).toBeTruthy();

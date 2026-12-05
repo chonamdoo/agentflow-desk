@@ -2316,7 +2316,7 @@ pub struct BotsPane {
     estop_active: bool,
     busy: bool,
     error_message: Option<String>,
-    composer: ComposerBuffer,
+    pub(crate) composer: ComposerBuffer,
     pending_attachments: Vec<ComposerAttachment>,
     last_submitted_draft: Option<(String, Vec<ComposerAttachment>)>,
     last_working_attachments_by_bot: HashMap<String, Vec<ComposerAttachment>>,
@@ -6767,8 +6767,37 @@ impl BotsPane {
         )
     }
 
-    fn build_concurrent_working_room(
+    pub(crate) fn build_bot_working_card_callbacks(
+        bot_id: &str,
+        pane_entity: Entity<Self>,
+    ) -> WorkingCardCallbacks {
+        let pane_retry = pane_entity.clone();
+        let pane_toggle = pane_entity;
+        let bid_retry = bot_id.to_string();
+        let bid_toggle = bot_id.to_string();
+        WorkingCardCallbacks {
+            on_stop: None,
+            on_retry: Some(Arc::new(move |cx| {
+                let id = bid_retry.clone();
+                pane_retry.update(cx, |this, cx| {
+                    this.retry_bot_working_turn(&id, cx);
+                });
+            })),
+            on_toggle_details: Some(Arc::new(move |cx| {
+                let id = bid_toggle.clone();
+                pane_toggle.update(cx, |this, cx| {
+                    this.toggle_bot_working_details(&id, cx);
+                });
+            })),
+            on_copy_command: Some(Arc::new(move |cmd, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+            })),
+        }
+    }
+
+    pub(crate) fn build_concurrent_working_room(
         &self,
+        selected_bot: &BotListItemView,
         room_name: &str,
         palette: &'static ThemePalette,
         pane_entity: Entity<Self>,
@@ -6793,49 +6822,34 @@ impl BotsPane {
                 if card.visual_state.is_active_turn() {
                     active_bot_ids.push(bot.bot_id.clone());
                 }
-                let pane_retry = pane_entity.clone();
-                let pane_toggle = pane_entity.clone();
-                let bid_retry = bot.bot_id.clone();
-                let bid_toggle = bot.bot_id.clone();
                 entries.push(WorkingRoomEntry {
                     card,
-                    callbacks: WorkingCardCallbacks {
-                        on_stop: None,
-                        on_retry: Some(Arc::new(move |cx| {
-                            let id = bid_retry.clone();
-                            pane_retry.update(cx, |this, cx| {
-                                this.retry_bot_working_turn(&id, cx);
-                            });
-                        })),
-                        on_toggle_details: Some(Arc::new(move |cx| {
-                            let id = bid_toggle.clone();
-                            pane_toggle.update(cx, |this, cx| {
-                                this.toggle_bot_working_details(&id, cx);
-                            });
-                        })),
-                        on_copy_command: Some(Arc::new(move |cmd, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                        })),
-                    },
+                    callbacks: Self::build_bot_working_card_callbacks(
+                        &bot.bot_id,
+                        pane_entity.clone(),
+                    ),
                 });
             }
         }
         if active_bot_ids.len() < 2 {
             return None;
         }
-        let pane_stop_all = pane_entity;
-        Some(WorkingRoomData {
-            id: "bots-concurrent-room".to_string(),
-            room_name: room_name.to_string(),
-            entries,
-            on_stop_all: Some(Arc::new(move |cx| {
+        let on_stop_all = (!self.is_active_bot_working_turn(selected_bot)).then(|| {
+            let pane_stop_all = pane_entity;
+            Arc::new(move |cx: &mut gpui::App| {
                 let ids = active_bot_ids.clone();
                 pane_stop_all.update(cx, |this, cx| {
                     for id in &ids {
                         this.stop_bot_working_turn(id, cx);
                     }
                 });
-            })),
+            }) as crate::working_card::WorkingActionHandler
+        });
+        Some(WorkingRoomData {
+            id: "bots-concurrent-room".to_string(),
+            room_name: room_name.to_string(),
+            entries,
+            on_stop_all,
         })
     }
 
@@ -9645,7 +9659,7 @@ impl BotsPane {
         card.child(actions_row)
     }
 
-    fn build_active_room_working_card(
+    pub(crate) fn build_active_room_working_card(
         &self,
         room: &RoomSummary,
         palette: &'static ThemePalette,
@@ -9744,23 +9758,6 @@ impl BotsPane {
                     )
                 };
 
-            let per_bot_stop = if visual_state.is_active_turn() {
-                let stop_room_id = room.room_id.clone();
-                let stop_bot_id = bot_id.clone();
-                let on_halt_bot = self.on_halt_room_bot.clone();
-                let on_halt_fallback = self.callbacks.on_halt_room.clone();
-                Some(Arc::new(move |_cx: &mut gpui::App| {
-                    if let Some(handler) = on_halt_bot.as_ref() {
-                        handler(stop_room_id.clone(), Some(stop_bot_id.clone()));
-                    } else {
-                        on_halt_fallback(stop_room_id.clone());
-                    }
-                })
-                    as crate::working_card::WorkingActionHandler)
-            } else {
-                None
-            };
-
             entries.push(WorkingRoomEntry {
                 card: WorkingCardData {
                     id: format!("room-{}-{}", room.room_id, bot_id),
@@ -9781,7 +9778,7 @@ impl BotsPane {
                     waiting_in_room,
                 },
                 callbacks: WorkingCardCallbacks {
-                    on_stop: per_bot_stop,
+                    on_stop: None,
                     ..WorkingCardCallbacks::default()
                 },
             });
@@ -9790,20 +9787,11 @@ impl BotsPane {
         if entries.is_empty() {
             return None;
         }
-        let on_halt_bot = self.on_halt_room_bot.clone();
-        let on_halt = self.callbacks.on_halt_room.clone();
-        let halt_room_id = room.room_id.clone();
         Some(WorkingRoomData {
             id: room.room_id.clone(),
             room_name: format!("그룹 대화 · {}", room.name),
             entries,
-            on_stop_all: Some(Arc::new(move |_| {
-                if let Some(handler) = on_halt_bot.as_ref() {
-                    handler(halt_room_id.clone(), None);
-                } else {
-                    on_halt(halt_room_id.clone());
-                }
-            })),
+            on_stop_all: None,
         })
     }
 
@@ -9915,42 +9903,16 @@ impl BotsPane {
         let working_card =
             self.build_working_card_for_bot(bot, runs, messages, bot_liveness, palette);
 
-        if let Some(room_data) =
-            self.build_concurrent_working_room("동시 응답 중인 봇", palette, pane_entity.clone())
-        {
+        if let Some(room_data) = self.build_concurrent_working_room(
+            bot,
+            "동시 응답 중인 봇",
+            palette,
+            pane_entity.clone(),
+        ) {
             col = col.child(render_working_room(&room_data, palette));
         } else if let Some(card_data) = working_card {
-            let pane_stop = pane_entity.clone();
-            let pane_retry = pane_entity.clone();
-            let pane_toggle = pane_entity.clone();
-            let bot_id_stop = bot.bot_id.clone();
-            let bot_id_retry = bot.bot_id.clone();
-            let bot_id_toggle = bot.bot_id.clone();
-            let callbacks = WorkingCardCallbacks {
-                on_stop: card_data.visual_state.is_active_turn().then(|| {
-                    Arc::new(move |cx: &mut gpui::App| {
-                        let id = bot_id_stop.clone();
-                        pane_stop.update(cx, |this, cx| {
-                            this.stop_bot_working_turn(&id, cx);
-                        });
-                    }) as crate::working_card::WorkingActionHandler
-                }),
-                on_retry: Some(Arc::new(move |cx| {
-                    let id = bot_id_retry.clone();
-                    pane_retry.update(cx, |this, cx| {
-                        this.retry_bot_working_turn(&id, cx);
-                    });
-                })),
-                on_toggle_details: Some(Arc::new(move |cx| {
-                    let id = bot_id_toggle.clone();
-                    pane_toggle.update(cx, |this, cx| {
-                        this.toggle_bot_working_details(&id, cx);
-                    });
-                })),
-                on_copy_command: Some(Arc::new(move |cmd, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                })),
-            };
+            let callbacks =
+                Self::build_bot_working_card_callbacks(&bot.bot_id, pane_entity.clone());
             col = col.child(render_working_card(&card_data, &callbacks, palette, false));
         }
 
@@ -11247,33 +11209,6 @@ impl BotsPane {
                     .child("다음 턴 진행"),
             );
         }
-        if is_running || (!terminal && !is_completed) {
-            let on_halt = self.callbacks.on_halt_room.clone();
-            let halt_room_id = room.room_id.clone();
-            let can_halt = self.connected;
-            controls = controls.child(
-                div()
-                    .id("room-halt-btn")
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .px(px(10.0))
-                    .py(px(5.5))
-                    .rounded(px(radius::MD))
-                    .bg(danger_bg)
-                    .border_1()
-                    .border_color(danger_border)
-                    .text_color(danger_fg)
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .on_click(move |_, _, _| {
-                        if can_halt {
-                            on_halt(halt_room_id.clone());
-                        }
-                    })
-                    .child("대화 멈추기"),
-            );
-        }
         if state_upper != "ARCHIVED" {
             let room_for_toggle = room.clone();
             controls = controls.child(
@@ -11421,33 +11356,6 @@ impl BotsPane {
                             palette.ember
                         }))
                         .child(if is_speaking { "응답 중" } else { "차례" }),
-                );
-            }
-            if is_speaking && self.connected {
-                let stop_room_id = room.room_id.clone();
-                let stop_bot_id = bot_id.clone();
-                pill = pill.child(
-                    div()
-                        .id(("room-member-stop-btn", idx))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px(px(6.0))
-                        .py(px(1.5))
-                        .rounded(px(radius::PILL))
-                        .bg(danger_bg)
-                        .border_1()
-                        .border_color(danger_border)
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(danger_fg)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.dispatch_halt_room(
-                                stop_room_id.clone(),
-                                Some(stop_bot_id.clone()),
-                            );
-                        }))
-                        .child("멈춤"),
                 );
             }
             member_pills = member_pills.child(pill);
@@ -12106,7 +12014,18 @@ impl BotsPane {
             );
         }
 
+        let show_room_stop = should_render_room_composer_stop(
+            is_running,
+            &current_text,
+            !self.pending_attachments.is_empty(),
+            self.connected,
+        );
         let send_probe = self.layout_probe.clone();
+        let submit_variant_probe_key = if show_room_stop {
+            "bots-room-stop-btn"
+        } else {
+            "bots-room-send-arrow-btn"
+        };
         right_actions = right_actions.child(
             div()
                 .flex_shrink_0()
@@ -12116,10 +12035,22 @@ impl BotsPane {
                             && let Some(b) = children.first().copied()
                         {
                             map.insert("bots-room-send-btn", b);
+                            map.insert(submit_variant_probe_key, b);
                         }
                     })
                 })
-                .child(
+                .child(if show_room_stop {
+                    let halt_room_id = room.room_id.clone();
+                    render_composer_stop_button(
+                        "room-submit-btn",
+                        palette,
+                        cx.listener(move |this, _, _, _| {
+                            this.dispatch_halt_room(halt_room_id.clone(), None);
+                        }),
+                    )
+                    .flex_shrink_0()
+                    .tooltip(build_room_hint_tooltip("대화 멈추기", palette))
+                } else {
                     div()
                         .id("room-submit-btn")
                         .size(px(32.0))
@@ -12142,8 +12073,8 @@ impl BotsPane {
                             IconName::ArrowUp,
                             15.0,
                             Hsla::from(submit_style.fg),
-                        )),
-                ),
+                        ))
+                }),
         );
 
         let composer_card = composer_card
@@ -12893,7 +12824,11 @@ impl BotsPane {
                                         ),
                                 )
                             })
-                            .child(if self.is_active_bot_working_turn(bot) {
+                            .child(if should_render_bot_composer_stop(
+                                self.is_active_bot_working_turn(bot),
+                                self.composer.text(),
+                                !self.pending_attachments.is_empty(),
+                            ) {
                                 let stop_bot_id = bot.bot_id.clone();
                                 render_composer_stop_button(
                                     "bots-run-submit-btn",
@@ -19932,6 +19867,23 @@ fn room_send_mode_tooltip_text(mode: RoomSendMode) -> &'static str {
     }
 }
 
+pub(crate) fn should_render_bot_composer_stop(
+    is_active_turn: bool,
+    draft_text: &str,
+    has_attachments: bool,
+) -> bool {
+    is_active_turn && draft_text.trim().is_empty() && !has_attachments
+}
+
+pub(crate) fn should_render_room_composer_stop(
+    is_running: bool,
+    draft_text: &str,
+    has_attachments: bool,
+    connected: bool,
+) -> bool {
+    is_running && draft_text.trim().is_empty() && !has_attachments && connected
+}
+
 fn room_submit_button_tooltip(is_running: bool, mode: RoomSendMode) -> &'static str {
     if is_running && mode == RoomSendMode::StopAndSend {
         "멈추고 새 지시 보내기 (진행 중인 응답 즉시 중단)"
@@ -23024,6 +22976,25 @@ mod tests {
         assert!(room_send_mode_hint_text(RoomSendMode::StopAndSend).contains("즉시 멈추고"));
         assert!(room_send_mode_tooltip_text(RoomSendMode::StopAndSend).contains("기본 모드"));
         assert!(room_submit_button_tooltip(true, RoomSendMode::StopAndSend).contains("즉시 중단"));
+    }
+
+    #[test]
+    fn bot_composer_stop_switches_to_send_when_draft_or_attachment_present() {
+        assert!(should_render_bot_composer_stop(true, "", false));
+        assert!(should_render_bot_composer_stop(true, "   \n\t ", false));
+        assert!(!should_render_bot_composer_stop(true, "후속 질문", false));
+        assert!(!should_render_bot_composer_stop(true, "", true));
+        assert!(!should_render_bot_composer_stop(false, "", false));
+    }
+
+    #[test]
+    fn room_composer_stop_renders_only_when_running_connected_and_draft_empty() {
+        assert!(should_render_room_composer_stop(true, "", false, true));
+        assert!(should_render_room_composer_stop(true, "   \n\t ", false, true));
+        assert!(!should_render_room_composer_stop(true, "방향 수정", false, true));
+        assert!(!should_render_room_composer_stop(true, "", true, true));
+        assert!(!should_render_room_composer_stop(false, "", false, true));
+        assert!(!should_render_room_composer_stop(true, "", false, false));
     }
 
     #[test]

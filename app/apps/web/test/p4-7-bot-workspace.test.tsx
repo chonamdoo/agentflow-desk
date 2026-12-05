@@ -535,7 +535,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     );
   });
 
-  it("replaces BotWorkspace right-hand submit button with Stop square button while running with empty prompt", () => {
+  it("replaces BotWorkspace right-hand submit button with Stop square button while running or streaming with empty prompt and renders no Stop button on WorkingCard", () => {
     const onToggleBotState = vi.fn();
     const { rerender } = render(
       <BotWorkspace
@@ -551,11 +551,41 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
       { wrapper: clientWrapper },
     );
 
-    const stopBtn = screen.getByTestId("bot-run-stop-btn");
+    const workingCard = screen.getByTestId("bot-chat-working-card");
+    expect(within(workingCard).queryByRole("button", { name: /멈추기|Stop/i })).toBeNull();
+    const botForm = screen.getByTestId("bot-run-form");
+    const stopBtn = within(botForm).getByTestId("bot-run-stop-btn");
     expect(stopBtn.getAttribute("aria-label")).toBe("답변 멈추기");
-    expect(screen.queryByTestId("bot-run-submit-btn")).toBeNull();
+    expect(within(botForm).queryByTestId("bot-run-submit-btn")).toBeNull();
     fireEvent.click(stopBtn);
     expect(onToggleBotState).toHaveBeenCalledWith("bot-chief", "paused");
+
+    const promptInput = screen.getByTestId("bot-run-prompt-input");
+    fireEvent.change(promptInput, { target: { value: "후속 질문" } });
+    expect(within(botForm).queryByTestId("bot-run-stop-btn")).toBeNull();
+    expect(within(botForm).getByTestId("bot-run-submit-btn")).toBeTruthy();
+
+    fireEvent.change(promptInput, { target: { value: "" } });
+    rerender(
+      <BotWorkspace
+        bots={[SAMPLE_BOTS[1] as BotRosterItem]}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        runBusy={false}
+        streamingChatMessage={{
+          messageId: "stream-1",
+          content: "응답 작성 중...",
+          startedAt: Date.now() - 1500,
+        }}
+        onDispatchTicket={() => {}}
+        onToggleBotState={onToggleBotState}
+      />,
+    );
+    const streamingCard = screen.getByTestId("bot-chat-streaming-card");
+    expect(within(streamingCard).queryByRole("button", { name: /멈추기|Stop/i })).toBeNull();
+    expect(within(botForm).getByTestId("bot-run-stop-btn")).toBeTruthy();
 
     rerender(
       <BotWorkspace
@@ -565,6 +595,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
         studios={[]}
         afProjects={[]}
         runBusy={false}
+        streamingChatMessage={null}
         onDispatchTicket={() => {}}
         onToggleBotState={onToggleBotState}
       />,

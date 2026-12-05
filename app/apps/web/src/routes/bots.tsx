@@ -72,6 +72,7 @@ import {
   postBotRun,
   postControlHandoff,
   postCreateBot,
+  postStopBotRoom,
   postToggleEstop,
   previewPackInstall,
   readApiErrorMessage,
@@ -1035,6 +1036,46 @@ export function BotsPage({
     [triggerRefresh],
   );
 
+  const handleStopRoom = useCallback(
+    (roomId: string) => {
+      setDispatchError(null);
+      void postStopBotRoom(roomId).then((result) => {
+        if (!mountedRef.current) return;
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return;
+        }
+        const stoppedRoom = result.room;
+        if (stoppedRoom) {
+          const epoch = ++roomSyncEpochRef.current;
+          setRoomDetailsById((prev) => {
+            const existing = prev[roomId]?.detail;
+            return {
+              ...prev,
+              [roomId]: {
+                detail: existing
+                  ? {
+                      ...existing,
+                      ...stoppedRoom,
+                      members: stoppedRoom.members ?? existing.members,
+                      messages: stoppedRoom.messages ?? existing.messages,
+                      ownerCards: stoppedRoom.ownerCards ?? existing.ownerCards,
+                      workspacePath: stoppedRoom.workspacePath ?? existing.workspacePath,
+                      workspaceLabel: stoppedRoom.workspaceLabel ?? existing.workspaceLabel,
+                    }
+                  : stoppedRoom,
+                epoch,
+              },
+            };
+          });
+        }
+        void loadRoomDetail(roomId);
+        triggerRefresh();
+      });
+    },
+    [loadRoomDetail, triggerRefresh],
+  );
+
   const handleDeleteBot = useCallback(
     (botId: string) => {
       setDispatchError(null);
@@ -1474,6 +1515,7 @@ export function BotsPage({
           }}
           selectedRoomId={selectedRoomId}
           onSelectRoom={handleSelectRoom}
+          onStopRoom={handleStopRoom}
           onRefreshRoom={(roomId) => {
             void loadRoomDetail(roomId);
           }}

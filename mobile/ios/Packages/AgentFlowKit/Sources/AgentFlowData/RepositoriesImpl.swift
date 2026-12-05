@@ -1283,6 +1283,21 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         return response.status ?? "sent"
     }
 
+    public func interruptSession(sessionId: String) async throws -> String {
+        let (profile, token) = try await activeContext()
+        if profile.scope == .readonly {
+            throw DomainError.serverRefused(code: "mobile_readonly", message: "보기 전용으로 연결된 기기에서는 대화를 멈출 수 없습니다.")
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let response: SendSessionMessageResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/interrupt",
+            body: EmptyBody(),
+            bearerToken: token
+        )
+        return response.status ?? "interrupted"
+    }
+
     public func fetchIssues(projectId: String) async throws -> [IssueSummary] {
         let (profile, token) = try await activeContext()
         let encodedProject = try encodedSegment(projectId, field: "projectId")

@@ -559,16 +559,17 @@ fun BotThreadScreen(
     }
     val onOpenFormSheet = remember { { id: String -> sheetFormId = id } }
 
+    val onStopWorking: (() -> Unit)? = if (canTogglePause && !live.isTogglingBotState && bot?.isPaused == false) {
+        { onToggleBotPaused(true) }
+    } else {
+        null
+    }
+
     Column(modifier = modifier.fillMaxSize().background(tokens.bg).imePadding()) {
         BotThreadMessageList(
             bot = bot,
             connectionStatus = stream.connectionStatus,
             workingCard = workingCard,
-            onStopWorking = if (canTogglePause && !live.isTogglingBotState && bot?.isPaused == false) {
-                { onToggleBotPaused(true) }
-            } else {
-                null
-            },
             onRetryWorking = if (canTogglePause && !live.isTogglingBotState && bot?.isPaused == true) {
                 { onToggleBotPaused(false) }
             } else {
@@ -665,6 +666,9 @@ fun BotThreadScreen(
                 onAttachmentError = onChatAttachmentError,
                 onToggleDeepDrill = onToggleDeepDrill,
                 onSend = onSendChatMessage,
+                isRunning = isBotWorkingCardStoppable(workingCard, isTurnActive),
+                isStopping = live.isTogglingBotState && isBotWorkingCardStoppable(workingCard, isTurnActive) && !bot.isPaused,
+                onStop = onStopWorking,
             )
         }
     }
@@ -717,7 +721,6 @@ private fun BotThreadMessageList(
     bot: BotSummary?,
     connectionStatus: AgUiConnectionStatus,
     workingCard: WorkingCardModel?,
-    onStopWorking: (() -> Unit)?,
     onRetryWorking: (() -> Unit)?,
     historyError: String?,
     isLoadingHistory: Boolean,
@@ -1146,7 +1149,7 @@ private fun BotThreadMessageList(
             item(key = "bot-working-card", contentType = "working-card") {
                 WorkingCard(
                     model = workingCard,
-                    onStop = onStopWorking,
+                    onStop = null,
                     onRetry = onRetryWorking,
                 )
             }
@@ -1395,6 +1398,16 @@ private fun WorkflowRunCard(
             }
         }
     }
+}
+
+internal fun isBotWorkingCardStoppable(
+    workingCard: WorkingCardModel?,
+    isTurnActive: Boolean,
+): Boolean = when (workingCard?.status) {
+    WorkingStatus.RUNNING -> !workingCard.isWaiting
+    WorkingStatus.LATE -> true
+    WorkingStatus.STOPPED, WorkingStatus.FAILED, WorkingStatus.DONE -> false
+    null -> isTurnActive
 }
 
 internal fun buildBotWorkingCardModel(
@@ -1770,6 +1783,9 @@ private fun BotChatComposerSlot(
     onAttachmentError: (String) -> Unit,
     onToggleDeepDrill: () -> Unit = {},
     onSend: () -> Unit,
+    isRunning: Boolean = false,
+    isStopping: Boolean = false,
+    onStop: (() -> Unit)? = null,
 ) {
     val composer by composerStateFlow.collectAsStateWithLifecycle()
     val canSend = (composer.input.isNotBlank() || composer.attachments.isNotEmpty()) && !composer.isSending
@@ -1799,6 +1815,9 @@ private fun BotChatComposerSlot(
         isSending = composer.isSending,
         onEdit = onEdit,
         onSend = onSend,
+        isRunning = isRunning,
+        isStopping = isStopping,
+        onStop = onStop,
         onOpenPlus = if (canAttach) {
             { showAttachmentSheet = true }
         } else {

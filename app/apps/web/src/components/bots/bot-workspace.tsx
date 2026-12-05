@@ -3528,6 +3528,55 @@ export function BotWorkspace({
                 orderedBots,
               );
               const botsById = new Map(orderedBots.map((b) => [b.botId, b]));
+              const roomWorkingItemsResolved: readonly WorkingRoomItem[] =
+                roomWorkingItems && roomWorkingItems.length > 0
+                  ? roomWorkingItems.map(({ onStop: _onStop, ...item }) => item)
+                  : activeRoom.activeChainStatus === "running" && activeRoomMembers.length > 0
+                    ? (() => {
+                        const participants = activeRoomMembers
+                          .map((member) => botsById.get(member.botId))
+                          .filter((bot): bot is BotRosterItem => bot !== undefined);
+                        const hasActive = participants.some(
+                          (b) =>
+                            b.status === "thinking" ||
+                            b.status === "browsing" ||
+                            b.status === "delegating",
+                        );
+                        return participants.map((participant, idx) => {
+                          const isBotActive =
+                            participant.status === "thinking" ||
+                            participant.status === "browsing" ||
+                            participant.status === "delegating" ||
+                            (!hasActive && idx === 0);
+                          return {
+                            id: participant.botId,
+                            bot: { id: participant.botId, name: participant.name },
+                            stage: participant.status === "browsing" ? "reading" : "thinking",
+                            status:
+                              participant.status === "paused"
+                                ? "stopped"
+                                : isBotActive
+                                  ? "running"
+                                  : "waiting",
+                            startedAt: roomStartedAt,
+                          } satisfies WorkingRoomItem;
+                        });
+                      })()
+                    : [];
+              const hasActiveRoomWorkingItem = roomWorkingItemsResolved.some(
+                (item) => item.status === "running" || item.status === "late",
+              );
+              const activeRoomStopHandler = onStopRoom
+                ? () => onStopRoom(activeRoom.roomId)
+                : onToggleBotState && hasActiveRoomWorkingItem
+                  ? () => {
+                      for (const item of roomWorkingItemsResolved) {
+                        if (item.status === "running" || item.status === "late") {
+                          onToggleBotState(item.id, "paused");
+                        }
+                      }
+                    }
+                  : undefined;
               return (
                 <section data-testid="room-thread-view" className="flex flex-col gap-3">
                   <header className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
@@ -3600,68 +3649,13 @@ export function BotWorkspace({
                     })}
                   </div>
 
-                  {(() => {
-                    const items: readonly WorkingRoomItem[] =
-                      roomWorkingItems && roomWorkingItems.length > 0
-                        ? roomWorkingItems
-                        : activeRoom.activeChainStatus === "running" && bots.length > 0
-                          ? (() => {
-                              const participants = bots.slice(
-                                0,
-                                Math.max(1, activeRoom.memberCount),
-                              );
-                              const hasActive = participants.some(
-                                (b) =>
-                                  b.status === "thinking" ||
-                                  b.status === "browsing" ||
-                                  b.status === "delegating",
-                              );
-                              return participants.map((participant, idx) => {
-                                const isBotActive =
-                                  participant.status === "thinking" ||
-                                  participant.status === "browsing" ||
-                                  participant.status === "delegating" ||
-                                  (!hasActive && idx === 0);
-                                return {
-                                  id: participant.botId,
-                                  bot: { id: participant.botId, name: participant.name },
-                                  stage: participant.status === "browsing" ? "reading" : "thinking",
-                                  status:
-                                    participant.status === "paused"
-                                      ? "stopped"
-                                      : isBotActive
-                                        ? "running"
-                                        : "waiting",
-                                  startedAt: roomStartedAt,
-                                  onStop: onToggleBotState
-                                    ? () => onToggleBotState(participant.botId, "paused")
-                                    : undefined,
-                                } satisfies WorkingRoomItem;
-                              });
-                            })()
-                          : [];
-                    if (items.length === 0) return null;
-                    return (
-                      <WorkingRoom
-                        roomName={activeRoom.name}
-                        items={items}
-                        onStopAll={
-                          onStopRoom
-                            ? () => onStopRoom(activeRoom.roomId)
-                            : onToggleBotState
-                              ? () => {
-                                  for (const item of items) {
-                                    if (item.status === "running" || item.status === "late") {
-                                      onToggleBotState(item.id, "paused");
-                                    }
-                                  }
-                                }
-                              : undefined
-                        }
-                        testId="room-working-panel"
-                      />
-                    );
-                  })()}
+                  {roomWorkingItemsResolved.length > 0 ? (
+                    <WorkingRoom
+                      roomName={activeRoom.name}
+                      items={roomWorkingItemsResolved}
+                      testId="room-working-panel"
+                    />
+                  ) : null}
 
                   {activeRoomHalted ? (
                     <div style={toneSurfaceStyle("taint")} className="rounded-[12px] p-3.5 text-xs">
@@ -4061,15 +4055,17 @@ export function BotWorkspace({
                             ) : null}
                           </div>
                         </div>
-                        {activeRoom.activeChainStatus === "running" &&
+                        {(activeRoom.activeChainStatus === "running" || hasActiveRoomWorkingItem) &&
+                        !estopActive &&
+                        !activeRoomSendBusy &&
                         !activeRoomPrompt.trim() &&
                         activeRoomAttachments.length === 0 &&
-                        onStopRoom ? (
+                        activeRoomStopHandler ? (
                           <button
                             type="button"
                             data-testid="room-composer-stop-btn"
                             aria-label="대화 멈추기"
-                            onClick={() => onStopRoom(activeRoom.roomId)}
+                            onClick={activeRoomStopHandler}
                             className="ds-press inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s3,var(--secondary))] text-foreground shadow-[var(--lift-1)] hover:shadow-[var(--lift-2)]"
                           >
                             <Square className="size-3 fill-current" />

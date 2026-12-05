@@ -66,7 +66,6 @@ import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.components.BotToolActivityStrip
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
-import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.FilterPill
@@ -193,7 +192,6 @@ fun RoomThreadScreen(
     onDismissCommitHandoff: () -> Unit = {},
     onUpdateRoom: (name: String?, botIds: List<String>?, mode: String?) -> Unit,
     onStopRoom: () -> Unit,
-    onStopBot: (String) -> Unit = {},
     onLoadOlderMessages: () -> Unit = {},
     onRetry: () -> Unit,
     onBack: () -> Unit,
@@ -343,10 +341,6 @@ fun RoomThreadScreen(
                 RoomHeaderSection(
                     room = room,
                     participants = memberBots,
-                    canStop = canMutate && room.isRunning && !state.isStopping,
-                    isStopping = state.isStopping,
-                    onStopRoom = onStopRoom,
-                    onStopBot = onStopBot,
                 )
             }
             val haltReason = room.haltReason
@@ -517,7 +511,7 @@ fun RoomThreadScreen(
                 item(key = "room-working-card", contentType = "working-card") {
                     WorkingCard(
                         model = workingCard,
-                        onStop = if (canMutate && !state.isStopping) onStopRoom else null,
+                        onStop = null,
                     )
                 }
             }
@@ -540,7 +534,8 @@ fun RoomThreadScreen(
                 attachments = state.attachments,
                 isSending = state.isSending,
                 canSend = canMutate && (state.composerInput.isNotBlank() || state.attachments.isNotEmpty()) && !state.isSending,
-                isRunning = room.isRunning,
+                isRunning = isLiveActive,
+                isStopping = state.isStopping,
                 isCompleted = room.isCompleted,
                 hasPendingAskOwner = hasPendingAskOwner,
                 selectedSendMode = state.selectedSendMode,
@@ -558,6 +553,11 @@ fun RoomThreadScreen(
                 onAttachmentError = onAttachmentError,
                 onInsertMention = onInsertMention,
                 onSend = onSendMessage,
+                onStop = resolveRoomComposerStopAction(
+                    canMutate = canMutate,
+                    isStopping = state.isStopping,
+                    onStopRoom = onStopRoom,
+                ),
             )
         }
     }
@@ -667,39 +667,30 @@ internal fun buildRoomAwaitingWorkingCard(
     )
 }
 
+internal fun resolveRoomComposerStopAction(
+    canMutate: Boolean,
+    isStopping: Boolean,
+    onStopRoom: () -> Unit,
+): (() -> Unit)? = if (canMutate && !isStopping) onStopRoom else null
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RoomHeaderSection(
     room: RoomSummary,
     participants: List<RoomParticipantInfo>,
-    canStop: Boolean,
-    isStopping: Boolean,
-    onStopRoom: () -> Unit,
-    onStopBot: (String) -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Row(
+        Column(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                ScreenTitle(room.name)
-                Text(
-                    text = room.detailLine,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg3,
-                )
-            }
-            if (canStop || isStopping) {
-                DangerActionButton(
-                    label = if (isStopping) "멈추는 중…" else "멈추기",
-                    onClick = onStopRoom,
-                    enabled = canStop && !isStopping,
-                    icon = DsIcons.Stop,
-                )
-            }
+            ScreenTitle(room.name)
+            Text(
+                text = room.detailLine,
+                style = MaterialTheme.typography.bodyMedium,
+                color = tokens.fg3,
+            )
         }
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -762,17 +753,6 @@ private fun RoomHeaderSection(
                                 color = tokens.fg3,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (isSpeaking && canStop) {
-                            Text(
-                                text = "멈추기",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = tokens.failed,
-                                modifier = Modifier
-                                    .clip(pillShape)
-                                    .clickable(role = Role.Button) { onStopBot(member.botId) }
-                                    .padding(horizontal = 4.dp, vertical = 2.dp),
                             )
                         }
                     }
@@ -1392,6 +1372,7 @@ private fun RoomComposerBar(
     isSending: Boolean,
     canSend: Boolean,
     isRunning: Boolean,
+    isStopping: Boolean = false,
     isCompleted: Boolean,
     hasPendingAskOwner: Boolean,
     selectedSendMode: RoomSendMode,
@@ -1409,6 +1390,7 @@ private fun RoomComposerBar(
     onAttachmentError: (String) -> Unit,
     onInsertMention: (String) -> Unit,
     onSend: () -> Unit,
+    onStop: (() -> Unit)? = null,
 ) {
     var showAttachmentSheet by remember(roomKey) { mutableStateOf(false) }
     val picker = rememberChatAttachmentPicker(
@@ -1486,6 +1468,9 @@ private fun RoomComposerBar(
             isSending = isSending,
             onEdit = onEdit,
             onSend = onSend,
+            isRunning = isRunning,
+            isStopping = isStopping,
+            onStop = onStop,
             onOpenPlus = { showAttachmentSheet = true },
             showModelPicker = false,
             attachments = attachments,

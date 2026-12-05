@@ -1053,4 +1053,98 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       stopRealtime();
     }
   });
+
+  it("wires BotsPage room composer stop button to POST /api/bots/rooms/:roomId/stop and refreshes room state", async () => {
+    let roomRunning = true;
+    const stopCalls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.endsWith("/api/bots/status")) {
+        return jsonResponse({ estop: false, estopEpoch: 0, guaranteeGrade: "G1" });
+      }
+      if (url.endsWith("/api/bots")) {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-chief",
+              slug: "chief",
+              displayName: "Chief Bot",
+              kind: "primary",
+              role: "Coordinator",
+              soulSha256: HEX_A,
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/bots/rooms")) {
+        return jsonResponse({
+          rooms: [
+            {
+              roomId: "room-live-stop",
+              name: "라이브 정지 룸",
+              memberCount: 1,
+              members: ["bot-chief"],
+              activeChainStatus: roomRunning ? "running" : "idle",
+              state: roomRunning ? "TURN_ACTIVE" : "IDLE",
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/api/bots/rooms/room-live-stop/stop") && method === "POST") {
+        stopCalls.push(url);
+        roomRunning = false;
+        return jsonResponse({
+          room: {
+            roomId: "room-live-stop",
+            name: "라이브 정지 룸",
+            memberCount: 1,
+            members: ["bot-chief"],
+            activeChainStatus: "idle",
+            state: "IDLE",
+          },
+        });
+      }
+      if (url.endsWith("/api/bots/rooms/room-live-stop")) {
+        return jsonResponse({
+          room: {
+            roomId: "room-live-stop",
+            name: "라이브 정지 룸",
+            memberCount: 1,
+            members: ["bot-chief"],
+            activeChainStatus: roomRunning ? "running" : "idle",
+            state: roomRunning ? "TURN_ACTIVE" : "IDLE",
+            messages: [],
+            ownerCards: [],
+          },
+        });
+      }
+      if (url.includes("/api/bots/")) {
+        return jsonResponse({});
+      }
+      return jsonResponse({});
+    });
+
+    renderWithClient(<BotsPage routeRoomId="room-live-stop" />, createMockClient(), {
+      withRouter: true,
+    });
+
+    const stopBtn = await screen.findByTestId("room-composer-stop-btn");
+    const workingPanel = screen.getByTestId("room-working-panel");
+    expect(within(workingPanel).queryByRole("button", { name: /멈추기|Stop/i })).toBeNull();
+
+    fireEvent.click(stopBtn);
+    await waitFor(() => {
+      expect(stopCalls).toHaveLength(1);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId("room-composer-stop-btn")).toBeNull();
+    });
+  });
 });

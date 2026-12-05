@@ -1067,6 +1067,16 @@ public final class AppStores {
                         dispatch(.sendFailed(sessionId: sessionId, message: Self.errorMessage(error), sendToken: sendToken))
                     }
                 }
+            case .postInterruptSession(let sessionId):
+                Task {
+                    do {
+                        _ = try await projectRepo.interruptSession(sessionId: sessionId)
+                        dispatch(.sessionInterrupted(sessionId: sessionId))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.interruptFailed(sessionId: sessionId, message: Self.errorMessage(error)))
+                    }
+                }
             }
         }
     }

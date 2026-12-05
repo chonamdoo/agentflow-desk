@@ -1069,6 +1069,7 @@ public struct OrchestratorState: Sendable, Equatable {
     public var isFetching: Bool
     public var loadGeneration: Int
     public var isSending: Bool
+    public var isInterrupting: Bool
     public var isAwaitingReply: Bool
     public var activeSendToken: Int?
     public var nextSendToken: Int
@@ -1087,6 +1088,7 @@ public struct OrchestratorState: Sendable, Equatable {
         isFetching: Bool = false,
         loadGeneration: Int = 0,
         isSending: Bool = false,
+        isInterrupting: Bool = false,
         isAwaitingReply: Bool = false,
         activeSendToken: Int? = nil,
         nextSendToken: Int = 0,
@@ -1104,6 +1106,7 @@ public struct OrchestratorState: Sendable, Equatable {
         self.isFetching = isFetching
         self.loadGeneration = loadGeneration
         self.isSending = isSending
+        self.isInterrupting = isInterrupting
         self.isAwaitingReply = isAwaitingReply
         self.activeSendToken = activeSendToken
         self.nextSendToken = nextSendToken
@@ -1384,6 +1387,7 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var hasPendingResync: Bool
     public var loadGeneration: Int
     public var isSending: Bool
+    public var isInterrupting: Bool
     public var isAwaitingReply: Bool
     public var awaitingReplyBaselineCount: Int?
     public var awaitingReplyIdlePolls: Int
@@ -1407,6 +1411,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         hasPendingResync: Bool = false,
         loadGeneration: Int = 0,
         isSending: Bool = false,
+        isInterrupting: Bool = false,
         isAwaitingReply: Bool = false,
         awaitingReplyBaselineCount: Int? = nil,
         awaitingReplyIdlePolls: Int = 0,
@@ -1429,6 +1434,7 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.hasPendingResync = hasPendingResync
         self.loadGeneration = loadGeneration
         self.isSending = isSending
+        self.isInterrupting = isInterrupting
         self.isAwaitingReply = isAwaitingReply
         self.awaitingReplyBaselineCount = awaitingReplyBaselineCount
         self.awaitingReplyIdlePolls = awaitingReplyIdlePolls
@@ -1462,6 +1468,9 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case sendMessage
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
     case sendFailed(sessionId: String, message: String, sendToken: Int)
+    case interruptSession
+    case sessionInterrupted(sessionId: String)
+    case interruptFailed(sessionId: String, message: String)
     case realtimeProgress(turnId: String? = nil, label: String?)
     case realtimeTerminal(turnId: String? = nil)
 }
@@ -1475,6 +1484,7 @@ public enum ProjectSessionEffect: Sendable, Equatable {
         model: ComposerModel? = nil,
         attachments: [ChatAttachmentDraft] = []
     )
+    case postInterruptSession(sessionId: String)
 }
 
 public struct ProjectSessionPollPolicy: Sendable, Equatable {
@@ -1522,6 +1532,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.selectedModel = nil
                 next.activeSendToken = nil
                 next.isSending = false
+                next.isInterrupting = false
                 next.isAwaitingReply = false
                 next.awaitingReplyBaselineCount = nil
                 next.awaitingReplyIdlePolls = 0
@@ -1704,6 +1715,37 @@ public struct ProjectSessionReducer: MviReducer {
             next.errorMessage = message
             return ReduceResult(state: next)
 
+        case .interruptSession:
+            guard !next.sessionId.isEmpty, !next.isInterrupting else {
+                return ReduceResult(state: next)
+            }
+            next.isInterrupting = true
+            next.errorMessage = nil
+            return ReduceResult(state: next, effects: [.postInterruptSession(sessionId: next.sessionId)])
+
+        case .sessionInterrupted(let interruptedSessionId):
+            guard next.sessionId == interruptedSessionId else {
+                return ReduceResult(state: next)
+            }
+            next.isInterrupting = false
+            next.isAwaitingReply = false
+            next.awaitingReplyBaselineCount = nil
+            next.awaitingReplyIdlePolls = 0
+            next.liveProgressLabel = nil
+            next.turnStartedAt = nil
+            next.errorMessage = nil
+            next.loadGeneration += 1
+            next.isFetching = true
+            return ReduceResult(state: next, effects: [.fetchSession(sessionId: interruptedSessionId, generation: next.loadGeneration)])
+
+        case .interruptFailed(let failedSessionId, let message):
+            guard next.sessionId == failedSessionId else {
+                return ReduceResult(state: next)
+            }
+            next.isInterrupting = false
+            next.errorMessage = message
+            return ReduceResult(state: next)
+
         case .realtimeProgress(let turnId, let label):
             if let turnId = turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
                !turnId.isEmpty,
@@ -1723,6 +1765,7 @@ public struct ProjectSessionReducer: MviReducer {
                 next.livenessGuard.markTurnTerminal(turnId)
             }
             next.liveProgressLabel = nil
+            next.isInterrupting = false
             next.isAwaitingReply = false
             next.awaitingReplyBaselineCount = nil
             next.awaitingReplyIdlePolls = 0

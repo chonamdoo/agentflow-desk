@@ -1,7 +1,10 @@
 import type { Snapshot } from "@codeden/contracts";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { SessionComposer } from "@/components/composer/composer";
 import { ApprovalCard } from "@/components/thread/cards/approval-card";
+import { FirstMessage } from "@/components/thread/first-message";
+import { ThreadView } from "@/components/thread/thread-view";
 import { TimelineRowView } from "@/components/thread/timeline-row";
 import { Transcript } from "@/components/thread/transcript";
 import { WorkGroup } from "@/components/thread/work/work-group";
@@ -14,6 +17,7 @@ import {
   type WorkingStep,
 } from "@/components/thread/working-card";
 import { createMockClient } from "@/lib/api/mock";
+import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { snapshotKey } from "@/lib/queries";
 import { applyAgentEvent, emptyTranscript } from "@/lib/transcript/reducer";
 import { renderWithClient } from "./utils";
@@ -476,6 +480,7 @@ describe("WorkingCard", () => {
 
     const card = screen.getByTestId("working-turn-t-1");
     expect(card.querySelector(".wk-hd")?.hasAttribute("data-plain")).toBe(true);
+    expect(within(card).queryByRole("button", { name: /멈추기|Stop/i })).toBeNull();
     expect(card.textContent).toContain("파일 읽음");
     expect(card.textContent).toContain("명령 실행 중");
     expect(container.querySelector('[role="progressbar"]')).toBeNull();
@@ -606,7 +611,7 @@ describe("WorkingCard", () => {
     expect(transcriptEl.textContent).not.toContain("guard-hook");
   });
 
-  it("hides internal orchestration MCP calls in WorkGroup and Transcript, keeps WorkingCard <=3 deduplicated steps with inline Stop wired", async () => {
+  it("hides internal orchestration MCP calls in WorkGroup and Transcript, keeps WorkingCard <=3 deduplicated steps, and places Stop only in the composer", async () => {
     const mcpPmCall = {
       id: "mcp-1",
       kind: "tool_call" as const,
@@ -709,19 +714,38 @@ describe("WorkingCard", () => {
     }
 
     const interrupt = vi.fn(async () => undefined);
+    const runningSession = makeSession({
+      id: "s-orch",
+      projectId: "p-storefront",
+      role: "orchestrator",
+      status: "running",
+      provider: "claude",
+      purpose: "Orchestrate task",
+      workKey: "role:orchestrator",
+    });
     renderWithClient(
-      <TimelineRowView
-        row={{ key: "working:t-orch", type: "working", turn }}
-        sessionId="s-orch"
-        transcript={transcript}
-        threadId="th-orch"
-      />,
+      <>
+        <TimelineRowView
+          row={{ key: "working:t-orch", type: "working", turn }}
+          sessionId="s-orch"
+          transcript={transcript}
+          threadId="th-orch"
+        />
+        <SessionComposer session={runningSession} running />
+      </>,
       { ...createMockClient(), interrupt },
     );
     const card = screen.getByTestId("working-turn-t-orch");
-    const stopBtn = within(card).getByRole("button", { name: "멈추기" });
-    fireEvent.click(stopBtn);
+    expect(within(card).queryByRole("button", { name: /멈추기|Stop/i })).toBeNull();
+    const stopButtons = screen.getAllByRole("button", { name: /멈추기|Stop/i });
+    expect(stopButtons).toHaveLength(1);
+    expect(stopButtons[0]?.getAttribute("aria-label")).toBe("답변 멈추기");
+    fireEvent.click(stopButtons[0] as HTMLElement);
     await waitFor(() => expect(interrupt).toHaveBeenCalledWith("s-orch"));
+
+    render(<FirstMessage input={{ text: "초기 메시지", attachments: [] }} status="starting" />);
+    const firstMsgWorking = screen.getByTestId("first-message-working");
+    expect(within(firstMsgWorking).queryByRole("button", { name: /멈추기|Stop/i })).toBeNull();
 
     const { container: transcriptEl } = renderWithClient(
       <Transcript transcript={transcript} threadId="th-orch" sessionId="s-orch" />,
@@ -897,5 +921,102 @@ describe("WorkingCard", () => {
     expect(stepRows[1]?.hasAttribute("data-fail")).toBe(true);
     expect(stepRows[1]?.querySelector(".ok")).toBeNull();
     expect(stepRows[1]?.querySelector(".fail")).not.toBeNull();
+  });
+
+  it("renders exactly one Stop button in ThreadView (composer only) with zero Stop buttons in subagent-wait-strip, queued-messages, or WorkingCard", async () => {
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const session = makeSession({
+      id: "s-unify-thread",
+      projectId: "p-storefront",
+      role: "agent",
+      status: "running",
+      provider: "claude",
+      purpose: "Verify single composer stop",
+      workKey: "issue:unify",
+      rootThreadId: "th-unify",
+    });
+    const interrupt = vi.fn(async () => undefined);
+    const client = {
+      ...baseClient,
+      interrupt,
+      getSnapshot: async (): Promise<Snapshot> => ({
+        ...baseSnap,
+        sessions: [session, ...baseSnap.sessions],
+      }),
+      getSessionSnapshot: async () => ({
+        session,
+        seq: 3,
+        threads: [
+          {
+            id: "th-unify",
+            sessionId: session.id,
+            parentThreadId: null,
+            parentItemId: null,
+            title: null,
+            agentType: null,
+            createdAt: "2026-11-27T06:00:00.000Z",
+          },
+        ],
+        turns: [
+          {
+            id: "t-unify-1",
+            threadId: "th-unify",
+            sessionId: session.id,
+            status: "running" as const,
+            kind: "work" as const,
+            startedAt: "2026-11-27T06:00:01.000Z",
+            completedAt: null,
+            error: null,
+          },
+        ],
+        items: [
+          {
+            sessionId: session.id,
+            threadId: "th-unify",
+            turnId: "t-unify-1",
+            position: 0,
+            createdAt: "2026-11-27T06:00:02.000Z",
+            updatedAt: "2026-11-27T06:00:02.000Z",
+            item: {
+              id: "sub-1",
+              kind: "subagent" as const,
+              status: "in_progress" as const,
+              childThreadId: "th-child-1",
+              agentType: "explore",
+              description: "Inspecting workspace",
+            },
+          },
+        ],
+        earlierTurns: 0,
+        hasMoreTurns: false,
+      }),
+      queue: {
+        ...baseClient.queue,
+        list: async () => [
+          {
+            id: "q-unify-1",
+            sessionId: session.id,
+            from: "user" as const,
+            input: { text: "Next follow-up", attachments: [] },
+            createdAt: "2026-11-27T06:00:03.000Z",
+          },
+        ],
+      },
+    };
+
+    renderWithClient(<ThreadView sessionId={session.id} />, client, { withRouter: true });
+
+    const subagentStrip = await screen.findByTestId("subagent-wait-strip");
+    expect(within(subagentStrip).queryByRole("button", { name: /Stop|멈추기/i })).toBeNull();
+
+    const queuedTray = await screen.findByTestId("queued-messages");
+    expect(within(queuedTray).queryByRole("button", { name: /Stop|멈추기/i })).toBeNull();
+
+    const stopButtons = await screen.findAllByRole("button", { name: /Stop|멈추기/i });
+    expect(stopButtons).toHaveLength(1);
+    expect(stopButtons[0]?.getAttribute("aria-label")).toBe("답변 멈추기");
+    fireEvent.click(stopButtons[0] as HTMLElement);
+    await waitFor(() => expect(interrupt).toHaveBeenCalledWith(session.id));
   });
 });

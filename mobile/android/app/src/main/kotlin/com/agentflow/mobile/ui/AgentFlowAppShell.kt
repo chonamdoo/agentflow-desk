@@ -629,7 +629,6 @@ fun AgentFlowAppShell(
                             roomThreadViewModel.updateRoom(nextName, nextBotIds, nextMode)
                         },
                         onStopRoom = { roomThreadViewModel.stopRoom() },
-                        onStopBot = { botId -> roomThreadViewModel.stopRoom(botId = botId) },
                         onLoadOlderMessages = roomThreadViewModel::loadOlderMessages,
                         onRetry = roomThreadViewModel::refresh,
                         onBack = ::pop,

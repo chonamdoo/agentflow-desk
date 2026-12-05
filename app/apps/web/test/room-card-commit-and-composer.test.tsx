@@ -11,7 +11,12 @@ import {
   reconcileRoomReplyTarget,
   resolveRoomWorkspaceLabel,
 } from "@/components/bots/bot-workspace";
-import { commitRoomCard, fetchBotRoomDetail, postBotRoomMessage } from "@/components/bots/bots-api";
+import {
+  commitRoomCard,
+  fetchBotRoomDetail,
+  postBotRoomMessage,
+  postStopBotRoom,
+} from "@/components/bots/bots-api";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { newSessionDraftKey, useComposerStore } from "@/stores/composer";
@@ -312,6 +317,52 @@ describe("Group Room API clients (commitRoomCard, postBotRoomMessage, fetchBotRo
     expect(detail?.workspaceLabel).toBe("테스트");
     expect(detail?.messages?.[0]?.durationMs).toBe(3200);
     expect(detail?.messages?.[1]?.durationMs).toBe(5400);
+  });
+
+  it("posts room stop to /api/bots/rooms/:roomId/stop and parses stopped room or API error", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse({
+          room: {
+            roomId: "room stop/1",
+            name: "중단 방",
+            memberCount: 2,
+            members: ["bot-research", "bot-architect"],
+            activeChainStatus: "idle",
+            state: "IDLE",
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error: {
+              code: "room_not_found",
+              message: "그룹 방을 찾을 수 없습니다.",
+            },
+          },
+          404,
+        ),
+      );
+
+    const okRes = await postStopBotRoom("room stop/1");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchSpy.mock.calls[0] ?? [];
+    expect(String(url)).toContain("/api/bots/rooms/room%20stop%2F1/stop");
+    expect(init?.method).toBe("POST");
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      expect(okRes.room?.roomId).toBe("room stop/1");
+      expect(okRes.room?.activeChainStatus).toBe("idle");
+    }
+
+    const errRes = await postStopBotRoom("room-missing");
+    expect(errRes.ok).toBe(false);
+    if (!errRes.ok) {
+      expect(errRes.statusCode).toBe(404);
+      expect(errRes.code).toBe("room_not_found");
+    }
   });
 });
 
@@ -1355,6 +1406,173 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.submit(composerForm);
     await waitFor(() => {
       expect(replyPill.textContent).toBe("답장: 자동");
+    });
+  });
+
+  it("unifies Group Room Stop into the composer only and omits Stop buttons on WorkingRoom", async () => {
+    const onStopRoom = vi.fn();
+    const onToggleBotState = vi.fn();
+    const leakedPerItemStop = vi.fn();
+    const runningRoom: BotRoomSummary = {
+      roomId: "room-stop-unify",
+      name: "통합 정지 테스트 룸",
+      memberCount: 2,
+      members: ["bot-research", "bot-architect"],
+      activeChainStatus: "running",
+    };
+    const runningBots: BotRosterItem[] = SAMPLE_BOTS.map((bot, idx) => ({
+      ...bot,
+      status: idx === 0 ? "thinking" : "browsing",
+    }));
+
+    const { rerender } = render(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={runningBots}
+          rooms={[runningRoom]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-stop-unify"
+          onStopRoom={onStopRoom}
+          onToggleBotState={onToggleBotState}
+          onDispatchTicket={vi.fn()}
+          roomWorkingItems={[
+            {
+              id: "bot-research",
+              bot: { id: "bot-research", name: "리서치 봇" },
+              stage: "thinking",
+              status: "running",
+              onStop: leakedPerItemStop,
+            },
+            {
+              id: "bot-architect",
+              bot: { id: "bot-architect", name: "설계 봇" },
+              stage: "reading",
+              status: "running",
+              onStop: leakedPerItemStop,
+            },
+          ]}
+        />
+      </ClientProvider>,
+    );
+
+    const workingPanel = screen.getByTestId("room-working-panel");
+    expect(within(workingPanel).queryByRole("button", { name: /멈추기|Stop/i })).toBeNull();
+
+    const composerForm = screen.getByTestId("room-composer-form");
+    const stopBtn = within(composerForm).getByTestId("room-composer-stop-btn");
+    expect(stopBtn.getAttribute("aria-label")).toBe("대화 멈추기");
+    expect(within(composerForm).queryByTestId("room-composer-submit-btn")).toBeNull();
+    fireEvent.click(stopBtn);
+    expect(onStopRoom).toHaveBeenCalledWith("room-stop-unify");
+    expect(leakedPerItemStop).not.toHaveBeenCalled();
+
+    const roomInput = screen.getByTestId("room-composer-input");
+    fireEvent.change(roomInput, { target: { value: "추가 지시" } });
+    expect(within(composerForm).queryByTestId("room-composer-stop-btn")).toBeNull();
+    expect(within(composerForm).getByTestId("room-composer-submit-btn")).toBeTruthy();
+
+    fireEvent.change(roomInput, { target: { value: "" } });
+    expect(within(composerForm).getByTestId("room-composer-stop-btn")).toBeTruthy();
+
+    const fileInput = screen.getByTestId("room-file-input") as HTMLInputElement;
+    const attached = new File(["hello"], "note.txt", { type: "text/plain" });
+    fireEvent.change(fileInput, { target: { files: [attached] } });
+    await screen.findByText("note.txt");
+    expect(within(composerForm).queryByTestId("room-composer-stop-btn")).toBeNull();
+    expect(within(composerForm).getByTestId("room-composer-submit-btn")).toBeTruthy();
+
+    const unrelatedBot: BotRosterItem = {
+      ...(SAMPLE_BOTS[0] as BotRosterItem),
+      botId: "bot-unrelated",
+      name: "무관한 봇",
+      isPrimary: true,
+      status: "thinking",
+    };
+    const memberOnlyRoom: BotRoomSummary = {
+      ...runningRoom,
+      roomId: "room-stop-fallback",
+      memberCount: 1,
+      members: ["bot-architect"],
+    };
+
+    rerender(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={[unrelatedBot, runningBots[1] as BotRosterItem]}
+          rooms={[memberOnlyRoom]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-stop-fallback"
+          onToggleBotState={onToggleBotState}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+
+    const fallbackPanel = screen.getByTestId("room-working-panel");
+    expect(within(fallbackPanel).queryByRole("button", { name: /멈추기|Stop/i })).toBeNull();
+    expect(fallbackPanel.textContent).not.toContain("무관한 봇");
+    const fallbackStopBtn = within(screen.getByTestId("room-composer-form")).getByTestId(
+      "room-composer-stop-btn",
+    );
+    fireEvent.click(fallbackStopBtn);
+    expect(onToggleBotState).toHaveBeenCalledTimes(1);
+    expect(onToggleBotState).toHaveBeenCalledWith("bot-architect", "paused");
+
+    rerender(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={runningBots}
+          rooms={[runningRoom]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-stop-unify"
+          estopActive
+          onStopRoom={onStopRoom}
+          onToggleBotState={onToggleBotState}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+    expect(
+      within(screen.getByTestId("room-composer-form")).queryByTestId("room-composer-stop-btn"),
+    ).toBeNull();
+
+    let resolveRoomSend!: (val: { ok: true; room: null; message: null }) => void;
+    const pendingRoomSend = new Promise<{ ok: true; room: null; message: null }>((resolve) => {
+      resolveRoomSend = resolve;
+    });
+    const onSendRoomMessage = vi.fn().mockReturnValueOnce(pendingRoomSend);
+    rerender(
+      <ClientProvider client={createMockClient()}>
+        <BotWorkspace
+          bots={runningBots}
+          rooms={[runningRoom]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="room-stop-unify"
+          onStopRoom={onStopRoom}
+          onSendRoomMessage={onSendRoomMessage}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>,
+    );
+    const busyInput = screen.getByTestId("room-composer-input");
+    fireEvent.change(busyInput, { target: { value: "조타 지시" } });
+    fireEvent.submit(screen.getByTestId("room-composer-form"));
+    expect(
+      within(screen.getByTestId("room-composer-form")).queryByTestId("room-composer-stop-btn"),
+    ).toBeNull();
+    resolveRoomSend({ ok: true, room: null, message: null });
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("room-composer-form")).getByTestId("room-composer-stop-btn"),
+      ).toBeTruthy();
     });
   });
 });

@@ -521,6 +521,7 @@ public protocol ProjectRepository: Sendable {
         model: ComposerModel?,
         attachments: [ChatAttachmentDraft]
     ) async throws -> String
+    func interruptSession(sessionId: String) async throws -> String
 }
 
 public extension ProjectRepository {
@@ -531,6 +532,10 @@ public extension ProjectRepository {
         attachments: [ChatAttachmentDraft]
     ) async throws -> String {
         try await sendSessionMessage(sessionId: sessionId, text: text, model: model)
+    }
+
+    func interruptSession(sessionId: String) async throws -> String {
+        "interrupted"
     }
 }
 

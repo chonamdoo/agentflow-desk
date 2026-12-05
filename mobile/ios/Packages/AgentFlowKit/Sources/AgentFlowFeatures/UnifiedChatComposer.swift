@@ -7,6 +7,14 @@ import PhotosUI
 import UIKit
 #endif
 
+struct ComposerActionFramePreferenceKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
 struct UnifiedComposerModelConfig {
     let repository: any ComposerModelRepository
     let target: ComposerModelTarget?
@@ -63,6 +71,9 @@ struct UnifiedChatComposer: View {
     let isSending: Bool
     let canSend: Bool
     let isInputDisabled: Bool
+    let isRunning: Bool
+    let isStopping: Bool
+    let onStop: (() -> Void)?
     var isFocused: FocusState<Bool>.Binding
     let quickActions: [HomeComposerQuickAction]
     let onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)?
@@ -82,6 +93,9 @@ struct UnifiedChatComposer: View {
         isSending: Bool,
         canSend: Bool,
         isInputDisabled: Bool = false,
+        isRunning: Bool = false,
+        isStopping: Bool = false,
+        onStop: (() -> Void)? = nil,
         isFocused: FocusState<Bool>.Binding,
         quickActions: [HomeComposerQuickAction] = [],
         onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)? = nil,
@@ -100,6 +114,9 @@ struct UnifiedChatComposer: View {
         self.isSending = isSending
         self.canSend = canSend
         self.isInputDisabled = isInputDisabled
+        self.isRunning = isRunning
+        self.isStopping = isStopping
+        self.onStop = onStop
         self.isFocused = isFocused
         self.quickActions = quickActions
         self.onQuickAction = onQuickAction
@@ -349,30 +366,113 @@ struct UnifiedChatComposer: View {
                             }
                         )
 
-                        Button {
-                            submitWithVoiceStop()
-                        } label: {
-                            Circle()
-                                .fill(palette.action.opacity(canSend ? 1.0 : 0.28))
-                                .frame(width: 34, height: 34)
-                                .overlay {
-                                    if isSending {
+                        let currentAttachments = attachments?.wrappedValue ?? []
+                        if Self.showsStoppingIndicator(
+                            isStopping: isStopping,
+                            isSending: isSending,
+                            text: text,
+                            attachments: currentAttachments
+                        ) {
+                            Button {} label: {
+                                Circle()
+                                    .fill(isDark ? palette.s3 : palette.action.opacity(0.28))
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: 1)
+                                    )
+                                    .frame(width: 34, height: 34)
+                                    .overlay {
                                         ProgressView()
                                             .controlSize(.small)
-                                            .tint(palette.actionInk)
-                                    } else {
-                                        Image(systemName: "arrow.up")
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundStyle(palette.actionInk)
+                                            .tint(isDark ? palette.fg : palette.actionInk)
                                     }
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(TactilePillButtonStyle())
+                            .composerDisabled(true)
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear.preference(
+                                        key: ComposerActionFramePreferenceKey.self,
+                                        value: ["composer-stopping-indicator": proxy.frame(in: .global)]
+                                    )
                                 }
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Circle())
+                            )
+                            .accessibilityLabel("중단 중")
+                            .accessibilityIdentifier("composer-stopping-indicator")
+                        } else if Self.showsStopButton(
+                            isRunning: isRunning,
+                            isSending: isSending,
+                            isStopping: isStopping,
+                            text: text,
+                            attachments: currentAttachments,
+                            hasStopHandler: onStop != nil
+                        ), let onStop {
+                            Button {
+                                voiceController.stopListening()
+                                onStop()
+                            } label: {
+                                Circle()
+                                    .fill(isDark ? palette.s3 : palette.action)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: 1)
+                                    )
+                                    .frame(width: 34, height: 34)
+                                    .overlay {
+                                        Image(systemName: "stop.fill")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(isDark ? palette.fg : palette.actionInk)
+                                    }
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(TactilePillButtonStyle())
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear.preference(
+                                        key: ComposerActionFramePreferenceKey.self,
+                                        value: ["composer-stop-button": proxy.frame(in: .global)]
+                                    )
+                                }
+                            )
+                            .accessibilityLabel("멈추기")
+                            .accessibilityIdentifier("composer-stop-button")
+                        } else {
+                            Button {
+                                submitWithVoiceStop()
+                            } label: {
+                                Circle()
+                                    .fill(palette.action.opacity(canSend ? 1.0 : 0.28))
+                                    .frame(width: 34, height: 34)
+                                    .overlay {
+                                        if isSending {
+                                            ProgressView()
+                                                .controlSize(.small)
+                                                .tint(palette.actionInk)
+                                        } else {
+                                            Image(systemName: "arrow.up")
+                                                .font(.system(size: 15, weight: .semibold))
+                                                .foregroundStyle(palette.actionInk)
+                                        }
+                                    }
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(TactilePillButtonStyle())
+                            .composerDisabled(!canSend)
+                            .background(
+                                GeometryReader { proxy in
+                                    Color.clear.preference(
+                                        key: ComposerActionFramePreferenceKey.self,
+                                        value: [sendButtonIdentifier: proxy.frame(in: .global)]
+                                    )
+                                }
+                            )
+                            .accessibilityLabel("보내기")
+                            .accessibilityIdentifier(sendButtonIdentifier)
                         }
-                        .buttonStyle(TactilePillButtonStyle())
-                        .composerDisabled(!canSend)
-                        .accessibilityLabel("보내기")
-                        .accessibilityIdentifier(sendButtonIdentifier)
                     }
                     .fixedSize(horizontal: true, vertical: false)
                     .layoutPriority(1)
@@ -452,6 +552,34 @@ struct UnifiedChatComposer: View {
         ) { result in
             handleImportedFiles(result)
         }
+    }
+
+    nonisolated static func showsStopButton(
+        isRunning: Bool,
+        isSending: Bool = false,
+        isStopping: Bool = false,
+        text: String,
+        attachments: [ChatAttachmentDraft],
+        hasStopHandler: Bool
+    ) -> Bool {
+        isRunning
+            && !isSending
+            && !isStopping
+            && hasStopHandler
+            && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && attachments.isEmpty
+    }
+
+    nonisolated static func showsStoppingIndicator(
+        isStopping: Bool,
+        isSending: Bool = false,
+        text: String,
+        attachments: [ChatAttachmentDraft]
+    ) -> Bool {
+        isStopping
+            && !isSending
+            && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && attachments.isEmpty
     }
 
     private func submitWithVoiceStop() {

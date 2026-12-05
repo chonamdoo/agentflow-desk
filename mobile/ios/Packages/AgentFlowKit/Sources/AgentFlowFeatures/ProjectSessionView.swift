@@ -311,6 +311,8 @@ public struct ProjectSessionView: View {
             .background(palette.s2, ignoresSafeAreaEdges: .bottom)
         } else {
             let session = state.session ?? cachedSession
+            let isTurnInFlight = state.isTurnInFlight
+                || (state.session == nil && cachedSession?.isActiveTurn == true)
             UnifiedChatComposer(
                 text: Binding(
                     get: { state.composerText },
@@ -319,6 +321,9 @@ public struct ProjectSessionView: View {
                 placeholder: "프로젝트 대화에 메시지 보내기",
                 isSending: state.isSending,
                 canSend: canSend,
+                isRunning: isTurnInFlight,
+                isStopping: state.isInterrupting,
+                onStop: (canCompose && !state.isInterrupting) ? { store.send(.interruptSession) } : nil,
                 isFocused: $composerFocused,
                 attachments: Binding(
                     get: { store.state.attachments },

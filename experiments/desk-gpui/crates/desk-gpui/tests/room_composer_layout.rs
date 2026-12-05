@@ -117,20 +117,23 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
-use desk_protocol::{RoomDetail, RoomMemberRef, RoomMessage, RoomReplyTarget, RoomSummary};
+use desk_protocol::{
+    RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomReplyTarget, RoomSummary,
+};
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement,
     ParentElement, Pixels, Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point,
     px, size,
 };
 
-use crate::bots_pane::{BotListItemView, BotsPane, BotsPaneCallbacks, LayoutProbe};
+use crate::bots_pane::{BotListItemView, BotRunItemView, BotsPane, BotsPaneCallbacks, LayoutProbe};
 use crate::composer::{
     ComposerBuffer, ComposerDragState, build_composer_text_runs, compute_wrapped_caret,
     hit_test_wrapped_lines,
 };
 use crate::model_picker::{PickerModelOption, PickerProvider};
 use crate::theme::{ThemeMode, ThemePalette};
+use crate::thread_pane::ThreadPane;
 
 const EPS: f32 = 1.5;
 
@@ -578,6 +581,436 @@ fn verify_coretext_wrapped_drag_selection(window: &mut Window, failures: &mut Ve
     println!("MEASURED|coretext_drag|lines={}|korean_drag_ok=true|double_click_cut_ok=true", lines.len());
 }
 
+fn sample_stop_unify_bots() -> Vec<BotListItemView> {
+    vec![
+        BotListItemView {
+            bot_id: "bot-long-kr".to_string(),
+            slug: "product-strategy-lead".to_string(),
+            execution_mode: None,
+            name: "프로덕트 전략 및 시장조사 분석 리드".to_string(),
+            role: "전략 리드".to_string(),
+            origin_template_id: None,
+            conversation_id: None,
+            avatar_seed: None,
+            state: "active".to_string(),
+            autonomy_level: 2,
+            approval_mode: None,
+            write_mode: Some("workspace_write".to_string()),
+            exec_tier: 2,
+            policy_epoch: 1,
+            soul_sha256: None,
+            instructions_md: None,
+            is_primary: true,
+        },
+        BotListItemView {
+            bot_id: "bot-ui-design".to_string(),
+            slug: "ui-design".to_string(),
+            execution_mode: None,
+            name: "UI 디자인".to_string(),
+            role: "디자인".to_string(),
+            origin_template_id: None,
+            conversation_id: None,
+            avatar_seed: None,
+            state: "active".to_string(),
+            autonomy_level: 1,
+            approval_mode: None,
+            write_mode: Some("workspace_write".to_string()),
+            exec_tier: 1,
+            policy_epoch: 1,
+            soul_sha256: None,
+            instructions_md: None,
+            is_primary: false,
+        },
+        BotListItemView {
+            bot_id: "bot-idle-review".to_string(),
+            slug: "idle-review".to_string(),
+            execution_mode: None,
+            name: "대기 중 리뷰어".to_string(),
+            role: "리뷰".to_string(),
+            origin_template_id: None,
+            conversation_id: None,
+            avatar_seed: None,
+            state: "active".to_string(),
+            autonomy_level: 1,
+            approval_mode: None,
+            write_mode: Some("workspace_write".to_string()),
+            exec_tier: 1,
+            policy_epoch: 1,
+            soul_sha256: None,
+            instructions_md: None,
+            is_primary: false,
+        },
+    ]
+}
+
+fn verify_stop_unification_callbacks(cx: &mut App, failures: &mut Vec<String>) {
+    let thread_pane = cx.new(|cx| {
+        ThreadPane::new(
+            cx,
+            Arc::new(|_| {}),
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+        )
+    });
+    let thread_callbacks = ThreadPane::build_working_card_callbacks(thread_pane);
+    if thread_callbacks.on_stop.is_some() {
+        failures.push("stop_unify: thread WorkingCardCallbacks.on_stop must be None".to_string());
+    }
+    if thread_callbacks.on_retry.is_none()
+        || thread_callbacks.on_toggle_details.is_none()
+        || thread_callbacks.on_copy_command.is_none()
+    {
+        failures.push(
+            "stop_unify: thread WorkingCardCallbacks must keep retry/toggle/copy".to_string(),
+        );
+    }
+
+    let bots_pane = cx.new(|cx| {
+        let mut pane = BotsPane::new(cx, noop_callbacks());
+        pane.set_bots(sample_stop_unify_bots(), None, cx);
+        pane.set_runs(
+            "bot-long-kr",
+            vec![BotRunItemView {
+                run_id: "run-1".to_string(),
+                state: "running".to_string(),
+                prompt: "시장조사 정리".to_string(),
+                summary: None,
+                created_at: 1_700_000_000_000,
+            }],
+            cx,
+        );
+        pane.set_runs(
+            "bot-ui-design",
+            vec![BotRunItemView {
+                run_id: "run-2".to_string(),
+                state: "running".to_string(),
+                prompt: "와이어프레임 정리".to_string(),
+                summary: None,
+                created_at: 1_700_000_000_100,
+            }],
+            cx,
+        );
+        pane
+    });
+
+    let bot_callbacks = BotsPane::build_bot_working_card_callbacks("bot-long-kr", bots_pane.clone());
+    if bot_callbacks.on_stop.is_some() {
+        failures.push("stop_unify: 1:1 bot WorkingCardCallbacks.on_stop must be None".to_string());
+    }
+    if bot_callbacks.on_retry.is_none()
+        || bot_callbacks.on_toggle_details.is_none()
+        || bot_callbacks.on_copy_command.is_none()
+    {
+        failures.push(
+            "stop_unify: 1:1 bot WorkingCardCallbacks must keep retry/toggle/copy".to_string(),
+        );
+    }
+
+    let palette = ThemePalette::for_mode(ThemeMode::Dark);
+    let bots = sample_stop_unify_bots();
+    let active_selected_bot = &bots[0];
+    let idle_selected_bot = &bots[2];
+
+    let concurrent_when_active_selected = bots_pane.read(cx).build_concurrent_working_room(
+        active_selected_bot,
+        "동시 응답 중인 봇",
+        palette,
+        bots_pane.clone(),
+    );
+    match concurrent_when_active_selected {
+        None => failures.push(
+            "stop_unify: expected Some(WorkingRoomData) for 2 concurrent running bots".to_string(),
+        ),
+        Some(room) => {
+            if room.on_stop_all.is_some() {
+                failures.push(
+                    "stop_unify: concurrent WorkingRoomData.on_stop_all must be None when selected bot is active"
+                        .to_string(),
+                );
+            }
+            if room.entries.iter().any(|e| e.callbacks.on_stop.is_some()) {
+                failures.push(
+                    "stop_unify: concurrent WorkingRoomEntry.callbacks.on_stop must be None"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let concurrent_when_idle_selected = bots_pane.read(cx).build_concurrent_working_room(
+        idle_selected_bot,
+        "동시 응답 중인 봇",
+        palette,
+        bots_pane.clone(),
+    );
+    match concurrent_when_idle_selected {
+        None => failures.push(
+            "stop_unify: expected Some(WorkingRoomData) when idle bot selected".to_string(),
+        ),
+        Some(room) => {
+            if room.on_stop_all.is_none() {
+                failures.push(
+                    "stop_unify: concurrent WorkingRoomData.on_stop_all must be Some when selected bot is idle"
+                        .to_string(),
+                );
+            }
+            if room.entries.iter().any(|e| e.callbacks.on_stop.is_some()) {
+                failures.push(
+                    "stop_unify: concurrent WorkingRoomEntry.callbacks.on_stop must stay None"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let running_room = RoomSummary {
+        room_id: "room-stop-unify".to_string(),
+        name: "실행 중 그룹 대화".to_string(),
+        mode: "pipeline".to_string(),
+        state: "TURN_ACTIVE".to_string(),
+        coordinator_bot_id: Some("bot-long-kr".to_string()),
+        turn_owner: Some("bot-long-kr".to_string()),
+        turn_seq: 3,
+        hop_count: 1,
+        max_hops: 6,
+        members: vec![
+            RoomMemberRef::Id("bot-long-kr".to_string()),
+            RoomMemberRef::Id("bot-ui-design".to_string()),
+        ],
+        ..Default::default()
+    };
+    bots_pane.update(cx, |pane, cx| {
+        pane.set_rooms(vec![running_room.clone()], cx);
+        pane.apply_room_progress_event(
+            RoomProgressEvent {
+                room_id: running_room.room_id.clone(),
+                chain_id: Some("chain-1".to_string()),
+                bot_id: "bot-long-kr".to_string(),
+                display_name: Some("전략 리드".to_string()),
+                provider: Some("claude".to_string()),
+                model: Some("sonnet".to_string()),
+                hop: Some(1),
+                max_hops: Some(6),
+                phase: "writing".to_string(),
+                label: "응답 작성 중…".to_string(),
+                heartbeat: false,
+                has_output: true,
+            },
+            cx,
+        );
+    });
+    match bots_pane
+        .read(cx)
+        .build_active_room_working_card(&running_room, palette)
+    {
+        None => failures
+            .push("stop_unify: expected Some(WorkingRoomData) for running group room".to_string()),
+        Some(room_card) => {
+            if room_card.on_stop_all.is_some() {
+                failures.push(
+                    "stop_unify: group room WorkingRoomData.on_stop_all must be None".to_string(),
+                );
+            }
+            if room_card
+                .entries
+                .iter()
+                .any(|e| e.callbacks.on_stop.is_some())
+            {
+                failures.push(
+                    "stop_unify: group room WorkingRoomEntry.callbacks.on_stop must be None"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    println!(
+        "MEASURED|stop_unify_callbacks|thread_on_stop=none|bot_on_stop=none|concurrent_active_on_stop_all=none|concurrent_idle_on_stop_all=some|room_on_stop_all=none"
+    );
+}
+
+fn measure_running_room_composer_stop_and_send_matrix(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let widths = [1440.0_f32, 900.0_f32, 480.0_f32, 360.0_f32];
+    let themes = [ThemeMode::Dark, ThemeMode::Light];
+    let pane_h = 820.0_f32;
+
+    for theme in themes {
+        for width in widths {
+            let probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+            let room = RoomSummary {
+                room_id: "room-running-stop".to_string(),
+                name: "실행 중 그룹 대화".to_string(),
+                mode: "pipeline".to_string(),
+                state: "TURN_ACTIVE".to_string(),
+                coordinator_bot_id: Some("bot-long-kr".to_string()),
+                turn_owner: Some("bot-long-kr".to_string()),
+                turn_seq: 3,
+                hop_count: 1,
+                max_hops: 6,
+                workspace_path: Some("/tmp/desk-workspaces/rooms/room-running-stop".to_string()),
+                workspace_label: Some("테스트-워크스페이스".to_string()),
+                members: vec![
+                    RoomMemberRef::Id("bot-long-kr".to_string()),
+                    RoomMemberRef::Id("bot-ui-design".to_string()),
+                ],
+                ..Default::default()
+            };
+            let detail = RoomDetail {
+                room: room.clone(),
+                messages: vec![RoomMessage {
+                    message_id: "rm-run-1".to_string(),
+                    room_id: room.room_id.clone(),
+                    sender_role: "user".to_string(),
+                    content: "신규 랜딩 페이지 시안을 정리해 주세요.".to_string(),
+                    seq_order: Some(1),
+                    ..Default::default()
+                }],
+            };
+
+            let bots_pane = cx.new(|cx| {
+                let mut pane = BotsPane::new(cx, noop_callbacks());
+                pane.set_theme(theme, cx);
+                pane.layout_probe = Some(Arc::clone(&probe));
+                pane.set_bots(sample_stop_unify_bots(), None, cx);
+                pane.set_picker_providers(sample_picker_providers(), cx);
+                pane.set_rooms(vec![room.clone()], cx);
+                pane.set_room_detail(detail, cx);
+                pane.select_room(Some(room.room_id.clone()), cx);
+                pane.apply_room_progress_event(
+                    RoomProgressEvent {
+                        room_id: room.room_id.clone(),
+                        chain_id: Some("chain-run".to_string()),
+                        bot_id: "bot-long-kr".to_string(),
+                        display_name: Some("전략 리드".to_string()),
+                        provider: Some("claude".to_string()),
+                        model: Some("sonnet".to_string()),
+                        hop: Some(1),
+                        max_hops: Some(6),
+                        phase: "writing".to_string(),
+                        label: "응답 작성 중…".to_string(),
+                        heartbeat: false,
+                        has_output: true,
+                    },
+                    cx,
+                );
+                pane
+            });
+
+            let pane_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(pane_h)));
+
+            for (draft_tag, draft_text, expect_stop) in [
+                ("empty_stop", "", true),
+                ("typed_send", "방향을 수정해 주세요", false),
+            ] {
+                probe.lock().expect("clear").clear();
+                bots_pane.update(cx, |pane, cx| {
+                    pane.composer.clear();
+                    if !draft_text.is_empty() {
+                        pane.composer.replace_text_in_range(None, draft_text);
+                    }
+                    cx.notify();
+                });
+                prepaint_sized(
+                    div()
+                        .w(px(width))
+                        .h(px(pane_h))
+                        .child(bots_pane.clone())
+                        .into_any_element(),
+                    width,
+                    pane_h,
+                    window,
+                    cx,
+                );
+
+                let map = probe.lock().expect("read probe").clone();
+                let tag = format!("room_running/{theme:?}/{draft_tag}@{width:.0}");
+
+                let card = map
+                    .get("bots-room-composer-card")
+                    .copied()
+                    .unwrap_or_default();
+                let attach = map.get("bots-room-attach-btn").copied().unwrap_or_default();
+                let reply = map
+                    .get("bots-room-reply-picker")
+                    .copied()
+                    .unwrap_or_default();
+                let model = map
+                    .get("bots-room-model-picker")
+                    .copied()
+                    .unwrap_or_default();
+                let action_btn = map.get("bots-room-send-btn").copied().unwrap_or_default();
+                let hint = map.get("bots-room-hint").copied().unwrap_or_default();
+                let submit = map.get("bots-room-submit").copied().unwrap_or_default();
+                let footer = map
+                    .get("bots-room-workspace-footer")
+                    .copied()
+                    .unwrap_or_default();
+
+                let stop_rendered = map.contains_key("bots-room-stop-btn");
+                let send_rendered = map.contains_key("bots-room-send-arrow-btn");
+                if expect_stop && (!stop_rendered || send_rendered) {
+                    failures.push(format!(
+                        "{tag}: expected Stop button (stop={stop_rendered}, send={send_rendered})"
+                    ));
+                }
+                if !expect_stop && (!send_rendered || stop_rendered) {
+                    failures.push(format!(
+                        "{tag}: expected Send button (stop={stop_rendered}, send={send_rendered})"
+                    ));
+                }
+
+                println!(
+                    "MEASURED|{tag}|btn={:.1}x{:.1}|stop={}|send={}|card={:.1}x{:.1}|model={:.1}x{:.1}|footer={:.1}x{:.1}",
+                    px_f(action_btn.size.width),
+                    px_f(action_btn.size.height),
+                    stop_rendered,
+                    send_rendered,
+                    px_f(card.size.width),
+                    px_f(card.size.height),
+                    px_f(model.size.width),
+                    px_f(model.size.height),
+                    px_f(footer.size.width),
+                    px_f(footer.size.height),
+                );
+
+                check_inside(&tag, "composer_card", card, pane_bounds, failures);
+                check_inside(&tag, "hint_bar", hint, card, failures);
+                check_inside(&tag, "submit_bar", submit, card, failures);
+                check_inside(&tag, "attach_btn", attach, card, failures);
+                check_inside(&tag, "reply_picker", reply, card, failures);
+                check_inside(&tag, "model_picker", model, card, failures);
+                check_inside(&tag, "primary_action_btn", action_btn, card, failures);
+                check_inside(&tag, "workspace_footer", footer, pane_bounds, failures);
+
+                if (px_f(action_btn.size.width) - 32.0).abs() > EPS
+                    || (px_f(action_btn.size.height) - 32.0).abs() > EPS
+                {
+                    failures.push(format!(
+                        "{tag}: primary_action_btn expected 32x32, got {:.1}x{:.1}",
+                        px_f(action_btn.size.width),
+                        px_f(action_btn.size.height),
+                    ));
+                }
+                if rects_overlap(attach, reply) {
+                    failures.push(format!("{tag}: attach_btn overlaps reply_picker"));
+                }
+                if rects_overlap(model, action_btn) {
+                    failures.push(format!("{tag}: model_picker overlaps primary_action_btn"));
+                }
+                if rects_overlap(hint, submit) {
+                    failures.push(format!("{tag}: left hint bar overlaps right action bar"));
+                }
+                if rects_overlap(card, footer) {
+                    failures.push(format!("{tag}: composer_card overlaps workspace_footer"));
+                }
+            }
+        }
+    }
+}
+
 struct RoomComposerAuditRoot;
 
 impl Render for RoomComposerAuditRoot {
@@ -588,6 +1021,8 @@ impl Render for RoomComposerAuditRoot {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     measure_room_composer_matrix(window, cx, &mut failures);
                     verify_coretext_wrapped_drag_selection(window, &mut failures);
+                    verify_stop_unification_callbacks(cx, &mut failures);
+                    measure_running_room_composer_stop_and_send_matrix(window, cx, &mut failures);
                 }));
                 if outcome.is_err() {
                     eprintln!("FAIL: panic during room_composer_layout measurement");

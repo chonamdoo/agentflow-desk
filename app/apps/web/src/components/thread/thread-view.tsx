@@ -1,9 +1,8 @@
 import type { FollowupSuggestion, ItemOf } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { MessageCircleQuestion, Sparkles, Square, X } from "lucide-react";
+import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
 import { useMemo, useState } from "react";
-import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { SessionComposer } from "@/components/composer/composer";
 import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/start-fresh";
@@ -134,11 +133,6 @@ export function ThreadView({
   }, [transcript, threadId]);
   const [dismissedRequestId, setDismissedRequestId] = useState<string | null>(null);
   const [scrollSignal, setScrollSignal] = useState(0);
-  const client = useClient();
-  const stopSubagents = useMutation({
-    mutationFn: () => client.interrupt(sessionId),
-    onSuccess: () => toast("Stopped running turn"),
-  });
   const pinnedQuestion =
     pendingQuestion && pendingQuestion.requestId !== dismissedRequestId ? pendingQuestion : null;
   const hasItems = Boolean(
@@ -258,15 +252,6 @@ export function ThreadView({
                       {runningSubagents.length > 3 ? ` +${runningSubagents.length - 3}` : ""}
                     </strong>
                   </span>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={stopSubagents.isPending}
-                    onClick={() => stopSubagents.mutate()}
-                    className="h-5 shrink-0 gap-1 px-2 text-3xs text-[var(--failed,var(--destructive))] hover:bg-[color-mix(in_oklch,var(--failed,var(--destructive))_12%,transparent)] hover:text-[var(--failed,var(--destructive))]"
-                  >
-                    <Square className="size-2 fill-current" /> Stop all
-                  </Button>
                 </div>
               </div>
             )}

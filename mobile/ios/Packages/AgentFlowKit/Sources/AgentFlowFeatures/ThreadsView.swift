@@ -690,7 +690,6 @@ public struct BotLiveRunView: View {
                         ) {
                             WorkingCardView(
                                 model: workingModel,
-                                onStop: stopActionIfAllowed,
                                 onRetry: retryAction
                             )
                         }
@@ -706,7 +705,6 @@ public struct BotLiveRunView: View {
                 ) {
                     WorkingCardView(
                         model: workingModel,
-                        onStop: stopActionIfAllowed,
                         onRetry: retryAction
                     )
                 }
@@ -922,6 +920,8 @@ public struct BotLiveRunView: View {
                     isSending: sending,
                     canSend: canSend,
                     isInputDisabled: !canCompose,
+                    isRunning: state.isRunning,
+                    onStop: stopActionIfAllowed,
                     isFocused: $composerFocused,
                     attachments: $attachments,
                     onAttachmentError: { attachmentError = $0 },

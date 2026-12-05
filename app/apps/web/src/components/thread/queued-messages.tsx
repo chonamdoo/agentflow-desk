@@ -1,6 +1,6 @@
 import type { Attachment, QueuedMessage, Session } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { FileText, ListOrdered, Pencil, SendHorizontal, Square, Trash2 } from "lucide-react";
+import { FileText, ListOrdered, Pencil, SendHorizontal, Trash2 } from "lucide-react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { ImageGallery, ImageThumbnail } from "@/components/common/image-viewer";
@@ -212,18 +212,12 @@ function QueuedRow({
 
 function QueuedMessagesTray({
   session,
-  running,
   messages,
   canSteer,
-  stopPending,
-  onStop,
 }: {
   session: Session;
-  running: boolean;
   messages: readonly QueuedMessage[];
   canSteer: boolean;
-  stopPending: boolean;
-  onStop: () => void;
 }) {
   const { lang } = useI18n();
   const now = useNow();
@@ -270,18 +264,6 @@ function QueuedMessagesTray({
               {waitText}
             </span>
           )}
-          {running && (
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={stopPending}
-              onClick={onStop}
-              className="h-5 shrink-0 gap-1 px-2 text-3xs text-[var(--failed,var(--destructive))] hover:bg-[color-mix(in_oklch,var(--failed,var(--destructive))_12%,transparent)] hover:text-[var(--failed,var(--destructive))]"
-              title={lang === "ko" ? "답변 멈추기" : "Stop current turn"}
-            >
-              <Square className="size-2 fill-current" /> Stop
-            </Button>
-          )}
         </div>
         <ul className="max-h-64 divide-y divide-[var(--line,var(--border))] overflow-y-auto scroll-thin">
           {messages.map((m, i) => (
@@ -294,26 +276,12 @@ function QueuedMessagesTray({
 }
 
 export function QueuedMessages({ session, running }: { session: Session; running: boolean }) {
-  const client = useClient();
   const { data: messages = [] } = useQueuedMessages(session.id);
   const providerCanSteer = useSnapshotData(
     (s) => s.runner.providers.find((p) => p.id === session.provider)?.capabilities.steer ?? false,
     false,
   );
-  const stop = useMutation({
-    mutationFn: () => client.interrupt(session.id),
-    onSuccess: () => toast("Turn stopped"),
-  });
   const canSteer = running && providerCanSteer;
   if (messages.length === 0) return null;
-  return (
-    <QueuedMessagesTray
-      session={session}
-      running={running}
-      messages={messages}
-      canSteer={canSteer}
-      stopPending={stop.isPending}
-      onStop={() => stop.mutate()}
-    />
-  );
+  return <QueuedMessagesTray session={session} messages={messages} canSteer={canSteer} />;
 }

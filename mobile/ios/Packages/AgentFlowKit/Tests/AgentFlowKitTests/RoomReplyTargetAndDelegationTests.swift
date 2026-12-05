@@ -1203,22 +1203,565 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(state.room?.messages.count, 40)
         XCTAssertEqual(state.room?.messages.first?.messageId, "m-130")
     }
+
+    func testUnifiedChatComposerShowsStopButtonOnlyWhenRunningWithEmptyDraftAndAttachments() {
+        let sampleAttachment = ChatAttachmentDraft(
+            id: "att-1",
+            name: "spec.txt",
+            mimeType: "text/plain",
+            dataBase64: "YQ==",
+            sizeBytes: 1
+        )
+
+        XCTAssertTrue(
+            UnifiedChatComposer.showsStopButton(
+                isRunning: true,
+                text: "",
+                attachments: [],
+                hasStopHandler: true
+            )
+        )
+        XCTAssertTrue(
+            UnifiedChatComposer.showsStopButton(
+                isRunning: true,
+                text: "   \n\t  ",
+                attachments: [],
+                hasStopHandler: true
+            )
+        )
+        XCTAssertFalse(
+            UnifiedChatComposer.showsStopButton(
+                isRunning: true,
+                text: "방향 수정",
+                attachments: [],
+                hasStopHandler: true
+            )
+        )
+        XCTAssertFalse(
+            UnifiedChatComposer.showsStopButton(
+                isRunning: true,
+                text: "",
+                attachments: [sampleAttachment],
+                hasStopHandler: true
+            )
+        )
+        XCTAssertFalse(
+            UnifiedChatComposer.showsStopButton(
+                isRunning: false,
+                text: "",
+                attachments: [],
+                hasStopHandler: true
+            )
+        )
+        XCTAssertFalse(
+            UnifiedChatComposer.showsStopButton(
+                isRunning: true,
+                text: "",
+                attachments: [],
+                hasStopHandler: false
+            )
+        )
+        XCTAssertFalse(
+            UnifiedChatComposer.showsStopButton(
+                isRunning: true,
+                isSending: true,
+                isStopping: false,
+                text: "",
+                attachments: [],
+                hasStopHandler: true
+            )
+        )
+        XCTAssertFalse(
+            UnifiedChatComposer.showsStopButton(
+                isRunning: true,
+                isSending: false,
+                isStopping: true,
+                text: "",
+                attachments: [],
+                hasStopHandler: true
+            )
+        )
+        XCTAssertTrue(
+            UnifiedChatComposer.showsStoppingIndicator(
+                isStopping: true,
+                isSending: false,
+                text: "",
+                attachments: []
+            )
+        )
+        XCTAssertFalse(
+            UnifiedChatComposer.showsStoppingIndicator(
+                isStopping: true,
+                isSending: true,
+                text: "",
+                attachments: []
+            )
+        )
+        XCTAssertFalse(
+            UnifiedChatComposer.showsStoppingIndicator(
+                isStopping: true,
+                isSending: false,
+                text: "추가 지시",
+                attachments: []
+            )
+        )
+        XCTAssertFalse(
+            UnifiedChatComposer.showsStoppingIndicator(
+                isStopping: true,
+                isSending: false,
+                text: "",
+                attachments: [sampleAttachment]
+            )
+        )
+    }
+
+    func testProjectSessionInterruptReducerAndRepositoryEndpoint() async throws {
+        let reducer = ProjectSessionReducer()
+        let activeSession = ProjectSessionSummary(
+            id: "sess-42",
+            projectId: "proj-1",
+            title: "프로젝트 세션",
+            status: "running"
+        )
+        var state = ProjectSessionState(
+            sessionId: "sess-42",
+            projectName: "agentflow-desk",
+            session: activeSession,
+            isAwaitingReply: true,
+            liveProgressLabel: "코드 점검 중"
+        )
+        XCTAssertTrue(state.isTurnInFlight)
+        XCTAssertFalse(state.isInterrupting)
+
+        let interruptResult = reducer.reduce(state: state, intent: .interruptSession)
+        state = interruptResult.state
+        XCTAssertTrue(state.isInterrupting)
+        XCTAssertEqual(interruptResult.effects, [ProjectSessionEffect.postInterruptSession(sessionId: "sess-42")])
+
+        let duplicateInterrupt = reducer.reduce(state: state, intent: .interruptSession)
+        XCTAssertTrue(duplicateInterrupt.effects.isEmpty)
+
+        let doneResult = reducer.reduce(state: state, intent: .sessionInterrupted(sessionId: "sess-42"))
+        state = doneResult.state
+        XCTAssertFalse(state.isInterrupting)
+        XCTAssertFalse(state.isAwaitingReply)
+        XCTAssertNil(state.liveProgressLabel)
+        XCTAssertEqual(doneResult.effects, [ProjectSessionEffect.fetchSession(sessionId: "sess-42", generation: state.loadGeneration)])
+
+        let retryInterrupt = reducer.reduce(state: state, intent: .interruptSession)
+        let failedResult = reducer.reduce(
+            state: retryInterrupt.state,
+            intent: .interruptFailed(sessionId: "sess-42", message: "중단 실패")
+        )
+        XCTAssertFalse(failedResult.state.isInterrupting)
+        XCTAssertEqual(failedResult.state.errorMessage, "중단 실패")
+
+        let repo = try await makeRepo(scope: .standard)
+        RoomReplyMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            return (response, Data(#"{"ok":true,"status":"interrupted"}"#.utf8))
+        }
+        let status = try await repo.interruptSession(sessionId: "sess-42")
+        XCTAssertEqual(status, "interrupted")
+        let recorded = RoomReplyMockURLProtocol.requests()
+        XCTAssertEqual(recorded.count, 1)
+        XCTAssertEqual(recorded[0].httpMethod, "POST")
+        XCTAssertEqual(recorded[0].url?.path, "/api/sessions/sess-42/interrupt")
+
+        let readonlyRepo = try await makeRepo(scope: .readonly)
+        do {
+            _ = try await readonlyRepo.interruptSession(sessionId: "sess-42")
+            XCTFail("Expected readonly interruptSession to throw")
+        } catch let DomainError.serverRefused(code, _) {
+            XCTAssertEqual(code, "mobile_readonly")
+        }
+    }
+
+    @MainActor
+    func testNarrowComposerStopModeAndRunningRoomLayoutSizeThatFits() {
+        let candidates = [
+            RoomMentionParser.MentionCandidate(botId: "bot-a", slug: "planner", displayName: "기획자"),
+            RoomMentionParser.MentionCandidate(botId: "bot-b", slug: "reviewer", displayName: "리뷰어")
+        ]
+        let runningRoom = RoomSummary(
+            id: "room-running-stop",
+            name: "실행 중 그룹방",
+            mode: "debate",
+            state: "active",
+            memberCount: 2,
+            maxHops: 8,
+            turnOwner: "bot-a",
+            turnSeq: 2,
+            hopCount: 2,
+            members: ["bot-a", "bot-b"],
+            memberDetails: [
+                RoomMemberDetail(botId: "bot-a", ordinal: 0, displayName: "기획자", slug: "planner"),
+                RoomMemberDetail(botId: "bot-b", ordinal: 1, displayName: "리뷰어", slug: "reviewer")
+            ],
+            workspacePath: "/tmp/desk-workspaces/rooms/room-running-stop",
+            workspaceLabel: "room-running-stop"
+        )
+        let runningStore = RoomDetailStore(
+            initialState: RoomDetailState(
+                roomId: runningRoom.id,
+                room: runningRoom,
+                replyTarget: .auto,
+                liveProgress: RoomProgressEvent(
+                    roomId: runningRoom.id,
+                    botId: "bot-a",
+                    displayName: "기획자",
+                    label: "요구사항 정리 중"
+                ),
+                progressStartedAt: Date().addingTimeInterval(-4),
+                lastProgressAt: Date()
+            ),
+            reducer: RoomDetailReducer()
+        ) { _, _ in }
+
+        let awaitingIdleRoom = RoomSummary(
+            id: "room-awaiting-stop",
+            name: "응답 대기 그룹방",
+            mode: "debate",
+            state: "idle",
+            memberCount: 2,
+            maxHops: 8,
+            members: ["bot-a", "bot-b"],
+            memberDetails: [
+                RoomMemberDetail(botId: "bot-a", ordinal: 0, displayName: "기획자", slug: "planner"),
+                RoomMemberDetail(botId: "bot-b", ordinal: 1, displayName: "리뷰어", slug: "reviewer")
+            ],
+            workspacePath: "/tmp/desk-workspaces/rooms/room-awaiting-stop",
+            workspaceLabel: "room-awaiting-stop"
+        )
+        let awaitingStore = RoomDetailStore(
+            initialState: RoomDetailState(
+                roomId: awaitingIdleRoom.id,
+                room: awaitingIdleRoom,
+                replyTarget: .auto,
+                awaitingReplySince: Date().addingTimeInterval(-5)
+            ),
+            reducer: RoomDetailReducer()
+        ) { _, _ in }
+        XCTAssertFalse(awaitingStore.state.isRunning)
+        XCTAssertNotNil(awaitingStore.state.awaitingReplySince)
+
+        let runningProjectStore = ProjectSessionStore(
+            initialState: ProjectSessionState(
+                sessionId: "sess-running",
+                projectName: "agentflow-desk",
+                session: ProjectSessionSummary(id: "sess-running", projectId: "proj-1", title: "실행 중 프로젝트 세션", status: "running")
+            ),
+            reducer: ProjectSessionReducer()
+        ) { _, _ in }
+
+        let interruptingProjectStore = ProjectSessionStore(
+            initialState: ProjectSessionState(
+                sessionId: "sess-stopping",
+                projectName: "agentflow-desk",
+                session: ProjectSessionSummary(id: "sess-stopping", projectId: "proj-1", title: "중단 중 프로젝트 세션", status: "running"),
+                isInterrupting: true
+            ),
+            reducer: ProjectSessionReducer()
+        ) { _, _ in }
+
+        #if os(macOS)
+        for scheme in [ColorScheme.light, ColorScheme.dark] {
+            let stopComposerView = NarrowRoomComposerHarness(
+                initialText: "",
+                isRunning: true,
+                onStop: {},
+                candidates: candidates,
+                replyTarget: .auto,
+                footerLabel: "room-running-stop"
+            )
+            .environment(\.colorScheme, scheme)
+            let stopComposerController = NSHostingController(rootView: stopComposerView)
+            let stopSize = stopComposerController.sizeThatFits(
+                in: CGSize(width: 375, height: CGFloat.greatestFiniteMagnitude)
+            )
+            XCTAssertGreaterThan(stopSize.height, 44)
+            XCTAssertLessThan(stopSize.height, 260)
+            XCTAssertLessThanOrEqual(stopSize.width, 375.5)
+
+            let stopRendered = Self.inspectHostedActionFrames(
+                rootView: stopComposerView,
+                size: CGSize(width: 375, height: stopSize.height)
+            )
+            let stopButtonRect = try? XCTUnwrap(stopRendered.framesById["composer-stop-button"])
+            XCTAssertNotNil(stopButtonRect)
+            if let rect = stopButtonRect {
+                Self.assertUnclippedActionFrame(rect, within: stopRendered.hostRect)
+            }
+            XCTAssertNil(stopRendered.framesById["composer-send"])
+            XCTAssertNil(stopRendered.framesById["composer-stopping-indicator"])
+
+            let steerComposerView = NarrowRoomComposerHarness(
+                initialText: "방향 수정 요청",
+                isRunning: true,
+                onStop: {},
+                candidates: candidates,
+                replyTarget: .auto,
+                footerLabel: "room-running-stop"
+            )
+            .environment(\.colorScheme, scheme)
+            let steerComposerController = NSHostingController(rootView: steerComposerView)
+            let steerSize = steerComposerController.sizeThatFits(
+                in: CGSize(width: 375, height: CGFloat.greatestFiniteMagnitude)
+            )
+            XCTAssertGreaterThan(steerSize.height, 44)
+            XCTAssertLessThan(steerSize.height, 260)
+            XCTAssertLessThanOrEqual(steerSize.width, 375.5)
+            XCTAssertEqual(stopSize.height, steerSize.height, accuracy: 1.0)
+
+            let steerRendered = Self.inspectHostedActionFrames(
+                rootView: steerComposerView,
+                size: CGSize(width: 375, height: steerSize.height)
+            )
+            XCTAssertNil(steerRendered.framesById["composer-stop-button"])
+            let sendRect = steerRendered.framesById["composer-send"]
+            XCTAssertNotNil(sendRect)
+            if let rect = sendRect {
+                Self.assertUnclippedActionFrame(rect, within: steerRendered.hostRect)
+            }
+
+            let stoppingComposerView = NarrowRoomComposerHarness(
+                initialText: "",
+                isRunning: true,
+                isStopping: true,
+                onStop: nil,
+                candidates: candidates,
+                replyTarget: .auto,
+                footerLabel: "room-running-stop"
+            )
+            .environment(\.colorScheme, scheme)
+            let stoppingComposerController = NSHostingController(rootView: stoppingComposerView)
+            let stoppingSize = stoppingComposerController.sizeThatFits(
+                in: CGSize(width: 375, height: CGFloat.greatestFiniteMagnitude)
+            )
+            XCTAssertEqual(stoppingSize.height, stopSize.height, accuracy: 1.0)
+            let stoppingRendered = Self.inspectHostedActionFrames(
+                rootView: stoppingComposerView,
+                size: CGSize(width: 375, height: stoppingSize.height)
+            )
+            if let rect = stoppingRendered.framesById["composer-stopping-indicator"] {
+                Self.assertUnclippedActionFrame(rect, within: stoppingRendered.hostRect)
+            } else {
+                XCTFail("Expected composer-stopping-indicator frame")
+            }
+            XCTAssertNil(stoppingRendered.framesById["composer-stop-button"])
+            XCTAssertNil(stoppingRendered.framesById["composer-send"])
+
+            let botStopComposerView = NarrowBotComposerStopHarness(isRunning: true, onStop: {})
+                .environment(\.colorScheme, scheme)
+            let botStopComposerController = NSHostingController(rootView: botStopComposerView)
+            let botStopSize = botStopComposerController.sizeThatFits(
+                in: CGSize(width: 375, height: CGFloat.greatestFiniteMagnitude)
+            )
+            XCTAssertGreaterThan(botStopSize.height, 44)
+            XCTAssertLessThan(botStopSize.height, 220)
+            XCTAssertLessThanOrEqual(botStopSize.width, 375.5)
+            let botStopRendered = Self.inspectHostedActionFrames(
+                rootView: botStopComposerView,
+                size: CGSize(width: 375, height: botStopSize.height)
+            )
+            if let rect = botStopRendered.framesById["composer-stop-button"] {
+                Self.assertUnclippedActionFrame(rect, within: botStopRendered.hostRect)
+            } else {
+                XCTFail("Expected bot composer-stop-button frame")
+            }
+            XCTAssertNil(botStopRendered.framesById["bot-composer-send"])
+
+            let runningRoomView = RoomDetailView(
+                roomId: runningRoom.id,
+                initialRoomName: runningRoom.name,
+                store: runningStore,
+                allBots: [],
+                realtimeClient: NoopRoomRealtimeClient()
+            )
+            .environment(\.colorScheme, scheme)
+            let roomController = NSHostingController(rootView: runningRoomView)
+            let roomSize = roomController.sizeThatFits(in: CGSize(width: 375, height: 700))
+            XCTAssertGreaterThan(roomSize.height, 0)
+            XCTAssertLessThanOrEqual(roomSize.width, 375.5)
+            let roomRendered = Self.inspectHostedActionFrames(
+                rootView: runningRoomView,
+                size: CGSize(width: 375, height: 700)
+            )
+            if let rect = roomRendered.framesById["composer-stop-button"] {
+                Self.assertUnclippedActionFrame(rect, within: roomRendered.hostRect)
+            } else {
+                XCTFail("Expected running RoomDetailView composer-stop-button frame")
+            }
+            XCTAssertNil(roomRendered.framesById["room-composer-send"])
+
+            let awaitingRoomView = RoomDetailView(
+                roomId: awaitingIdleRoom.id,
+                initialRoomName: awaitingIdleRoom.name,
+                store: awaitingStore,
+                allBots: [],
+                realtimeClient: NoopRoomRealtimeClient()
+            )
+            .environment(\.colorScheme, scheme)
+            let awaitingRendered = Self.inspectHostedActionFrames(
+                rootView: awaitingRoomView,
+                size: CGSize(width: 375, height: 700)
+            )
+            if let rect = awaitingRendered.framesById["composer-stop-button"] {
+                Self.assertUnclippedActionFrame(rect, within: awaitingRendered.hostRect)
+            } else {
+                XCTFail("Expected awaitingReplySince RoomDetailView composer-stop-button frame")
+            }
+            XCTAssertNil(awaitingRendered.framesById["room-composer-send"])
+
+            let runningProjectView = ProjectSessionView(
+                sessionId: "sess-running",
+                projectName: "agentflow-desk",
+                initialTitle: "실행 중 프로젝트 세션",
+                store: runningProjectStore
+            )
+            .environment(\.colorScheme, scheme)
+            let projectRunningRendered = Self.inspectHostedActionFrames(
+                rootView: runningProjectView,
+                size: CGSize(width: 375, height: 700)
+            )
+            if let rect = projectRunningRendered.framesById["composer-stop-button"] {
+                Self.assertUnclippedActionFrame(rect, within: projectRunningRendered.hostRect)
+            } else {
+                XCTFail("Expected running ProjectSessionView composer-stop-button frame")
+            }
+            XCTAssertNil(projectRunningRendered.framesById["project-composer-send"])
+
+            let interruptingProjectView = ProjectSessionView(
+                sessionId: "sess-stopping",
+                projectName: "agentflow-desk",
+                initialTitle: "중단 중 프로젝트 세션",
+                store: interruptingProjectStore
+            )
+            .environment(\.colorScheme, scheme)
+            let projectStoppingRendered = Self.inspectHostedActionFrames(
+                rootView: interruptingProjectView,
+                size: CGSize(width: 375, height: 700)
+            )
+            if let rect = projectStoppingRendered.framesById["composer-stopping-indicator"] {
+                Self.assertUnclippedActionFrame(rect, within: projectStoppingRendered.hostRect)
+            } else {
+                XCTFail("Expected interrupting ProjectSessionView composer-stopping-indicator frame")
+            }
+            XCTAssertNil(projectStoppingRendered.framesById["composer-stop-button"])
+
+            let botThreadController = NSHostingController(
+                rootView: BotLiveRunView(
+                    botId: "bot-a",
+                    botName: "기획자",
+                    runId: "run-1",
+                    hasPendingApproval: false,
+                    onToggleBotState: { _ in },
+                    onSendPrompt: { _, _, _, _ in },
+                    onSubmitForm: { _, _ in },
+                    onOpenApproval: { _ in },
+                    onOpenApprovals: {}
+                )
+                .environment(\.colorScheme, scheme)
+            )
+            let botThreadSize = botThreadController.sizeThatFits(in: CGSize(width: 375, height: 700))
+            XCTAssertGreaterThan(botThreadSize.height, 0)
+            XCTAssertLessThanOrEqual(botThreadSize.width, 375.5)
+
+            let schemeName = scheme == .dark ? "dark" : "light"
+            let stopBtnDesc = stopButtonRect.map { "\(Int($0.width.rounded()))x\(Int($0.height.rounded()))" } ?? "nil"
+            print(
+                "IOS_LAYOUT_MEASURE scheme=\(schemeName)"
+                    + " stopComposer=\(stopSize.width)x\(stopSize.height)"
+                    + " steerComposer=\(steerSize.width)x\(steerSize.height)"
+                    + " stoppingComposer=\(stoppingSize.width)x\(stoppingSize.height)"
+                    + " stopBtn=\(stopBtnDesc)"
+                    + " botStopComposer=\(botStopSize.width)x\(botStopSize.height)"
+                    + " runningRoom=\(roomSize.width)x\(roomSize.height)"
+                    + " botThread=\(botThreadSize.width)x\(botThreadSize.height)"
+            )
+        }
+        #endif
+    }
+
+    #if os(macOS)
+    @MainActor
+    private static func inspectHostedActionFrames<Content: View>(
+        rootView: Content,
+        size: CGSize
+    ) -> (hostRect: CGRect, framesById: [String: CGRect]) {
+        let box = HostedFramesBox()
+        let wrapped = rootView
+            .frame(width: size.width, height: size.height)
+            .onPreferenceChange(ComposerActionFramePreferenceKey.self) { next in
+                box.frames = next
+            }
+        let hostingView = NSHostingView(rootView: wrapped)
+        hostingView.frame = CGRect(origin: .zero, size: size)
+        hostingView.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        hostingView.layoutSubtreeIfNeeded()
+        return (CGRect(origin: .zero, size: size), box.frames)
+    }
+
+    private static func assertUnclippedActionFrame(
+        _ rect: CGRect,
+        within hostRect: CGRect,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertGreaterThanOrEqual(rect.width, 44, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(rect.height, 44, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(rect.minX, hostRect.minX - 0.5, file: file, line: line)
+        XCTAssertLessThanOrEqual(rect.maxX, hostRect.maxX + 0.5, file: file, line: line)
+        XCTAssertGreaterThanOrEqual(rect.minY, hostRect.minY - 0.5, file: file, line: line)
+        XCTAssertLessThanOrEqual(rect.maxY, hostRect.maxY + 0.5, file: file, line: line)
+    }
+    #endif
+}
+
+private final class HostedFramesBox: @unchecked Sendable {
+    var frames: [String: CGRect] = [:]
 }
 
 private struct NarrowRoomComposerHarness: View {
-    @State private var text = "테스트 메시지"
+    @State private var text: String
     @State private var attachments: [ChatAttachmentDraft] = []
     @FocusState private var isFocused: Bool
+    let isRunning: Bool
+    let isStopping: Bool
+    let onStop: (() -> Void)?
     let candidates: [RoomMentionParser.MentionCandidate]
     let replyTarget: RoomReplyTarget
     let footerLabel: String
+
+    init(
+        initialText: String = "테스트 메시지",
+        isRunning: Bool = false,
+        isStopping: Bool = false,
+        onStop: (() -> Void)? = nil,
+        candidates: [RoomMentionParser.MentionCandidate],
+        replyTarget: RoomReplyTarget,
+        footerLabel: String
+    ) {
+        _text = State(initialValue: initialText)
+        self.isRunning = isRunning
+        self.isStopping = isStopping
+        self.onStop = onStop
+        self.candidates = candidates
+        self.replyTarget = replyTarget
+        self.footerLabel = footerLabel
+    }
 
     var body: some View {
         UnifiedChatComposer(
             text: $text,
             placeholder: "그룹에 메시지 보내기, @로 봇 멘션",
             isSending: false,
-            canSend: true,
+            canSend: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            isRunning: isRunning,
+            isStopping: isStopping,
+            onStop: onStop,
             isFocused: $isFocused,
             attachments: $attachments,
             replyTargetConfig: UnifiedComposerReplyTargetConfig(
@@ -1227,6 +1770,30 @@ private struct NarrowRoomComposerHarness: View {
                 onSelect: { _ in }
             ),
             footerLabel: footerLabel,
+            onSubmit: {}
+        )
+    }
+}
+
+private struct NarrowBotComposerStopHarness: View {
+    @State private var text = ""
+    @State private var attachments: [ChatAttachmentDraft] = []
+    @FocusState private var isFocused: Bool
+    let isRunning: Bool
+    let onStop: (() -> Void)?
+
+    var body: some View {
+        UnifiedChatComposer(
+            text: $text,
+            placeholder: "기획자에게 말하기",
+            isSending: false,
+            canSend: false,
+            isRunning: isRunning,
+            onStop: onStop,
+            isFocused: $isFocused,
+            attachments: $attachments,
+            textFieldIdentifier: "bot-composer-field",
+            sendButtonIdentifier: "bot-composer-send",
             onSubmit: {}
         )
     }

@@ -74,6 +74,18 @@ export interface CommitRoomCardPrefill {
   readonly sourceCardId?: string | null;
 }
 
+export type PostStopBotRoomResult =
+  | {
+      readonly ok: true;
+      readonly room: BotRoomSummary | null;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly statusCode?: number;
+      readonly code?: string;
+    };
+
 export interface CommitRoomCardPayload {
   readonly actionKind?: RoomActionKind | string;
   readonly optionId?: string;
@@ -1700,6 +1712,32 @@ export async function postBotRoomMessage(
     const messageSource = readRecord(body?.message);
     const message = messageSource ? normalizeRoomMessageRow(messageSource, roomId) : null;
     return { ok: true, room, message };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function postStopBotRoom(roomId: string): Promise<PostStopBotRoomResult> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/rooms/${encodeURIComponent(roomId)}/stop`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) {
+      const parsedErr = await readApiErrorDetails(res, "그룹 대화를 멈추지 못했습니다.");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
+      };
+    }
+    const body = readRecord(await res.json().catch(() => null));
+    const roomSource = readRecord(body?.room) ?? (body?.roomId ? body : null);
+    const room = roomSource ? normalizeRoomSummary(roomSource) : null;
+    return { ok: true, room };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }

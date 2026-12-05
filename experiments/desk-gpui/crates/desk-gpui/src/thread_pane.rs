@@ -71,7 +71,7 @@ use crate::ui_components::{
     render_user_message_bubble, render_user_message_with_mentions,
 };
 use crate::working_card::{
-    WORKING_LATE_THRESHOLD_MS, WorkingActionHandler, WorkingCardCallbacks, WorkingCardData,
+    WORKING_LATE_THRESHOLD_MS, WorkingCardCallbacks, WorkingCardData,
     WorkingDetails, WorkingFileEntry, WorkingHeaderKind, WorkingStage, WorkingStep,
     WorkingStepKind, WorkingVisualState, default_failed_note, default_late_note,
     default_stopped_note, format_done_summary, render_working_card,
@@ -2859,6 +2859,28 @@ impl ThreadPane {
         Some(card)
     }
 
+    pub(crate) fn build_working_card_callbacks(pane: Entity<Self>) -> WorkingCardCallbacks {
+        let pane_retry = pane.clone();
+        let pane_toggle = pane;
+        WorkingCardCallbacks {
+            on_stop: None,
+            on_retry: Some(Arc::new(move |cx| {
+                pane_retry.update(cx, |this, cx| {
+                    this.retry_last_working_prompt(cx);
+                });
+            })),
+            on_toggle_details: Some(Arc::new(move |cx| {
+                pane_toggle.update(cx, |this, cx| {
+                    this.working_details_expanded = !this.working_details_expanded;
+                    cx.notify();
+                });
+            })),
+            on_copy_command: Some(Arc::new(move |cmd, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+            })),
+        }
+    }
+
     fn stop_active_working_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(started) = self.working_started_at
             && self.working_final_elapsed_ms.is_none()
@@ -5459,33 +5481,7 @@ impl Render for ThreadPane {
 
         let mut root = root.child(body);
         if let Some(working_card) = self.build_working_card_data(Instant::now()) {
-            let pane_stop = cx.entity().clone();
-            let pane_retry = cx.entity().clone();
-            let pane_toggle = cx.entity().clone();
-            let on_stop: Option<WorkingActionHandler> = self.can_stop_composer_turn().then(|| {
-                Arc::new(move |cx: &mut App| {
-                    pane_stop.update(cx, |this, cx| {
-                        this.stop_active_working_turn(cx);
-                    });
-                }) as WorkingActionHandler
-            });
-            let callbacks = WorkingCardCallbacks {
-                on_stop,
-                on_retry: Some(Arc::new(move |cx| {
-                    pane_retry.update(cx, |this, cx| {
-                        this.retry_last_working_prompt(cx);
-                    });
-                })),
-                on_toggle_details: Some(Arc::new(move |cx| {
-                    pane_toggle.update(cx, |this, cx| {
-                        this.working_details_expanded = !this.working_details_expanded;
-                        cx.notify();
-                    });
-                })),
-                on_copy_command: Some(Arc::new(move |cmd, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                })),
-            };
+            let callbacks = Self::build_working_card_callbacks(cx.entity().clone());
             root = root.child(
                 div()
                     .w_full()
@@ -5826,7 +5822,12 @@ impl Render for ThreadPane {
                                     )
                                 },
                             )
-                            .child(if !lookup && self.can_stop_composer_turn() {
+                            .child(if should_render_thread_composer_stop(
+                                lookup,
+                                self.can_stop_composer_turn(),
+                                self.composer.text(),
+                                !self.pending_attachments.is_empty(),
+                            ) {
                                 render_composer_stop_button(
                                     "thread-send-btn",
                                     palette,
@@ -6989,6 +6990,15 @@ fn is_composer_turn_stoppable(
     controls_ready
         && (can_interrupt_session(session_status)
             || (sending && can_stop_session(session_status)))
+}
+
+fn should_render_thread_composer_stop(
+    lookup: bool,
+    can_stop_turn: bool,
+    draft_text: &str,
+    has_attachments: bool,
+) -> bool {
+    !lookup && can_stop_turn && draft_text.trim().is_empty() && !has_attachments
 }
 
 fn first_appended_message<'a>(
@@ -8549,6 +8559,26 @@ mod tests {
         assert!(!is_composer_turn_stoppable(true, "idle", false));
         assert!(!is_composer_turn_stoppable(true, "completed", false));
         assert!(!is_composer_turn_stoppable(false, "working", true));
+    }
+
+    #[test]
+    fn thread_composer_stop_switches_to_send_when_draft_or_attachment_present() {
+        assert!(should_render_thread_composer_stop(false, true, "", false));
+        assert!(should_render_thread_composer_stop(
+            false,
+            true,
+            "  \n\t ",
+            false
+        ));
+        assert!(!should_render_thread_composer_stop(
+            false,
+            true,
+            "후속 지시",
+            false
+        ));
+        assert!(!should_render_thread_composer_stop(false, true, "", true));
+        assert!(!should_render_thread_composer_stop(true, true, "", false));
+        assert!(!should_render_thread_composer_stop(false, false, "", false));
     }
 
     #[test]

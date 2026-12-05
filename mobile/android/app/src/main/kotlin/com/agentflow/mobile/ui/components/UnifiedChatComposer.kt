@@ -46,6 +46,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,6 +59,30 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 
+internal enum class ComposerPrimaryActionMode {
+    SENDING,
+    STOPPING,
+    STOP,
+    SEND_ENABLED,
+    SEND_DISABLED,
+}
+
+internal fun resolveComposerPrimaryAction(
+    value: String,
+    attachmentsCount: Int,
+    canSend: Boolean,
+    isSending: Boolean,
+    isRunning: Boolean,
+    hasStopAction: Boolean,
+    isStopping: Boolean = false,
+): ComposerPrimaryActionMode = when {
+    isSending -> ComposerPrimaryActionMode.SENDING
+    isStopping && value.isBlank() && attachmentsCount == 0 -> ComposerPrimaryActionMode.STOPPING
+    isRunning && value.isBlank() && attachmentsCount == 0 && hasStopAction -> ComposerPrimaryActionMode.STOP
+    canSend -> ComposerPrimaryActionMode.SEND_ENABLED
+    else -> ComposerPrimaryActionMode.SEND_DISABLED
+}
+
 @Composable
 internal fun UnifiedChatComposer(
     value: String,
@@ -66,6 +92,9 @@ internal fun UnifiedChatComposer(
     onEdit: (String) -> Unit,
     onSend: () -> Unit,
     modifier: Modifier = Modifier,
+    isRunning: Boolean = false,
+    isStopping: Boolean = false,
+    onStop: (() -> Unit)? = null,
     onOpenPlus: (() -> Unit)? = null,
     modelTargetId: String = "",
     currentModel: String? = null,
@@ -91,14 +120,29 @@ internal fun UnifiedChatComposer(
     val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else tokens.fg.copy(alpha = 0.14f)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
-    val sendScale by animateFloatAsState(
-        targetValue = if (canSend && pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
+    val primaryAction = resolveComposerPrimaryAction(
+        value = value,
+        attachmentsCount = attachments.size,
+        canSend = canSend,
+        isSending = isSending,
+        isRunning = isRunning,
+        hasStopAction = onStop != null,
+        isStopping = isStopping,
+    )
+    val isActionClickable = primaryAction == ComposerPrimaryActionMode.STOP ||
+        primaryAction == ComposerPrimaryActionMode.SEND_ENABLED
+    val actionScale by animateFloatAsState(
+        targetValue = if (isActionClickable && pressed) AgentFlowMotion.CHIP_PRESS_SCALE else 1f,
         animationSpec = AgentFlowMotion.springSpec(),
         label = "unified-send-scale",
     )
     val handleSend = {
         activeVoice.stopListening()
         onSend()
+    }
+    val handleStop: () -> Unit = {
+        activeVoice.stopListening()
+        onStop?.invoke()
     }
 
     Column(
@@ -223,27 +267,60 @@ internal fun UnifiedChatComposer(
                         enabled = !isSending,
                         onClick = activeVoice::toggleListening,
                     )
-                    val sendBg = if (canSend) tokens.action else tokens.s3
-                    val sendFg = if (canSend) tokens.actionInk else tokens.fg4
+                    val actionBg = when (primaryAction) {
+                        ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.s3 else tokens.action
+                        ComposerPrimaryActionMode.SEND_ENABLED -> tokens.action
+                        ComposerPrimaryActionMode.SENDING,
+                        ComposerPrimaryActionMode.STOPPING,
+                        ComposerPrimaryActionMode.SEND_DISABLED,
+                        -> tokens.s3
+                    }
+                    val actionFg = when (primaryAction) {
+                        ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.fg else tokens.actionInk
+                        ComposerPrimaryActionMode.SEND_ENABLED -> tokens.actionInk
+                        ComposerPrimaryActionMode.SENDING,
+                        ComposerPrimaryActionMode.STOPPING,
+                        ComposerPrimaryActionMode.SEND_DISABLED,
+                        -> tokens.fg4
+                    }
+                    val actionBorderColor = when (primaryAction) {
+                        ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.line2 else null
+                        ComposerPrimaryActionMode.SEND_ENABLED -> null
+                        ComposerPrimaryActionMode.SENDING,
+                        ComposerPrimaryActionMode.STOPPING,
+                        ComposerPrimaryActionMode.SEND_DISABLED,
+                        -> tokens.line
+                    }
                     Box(
                         modifier = Modifier
                             .size(44.dp)
                             .graphicsLayer {
-                                scaleX = sendScale
-                                scaleY = sendScale
+                                scaleX = actionScale
+                                scaleY = actionScale
                             }
                             .clip(CircleShape)
                             .then(
-                                if (canSend) {
-                                    Modifier.clickable(
+                                when (primaryAction) {
+                                    ComposerPrimaryActionMode.STOP -> Modifier.clickable(
+                                        interactionSource = interactionSource,
+                                        indication = null,
+                                        role = Role.Button,
+                                        onClickLabel = "멈추기",
+                                        onClick = handleStop,
+                                    )
+                                    ComposerPrimaryActionMode.SEND_ENABLED -> Modifier.clickable(
                                         interactionSource = interactionSource,
                                         indication = null,
                                         role = Role.Button,
                                         onClickLabel = "보내기",
                                         onClick = handleSend,
                                     )
-                                } else {
-                                    Modifier
+                                    ComposerPrimaryActionMode.STOPPING -> Modifier.semantics {
+                                        contentDescription = "멈추는 중…"
+                                    }
+                                    ComposerPrimaryActionMode.SENDING,
+                                    ComposerPrimaryActionMode.SEND_DISABLED,
+                                    -> Modifier
                                 },
                             ),
                         contentAlignment = Alignment.Center,
@@ -252,25 +329,44 @@ internal fun UnifiedChatComposer(
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(CircleShape)
-                                .background(sendBg, CircleShape)
+                                .background(actionBg, CircleShape)
                                 .then(
-                                    if (canSend) Modifier else Modifier.border(1.dp, tokens.line, CircleShape),
+                                    if (actionBorderColor != null) {
+                                        Modifier.border(1.dp, actionBorderColor, CircleShape)
+                                    } else {
+                                        Modifier
+                                    },
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {
-                            if (isSending) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = sendFg,
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Rounded.ArrowUpward,
-                                    contentDescription = "보내기",
-                                    tint = sendFg,
-                                    modifier = Modifier.size(18.dp),
-                                )
+                            when (primaryAction) {
+                                ComposerPrimaryActionMode.SENDING,
+                                ComposerPrimaryActionMode.STOPPING,
+                                -> {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = actionFg,
+                                    )
+                                }
+                                ComposerPrimaryActionMode.STOP -> {
+                                    Icon(
+                                        imageVector = DsIcons.Stop,
+                                        contentDescription = "멈추기",
+                                        tint = actionFg,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                ComposerPrimaryActionMode.SEND_ENABLED,
+                                ComposerPrimaryActionMode.SEND_DISABLED,
+                                -> {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ArrowUpward,
+                                        contentDescription = "보내기",
+                                        tint = actionFg,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
                             }
                         }
                     }
