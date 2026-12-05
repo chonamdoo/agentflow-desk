@@ -22,7 +22,7 @@ Usage: tools/check-skills-ci.sh [OPTIONS]
 
 Options:
   --skills-root <dir>          Skills directory to inspect (default: skills/desk)
-  --skills-lock <file>         Skills lock whose revoked releases skip tier1 (default: skills/skills.lock.json)
+  --skills-lock <file>         Skills lock whose revoked releases leave overlap pairs and skip tier1 (default: skills/skills.lock.json)
   --base-ref <rev>             Git revision whose skills/skills.lock.json is the base lock (default: origin/main)
   --base-lock <file>           Base lock file; overrides --base-ref
   --threshold <float>          Description similarity threshold in (0, 1] (default: 0.55)
@@ -183,6 +183,7 @@ OVERLAP_REPORT_JSON="${TMP_DIR}/overlap-report.json"
 set +e
 "${DESK_SKILLS_BIN}" check-overlap \
   --skills-root "${SKILLS_ROOT}" \
+  --skills-lock "${SKILLS_LOCK}" \
   --threshold "${THRESHOLD}" \
   "${MCP_CATALOG_ARGS[@]}" \
   ${ALLOWLIST_ARGS[@]+"${ALLOWLIST_ARGS[@]}"} \
