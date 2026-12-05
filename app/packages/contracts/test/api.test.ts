@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  AF_INBOX_READ_ONLY_CODE,
+  AfAttachRetryRequest,
+  AfAttachRetryResponse,
   AfOperationResult,
   AfStartRefusalDiagnostic,
   ARCHIVED_SESSIONS_DEFAULT_LIMIT,
@@ -662,4 +665,36 @@ it("round-trips AfStartRefusalDiagnostic and enforces literal code/exitCode pair
       errors: [{ bad: true }],
     }).success,
   ).toBe(false);
+});
+
+describe("af attach retry and computed inbox guards", () => {
+  it("parses the attach retry request and response", () => {
+    expect(roundTrip(AfAttachRetryRequest, { project: "p1", card: "card-a" })).toEqual({
+      project: "p1",
+      card: "card-a",
+    });
+    expect(AfAttachRetryRequest.safeParse({ project: "p1" }).success).toBe(false);
+    expect(AfAttachRetryRequest.safeParse({ card: "card-a" }).success).toBe(false);
+    expect(AfAttachRetryRequest.safeParse({ project: "", card: "card-a" }).success).toBe(false);
+
+    for (const cleared of [[], ["stalled"], ["backoff", "stalled"]]) {
+      expect(roundTrip(AfAttachRetryResponse, { ok: true, cleared }).cleared).toEqual(cleared);
+    }
+    expect(AfAttachRetryResponse.safeParse({ ok: true, cleared: ["paused"] }).success).toBe(false);
+    expect(AfAttachRetryResponse.safeParse({ ok: false, cleared: [] }).success).toBe(false);
+    expect(AfAttachRetryResponse.safeParse({ ok: true }).success).toBe(false);
+  });
+
+  it("names the read-only refusal code and carries skippedAfIds on dismiss and restore", () => {
+    expect(AF_INBOX_READ_ONLY_CODE).toBe("af_inbox_read_only");
+    const skippedAfIds = ["af:p1:card-a:attach_stalled"];
+    expect(
+      roundTrip(DismissInboxResponse, { dismissed: 1, ids: ["i1"], kept: 0, skippedAfIds })
+        .skippedAfIds,
+    ).toEqual(skippedAfIds);
+    expect(
+      roundTrip(RestoreInboxResponse, { restored: 0, ids: [], skippedAfIds }).skippedAfIds,
+    ).toEqual(skippedAfIds);
+    expect(DismissInboxResponse.parse({ dismissed: 0 }).skippedAfIds).toBeUndefined();
+  });
 });

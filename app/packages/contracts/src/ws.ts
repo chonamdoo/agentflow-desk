@@ -200,6 +200,26 @@ export const AfProjectStateSchema = z.object({
 });
 export type AfProjectState = z.infer<typeof AfProjectStateSchema>;
 
+export const AfAttachBlockedSchema = z.object({
+  project: z.string(),
+  card: z.string(),
+  run: z.string().nullable(),
+  code: z.string(),
+  until: Timestamp.nullable(),
+  count: z.int().nonnegative().nullable(),
+  inbox_id: z.string().nullable(),
+});
+export type AfAttachBlocked = z.infer<typeof AfAttachBlockedSchema>;
+
+export const AfAttachStateSchema = z.object({
+  running: z.boolean(),
+  host_id: z.string().nullable(),
+  reason: z.string().nullable(),
+  active_runs: z.array(z.string()),
+  blocked: z.array(AfAttachBlockedSchema),
+});
+export type AfAttachState = z.infer<typeof AfAttachStateSchema>;
+
 export const AfStateSchema = z.object({
   state_root: z.string().nullable().optional(),
   host_state_root: z.string().nullable().optional(),
@@ -222,6 +242,7 @@ export const AfStateSchema = z.object({
   projects: z.array(AfProjectStateSchema).default([]),
   cards: z.array(AfCardSchema).default([]),
   runs: z.array(AfRunSchema).default([]),
+  attach: AfAttachStateSchema.optional(),
 });
 export type AfState = z.infer<typeof AfStateSchema>;
 
