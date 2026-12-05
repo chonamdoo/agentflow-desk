@@ -37,7 +37,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 async fn send_json(
@@ -901,7 +901,10 @@ async fn qa_build_binding_regression_scenario_d_android_pass_ios_cancelled() {
     let summary = summary_from_http_request(&req_d);
     assert_ne!(summary.overall.verdict, QaOverallVerdict::Pass);
     assert_eq!(summary.overall.verdict, QaOverallVerdict::Queued);
-    assert_eq!(summary.overall.undetermined_platforms, vec![QaPlatform::Ios]);
+    assert_eq!(
+        summary.overall.undetermined_platforms,
+        vec![QaPlatform::Ios]
+    );
     assert!(!summary.is_af_run_done);
 
     state.db.as_ref().expect("db").close().expect("close db");
