@@ -177,8 +177,6 @@ case "$cmd" in
     printf '%s' "${provider:-claude}" > "$d/provider"
     if [ -n "$exec_args" ]; then
       printf '%s' "$exec_args" > "$d/exec_args"
-    elif [ -f "$st/default_exec_args" ]; then
-      cp "$st/default_exec_args" "$d/exec_args"
     else
       : > "$d/exec_args"
     fi

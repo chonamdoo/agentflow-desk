@@ -332,8 +332,14 @@ fn split_claude_tool_specs(raw: &str) -> Vec<&str> {
     specs
 }
 
-fn is_claude_bash_tool_spec(spec: &str) -> bool {
-    spec == "Bash" || (spec.starts_with("Bash(") && spec.ends_with(')'))
+fn is_claude_af_bash_tool_spec(spec: &str) -> bool {
+    if spec == "Bash" {
+        return true;
+    }
+    let Some(inner) = spec.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    matches!(inner.trim(), "*" | "af *" | "af:*")
 }
 
 pub fn exec_args_has_non_interactive_permission(
@@ -364,7 +370,7 @@ pub fn exec_args_has_non_interactive_permission(
                     while i < exec_args.len() && !exec_args[i].starts_with('-') {
                         if split_claude_tool_specs(&exec_args[i])
                             .into_iter()
-                            .any(is_claude_bash_tool_spec)
+                            .any(is_claude_af_bash_tool_spec)
                         {
                             allows_bash_tool = true;
                         }
@@ -378,7 +384,7 @@ pub fn exec_args_has_non_interactive_permission(
                 {
                     if split_claude_tool_specs(val)
                         .into_iter()
-                        .any(is_claude_bash_tool_spec)
+                        .any(is_claude_af_bash_tool_spec)
                     {
                         allows_bash_tool = true;
                     }
@@ -858,9 +864,49 @@ mod tests {
                 "--permission-mode",
                 "dontAsk",
                 "--allowedTools",
+                "Bash(af:*)"
+            ])
+        ));
+        assert!(exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
+            &words(&[
+                "--permission-mode",
+                "acceptEdits",
+                "--allowedTools",
+                "Bash(*)"
+            ])
+        ));
+        assert!(exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
+            &words(&[
+                "--permission-mode",
+                "dontAsk",
+                "--allowedTools",
+                "Bash(git *),Bash(af *)"
+            ])
+        ));
+        assert!(!exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
+            &words(&[
+                "--permission-mode",
+                "dontAsk",
+                "--allowedTools",
                 "Read",
                 "Bash(git *)"
             ])
+        ));
+        assert!(!exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
+            &words(&[
+                "--permission-mode",
+                "acceptEdits",
+                "--allowedTools",
+                "Bash(af status)"
+            ])
+        ));
+        assert!(!exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
+            &words(&["--permission-mode", "dontAsk", "--allowedTools", "Bash()"])
         ));
         assert!(exec_args_has_non_interactive_permission(
             SupportedProvider::Claude,

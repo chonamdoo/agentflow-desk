@@ -40,7 +40,7 @@ pub const CLAUDE_SESSION_ISOLATION_ARGS: &[&str] = &[
     "--no-chrome",
 ];
 
-pub const CLAUDE_AF_WORKER_ISOLATION_ARGS: &[&str] = &["--strict-mcp-config", "--no-chrome"];
+pub const CLAUDE_AF_WORKER_ISOLATION_ARGS: &[&str] = CLAUDE_SESSION_ISOLATION_ARGS;
 
 pub const CLAUDE_BOT_ISOLATION_ARGS: &[&str] =
     &["--setting-sources", "", "--no-session-persistence"];

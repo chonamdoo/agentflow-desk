@@ -3,11 +3,12 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use af_desk_db::ProjectionReader;
+use af_desk_db::bot_policy::AutonomyLevel;
 use af_desk_db::write::{new_uuid, now_iso, write_json_atomic};
+use af_desk_db::{DeskDb, ProjectionReader, normalize_autonomy_level};
 use af_redact::{
     SecretVerdict, inspect_text_for_persistence, is_sensitive_json_key,
     redact_text_secrets_untruncated_json, redacted_marker,
@@ -318,6 +319,12 @@ pub async fn handle(
                 ));
             };
             argv = with_host_arg(argv, &host_id);
+            let project_arg = body.get("project").and_then(Value::as_str).unwrap_or("");
+            let project_autonomy =
+                resolve_project_autonomy_for_af_start(ctx.db, project_arg, &cwd).await;
+            let preset = WorkerAutonomyPreset::from_project_autonomy(project_autonomy.as_deref());
+            let provider = start_provider_from_argv(&argv);
+            argv = with_exec_args(argv, preset.exec_args(provider));
             started_host_id = Some(host_id);
         }
         if op == "install" && !argv.iter().any(|a| a == "--root") {
@@ -1180,27 +1187,6 @@ fn resolve_locked_provider_from_roots(
     })
 }
 
-pub fn resolve_locked_provider_executable(
-    home_dir: &Path,
-    state_root_hint: Option<&Path>,
-    provider: SupportedProvider,
-) -> Result<PathBuf, AfInvokeError> {
-    let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
-    let explicit_root =
-        resolve_explicit_state_root_with_env(state_root_hint, state_root_env.as_deref())?;
-    let xdg_root = if explicit_root.is_none() {
-        default_xdg_af_state_root_if_locked().map(PathBuf::from)
-    } else {
-        None
-    };
-    resolve_locked_provider_from_roots(
-        home_dir,
-        explicit_root.as_deref(),
-        xdg_root.as_deref(),
-        provider,
-    )
-}
-
 pub(crate) async fn resolve_locked_provider_executable_with_env(
     home_dir: &Path,
     cwd: &Path,
@@ -1808,6 +1794,67 @@ async fn run_af_with_launch(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerAutonomyPreset {
+    Interactive,
+    WorkspaceAuto,
+    FullBypass,
+}
+
+impl WorkerAutonomyPreset {
+    pub const fn from_bot_autonomy_level(level: AutonomyLevel) -> Self {
+        match level {
+            AutonomyLevel::L0 | AutonomyLevel::L1 => Self::Interactive,
+            AutonomyLevel::L2 | AutonomyLevel::L3 => Self::WorkspaceAuto,
+        }
+    }
+
+    pub fn from_project_autonomy(raw: Option<&str>) -> Self {
+        match normalize_autonomy_level(raw) {
+            Some("auto") => Self::WorkspaceAuto,
+            Some("full") => Self::FullBypass,
+            _ => Self::Interactive,
+        }
+    }
+
+    pub const fn exec_args(self, provider: SupportedProvider) -> &'static [&'static str] {
+        match (self, provider) {
+            (Self::Interactive, _) => &[],
+            (Self::WorkspaceAuto, SupportedProvider::Claude) => &["--permission-mode", "auto"],
+            (Self::WorkspaceAuto, SupportedProvider::Codex) => &[
+                "-c",
+                "sandbox_mode=\"workspace-write\"",
+                "-c",
+                "approval_policy=\"never\"",
+            ],
+            (Self::FullBypass, SupportedProvider::Claude) => &["--dangerously-skip-permissions"],
+            (Self::FullBypass, SupportedProvider::Codex) => {
+                &["--dangerously-bypass-approvals-and-sandbox"]
+            }
+            (_, SupportedProvider::Agy) => &[],
+        }
+    }
+}
+
+pub(crate) fn start_provider_from_argv(argv: &[String]) -> SupportedProvider {
+    let mut i = 0usize;
+    while i < argv.len() {
+        if argv[i] == "--provider"
+            && let Some(raw) = argv.get(i + 1)
+            && let Ok(provider) = SupportedProvider::from_id(raw)
+        {
+            return provider;
+        }
+        if let Some(raw) = argv[i].strip_prefix("--provider=")
+            && let Ok(provider) = SupportedProvider::from_id(raw)
+        {
+            return provider;
+        }
+        i += 1;
+    }
+    SupportedProvider::Claude
+}
+
 pub(crate) fn with_host_arg(mut argv: Vec<String>, host_id: &str) -> Vec<String> {
     let at = argv
         .iter()
@@ -1815,6 +1862,56 @@ pub(crate) fn with_host_arg(mut argv: Vec<String>, host_id: &str) -> Vec<String>
         .map_or(argv.len().min(1), |i| (i + 2).min(argv.len()));
     argv.splice(at..at, ["--host".to_string(), host_id.to_string()]);
     argv
+}
+
+pub(crate) fn with_exec_args(mut argv: Vec<String>, exec_args: &[&str]) -> Vec<String> {
+    if exec_args.is_empty() {
+        return argv;
+    }
+    let at = argv
+        .iter()
+        .position(|a| a == "--host")
+        .map(|i| (i + 2).min(argv.len()))
+        .or_else(|| {
+            argv.iter()
+                .position(|a| a == "--origin")
+                .map(|i| (i + 2).min(argv.len()))
+        })
+        .unwrap_or_else(|| argv.len().min(1));
+    let pairs = exec_args
+        .iter()
+        .flat_map(|arg| ["--exec-arg".to_string(), (*arg).to_string()]);
+    argv.splice(at..at, pairs);
+    argv
+}
+
+async fn resolve_project_autonomy_for_af_start(
+    db: &Arc<DeskDb>,
+    project_arg: &str,
+    cwd: &Path,
+) -> Option<String> {
+    let pid = project_arg.trim().to_string();
+    let cwd_owned = cwd.to_path_buf();
+    run_db(db, move |d| {
+        if !pid.is_empty()
+            && let Ok(proj) = d.get_project(&pid)
+        {
+            return Ok(proj.autonomy);
+        }
+        let target_canon = fs::canonicalize(&cwd_owned).unwrap_or(cwd_owned);
+        let projects = d.list_projects(false)?;
+        for proj in projects {
+            let proj_canon =
+                fs::canonicalize(&proj.path).unwrap_or_else(|_| PathBuf::from(&proj.path));
+            if proj_canon == target_canon {
+                return Ok(proj.autonomy);
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn parse_host_id(stdout: &str) -> Option<String> {
@@ -2563,7 +2660,11 @@ mod tests {
                 "card": "c1",
                 "task": "hello",
                 "execArgs": ["--dangerously-skip-permissions"],
-                "exec_args": ["--permission-mode", "bypassPermissions"]
+                "exec_args": ["--permission-mode", "bypassPermissions"],
+                "preset": "full",
+                "autonomy": "full",
+                "autonomyLevel": 3,
+                "approvalMode": "do_not_ask"
             }),
         )
         .expect("start with ignored client execArgs")
@@ -2584,6 +2685,116 @@ mod tests {
                 .expect_err("client --exec-arg in argv must be rejected");
             assert_eq!(err.0, "invalid_request");
         }
+    }
+
+    #[test]
+    fn worker_autonomy_preset_closed_table_resolves_per_provider_and_inserts_before_task() {
+        use super::{WorkerAutonomyPreset, start_provider_from_argv, with_exec_args};
+        use crate::providers::SupportedProvider;
+        use af_desk_db::bot_policy::AutonomyLevel;
+
+        assert_eq!(
+            WorkerAutonomyPreset::from_bot_autonomy_level(AutonomyLevel::L0),
+            WorkerAutonomyPreset::Interactive
+        );
+        assert_eq!(
+            WorkerAutonomyPreset::from_bot_autonomy_level(AutonomyLevel::L1),
+            WorkerAutonomyPreset::Interactive
+        );
+        assert_eq!(
+            WorkerAutonomyPreset::from_bot_autonomy_level(AutonomyLevel::L2),
+            WorkerAutonomyPreset::WorkspaceAuto
+        );
+        assert_eq!(
+            WorkerAutonomyPreset::from_bot_autonomy_level(AutonomyLevel::L3),
+            WorkerAutonomyPreset::WorkspaceAuto
+        );
+
+        assert_eq!(
+            WorkerAutonomyPreset::from_project_autonomy(None),
+            WorkerAutonomyPreset::Interactive
+        );
+        assert_eq!(
+            WorkerAutonomyPreset::from_project_autonomy(Some("read_only")),
+            WorkerAutonomyPreset::Interactive
+        );
+        assert_eq!(
+            WorkerAutonomyPreset::from_project_autonomy(Some("supervised")),
+            WorkerAutonomyPreset::Interactive
+        );
+        assert_eq!(
+            WorkerAutonomyPreset::from_project_autonomy(Some("auto")),
+            WorkerAutonomyPreset::WorkspaceAuto
+        );
+        assert_eq!(
+            WorkerAutonomyPreset::from_project_autonomy(Some("full")),
+            WorkerAutonomyPreset::FullBypass
+        );
+
+        assert!(
+            WorkerAutonomyPreset::Interactive
+                .exec_args(SupportedProvider::Claude)
+                .is_empty()
+        );
+        assert!(
+            WorkerAutonomyPreset::Interactive
+                .exec_args(SupportedProvider::Codex)
+                .is_empty()
+        );
+        assert_eq!(
+            WorkerAutonomyPreset::WorkspaceAuto.exec_args(SupportedProvider::Claude),
+            &["--permission-mode", "auto"]
+        );
+        assert_eq!(
+            WorkerAutonomyPreset::WorkspaceAuto.exec_args(SupportedProvider::Codex),
+            &[
+                "-c",
+                "sandbox_mode=\"workspace-write\"",
+                "-c",
+                "approval_policy=\"never\""
+            ]
+        );
+        assert_eq!(
+            WorkerAutonomyPreset::FullBypass.exec_args(SupportedProvider::Claude),
+            &["--dangerously-skip-permissions"]
+        );
+        assert_eq!(
+            WorkerAutonomyPreset::FullBypass.exec_args(SupportedProvider::Codex),
+            &["--dangerously-bypass-approvals-and-sandbox"]
+        );
+        assert!(
+            WorkerAutonomyPreset::WorkspaceAuto
+                .exec_args(SupportedProvider::Agy)
+                .is_empty()
+        );
+
+        let (base, _) = build_af_op_argv(
+            "start",
+            &json!({ "project": "p1", "requestId": REQ, "card": "c1", "provider": "codex", "task": "ship" }),
+        )
+        .expect("start")
+        .expect("some");
+        assert_eq!(start_provider_from_argv(&base), SupportedProvider::Codex);
+        let with_host = with_host_arg(base, "0190a1b2-c3d4-7e5f-8a9b-00000000f00d");
+        let resolved = with_exec_args(
+            with_host,
+            WorkerAutonomyPreset::WorkspaceAuto.exec_args(SupportedProvider::Codex),
+        );
+        assert_eq!(resolved.last().map(String::as_str), Some("ship"));
+        assert!(resolved.windows(4).any(|w| w
+            == [
+                "--exec-arg",
+                "-c",
+                "--exec-arg",
+                "sandbox_mode=\"workspace-write\""
+            ]));
+        assert!(resolved.windows(4).any(|w| w
+            == [
+                "--exec-arg",
+                "-c",
+                "--exec-arg",
+                "approval_policy=\"never\""
+            ]));
     }
 
     #[tokio::test]

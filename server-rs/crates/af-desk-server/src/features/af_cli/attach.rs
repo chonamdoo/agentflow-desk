@@ -374,6 +374,8 @@ pub struct AfAttachSupervisor {
     shutting_down: AtomicBool,
     term_signals_sent: AtomicU64,
     inner: Mutex<AttachInner>,
+    #[cfg(test)]
+    after_watcher_spawn_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl AfAttachSupervisor {
@@ -400,7 +402,16 @@ impl AfAttachSupervisor {
             shutting_down: AtomicBool::new(false),
             term_signals_sent: AtomicU64::new(0),
             inner: Mutex::new(AttachInner::default()),
+            #[cfg(test)]
+            after_watcher_spawn_hook: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    fn set_after_watcher_spawn_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut guard) = self.after_watcher_spawn_hook.lock() {
+            *guard = hook;
+        }
     }
 
     pub fn term_signals_sent(&self) -> u64 {
@@ -856,6 +867,15 @@ impl AfAttachSupervisor {
                         });
                     }
                 });
+                #[cfg(test)]
+                if let Some(hook) = self
+                    .after_watcher_spawn_hook
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                {
+                    hook();
+                }
                 guard.live_children.insert(
                     target.run.clone(),
                     LiveSupervisor {
@@ -997,7 +1017,8 @@ mod tests {
     use crate::providers::codex::CODEX_AF_WORKER_ISOLATION_ARGS;
 
     #[test]
-    fn build_headless_worker_argv_places_codex_exec_args_before_exec_and_keeps_worktree_skills() {
+    fn build_headless_worker_argv_places_codex_exec_args_before_exec_and_keeps_host_skill_isolation()
+     {
         let exec_args: Vec<String> = ["-a", "never", "-m", "gpt-5.4", "-s", "workspace-write"]
             .into_iter()
             .map(ToString::to_string)
@@ -1030,12 +1051,19 @@ mod tests {
         expected.push(ATTACH_FIRST_INPUT.to_string());
 
         assert_eq!(argv, expected);
-        assert!(!argv.iter().any(|a| a == "skip_host_skill_discovery"));
-        assert!(!argv.iter().any(|a| a == "skill_search"));
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["--enable", "skip_host_skill_discovery"]),
+            "af worker codex argv must isolate host skill discovery: {argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|w| w == ["--disable", "skill_search"]),
+            "af worker codex argv must disable host skill_search: {argv:?}"
+        );
     }
 
     #[test]
-    fn build_headless_worker_argv_for_claude_keeps_slash_commands_and_appends_exec_args() {
+    fn build_headless_worker_argv_for_claude_disables_host_slash_commands_and_appends_exec_args() {
         let exec_args: Vec<String> = ["--permission-mode", "auto", "--model", "claude-sonnet-4-5"]
             .into_iter()
             .map(ToString::to_string)
@@ -1065,6 +1093,112 @@ mod tests {
         expected.extend(exec_args);
 
         assert_eq!(argv, expected);
-        assert!(!argv.iter().any(|a| a == "--disable-slash-commands"));
+        assert!(
+            argv.iter().any(|a| a == "--disable-slash-commands"),
+            "af worker claude argv must disable host slash commands: {argv:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn watcher_fast_exit_does_not_leak_live_children_on_multi_thread_race() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("af-attach-race-{}", new_uuid()));
+        let home = root.join("home");
+        let wt = root.join("wt");
+        let bin = root.join("bin");
+        fs::create_dir_all(&home).expect("create home");
+        fs::create_dir_all(&wt).expect("create wt");
+        fs::create_dir_all(&bin).expect("create bin");
+
+        let run_id = "0190a1b2-c3d4-7e5f-8a9b-00000000cafe";
+        let host_id = "0190a1b2-c3d4-7e5f-8a9b-00000000f00d";
+        let af_bin = bin.join("af");
+        let claude_bin = bin.join("claude");
+        fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").expect("write fake claude");
+        fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake claude");
+
+        let af_script = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+               state-root) exit 1 ;;\n\
+               host) printf '{host}\\n'; exit 0 ;;\n\
+               status)\n\
+                 printf '{{\"schema\":\"af-board/1\",\"projects\":[{{\"id\":\"p\",\"path\":\"{wt}\",\"board\":{{\"runs\":[{{\"run\":\"{run}\",\"origin\":\"card:race\",\"host\":\"{host}\",\"provider\":\"claude\",\"desired\":\"live\",\"card_state\":\"IDLE\",\"attempt\":{{\"task\":\"t1\",\"n\":1}},\"worktree\":\"{wt}\",\"exec_args\":[\"--permission-mode\",\"auto\"]}}],\"cards\":[{{\"key\":\"card:race\",\"origin\":\"card:race\",\"provider\":\"claude\",\"card_state\":\"IDLE\",\"host\":\"{host}\",\"run\":\"{run}\"}}]}}}}],\"global\":{{}}}}\\n'\n\
+                 exit 0 ;;\n\
+               scope)\n\
+                 shift\n\
+                 status_file=\"\"\n\
+                 while [ $# -gt 0 ]; do\n\
+                   case \"$1\" in\n\
+                     --status-file) status_file=\"$2\"; shift 2 ;;\n\
+                     --) break ;;\n\
+                     *) shift ;;\n\
+                   esac\n\
+                 done\n\
+                 [ -n \"$status_file\" ] && printf '{{\"scope\":\"refused\",\"code\":\"busy\"}}\\n' > \"$status_file\"\n\
+                 exit 3 ;;\n\
+             esac\n\
+             exit 1\n",
+            host = host_id,
+            wt = wt.display(),
+            run = run_id,
+        );
+        fs::write(&af_bin, af_script).expect("write fake af");
+        fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+        fs::write(
+            home.join("tools.lock.json"),
+            serde_json::json!({
+                "schema": 1,
+                "af": { "path": af_bin.display().to_string() },
+                "providers": {
+                    "claude": { "path": claude_bin.display().to_string() },
+                    "codex": { "path": claude_bin.display().to_string() }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write tools.lock.json");
+
+        let (_tx, rx) = watch::channel(false);
+        let mode_state = crate::routes_wave0::HostRuntimeState::new(HostMode::Normal);
+        let supervisor = AfAttachSupervisor::new(
+            home,
+            mode_state.mode_handle(),
+            None,
+            rx,
+            AfAttachConfig {
+                poll_interval: Duration::from_secs(300),
+                exit_rewake_delay: Duration::from_secs(300),
+                shutdown_wait_timeout: Duration::from_secs(5),
+                admit_wait_timeout: Duration::from_secs(3),
+                max_log_bytes: 64 * 1024,
+            },
+        );
+        supervisor.set_after_watcher_spawn_hook(Some(Arc::new(|| {
+            std::thread::sleep(Duration::from_millis(80));
+        })));
+
+        let first = supervisor.tick_once().await;
+        assert_eq!(
+            first.refused_runs,
+            vec![(run_id.to_string(), "busy".to_string())]
+        );
+        assert!(
+            supervisor.attach_status().active_runs.is_empty(),
+            "fast-exiting watcher must never leak live_children: {:?}",
+            supervisor.attach_status().active_runs
+        );
+
+        let second = supervisor.tick_once().await;
+        assert_eq!(
+            second.refused_runs,
+            vec![(run_id.to_string(), "busy".to_string())]
+        );
+        assert!(supervisor.attach_status().active_runs.is_empty());
+
+        supervisor.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
     }
 }

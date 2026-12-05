@@ -67,32 +67,7 @@ pub const CODEX_SESSION_ISOLATION_ARGS: &[&str] = &[
     r#"skills.config=[{name="ego-browser",enabled=false},{name="orchestration",enabled=false},{name="herdr",enabled=false}]"#,
 ];
 
-pub const CODEX_AF_WORKER_ISOLATION_ARGS: &[&str] = &[
-    "--disable",
-    "browser_use",
-    "--disable",
-    "browser_use_external",
-    "--disable",
-    "browser_use_full_cdp_access",
-    "--disable",
-    "in_app_browser",
-    "--disable",
-    "computer_use",
-    "--disable",
-    "plugins",
-    "--disable",
-    "remote_plugin",
-    "--disable",
-    "apps",
-    "--disable",
-    "skill_mcp_dependency_install",
-    "-c",
-    "mcp_servers={}",
-    "-c",
-    "plugins={}",
-    "-c",
-    r#"skills.config=[{name="ego-browser",enabled=false},{name="orchestration",enabled=false},{name="herdr",enabled=false}]"#,
-];
+pub const CODEX_AF_WORKER_ISOLATION_ARGS: &[&str] = CODEX_SESSION_ISOLATION_ARGS;
 
 pub const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
     "--ephemeral",
