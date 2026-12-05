@@ -92,6 +92,7 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "inbox.group.spot_check": "스팟 체크",
   "inbox.group.run_failed": "실패한 실행",
   "inbox.group.attach_failed": "워커 연결 실패",
+  "inbox.group.attach_stalled": "워커 연결 멈춤",
   "inbox.group.conflict": "파일 충돌",
   "inbox.group.cleanup_failed": "제거되지 않은 워크트리",
   "inbox.group.triage": "분류 결정",

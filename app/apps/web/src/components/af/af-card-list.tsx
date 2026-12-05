@@ -12,6 +12,7 @@ import {
 } from "@/lib/af-diagnostics";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { findCardAttachBlocked } from "./af-attach";
 import type { ExecuteAf } from "./af-card-actions";
 import { AfCardRow } from "./af-card-row";
 import { afPendingMessage } from "./af-feedback";
@@ -467,6 +468,7 @@ export function AfCardList({
             const cancelKey = `${projectId}:cancel:${cancelTarget}`;
             const cancelBusy = pending.has(cancelKey);
             const cardBanners = allBanners.filter((banner) => banner.target.cardKey === card.key);
+            const attachBlocked = findCardAttachBlocked(afState?.attach, projectId, card);
             return (
               <AfCardRow
                 key={`${projectId}:${card.key}`}
@@ -474,6 +476,7 @@ export function AfCardList({
                 card={card}
                 matchingRun={run}
                 matchingPr={pr}
+                attachBlocked={attachBlocked}
                 capacity={capacity}
                 grade={run?.scope?.grade ?? project?.scope?.grade ?? afState?.scope?.grade}
                 containment={project?.scope?.containment ?? afState?.scope?.containment}
