@@ -872,17 +872,19 @@ card_state(req, run):
 - **필요한 승인 수.** 고정된 바닥이 `single`이면 1, 아니면 `max(min_approvals, 2)`. 승인은 지금처럼 센다: 리뷰 노드의 지금 invocation 창에서 같은 `sha`·`tree_hash`의 `evidence.review`를 `reviewer`(프로바이더 실행 파일)별 최신 판정으로 모으고, `unavailable`은 승인에 넣지 않는다(`af:af-core/src/next.rs`의 리뷰 결정). `request-changes`가 하나라도 있으면 바닥과 무관하게 재작업이다. 그래프의 `min_approvals`와 등록 검사 V10(`min_approvals < 2` 거부)은 그대로다.
 - **바닥을 읽는 곳.** 기준 코드에서 2를 박아 둔 곳을 모두 고정된 바닥의 필요한 승인 수(`required`)로 바꾼다. 하나라도 빠지면 `single` 바닥에 리뷰어 하나인 run(시나리오 B)이 `run.done`에 닿지 못한다.
 
-  | 곳(`af:` 기준 `7860e265`) | 지금 | 바뀜 |
+  | 곳(`af:` 기준 `53c92c3a`. 2026-12-05에 다시 확인했다. `7860e265`와 비교해 줄 번호만 바뀌었고 뜻은 같다) | 지금 | 바뀜 |
   |---|---|---|
   | `crates/af-cli/src/review.rs:756` `job()`의 `min` | `min_approvals.max(2)` | `required` |
   | `crates/af-cli/src/review.rs:1546` 풀 검사 | `slots.len() < min`이면 `min`개의 `unavailable:pool_below_min` | 위의 `min`을 따른다(코드 변경 없음) |
-  | `crates/af-core/src/next.rs:749` 재시도 전 예산 승인 | `admission(…, min_approvals.max(2))` | `admission(…, required)` |
-  | `crates/af-core/src/next.rs:2217` 리뷰 노드의 결정 | `min_approvals.max(2)` | `required` |
-  | `crates/af-core/src/next.rs:2400` `done_step` | `approvals.len() < 2`면 `missing: ["review"]` | `approvals.len() < required` |
-  | `crates/af-cli/src/start.rs:5172` 시작 출력 `reviewers.required`와 `W-REVIEW` 배너(`:5178`의 `pool.len() >= 2`, `:5186-5207`의 "of 2 required") | 2 | 다음 run에 고정될 바닥의 `required`(문구만, 판정 없음) |
-  | `crates/af-cli/src/doctor.rs:758`·`:776` `host.reviewers` | `pool.len() >= 2`, "of 2 required" | 그 프로젝트의 지금 바닥의 `required`(문구만) |
+  | `crates/af-core/src/next.rs:713` 재시도 전 예산 승인 | `admission(…, min_approvals.max(2))` | `admission(…, required)` |
+  | `crates/af-core/src/next.rs:2173` 리뷰 노드의 결정 | `min_approvals.max(2)` | `required` |
+  | `crates/af-core/src/next.rs:2226` 리뷰 노드의 `unavailable` 상한 | 창 안의 `unavailable`이 `unavailable >= 2`면 `ReviewUnavailable`로 막는다(주석: 쓸 수 없는 판정은 회차를 쓰지 않고 한 번 재시도한다) | 그대로 2(코드 변경 없음). 승인 수가 아니라 재시도 상한이다. `single` 바닥에 리뷰어 하나면 `unavailable` 한 번은 다시 띄우고 두 번째에 막는다. 풀이 비어 `pool_below_min`이 `min`(= 1)개씩 쓰이면 막히기 전에 아무도 띄우지 않는 바퀴가 한 번 더 돈다(모델 호출 없음) |
+  | `crates/af-core/src/next.rs:2356` `done_step` | `approvals.len() < 2`면 `missing: ["review"]` | `approvals.len() < required` |
+  | `crates/af-cli/src/start.rs:4831` 시작 출력 `reviewers.required`와 `W-REVIEW` 배너(`:4837`의 `pool.len() >= 2`, `:4845-4866`의 "of 2 required") | 2 | 다음 run에 고정될 바닥의 `required`(문구만, 판정 없음) |
+  | `crates/af-cli/src/doctor.rs:780`·`:798` `host.reviewers` | `pool.len() >= 2`, "of 2 required" | 그 프로젝트의 지금 바닥의 `required`(문구만) |
+  | `crates/af-core/src/render.rs:1526` 리뷰 노드 프롬프트의 `## Facts` | `- reviews: {approvals} approval(s) of 2` | 고정된 바닥의 `required`(문구만, 판정 없음) |
 
-  바뀌지 않는 곳: `crates/af-core/src/graph.rs:1918`의 V10(그래프 값은 그대로 2 이상), `crates/af-cli/src/review.rs:1569`의 예산 승인(띄울 슬롯 수 `slots.len()`을 센다. 바닥은 하한이라 독립 단위가 둘이면 둘 다 띄운다), `crates/af-cli/src/start.rs:2838`의 `reviewers.max(2)`(재작업 프롬프트에 넣을 리뷰 묶음의 자리를 잡는 렌더 하한이다. 승인 수가 아니고, 크게 잡을 뿐이라 리뷰어 하나에서도 막지 않는다).
+  바뀌지 않는 곳: `crates/af-core/src/graph.rs:1791`의 V10(그래프 값은 그대로 2 이상), `crates/af-cli/src/review.rs:1569`의 예산 승인(띄울 슬롯 수 `slots.len()`을 센다. 바닥은 하한이라 독립 단위가 둘이면 둘 다 띄운다), `crates/af-cli/src/start.rs:2515`의 `reviewers.max(2)`(재작업 프롬프트에 넣을 리뷰 묶음의 자리를 잡는 렌더 하한이다. 승인 수가 아니고, 크게 잡을 뿐이라 리뷰어 하나에서도 막지 않는다).
 - **독립 단위.** 같은 프로바이더의 모델 둘이나 계정 둘은 독립 리뷰어 하나다. 승인 둘로 세지 않는다. 실행 파일의 동일성은 기준 코드의 `distinct()`(경로, (dev, inode), sha256)가 정한다.
 - **바닥은 하한이다.** 바닥이 `single`이어도 독립 단위가 둘이면 둘 다 띄운다. `unavailable`, 인증 실패, 시간 초과, 유출, 장애는 승인이 아니고, 띄우지 못한 슬롯을 다른 리뷰어가 대신하지 않는다. 실행 중의 구독·로그인 상태로 필요한 승인 수가 낮아지지 않는다.
 - **달성한 독립성**은 새 레코드 없이, 리뷰 노드가 `approve`로 끝날 때 `next()`가 채택한 approve 사실에서 계산한다(§19의 `review.independence`).
@@ -957,7 +959,7 @@ af review set [--project <id|경로>] --slot <provider>[:<model>[:<effort>]]… 
 - `project list`의 출력은 JSON 객체 하나다: `{"projects":[{"id","path","kit":{"version","capabilities","differs_from_machine"},"max_live_runs"}]}`.
 - `project set --review-floor`(`afdesk/6`): 사람만 부를 수 있다(§5.3). 범위 안에서 부르면 2(`forbidden_in_leaf`·`forbidden_role`), 사람이 아닌 주체는 거부하고 쓰지 않는다. 전체 제어 원장에 `project.config{id, max_live_runs, review_floor}`를 적는다(§15.2). 한 옵션만 줘도 다른 값은 가장 최근 `project.config`의 값(`max_live_runs`가 없으면 2, `review_floor`가 없었으면 적지 않는다)을 옮겨 적는다. 이미 시작한 run에는 닿지 않는다(genesis 고정).
 - `review show --json`(`afdesk/6`): 읽기 전용이다. lock을 잡지 않고, 모델을 부르지 않고, 원장에 쓰지 않는다. 표준 출력은 JSON 하나: `{"units":[{"provider","pinned","version","launcher","credential":"env"|"seeded_login"|"host_session"|"none"}],"backend","floor","required","declared":{"slots":[…],"max_parallel"},"profile":"<id>"}`. `units`는 `distinct()`를 지난 고정된 프로바이더 실행 파일이다. `credential`은 인증 수단이 **있는지**만 본다(환경 변수가 설정됐는지, 복사할 로그인 파일이 있는지). 내용을 읽거나 내보내지 않는다. 이 출력은 안내이고 승인의 근거는 원장의 `evidence.review`뿐이다.
-- `review set`(`afdesk/6`): 다음 `af start`가 고정할 스택(`af stack check`와 같은 선택)마다, 그 스택 프로필의 개인 덮어쓰기 `.agent-flow/profiles/<프로필>.local.yaml`에서 `execution.reviewers`와 `review.max_parallel`만 바꾼다. 여러 스택이 같은 프로필이면 그 파일은 한 번 쓴다. 나머지 바이트와 주석은 남긴다. 기준 코드는 고정한 스택들이 같은 `execution` 절로 해석되지 않으면 run을 만들지 않으므로(`af:crates/af-cli/src/start.rs`의 `run_sections_agree`, `stack_conflict`), 한 스택만 바꾸면 다음 `af start`가 막힌다. 그래서 먼저 모든 파일의 새 바이트를 만들고, 그것으로 스택마다 프로필을 다시 해석해 (1) 쓴 값이 해석 결과에 보이는지(그 스택의 `<프로필>@<스택>.local.yaml`이 같은 키를 덮지 않는지), (2) 모든 스택의 `execution` 절과 `review.max_parallel`이 같은지 본다. 둘 다 맞을 때만 파일마다 원자적 rename으로 쓴다. 파일 사이에서 끊기면 다음 `af start`는 `stack_conflict`로 아무것도 만들지 않고, 같은 `review set`을 다시 부르면 맞춰진다. `--slot`이 하나도 없음, 실행기가 없는 프로바이더, 같은 프로바이더 두 번, 1보다 작거나 슬롯 수보다 큰 `--max-parallel`, (1) 또는 (2)가 틀림은 2로 거부하고 아무것도 쓰지 않는다. 범위 안에서 부르면 2(`forbidden_in_leaf`·`forbidden_role`, §5.3). 원장과 제어 원장에는 쓰지 않는다. 리뷰어 설정의 범위는 프로젝트다(워크플로별 리뷰어는 없다). `af start`는 리뷰어 플래그를 받지 않는다(§3.4 그대로).
+- `review set`(`afdesk/6`): `--profile` 없이 부른 다음 `af start`가 고정할 스택(`af stack check`와 같은 선택. 둘 다 `af:crates/af-cli/src/start.rs`의 `pin_stacks`를 프로필 인자 없이 부르고 `AGENT_FLOW_PROFILE`은 읽는다)마다, 그 스택 프로필의 개인 덮어쓰기 `.agent-flow/profiles/<프로필>.local.yaml`에서 `execution.reviewers`와 `review.max_parallel`만 바꾼다. 여러 스택이 같은 프로필이면 그 파일은 한 번 쓴다. 나머지 바이트와 주석은 남긴다. 기준 코드는 고정한 스택들이 같은 `execution` 절로 해석되지 않으면 run을 만들지 않으므로(`af:crates/af-cli/src/start.rs`의 `run_sections_agree`, `stack_conflict`), 한 스택만 바꾸면 다음 `af start`가 막힌다. 그래서 먼저 모든 파일의 새 바이트를 만들고, 그것으로 스택마다 프로필을 다시 해석해 (1) 쓴 값이 해석 결과에 보이는지(그 스택의 `<프로필>@<스택>.local.yaml`이 같은 키를 덮지 않는지), (2) 모든 스택의 `execution` 절과 `review.max_parallel`이 같은지 본다. 둘 다 맞을 때만 파일마다 원자적 rename으로 쓴다. 파일 사이에서 끊기면 다음 `af start`는 `stack_conflict`로 아무것도 만들지 않고, 같은 `review set`을 다시 부르면 맞춰진다. 단, `--max-parallel`만 바꾼 호출이 끊기면 `execution` 절이 스택마다 그대로라 `run_sections_agree`(`RUN_SECTIONS = ["branching", "pr", "execution"]`, `af:crates/af-cli/src/start.rs:1877`)가 막지 않는다. 그때 다음 `af start`는 run을 만들고 첫 스택 프로필의 `review.max_parallel`을 고정한다(§4.5). 능력 보조라 판정과 원장에는 영향이 없고, 같은 `review set`을 다시 부르면 맞춰진다. `af start --profile <id>`는 팀 선언이 `allow_override`에 `explicit`을 둘 때 그 스택을 선택에 더하거나 같은 id의 스택을 바꾸고, 팀 선언이 없고 `AGENT_FLOW_PROFILE`도 없으면 그 스택 하나만 고른다(`start.rs`의 `declared_selection`). 그래서 `--profile`로 시작한 run은 `review set`이 쓰지 않은 프로필을 고정할 수 있고, 그 run의 리뷰어는 그 프로필의 지금 덮어쓰기를 따른다. `review set`은 `--profile`을 받지 않는다. `--slot`이 하나도 없음, 실행기가 없는 프로바이더, 같은 프로바이더 두 번, 1보다 작거나 슬롯 수보다 큰 `--max-parallel`, (1) 또는 (2)가 틀림은 2로 거부하고 아무것도 쓰지 않는다. 범위 안에서 부르면 2(`forbidden_in_leaf`·`forbidden_role`, §5.3). 원장과 제어 원장에는 쓰지 않는다. 리뷰어 설정의 범위는 프로젝트다(워크플로별 리뷰어는 없다). `af start`는 리뷰어 플래그를 받지 않는다(§3.4 그대로).
 - `gc`: `desired`가 `aborted`나 `done`이고 조정이 수렴한(`cleanup.pending`이 빈) run만. 아니면 2. 지금 코드의 워크트리 정리 경로를 부른다.
 
 ### 16.4 `af status --all` (M1)
@@ -1404,6 +1406,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-05, 설계 변경 없음 (§15.2 바닥 표 보강과 `af` 인용 갱신, D-0 리뷰 후속 FU-D1)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§15.2` 바닥 표의 `af` 기준을 `7860e265`에서 `53c92c3a`로 옮기고 줄 번호를 고쳤다(뜻은 같다). 빠졌던 `next.rs:2226`(`unavailable >= 2`, 코드 변경 없음)과 `render.rs:1526`("of 2", 문구만)을 더했다. `§16.3`의 `review set`에 스택 선택이 `--profile` 없는 `af start`와 같다는 것, `--profile`로 시작한 run의 경우, `--max-parallel`만 바꾼 호출이 끊겼을 때 `stack_conflict`가 나지 않는 경우를 적었다 | D-0 리뷰 3회차의 nit 둘과 후속 분류(FU-D1). 새 규칙은 없다 | agentFlow D-0 구현, Desk 없음 |
 
 ### 2026-12-05, 설계 변경 없음 (TS 서버 경로를 Rust 위치로 교체, 사용자 승인 D3)
 
