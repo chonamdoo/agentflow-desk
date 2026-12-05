@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -41,7 +41,7 @@ const DEFAULT_EXIT_REWAKE_DELAY: Duration = Duration::from_secs(1);
 const DEFAULT_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_ADMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_LOG_BYTES: usize = 256 * 1024;
-const MAX_STDERR_TAIL_BYTES: usize = 2048;
+const MAX_STDERR_TAIL_CHARS: usize = 2000;
 const STATUS_POLL_STEP: Duration = Duration::from_millis(20);
 const REFUSAL_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(150);
@@ -213,57 +213,52 @@ struct AttachInner {
 }
 
 struct StderrTailBuffer {
-    lines: VecDeque<String>,
-    total_bytes: usize,
-    max_bytes: usize,
+    buf: String,
+    max_chars: usize,
 }
 
 impl StderrTailBuffer {
-    fn new(max_bytes: usize) -> Self {
+    fn new(max_chars: usize) -> Self {
         Self {
-            lines: VecDeque::new(),
-            total_bytes: 0,
-            max_bytes,
+            buf: String::new(),
+            max_chars,
         }
     }
 
     fn push_redacted(&mut self, redacted_line: &str) {
-        if self.max_bytes == 0 {
+        if self.max_chars == 0 {
             return;
         }
-        let trimmed = truncate_tail_utf8(redacted_line, self.max_bytes);
-        let entry_bytes = trimmed.len().saturating_add(1);
-        while self.total_bytes.saturating_add(entry_bytes) > self.max_bytes {
-            let Some(popped) = self.lines.pop_front() else {
-                break;
-            };
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(popped.len().saturating_add(1));
+        let tail = tail_slice_by_chars(redacted_line, self.max_chars);
+        if tail.len() < redacted_line.len() {
+            self.buf.clear();
+            self.buf.push_str(tail);
+            return;
         }
-        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-        self.lines.push_back(trimmed);
+        if !self.buf.is_empty() {
+            self.buf.push('\n');
+        }
+        self.buf.push_str(tail);
+        let start = self.buf.len() - tail_slice_by_chars(&self.buf, self.max_chars).len();
+        if start > 0 {
+            self.buf.drain(..start);
+        }
     }
 
     fn snapshot(&self) -> Option<String> {
-        if self.lines.is_empty() {
-            return None;
-        }
-        let joined = self.lines.iter().cloned().collect::<Vec<_>>().join("\n");
-        let trimmed = joined.trim();
+        let trimmed = self.buf.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 }
 
-fn truncate_tail_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
+fn tail_slice_by_chars(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
     }
-    let mut start = s.len().saturating_sub(max_bytes);
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
+    match s.char_indices().rev().nth(max_chars - 1) {
+        Some((byte_idx, _)) => &s[byte_idx..],
+        None => s,
     }
-    s[start..].to_string()
 }
 
 struct CappedLogWriter {
@@ -681,9 +676,11 @@ impl AfAttachSupervisor {
         };
         rec.admitted_at_ms = None;
         let attached_fp = rec.attached_fingerprint.take();
+        let elapsed_ms = exited_at_ms.saturating_sub(admitted_at_ms);
+        let is_fast_exit = self.config.fast_exit_threshold_ms > 0
+            && elapsed_ms <= self.config.fast_exit_threshold_ms;
         if backoff_enabled {
-            let elapsed_ms = exited_at_ms.saturating_sub(admitted_at_ms);
-            if elapsed_ms <= self.config.fast_exit_threshold_ms {
+            if is_fast_exit {
                 rec.consecutive_fast_exits = rec.consecutive_fast_exits.saturating_add(1);
                 rec.last_exit_code = exit_code;
                 rec.last_stderr_tail = stderr_tail;
@@ -698,7 +695,11 @@ impl AfAttachSupervisor {
             rec.clear_fast_exit_state();
         }
         if stall_enabled {
-            rec.pending_exit_fingerprint = attached_fp;
+            if is_fast_exit {
+                rec.pending_exit_fingerprint = None;
+            } else {
+                rec.pending_exit_fingerprint = attached_fp;
+            }
         } else {
             rec.clear_stall_state();
         }
@@ -834,8 +835,6 @@ impl AfAttachSupervisor {
                     RunAttachState::BackingOff,
                     Some("attach_failed".to_string()),
                 )
-            } else if backoff_enabled && consecutive_fast_exits >= self.config.max_fast_exits {
-                (RunAttachState::Failed, Some("attach_failed".to_string()))
             } else {
                 (RunAttachState::Idle, None)
             };
@@ -1212,7 +1211,7 @@ impl AfAttachSupervisor {
         let log_writer = CappedLogWriter::open(&log_path, self.config.max_log_bytes)
             .ok()
             .map(|w| Arc::new(Mutex::new(w)));
-        let stderr_tail_buf = Arc::new(Mutex::new(StderrTailBuffer::new(MAX_STDERR_TAIL_BYTES)));
+        let stderr_tail_buf = Arc::new(Mutex::new(StderrTailBuffer::new(MAX_STDERR_TAIL_CHARS)));
         let stdout_task = spawn_pipe_logger(stdout_pipe, log_writer.clone(), None);
         let stderr_task =
             spawn_pipe_logger(stderr_pipe, log_writer, Some(Arc::clone(&stderr_tail_buf)));
@@ -1223,7 +1222,6 @@ impl AfAttachSupervisor {
         let supervisor = Arc::clone(self);
         let run_id = target.run.clone();
         let rewake_delay = self.config.exit_rewake_delay;
-        let spawned_at_ms = self.now_ms();
         let mut pending_stop = None;
         match self.inner.lock() {
             Ok(mut guard) if !self.is_stopping(&self.shutdown_rx) => {
@@ -1234,7 +1232,6 @@ impl AfAttachSupervisor {
                 let status_file_for_task = status_file.clone();
                 let watcher = tokio::spawn(async move {
                     let mut obs_tx = Some(obs_tx);
-                    let mut admitted = false;
                     let mut admitted_at_ms: Option<u64> = None;
                     let mut terminated_by_shutdown = false;
                     let mut refusal_code: Option<String> = None;
@@ -1245,7 +1242,6 @@ impl AfAttachSupervisor {
                         {
                             match status {
                                 ScopeStatusLine::Admitted => {
-                                    admitted = true;
                                     let ts = supervisor.now_ms();
                                     admitted_at_ms = Some(ts);
                                     supervisor.record_admitted(&run_id, ts);
@@ -1285,9 +1281,9 @@ impl AfAttachSupervisor {
                                     {
                                         match status {
                                             ScopeStatusLine::Admitted => {
-                                                admitted = true;
-                                                admitted_at_ms = Some(spawned_at_ms);
-                                                supervisor.record_admitted(&run_id, spawned_at_ms);
+                                                let ts = supervisor.now_ms();
+                                                admitted_at_ms = Some(ts);
+                                                supervisor.record_admitted(&run_id, ts);
                                                 if let Some(tx) = obs_tx.take() {
                                                     let _ = tx.send(ScopeObservation::Admitted);
                                                 }
@@ -1336,20 +1332,22 @@ impl AfAttachSupervisor {
                     if let Ok(mut guard) = supervisor.inner.lock() {
                         guard.live_children.remove(&run_id);
                         if refusal_code.as_deref() == Some("no_scope")
-                            || (refusal_code.is_none() && !admitted && exit_code == Some(78))
+                            || (refusal_code.is_none()
+                                && admitted_at_ms.is_none()
+                                && exit_code == Some(78))
                         {
                             guard
                                 .no_scope_runs
                                 .insert(run_id.clone(), NO_SCOPE_GUIDANCE.to_string());
                         }
-                        if admitted
+                        if let Some(observed_admitted_at_ms) = admitted_at_ms
                             && !terminated_by_shutdown
                             && !supervisor.is_stopping(&supervisor.shutdown_rx)
                         {
                             supervisor.record_worker_exit(
                                 &mut guard,
                                 &run_id,
-                                admitted_at_ms.unwrap_or(spawned_at_ms),
+                                observed_admitted_at_ms,
                                 exited_at_ms,
                                 exit_code,
                                 stderr_tail,
@@ -1362,7 +1360,8 @@ impl AfAttachSupervisor {
 
                     let _ = done_tx.send(());
 
-                    if admitted && !supervisor.is_stopping(&supervisor.shutdown_rx) {
+                    if admitted_at_ms.is_some() && !supervisor.is_stopping(&supervisor.shutdown_rx)
+                    {
                         let wake = Arc::clone(&supervisor.wake);
                         let mut shutdown_rx = supervisor.shutdown_rx.clone();
                         let mut local_stop_rx = supervisor.local_stop_tx.subscribe();
@@ -1734,15 +1733,49 @@ mod tests {
     }
 
     #[test]
-    fn stderr_tail_buffer_caps_bytes_safely_for_multibyte_utf8() {
-        let mut buf = StderrTailBuffer::new(16);
-        buf.push_redacted("첫번째 줄");
-        buf.push_redacted("두번째 줄 오류");
-        let snap = buf.snapshot().expect("tail snapshot");
-        assert!(snap.len() <= 16, "tail exceeded cap: {}", snap.len());
+    fn stderr_tail_buffer_caps_at_2000_chars_for_ascii_and_multibyte_utf8() {
+        assert_eq!(MAX_STDERR_TAIL_CHARS, 2000);
+
+        let mut ascii_buf = StderrTailBuffer::new(MAX_STDERR_TAIL_CHARS);
+        let ascii_prefix = "A".repeat(1200);
+        let ascii_suffix = "Z".repeat(1300);
+        ascii_buf.push_redacted(&ascii_prefix);
+        ascii_buf.push_redacted(&ascii_suffix);
+        let ascii_snap = ascii_buf.snapshot().expect("ascii tail snapshot");
+        assert_eq!(ascii_snap.chars().count(), 2000);
+        assert!(ascii_snap.ends_with(&ascii_suffix));
+        assert!(ascii_snap.starts_with('A'));
+
+        let mut single_ascii = StderrTailBuffer::new(MAX_STDERR_TAIL_CHARS);
+        single_ascii.push_redacted(&format!("{}END", "x".repeat(2500)));
+        let single_ascii_snap = single_ascii.snapshot().expect("single ascii snapshot");
+        assert_eq!(single_ascii_snap.chars().count(), 2000);
+        assert!(single_ascii_snap.ends_with("END"));
+
+        let mut utf8_buf = StderrTailBuffer::new(MAX_STDERR_TAIL_CHARS);
+        let ko_prefix = "가".repeat(1200);
+        let emoji_suffix = "🔥".repeat(1200);
+        utf8_buf.push_redacted(&ko_prefix);
+        utf8_buf.push_redacted(&emoji_suffix);
+        let utf8_snap = utf8_buf.snapshot().expect("utf8 tail snapshot");
+        assert_eq!(utf8_snap.chars().count(), 2000);
+        assert!(utf8_snap.len() > 2000);
+        assert!(utf8_snap.ends_with(&emoji_suffix));
+        assert!(utf8_snap.starts_with('가'));
+
+        let mut small_buf = StderrTailBuffer::new(16);
+        small_buf.push_redacted("첫번째 줄");
+        small_buf.push_redacted("두번째 줄 오류");
+        small_buf.push_redacted("세번째 줄 끝");
+        let small_snap = small_buf.snapshot().expect("small tail snapshot");
         assert!(
-            snap.contains("오류"),
-            "tail must keep newest suffix: {snap}"
+            small_snap.chars().count() <= 16,
+            "tail exceeded char cap: {}",
+            small_snap.chars().count()
+        );
+        assert!(
+            small_snap.contains("세번째 줄 끝"),
+            "tail must keep newest suffix: {small_snap}"
         );
     }
 }

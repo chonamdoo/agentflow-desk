@@ -263,6 +263,12 @@ case "$cmd" in
     done
     [ $# -gt 0 ] || refuse_scope invalid_args 2
     [ "$role" = worker ] || refuse_scope invalid_args 2
+    if [ -f "$st/next_exit_before_status" ]; then
+      rc=$(cat "$st/next_exit_before_status")
+      rm -f "$st/next_exit_before_status"
+      printf 'af: exited before status\n' >&2
+      exit "$rc"
+    fi
     if [ -f "$st/next_refusal" ]; then
       code=$(cat "$st/next_refusal")
       rm -f "$st/next_refusal"
@@ -283,6 +289,21 @@ case "$cmd" in
       refuse_scope stale_attempt 2
     fi
     mkdir "$d/lock" 2>/dev/null || refuse_scope already_running 2
+    if [ -f "$st/admit_gate_dir" ]; then
+      ag=$(cat "$st/admit_gate_dir")
+      : > "$ag/waiting"
+      while [ ! -f "$ag/release" ]; do sleep 0.01; done
+      rm -f "$ag/waiting" "$ag/release"
+    fi
+    if [ -f "$st/admit_immediate_exit" ]; then
+      rc=$(cat "$st/admit_immediate_exit")
+      if [ -n "$status_file" ]; then
+        printf '{"scope":"admitted","run":"%s","leaf":"worker-1","pid":%s}\n' "$run" "$$" > "$status_file"
+      fi
+      printf 'late admitted immediate exit\n' >&2
+      rmdir "$d/lock" 2>/dev/null
+      exit "$rc"
+    fi
     gate="$d/admit.$$"
     child=""
     on_term() {
