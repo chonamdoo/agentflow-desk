@@ -18,6 +18,7 @@ pub enum StartupStep {
     SpawnRoutineScheduler,
     SpawnSkillsSyncLoop,
     SpawnStorageMaintenance,
+    SpawnAfAttachLoop,
 }
 
 pub const BOOT_HOLD_ALLOWED_STARTUP_STEPS: &[StartupStep] = &[
@@ -33,6 +34,7 @@ pub const NORMAL_ONLY_STARTUP_STEPS: &[StartupStep] = &[
     StartupStep::SpawnRoutineScheduler,
     StartupStep::SpawnSkillsSyncLoop,
     StartupStep::SpawnStorageMaintenance,
+    StartupStep::SpawnAfAttachLoop,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +108,12 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
         segments.as_slice(),
         ["automations", _, "run"]
             | ["skills", "sync", "run" | "trust-key"]
-            | ["projects", _, "factory", "tick" | "scout" | "admit" | "resume"]
+            | [
+                "projects",
+                _,
+                "factory",
+                "tick" | "scout" | "admit" | "resume"
+            ]
             | ["projects", _, "self-improvement", ..]
             | [
                 "sessions",

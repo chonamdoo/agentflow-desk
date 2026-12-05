@@ -17,8 +17,9 @@ use tokio::sync::watch;
 
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::features::af_cli::cli::{
-    AfCallKind, AfInvokeOptions, build_af_op_argv, desk_host_id, invoke_af_with_options,
-    resolve_af_executable_with_default_xdg, with_host_arg,
+    AfCallKind, AfInvokeOptions, WorkerAutonomyPreset, build_af_op_argv, desk_host_id,
+    invoke_af_with_options, resolve_af_executable_with_default_xdg, start_provider_from_argv,
+    with_exec_args, with_host_arg,
 };
 use crate::providers::SupportedProvider;
 use crate::routes_batch1::run_db;
@@ -544,6 +545,87 @@ fn extract_af_refusal_detail(stdout: &str, stderr: &str) -> String {
     "af start 실행이 거절되었습니다.".to_string()
 }
 
+async fn resolve_delegation_autonomy_preset(
+    db: &Arc<DeskDb>,
+    origin: &DelegationOrigin,
+    taint: bool,
+) -> WorkerAutonomyPreset {
+    if taint {
+        return WorkerAutonomyPreset::Interactive;
+    }
+    let origin = origin.clone();
+    let bot_level = run_db(db, move |d| {
+        let auth_bot_id = match &origin {
+            DelegationOrigin::Bot { bot_id, .. } => Some(bot_id.clone()),
+            DelegationOrigin::Room {
+                room_id,
+                card_id,
+                bot_id,
+            } => {
+                let Ok(room) = d.get_p4_room(room_id) else {
+                    return Ok(None);
+                };
+                let members: Vec<String> = room
+                    .get("members")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let candidate = if let Some(cid) = card_id.as_deref() {
+                    let card_bot = d
+                        .get_p4_room_owner_card(room_id, cid)
+                        .ok()
+                        .and_then(|card| {
+                            card.get("botId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        });
+                    card_bot
+                        .or_else(|| {
+                            room.get("coordinatorBotId")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                        })
+                        .or_else(|| (members.len() == 1).then(|| members[0].clone()))
+                } else {
+                    Some(bot_id.clone())
+                };
+                candidate.filter(|bid| members.iter().any(|m| m == bid))
+            }
+        };
+        let Some(bid) = auth_bot_id else {
+            return Ok(None);
+        };
+        let Ok(bot) = d.get_bot(&bid) else {
+            return Ok(None);
+        };
+        if bot.get("state").and_then(Value::as_str) != Some("active") {
+            return Ok(None);
+        }
+        let level = bot
+            .get("autonomyLevel")
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+            .and_then(af_desk_db::bot_policy::AutonomyLevel::from_u8);
+        Ok(level)
+    })
+    .await
+    .ok()
+    .flatten();
+    match bot_level {
+        Some(level) => WorkerAutonomyPreset::from_bot_autonomy_level(level),
+        None => WorkerAutonomyPreset::Interactive,
+    }
+}
+
 pub async fn start_af_delegation(
     db: &Arc<DeskDb>,
     realtime: &Arc<Batch4State>,
@@ -765,7 +847,9 @@ pub async fn start_af_delegation(
             prefill,
         };
     };
-    let argv = with_host_arg(argv, &host_id);
+    let provider = start_provider_from_argv(&argv);
+    let preset = resolve_delegation_autonomy_preset(db, &params.origin, params.taint).await;
+    let argv = with_exec_args(with_host_arg(argv, &host_id), preset.exec_args(provider));
 
     let invoke_res = invoke_af_with_options(AfInvokeOptions {
         home_dir: data_dir,

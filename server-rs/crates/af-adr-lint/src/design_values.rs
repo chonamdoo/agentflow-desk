@@ -83,7 +83,31 @@ const NUMERIC_SUFFIXES: [&str; 12] = [
     "f32", "f64", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pattern {
+    P1,
+    P2,
+    P3,
+    P4,
+}
+
+impl Pattern {
+    pub const ALL: [Pattern; 4] = [Pattern::P1, Pattern::P2, Pattern::P3, Pattern::P4];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Pattern::P1 => "P1",
+            Pattern::P2 => "P2",
+            Pattern::P3 => "P3",
+            Pattern::P4 => "P4",
+        }
+    }
+}
+
+pub type PatternCounts = [usize; 4];
+
 struct Finding {
+    pattern: Pattern,
     line: usize,
     trigger_lines: Vec<usize>,
     color_call: Option<usize>,
@@ -220,26 +244,12 @@ pub fn check_gpui_direct_design_values(
     lines: &BTreeSet<usize>,
     violations: &mut Vec<Violation>,
 ) {
-    if lines.is_empty() || !is_direct_design_value_target(path) {
+    if lines.is_empty() {
         return;
     }
-    let is_design_tokens = path.strip_prefix(GPUI_SRC_PREFIX) == Some(DESIGN_TOKENS_FILE);
-    let mut exempt = lexed.test_ranges.clone();
-    if is_design_tokens {
-        exempt.extend(module_body_range(&lexed.code_no_strings, DIM_MODULE));
-    }
-    let scan = Scan {
-        lexed,
-        exempt,
-        is_design_tokens,
+    let Some(findings) = collect_findings(path, lexed) else {
+        return;
     };
-
-    let mut findings = Vec::new();
-    match syn::parse_file(&lexed.normalized_source) {
-        Ok(file) => scan.collect_values_syn(&file, &mut findings),
-        Err(_) => scan.collect_values_heuristic(&mut findings),
-    }
-    scan.collect_value_helpers(&mut findings);
 
     let mut reported_color_calls = BTreeSet::new();
     for finding in findings {
@@ -258,6 +268,45 @@ pub fn check_gpui_direct_design_values(
             });
         }
     }
+}
+
+pub fn count_gpui_direct_design_values(path: &str, lexed: &LexedFile) -> Option<PatternCounts> {
+    let findings = collect_findings(path, lexed)?;
+    let mut counts = [0; 4];
+    let mut counted_color_calls = BTreeSet::new();
+    for finding in findings {
+        if finding
+            .color_call
+            .is_none_or(|open| counted_color_calls.insert((open, finding.pattern as usize)))
+        {
+            counts[finding.pattern as usize] += 1;
+        }
+    }
+    Some(counts)
+}
+
+fn collect_findings(path: &str, lexed: &LexedFile) -> Option<Vec<Finding>> {
+    if !is_direct_design_value_target(path) {
+        return None;
+    }
+    let is_design_tokens = path.strip_prefix(GPUI_SRC_PREFIX) == Some(DESIGN_TOKENS_FILE);
+    let mut exempt = lexed.test_ranges.clone();
+    if is_design_tokens {
+        exempt.extend(module_body_range(&lexed.code_no_strings, DIM_MODULE));
+    }
+    let scan = Scan {
+        lexed,
+        exempt,
+        is_design_tokens,
+    };
+
+    let mut findings = Vec::new();
+    match syn::parse_file(&lexed.normalized_source) {
+        Ok(file) => scan.collect_values_syn(&file, &mut findings),
+        Err(_) => scan.collect_values_heuristic(&mut findings),
+    }
+    scan.collect_value_helpers(&mut findings);
+    Some(findings)
 }
 
 struct Scan<'a> {
@@ -365,6 +414,7 @@ impl Scan<'_> {
                     return;
                 }
                 findings.push(Finding {
+                    pattern: Pattern::P1,
                     line,
                     trigger_lines: vec![line, open_line],
                     color_call: None,
@@ -379,6 +429,7 @@ impl Scan<'_> {
                 open_line,
             } => {
                 findings.push(Finding {
+                    pattern: Pattern::P3,
                     line,
                     trigger_lines: vec![line, open_line],
                     color_call: Some(open),
@@ -391,6 +442,7 @@ impl Scan<'_> {
             Context::Free => {
                 if self.is_design_tokens && !is_zero_literal(literal) {
                     findings.push(Finding {
+                        pattern: Pattern::P2,
                         line,
                         trigger_lines: vec![line],
                         color_call: None,
@@ -457,6 +509,7 @@ impl Scan<'_> {
             trigger_lines.extend(literals.iter().map(|literal| literal.line));
         }
         findings.push(Finding {
+            pattern: Pattern::P2,
             line,
             trigger_lines,
             color_call: is_color.then_some(open),
@@ -468,6 +521,7 @@ impl Scan<'_> {
 
     fn record_color_struct_finding(&self, name: &str, line: usize, findings: &mut Vec<Finding>) {
         findings.push(Finding {
+            pattern: Pattern::P3,
             line,
             trigger_lines: vec![line],
             color_call: None,
@@ -636,6 +690,7 @@ impl Scan<'_> {
             if is_method_call && is_value_helper(name) && !self.is_exempt(i) {
                 let line = self.line(i);
                 findings.push(Finding {
+                    pattern: Pattern::P4,
                     line,
                     trigger_lines: vec![line],
                     color_call: None,

@@ -269,6 +269,10 @@ const fn route(verb: Verb, pattern: &'static str) -> Route {
     Route { verb, pattern }
 }
 
+fn available(_: &ProbeCtx<'_>) -> State {
+    State::Available
+}
+
 fn not_built(_: &ProbeCtx<'_>) -> State {
     State::Unavailable(Reason::NotBuilt)
 }

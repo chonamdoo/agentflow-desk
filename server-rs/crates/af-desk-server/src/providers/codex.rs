@@ -67,6 +67,8 @@ pub const CODEX_SESSION_ISOLATION_ARGS: &[&str] = &[
     r#"skills.config=[{name="ego-browser",enabled=false},{name="orchestration",enabled=false},{name="herdr",enabled=false}]"#,
 ];
 
+pub const CODEX_AF_WORKER_ISOLATION_ARGS: &[&str] = CODEX_SESSION_ISOLATION_ARGS;
+
 pub const CODEX_BOT_ISOLATION_ARGS: &[&str] = &[
     "--ephemeral",
     "--ignore-user-config",
@@ -322,11 +324,11 @@ impl TurnLauncher for CodexAdapter {
                 args.push(dir.display().to_string());
             }
         }
-        args.extend(
-            CODEX_SESSION_ISOLATION_ARGS
-                .iter()
-                .map(|arg| (*arg).to_string()),
-        );
+        let isolation_args = match request.isolation {
+            IsolationScope::AfWorker => CODEX_AF_WORKER_ISOLATION_ARGS,
+            IsolationScope::Session | IsolationScope::Bot => CODEX_SESSION_ISOLATION_ARGS,
+        };
+        args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
         if let Some(m) = clean_model {
             args.push("-m".to_string());
             args.push(m.to_string());
@@ -344,6 +346,7 @@ impl TurnLauncher for CodexAdapter {
         );
         let mut env = request.account_env.env.clone();
         match request.isolation {
+            IsolationScope::AfWorker => {}
             IsolationScope::Session => {
                 if request.permission.allows_session_work_items_mcp()
                     && let Some(wi) = &request.session_work_items_mcp

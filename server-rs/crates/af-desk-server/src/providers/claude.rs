@@ -40,6 +40,8 @@ pub const CLAUDE_SESSION_ISOLATION_ARGS: &[&str] = &[
     "--no-chrome",
 ];
 
+pub const CLAUDE_AF_WORKER_ISOLATION_ARGS: &[&str] = CLAUDE_SESSION_ISOLATION_ARGS;
+
 pub const CLAUDE_BOT_ISOLATION_ARGS: &[&str] =
     &["--setting-sources", "", "--no-session-persistence"];
 
@@ -835,7 +837,7 @@ fn claude_tool_profile_args(profile: ToolProfile, isolation: IsolationScope) -> 
     match profile {
         ToolProfile::NoTools => vec!["--tools".to_string(), String::new()],
         ToolProfile::ReadOnlyExplorer => match isolation {
-            IsolationScope::Session => vec![
+            IsolationScope::Session | IsolationScope::AfWorker => vec![
                 "--tools".to_string(),
                 CLAUDE_READ_ONLY_SESSION_TOOLS.to_string(),
             ],
@@ -985,11 +987,11 @@ impl TurnLauncher for ClaudeAdapter {
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
         args.push("--include-partial-messages".to_string());
-        args.extend(
-            CLAUDE_SESSION_ISOLATION_ARGS
-                .iter()
-                .map(|arg| (*arg).to_string()),
-        );
+        let isolation_args = match request.isolation {
+            IsolationScope::AfWorker => CLAUDE_AF_WORKER_ISOLATION_ARGS,
+            IsolationScope::Session | IsolationScope::Bot => CLAUDE_SESSION_ISOLATION_ARGS,
+        };
+        args.extend(isolation_args.iter().map(|arg| (*arg).to_string()));
         if let Some(rp) = request.instructions.as_deref() {
             args.push("--append-system-prompt".to_string());
             args.push(rp.to_string());
@@ -1084,6 +1086,7 @@ impl TurnLauncher for ClaudeAdapter {
             append_claude_allowed_tools(&mut args, &allowed_rules);
         }
         match request.isolation {
+            IsolationScope::AfWorker => {}
             IsolationScope::Session => {
                 if request.permission.allows_session_work_items_mcp()
                     && let Some(wi) = &request.session_work_items_mcp
@@ -2190,7 +2193,8 @@ mod tests {
         };
         use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
-        let instructions = TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+        let instructions =
+            TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
         let account_env = AccountRuntimeEnv::default();
 
         let deep_drill_pass1 = super::ClaudeAdapter.launch(&TurnRequest {
