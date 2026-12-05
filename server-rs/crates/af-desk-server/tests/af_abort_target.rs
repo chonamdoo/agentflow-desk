@@ -298,10 +298,10 @@ async fn t14_claim_close_follow_m1_and_gc_is_unavailable() {
     let (st, resp) = h
         .post("gc", json!({ "project": h.repo, "run": RUN_ID }))
         .await;
-    assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "{resp}");
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{resp}");
     assert_eq!(resp["error"]["code"], "capability_unavailable");
     assert_eq!(resp["error"]["capability"], "af.gc_run");
-    assert_eq!(resp["error"]["reason"], "core_missing");
+    assert_eq!(resp["error"]["reason"], "missing_dependency");
     assert!(
         !h.args_log.exists(),
         "gc must not call af: {:?}",

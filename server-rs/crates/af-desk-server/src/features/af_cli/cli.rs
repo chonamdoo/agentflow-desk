@@ -270,13 +270,13 @@ pub async fn handle(
     {
         if op == "gc" {
             return Some(json_response_opts(
-                StatusCode::NOT_IMPLEMENTED,
+                StatusCode::SERVICE_UNAVAILABLE,
                 &json!({
                     "error": {
                         "code": "capability_unavailable",
                         "message": "af gc --run is not available in the installed af core",
                         "capability": "af.gc_run",
-                        "reason": "core_missing",
+                        "reason": "missing_dependency",
                     }
                 }),
                 ctx.csp_host,
