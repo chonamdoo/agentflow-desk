@@ -785,6 +785,7 @@ async fn worker_status() {
         .await
         .expect("spawn server");
     let port = srv.port();
+    let build_disabled = json!({ "attached": true, "reason": "build_disabled" });
     let detached = json!({ "attached": false, "reason": "no_autonomous_worker_attached" });
 
     let (st, created) = http_req(
@@ -808,7 +809,7 @@ async fn worker_status() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(fresh["loop"], Value::Null);
-    assert_eq!(fresh["worker"], detached);
+    assert_eq!(fresh["worker"], build_disabled);
 
     let (st, _) = http_req(
         port,
@@ -849,8 +850,8 @@ async fn worker_status() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(tick["executed"], false);
-    assert_eq!(tick["reason"], "no_autonomous_worker_attached");
-    assert_eq!(tick["worker"], detached);
+    assert_eq!(tick["reason"], "build_disabled");
+    assert_eq!(tick["worker"], build_disabled);
 
     let (st, after_tick) = http_req(
         port,
@@ -862,7 +863,7 @@ async fn worker_status() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(after_tick["loop"]["loop"]["executed"], false);
-    assert_eq!(after_tick["worker"], detached);
+    assert_eq!(after_tick["worker"], build_disabled);
 
     let (st, df) = http_req(
         port,
@@ -886,8 +887,25 @@ async fn worker_status() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(scout["executed"], false);
     assert_eq!(scout["reason"], "scout_not_implemented");
-    assert_eq!(scout["worker"], detached);
+    assert_eq!(scout["worker"], build_disabled);
 
     srv.shutdown().await;
+
+    let hold_srv = spawn_server(test_config(&root, token, HostMode::BootHold), None)
+        .await
+        .expect("spawn boot-hold server");
+    let hold_port = hold_srv.port();
+    let (st, hold_created) = http_req(
+        hold_port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hold_created["worker"], detached);
+
+    hold_srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

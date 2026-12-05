@@ -1,5 +1,6 @@
 pub mod af_port;
 pub mod github_gh;
+pub mod loop_task;
 pub mod ports;
 pub mod vision;
 
@@ -7,7 +8,8 @@ use std::path::Path;
 
 use af_desk_db::factory::normalize_factory_autonomy_mode;
 use af_desk_db::settings::try_read_settings_json;
-use af_desk_db::write::{GlobalFactoryCommand, now_iso};
+use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso};
+use af_factory_core::{BoardRunCheck, ItemEvent, WorkType};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -103,9 +105,36 @@ pub async fn handle(
 
     match (method, tail) {
         (&Method::GET, "factory") => {
-            let res = run_db(ctx.db, move |db| db.get_factory_project_state(&project_id)).await;
+            let pid_read = project_id.clone();
+            let res = run_db(ctx.db, move |db| db.get_factory_project_state(&pid_read)).await;
             Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(mut v) => {
+                    if let Some(obj) = v.as_object_mut() {
+                        match ctx.state.factory_supervisor() {
+                            Some(sup) => {
+                                let has_persisted_worker = obj
+                                    .get("loop")
+                                    .and_then(|l| l.get("loop"))
+                                    .and_then(|inner| inner.get("worker"))
+                                    .and_then(Value::as_object)
+                                    .is_some();
+                                if !has_persisted_worker {
+                                    obj.insert(
+                                        "worker".to_string(),
+                                        sup.worker_status_for_project(&project_id).to_json(),
+                                    );
+                                }
+                            }
+                            None => {
+                                obj.insert(
+                                    "worker".to_string(),
+                                    loop_task::FactoryWorkerStatus::detached().to_json(),
+                                );
+                            }
+                        }
+                    }
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             })
         }
@@ -245,7 +274,12 @@ async fn handle_global_kill_switch_post(ctx: &Batch3Context<'_>) -> Response<Ful
     })
     .await;
     match result {
-        Ok(state) => json_response_opts(StatusCode::OK, &state, ctx.csp_host, ctx.skip_csp),
+        Ok(state) => {
+            if let Some(sup) = ctx.state.factory_supervisor() {
+                sup.set_global_kill_switch(active);
+            }
+            json_response_opts(StatusCode::OK, &state, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -325,12 +359,18 @@ async fn handle_project_autonomy_put(
         }
     }
 
+    let pid_notify = project_id.clone();
     let res = run_db(ctx.db, move |db| {
         db.set_project_factory_mode(&project_id, mode, limits.as_ref())
     })
     .await;
     match res {
-        Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+        Ok(v) => {
+            if let Some(sup) = ctx.state.factory_supervisor() {
+                sup.notify_project(&pid_notify);
+            }
+            json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -358,12 +398,18 @@ async fn handle_project_kill_switch_post(
             "This factory does not support draining",
         );
     }
+    let pid_notify = project_id.clone();
     let res = run_db(ctx.db, move |db| {
         db.set_project_kill_switch(&project_id, true)
     })
     .await;
     match res {
-        Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+        Ok(v) => {
+            if let Some(sup) = ctx.state.factory_supervisor() {
+                sup.set_project_kill_switch(&pid_notify, true);
+            }
+            json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -391,12 +437,18 @@ async fn handle_project_resume(
             "Release the global kill-switch before resuming a project factory",
         );
     }
+    let pid_notify = project_id.clone();
     let res = run_db(ctx.db, move |db| {
         db.set_project_kill_switch(&project_id, false)
     })
     .await;
     match res {
-        Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+        Ok(v) => {
+            if let Some(sup) = ctx.state.factory_supervisor() {
+                sup.set_project_kill_switch(&pid_notify, false);
+            }
+            json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -425,12 +477,40 @@ async fn handle_project_tick_or_scout(
             "Global factory kill-switch is active",
         );
     }
+    if action == "tick"
+        && let Some(sup) = ctx.state.factory_supervisor()
+    {
+        let pid_notify = project_id.clone();
+        let worker = sup.worker_status_for_project(&project_id).to_json();
+        let res = run_db(ctx.db, move |db| {
+            db.record_factory_tick_request(&project_id, &worker)
+        })
+        .await;
+        return match res {
+            Ok(v) => {
+                sup.request_tick(&pid_notify);
+                json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, &b1),
+        };
+    }
+    let pid_scout = project_id.clone();
     let res = run_db(ctx.db, move |db| {
         db.record_factory_idle_probe(&project_id, action)
     })
     .await;
     match res {
-        Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+        Ok(mut v) => {
+            if let Some(sup) = ctx.state.factory_supervisor()
+                && let Some(obj) = v.as_object_mut()
+            {
+                obj.insert(
+                    "worker".to_string(),
+                    sup.worker_status_for_project(&pid_scout).to_json(),
+                );
+            }
+            json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -474,27 +554,93 @@ async fn handle_project_admit(
             "Project kill-switch is active; resume the project factory first",
         );
     }
-    let work_key = body
+    let lookup_item_id = body
+        .get("itemId")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let lookup_work_key = body
         .get("workKey")
         .and_then(Value::as_str)
-        .unwrap_or("work")
-        .to_string();
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let pid_state_lookup = project_id.clone();
+    let id_for_lookup = lookup_item_id.clone();
+    let wk_for_lookup = lookup_work_key.clone();
+    let existing_state = match run_db(ctx.db, move |db| {
+        if let Some(ref iid) = id_for_lookup
+            && let Some(row) = db.get_factory_item_state(&pid_state_lookup, iid)?
+        {
+            return Ok(Some(row));
+        }
+        if id_for_lookup.is_none()
+            && let Some(ref wk) = wk_for_lookup
+        {
+            return db.find_factory_item_state_by_work_key(&pid_state_lookup, wk);
+        }
+        Ok(None)
+    })
+    .await
+    {
+        Ok(row) => row,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    if let Some(row) = existing_state {
+        let actor = if ctx.actor.trim().is_empty() {
+            "human".to_string()
+        } else {
+            ctx.actor.trim().to_string()
+        };
+        let work_type = body
+            .get("workType")
+            .and_then(Value::as_str)
+            .and_then(parse_work_type_wire)
+            .or(row.state.work_type)
+            .unwrap_or(WorkType::Chore);
+        let event = ItemEvent::Admitted {
+            by: actor,
+            work_type,
+            request_id: new_uuid(),
+        };
+        let pid_apply = project_id.clone();
+        let pid_notify = project_id.clone();
+        let at = now_iso();
+        let res = run_db(ctx.db, move |db| {
+            let updated = db.apply_item_event(&pid_apply, &row.id, row.rev, &event, &at)?;
+            updated.to_api_json()
+        })
+        .await;
+        return match res {
+            Ok(v) => {
+                if let Some(sup) = ctx.state.factory_supervisor() {
+                    sup.notify_project(&pid_notify);
+                }
+                json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(err) => db_error_response(err, &b1),
+        };
+    }
+
+    let work_key = lookup_work_key.unwrap_or_else(|| "work".to_string());
     let stage = body
         .get("stage")
         .and_then(Value::as_str)
         .unwrap_or("queued")
         .to_string();
-    let item_id = body
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let item_id = lookup_item_id;
+    let pid_notify = project_id.clone();
     let res = run_db(ctx.db, move |db| {
         db.upsert_factory_item(&project_id, item_id.as_deref(), &stage, &work_key, &body)
     })
     .await;
     match res {
-        Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
+        Ok(v) => {
+            if let Some(sup) = ctx.state.factory_supervisor() {
+                sup.notify_project(&pid_notify);
+            }
+            json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -603,7 +749,17 @@ async fn handle_factory_item_action(
                 .and_then(Value::as_str)
                 .unwrap_or("rereview")
                 .to_string();
+            let pid_notify = project_id.clone();
             let res = run_db(ctx.db, move |db| {
+                if let Some(row) = db.get_factory_item_state(&project_id, &item_id)? {
+                    let event = ItemEvent::Retry {
+                        new_request_id: new_uuid(),
+                        board_check: BoardRunCheck::Unchecked,
+                    };
+                    let updated =
+                        db.apply_item_event(&project_id, &row.id, row.rev, &event, &now_iso())?;
+                    return updated.to_api_json();
+                }
                 let existing = db.get_factory_item(&project_id, &item_id)?;
                 let prev_attempts = existing
                     .get("item")
@@ -627,7 +783,12 @@ async fn handle_factory_item_action(
             })
             .await;
             Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(v) => {
+                    if let Some(sup) = ctx.state.factory_supervisor() {
+                        sup.notify_project(&pid_notify);
+                    }
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             })
         }
@@ -641,7 +802,18 @@ async fn handle_factory_item_action(
                 .and_then(Value::as_str)
                 .unwrap_or("Dismissed by user")
                 .to_string();
+            let pid_notify = project_id.clone();
             let res = run_db(ctx.db, move |db| {
+                if let Some(row) = db.get_factory_item_state(&project_id, &item_id)? {
+                    let updated = db.apply_item_event(
+                        &project_id,
+                        &row.id,
+                        row.rev,
+                        &ItemEvent::Dismiss,
+                        &now_iso(),
+                    )?;
+                    return updated.to_api_json();
+                }
                 db.update_factory_item_stage(
                     &project_id,
                     &item_id,
@@ -651,7 +823,12 @@ async fn handle_factory_item_action(
             })
             .await;
             Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(v) => {
+                    if let Some(sup) = ctx.state.factory_supervisor() {
+                        sup.notify_project(&pid_notify);
+                    }
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             })
         }
@@ -763,6 +940,18 @@ async fn handle_factory_item_action(
                 Err(err) => db_error_response(err, &b1),
             })
         }
+        _ => None,
+    }
+}
+
+fn parse_work_type_wire(raw: &str) -> Option<WorkType> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bug" => Some(WorkType::Bug),
+        "feature" => Some(WorkType::Feature),
+        "chore" => Some(WorkType::Chore),
+        "docs" => Some(WorkType::Docs),
+        "refactor" => Some(WorkType::Refactor),
+        "security" => Some(WorkType::Security),
         _ => None,
     }
 }
