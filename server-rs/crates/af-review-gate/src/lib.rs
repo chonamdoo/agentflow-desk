@@ -1,13 +1,17 @@
 #![forbid(unsafe_code)]
 
+pub mod breaker;
 pub mod disposition;
+pub mod eligibility;
 pub mod git_io;
 pub mod judge;
 pub mod manifest;
+pub mod metrics;
 pub mod policy;
 pub mod position;
 pub mod rounds;
 pub mod submission;
+pub mod tier;
 
 use sha2::{Digest, Sha256};
 

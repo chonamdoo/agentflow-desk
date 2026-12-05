@@ -14,9 +14,10 @@ use tokio::sync::mpsc;
 
 use super::ws_hub::TerminalProgressGate;
 use crate::config::HostMode;
+use crate::event_hub::EVENT_DRAIN_PAGE_SIZE;
 use crate::http1::{BoxBody, BoxBodyError};
 use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
-use crate::routes_batch4::{Batch4HttpContext, Batch4HttpOutcome, EVENT_DRAIN_PAGE_SIZE};
+use crate::routes_batch4::{Batch4HttpContext, Batch4HttpOutcome};
 use crate::routes_wave0::{HostRuntimeState, json_error_opts};
 
 /// Dual-namespace cursor separating monotonic `bot_run_events.rowid` from global `events.seq`.
@@ -945,9 +946,8 @@ mod tests {
         parse_namespaced_cursor,
     };
     use crate::computer_use::ComputerUseManager;
-    use crate::routes_batch4::{
-        Batch4HttpContext, Batch4HttpOutcome, Batch4State, sync_db_events_and_notify,
-    };
+    use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+    use crate::routes_batch4::{Batch4HttpContext, Batch4HttpOutcome};
 
     #[test]
     fn namespaced_cursors_keep_run_and_global_namespaces_isolated() {

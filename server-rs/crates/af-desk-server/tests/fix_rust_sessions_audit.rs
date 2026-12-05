@@ -15,10 +15,10 @@ use af_desk_db::{
     CreateAfDelegationInput, DeskDb, UpdateAfDelegationStatusInput,
 };
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::event_hub::Batch4State;
 use af_desk_server::features::af_cli::delegation::{
     AfDelegationPollContext, DelegationOrigin, poll_af_delegation_until_terminal,
 };
-use af_desk_server::routes_batch4::Batch4State;
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::session_runner::{extract_cli_error, retry_queue_drain_db};
 use http::{Method, StatusCode};
@@ -642,7 +642,10 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     )
     .await;
     assert_eq!(st_proj, StatusCode::CREATED);
-    let project_id = proj["project"]["id"].as_str().expect("project id").to_string();
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
 
     let (st_s1, s1) = http_req(
         port,
@@ -659,7 +662,8 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     assert_eq!(st_s1, StatusCode::CREATED);
     let s1_id = s1["sessionId"].as_str().expect("s1 id").to_string();
 
-    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("open db");
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
@@ -705,7 +709,10 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     )
     .await;
     assert_eq!(st_alias, StatusCode::CREATED);
-    let alias_id = alias_sess["sessionId"].as_str().expect("alias id").to_string();
+    let alias_id = alias_sess["sessionId"]
+        .as_str()
+        .expect("alias id")
+        .to_string();
     let (st_arch_alias, arch_alias) = http_req(
         port,
         Method::POST,
@@ -774,7 +781,11 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
         None,
     )
     .await;
-    assert_eq!(st_s2_files, StatusCode::OK, "unarchived s2 files: {s2_files}");
+    assert_eq!(
+        st_s2_files,
+        StatusCode::OK,
+        "unarchived s2 files: {s2_files}"
+    );
     assert_eq!(
         s2_files["root"].as_str(),
         Some(repo.to_str().expect("repo str"))
@@ -804,7 +815,10 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     )
     .await;
     assert_eq!(st_owner, StatusCode::CREATED);
-    let owner_id = owner_sess["sessionId"].as_str().expect("owner id").to_string();
+    let owner_id = owner_sess["sessionId"]
+        .as_str()
+        .expect("owner id")
+        .to_string();
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
@@ -826,7 +840,12 @@ async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     )
     .await;
     assert_eq!(st_cwd_peer, StatusCode::CREATED);
-    assert!(!cwd_peer["sessionId"].as_str().expect("cwd peer id").is_empty());
+    assert!(
+        !cwd_peer["sessionId"]
+            .as_str()
+            .expect("cwd peer id")
+            .is_empty()
+    );
     assert!(
         db.has_other_live_session_in_worktree(&owner_id, wt_cwd.to_str().expect("wt str"))
             .expect("check cwd-only live peer"),
@@ -963,7 +982,10 @@ fn p0_4_context_full_classification_poisoning_and_compact_clears_resume() {
     )
     .expect("complete t1");
     assert_eq!(
-        db.get_session(&sess.id).expect("sess").resume_token.as_deref(),
+        db.get_session(&sess.id)
+            .expect("sess")
+            .resume_token
+            .as_deref(),
         Some("tok-initial")
     );
 
@@ -980,7 +1002,9 @@ fn p0_4_context_full_classification_poisoning_and_compact_clears_resume() {
     )
     .expect("fail t2");
     assert_eq!(
-        db.get_session(&sess.id).expect("sess after context_full").resume_token,
+        db.get_session(&sess.id)
+            .expect("sess after context_full")
+            .resume_token,
         None
     );
 
@@ -997,14 +1021,19 @@ fn p0_4_context_full_classification_poisoning_and_compact_clears_resume() {
     )
     .expect("complete t3");
     assert_eq!(
-        db.get_session(&sess.id).expect("sess before compact").resume_token.as_deref(),
+        db.get_session(&sess.id)
+            .expect("sess before compact")
+            .resume_token
+            .as_deref(),
         Some("tok-stuck-loop")
     );
 
     db.append_session_turn_message(&sess.id, "compact", &json!({}))
         .expect("compact");
     assert_eq!(
-        db.get_session(&sess.id).expect("sess after compact").resume_token,
+        db.get_session(&sess.id)
+            .expect("sess after compact")
+            .resume_token,
         None
     );
 }
@@ -1039,7 +1068,8 @@ printf '{{"type":"result","subtype":"success","session_id":"%s","result":"reply-
     let srv = spawn_test_server(root, Some(fake_claude)).await;
     let port = srv.port();
 
-    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("open db");
     let (st_proj, proj) = http_req(
         port,
         Method::POST,
@@ -1052,7 +1082,10 @@ printf '{{"type":"result","subtype":"success","session_id":"%s","result":"reply-
     )
     .await;
     assert_eq!(st_proj, StatusCode::CREATED);
-    let project_id = proj["project"]["id"].as_str().expect("project id").to_string();
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
 
     let (st_sess, sess) = http_req(
         port,
@@ -1176,7 +1209,10 @@ printf '{{"type":"result","subtype":"success","result":"ok-%s"}}\n' "$N"
     )
     .await;
     assert_eq!(st_proj, StatusCode::CREATED);
-    let project_id = proj["project"]["id"].as_str().expect("project id").to_string();
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
 
     let (st_sess, sess) = http_req(
         port,
@@ -1193,7 +1229,8 @@ printf '{{"type":"result","subtype":"success","result":"ok-%s"}}\n' "$N"
     assert_eq!(st_sess, StatusCode::CREATED);
     let sid = sess["sessionId"].as_str().expect("sid").to_string();
 
-    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("open db");
     let t1 = db
         .append_session_turn_message(
             &sid,
@@ -1280,7 +1317,10 @@ async fn gap2_patch_session_validates_effort_for_provider_and_model() {
     )
     .await;
     assert_eq!(st_proj, StatusCode::CREATED);
-    let project_id = proj["project"]["id"].as_str().expect("project id").to_string();
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
 
     let (st_sess, sess) = http_req(
         port,
@@ -1358,7 +1398,11 @@ async fn gap2_patch_session_validates_effort_for_provider_and_model() {
         Some(json!({ "effort": "HIGH" })),
     )
     .await;
-    assert_eq!(st_ok_codex, StatusCode::OK, "valid codex effort: {body_ok_codex}");
+    assert_eq!(
+        st_ok_codex,
+        StatusCode::OK,
+        "valid codex effort: {body_ok_codex}"
+    );
     assert_eq!(body_ok_codex["effort"].as_str(), Some("high"));
 
     let (st_non_str_prov, body_non_str_prov) = http_req(
@@ -1419,9 +1463,7 @@ async fn p2_5_queue_drain_retries_transient_db_errors_with_bounded_backoff() {
         async move {
             if count < 3 {
                 Err(DbError::Sqlite(af_desk_db::rusqlite::Error::SqliteFailure(
-                    af_desk_db::rusqlite::ffi::Error::new(
-                        af_desk_db::rusqlite::ffi::SQLITE_BUSY,
-                    ),
+                    af_desk_db::rusqlite::ffi::Error::new(af_desk_db::rusqlite::ffi::SQLITE_BUSY),
                     Some("database is locked".to_string()),
                 )))
             } else {
@@ -1464,5 +1506,8 @@ async fn p2_5_queue_drain_retries_transient_db_errors_with_bounded_backoff() {
     .await
     .expect_err("persistent busy must stop after bounded retries");
     assert!(matches!(ex_err, DbError::Sqlite(_)));
-    assert_eq!(exhausted_attempts.load(Ordering::SeqCst), backoffs.len() + 1);
+    assert_eq!(
+        exhausted_attempts.load(Ordering::SeqCst),
+        backoffs.len() + 1
+    );
 }
