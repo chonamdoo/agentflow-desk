@@ -19,6 +19,7 @@ use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
     redacted_marker,
 };
+use af_skills_mcp::overlap::compare_semver;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -142,7 +143,7 @@ pub fn ensure_default_skills_for_bot(
             let Some(release) = releases
                 .iter()
                 .filter(|r| r.id == skill_id && !r.release.revoked)
-                .max_by_key(|r| semver_key(&r.release.version))
+                .max_by(|a, b| compare_stable_first(&a.release.version, &b.release.version))
             else {
                 return Ok(false);
             };
@@ -160,11 +161,11 @@ pub fn ensure_default_skills_for_bot(
     Ok(true)
 }
 
-fn semver_key(version: &str) -> Vec<u64> {
-    version
-        .split('.')
-        .map(|part| part.parse::<u64>().unwrap_or(0))
-        .collect()
+pub fn compare_stable_first(left: &str, right: &str) -> std::cmp::Ordering {
+    let is_stable = |v: &str| !v.split('+').next().unwrap_or(v).contains('-');
+    is_stable(left)
+        .cmp(&is_stable(right))
+        .then_with(|| compare_semver(left, right))
 }
 
 pub fn backfill_default_bot_skills_on_boot(

@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::cmp::Ordering;
 use std::fs;
 use std::path::PathBuf;
 
 use af_desk_db::DeskDb;
 use af_desk_server::routes_batch3::bots_platform::{
-    backfill_default_bot_skills_on_boot, ensure_default_skills_for_bot, is_ui_design_bot,
+    backfill_default_bot_skills_on_boot, compare_stable_first, ensure_default_skills_for_bot,
+    is_ui_design_bot,
 };
 use af_skill_bundle::registry::find_reviewed_release;
 use serde_json::{Value, json};
@@ -199,4 +201,43 @@ fn boot_backfill_moves_a_bot_off_a_revoked_default_release() {
         backfill_default_bot_skills_on_boot(&db, &data_dir).expect("second boot backfill"),
         0
     );
+
+    let canon_bots_root = fs::canonicalize(&data_dir)
+        .expect("canon data")
+        .join("bots");
+    let resolved = db
+        .resolve_pinned_bot_skill_for_turn(&bot_id, &canon_bots_root, "multi-platform-ui-design")
+        .expect("resolve upgraded skill from disk");
+    let binding = resolved.release_binding.expect("verified release binding");
+    assert_eq!(binding.version, "1.0.1");
+    assert_eq!(binding.tree_sha256, live.release.tree.sha256);
+    let reference = fs::read_to_string(
+        canon_bots_root
+            .join(&bot_id)
+            .join("skills/multi-platform-ui-design/references/platform-token-mapping.md"),
+    )
+    .expect("read installed reference");
+    assert!(reference.contains("CSS `env()` + `safe-area-inset-*`"));
+    assert!(!reference.contains("`env(safe-area-inset-*)`"));
+}
+
+#[test]
+fn default_skill_upgrade_prefers_stable_releases() {
+    assert_eq!(
+        compare_stable_first("1.0.0", "1.0.0-rc.1"),
+        Ordering::Greater
+    );
+    assert_eq!(
+        compare_stable_first("1.0.1", "1.0.2-rc.1"),
+        Ordering::Greater
+    );
+    assert_eq!(compare_stable_first("1.0.1", "1.0.0"), Ordering::Greater);
+    assert_eq!(
+        compare_stable_first("1.0.0-rc.2", "1.0.0-rc.10"),
+        Ordering::Less
+    );
+    let picked = ["1.0.0", "1.0.2-rc.1", "1.0.1", "1.0.0-rc.1"]
+        .into_iter()
+        .max_by(|a, b| compare_stable_first(a, b));
+    assert_eq!(picked, Some("1.0.1"));
 }
