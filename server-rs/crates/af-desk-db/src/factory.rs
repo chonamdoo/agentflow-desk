@@ -571,7 +571,8 @@ impl DeskDb {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
                      ON CONFLICT(id) DO UPDATE SET stage = excluded.stage, item = excluded.item, updated_at = excluded.updated_at",
                     params![id, pid, st, wk, encoded, now],
-                )?;
+                )
+                .map_err(|err| work_key_conflict(err, &wk))?;
                 append_event_on_conn(
                     tx,
                     None,
@@ -953,6 +954,20 @@ impl DeskDb {
                 }
             }))
         })
+    }
+}
+
+fn work_key_conflict(err: rusqlite::Error, work_key: &str) -> DbError {
+    match err {
+        rusqlite::Error::SqliteFailure(e, _)
+            if e.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        {
+            DbError::Conflict {
+                code: "factory_item_work_key_exists",
+                message: format!("A factory item for {work_key} already exists in this project"),
+            }
+        }
+        other => other.into(),
     }
 }
 
