@@ -1,5 +1,7 @@
 # AgentFlow Bot Platform — Phase 4 규범 명세 (`P4-BOT-PLATFORM`)
 
+> 상태: 완료·대체됨 (`1c2b7368e` TS 서버 은퇴). 수락 명령의 TS 경로는 실행되지 않는다. 현재 검증은 `server-rs/crates/af-desk-server/tests/` 아래 `af_delegation_and_room_reply_target_e2e.rs::room_card_commit_delegates_to_af_core_and_posts_run_done_summary`, `bot_runtime_4axis_routes.rs::bot_runtime_4axis_http_routes_enforced`, `batch3_sessions_bots.rs::batch3_sessions_bots_channels_studios_factory_and_negative_guards`가 일부를 맡는다(2026-12-05 통과 확인). Wave별 수락 명령 전체의 Rust 대응은 [미확인].
+
 - **상태:** Wave 0.2 정본 (`2026-11-25`) · `ADR-0005` `DC1`–`DC3` 반영 (`2026-11-27`). 인터페이스의 유일한 정본은 `CONTRACTS.md`(특히 `§2.1`, `§7.1`, `§9`, `§10`, `§20.2`, `§25.1`, `§26`)이며, 본 문서와 `CONTRACTS.md`가 다르면 `CONTRACTS.md`가 우선한다.
 - **경로 표기:** 모든 Desk 소스 경로는 모노레포 `app/` 기준 상대 경로(`apps/server/...`, `apps/desktop/...`, `apps/web/...`, `packages/contracts/...`, `scripts/...`)로 통일한다. 호스트 상태 디렉터리는 `CONTRACTS.md` §20.1과 동일한 `<home>`으로 통일한다(서버 DB = `<home>/desk.db`, 투영 DB = `<home>/projection.db`).
 - **범위:** AgentFlow Desk + Core(`af`) + Mobile 위에서 동작하는 범용 자율 봇 운영 플랫폼(비코딩 일상·비즈니스·미디어·운영 작업 + 코딩 Outer-Loop 위임).
@@ -179,6 +181,6 @@
 
 ### 5.3 통합·배선 게이트 (`F-10`, `M-11`)
 
-1. **Union 통합 게이트 (`F-10`):** GitHub Actions가 `disabled_manually`(2026-12-02 전)인 동안 각 Wave 통합 후보 SHA에서 로컬 `pnpm --dir app build`, `pnpm --dir app typecheck`, `pnpm --dir app test`, `drizzle-kit check`, 5종 정적 린트(`scripts/lint-af-boundaries.mjs`, `scripts/lint-single-core.mjs`, `scripts/lint-bot-walls.mjs`, `scripts/lint-electron-boundaries.mjs`, `scripts/lint-renderer-memory.mjs`), `AFDESK_B_OFF=1` Class A 행렬을 전부 통과시켜야 다음 Wave로 넘어간다.
+1. **Union 통합 게이트 (`F-10`):** GitHub CI는 켜져 있다(2026-12-05 기준 `.github/workflows`의 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 계속 금지한다. 각 Wave 통합 후보 SHA에서 로컬 `pnpm --dir app build`, `pnpm --dir app typecheck`, `pnpm --dir app test`, `drizzle-kit check`, 5종 정적 린트(`scripts/lint-af-boundaries.mjs`, `scripts/lint-single-core.mjs`, `scripts/lint-bot-walls.mjs`, `scripts/lint-electron-boundaries.mjs`, `scripts/lint-renderer-memory.mjs`), `AFDESK_B_OFF=1` Class A 행렬을 전부 통과시켜야 다음 Wave로 넘어간다.
 2. **전역 `watch` 커서·백오프 계약 (`M-11`):** Core `watch.rs`의 `--since-seq <u64>` / `--cursor <v1:...>` 영속 위치 기반 단조 커서 인계(`--cursor` 우선, 잘못된 커서 exit 2)와 Desk `projector.ts`의 상호 배타적 회전 규칙(진전·3,600초 만료 시 즉시 재시작; 무진전·3,600초 미만 종료 코드 1이면 첫 회부터 `1,000 ms`→`60,000 ms` 지수 백오프)을 `CONTRACTS.md` §10 기준으로 함께 검증한다.
 3. **유료 LLM 호출 0회 & Disable-to-Fail:** 모든 자동화 시험은 `FakeHarness`와 로컬 fixture만 사용하며, 보안·완료 가드를 끄면 반드시 실패하는 guard-off 회귀 시험을 포함한다.

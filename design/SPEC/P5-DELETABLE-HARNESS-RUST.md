@@ -1,5 +1,7 @@
 # Phase 5 규범 명세: 삭제 가능한 하네스, 동작하는 봇, 순수 Rust 코어 (`P5-DELETABLE-HARNESS-RUST`)
 
+> 상태: 완료·대체됨 (`1c2b7368e` TS 서버 은퇴). 수락 명령의 TS 경로는 실행되지 않는다. 현재 검증은 `crates/af-provider-exec/tests/cli_integration.rs`(8건), `server-rs/crates/af-desk-server/tests/provider_conformance.rs`(8건), 형식 모델 `design/model/src/bin/abort_model.rs`·`gates_model.rs`다(시험 두 파일은 2026-12-05 통과 확인). `extensions/ext-mcp-*`와 TS 쪽 Lane 수락 명령의 Rust 대응은 [미확인].
+
 - **상태:** Stage 3 아키텍처 정본 (`2026-11-25`, Track 1.1 잠금)
 - **적용 범위:** `crates/af-provider-exec` (단일 순수 Rust 크레이트), `app/` Desk 런타임·프로바이더·UI·린트, `extensions/ext-mcp-{tasks,skills,files}/` (신뢰된 내장 삭제 가능 확장 계층), `~/.codeden` → `~/.agentflow-desk` 클린 슬레이트 경로 전환
 - **상위 정본 및 ADR 관계:**
@@ -289,14 +291,14 @@ CREATE TABLE bot_exec_hosts (
 ### 4.2 Forward Pressure / Back Pressure 루프 및 복리화 (Compounding)
 
 - **Forward Pressure(생성 가속):** 병렬 워커 분할(Wave 0–2), 명확한 파일 소유권, 결정적 픽스처(`FakeHarness`, `provider-exec-parity.json`)로 구현 속도를 확보한다.
-- **Back Pressure(자동 제동):** 모든 PR은 `cargo fmt/clippy/test/release-size` → `pnpm build/typecheck/lint` → `vitest` → `bench-desk-memory --scenario bots-all` → `abort_model.py`/`gates_model.py`를 통과해야 다음 단계로 넘어간다.
+- **Back Pressure(자동 제동):** 모든 PR은 `cargo fmt/clippy/test/release-size` → `pnpm build/typecheck/lint` → `vitest` → `bench-desk-memory --scenario bots-all` → `abort_model`/`gates_model`(`design/model/src/bin/*.rs`)를 통과해야 다음 단계로 넘어간다.
 - **복리화 규칙(Compounding Rule):** 리뷰·QA·운영에서 발견된 결함은 수정 커밋만으로 끝내지 않고, **같은 결함이 다시 들어올 수 없도록** 가장 저렴한 결정론적 방어선(1순위: 타입/스키마 → 2순위: `lint-anti-slop.mjs`/경계 린터 → 3순위: 차등 픽스처/회귀 테스트)에 영구 편입한다.
 
 ### 4.3 기대 고통도 기반 2-레인 품질 규율 (Two-Lane Quality by Expected Pain)
 
 | 레인 | 대상 영역 | 변경 비용·고통도 | 적용 규율 |
 |---|---|---|---|
-| **Lane 1 — Class A 영구 코어** | `crates/af-provider-exec`, `app/apps/server/src/af/`, `bot_approvals` CAS, `CredentialBroker`/`SafeEgressGuard`, Drizzle 스키마/백업·복원, `Subscription` FSM | 매우 높음 (데이터 손실·보안 경계·원장 파손) | 형식 모델(`abort_model.py`, `gates_model.py`), Rust/TS 차등 동치성 픽스처, 적대적 멀티모델 리뷰(`BLOCKING: 0, MAJOR: 0`), 장치를 끄면 실패하는 부정 시험 필수. |
+| **Lane 1 — Class A 영구 코어** | `crates/af-provider-exec`, `app/apps/server/src/af/`, `bot_approvals` CAS, `CredentialBroker`/`SafeEgressGuard`, Drizzle 스키마/백업·복원, `Subscription` FSM | 매우 높음 (데이터 손실·보안 경계·원장 파손) | 형식 모델(`design/model/src/bin/abort_model.rs`, `gates_model.rs`), Rust/TS 차등 동치성 픽스처, 적대적 멀티모델 리뷰(`BLOCKING: 0, MAJOR: 0`), 장치를 끄면 실패하는 부정 시험 필수. |
 | **Lane 2 — Class B 삭제 가능 계층** | `extensions/ext-mcp-{tasks,skills,files}/`, 일시적 모델 보정 shim, UI 탐색 실험 | 낮음 (`rm -rf`로 즉시 제거 가능) | 코어 비정적 결합, `AFDESK_B_OFF=1` 차단, `ShimRegistry` 노출 계수 및 연속 N일 0회 발동 시 사람 승인 삭제(Unship). |
 
 ### 4.4 시각 정렬 (`show-me` HTML), 통합 포지(Unified Forge), Review Alpha
@@ -327,12 +329,12 @@ CREATE TABLE bot_exec_hosts (
 | 축 | 명령 | 통과 기준 |
 |---|---|---|
 | **Rust 코어·크기·의존성** | `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace && cargo build --release && stat -f%z target/release/af-provider-exec && cargo tree -p af-provider-exec` | 경고 0, 전 테스트 통과, 릴리스 `< 1,048,576` B, 외부 크레이트 0 |
-| **형식 모델** | `python3 -I design/model/abort_model.py && python3 -I design/model/gates_model.py` | 반례 0, 모델 diff 0 |
+| **형식 모델** | `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model && cargo run --release --manifest-path design/model/Cargo.toml --bin gates_model` | 반례 0, 모델 diff 0 |
 | **Desk 빌드·타입·린트·Anti-Slop** | `pnpm --dir app build && pnpm --dir app typecheck && pnpm --dir app lint` (`lint-anti-slop.mjs` 포함 6종 린터) | 오류·위반 0 |
 | **스키마·테스트** | `pnpm --dir app --filter @codeden/server exec drizzle-kit check && pnpm --dir app test` | 단일 마이그레이션 체인, 실패 0, 신규 skip 0 |
 | **Electron 메모리 (`E5`)** | `node --expose-gc app/scripts/bench-desk-memory.mjs --scenario bots-all --json` | quiet 10×600 tick RSS +15 MB 이하·기울기 ≤ 1 MB/h, 브라우저 3 + hibernation 2회 +20 MB 이하, tray 렌더러 0 |
 | **4-Way Unship 적합성** | 패키징된 CLI·Electron에서 **기준선(native + 3개 shim 각각 실제 호출 성공)** 증명 후, 임시 사본에서 `rm -rf` 4회(개별 3회 + 전체 1회)마다 frozen install·build·start·call·restart 실행 | 매회 컴파일/테스트 통과, 남은 확장·native 정상 동작, 삭제 경로 `capability_unavailable`, 비종결 task → `NEEDS_YOU` 고아 0, 정적 참조 `ext-mcp-` 0건 |
-| **GitHub CI 비활성 확인** | `gh api repos/<owner>/<repo>/actions/workflows --jq '.workflows[].state'` | 2026-12-02 전 전부 `disabled_manually` (아니면 PR 열지 않고 사람에게 문의) |
+| **GitHub CI 확인** | `gh api repos/<owner>/<repo>/actions/workflows --jq '.workflows[] \| .path + " " + .state'` | CI는 켜져 있다(2026-12-05 기준 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 없어야 한다 |
 
 ### 5.3 외부 오라클 (`O1`–`O10`) 및 장치를 끄면 실패하는 시험
 
@@ -369,6 +371,6 @@ CREATE TABLE bot_exec_hosts (
 | Rust ↔ TS parity 불일치 1건 | 병합 금지. 픽스처를 약화해 맞추지 않음 |
 | 4-Way Unship 시험 중 1회 실패 또는 기준선 shim 미호출 | 확장 호스트 PR 되돌림, 코어 유지 |
 | Canary 1건 검출 (`O4`) | `files`/`Bring it over` 경로를 Class B 스위치 뒤로 내리고 출시 보류 |
-| `abort_model.py`/`gates_model.py` 반례 또는 계약 충돌 | 즉시 중단하고 `IMPLEMENTER-GUIDE.md` §8 설계 변경 절차 진행 |
+| `abort_model`/`gates_model`(`design/model/src/bin/*.rs`) 반례 또는 계약 충돌 | 즉시 중단하고 `IMPLEMENTER-GUIDE.md` §8 설계 변경 절차 진행 |
 | `E5` 메모리 게이트 초과 | UI PR 병합 금지(`I8`) |
 | 검증 루프 3회 초과 | 사람에게 에스컬레이션 |
