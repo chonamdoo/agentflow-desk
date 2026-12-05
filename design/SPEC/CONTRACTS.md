@@ -376,6 +376,14 @@ af --remote <별칭> <동사> [인자…]
 - 자식이 끝나면(표지 없음): 위 규칙으로 정리하고 자식의 종료 코드로 끝난다.
 - 자기 부모가 죽으면(`PR_SET_PDEATHSIG(SIGTERM)`을 자신에게 걸고 1초마다 `getppid()`도 본다): 위 규칙으로 정리한다.
 - SIGINT·SIGTERM·SIGHUP: `--stdio inherit`에서는 터미널이 자식에게도 보낸다. 감독자는 자식을 2초 기다린 뒤 위 규칙으로 정리한다.
+- **슬롯 실행기 (병렬 리뷰, `afdesk/6`).** 리뷰 job의 주인(control 잎의 `af continue`, §5.2)은 리뷰어 슬롯마다 자식 `af`(슬롯 실행기)를 하나씩 띄울 수 있다. 감독자는 프로세스당 명령 하나만 감독하므로, 슬롯 실행기 하나가 리뷰어 하나를 이 절의 감독자 규칙대로 감독한다.
+  - 슬롯 실행기는 job 주인의 자식이라 그 control 잎의 구성원이다. 리뷰어는 슬롯 실행기가 §5.1의 1·2·5·6·7로 잎 `review-<seq>-<n>`에 넣는다. 6단계의 재확인(표지 포함)은 **슬롯마다** 한다.
+  - 슬롯 실행기는 `PR_SET_PDEATHSIG`를 건다. job 주인이 죽으면 슬롯 실행기가 죽고, 리뷰어도 같은 규칙으로 죽는다. 남은 잎은 게이트와 조정이 끝낸다.
+  - **슬롯 실행기는 원장에 쓰지 않는다.** 유출 검사를 지난 결과만 `review-<seq>/slot-<n>/collected.json`에 원자적 rename으로 남긴다. 리뷰어 출력의 원문과 호스트 세션 토큰은 슬롯 실행기 밖으로 나가지 않는다.
+  - job 주인은 슬롯 번호 순으로 띄운다. 동시에 살아 있는 슬롯 실행기 수는 `af start`가 고정한 프로필의 `review.max_parallel` 이하다(없으면 1). 띄우기 전마다 표지와 job 소유를 다시 본다.
+  - job 주인은 띄운 슬롯이 **모두** 끝난 뒤에만 사실을 채택한다. 하나라도 거부, 인터럽트, 잎 정리 실패로 끝났으면 아무 사실도 채택하지 않는다. 채택할 때는 run lock을 잡고 표지를 다시 본 뒤, **슬롯 번호 순으로** `provider.error`, `evidence.review`, `cost.call`을 적는다. 그래서 `review.max_parallel`이 1이든 2든, 어느 슬롯이 먼저 끝나든 원장의 레코드는 종류, 순서, 내용이 같다.
+  - `review.max_parallel`은 능력 보조(B, IMPLEMENTER-GUIDE §3의 14)다. 판정에 쓰이지 않고, 중단·원장·게이트·조정의 코드 경로는 이 값을 읽지 않는다.
+  - 모델 15(`design/model/src/bin/abort_model.rs`)가 이 규칙을 본다: I11(표지·정지 뒤에 리뷰어가 가입 중에서 살아 있음으로 가지 않는다), I12(사실 채택은 표지가 없고 모든 슬롯이 수거됐을 때만), I13(한 슬롯에 리뷰어는 하나).
 
 ### 4.6 시작 범위 (시작 전 취소가 끝낼 대상)
 
@@ -786,7 +794,7 @@ card_state(req, run):
 | `AF_TEST_LOCK_DEADLINE_S=<초>` | 60초짜리 lock 기한과 보유 나이 기준을 줄인다(실시간) |
 | `AF_TEST_DISABLE=<장치>[,…]` | **주체마다 따로 끈다**: `sweep`(다음 af 호출의 조정과 인계), `guard`(감시자를 떼지 않는다), `timer`(OS 타이머를 걸지 않는다), `sup_watch`(감독자의 표지 감시). 장치: `spawn_gate`, `cgroup_kill`(끝내기를 프로세스 그룹 신호로), `intent`(표지 없이 lock → 동결 → 기록), `lock_evidence`, `frozen_wait`, `pre_record_kill`(§6.4의 3단계 끝내기와 §6.2의 1번을 건너뛴다. 구성원이 살아 있는 채로 기록·승격에 닿게 한다), `gate_recheck`, `commit_gate`, `relock_recheck`, `landlock`, `control_leaf`(§5.2의 자기 가입), `sweep_handover`(sweep이 감시자를 떼지 않는다), `sweep_requests`(sweep이 요청을 보지 않는다), `run_scope_pin`(run의 `scope.json` 대신 호출자의 틀을 쓴다). **7판에서 더한 것**: `intent_fsync`(접수 전의 디렉터리 `fsync`를 건너뛴다), `guard_validity`(감시자의 유효성 확인. 끄면 pid가 살아 있는 감시자를 유효하다고 본다), `inleaf_no_sweep`(끄면 범위 안의 af도 sweep과 감시자 떼기를 한다), `empty_under_lock`(§6.2의 2 (b)와 §6.4의 5단계 끝의 "lock 아래의 빈 확인"만 끈다. 끄면 run lock을 못 잡았어도 lock 없이 본 `populated 0`으로 정리(§6.2의 3–7)만 한다. §5.2의 1(가입 뒤의 재검사), control 잎의 정리, 정지 기록의 lock 규칙(§6.5)은 끄지 않는다), `sup_identity`(감독자의 영수증 주인 확인), `gate_live_sup`(게이트 4단계의 "살아 있는 감독자" 확인), `start_scope`(시작 범위에 들어가지 않는다), `origin_single_run`(§3.4의 4 (b)), `start_scope_unique`(설계 변경 #62: 시작 범위 이름에 전체 request_id 대신 접두사를 써서 충돌을 재현한다), **설계 변경 #65(`DC-1a`)**: `pin_verb_guard`(§5.3의 `main()` 사전 `relay` 14종 쓰기 동사 게이트와 `classify_scope()`의 af cgroup 모양 fail-closed `Error` 판정. 끄면 `DC-1a` 동사 거부를 건너뛴다), `apply_human_only`(`skill_apply::ready()`·`stack_apply::ready()`의 `!= Principal::Human` 조임. 끄면 기존 `== Principal::Ci`로 돌아가며 `pin_verb_guard`와 겹친다. 모델 11의 `pin_write_guard`·`run_hole`은 M7 `DC-1b`/`G7` 전제 장치라 M0 시험 훅에는 두지 않는다) |
 
-**장애점 이름.** `seams.selftest`(시험 빌드의 `af doctor --seam-selftest`가 닿는다. 하네스 자신의 시험용), `abort.start`, `abort.guard`, `abort.intent_linked`(`link()` 직후, 임시 파일을 지우기 전), `abort.intent_written`, `freeze.confirmed`(`frozen 1`을 확인한 직후. 기록·승격의 앞에 찍힌다), `holder.pidfd_opened`(§6.5의 3단계 뒤), `abort.frozen`, `abort.killed`, `abort.locked`, `abort.recorded`, `reconcile.killed`, `reconcile.promoted`, `reconcile.claim`, `reconcile.residue`, `reconcile.rmdir`, `reconcile.read`(끝 상태가 아닌 run의 `desired`를 처음 읽은 직후), `scope.locked`, `scope.joined`(5단계 뒤), `scope.admitted`(6단계 뒤, 승인 바이트 전), `start.requested`, `start.worktree`, `start.genesis`, `continue.locked`(진행 동사가 run lock을 잡은 직후), `append.checked`(덧붙이기가 표지를 확인한 직후, rename 전), `verify.joined`(control 잎에 가입한 직후), `verify.unlocked`(run lock을 놓은 직후, 디렉터리를 만들기 전), `verify.provisioned`, `verify.leaf_admitted`, `start.before_create_lock`, `abort.tombstoned`(묘비를 적은 직후), `ledger.corrupt_on_read`(`fail`만: 원장을 읽을 때 손상된 것처럼 한다). **7판에서 더한 것**: `abort.intent_synced`(디렉터리 `fsync` 직후), `guard.started`(감시자가 `guard.lock`을 잡은 직후), `guard.promoting`(감시자가 승격하려고 run lock을 잡은 직후), `sup.child_exited`(감독자가 자식의 종료를 본 직후, 정리 전), `control.checked`(범위 밖의 af가 lock 아래 검사를 지난 직후, 가입 전), `start.scope_joined`, `start.final_checked`(7단계의 재검사 직후, genesis 전), `reconcile.emptied`(§6.2의 2 (b) 직후). 각 지점은 그 코드를 넣는 패키지가 함께 넣고, 그 패키지의 시험이 한 번 이상 닿는다.
+**장애점 이름.** `seams.selftest`(시험 빌드의 `af doctor --seam-selftest`가 닿는다. 하네스 자신의 시험용), `abort.start`, `abort.guard`, `abort.intent_linked`(`link()` 직후, 임시 파일을 지우기 전), `abort.intent_written`, `freeze.confirmed`(`frozen 1`을 확인한 직후. 기록·승격의 앞에 찍힌다), `holder.pidfd_opened`(§6.5의 3단계 뒤), `abort.frozen`, `abort.killed`, `abort.locked`, `abort.recorded`, `reconcile.killed`, `reconcile.promoted`, `reconcile.claim`, `reconcile.residue`, `reconcile.rmdir`, `reconcile.read`(끝 상태가 아닌 run의 `desired`를 처음 읽은 직후), `scope.locked`, `scope.joined`(5단계 뒤), `scope.admitted`(6단계 뒤, 승인 바이트 전), `start.requested`, `start.worktree`, `start.genesis`, `continue.locked`(진행 동사가 run lock을 잡은 직후), `append.checked`(덧붙이기가 표지를 확인한 직후, rename 전), `verify.joined`(control 잎에 가입한 직후), `verify.unlocked`(run lock을 놓은 직후, 디렉터리를 만들기 전), `verify.provisioned`, `verify.leaf_admitted`, `start.before_create_lock`, `abort.tombstoned`(묘비를 적은 직후), `ledger.corrupt_on_read`(`fail`만: 원장을 읽을 때 손상된 것처럼 한다). **7판에서 더한 것**: `abort.intent_synced`(디렉터리 `fsync` 직후), `guard.started`(감시자가 `guard.lock`을 잡은 직후), `guard.promoting`(감시자가 승격하려고 run lock을 잡은 직후), `sup.child_exited`(감독자가 자식의 종료를 본 직후, 정리 전), `control.checked`(범위 밖의 af가 lock 아래 검사를 지난 직후, 가입 전), `start.scope_joined`, `start.final_checked`(7단계의 재검사 직후, genesis 전), `reconcile.emptied`(§6.2의 2 (b) 직후). **병렬 리뷰(`afdesk/6`, §4.5의 슬롯 실행기)에서 더하고 바꾼 것**: 기준 코드의 `review.before_launch`(슬롯마다)와 `review.collected`(채택 직전)는 그대로 둔다. `review.between_slots`는 뜻을 넓힌다: "슬롯 하나가 끝나 빈 자리에 다음 슬롯을 띄우기 직전". `review.max_parallel` 1에서는 지금과 같은 때에 닿고, 슬롯 2개에 `review.max_parallel` 2면 닿지 않는다. `review.all_launched`를 더한다: 띄울 슬롯이 모두 가입을 마친 직후, 아무것도 수거하기 전. 리뷰어 여럿이 함께 살아 있는 상태의 장벽이다. 각 지점은 그 코드를 넣는 패키지가 함께 넣고, 그 패키지의 시험이 한 번 이상 닿는다.
 
 ---
 
@@ -809,8 +817,9 @@ card_state(req, run):
 - **relay.** 기준 코드의 af는 작업 디렉터리의 저장소에 설치된 kit로 자신을 바꿔 실행한다(`af_install::relay`. 4543c89의 `af:af-cli/src/main.rs:752`, `main`에서는 `:759` 부근). 규칙:
   - `abort`, `reconcile`, `scope`, `work`, `tools`, 그리고 (M1) `state-root`, `pause`, `resume`, `hold`, `project`, `install`, `doctor --all`, `status --all`, (M2) `cancel --task`는 **relay하지 않는다.** 기계 층의 실행 파일이 직접 처리한다. 중단의 길은 저장소의 설치 상태에 기대지 않는다.
   - 그 밖의 동사는 지금대로 그 저장소의 kit로 relay한다. **저장소마다 판을 고정하는 것이 목적이다**(§25.4).
-  - **기능 표지.** kit 선언(`kit.json`, `af:af-install/src/kitjson.rs`가 읽는 것)의 `capabilities`에 이 계약의 단계가 들어간다: `afdesk/1`(M0의 계약: §1–§6, §8, §11–§14), `afdesk/2`(M1: §15–§17의 일시정지·보류·프로젝트), `afdesk/3`(M2: 역할, task 잎, 병합, 상한), `afdesk/4`(M6: 관찰 모드), `afdesk/5`(ADR-0007: v2 커스텀 워크플로우 조합 `bundle.pinned.graph.definition` 및 `State::graph()` 커스텀 복원). 판 번호로는 가릴 수 없다(기준 커밋과 `main`의 판이 둘 다 `2.0.0-alpha.0`이다). kit는 자기가 아는 단계를 전부 적는다.
+  - **기능 표지.** kit 선언(`kit.json`, `af:af-install/src/kitjson.rs`가 읽는 것)의 `capabilities`에 이 계약의 단계가 들어간다: `afdesk/1`(M0의 계약: §1–§6, §8, §11–§14), `afdesk/2`(M1: §15–§17의 일시정지·보류·프로젝트), `afdesk/3`(M2: 역할, task 잎, 병합, 상한), `afdesk/4`(M6: 관찰 모드), `afdesk/5`(ADR-0007: v2 커스텀 워크플로우 조합 `bundle.pinned.graph.definition` 및 `State::graph()` 커스텀 복원), `afdesk/6`(병렬 리뷰와 리뷰 바닥: §4.5의 슬롯 실행기, 프로필 키 `review.max_parallel`, §15.2의 `review_floor`, §16.3의 `af review show`·`af review set`, §19의 `review` 필드). 판 번호로는 가릴 수 없다(기준 커밋과 `main`의 판이 둘 다 `2.0.0-alpha.0`이다). kit는 자기가 아는 단계를 전부 적는다.
   - relay 대상에 **그 동사가 요구하는 단계가 없으면** relay하지 않고 78(`kit_too_old`)로 끝난다. `afdesk/1`조차 없는 kit는 모든 relay 동사가 78이다. 커스텀 v2 YAML 조합으로 `af start`를 부를 때는 §25.4 표를 따라 끝나지 않은 run이 없고 기계 층 `af`가 `afdesk/5`를 지원하면 저장소 kit를 `afdesk/5`로 자동 갱신해 진행하고, 끝나지 않은 run이 있으면 `78`(`kit_upgrade_blocked`), 기계 층/relay 대상이 `afdesk/5`를 만족할 수 없으면 `78`(`kit_too_old`)로 fail-closed 된다(내장 7종 그래프는 `afdesk/1..4` 하위 호환 유지). 또한 `bundle.pinned.graph.definition`이 기록된 커스텀 run을 대상으로 하는 **모든 relay 동사**(`status`(단일 및 선택자 없는 다중 run 포함), `continue`, `replay`, `plan`, `spec`, `review` 등)는 `afdesk/5`를 요구하며 대상 kit에 `afdesk/5`가 없으면 relay 전에 `78`(`kit_too_old`)로 fail-closed 된다. 기계 층이 직접 처리하는 동사도 같은 검사를 한다: **기계 층의 af는 그 저장소의 kit가 모르는 레코드를 그 저장소의 원장에 쓰지 않는다**(예: `afdesk/2`가 없는 저장소의 `af pause`는 78). **`abort`와 `reconcile`만은 예외다.** 이 둘이 쓰는 것은 `run.aborted`(기본값인 필드는 쓰지 않으므로 어느 kit든 읽는다, §2의 1)와 끝 표지뿐이고, kit가 없거나 손상돼도 한다.
+  - **`afdesk/6`이 필요한 곳.** `af review show`와 `af review set`은 relay 대상에 `afdesk/6`이 없으면 78(`kit_too_old`)로 끝나고 아무것도 쓰지 않는다(옛 kit는 프로필의 `review.max_parallel`을 모르는 키로 거부한다). `af project set --review-floor`는 기계 층이 처리하고 전체 제어 원장에만 쓴다. `afdesk/6`이 없는 kit의 `af start`는 `review_floor`를 고정하지 않으므로 그 run은 `cross_provider`로 판정된다(안전한 쪽).
   - **새 판은 옛 판의 원장을 읽는다.** 단계가 올라갈 때 레코드는 더하기만 한다. 옛 판은 새 판의 원장을 읽지 못한다(§2의 3). 읽지 못하는 원장을 만난 `abort`는 손상된 원장과 같은 길(끝 표지)로 간다.
   - `af status --board`와 `af doctor`의 `self`는 relay가 끝난 뒤 실제로 처리한 실행 파일이다. `kit`(§25.4)는 그 저장소의 설치본이다. 시험은 경로가 아니라 이 값(해시)을 본다.
   - M0의 준비 절차는 대상 저장소의 설치본을 같은 판으로 올린다(`M0.md` C10). (M1) 그 뒤로는 등록과 시작이 자동으로 한다(§25.4).
@@ -843,12 +852,21 @@ card_state(req, run):
 | `hold.drained` | `gen` | `af hold`의 3단계, 또는 그것을 이어받은 전체 보류의 감시자(§17) | global | M3 |
 | `hold.cleared` | `gen` | `af hold --clear` | repo, global | M1, M3 |
 | `project.added` / `project.removed` | `id`(저장소 common 디렉터리 절대 경로의 sha256 앞 12자), `path`, `by`, `auto?: true`(자동 등록이면) | `af project`, 자동 등록(§25.3) | global | M1 |
-| `project.config` | `id`, `max_live_runs` | `af project set` | global | M2 |
+| `project.config` | `id`, `max_live_runs`, `review_floor?: "single" \| "cross_provider"`(`afdesk/6`) | `af project set` | global | M2, `afdesk/6` |
 | `pr.merged` | `run`, `sha`, `observed: bool` | `af merge` | repo | M2 |
 
 카드의 호스트 = 그 origin의 가장 최근 `host.claimed.host`, 없으면 가장 최근 `start.requested.host`, 없으면 없음(아무 데스크톱도 붙이지 않는다. 사람이 `afx work`로 붙인다).
 
 워커의 실행 인자 = `<tools.lock.json의 그 프로바이더 경로> <start.requested.exec_args…>`. `af work`, 러너, 다시 붙이기, 리뷰어가 **같은 값**을 제어 원장에서 읽는다. 프리셋의 이름(모델 등급, 자율 수준)은 호스트의 화면 편의이고 원장에 들어가는 것은 푼 결과뿐이다. 단, 프로젝트 프로필의 `execution.reviewers` 슬롯이 `model` 또는 `effort`를 명시한 경우, 리뷰어 실행 시에는 상속된 워커 `exec_args`의 `--model`/`-m`/`--effort`(또는 `-c model_reasoning_effort=...`)보다 프로필에 명시된 값이 우선한다.
+
+**리뷰 바닥(`review_floor`, `afdesk/6`).** run이 `run.done`에 닿는 데 필요한 독립 리뷰어 승인 수의 하한이다. 판정기(J)이고 사람만 낮춘다.
+
+- **원본.** 전체 제어 원장에서 그 프로젝트의 가장 최근 `project.config.review_floor`. 적는 것은 `af project set --review-floor`(사람만, §16.3)뿐이다. 없으면 `cross_provider`다. 프로필 키로 두지 않는다(체크아웃 안의 파일이라 워커가 고친 것이 병합되면 사람 동사 없이 완료 전제가 낮아진다).
+- **고정.** `af start`가 genesis(`run.created`)에 그때의 값을 선택 필드 `review_floor`로 적는다. 필드가 없는 run(기존 원장, `afdesk/6`이 없는 kit)은 `cross_provider`로 읽는다. 실행 중에 프로젝트의 값이 바뀌어도 그 run의 판정은 바뀌지 않는다.
+- **필요한 승인 수.** 고정된 바닥이 `single`이면 1, 아니면 `max(min_approvals, 2)`. 승인은 지금처럼 `reviewer`(프로바이더 실행 파일)별 최신 판정으로 센다. `request-changes`가 하나라도 있으면 바닥과 무관하게 재작업이다. 그래프의 `min_approvals`와 등록 검사 V10(`min_approvals < 2` 거부)은 그대로다.
+- **독립 단위.** 같은 프로바이더의 모델 둘이나 계정 둘은 독립 리뷰어 하나다. 승인 둘로 세지 않는다. 실행 파일의 동일성은 기준 코드의 `distinct()`(경로, (dev, inode), sha256)가 정한다.
+- **바닥은 하한이다.** 바닥이 `single`이어도 독립 단위가 둘이면 둘 다 띄운다. `unavailable`, 인증 실패, 시간 초과, 유출, 장애는 승인이 아니고, 띄우지 못한 슬롯을 다른 리뷰어가 대신하지 않는다. 실행 중의 구독·로그인 상태로 필요한 승인 수가 낮아지지 않는다.
+- **달성한 독립성**은 새 레코드 없이, 채택된 `evidence.review`의 approve에서 계산한다(§19의 `review.independence`).
 
 ### 15.3 파일
 
@@ -902,20 +920,25 @@ af hold [--global | --project <id|경로>] --pause | --cancel | --clear
 - `--clear`: 제어 원장 lock 아래에서, 풀리지 않은 보류가 `cancel`이면 **둘을 확인한다**. (a) 그 범위에 **표지 없는, 끝나지 않은 run**(`live`, `paused`, `held`)이 없다. (b) (전체 보류) 그 세대의 `hold.drained`가 있다. 하나라도 아니면 2(`hold_unfulfilled`). 맞으면 `hold.cleared{gen}`. `pause` 보류는 확인 없이 푼다.
 - 사람 주체만 부를 수 있다(§5.3, §18).
 
-### 16.3 `af project`, `af state-root`, `af install`, `af host`, `af gc` (M1)
+### 16.3 `af project`, `af state-root`, `af install`, `af host`, `af gc` (M1), `af review` (`afdesk/6`)
 
 ```
-af project add [<경로>] | remove <id|경로> | list | set <id|경로> --max-live-runs <n>
+af project add [<경로>] | remove <id|경로> | list | set <id|경로> [--max-live-runs <n>] [--review-floor single|cross_provider]
 af state-root                                        # {"resolved","source"} 를 낸다 (§25.1)
 af install [--project <id|경로> | --all]             # kit 를 넣거나 올린다 (§25.4)
 af host claim --origin <origin> [--host <id>]        # --host 를 생략하면 <state>/host-id
 af host id
 af gc --run <run>                                    # 끝난 run 의 워크트리를 지운다
+af review show --json [--project <id|경로>]           # 리뷰어 가용성과 선언 (읽기 전용, afdesk/6)
+af review set --slot <provider>[:<model>[:<effort>]]… [--max-parallel <n>]   # 프로필 덮어쓰기에 리뷰어 선언 (afdesk/6)
 ```
 
 - `project add`: 경로를 생략하면 현재 디렉터리의 저장소. §25.3의 등록과 §25.4의 kit 확인을 한다. 이미 등록돼 있으면 0이고 kit 확인만 한다. 표준 출력은 JSON 하나: `{"project":{"id","path"},"added":true|false,"kit":{"action":"installed"|"upgraded"|"current"|"blocked","version","capabilities"}}`.
 - `project remove`: 그 저장소에 **끝나지 않은 run이나 `queued` 요청이 있으면 2(`project_busy`)**. 아니면 `project.removed`를 적는다. 그 저장소의 원장, run, 워크트리, kit는 **지우지 않는다**. `project.json`의 고정은 지운다. 다시 `add`하면 그대로 보인다.
 - `project list`의 출력은 JSON 객체 하나다: `{"projects":[{"id","path","kit":{"version","capabilities","differs_from_machine"},"max_live_runs"}]}`.
+- `project set --review-floor`(`afdesk/6`): 사람만 부를 수 있다(§5.3). 범위 안에서 부르면 2(`forbidden_in_leaf`·`forbidden_role`), 사람이 아닌 주체는 거부하고 쓰지 않는다. 전체 제어 원장에 `project.config{id, max_live_runs, review_floor}`를 적는다(§15.2). 한 옵션만 줘도 다른 값은 가장 최근 `project.config`의 값(`max_live_runs`가 없으면 2, `review_floor`가 없었으면 적지 않는다)을 옮겨 적는다. 이미 시작한 run에는 닿지 않는다(genesis 고정).
+- `review show --json`(`afdesk/6`): 읽기 전용이다. lock을 잡지 않고, 모델을 부르지 않고, 원장에 쓰지 않는다. 표준 출력은 JSON 하나: `{"units":[{"provider","pinned","version","launcher","credential":"env"|"seeded_login"|"host_session"|"none"}],"backend","floor","required","declared":{"slots":[…],"max_parallel"},"profile":"<id>"}`. `units`는 `distinct()`를 지난 고정된 프로바이더 실행 파일이다. `credential`은 인증 수단이 **있는지**만 본다(환경 변수가 설정됐는지, 복사할 로그인 파일이 있는지). 내용을 읽거나 내보내지 않는다. 이 출력은 안내이고 승인의 근거는 원장의 `evidence.review`뿐이다.
+- `review set`(`afdesk/6`): 리뷰가 읽는 프로필(첫 스택의 프로필)의 개인 덮어쓰기 `.agent-flow/profiles/<id>.local.yaml`에서 `execution.reviewers`와 `review.max_parallel`만 바꾼다. 나머지 바이트와 주석은 남긴다. 원자적으로 쓴다. 실행기가 없는 프로바이더, 같은 프로바이더 두 번, 슬롯 수보다 큰 `--max-parallel`은 2로 거부하고 아무것도 쓰지 않는다. 원장과 제어 원장에는 쓰지 않는다. 리뷰어 설정의 범위는 프로젝트다(워크플로별 리뷰어는 없다). `af start`는 리뷰어 플래그를 받지 않는다(§3.4 그대로).
 - `gc`: `desired`가 `aborted`나 `done`이고 조정이 수렴한(`cleanup.pending`이 빈) run만. 아니면 2. 지금 코드의 워크트리 정리 경로를 부른다.
 
 ### 16.4 `af status --all` (M1)
@@ -1029,7 +1052,9 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
     { "op": "spec_approve", "label": "…", "rev": 3, "delta": "…", "argv": ["spec","approve","--worktree","…", "…"] },
     { "op": "decide",       "decision": "…", "question": "…",
       "choices": [ { "label": "…", "argv": ["decision","answer","--worktree","…","…"] } ] } ],
-  "waiting": { "kind": "none", "since": 0, "retry_at": null, "retries": 0, "argv": null } }   // (M2) argv: kind 가 controller 일 때 그 단계를 돌릴 명령
+  "waiting": { "kind": "none", "since": 0, "retry_at": null, "retries": 0, "argv": null },   // (M2) argv: kind 가 controller 일 때 그 단계를 돌릴 명령
+  "review": { "floor": "cross_provider", "required": 2, "max_parallel": 1, "independence": null,   // (afdesk/6) 리뷰 노드가 없는 run 은 null
+              "slots": [ { "reviewer": "claude", "model_requested": "…", "model_observed": "…", "effort": "…", "verdict": "approve", "seq": 1 } ] } }
 // requests[] 의 항목
 { "host": "…", "start_args": ["…"], "exec_args": ["…"], "refused": null }      // (M1, M2) refused: start.cancelled 의 cause 가 refused:<코드> 면 그 코드
 // 맨 위 수준
@@ -1044,6 +1069,10 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 
 - **`cards[]`.** origin마다 가장 최근 요청으로 §8을 계산한 것에, **origin 없이 시작한 run**(터미널에서 `af start`만 친 것)을 `key: "run:<run>"`, `origin: null`로 더한다. 터미널에서 시작한 일도 앱에 카드로 보인다(§7.5의 P2).
 - **`actions[]`.** 기준 코드가 이미 계산하는 다음 명령(`af:af-cli/src/project.rs`의 `next_command`와 승인 명령)과 열린 결정·spec 항목에서 만든다. `argv`는 **그대로 `af`에 넘기면 되는** 인자다(`--worktree` 포함). 앱의 승인·결정·spec 버튼은 이 `argv`를 그대로 부르고, 사람은 터미널에서 그대로 친다(§7.5의 P6). 범위 안에서 부른 `af status --board`에는 빈 배열이다(워커는 승인 토큰을 받지 못한다, §5.3).
+- **`review`(`afdesk/6`).** 전부 원장에서 계산한다. 설정 파일이나 호스트의 구독 판정에서 읽지 않는다. 화면의 "이 run에 쓰인 리뷰어"는 이 필드만 읽는다.
+  - `floor`: genesis에 고정된 `review_floor`(없으면 `"cross_provider"`, §15.2). `required`: 필요한 승인 수(§15.2). `max_parallel`: `af start`가 고정한 프로필의 `review.max_parallel`(없으면 1).
+  - `slots`: 가장 최근에 채택된 리뷰의 슬롯을 슬롯 번호 순으로. `reviewer`·`verdict`·`seq`는 `evidence.review`에서, `model_requested`·`model_observed`·`effort`는 같은 슬롯의 `cost.call{kind: reviewer}`에서 온다. 채택된 리뷰가 없으면 빈 배열이다.
+  - `independence`: `slots`에서 approve를 낸 서로 다른 `reviewer`가 둘 이상이면 `"cross_provider"`, 하나면 `"single"`, 없으면 `null`.
 - **`waiting.kind`의 결정표**(위에서부터 처음 맞는 것. 입력은 원장과 범위뿐이다).
 
 | `kind` | 조건 | `since` | `retry_at` |
@@ -1060,7 +1089,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 
 | 안정 | 진단 |
 |---|---|
-| `card_state`, `desired`, `intent_pending`, `origin`, `request_id`, `run`, `attempt`(게이트가 낡은 값을 `stale_attempt`로 거른다), `title`, `provider`, `host`, `worktree`, `actions`, `waiting.kind`·`retry_at`·`retries`·`argv`, `cleanup.pending`·`recovery`, `prs`, `scope.grade`, `capacity`, `control.hold`, `kit`, `project`, `requests[].state`·`refused`, `roles[].role` | `scope.leaves`·`frozen`·`root`, `lock`, `self`, `waiting.since`, `roles[].members`, `pause_request` |
+| `card_state`, `desired`, `intent_pending`, `origin`, `request_id`, `run`, `attempt`(게이트가 낡은 값을 `stale_attempt`로 거른다), `title`, `provider`, `host`, `worktree`, `actions`, `waiting.kind`·`retry_at`·`retries`·`argv`, `review`(`afdesk/6`), `cleanup.pending`·`recovery`, `prs`, `scope.grade`, `capacity`, `control.hold`, `kit`, `project`, `requests[].state`·`refused`, `roles[].role` | `scope.leaves`·`frozen`·`root`, `lock`, `self`, `waiting.since`, `roles[].members`, `pause_request` |
 
 ## 20. 데스크톱의 저장 (M1)
 
@@ -1354,6 +1383,16 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-05, 설계 변경 (구독 상태 연동 병렬 af 리뷰 D-0, `afdesk/6`, 사람 결정 H1–H9·Q1·Q2, 이슈 번호는 PR 발행 시 연결)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§15.2`에 `project.config.review_floor?: "single" \| "cross_provider"`와 리뷰 바닥 규칙을 더했다: 사람 전용 동사로만 낮추고, `af start`가 genesis `run.created.review_floor`에 고정하며(없으면 `cross_provider`), 필요한 승인 수는 `single`이면 1, 아니면 `max(min_approvals, 2)`다. V10과 그래프의 `min_approvals`는 그대로다. 같은 프로바이더의 모델 둘·계정 둘은 승인 하나로 센다(H1 (b), H6, Q1 프로젝트 단위) | 구독이 하나인 사용자는 어떤 run도 `run.done`에 닿지 못했다. 독립성 주장을 승인 수 뒤에 숨기지 않고 `single`로 기록하기 위함(`SPEC/notes/af-review-parallel-subscription-aware.md` §3 D1) | agentFlow A-4, Desk D-3 |
+| 2 | `§4.5`에 슬롯 실행기(슬롯마다 자식 `af`, 슬롯마다의 게이트 재확인, `PR_SET_PDEATHSIG`, 원장에 쓰지 않음, `review.max_parallel` 이하 동시 실행(af 기본 1), 모든 슬롯이 끝난 뒤 슬롯 번호 순 채택)를, `§13`에 장애점 `review.all_launched`와 `review.between_slots`의 일반화한 뜻을 더했다(H3) | 감독자의 "프로세스당 명령 하나" 전제를 지키면서 리뷰어를 병렬로 돌리고, 원장 바이트가 순차 실행과 같게 하기 위함. 중단 절차의 순서는 바꾸지 않았다. 모델 15(`design/model/src/bin/abort_model.rs`): 481 상태·2,609 전이(`max_parallel` 1: 319·1,525), 반례 0, 변이 3/3(I11, I12, I13), 겹침 1 | agentFlow A-2, A-6 |
+| 3 | `§16.3`에 `af project set --review-floor`(사람만), `af review show --json`(읽기 전용), `af review set`(프로필 `.local.yaml`의 `execution.reviewers`·`review.max_parallel`만 쓴다)을, `§14`에 능력 표지 `afdesk/6`과 그것이 필요한 곳을 더했다(H4, Q2 워크플로별 리뷰어 없음) | 리뷰어 설정을 쓰는 주체를 af 하나로 두고, 앱과 터미널이 같은 선언을 읽게 하기 위함. `af start`의 리뷰어 플래그 거부(§3.4)는 그대로다 | agentFlow A-1, A-3, A-5, Desk D-2, D-3 |
+| 4 | `§19` run 행에 `review{floor, required, max_parallel, independence, slots[]}`를 더하고 안정 필드로 분류했다(H2) | 화면의 "이 run에 쓰인 리뷰어"와 단일 리뷰 표지를 설정이 아니라 원장에서 계산한 값으로 보이기 위함 | agentFlow A-5, Desk D-6 |
+| 5 | 계약을 바꾸지 않는 결정을 적어 둔다: agy 리뷰어는 범위 밖(H5), 독립 단위가 둘이면 Desk의 동시 실행 수 기본값은 2이고 af 기본값은 1(H7), 쓸 수 있는 리뷰어가 0이어도 "그래도 시작"을 허용(H8), 실제 프로바이더로 병렬 리뷰를 돌리는 확인은 사람이 터미널에서 하고 시험과 CI에 넣지 않는다(H9) | 2026-12-05 사람 결정 | Desk D-2, D-4, D-5 |
 
 ### 2026-11-28, 설계 결정 (4축 봇 런타임 Phase 1 계약 정합 — Spawner·이벤트 해시·하네스 바인딩 범위·DDL)
 
