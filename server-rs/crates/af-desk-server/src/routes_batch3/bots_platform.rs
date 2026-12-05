@@ -2140,6 +2140,22 @@ fn playbook_library_entry(playbook: &Value) -> Value {
     entry
 }
 
+const MAX_RENDERED_LIBRARY_ROWS: usize = 50;
+
+fn sort_and_cap_library_entries(entries: &mut Vec<Value>) {
+    entries.sort_by(|a, b| {
+        let a_at = a["updatedAt"].as_i64().unwrap_or(i64::MIN);
+        let b_at = b["updatedAt"].as_i64().unwrap_or(i64::MIN);
+        b_at.cmp(&a_at).then_with(|| {
+            a["id"]
+                .as_str()
+                .unwrap_or_default()
+                .cmp(b["id"].as_str().unwrap_or_default())
+        })
+    });
+    entries.truncate(MAX_RENDERED_LIBRARY_ROWS);
+}
+
 fn parse_health_summary_days(raw: Option<&str>) -> Result<u32, String> {
     let Some(raw) = raw else {
         return Ok(DEFAULT_HEALTH_WINDOW_DAYS);
@@ -4515,6 +4531,7 @@ async fn handle_bot_subroute(
                 let mut entries = Vec::with_capacity(pages.len() + playbooks.len());
                 entries.extend(pages.iter().map(page_library_entry));
                 entries.extend(playbooks.iter().map(playbook_library_entry));
+                sort_and_cap_library_entries(&mut entries);
                 let total = entries.len();
                 json_response_opts(
                     StatusCode::OK,

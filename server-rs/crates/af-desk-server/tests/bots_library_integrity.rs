@@ -297,3 +297,76 @@ async fn bot_library_entries_always_carry_contract_integrity() {
 
     h.stop();
 }
+
+#[tokio::test]
+async fn bot_library_sorts_by_updated_at_desc_then_id_and_caps_at_fifty() {
+    let h = Harness::start("order").await;
+
+    let (st, created) = send(
+        h.port,
+        "POST",
+        "/api/bots",
+        Some(&json!({ "slug": "order-bot", "displayName": "order-bot", "kind": "specialist", "role": "ops" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "bot create failed: {created}");
+    let bot_id = created["bot"]["botId"].as_str().expect("botId").to_string();
+
+    let sha = sha256_lower_hex(b"order-page");
+    h.db()
+        .with_conn(|conn| {
+            for i in 0..50_i64 {
+                let updated_at = 1_000 + i.min(48);
+                conn.execute(
+                    "INSERT INTO bot_pages (page_id, bot_id, owner_id, title, source_kind, current_version, \
+                     visibility, allowed_readers_json, bundle_path, compiled_sha256, source_sha256, \
+                     data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, created_at, updated_at) \
+                     VALUES (?1, ?2, 'local-human', ?3, 'page_blocks_v1', 1, 'private', '[]', ?4, ?5, ?5, ?5, ?5, ?5, \
+                     'v1', ?6, ?6)",
+                    params![
+                        format!("page-{i:03}"),
+                        bot_id,
+                        format!("Old Page {i}"),
+                        format!("pages/page-{i:03}"),
+                        sha,
+                        updated_at
+                    ],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO bot_playbooks (playbook_id, bot_id, name, revision, status, parameters_json, \
+                 steps_json, playbook_sha256, last_dry_run_status, dry_run_revision, approval_id, \
+                 created_at, updated_at) \
+                 VALUES ('pb-newest', ?1, 'Newest Playbook', 1, 'draft', '{}', '[]', ?2, \
+                 NULL, NULL, NULL, 5000, 5000)",
+                params![bot_id, sha],
+            )?;
+            Ok(())
+        })
+        .expect("seed pages and playbook");
+
+    let (st, library) = send(h.port, "GET", &format!("/api/bots/{bot_id}/library"), None).await;
+    assert_eq!(st, StatusCode::OK, "library failed: {library}");
+    let entries = library["entries"].as_array().expect("entries array");
+    let ids: Vec<&str> = entries
+        .iter()
+        .map(|e| e["id"].as_str().unwrap_or_default())
+        .collect();
+
+    assert_eq!(ids.len(), 50, "library must cap at 50 rows: {ids:?}");
+    assert_eq!(ids[0], "pb-newest", "newest playbook must lead: {ids:?}");
+    assert_eq!(
+        &ids[1..3],
+        &["page-048", "page-049"],
+        "equal updatedAt must order by id ascending: {ids:?}"
+    );
+    assert_eq!(ids[3], "page-047");
+    assert_eq!(ids[49], "page-001");
+    assert!(
+        !ids.contains(&"page-000"),
+        "oldest row must fall past the cap: {ids:?}"
+    );
+    assert_eq!(library["total"].as_u64(), Some(50));
+
+    h.stop();
+}
