@@ -2197,8 +2197,7 @@ impl BotCliTurn {
     async fn resolve_for_bot(
         runtime: &BotChatRuntime,
         bot: &Value,
-        cwd: &Path,
-        is_bound_project: bool,
+        (cwd, is_bound_project): (&Path, bool),
         context: Option<String>,
         trace: InvocationTrace,
         origin: &BotChatOrigin,
@@ -2310,8 +2309,7 @@ impl BotCliTurn {
         Self::resolve_for_bot(
             runtime,
             &turn.bot,
-            cwd.as_path(),
-            is_bound_project,
+            (cwd.as_path(), is_bound_project),
             context,
             turn.trace.clone(),
             &turn.origin,
@@ -2337,8 +2335,7 @@ impl BotCliTurn {
         Self::resolve_for_bot(
             runtime,
             &turn.bot,
-            cwd.as_path(),
-            is_bound_project,
+            (cwd.as_path(), is_bound_project),
             None,
             turn.trace.clone(),
             &turn.origin,
@@ -2426,8 +2423,7 @@ impl BotCliTurn {
             pass,
             tool_profile,
             subagent_roster,
-            None,
-            None,
+            (None, None),
             on_progress,
         )
         .await
@@ -2439,8 +2435,7 @@ impl BotCliTurn {
         pass: BotPassParams<'_>,
         tool_profile: ToolProfile,
         subagent_roster: Option<&[ResolvedSubagentSlot]>,
-        model_override: Option<Option<&str>>,
-        context_override: Option<&str>,
+        (model_override, context_override): (Option<Option<&str>>, Option<&str>),
         on_progress: impl FnMut(CliProgressSignal),
     ) -> Result<BotPassOutput, (CliTurnError, TurnExecutionEvidence)> {
         let effective_model = model_override.unwrap_or(self.model.as_deref());
@@ -3075,8 +3070,7 @@ async fn run_delegated_bot_turn(
     let cli = BotCliTurn::resolve_for_bot(
         runtime,
         mentioned_bot,
-        delegated_cwd.as_path(),
-        false,
+        (delegated_cwd.as_path(), false),
         None,
         trace.clone(),
         &BotChatOrigin::Routine,
@@ -4336,8 +4330,7 @@ async fn run_pass_with_failover_and_evidence(
                 },
                 req.tool_profile,
                 req.subagent_roster,
-                Some(None),
-                retry_context.as_deref(),
+                (Some(None), retry_context.as_deref()),
                 |signal| {
                     emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
                 },
@@ -4402,8 +4395,10 @@ async fn run_pass_with_failover_and_evidence(
                     },
                     req.tool_profile,
                     req.subagent_roster,
-                    Some(Some(fallback_model.as_str())),
-                    retry_context.as_deref(),
+                    (
+                        Some(Some(fallback_model.as_str())),
+                        retry_context.as_deref(),
+                    ),
                     |signal| {
                         emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
                     },
@@ -8090,8 +8085,7 @@ done
         let direct_cli = BotCliTurn::resolve_for_bot(
             &runtime,
             &bot,
-            &data_dir,
-            false,
+            (&data_dir, false),
             None,
             trace.clone(),
             &BotChatOrigin::Direct,
@@ -8113,8 +8107,7 @@ done
         let project_cli = BotCliTurn::resolve_for_bot(
             &runtime,
             &bot,
-            &project_dir,
-            true,
+            (&project_dir, true),
             None,
             trace,
             &BotChatOrigin::Session {
