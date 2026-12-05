@@ -42,7 +42,7 @@ method: 소스 읽기와 `git show HEAD:<path>`. 실행해서 확인한 것은 �
 | 리뷰 | 순수 크레이트 `af-review-gate`(매니페스트, 판정, 라운드, 지적 처리). 기본 모드는 `Shadow`(`server-rs/crates/af-review-gate/src/policy.rs:63-68`) | 다른 프로바이더의 리뷰어 세션, 수정 2라운드 | 공장 호출부. 위험 단계·병합 자격·차단기 모듈은 아직 없다(`src/`에 `tier`, `eligibility`, `breaker` 파일 없음) |
 | GitHub | 클라이언트 없음. `gh` 설치 확인만 있다(`server:setup_status.rs:319`) | `github-port.ts`와 `FakeFactoryGithub` | 포트와 가짜 |
 | 예산·정지 | kill switch, E-STOP(위임 시작을 막는다, `delegation.rs:546-556`), boot-hold(`server:boot_hold.rs:109`) | 일일 예산, 항목 상한, 연속 실패 3회 정지, 회귀 정지 | 예산과 자동 정지 전부 |
-| 스키마 | `factory_items`, `factory_loops`, `factory_digests`, `factory_lessons`. 서버는 뜰 때 `app/apps/server/drizzle/`를 찾아 적용하고, 못 찾으면 DB를 열지 못한다(`db:migrate.rs:125-162`, `:188-189`) | drizzle이 관리 | 소유권. 그 경로를 가리키는 파일이 `server-rs`·`experiments`·`tools`·`.github`에 104개다 |
+| 스키마 | `factory_items`, `factory_loops`, `factory_digests`, `factory_lessons`. 서버는 뜰 때 `app/apps/server/drizzle/`를 찾아 적용하고, 못 찾으면 DB를 열지 못한다(`db:migrate.rs:125-162`, `:188-189`). #219 뒤 마이그레이션은 `server-rs/crates/af-desk-db/migrations/`에 있고, `find_migrations_dir`는 옛 `drizzle` 후보를 남긴 채 `CARGO_MANIFEST_DIR/migrations` 후보를 더했다 | drizzle이 관리 | 소유권. 그 경로를 가리키는 파일이 `server-rs`·`experiments`·`tools`·`.github`에 104개다 |
 | 화면 | GPUI는 Rust 응답 모양(`FactoryProjectState`, `experiments/desk-gpui/crates/desk-protocol/src/ops_studios.rs:288-301`)을 읽는다. 웹은 `FactoryStatus`로 해석한다(`factory-api.ts:161`) | 웹 화면 | Rust 응답(`db:factory.rs:396-517`의 `projectId, loop, items, held, digests, lessons`)에는 `FactoryStatus`가 요구하는 `mode`, `loopState`, `limits` 등이 없다(`app/packages/contracts/src/factory-api.ts:901-`). 웹 화면이 실제로 어떻게 깨지는지는 `[미확인: 실행하지 않음]` |
 | "미연결" 표시 | 없다. GPUI와 웹 어디에도 `no_autonomous_worker_attached`를 읽는 코드가 없다 | — | S1 |
 | 시험 | `tests/dark_factory_integration.rs` 3건, `db:factory.rs`와 `vision.rs`의 단위 시험 | `test/factory-*.test.ts` 약 60개(삭제됨) | 루프 시험 전부 |
@@ -114,7 +114,7 @@ method: 소스 읽기와 `git show HEAD:<path>`. 실행해서 확인한 것은 �
 | `server:factory/af_port.rs` | `AfInvokerPort`: 기존 호출기를 감싼다 | 프로세스 |
 | `server:factory/loop_task.rs` | `FactorySupervisor`, `run_pass()` | DB, 포트 |
 | `server:factory/mod.rs` | 기존 라우트. 항목을 바꾸는 라우트는 `ItemEvent`를 만들어 같은 `next()`를 탄다 | HTTP |
-| `db:factory.rs` | `apply_item_event`, `append_item_event`, `ensure_factory_schema` | SQLite |
+| `db:factory.rs` | `apply_item_event`, `append_item_event`, `ensure_factory_schema`(#219는 이 대신 마이그레이션 `20261205120000_factory_loop_rs`로 표를 더했다. §3.6) | SQLite |
 | `design/model/src/bin/factory_loop_model.rs` | 상태 기계 모델과 변이 | 없음 |
 
 순수 크레이트를 따로 두는 이유는 `af-review-gate`와 같다. 판정에 입출력이 없어야 모델 대조, 단위 시험, 이력 재생이 같은 함수를 쓴다.
@@ -231,7 +231,7 @@ pass 한 번의 순서:
 
 ### 3.5 데이터 `[제안]`
 
-- 기존 네 표는 그대로 둔다. Rust가 `ensure_factory_schema`(`CREATE TABLE IF NOT EXISTS`와 열 추가 가드. 선례: `ensure_self_improvement_schema`, `db:migrate.rs:190-193`)로 다음을 더한다.
+- 기존 네 표는 그대로 둔다. 처음 제안은 Rust가 `ensure_factory_schema`(`CREATE TABLE IF NOT EXISTS`와 열 추가 가드. 선례: `ensure_self_improvement_schema`, `db:migrate.rs:190-193`)로 다음을 더하는 것이었다. #219(`a7d4e1584`)는 대신 마이그레이션 `server-rs/crates/af-desk-db/migrations/20261205120000_factory_loop_rs`로 아래 넷을 더했다(§3.6).
   - `factory_items.rev INTEGER NOT NULL DEFAULT 0`.
   - 부분 유일 색인 `factory_items(project_id, work_key) WHERE work_key LIKE 'issue:%'`. 같은 이슈를 두 번 접수하지 못한다. 기존 행의 `work_key` 기본값 `"work"`(`server:factory/mod.rs:466-470`)는 건드리지 않는다.
   - `factory_item_events(project_id, item_id, seq, event JSON, at)`. 덧붙이기만 한다. 감사와 지표의 입력이다.
@@ -240,7 +240,9 @@ pass 한 번의 순서:
 - `factory_loops.loop` JSON에 `worker{attached, reason}`, `pausedReason`, `spendToday`, `consecutiveFailures`, `lastPassAt`, `lastIntakeAt`을 둔다.
 - **`CONTRACTS.md:1084`와의 관계.** 항목의 단계는 run 상태의 사본이 아니라 공장의 장부다. run에 달린 판단(`RunDone`, `MergedObserved`, `needs_human`)은 pass마다 board에서 다시 읽고, DB의 값으로 `af` 호출을 정당화하지 않는다. 공장 표를 모두 지우면 이슈를 다시 접수하고 board에서 같은 origin의 run을 찾아 이어 간다. 이 성질을 T6b가 시험한다. 이 해석이 맞는지는 §7 H2에서 묻는다.
 
-### 3.6 마이그레이션 소유권 `[제안]`
+### 3.6 마이그레이션 소유권 (결정, #219 `a7d4e1584`)
+
+실제로 된 것: 폴더는 통째로 옮겼고, 시험은 `af_desk_db::test_support::migrations_dir()`를 쓴다. 새 공장 표는 `ensure_*_schema`가 아니라 마이그레이션 `20261205120000_factory_loop_rs`로 넣었다. `CONTRACTS.md` §26.4가 마이그레이션 밖의 `CREATE TABLE IF NOT EXISTS`를 금지하기 때문이다. `find_migrations_dir`는 새 경로를 맨 앞이 아니라 `cwd`·실행 파일 기준 `drizzle` 후보 뒤의 `CARGO_MANIFEST_DIR/migrations`로 더했고 옛 후보는 남아 있다(`server-rs/crates/af-desk-db/src/migrate.rs`의 `find_migrations_dir`). 아래는 처음 제안이다. 둘째 줄(새 경로를 맨 앞에)과 넷째 줄(새 스키마는 `ensure_*_schema`)은 위 결정과 다르다.
 
 - `app/apps/server/drizzle/`을 통째로 `server-rs/crates/af-desk-db/migrations/`로 `git mv`한다. 공장 표만 떼어 옮기지 않는다. 적용은 폴더 이름순이고 적용 여부를 폴더 이름과 SQL의 SHA-256으로 가리므로(`db:migrate.rs:331-356`), 내용을 바꾸지 않고 옮기면 기존 DB에 다시 적용되지 않는다.
 - `find_migrations_dir`의 후보 맨 앞에 새 경로를 넣고 옛 경로는 한 릴리스 동안 남긴다. `AFDESK_MIGRATIONS_DIR`은 그대로 둔다.
@@ -356,8 +358,8 @@ pass 한 번의 순서:
 
 | # | 내용 | 사용자가 얻는 것 | 수락 명령 | 의존 |
 |---|---|---|---|---|
-| S1 | `GET factory`와 tick 응답에 `worker{attached:false, reason}`. GPUI에 "작업자 미연결: 켜도 실행되지 않는다" 줄. 웹 공장 화면에 미연결 안내 | 켜도 왜 아무 일이 없는지 화면에서 안다 | `cargo test -p af-desk-server --test dark_factory_integration worker_status` 와 `cargo test --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui factory_worker_status` | 없음 |
-| S2 | 마이그레이션 폴더 이전, `test_support::migrations_dir()`, `ensure_factory_schema` | `app/apps/server`를 지워도 서버가 뜬다 | `cargo test -p af-desk-db` 와 `grep -rl "app/apps/server/drizzle" server-rs experiments tools .github \| wc -l`이 `find_migrations_dir`의 후보 한 곳만 센다 | 삭제 커밋보다 먼저. 파일 104개를 고치므로 크기가 두 배를 넘으면 경로 교체와 스키마 추가로 나눈다 |
+| S1 | (완료, #216 `a3b28e596`) `GET factory`와 tick 응답에 `worker{attached:false, reason}`. GPUI에 "작업자 미연결: 켜도 실행되지 않는다" 줄. 웹 공장 화면에 미연결 안내 | 켜도 왜 아무 일이 없는지 화면에서 안다 | `cargo test -p af-desk-server --test dark_factory_integration worker_status` 와 `cargo test --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui factory_worker_status` | 없음 |
+| S2 | (완료, #219 `a7d4e1584`. 공장 표는 `ensure_factory_schema` 대신 마이그레이션 `20261205120000_factory_loop_rs`) 마이그레이션 폴더 이전, `test_support::migrations_dir()`, `ensure_factory_schema` | `app/apps/server`를 지워도 서버가 뜬다 | `cargo test -p af-desk-db` 와 `grep -rl "app/apps/server/drizzle" server-rs experiments tools .github \| wc -l`이 `find_migrations_dir`의 후보 한 곳만 센다 | 삭제 커밋보다 먼저. 파일 104개를 고치므로 크기가 두 배를 넘으면 경로 교체와 스키마 추가로 나눈다 |
 | S3 | `af-factory-core`: 상태, 사건, `next()`, `plan()`, 검사, 한도. `factory_loop_model.rs`와 변이 | 없음(토대) | `cargo test -p af-factory-core` 와 §5.1의 모델 명령(반례 0, 변이마다 반례) | 없음 |
 | S4 | 포트 트레이트, `GhCli`, `AfInvokerPort`, `FakeGithub`, `FakeAf`, `FakeClock`, `AFDESK_TEST_GH_BIN` | 없음(토대) | `cargo test -p af-desk-server factory::ports` | S3 |
 | S5 | `FactorySupervisor`와 `run_pass()`의 1~4, 8, 10단계. 접수만 한다. `af start`는 부르지 않고 `worker.reason = "build_disabled"` | 신뢰 작성자의 이슈가 공장 화면에 "대기 중"으로, 그 밖은 "무시됨"으로 보인다 | `cargo test -p af-desk-server --test factory_loop_e2e intake_` (T7, T8, T11) | S2, S4, H5 |

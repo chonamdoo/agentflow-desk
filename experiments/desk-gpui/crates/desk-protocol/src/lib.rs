@@ -124,9 +124,8 @@ pub use bots::{
     ImportBundleFile, InstallApprovalApproveResponse, InstallApprovalCreateResponse,
     InstallApprovalRecord, InstallIntentPreview, InstallLossReport, InstallPackPreviewPayload,
     InstallPreviewFinding, McpSlotMapping, PatchBotRoutineRequest, RoutineQuietHours,
-    SplitAgentPreview, ToolOutputBlobResponse, WalkthroughEdge, WalkthroughGraph, WalkthroughNode,
-    WalkthroughResponse, is_final_phase, merge_bot_chat_messages_preserving_revision,
-    should_replace_bot_message,
+    SplitAgentPreview, ToolOutputBlobResponse, is_final_phase,
+    merge_bot_chat_messages_preserving_revision, should_replace_bot_message,
 };
 pub use client::{
     DeskClient, FactorySettings, SelfImprovementLesson, SelfImprovementProjectState,

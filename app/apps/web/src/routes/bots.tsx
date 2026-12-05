@@ -12,7 +12,6 @@ import type {
   ImportBundleFile,
   PackInstallPreview,
   ScenarioPackV1,
-  WalkthroughGraph,
   WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
 import { useRouter } from "@tanstack/react-router";
@@ -83,7 +82,6 @@ import {
 import { BotLibraryPanel } from "@/components/bots/p45-pages/BotLibraryPanel";
 import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstallerModal";
 import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotPagesViewer";
-import { WalkthroughSvgGraph } from "@/components/bots/p45-worktrees/WalkthroughSvgGraph";
 import { WorktreeCockpitPanel } from "@/components/bots/p45-worktrees/WorktreeCockpitPanel";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { serverOrigin } from "@/lib/api";
@@ -139,7 +137,6 @@ export interface BotsPageProps {
   readonly initialLibrary?: readonly BotLibraryEntry[];
   readonly initialPageBundle?: CompiledPageBundle | null;
   readonly initialWorktree?: WorktreeCockpitSnapshot | null;
-  readonly initialWalkthrough?: WalkthroughGraph | null;
   readonly initialInstallPreview?: PackInstallPreview | null;
   readonly onTicketDispatched?: (ticket: CardTicketDispatch) => void;
   readonly onHumanSteer?: (sessionId: string, message: string) => void;
@@ -158,7 +155,6 @@ export function BotsPage({
   initialLibrary = [],
   initialPageBundle = null,
   initialWorktree = null,
-  initialWalkthrough = null,
   initialInstallPreview = null,
   onTicketDispatched,
   onHumanSteer,
@@ -180,7 +176,6 @@ export function BotsPage({
   const [packs, setPacks] = useState<ScenarioPackV1[]>(initialPacks);
   const [libraryEntries, setLibraryEntries] = useState<readonly BotLibraryEntry[]>(initialLibrary);
   const [status, setStatus] = useState<BotsStatusPayload | null>(null);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [installPreview, setInstallPreview] = useState<PackInstallPreview | null>(
     initialInstallPreview,
   );
@@ -191,7 +186,6 @@ export function BotsPage({
   const [activeWorktree, setActiveWorktree] = useState<WorktreeCockpitSnapshot | null>(
     initialWorktree,
   );
-  const [activeWalkthrough] = useState<WalkthroughGraph | null>(initialWalkthrough);
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [createModalOpen, setCreateModalOpen] = useState(initialOpenCreate);
@@ -1647,16 +1641,6 @@ export function BotsPage({
 
         {activeWorktree ? (
           <WorktreeCockpitPanel snapshot={activeWorktree} onHumanSteer={handleHumanSteer} />
-        ) : null}
-
-        {activeWalkthrough && !activeWorktree ? (
-          <WalkthroughSvgGraph
-            graph={activeWalkthrough}
-            selectedNodeId={selectedNodeId}
-            onSelectNode={setSelectedNodeId}
-            collapsibleWhenSingleNode
-            showGuideAndDetail
-          />
         ) : null}
 
         {installPreview

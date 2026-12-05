@@ -1,5 +1,7 @@
 # ADR-0022: 컨텍스트 압축, 멀티 세션 경계, 런타임 효율화 및 선결 검증 게이트 정책
 
+> `1c2b7368e` 이후 TS 서버 경로는 삭제됨. G7 행이 인용한 TS CLI `bots-commands.ts`와 `backup-sqlite-sanitize-p45.ts`도 함께 지워졌다. 현재 위치는 같은 행이 인용한 Rust 쓰기 경로 `af-desk-db/src/write_bots.rs`(`set_estop`, 현재 `:1726`), `routes_batch3/bots_platform.rs`, `features/realtime/mcp_endpoint.rs`, `host_adopt.rs`다. 오프라인 백업 정제의 Rust 대응은 [미확인]. 아래 본문의 경로는 결정 당시 근거로 둔다.
+
 - **상태**: 채택 (Accepted)
 - **날짜**: 2026-12-04
 - **기준 커밋**: `main` (`7476533df`)
