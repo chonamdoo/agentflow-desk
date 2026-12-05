@@ -41,11 +41,8 @@ pub struct ActiveRoomRunHandle {
 pub struct Batch3State {
     pub studios: Mutex<BTreeMap<String, Value>>,
     pub recipes: Mutex<BTreeMap<String, Value>>,
-    pub browser_sessions: Mutex<BTreeMap<String, Value>>,
-    pub browser_approvals: Mutex<BTreeMap<String, Value>>,
     pub qa_evidence: Mutex<BTreeMap<String, Value>>,
     pub pairings: Mutex<BTreeMap<String, Value>>,
-    pub voice_models: Mutex<BTreeMap<String, Value>>,
     pub bot_routines: Mutex<BTreeMap<String, Value>>,
     pub bot_genui: Mutex<BTreeMap<String, Value>>,
     pub bot_backups: Mutex<Vec<Value>>,

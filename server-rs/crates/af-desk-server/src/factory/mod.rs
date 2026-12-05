@@ -1,3 +1,6 @@
+pub mod af_port;
+pub mod github_gh;
+pub mod ports;
 pub mod vision;
 
 use std::path::Path;
@@ -107,7 +110,9 @@ pub async fn handle(
             })
         }
         (&Method::PUT, "autonomy") => Some(handle_project_autonomy_put(project_id, ctx).await),
-        (&Method::POST, "kill-switch") => Some(handle_project_kill_switch_post(project_id, ctx).await),
+        (&Method::POST, "kill-switch") => {
+            Some(handle_project_kill_switch_post(project_id, ctx).await)
+        }
         (&Method::POST, "factory/resume") => Some(handle_project_resume(project_id, ctx).await),
         (&Method::POST, "factory/tick") => {
             Some(handle_project_tick_or_scout(project_id, "tick", ctx).await)
@@ -353,7 +358,10 @@ async fn handle_project_kill_switch_post(
             "This factory does not support draining",
         );
     }
-    let res = run_db(ctx.db, move |db| db.set_project_kill_switch(&project_id, true)).await;
+    let res = run_db(ctx.db, move |db| {
+        db.set_project_kill_switch(&project_id, true)
+    })
+    .await;
     match res {
         Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
         Err(err) => db_error_response(err, &b1),
@@ -383,7 +391,10 @@ async fn handle_project_resume(
             "Release the global kill-switch before resuming a project factory",
         );
     }
-    let res = run_db(ctx.db, move |db| db.set_project_kill_switch(&project_id, false)).await;
+    let res = run_db(ctx.db, move |db| {
+        db.set_project_kill_switch(&project_id, false)
+    })
+    .await;
     match res {
         Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
         Err(err) => db_error_response(err, &b1),
