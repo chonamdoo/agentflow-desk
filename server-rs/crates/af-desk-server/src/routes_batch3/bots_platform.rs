@@ -2214,14 +2214,6 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
-        (&Method::GET, "/delegation/capabilities") => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "capabilities": ["coding", "research", "browser_ops"] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
         (&Method::POST, "/estop") => {
             let body = match ctx.parse_json_or_empty() {
                 Ok(v) => v,
@@ -2445,14 +2437,6 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
-        (&Method::GET, "/media-slots") => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "items": [] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
         (&Method::GET, "/backups") => {
             let items = ctx
                 .state
@@ -2549,9 +2533,7 @@ pub async fn handle(
         | (&Method::POST, "/packs/install-approvals")
         | (&Method::POST, "/packs/commit")
         | (&Method::POST, "/tickets/issue")
-        | (&Method::POST, "/tickets/dispatch")
-        | (&Method::POST, "/workspace/scan")
-        | (&Method::POST, "/media-slots") => {
+        | (&Method::POST, "/tickets/dispatch") => {
             return Some(json_response_opts(
                 StatusCode::OK,
                 &json!({ "ok": true }),
@@ -4513,15 +4495,6 @@ async fn handle_bot_subroute(
             }
             Err(err) => db_error_response(err, &b1),
         });
-    }
-
-    if tail == "walkthrough" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "botId": bot_id, "completed": false, "steps": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
     }
 
     if tail == "genui" {

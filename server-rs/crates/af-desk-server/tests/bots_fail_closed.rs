@@ -316,3 +316,32 @@ async fn t9_browser_ops_run_creation_is_refused_without_a_bot_run_row() {
 
     h.stop();
 }
+
+#[tokio::test]
+async fn t10_deleted_bot_stub_routes_are_not_found() {
+    let h = Harness::start("t10").await;
+    let bot_id = h.create_bot("stub-bot").await;
+    let walkthrough = format!("/api/bots/{bot_id}/walkthrough");
+
+    for (method, path) in [
+        ("GET", "/api/bots/delegation/capabilities"),
+        ("POST", "/api/bots/workspace/scan"),
+        ("POST", "/api/bots/media-slots"),
+        ("GET", "/api/bots/media-slots"),
+        ("GET", walkthrough.as_str()),
+    ] {
+        let body = (method == "POST").then(|| json!({}));
+        let (st, resp) = h.owner(method, path, body.as_ref()).await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "{method} {path} must be gone: {resp}"
+        );
+        assert!(
+            resp.get("ok").is_none(),
+            "{method} {path} must not report success: {resp}"
+        );
+    }
+
+    h.stop();
+}
