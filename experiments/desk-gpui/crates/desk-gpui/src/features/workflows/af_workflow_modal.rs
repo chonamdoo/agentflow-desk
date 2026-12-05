@@ -17,8 +17,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius,
-    status_pill,
+    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
+    status_pill, type_scale,
 };
 
 use super::af_workflow_codec::{
@@ -37,6 +37,9 @@ const YAML_GUTTER_WIDTH_PX: f32 = 40.0;
 const YAML_TEXT_PAD_X_PX: f32 = 10.0;
 const YAML_TOP_PAD_PX: f32 = 10.0;
 const YAML_LINE_HEIGHT_PX: f32 = 18.0;
+
+pub const FIXED_REVIEW_MIN_APPROVALS: u32 = 2;
+pub const FIXED_REVIEW_MIN_APPROVALS_LABEL_KO: &str = "최소 승인 수: 2명 (고정)";
 
 actions!(desk_af_workflow_modal, [AfWorkflowModalPaste]);
 
@@ -1173,19 +1176,6 @@ impl AfWorkflowModalState {
         }
     }
 
-    pub fn adjust_min_approvals(&mut self, idx: usize, delta: i32) {
-        if self.selected_is_builtin || self.yaml_parse_error.is_some() {
-            return;
-        }
-        if let Some(graph) = &mut self.parsed_graph
-            && let Some(node) = graph.nodes.get_mut(idx)
-        {
-            let current = node.min_approvals.unwrap_or(2) as i32;
-            node.min_approvals = Some((current + delta).clamp(2, 5) as u32);
-            self.commit_form_to_yaml();
-        }
-    }
-
     pub fn change_stage_kind(&mut self, idx: usize, new_kind: AfStageKind) {
         if self.selected_is_builtin || self.yaml_parse_error.is_some() {
             return;
@@ -1206,7 +1196,8 @@ impl AfWorkflowModalState {
             }
             node.scope = matches!(new_kind, AfStageKind::Verify | AfStageKind::Review)
                 .then(|| "run".to_string());
-            node.min_approvals = matches!(new_kind, AfStageKind::Review).then_some(2);
+            node.min_approvals =
+                matches!(new_kind, AfStageKind::Review).then_some(FIXED_REVIEW_MIN_APPROVALS);
             node.disposition = matches!(new_kind, AfStageKind::Done).then(|| "pr".to_string());
             graph.ensure_default_routes_for(&node_id, &new_kind);
             self.sync_prompt_ref_from_selected();
@@ -4489,49 +4480,7 @@ impl AfWorkflowModal {
                                 )
                             })
                             .when(sel.kind == AfStageKind::Review, |d| {
-                                let min_app = sel.min_approvals.unwrap_or(2);
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(rgb(palette.fg2))
-                                                .child(format!("최소 승인 수: {min_app}명")),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("af-stage-approvals-dec")
-                                                .px(px(7.0))
-                                                .py(px(2.5))
-                                                .rounded(px(radius::SM))
-                                                .bg(rgb(palette.s3))
-                                                .text_xs()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.state.adjust_min_approvals(sel_idx, -1);
-                                                    cx.notify();
-                                                }))
-                                                .child("-"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("af-stage-approvals-inc")
-                                                .px(px(7.0))
-                                                .py(px(2.5))
-                                                .rounded(px(radius::SM))
-                                                .bg(rgb(palette.s3))
-                                                .text_xs()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.state.adjust_min_approvals(sel_idx, 1);
-                                                    cx.notify();
-                                                }))
-                                                .child("+"),
-                                        ),
-                                )
+                                d.child(self.render_review_min_approvals_display(palette))
                             }),
                     );
 
@@ -5339,6 +5288,44 @@ impl AfWorkflowModal {
         container = container.child(model_card);
 
         container
+    }
+
+    fn render_review_min_approvals_display(
+        &self,
+        palette: &ThemePalette,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(space::S1U))
+            .px(px(space::S2U))
+            .py(px(space::S0_5U))
+            .rounded(px(radius::SM))
+            .bg(rgb(palette.sunk))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .when_some(self.layout_probe.clone(), |el, probe| {
+                el.on_children_prepainted(move |children, _, _| {
+                    if let Ok(mut map) = probe.lock() {
+                        map.insert(
+                            "af-stage-approvals-child-count",
+                            Bounds::new(Point::default(), size(px(children.len() as f32), px(0.0))),
+                        );
+                        if let Some(&first) = children.first() {
+                            map.insert("af-stage-approvals-fixed", first);
+                        }
+                    }
+                })
+            })
+            .id("af-stage-approvals-fixed")
+            .child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg2))
+                    .whitespace_nowrap()
+                    .child(FIXED_REVIEW_MIN_APPROVALS_LABEL_KO),
+            )
     }
 }
 
@@ -6193,6 +6180,46 @@ mod tests {
                 .get("core-stage1")
                 .and_then(|d| d.provider.as_deref()),
             Some("codex")
+        );
+    }
+
+    #[test]
+    fn review_stage_min_approvals_is_fixed_at_two() {
+        assert_eq!(FIXED_REVIEW_MIN_APPROVALS, 2);
+        assert!(FIXED_REVIEW_MIN_APPROVALS_LABEL_KO.contains("최소 승인 수"));
+        assert!(FIXED_REVIEW_MIN_APPROVALS_LABEL_KO.contains('2'));
+
+        let mut state = AfWorkflowModalState {
+            project_id: "proj-1".to_string(),
+            builtins: vec![sample_builtin_item()],
+            ..Default::default()
+        };
+        state.clone_builtin_template("core-stage1");
+
+        let graph = state.parsed_graph.as_ref().expect("parsed graph");
+        let review_idx = graph
+            .nodes
+            .iter()
+            .position(|n| n.kind == AfStageKind::Review)
+            .expect("review stage");
+        assert_eq!(graph.nodes[review_idx].min_approvals, Some(2));
+
+        let verify_idx = graph
+            .nodes
+            .iter()
+            .position(|n| n.kind == AfStageKind::Verify)
+            .expect("verify stage");
+        state.change_stage_kind(verify_idx, AfStageKind::Review);
+        assert_eq!(
+            state.parsed_graph.as_ref().unwrap().nodes[verify_idx].min_approvals,
+            Some(2)
+        );
+        assert!(state.yaml_composer.text().contains("min_approvals: 2"));
+
+        state.change_stage_kind(verify_idx, AfStageKind::Verify);
+        assert_eq!(
+            state.parsed_graph.as_ref().unwrap().nodes[verify_idx].min_approvals,
+            None
         );
     }
 }

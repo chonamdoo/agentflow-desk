@@ -511,4 +511,44 @@ describe("AfWorkflowDialog and entry points", () => {
       }
     });
   });
+
+  it("renders minimum approvals as a read-only fixed 2 display on review stages without adjustable controls", async () => {
+    const customItem = {
+      id: "team-flow",
+      selector: ".agent-flow/compositions/team-flow.yaml",
+      source: "custom" as const,
+      readOnly: false,
+      cloneable: true,
+      label: "team-flow",
+      summary: "4단계 사용자 정의 작업 흐름 (PR 완료)",
+      disposition: "pr" as const,
+      relPath: ".agent-flow/compositions/team-flow.yaml",
+      yaml: CUSTOM_YAML,
+      sha256: "b".repeat(64),
+      valid: true,
+      errors: [],
+      hasActiveRun: false,
+    };
+
+    const client = createMockClient();
+    vi.spyOn(client, "listAfCompositions").mockResolvedValue(
+      makeListResponse({ customs: [customItem] }),
+    );
+
+    renderWithClient(<AfWorkflowDialog open projectId="proj-1" onOpenChange={() => {}} />, client);
+
+    fireEvent.click(await screen.findByTestId("af-workflow-stage-review"));
+    const display = screen.getByTestId("af-inspector-min-approvals");
+    expect(display.tagName).not.toBe("INPUT");
+    expect(display.tagName).not.toBe("SELECT");
+    expect(display.querySelector("input, button, select")).toBeNull();
+    expect(display.textContent?.trim()).toBe("2");
+    expect(screen.queryByTestId("af-stage-approvals-dec")).toBeNull();
+    expect(screen.queryByTestId("af-stage-approvals-inc")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("af-workflow-tab-yaml"));
+    expect(screen.getByTestId<HTMLTextAreaElement>("af-workflow-yaml-textarea").value).toContain(
+      "min_approvals: 2",
+    );
+  });
 });
