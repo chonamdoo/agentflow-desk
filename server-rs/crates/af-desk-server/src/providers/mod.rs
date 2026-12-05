@@ -807,6 +807,7 @@ impl TurnInstructions {
 pub enum IsolationScope {
     Session,
     Bot,
+    AfWorker,
 }
 
 /// Resolved environment additions and removals for a provider account.
@@ -1040,26 +1041,24 @@ impl SupportedProvider {
 
     pub fn isolation_binding_args(self, isolation: IsolationScope) -> Vec<&'static str> {
         match self {
-            Self::Claude => {
-                let mut args = claude::CLAUDE_SESSION_ISOLATION_ARGS.to_vec();
-                match isolation {
-                    IsolationScope::Session => {}
-                    IsolationScope::Bot => {
-                        args.extend_from_slice(claude::CLAUDE_BOT_ISOLATION_ARGS);
-                    }
+            Self::Claude => match isolation {
+                IsolationScope::Session => claude::CLAUDE_SESSION_ISOLATION_ARGS.to_vec(),
+                IsolationScope::Bot => {
+                    let mut args = claude::CLAUDE_SESSION_ISOLATION_ARGS.to_vec();
+                    args.extend_from_slice(claude::CLAUDE_BOT_ISOLATION_ARGS);
+                    args
                 }
-                args
-            }
-            Self::Codex => {
-                let mut args = codex::CODEX_SESSION_ISOLATION_ARGS.to_vec();
-                match isolation {
-                    IsolationScope::Session => {}
-                    IsolationScope::Bot => {
-                        args.extend_from_slice(codex::CODEX_BOT_ISOLATION_ARGS);
-                    }
+                IsolationScope::AfWorker => claude::CLAUDE_AF_WORKER_ISOLATION_ARGS.to_vec(),
+            },
+            Self::Codex => match isolation {
+                IsolationScope::Session => codex::CODEX_SESSION_ISOLATION_ARGS.to_vec(),
+                IsolationScope::Bot => {
+                    let mut args = codex::CODEX_SESSION_ISOLATION_ARGS.to_vec();
+                    args.extend_from_slice(codex::CODEX_BOT_ISOLATION_ARGS);
+                    args
                 }
-                args
-            }
+                IsolationScope::AfWorker => codex::CODEX_AF_WORKER_ISOLATION_ARGS.to_vec(),
+            },
             Self::Agy => AGY_ACP_ARGS.to_vec(),
         }
     }

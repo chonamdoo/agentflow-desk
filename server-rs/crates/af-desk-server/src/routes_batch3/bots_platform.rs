@@ -1381,6 +1381,12 @@ async fn handle_rooms_route(
                 ctx.state.subscribe_shutdown(),
             )
             .await;
+            if let AfDelegationOutcome::Delegated {
+                ref project_path, ..
+            } = outcome
+            {
+                ctx.state.notify_af_start(Some(project_path), None);
+            }
             let payload = delegation_outcome_to_http_payload(outcome);
             Some(json_response_opts(
                 StatusCode::OK,
@@ -1927,6 +1933,7 @@ async fn handle_room_card_commit(
                     worktree,
                     prefill,
                 } => {
+                    ctx.state.notify_af_start(Some(&project_path), None);
                     delegated_to_compensate =
                         Some((delegation_id.clone(), af_run_id.clone(), project_path));
                     let target_ref = format!("af_run:{project_id}:{af_run_id}");
@@ -3242,6 +3249,12 @@ async fn handle_bot_subroute(
             ctx.state.subscribe_shutdown(),
         )
         .await;
+        if let AfDelegationOutcome::Delegated {
+            ref project_path, ..
+        } = outcome
+        {
+            ctx.state.notify_af_start(Some(project_path), None);
+        }
         let payload = delegation_outcome_to_http_payload(outcome);
         return Some(json_response_opts(
             StatusCode::OK,

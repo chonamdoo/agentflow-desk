@@ -1379,6 +1379,7 @@ pub fn compute_bot_resume_binding_hash(input: &BotResumeBindingInput<'_>) -> Str
     let scope_name = match input.isolation {
         IsolationScope::Session => "session",
         IsolationScope::Bot => "bot",
+        IsolationScope::AfWorker => "af_worker",
     };
     let isolation = format!("{scope_name}:{}", input.isolation_args.join("\0"));
     let permission = permission_binding_label(input.permission);

@@ -41,6 +41,7 @@ use crate::capability::{self, ProbeCtx};
 use crate::computer_use::ComputerUseManager;
 use crate::config::{Config, HostMode};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::http1::{
     BoxBody, ChunkSizeTracker, ChunkSizeWatch, HEADER_READ_TIMEOUT, MAX_HEADER_BYTES, MAX_HEADERS,
@@ -131,6 +132,7 @@ pub struct ServerState {
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
     pub ssh_attach: Arc<SshAttachManager>,
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
+    pub af_attach: Option<Arc<AfAttachSupervisor>>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     pub executed_startup_steps: Vec<StartupStep>,
     pub shutdown_tx: watch::Sender<bool>,
@@ -177,7 +179,7 @@ impl ServerState {
         local_addr: SocketAddr,
         resume_handler: Option<ResumeHandler>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::from_config_inner(
+        let mut state = Self::from_config_inner(
             config,
             BoundListenAddr {
                 ip: Some(local_addr.ip()),
@@ -189,7 +191,9 @@ impl ServerState {
             None,
             None,
         )
-        .await
+        .await?;
+        state.init_af_attach(Some(AfAttachConfig::default()));
+        Ok(state)
     }
 
     pub async fn from_config_with_trust_anchors(
@@ -198,7 +202,7 @@ impl ServerState {
         resume_handler: Option<ResumeHandler>,
         trust_anchors: af_skills_sync::TrustAnchors,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::from_config_inner(
+        let mut state = Self::from_config_inner(
             config,
             BoundListenAddr {
                 ip: None,
@@ -210,7 +214,9 @@ impl ServerState {
             None,
             None,
         )
-        .await
+        .await?;
+        state.init_af_attach(Some(AfAttachConfig::default()));
+        Ok(state)
     }
 
     /// Initializes `ServerState` with explicit publish credential options (for isolated tests or custom data volume roots).
@@ -220,7 +226,7 @@ impl ServerState {
         resume_handler: Option<ResumeHandler>,
         publish_credential: Option<PublishCredentialOptions>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::from_config_inner(
+        let mut state = Self::from_config_inner(
             config,
             BoundListenAddr {
                 ip: None,
@@ -232,7 +238,37 @@ impl ServerState {
             publish_credential,
             None,
         )
-        .await
+        .await?;
+        state.init_af_attach(Some(AfAttachConfig::default()));
+        Ok(state)
+    }
+
+    fn init_af_attach(&mut self, af_attach_config: Option<AfAttachConfig>) {
+        let startup_plan = StartupPlan::for_mode(self.config.host_mode);
+        let Some(dir) = self.data_dir.as_ref() else {
+            return;
+        };
+        let Some(attach_cfg) = af_attach_config else {
+            return;
+        };
+        if self.config.legacy_upstream.is_some()
+            || !startup_plan.allows(StartupStep::SpawnAfAttachLoop)
+        {
+            return;
+        }
+        self.executed_startup_steps
+            .push(StartupStep::SpawnAfAttachLoop);
+        let supervisor = AfAttachSupervisor::new(
+            dir.clone(),
+            self.host_state.mode_handle(),
+            self.publish_credential.clone(),
+            self.shutdown_tx.subscribe(),
+            attach_cfg,
+        );
+        supervisor.spawn_loop();
+        self.batch3_state
+            .set_af_attach(Some(Arc::clone(&supervisor)));
+        self.af_attach = Some(supervisor);
     }
 
     async fn from_config_inner(
@@ -549,6 +585,7 @@ impl ServerState {
             publish_credential,
             ssh_attach,
             skills_sync,
+            af_attach: None,
             qa_browser,
             executed_startup_steps,
             shutdown_tx,
@@ -767,6 +804,10 @@ impl RunningServer {
         self.state.qa_browser.is_some()
     }
 
+    pub fn af_attach(&self) -> Option<Arc<AfAttachSupervisor>> {
+        self.state.af_attach.clone()
+    }
+
     pub fn computer_use(&self) -> &Arc<ComputerUseManager> {
         &self.state.computer_use
     }
@@ -891,7 +932,33 @@ pub async fn spawn_server_with_trust_anchors(
     resume_handler: Option<ResumeHandler>,
     trust_anchors: af_skills_sync::TrustAnchors,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    spawn_server_inner(config, resume_handler, trust_anchors, None, None, None).await
+    spawn_server_inner(
+        config,
+        resume_handler,
+        trust_anchors,
+        None,
+        None,
+        None,
+        Some(AfAttachConfig::default()),
+    )
+    .await
+}
+
+pub async fn spawn_server_with_attach_config(
+    config: Config,
+    resume_handler: Option<ResumeHandler>,
+    af_attach_config: Option<AfAttachConfig>,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        resume_handler,
+        af_skills_sync::TrustAnchors::compiled(),
+        None,
+        None,
+        None,
+        af_attach_config,
+    )
+    .await
 }
 
 pub async fn spawn_server_with_tailscale_bin(
@@ -906,6 +973,7 @@ pub async fn spawn_server_with_tailscale_bin(
         None,
         None,
         test_tailscale_bin,
+        Some(AfAttachConfig::default()),
     )
     .await
 }
@@ -923,6 +991,7 @@ pub async fn spawn_server_with_publish_credential(
         None,
         publish_credential,
         None,
+        Some(AfAttachConfig::default()),
     )
     .await
 }
@@ -941,6 +1010,7 @@ pub async fn spawn_server_with_isolated_discovery(
         Some((home, bin_dir, disable_live_discovery)),
         None,
         None,
+        Some(AfAttachConfig::default()),
     )
     .await
 }
@@ -952,25 +1022,29 @@ async fn spawn_server_inner(
     isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
     publish_credential: Option<PublishCredentialOptions>,
     test_tailscale_bin: Option<PathBuf>,
+    af_attach_config: Option<AfAttachConfig>,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
     let listener = bind_listener(&config.host, config.port).await?;
     let local_addr = listener.local_addr()?;
-    let state = Arc::new(
-        ServerState::from_config_inner(
-            config,
-            BoundListenAddr {
-                ip: Some(local_addr.ip()),
-                port: local_addr.port(),
-            },
-            resume_handler,
-            trust_anchors,
-            isolated_discovery,
-            publish_credential,
-            test_tailscale_bin,
-        )
-        .await?,
-    );
+    let mut inner_state = ServerState::from_config_inner(
+        config,
+        BoundListenAddr {
+            ip: Some(local_addr.ip()),
+            port: local_addr.port(),
+        },
+        resume_handler,
+        trust_anchors,
+        isolated_discovery,
+        publish_credential,
+        test_tailscale_bin,
+    )
+    .await?;
+    inner_state.init_af_attach(af_attach_config);
+    let state = Arc::new(inner_state);
     if let Err(err) = ServerState::start_ingresses(&state).await {
+        if let Some(attach) = &state.af_attach {
+            attach.shutdown().await;
+        }
         state.ssh_attach.shutdown().await;
         state.tailscale_serve.shutdown().await;
         state.release_lock();
@@ -1122,6 +1196,9 @@ where
     if drain_res.is_err() {
         join_set.abort_all();
         while join_set.join_next().await.is_some() {}
+    }
+    if let Some(attach) = &state.af_attach {
+        attach.shutdown().await;
     }
     if let Some(manager) = &state.qa_browser {
         manager.shutdown().await;
