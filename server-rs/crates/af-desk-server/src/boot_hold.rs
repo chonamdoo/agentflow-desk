@@ -19,6 +19,7 @@ pub enum StartupStep {
     SpawnSkillsSyncLoop,
     SpawnStorageMaintenance,
     SpawnAfAttachLoop,
+    SpawnFactoryLoop,
 }
 
 pub const BOOT_HOLD_ALLOWED_STARTUP_STEPS: &[StartupStep] = &[
@@ -35,6 +36,7 @@ pub const NORMAL_ONLY_STARTUP_STEPS: &[StartupStep] = &[
     StartupStep::SpawnSkillsSyncLoop,
     StartupStep::SpawnStorageMaintenance,
     StartupStep::SpawnAfAttachLoop,
+    StartupStep::SpawnFactoryLoop,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

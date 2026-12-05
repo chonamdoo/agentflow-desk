@@ -58,6 +58,7 @@ pub struct Batch3State {
     pub local_mcp_endpoint: Mutex<Option<String>>,
     pub model_discovery: Mutex<Option<Arc<crate::model_discovery::ModelDiscoveryCache>>>,
     pub af_attach: Mutex<Option<Arc<crate::features::af_cli::attach::AfAttachSupervisor>>>,
+    pub factory_supervisor: Mutex<Option<Arc<crate::factory::loop_task::FactorySupervisor>>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
 }
@@ -168,6 +169,22 @@ impl Batch3State {
         if let Some(attach) = self.af_attach.lock().ok().and_then(|guard| guard.clone()) {
             attach.notify_start(cwd, host_id);
         }
+    }
+
+    pub fn set_factory_supervisor(
+        &self,
+        supervisor: Option<Arc<crate::factory::loop_task::FactorySupervisor>>,
+    ) {
+        if let Ok(mut guard) = self.factory_supervisor.lock() {
+            *guard = supervisor;
+        }
+    }
+
+    pub fn factory_supervisor(&self) -> Option<Arc<crate::factory::loop_task::FactorySupervisor>> {
+        self.factory_supervisor
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 }
 

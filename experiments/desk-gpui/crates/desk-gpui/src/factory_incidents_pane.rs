@@ -957,6 +957,7 @@ pub fn analyze_vision_markdown(markdown: &str) -> VisionSectionSummary {
 pub fn factory_stage_badge(stage: &str) -> (&'static str, StatusTone) {
     match stage.trim().to_ascii_lowercase().as_str() {
         "queued" => ("대기 중", StatusTone::Idle),
+        "ignored" => ("무시됨", StatusTone::Idle),
         "scouting" | "building" | "verifying" => ("진행 중", StatusTone::Running),
         "reviewing" => ("검토 중", StatusTone::Needs),
         "held" => ("보류", StatusTone::Needs),
@@ -4516,6 +4517,25 @@ mod tests {
 
     #[test]
     fn factory_stage_and_incident_badges_classify_statuses() {
+        assert_eq!(
+            super::factory_stage_badge("queued"),
+            ("대기 중", super::StatusTone::Idle)
+        );
+        assert_eq!(
+            super::factory_stage_badge("ignored"),
+            ("무시됨", super::StatusTone::Idle)
+        );
+        assert_eq!(
+            super::factory_stage_badge("IGNORED"),
+            ("무시됨", super::StatusTone::Idle)
+        );
+        assert_eq!(
+            super::factory_worker_status_line_ko(Some(&super::FactoryWorkerStatus {
+                attached: false,
+                reason: "build_disabled".to_string(),
+            })),
+            Some(super::FACTORY_WORKER_DETACHED_KO)
+        );
         assert_eq!(
             super::factory_stage_badge("merged"),
             ("머지됨", super::StatusTone::Merged)

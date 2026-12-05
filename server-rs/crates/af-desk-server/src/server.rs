@@ -41,6 +41,12 @@ use crate::capability::{self, ProbeCtx};
 use crate::computer_use::ComputerUseManager;
 use crate::config::{Config, HostMode};
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::factory::af_port::AfInvokerPort;
+use crate::factory::github_gh::GhCli;
+use crate::factory::loop_task::{
+    FactoryLoopConfig, FactoryPorts, FactorySupervisor, NoopInboxPort,
+};
+use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
 use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::http1::{
@@ -133,6 +139,7 @@ pub struct ServerState {
     pub ssh_attach: Arc<SshAttachManager>,
     pub skills_sync: Option<Arc<af_skills_sync::SkillsSync>>,
     pub af_attach: Option<Arc<AfAttachSupervisor>>,
+    pub factory_supervisor: Option<Arc<FactorySupervisor>>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     pub executed_startup_steps: Vec<StartupStep>,
     pub shutdown_tx: watch::Sender<bool>,
@@ -193,6 +200,7 @@ impl ServerState {
         )
         .await?;
         state.init_af_attach(Some(AfAttachConfig::default()));
+        state.init_factory_supervisor(None);
         Ok(state)
     }
 
@@ -216,6 +224,7 @@ impl ServerState {
         )
         .await?;
         state.init_af_attach(Some(AfAttachConfig::default()));
+        state.init_factory_supervisor(None);
         Ok(state)
     }
 
@@ -240,7 +249,53 @@ impl ServerState {
         )
         .await?;
         state.init_af_attach(Some(AfAttachConfig::default()));
+        state.init_factory_supervisor(None);
         Ok(state)
+    }
+
+    fn init_factory_supervisor(&mut self, custom: Option<(FactoryPorts, FactoryLoopConfig)>) {
+        let startup_plan = StartupPlan::for_mode(self.config.host_mode);
+        let (Some(db), Some(dir)) = (self.db.as_ref(), self.data_dir.as_ref()) else {
+            return;
+        };
+        if self.config.legacy_upstream.is_some()
+            || !startup_plan.allows(StartupStep::SpawnFactoryLoop)
+        {
+            return;
+        }
+        self.executed_startup_steps
+            .push(StartupStep::SpawnFactoryLoop);
+        let (ports, loop_cfg) = match custom {
+            Some(pair) => pair,
+            None => {
+                let mut af_port = AfInvokerPort::new(dir.clone());
+                if let Some(ref cred) = self.publish_credential {
+                    af_port = af_port.with_publish_credential(Arc::clone(cred));
+                }
+                (
+                    FactoryPorts {
+                        github: Arc::new(GhCli::new()),
+                        af: Arc::new(af_port),
+                        clock: Arc::new(SystemClock),
+                        inbox: Arc::new(NoopInboxPort),
+                    },
+                    FactoryLoopConfig::from_env(),
+                )
+            }
+        };
+        let supervisor = FactorySupervisor::new(
+            Arc::clone(db),
+            dir.clone(),
+            self.host_state.mode_handle(),
+            Arc::clone(&self.batch4_state),
+            ports,
+            loop_cfg,
+            self.shutdown_tx.subscribe(),
+        );
+        supervisor.spawn();
+        self.batch3_state
+            .set_factory_supervisor(Some(Arc::clone(&supervisor)));
+        self.factory_supervisor = Some(supervisor);
     }
 
     fn init_af_attach(&mut self, af_attach_config: Option<AfAttachConfig>) {
@@ -586,6 +641,7 @@ impl ServerState {
             ssh_attach,
             skills_sync,
             af_attach: None,
+            factory_supervisor: None,
             qa_browser,
             executed_startup_steps,
             shutdown_tx,
@@ -889,6 +945,10 @@ impl RunningServer {
         self.state.batch4_state.subscribe()
     }
 
+    pub fn factory_supervisor(&self) -> Option<Arc<FactorySupervisor>> {
+        self.state.factory_supervisor.clone()
+    }
+
     pub fn url(&self) -> String {
         let ip = self.local_addr.ip();
         if ip.is_ipv6() {
@@ -936,10 +996,10 @@ pub async fn spawn_server_with_trust_anchors(
         config,
         resume_handler,
         trust_anchors,
-        None,
-        None,
-        None,
-        Some(AfAttachConfig::default()),
+        SpawnServerExtras {
+            af_attach_config: Some(AfAttachConfig::default()),
+            ..SpawnServerExtras::default()
+        },
     )
     .await
 }
@@ -953,10 +1013,28 @@ pub async fn spawn_server_with_attach_config(
         config,
         resume_handler,
         af_skills_sync::TrustAnchors::compiled(),
+        SpawnServerExtras {
+            af_attach_config,
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
+pub async fn spawn_server_with_factory_ports(
+    config: Config,
+    ports: FactoryPorts,
+    loop_config: FactoryLoopConfig,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
         None,
-        None,
-        None,
-        af_attach_config,
+        af_skills_sync::TrustAnchors::compiled(),
+        SpawnServerExtras {
+            af_attach_config: None,
+            factory_override: Some((ports, loop_config)),
+            ..SpawnServerExtras::default()
+        },
     )
     .await
 }
@@ -970,10 +1048,11 @@ pub async fn spawn_server_with_tailscale_bin(
         config,
         resume_handler,
         af_skills_sync::TrustAnchors::compiled(),
-        None,
-        None,
-        test_tailscale_bin,
-        Some(AfAttachConfig::default()),
+        SpawnServerExtras {
+            test_tailscale_bin,
+            af_attach_config: Some(AfAttachConfig::default()),
+            ..SpawnServerExtras::default()
+        },
     )
     .await
 }
@@ -988,10 +1067,11 @@ pub async fn spawn_server_with_publish_credential(
         config,
         resume_handler,
         af_skills_sync::TrustAnchors::compiled(),
-        None,
-        publish_credential,
-        None,
-        Some(AfAttachConfig::default()),
+        SpawnServerExtras {
+            publish_credential,
+            af_attach_config: Some(AfAttachConfig::default()),
+            ..SpawnServerExtras::default()
+        },
     )
     .await
 }
@@ -1007,22 +1087,29 @@ pub async fn spawn_server_with_isolated_discovery(
         config,
         None,
         af_skills_sync::TrustAnchors::compiled(),
-        Some((home, bin_dir, disable_live_discovery)),
-        None,
-        None,
-        Some(AfAttachConfig::default()),
+        SpawnServerExtras {
+            isolated_discovery: Some((home, bin_dir, disable_live_discovery)),
+            af_attach_config: Some(AfAttachConfig::default()),
+            ..SpawnServerExtras::default()
+        },
     )
     .await
+}
+
+#[derive(Default)]
+struct SpawnServerExtras {
+    isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
+    publish_credential: Option<PublishCredentialOptions>,
+    test_tailscale_bin: Option<PathBuf>,
+    af_attach_config: Option<AfAttachConfig>,
+    factory_override: Option<(FactoryPorts, FactoryLoopConfig)>,
 }
 
 async fn spawn_server_inner(
     config: Config,
     resume_handler: Option<ResumeHandler>,
     trust_anchors: af_skills_sync::TrustAnchors,
-    isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
-    publish_credential: Option<PublishCredentialOptions>,
-    test_tailscale_bin: Option<PathBuf>,
-    af_attach_config: Option<AfAttachConfig>,
+    extras: SpawnServerExtras,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
     let listener = bind_listener(&config.host, config.port).await?;
     let local_addr = listener.local_addr()?;
@@ -1034,14 +1121,18 @@ async fn spawn_server_inner(
         },
         resume_handler,
         trust_anchors,
-        isolated_discovery,
-        publish_credential,
-        test_tailscale_bin,
+        extras.isolated_discovery,
+        extras.publish_credential,
+        extras.test_tailscale_bin,
     )
     .await?;
-    inner_state.init_af_attach(af_attach_config);
+    inner_state.init_af_attach(extras.af_attach_config);
+    inner_state.init_factory_supervisor(extras.factory_override);
     let state = Arc::new(inner_state);
     if let Err(err) = ServerState::start_ingresses(&state).await {
+        if let Some(factory) = &state.factory_supervisor {
+            factory.shutdown().await;
+        }
         if let Some(attach) = &state.af_attach {
             attach.shutdown().await;
         }
@@ -1196,6 +1287,9 @@ where
     if drain_res.is_err() {
         join_set.abort_all();
         while join_set.join_next().await.is_some() {}
+    }
+    if let Some(factory) = &state.factory_supervisor {
+        factory.shutdown().await;
     }
     if let Some(attach) = &state.af_attach {
         attach.shutdown().await;
