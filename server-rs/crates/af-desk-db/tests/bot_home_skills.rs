@@ -33,7 +33,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn seed_run_step(db: &DeskDb, bot_id: &str, run_id: &str, step_id: &str, seq: i64) {

@@ -1,0 +1,353 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_db::rusqlite::{Connection, OptionalExtension, params};
+use af_desk_db::test_support::migrations_dir;
+use af_desk_db::{DbError, DeskDb};
+
+const FACTORY_MIGRATION: &str = "20261205120000_factory_loop_rs";
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-db-factory-schema-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn columns(conn: &Connection, table: &str) -> HashSet<String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+        .expect("prepare table_info");
+    stmt.query_map([], |r| r.get::<_, String>(1))
+        .expect("query table_info")
+        .map(|r| r.expect("column name"))
+        .collect()
+}
+
+fn names(list: &[&str]) -> HashSet<String> {
+    list.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn schema_sql(conn: &Connection, kind: &str, name: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = ?1 AND name = ?2",
+        params![kind, name],
+        |r| r.get(0),
+    )
+    .optional()
+    .expect("read sqlite_master")
+}
+
+fn factory_migration_rows(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM __drizzle_migrations WHERE name = ?1",
+        [FACTORY_MIGRATION],
+        |r| r.get(0),
+    )
+    .expect("count factory migration rows")
+}
+
+fn insert_item(
+    conn: &Connection,
+    id: &str,
+    project_id: &str,
+    work_key: &str,
+    updated_at: &str,
+) -> Result<usize, af_desk_db::rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO factory_items (id, project_id, stage, work_key, item, created_at, updated_at)
+         VALUES (?1, ?2, 'queued', ?3, ?4, '2026-12-01T00:00:00Z', ?5)",
+        params![
+            id,
+            project_id,
+            work_key,
+            format!("{{\"id\":\"{id}\",\"stage\":\"queued\"}}"),
+            updated_at
+        ],
+    )
+}
+
+fn insert_event(
+    conn: &Connection,
+    item_id: &str,
+    seq: i64,
+    event: &str,
+) -> Result<usize, af_desk_db::rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO factory_item_events (project_id, item_id, seq, event, at)
+         VALUES ('p1', ?1, ?2, ?3, '2026-12-01T00:00:00Z')",
+        params![item_id, seq, event],
+    )
+}
+
+fn insert_report(
+    conn: &Connection,
+    run_id: &str,
+    head_sha: &str,
+    round: i64,
+    report: &str,
+) -> Result<usize, af_desk_db::rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO factory_review_gate_reports
+         (project_id, item_id, run_id, head_sha, round, manifest_sha256, report, mode, created_at)
+         VALUES ('p1', 'c', ?1, ?2, ?3, 'm0', ?4, 'shadow', '2026-12-01T00:00:00Z')",
+        params![run_id, head_sha, round, report],
+    )
+}
+
+fn assert_constraint(res: Result<usize, af_desk_db::rusqlite::Error>, needle: &str, what: &str) {
+    let err = res.expect_err(what);
+    assert!(err.to_string().contains(needle), "{what}: {err}");
+}
+
+fn assert_factory_schema(conn: &Connection) {
+    assert!(columns(conn, "factory_items").contains("rev"));
+    let rev_default: String = conn
+        .query_row(
+            "SELECT dflt_value FROM pragma_table_info('factory_items') WHERE name = 'rev'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("rev default");
+    assert_eq!(rev_default, "0");
+
+    let idx = schema_sql(conn, "index", "factory_items_project_issue_uniq")
+        .expect("issue unique index missing");
+    assert!(idx.contains("UNIQUE"), "{idx}");
+    assert!(idx.contains("GLOB 'issue:*'"), "{idx}");
+    let events_idx =
+        schema_sql(conn, "index", "factory_item_events_project_at").expect("events index missing");
+    assert!(events_idx.contains("`project_id`,`at`"), "{events_idx}");
+
+    assert_eq!(
+        columns(conn, "factory_item_events"),
+        names(&["project_id", "item_id", "seq", "event", "at"])
+    );
+    assert_eq!(
+        columns(conn, "factory_review_gate_reports"),
+        names(&[
+            "project_id",
+            "item_id",
+            "run_id",
+            "head_sha",
+            "round",
+            "manifest_sha256",
+            "report",
+            "mode",
+            "created_at",
+        ])
+    );
+    assert_eq!(factory_migration_rows(conn), 1);
+}
+
+fn assert_new_table_constraints(conn: &Connection) -> Result<(), DbError> {
+    insert_event(conn, "c", 1, "{\"kind\":\"admitted\"}")?;
+    insert_event(conn, "c", 2, "{}")?;
+    insert_event(conn, "d", 1, "{}")?;
+    assert_constraint(
+        insert_event(conn, "c", 3, "not json"),
+        "CHECK",
+        "event must be JSON",
+    );
+    assert_constraint(
+        insert_event(conn, "c", 1, "{}"),
+        "UNIQUE",
+        "seq must be unique per item",
+    );
+
+    insert_report(conn, "r1", "h1", 1, "{\"verdict\":\"accept\"}")?;
+    insert_report(conn, "r1", "h1", 2, "{}")?;
+    insert_report(conn, "r1", "h2", 1, "{}")?;
+    insert_report(conn, "r2", "h1", 1, "{}")?;
+    assert_constraint(
+        insert_report(conn, "r1", "h1", 3, "not json"),
+        "CHECK",
+        "report must be JSON",
+    );
+    assert_constraint(
+        insert_report(conn, "r1", "h1", 1, "{}"),
+        "UNIQUE",
+        "report key must be unique",
+    );
+    Ok(())
+}
+
+#[test]
+fn factory_schema_applies_on_empty_db_and_is_idempotent() {
+    let dir = unique_temp_dir("empty");
+    let db_path = dir.join("agentflow.db");
+    let mig = migrations_dir();
+
+    {
+        let db = DeskDb::open(&db_path, Some(&mig)).expect("open empty db");
+        db.with_conn(|conn| {
+            assert_factory_schema(conn);
+
+            insert_item(conn, "a", "p1", "work", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "b", "p1", "work", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "c", "p1", "issue:12", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "d", "p2", "issue:12", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "u1", "p1", "ISSUE:12", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "u2", "p1", "ISSUE:12", "2026-12-01T00:00:00Z")?;
+            assert_constraint(
+                insert_item(conn, "e", "p1", "issue:12", "2026-12-02T00:00:00Z"),
+                "UNIQUE",
+                "same issue twice in one project must be rejected",
+            );
+
+            let rev: i64 =
+                conn.query_row("SELECT rev FROM factory_items WHERE id = 'c'", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(rev, 0);
+
+            assert_new_table_constraints(conn)
+        })
+        .expect("exercise fresh schema");
+        db.close().expect("close");
+    }
+
+    let db = DeskDb::open(&db_path, Some(&mig)).expect("re-open idempotently");
+    db.with_conn(|conn| {
+        assert_factory_schema(conn);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM factory_items", [], |r| r.get(0))?;
+        assert_eq!(count, 6);
+        let events: i64 =
+            conn.query_row("SELECT COUNT(*) FROM factory_item_events", [], |r| r.get(0))?;
+        assert_eq!(events, 3);
+        let reports: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM factory_review_gate_reports",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(reports, 4);
+        Ok(())
+    })
+    .expect("check reopened schema");
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+type ItemRow = (String, String, String, i64, String);
+
+fn item_rows(conn: &Connection) -> Vec<ItemRow> {
+    let mut stmt = conn
+        .prepare("SELECT id, project_id, work_key, rev, item FROM factory_items ORDER BY id")
+        .expect("prepare items");
+    stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })
+    .expect("query items")
+    .collect::<Result<_, _>>()
+    .expect("read items")
+}
+
+fn assert_upgraded_rows(conn: &Connection) {
+    let rows = item_rows(conn);
+    assert_eq!(rows.len(), 9);
+    for (id, _, _, rev, item) in &rows {
+        assert_eq!(*rev, 0, "{id}");
+        assert_eq!(item, &format!("{{\"id\":\"{id}\",\"stage\":\"queued\"}}"));
+    }
+    let key_of = |id: &str| {
+        rows.iter()
+            .find(|r| r.0 == id)
+            .map(|r| r.2.clone())
+            .expect("row present")
+    };
+    assert_eq!(key_of("w1"), "work");
+    assert_eq!(key_of("w2"), "work");
+    assert_eq!(key_of("new7"), "issue:7");
+    assert_eq!(key_of("old7"), "issue-dup:7:old7");
+    assert_eq!(key_of("tie7b"), "issue:7");
+    assert_eq!(key_of("tie7a"), "issue-dup:7:tie7a");
+    assert_eq!(key_of("only8"), "issue:8");
+    assert_eq!(key_of("other7"), "issue:7");
+    assert_eq!(key_of("upper7"), "ISSUE:7");
+}
+
+#[test]
+fn factory_schema_upgrades_previous_schema_with_existing_factory_rows() {
+    let dir = unique_temp_dir("upgrade");
+    let db_path = dir.join("agentflow.db");
+    let mig = migrations_dir();
+
+    {
+        let db = DeskDb::open(&db_path, Some(&mig)).expect("open db");
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "DROP INDEX factory_items_project_issue_uniq;
+                 ALTER TABLE factory_items DROP COLUMN rev;
+                 DROP TABLE factory_item_events;
+                 DROP TABLE factory_review_gate_reports;",
+            )?;
+            conn.execute(
+                "DELETE FROM __drizzle_migrations WHERE name = ?1",
+                [FACTORY_MIGRATION],
+            )?;
+            assert!(!columns(conn, "factory_items").contains("rev"));
+            assert!(schema_sql(conn, "table", "factory_item_events").is_none());
+            assert_eq!(factory_migration_rows(conn), 0);
+
+            insert_item(conn, "w1", "p1", "work", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "w2", "p1", "work", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "old7", "p1", "issue:7", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "new7", "p1", "issue:7", "2026-12-03T00:00:00Z")?;
+            insert_item(conn, "tie7a", "p3", "issue:7", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "tie7b", "p3", "issue:7", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "only8", "p1", "issue:8", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "other7", "p2", "issue:7", "2026-12-01T00:00:00Z")?;
+            insert_item(conn, "upper7", "p1", "ISSUE:7", "2026-12-04T00:00:00Z")?;
+            conn.execute(
+                "INSERT INTO factory_loops (project_id, state, loop, updated_at)
+                 VALUES ('p1', 'idle', '{\"state\":\"idle\"}', '2026-12-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("rewind to previous factory schema");
+        db.close().expect("close");
+    }
+
+    {
+        let db = DeskDb::open(&db_path, Some(&mig)).expect("upgrade previous schema");
+        db.with_conn(|conn| {
+            assert_factory_schema(conn);
+            assert_upgraded_rows(conn);
+            assert_constraint(
+                insert_item(conn, "again8", "p1", "issue:8", "2026-12-04T00:00:00Z"),
+                "UNIQUE",
+                "upgraded db must reject a second issue:8",
+            );
+            let loop_state: String = conn.query_row(
+                "SELECT state FROM factory_loops WHERE project_id = 'p1'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(loop_state, "idle");
+            assert_new_table_constraints(conn)
+        })
+        .expect("check upgraded rows");
+        db.close().expect("close upgraded");
+    }
+
+    let db = DeskDb::open(&db_path, Some(&mig)).expect("re-open upgraded db");
+    db.with_conn(|conn| {
+        assert_factory_schema(conn);
+        assert_upgraded_rows(conn);
+        Ok(())
+    })
+    .expect("check second reopen");
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}

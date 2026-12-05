@@ -650,6 +650,22 @@ fn prune_old_backup_files(backups_dir: &std::path::Path, keep_latest: usize) {
     }
 }
 
+fn browser_ops_unavailable_response(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    json_response_opts(
+        StatusCode::NOT_IMPLEMENTED,
+        &json!({
+            "error": {
+                "code": "capability_unavailable",
+                "message": "Bot browser runs are not available in this build.",
+                "capability": "bots.browser",
+                "reason": "not_built",
+            }
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
 fn room_runner_runtime(ctx: &Batch3Context<'_>) -> RoomRunnerRuntime {
     RoomRunnerRuntime {
         db: Arc::clone(ctx.db),
@@ -2186,14 +2202,6 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
-        (&Method::GET, "/delegation/capabilities") => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "capabilities": ["coding", "research", "browser_ops"] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
         (&Method::POST, "/estop") => {
             let body = match ctx.parse_json_or_empty() {
                 Ok(v) => v,
@@ -2205,6 +2213,13 @@ pub async fn handle(
                 .or_else(|| body.get("estop"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            if !enabled && !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                return Some(ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "biometric_required",
+                    "Releasing the E-STOP from this session requires a verified biometric signature, which this host cannot check yet. Release it from the desktop.",
+                ));
+            }
             let res = run_db(ctx.db, move |db| db.set_estop(enabled)).await;
             if enabled {
                 ctx.realtime.computer_use.terminate_all_helpers().await;
@@ -2410,14 +2425,6 @@ pub async fn handle(
                 Err(err) => db_error_response(err, &b1),
             });
         }
-        (&Method::GET, "/media-slots") => {
-            return Some(json_response_opts(
-                StatusCode::OK,
-                &json!({ "items": [] }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
         (&Method::GET, "/backups") => {
             let items = ctx
                 .state
@@ -2514,9 +2521,7 @@ pub async fn handle(
         | (&Method::POST, "/packs/install-approvals")
         | (&Method::POST, "/packs/commit")
         | (&Method::POST, "/tickets/issue")
-        | (&Method::POST, "/tickets/dispatch")
-        | (&Method::POST, "/workspace/scan")
-        | (&Method::POST, "/media-slots") => {
+        | (&Method::POST, "/tickets/dispatch") => {
             return Some(json_response_opts(
                 StatusCode::OK,
                 &json!({ "ok": true }),
@@ -2700,6 +2705,9 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if body.get("domain").and_then(Value::as_str) == Some("browser_ops") {
+                return Some(browser_ops_unavailable_response(ctx));
+            }
             let prompt_text = body
                 .get("prompt")
                 .or_else(|| body.get("content"))
@@ -4467,15 +4475,6 @@ async fn handle_bot_subroute(
         });
     }
 
-    if tail == "walkthrough" && *method == Method::GET {
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "botId": bot_id, "completed": false, "steps": [] }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
-    }
-
     if tail == "genui" {
         if *method == Method::GET {
             let items: Vec<Value> = ctx
@@ -5184,7 +5183,7 @@ mod tests {
     use http_body_util::BodyExt;
 
     fn migrations_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+        af_desk_db::test_support::migrations_dir()
     }
 
     #[test]

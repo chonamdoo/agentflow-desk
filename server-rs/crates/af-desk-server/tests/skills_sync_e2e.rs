@@ -231,9 +231,7 @@ impl Env {
             lock_home,
             data_dir: Some(self.home.clone()),
             web_dir: None,
-            migrations_dir: Some(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
-            ),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
             version: "0.0.0-test".to_string(),
             instance_id: "skills-sync-e2e".to_string(),
             attach_port: None,
@@ -513,8 +511,7 @@ async fn proposals_name_bots_with_an_older_owner_pin_and_never_touch_the_pins() 
     assert_eq!(code, StatusCode::CREATED);
     let bot_id = bot["bot"]["botId"].as_str().expect("botId").to_string();
     let db_path = env.home.join("agentflow.db");
-    let migrations =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+    let migrations = af_desk_db::test_support::migrations_dir();
     let db = DeskDb::open(&db_path, Some(&migrations)).expect("open db");
     let commit = "0123456789abcdef0123456789abcdef01234567";
     let tree = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

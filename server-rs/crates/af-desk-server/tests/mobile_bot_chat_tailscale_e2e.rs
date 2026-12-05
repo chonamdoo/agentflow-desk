@@ -43,7 +43,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn write_executable(path: &Path, script: &str) {
@@ -702,7 +702,10 @@ async fn tailscale_mobile_bot_chat_contract_sse_and_ws_e2e() {
     .await;
     assert_eq!(st_newer, StatusCode::CREATED, "newer conv: {newer_sent}");
     assert_eq!(newer_sent["conversationId"], "conv-newer-mobile");
-    assert_eq!(newer_sent["userMessage"]["conversationId"], "conv-newer-mobile");
+    assert_eq!(
+        newer_sent["userMessage"]["conversationId"],
+        "conv-newer-mobile"
+    );
     assert_eq!(
         newer_sent["assistantMessage"]["conversationId"],
         "conv-newer-mobile"
@@ -717,7 +720,11 @@ async fn tailscale_mobile_bot_chat_contract_sse_and_ws_e2e() {
         None,
     )
     .await;
-    assert_eq!(st_legacy_latest, StatusCode::OK, "legacy latest: {legacy_latest}");
+    assert_eq!(
+        st_legacy_latest,
+        StatusCode::OK,
+        "legacy latest: {legacy_latest}"
+    );
     assert_eq!(legacy_latest["botId"], bot_id);
     assert_eq!(legacy_latest["conversationId"], "conv-newer-mobile");
     let latest_msgs = legacy_latest["messages"]

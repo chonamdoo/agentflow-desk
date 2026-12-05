@@ -121,8 +121,7 @@ const whenBusy: Record<SendMode, SendMessageRequestInit["whenBusy"]> = {
 
 export interface HttpClientOptions {
   /**
-   * Called when the server answers 401 (missing or expired cookie), with the server's code:
-   * `sign_in_required` for a remote device that has to sign in with the password.
+   * Called when the server answers 401 (missing or expired cookie), with the server's code.
    */
   onUnauthorized?: (code: string) => void;
 }
@@ -339,6 +338,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
         "hold",
         "hold-global",
         "reconcile",
+        "close",
       ].includes(op);
       if (res.code !== 0 && !(res.code === 4 && reportsPartial)) {
         const detail = (res.stderr || res.stdout).trim();

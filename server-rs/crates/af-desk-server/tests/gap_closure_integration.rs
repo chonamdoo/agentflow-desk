@@ -32,7 +32,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 async fn http_req_raw(
@@ -1399,8 +1399,11 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(missing_err["error"]["code"], "image_not_found");
 
-    fs::write(qa_root.join("shots/after.png"), b"\x89PNG\r\n\x1a\ntampered-bytes")
-        .expect("tamper png on disk");
+    fs::write(
+        qa_root.join("shots/after.png"),
+        b"\x89PNG\r\n\x1a\ntampered-bytes",
+    )
+    .expect("tamper png on disk");
     let (st, tampered_err) = http_req(
         port,
         token,

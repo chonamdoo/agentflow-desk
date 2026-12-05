@@ -34,7 +34,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 async fn http_req(
@@ -330,12 +330,19 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let idle_sid = sess_idle["sessionId"].as_str().expect("idle sid").to_string();
+    let idle_sid = sess_idle["sessionId"]
+        .as_str()
+        .expect("idle sid")
+        .to_string();
 
     let (st, resumable) = http_req(port, Method::GET, "/api/sessions/resumable", None).await;
     assert_eq!(st, StatusCode::OK);
     let res_list = resumable["sessions"].as_array().expect("sessions array");
-    assert!(res_list.iter().any(|s| s["id"] == int_sid && s["reason"] == "interrupted"));
+    assert!(
+        res_list
+            .iter()
+            .any(|s| s["id"] == int_sid && s["reason"] == "interrupted")
+    );
     assert!(!res_list.iter().any(|s| s["id"] == idle_sid));
 
     let (st, rec1) = http_req(
@@ -387,8 +394,14 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let servers = mcp_preview["servers"].as_array().expect("servers");
-    assert!(servers.iter().any(|s| s["id"] == "proj-mcp" && s["scope"] == "project" && s["status"] == "connect_on_send"));
-    assert!(servers.iter().any(|s| s["id"] == "linear-hdr" && s["status"] == "connect_on_send"));
+    assert!(servers.iter().any(|s| s["id"] == "proj-mcp"
+        && s["scope"] == "project"
+        && s["status"] == "connect_on_send"));
+    assert!(
+        servers
+            .iter()
+            .any(|s| s["id"] == "linear-hdr" && s["status"] == "connect_on_send")
+    );
 
     let (st, conn_resp) = http_req(
         port,
@@ -423,10 +436,21 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let ints = integrations["integrations"].as_array().expect("integrations");
-    assert!(ints.iter().any(|i| i["id"] == "conn-slack-oauth" && i["authKind"] == "oauth"));
-    assert!(ints.iter().any(|i| i["id"] == "linear-hdr" && i["authKind"] == "header_or_key"));
-    assert!(ints.iter().any(|i| i["id"] == "local-open" && i["authKind"] == "none"));
+    let ints = integrations["integrations"]
+        .as_array()
+        .expect("integrations");
+    assert!(
+        ints.iter()
+            .any(|i| i["id"] == "conn-slack-oauth" && i["authKind"] == "oauth")
+    );
+    assert!(
+        ints.iter()
+            .any(|i| i["id"] == "linear-hdr" && i["authKind"] == "header_or_key")
+    );
+    assert!(
+        ints.iter()
+            .any(|i| i["id"] == "local-open" && i["authKind"] == "none")
+    );
 
     let (st, _) = http_req(
         port,
@@ -488,12 +512,17 @@ async fn o2_o3_o4_o7_o8_o9_http_contracts() {
 
     let (st, nodes_list) = http_req(port, Method::GET, "/api/qa/nodes", None).await;
     assert_eq!(st, StatusCode::OK);
-    let sims = nodes_list["nodes"][0]["simulators"].as_array().expect("sims");
+    let sims = nodes_list["nodes"][0]["simulators"]
+        .as_array()
+        .expect("sims");
     assert_eq!(sims[0]["name"], "iPhone 16 Pro");
     assert_eq!(sims[0]["udidOrAvd"], "UDID-123");
     assert_eq!(sims[1]["udidOrAvd"], "Medium_Phone_API_35");
 
-    let long_indented = format!("    fn keep_indent() {{\n        {}\n    }}\n", "x".repeat(300));
+    let long_indented = format!(
+        "    fn keep_indent() {{\n        {}\n    }}\n",
+        "x".repeat(300)
+    );
     let (st, _) = http_req(
         port,
         Method::POST,
@@ -592,7 +621,8 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
     srv.set_test_provider_bin(Some(fake_cli));
     let port = srv.port();
 
-    let (st, setup_agy) = http_req(port, Method::POST, "/api/setup/login/agy", Some(json!({}))).await;
+    let (st, setup_agy) =
+        http_req(port, Method::POST, "/api/setup/login/agy", Some(json!({}))).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(setup_agy["tool"], "agy");
     assert_eq!(setup_agy["command"], "agy acp --login");
@@ -662,7 +692,10 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
     assert_eq!(login_cmd["command"], "agy acp --login");
     assert_eq!(login_cmd["argv"], json!(["agy", "acp", "--login"]));
     assert_eq!(login_cmd["envKeys"], json!(["AGY_HOME"]));
-    assert_eq!(login_cmd["env"]["AGY_HOME"], agy_isolated.display().to_string());
+    assert_eq!(
+        login_cmd["env"]["AGY_HOME"],
+        agy_isolated.display().to_string()
+    );
     assert_eq!(login_cmd["profileDir"], agy_isolated.display().to_string());
 
     let (st, active_env) = http_req(
@@ -676,7 +709,10 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
     assert_eq!(active_env["provider"], "agy");
     assert_eq!(active_env["accountId"], "agy-isolated");
     assert_eq!(active_env["agyHome"], agy_isolated.display().to_string());
-    assert_eq!(active_env["env"]["AGY_HOME"], agy_isolated.display().to_string());
+    assert_eq!(
+        active_env["env"]["AGY_HOME"],
+        agy_isolated.display().to_string()
+    );
     assert_eq!(active_env["legacyFallbackUsed"], false);
 
     let (st, sess_resp) = http_req(
@@ -695,11 +731,9 @@ async fn o10_agy_accounts_login_command_reorder_active_env_sessions_and_pty() {
     assert_eq!(sess_resp["session"]["provider"], "agy");
     assert_eq!(sess_resp["session"]["accountId"], "agy-isolated");
 
-    let mut ws_req = format!(
-        "ws://127.0.0.1:{port}/ws/pty?provider=agy&accountId=agy-isolated"
-    )
-    .into_client_request()
-    .expect("ws req");
+    let mut ws_req = format!("ws://127.0.0.1:{port}/ws/pty?provider=agy&accountId=agy-isolated")
+        .into_client_request()
+        .expect("ws req");
     ws_req.headers_mut().insert(
         "authorization",
         format!("Bearer {TEST_TOKEN}").parse().expect("auth header"),

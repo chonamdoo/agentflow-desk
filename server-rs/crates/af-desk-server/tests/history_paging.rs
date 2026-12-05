@@ -27,7 +27,7 @@ use tokio::net::TcpStream;
 const TOKEN: &str = "history-paging-e2e-token-0123456789abcdef";
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 struct Fixture {

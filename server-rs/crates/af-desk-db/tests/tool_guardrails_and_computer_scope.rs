@@ -16,7 +16,7 @@ use af_desk_db::{DbError, DeskDb};
 use serde_json::json;
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn make_computer_snapshot(
@@ -235,8 +235,11 @@ fn tool_schema_validates_types_enums_ranges_required_and_additional_properties()
         "additionalProperties": { "type": "integer", "minimum": 1 }
     });
     assert!(validate_args(&json!({ "known": "ok", "extra": 3 }), &schema_add_typed).is_ok());
-    let bad_add_typed =
-        validate_args(&json!({ "known": "ok", "extra": "wrong" }), &schema_add_typed).unwrap_err();
+    let bad_add_typed = validate_args(
+        &json!({ "known": "ok", "extra": "wrong" }),
+        &schema_add_typed,
+    )
+    .unwrap_err();
     assert_eq!(bad_add_typed.issues[0].path, "$.extra");
 
     let click_schema = builtin_tool_input_schema("computer_click").expect("computer_click schema");
@@ -512,7 +515,10 @@ fn computer_app_capability_bundle_scope_enforces_policy_taint_and_estop() {
         Some(Vec::new())
     );
     assert_eq!(extract_computer_app_bundle_ids(r#"{bad"#), None);
-    assert_eq!(extract_computer_app_bundle_ids(r#"{"bundleIds":[123]}"#), None);
+    assert_eq!(
+        extract_computer_app_bundle_ids(r#"{"bundleIds":[123]}"#),
+        None
+    );
     assert_eq!(
         extract_computer_app_bundle_ids(r#"{"bundleIds":["../bad"]}"#),
         None
@@ -578,7 +584,10 @@ fn computer_app_capability_bundle_scope_enforces_policy_taint_and_estop() {
     );
     let unreg_activate_l3 = decide(&unreg_activate, &l3_snap);
     assert_eq!(unreg_activate_l3.effect, DecisionEffect::Ask);
-    assert_eq!(unreg_activate_l3.effective_class, ActionClass::WriteExternal);
+    assert_eq!(
+        unreg_activate_l3.effective_class,
+        ActionClass::WriteExternal
+    );
     assert_eq!(
         unreg_activate_l3.reason_code,
         "matrix_computer_app_out_of_scope"
@@ -656,7 +665,10 @@ fn computer_app_capability_bundle_scope_enforces_policy_taint_and_estop() {
     let bad_cap_dec = decide(&safari_click, &bad_cap_snap);
     assert_eq!(bad_cap_dec.effect, DecisionEffect::Ask);
     assert_eq!(bad_cap_dec.effective_class, ActionClass::Destructive);
-    assert_eq!(bad_cap_dec.approval_ttl_sec, Some(HIGH_RISK_APPROVAL_TTL_SEC));
+    assert_eq!(
+        bad_cap_dec.approval_ttl_sec,
+        Some(HIGH_RISK_APPROVAL_TTL_SEC)
+    );
 
     let bad_target = make_computer_envelope(
         "computer_click",
@@ -981,7 +993,10 @@ fn computer_app_read_local_enforces_bundle_scope_and_estop() {
         }],
         false,
     );
-    assert_eq!(decide(&mail_read, &wildcard_snap).effect, DecisionEffect::Allow);
+    assert_eq!(
+        decide(&mail_read, &wildcard_snap).effect,
+        DecisionEffect::Allow
+    );
 
     let estop_snap = make_read_snap(AutonomyLevel::L3, safari_cap, true);
     let estop_out = decide(&mail_read, &estop_snap);

@@ -158,15 +158,15 @@ use desk_protocol::qa_browser::{
 };
 use desk_protocol::{
     AbortTarget, AccountAuthState, AccountQuotaSnapshot, ActiveComputerSessionDto,
-    AutoFailoverScopes, ComputerStatusDto, FailoverModelRef, HostCompatibility, HostDeploymentKind,
-    McpCatalogEntry, McpMarketplaceCatalogResponse, McpMarketplaceCategory,
-    McpMarketplaceHostCompat, McpMarketplaceHostKind, McpMarketplaceInstallView,
-    McpMarketplaceRiskTier, McpMarketplaceTransport, McpMarketplaceTrustTier, McpServerSpec,
-    ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
-    ProviderAccountWithStatus, ProviderInfo, QaAttempt, QaJobState, QaPlatform, QaRequest,
-    QaRequestState, RoomDetail, RoomMemberRef, RoomMessage, RoomProgressEvent, RoomSummary,
-    ScheduleCalendarResponse, ScheduleOccurrenceItem, ScheduleRoutineItem, ScheduleUpcomingItem,
-    SessionWorkItem,
+    AutoFailoverScopes, ComputerHelperSigning, ComputerStatusDto, FailoverModelRef,
+    HostCompatibility, HostDeploymentKind, McpCatalogEntry, McpMarketplaceCatalogResponse,
+    McpMarketplaceCategory, McpMarketplaceHostCompat, McpMarketplaceHostKind,
+    McpMarketplaceInstallView, McpMarketplaceRiskTier, McpMarketplaceTransport,
+    McpMarketplaceTrustTier, McpServerSpec, ProfileIsolation, ProviderAccount,
+    ProviderAccountAuthMode, ProviderAccountStatus, ProviderAccountWithStatus, ProviderInfo,
+    QaAttempt, QaJobState, QaPlatform, QaRequest, QaRequestState, RoomDetail, RoomMemberRef,
+    RoomMessage, RoomProgressEvent, RoomSummary, ScheduleCalendarResponse, ScheduleOccurrenceItem,
+    ScheduleRoutineItem, ScheduleUpcomingItem, SessionWorkItem,
 };
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity, IntoElement,
@@ -1116,6 +1116,7 @@ fn measure_bots_pane(
                     accessibility_granted: true,
                     screen_recording_granted: true,
                     session_locked: false,
+                    signing: None,
                     active_sessions: vec![ActiveComputerSessionDto {
                         bot_id: "bot-deep-drill".to_string(),
                         takeover_state: state.to_string(),
@@ -3474,7 +3475,7 @@ fn measure_settings_computer_control(
         p
     });
 
-    for (variant, status, feedback) in [
+    for (variant, status, feedback, expect_notice) in [
         (
             "locked-missing-sr",
             ComputerStatusDto {
@@ -3487,10 +3488,12 @@ fn measure_settings_computer_control(
                 accessibility_granted: true,
                 screen_recording_granted: false,
                 session_locked: true,
+                signing: None,
                 active_sessions: Vec::new(),
                 estop_active: false,
             },
             Some(("손쉬운 사용 설정 화면을 열었습니다.".to_string(), false)),
+            false,
         ),
         (
             "helper-missing-err",
@@ -3501,6 +3504,7 @@ fn measure_settings_computer_control(
                 accessibility_granted: false,
                 screen_recording_granted: false,
                 session_locked: false,
+                signing: None,
                 active_sessions: Vec::new(),
                 estop_active: false,
             },
@@ -3508,6 +3512,73 @@ fn measure_settings_computer_control(
                 "컴퓨터 제어 상태를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.".to_string(),
                 true,
             )),
+            false,
+        ),
+        (
+            "adhoc-missing-ax",
+            ComputerStatusDto {
+                platform: "macos".to_string(),
+                helper_available: true,
+                helper_path: Some(
+                    "/Applications/AgentFlow.app/Contents/Helpers/AgentFlowComputerUse.app"
+                        .to_string(),
+                ),
+                accessibility_granted: false,
+                screen_recording_granted: true,
+                session_locked: false,
+                signing: Some(ComputerHelperSigning::Adhoc),
+                active_sessions: Vec::new(),
+                estop_active: false,
+            },
+            Some((
+                "컴퓨터 제어 상태를 다시 확인하고 있습니다...".to_string(),
+                false,
+            )),
+            true,
+        ),
+        (
+            "adhoc-all-granted",
+            ComputerStatusDto {
+                platform: "macos".to_string(),
+                helper_available: true,
+                helper_path: Some(
+                    "/Applications/AgentFlow.app/Contents/Helpers/AgentFlowComputerUse.app"
+                        .to_string(),
+                ),
+                accessibility_granted: true,
+                screen_recording_granted: true,
+                session_locked: false,
+                signing: Some(ComputerHelperSigning::Adhoc),
+                active_sessions: Vec::new(),
+                estop_active: false,
+            },
+            Some((
+                "컴퓨터 제어 상태를 다시 확인하고 있습니다...".to_string(),
+                false,
+            )),
+            true,
+        ),
+        (
+            "developer-id-missing-ax",
+            ComputerStatusDto {
+                platform: "macos".to_string(),
+                helper_available: true,
+                helper_path: Some(
+                    "/Applications/AgentFlow.app/Contents/Helpers/AgentFlowComputerUse.app"
+                        .to_string(),
+                ),
+                accessibility_granted: false,
+                screen_recording_granted: true,
+                session_locked: false,
+                signing: Some(ComputerHelperSigning::DeveloperId),
+                active_sessions: Vec::new(),
+                estop_active: false,
+            },
+            Some((
+                "컴퓨터 제어 상태를 다시 확인하고 있습니다...".to_string(),
+                false,
+            )),
+            false,
         ),
     ] {
         let probe_slot: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
@@ -3573,6 +3644,10 @@ fn measure_settings_computer_control(
             .iter()
             .find(|(tag, _)| tag == "computer-control-feedback[0]")
             .map(|(_, b)| *b);
+        let notice_bounds = probed
+            .iter()
+            .find(|(tag, _)| tag == "computer-control-signing-notice[0]")
+            .map(|(_, b)| *b);
 
         if let Some(card) = card_bounds {
             let (top_pad, bottom_pad) = match (card_children.first(), card_children.last()) {
@@ -3625,6 +3700,44 @@ fn measure_settings_computer_control(
             failures.push(format!(
                 "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): missing feedback banner probe"
             ));
+        }
+        match (expect_notice, notice_bounds) {
+            (true, Some(notice)) => {
+                let notice_h = px_f(notice.size.height);
+                let chrome_h = 2.0 * crate::theme::space::S2U + 2.0;
+                let lines = (notice_h - chrome_h) / crate::theme::type_scale::LH_XS2;
+                println!(
+                    "[settings_computer_control:{variant}] {win_w}x{win_h} ({theme:?}): signing-notice={:.1}x{:.1} x=[{:.1}..{:.1}] lines={lines:.2}",
+                    px_f(notice.size.width),
+                    notice_h,
+                    px_f(notice.origin.x),
+                    right_of(notice),
+                );
+                if lines < 1.0 - 0.05 || (lines - lines.round()).abs() > 0.05 {
+                    failures.push(format!(
+                        "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): signing notice height {notice_h:.1} is not padding+border+N*line ({lines:.2} lines)"
+                    ));
+                }
+                if let Some(row) = row_bounds.first()
+                    && ((px_f(notice.origin.x) - px_f(row.origin.x)).abs() > EPS
+                        || (right_of(notice) - right_of(*row)).abs() > EPS)
+                {
+                    failures.push(format!(
+                        "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): signing notice x=[{:.1}..{:.1}] not aligned with status rows x=[{:.1}..{:.1}]",
+                        px_f(notice.origin.x),
+                        right_of(notice),
+                        px_f(row.origin.x),
+                        right_of(*row),
+                    ));
+                }
+            }
+            (true, None) => failures.push(format!(
+                "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): missing ad-hoc signing notice"
+            )),
+            (false, Some(_)) => failures.push(format!(
+                "settings_computer_control:{variant} {win_w}x{win_h} ({theme:?}): unexpected ad-hoc signing notice"
+            )),
+            (false, None) => {}
         }
 
         for (tag, b) in probed.iter() {
