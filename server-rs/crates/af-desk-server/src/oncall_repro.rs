@@ -28,7 +28,9 @@ pub const ONCALL_REPRO_SCHEMA_VERSION: &str = "oncall-repro/1";
 pub const MAX_INCIDENT_TEXT_BYTES: usize = 32 * 1024;
 pub const MAX_REPRO_STEPS: usize = 12;
 pub const MAX_REPRO_RUNS_STORED: usize = 100;
-pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
+pub use crate::oncall_repro_switch::{
+    CLASS_B_OFF_ENV, is_class_b_off_value, is_oncall_repro_disabled,
+};
 
 const DEFAULT_BASELINE_REF: &str = "HEAD~1";
 const DEFAULT_TARGET_REF: &str = "main";
@@ -239,15 +241,6 @@ pub struct OncallReproContext<'a> {
     pub csp_host: Option<&'a str>,
     pub skip_csp: bool,
     pub class_b_off: bool,
-}
-
-pub fn is_class_b_off_value(raw: Option<&str>) -> bool {
-    raw.map(|v| v.trim() == "1").unwrap_or(false)
-}
-
-pub fn is_oncall_repro_disabled() -> bool {
-    let val = std::env::var(CLASS_B_OFF_ENV).ok();
-    is_class_b_off_value(val.as_deref())
 }
 
 pub fn is_owner_approval_actor(actor: &str) -> bool {

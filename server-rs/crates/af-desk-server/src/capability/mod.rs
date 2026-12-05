@@ -12,7 +12,6 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Map, Value, json};
 
-use crate::computer_use::ComputerUseManager;
 use crate::qa_browser::QaBrowserManager;
 use crate::routes_wave0::{ErrorBody, ErrorEnvelope, json_response_opts};
 
@@ -240,14 +239,14 @@ pub struct Row {
 
 #[derive(Clone, Copy, Default)]
 pub struct ProbeCtx<'a> {
-    computer_use: Option<&'a ComputerUseManager>,
+    computer_use_helper_installed: bool,
     qa_browser: Option<&'a QaBrowserManager>,
 }
 
 impl<'a> ProbeCtx<'a> {
-    pub fn new(computer_use: Option<&'a ComputerUseManager>) -> Self {
+    pub fn new(computer_use_helper_installed: bool) -> Self {
         Self {
-            computer_use,
+            computer_use_helper_installed,
             qa_browser: None,
         }
     }
@@ -257,8 +256,7 @@ impl<'a> ProbeCtx<'a> {
     }
 
     fn computer_use_helper_installed(&self) -> bool {
-        self.computer_use
-            .is_some_and(|manager| manager.helper_binary().is_some())
+        self.computer_use_helper_installed
     }
 }
 
@@ -298,7 +296,7 @@ fn qa_mobile_tooling(_: &ProbeCtx<'_>) -> State {
 }
 
 fn oncall_repro(_: &ProbeCtx<'_>) -> State {
-    if crate::oncall_repro::is_oncall_repro_disabled() {
+    if crate::oncall_repro_switch::is_oncall_repro_disabled() {
         State::Unavailable(Reason::Disabled)
     } else {
         State::Available
