@@ -80,15 +80,16 @@ scope: agentflow-desk (web, desk-gpui)
 - **눈금 밖의 값.** 지금 코드에 있는 눈금 밖 글자 크기(11.5, 10.5 등)와 홀수 여백은 옮기는 동안만 `type_scale::legacy`, `space::legacy`에 이름을 준다. 값은 그대로 두고 이름만 주는 임시 장치다. 어느 눈금 단계로 당길지는 T2 착수 때 정하고, T2가 끝나면 `legacy` 모듈을 지운다. T3부터 린트가 `legacy::` 참조를 막는다.
 - **규칙의 대상.** `experiments/desk-gpui/crates/desk-gpui/src/**`의 `.rs` 파일 가운데 `theme.rs`, `design_tokens.rs`의 `dim` 모듈, `src/gallery/**`, 시험 코드(`#[cfg(test)]` 범위, 시험 경로)를 뺀 전부다. 색 규칙(`ADR-0008-DESIGN-SYSTEM-SSOT`)이 빼 주는 `ui_components.rs`와 `ui_components/`는 T3부터 대상에 넣는다.
 - **잡는 것.** 렉서 기준이라 문자열과 주석 안은 보지 않는다.
-  - **P1** `px(…)`, `rems(…)`, `text_size(…)`, `line_height(…)`, `opacity(…)`, `size(…)`, `point(…)` 인자 안의 0이 아닌 숫자 리터럴. `px(space::S2U * 2.0)`도 걸린다.
-  - **P2** 같은 파일의 `const`/`static`이 숫자 리터럴로 초기화되고, 그 이름이 P1의 인자 자리에 쓰인 것.
-  - **P3** 원시 색: `rgb(0x…)`, `rgba(0x…)`, `hsla(…)` 리터럴, `Rgba { … }`.
+  - **P1** `px(…)`, `rems(…)`, `Pixels(…)`, `Rems(…)`, `text_size(…)`, `line_height(…)`, `opacity(…)`, `size(…)`, `point(…)` 인자 안의 0이 아닌 숫자 리터럴. 여러 줄에 걸친 인자도 본다. `px(space::S2U * 2.0)`, `text_size(px(h) * 2.0)`도 걸린다. `gpui`가 아닌 경로로 부른 같은 이름의 함수(`RenderImage::size`)는 대상이 아니다.
+  - **P2** 같은 파일의 `const`/`static`이 숫자 리터럴로 초기화되고, 그 이름(경로 없이, 또는 `Self::`로)이 P1의 인자 자리에 쓰인 것. `design_tokens.rs`에서는 `dim` 모듈 밖의 0이 아닌 숫자 리터럴 전부.
+  - **P3** 원시 색: `rgb(…)`, `rgba(…)`, `hsl(…)`, `hsla(…)` 인자 안의 숫자 리터럴(조건식과 여러 줄 인자 포함), `Rgba { … }`, `Hsla { … }` 구조체 리터럴.
   - **P4** 값이 이름에 든 gpui 헬퍼: 여백·크기·위치(`p*`, `m*`, `gap*`, `w`, `h`, `size`, `min_*`, `max_*`, `top`, `left`, `right`, `bottom`, `inset`)의 숫자 접미(`_2`, `_3p5`, `_px` 등), `text_xs`~`text_3xl`, `rounded_xs`~`rounded_3xl`(모서리별 변형 포함), 두께 2 이상의 `border*_<n>`.
 - **닫힌 예외.**
   - **E1** 0: `px(0.0)`, `px(0.)`, 접미 `_0`.
   - **E2** 비율·채움: `_full`, `_auto`, 분수 접미(`w_1_2` 등), `relative(…)`, `flex_1`, `rounded_none`.
   - **E3** `border_1`, `border_{t,b,l,r,x,y}_1`. 1px 선 하나뿐인 닫힌 집합이라 `border::HAIRLINE`과 같은 뜻으로 보고 허용한다(사용자 결정 6).
-  - **E4** 변수에서 온 값(`px(width)`). 리터럴이 아니므로 대상이 아니다. 창 크기, 드래그 위치, 측정값이 여기 든다. 계산 결과가 눈금을 벗어나는지는 갤러리의 `L08 token-value`(`ADR-0026`)가 본다.
+  - **E4** 변수에서 온 값(`px(width)`). 리터럴이 아니므로 대상이 아니다. 창 크기, 드래그 위치, 측정값이 여기 든다. 계산 결과가 눈금을 벗어나는지는 갤러리의 `L08 token-value`(설계 §3.3, G 슬라이스)가 본다.
+  - **E5** 값이 아닌 숫자: 인덱스(`widths[1]`), 배열 길이(`[f32; 4]`), 비교·범위·패턴 피연산자(`if n > 1`, `1 =>`, `0..3`), 이미지 프레임 번호(`image.size(0)`처럼 메서드 `.size`의 유일한 인자), 튜플 필드(`pair.1`).
 
 | 단계 | 검사 범위 | 강제 위치 |
 |---|---|---|

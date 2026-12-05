@@ -1263,7 +1263,7 @@ fn check_css_design_system(path: &str, file_diff: &FileDiff, violations: &mut Ve
     }
 }
 
-pub(crate) fn has_hardcoded_color(code_only: &str, code_no_strings: &str, is_gpui: bool) -> bool {
+fn has_hardcoded_color(code_only: &str, code_no_strings: &str, is_gpui: bool) -> bool {
     if contains_hex_color(code_only) {
         return true;
     }

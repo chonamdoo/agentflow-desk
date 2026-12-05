@@ -2208,11 +2208,109 @@ fn gpui_direct_design_value_allows_tokens_variables_and_closed_exceptions() {
         "fn f(palette: &ThemePalette) -> Hsla { rgb(palette.bg).into() }",
         "pub fn header_bg(self, palette: &ThemePalette) -> Rgba {\n    palette.tint_bg(palette.accent)\n}",
         "#[cfg(test)]\nmod tests {\n    fn probe() -> Pixels { px(13.0) }\n}",
+        "fn palette() -> &'static theme::ThemePalette { &theme::DARK_PALETTE }\nconst LIMIT: usize = 10;\nfn f() -> Div { div().p(px(theme::space::S2U)) }",
+        "fn f<const N: usize>() -> usize { N }\nconst LIMIT: usize = 10;\nfn g() -> Div { div().p(px(theme::space::S2U)) }",
+        "trait Limits { const MAX: usize; }\nconst LIMIT: usize = 10;\nfn g() -> Div { div().p(px(theme::space::S2U)) }",
+        "struct Grid<const COLS: usize = 3> { cells: [f32; COLS] }\nconst LIMIT: usize = 10;\nfn g(cols: f32) -> Div { div().w(px(cols * space::S2U)).h(px(COLS)) }",
+        "const MD: usize = 2;\nfn f() -> Div { div().rounded(px(radius::MD)) }",
+        "const MAX_WIDTH: usize = 80;\nfn f(layout: &Layout) -> Div { div().max_w(px(dim::MAX_WIDTH)).w(px(layout.MAX_WIDTH)) }",
+        "fn f(level: u8) -> Div { div().text_size(match level { 1 => px(type_scale::H1), _ => px(type_scale::BODY) }) }",
+        "fn f(cols: usize) -> Div { div().px(if cols > 1 { px(space::S4U) } else { px(space::S2U) }) }",
+        "fn f(n: usize) -> Div { div().opacity(if n >= 2 && 3 < n { theme::FADED } else { theme::SOLID }) }",
+        "fn f(widths: &[f32]) -> Div { div().w(px(widths[1])) }",
+        "fn f(image: &RenderImage) -> Size<DevicePixels> { image.size(1) }",
+        "fn f(image: &RenderImage) -> Size<DevicePixels> { RenderImage::size(image, 1) }",
+        "pub fn bg() -> gpui::Rgba {\n    palette().bg\n}",
+        "impl From<Token> for Rgba {\n    fn from(t: Token) -> Self { t.rgba }\n}",
+        "fn f() -> Div { div().p(px(0e-5)).m(px(0.0e+2)) }",
     ] {
         let found = direct_design_values(GPUI_PANE, body);
         assert!(
             found.is_empty(),
             "expected no {DIRECT_DESIGN_VALUE} for {body:?}, got {found:?}"
+        );
+    }
+}
+
+#[test]
+fn gpui_direct_design_value_names_each_design_and_color_call() {
+    for (call, body) in [
+        ("px", "fn f() -> Pixels { px(13.0) }"),
+        ("rems", "fn f() -> Rems { rems(0.5) }"),
+        ("Pixels", "fn f() -> Pixels { gpui::Pixels(13.0) }"),
+        ("Rems", "fn f() -> Rems { Rems(0.5) }"),
+        (
+            "text_size",
+            "fn f() -> Div { div().text_size(px(space::S2U) * 2.0) }",
+        ),
+        (
+            "line_height",
+            "fn f(h: f32) -> Div { div().line_height(px(h) * 1.5) }",
+        ),
+        ("opacity", "fn f() -> Div { div().opacity(0.45) }"),
+        ("size", "fn f() -> Size<f32> { size(12.0, 18.0) }"),
+        ("size", "fn f(w: Pixels) -> Div { div().size(w * 2.0) }"),
+        ("point", "fn f() -> Point<f32> { gpui::point(2.0, 3.0) }"),
+        ("rgb", "fn f() -> Rgba { rgb(\n    0x112233,\n) }"),
+        (
+            "rgb",
+            "fn f(on: bool, palette: &ThemePalette) -> Rgba { rgb(if on { 0x112233 } else { palette.fg }) }",
+        ),
+        ("rgba", "fn f() -> Rgba { gpui::rgba(0x11223344) }"),
+        (
+            "hsla",
+            "fn f(hue: f32) -> Hsla { hsla(hue, 0.5, 0.4, 1.0) }",
+        ),
+    ] {
+        let found = direct_design_values(GPUI_PANE, body);
+        let needle = format!("inside `{call}(...)`");
+        assert!(
+            found.iter().any(|v| v.message.contains(&needle)),
+            "expected {needle} for {body:?}, got {found:?}"
+        );
+    }
+
+    for body in [
+        "fn f() -> Rgba {\n    Rgba\n    { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }\n}",
+        "fn f() -> Hsla { Hsla { h: 0.1, s: 0.2, l: 0.3, a: 1.0 } }",
+    ] {
+        let found = direct_design_values(GPUI_PANE, body);
+        assert!(
+            found
+                .iter()
+                .any(|v| v.message.starts_with("P3 raw color struct literal")),
+            "expected P3 struct literal for {body:?}, got {found:?}"
+        );
+    }
+
+    let colors = direct_design_values(GPUI_PANE, "fn f() -> Hsla { hsla(0.5, 0.2, 0.3, 1.0) }");
+    assert_eq!(colors.len(), 1, "one finding per color call: {colors:?}");
+}
+
+#[test]
+fn gpui_direct_design_value_semantic_tokens_reference_scales_only() {
+    let tokens = "experiments/desk-gpui/crates/desk-gpui/src/design_tokens.rs";
+    for body in [
+        "pub mod surface {\n    pub const COMPOSER: Inset = Inset { x: 14.0, top: 12.0, bottom: 12.0 };\n}",
+        "pub mod stack {\n    pub const GAP: f32 = 13.0;\n}",
+    ] {
+        let found = direct_design_values(tokens, body);
+        assert!(
+            found
+                .iter()
+                .any(|v| v.message.starts_with("P2 numeric literal")),
+            "expected P2 for semantic token literal in {body:?}, got {found:?}"
+        );
+    }
+    for body in [
+        "pub mod scale {\n    pub const STEPS: [f32; 4] = [space::S1U, space::S2U, space::S3U, space::S4U];\n}",
+        "pub mod dim { pub fn panel_max() -> Pixels { px(180.0) } }",
+        "pub mod stack {\n    pub const NONE: f32 = 0.0;\n}",
+    ] {
+        let found = direct_design_values(tokens, body);
+        assert!(
+            found.is_empty(),
+            "expected no finding for {body:?}, got {found:?}"
         );
     }
 }
@@ -2311,6 +2409,82 @@ fn gpui_direct_design_value_checks_added_lines_only() {
         "only the added raw value must fail: {found:?}"
     );
     assert_eq!(found[0].line, 5);
+}
+
+fn direct_design_values_for_edit(
+    old_line: &str,
+    new_line: &str,
+    edited_line: usize,
+    new_file: &str,
+) -> Vec<Violation> {
+    let lines: Vec<&str> = new_file.lines().collect();
+    let mut diff = format!(
+        "diff --git a/{GPUI_PANE} b/{GPUI_PANE}\n--- a/{GPUI_PANE}\n+++ b/{GPUI_PANE}\n@@ -1,{n} +1,{n} @@\n",
+        n = lines.len()
+    );
+    for (idx, line) in lines.iter().enumerate() {
+        if idx + 1 == edited_line {
+            assert_eq!(*line, new_line);
+            diff.push_str(&format!("-{old_line}\n+{new_line}\n"));
+        } else {
+            diff.push_str(&format!(" {line}\n"));
+        }
+    }
+    let mut files = BTreeMap::new();
+    files.insert(GPUI_PANE.to_string(), new_file.to_string());
+    lint_diff_text_with_files(&diff, &files, false)
+        .into_iter()
+        .filter(|v| v.rule == DIRECT_DESIGN_VALUE)
+        .collect()
+}
+
+#[test]
+fn gpui_direct_design_value_triggers_on_call_and_definition_lines() {
+    let opening_only = direct_design_values_for_edit(
+        "    div().h(px(",
+        "    div().w(px(",
+        2,
+        "fn f() -> Div {\n    div().w(px(\n        240.0,\n    ))\n}\n",
+    );
+    assert_eq!(opening_only.len(), 1, "{opening_only:?}");
+    assert_eq!(opening_only[0].line, 3);
+    assert!(opening_only[0].message.starts_with("P1"));
+
+    let definition_only = direct_design_values_for_edit(
+        "const PAD: f32 = space::S3U;",
+        "const PAD: f32 = 13.0;",
+        1,
+        "const PAD: f32 = 13.0;\nfn f() -> Div {\n    div().p(px(PAD))\n}\n",
+    );
+    assert_eq!(definition_only.len(), 1, "{definition_only:?}");
+    assert_eq!(definition_only[0].line, 3);
+    assert!(definition_only[0].message.starts_with("P2"));
+
+    let earlier_duplicate = direct_design_values_for_edit(
+        "impl A { const PAD: f32 = space::S3U; }",
+        "impl A { const PAD: f32 = 13.0; }",
+        1,
+        "impl A { const PAD: f32 = 13.0; }\nimpl B {\n    const PAD: f32 = 14.0;\n    fn f() -> Div { div().p(px(Self::PAD)) }\n}\n",
+    );
+    assert_eq!(earlier_duplicate.len(), 1, "{earlier_duplicate:?}");
+    assert_eq!(earlier_duplicate[0].line, 4);
+
+    let opening_color = direct_design_values_for_edit(
+        "    rgba(",
+        "    rgb(",
+        2,
+        "fn f() -> Rgba {\n    rgb(\n        0x112233,\n    )\n}\n",
+    );
+    assert_eq!(opening_color.len(), 1, "{opening_color:?}");
+    assert!(opening_color[0].message.starts_with("P3"));
+
+    let untouched = direct_design_values_for_edit(
+        "fn f() -> Div {",
+        "fn g() -> Div {",
+        1,
+        "fn g() -> Div {\n    div().w(px(\n        240.0,\n    ))\n}\n",
+    );
+    assert!(untouched.is_empty(), "{untouched:?}");
 }
 
 #[test]

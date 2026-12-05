@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Violation;
 use crate::lexer::{ByteRange, LexedFile};
-use crate::rules::{has_hardcoded_color, is_test_path};
+use crate::rules::is_test_path;
 use crate::text::is_word_start;
 
 pub const RULE_ID: &str = "gpui-direct-design-value";
@@ -13,17 +13,24 @@ const EXEMPT_DIRS: [&str; 2] = ["ui_components/", "gallery/"];
 const DESIGN_TOKENS_FILE: &str = "design_tokens.rs";
 const DIM_MODULE: &str = "dim";
 
-const DESIGN_ARG_CALLS: [&str; 7] = [
+const DESIGN_ARG_CALLS: [&str; 9] = [
     "px",
     "rems",
+    "Pixels",
+    "Rems",
     "text_size",
     "line_height",
     "opacity",
     "size",
     "point",
 ];
+const COLOR_CALLS: [&str; 4] = ["rgb", "rgba", "hsl", "hsla"];
+const COLOR_STRUCTS: [&str; 2] = ["Rgba", "Hsla"];
 const RATIO_CALL: &str = "relative";
-const RGBA_RETURN_TYPE: &str = "-> Rgba";
+const FRAME_INDEX_METHOD: &str = "size";
+const GPUI_PATH_SEGMENT: &str = "gpui";
+const SELF_PATH_SEGMENT: &str = "Self";
+const TYPE_POSITION_KEYWORDS: [&str; 5] = ["impl", "for", "struct", "enum", "trait"];
 
 const BOX_PREFIXES: [&str; 29] = [
     "p", "pt", "pb", "px", "py", "pl", "pr", "m", "mt", "mb", "mx", "my", "ml", "mr", "inset",
@@ -60,14 +67,39 @@ const NUMERIC_SUFFIXES: [&str; 12] = [
 
 struct Finding {
     line: usize,
-    trigger_lines: [usize; 2],
+    trigger_lines: Vec<usize>,
     message: String,
 }
 
+#[derive(Clone, Copy)]
 enum Frame {
-    Design(&'static str),
+    Design {
+        call: &'static str,
+        method: bool,
+        open: usize,
+    },
+    Color {
+        call: &'static str,
+        open: usize,
+    },
     Ratio,
+    Index,
+    Array,
     Other,
+}
+
+enum Context {
+    Design {
+        call: &'static str,
+        method: bool,
+        open: usize,
+    },
+    Color {
+        call: &'static str,
+        open: usize,
+    },
+    Allowed,
+    Free,
 }
 
 pub fn is_direct_design_value_target(path: &str) -> bool {
@@ -89,15 +121,19 @@ pub fn check_gpui_direct_design_values(
     if lines.is_empty() || !is_direct_design_value_target(path) {
         return;
     }
+    let is_design_tokens = path.strip_prefix(GPUI_SRC_PREFIX) == Some(DESIGN_TOKENS_FILE);
     let mut exempt = lexed.test_ranges.clone();
-    if path.strip_prefix(GPUI_SRC_PREFIX) == Some(DESIGN_TOKENS_FILE) {
+    if is_design_tokens {
         exempt.extend(module_body_range(&lexed.code_no_strings, DIM_MODULE));
     }
-    let scan = Scan { lexed, exempt };
+    let scan = Scan {
+        lexed,
+        exempt,
+        is_design_tokens,
+    };
 
     let mut findings = Vec::new();
-    scan.collect_design_arg_values(&mut findings);
-    scan.collect_raw_colors(lines, &mut findings);
+    scan.collect_values(&mut findings);
     scan.collect_value_helpers(&mut findings);
 
     for finding in findings {
@@ -115,6 +151,7 @@ pub fn check_gpui_direct_design_values(
 struct Scan<'a> {
     lexed: &'a LexedFile,
     exempt: Vec<ByteRange>,
+    is_design_tokens: bool,
 }
 
 impl Scan<'_> {
@@ -126,58 +163,32 @@ impl Scan<'_> {
         self.lexed.line_of_offset(offset)
     }
 
-    fn collect_design_arg_values(&self, findings: &mut Vec<Finding>) {
+    fn collect_values(&self, findings: &mut Vec<Finding>) {
         let code = self.lexed.code_no_strings.as_str();
         let bytes = code.as_bytes();
-        let literal_consts = self.literal_initialized_consts(code);
-        let mut stack: Vec<(Frame, usize)> = Vec::new();
+        let consts = self.literal_initialized_consts(code);
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut reported_colors = BTreeSet::new();
         let mut i = 0usize;
         while i < bytes.len() {
             let b = bytes[i];
-            if b == b'(' {
-                stack.push((classify_call(code, i), i));
-                i += 1;
-                continue;
-            }
-            if b == b')' {
-                stack.pop();
-                i += 1;
-                continue;
+            match b {
+                b'(' => stack.push(classify_call(code, i)),
+                b'[' => stack.push(classify_bracket(bytes, i)),
+                b')' | b']' => {
+                    stack.pop();
+                }
+                _ => {}
             }
             if b.is_ascii_digit() && is_word_start(bytes, i) {
                 let end = numeric_literal_end(bytes, i);
-                if !is_tuple_field(bytes, i)
-                    && !is_zero_literal(&code[i..end])
-                    && !self.is_exempt(i)
-                    && let Some((call, open)) = enclosing_design_call(&stack)
-                {
-                    findings.push(Finding {
-                        line: self.line(i),
-                        trigger_lines: [self.line(i), self.line(open)],
-                        message: format!(
-                            "P1 numeric literal `{}` inside `{call}(...)`; use a theme.rs scale or design_tokens.rs token",
-                            &code[i..end]
-                        ),
-                    });
-                }
+                self.check_literal(code, i, end, &stack, &mut reported_colors, findings);
                 i = end;
                 continue;
             }
             if is_ident_start(b) && is_word_start(bytes, i) {
                 let end = ident_end(bytes, i);
-                let name = &code[i..end];
-                if let Some(&def_offset) = literal_consts.get(name)
-                    && !self.is_exempt(i)
-                    && let Some((call, _)) = enclosing_design_call(&stack)
-                {
-                    findings.push(Finding {
-                        line: self.line(i),
-                        trigger_lines: [self.line(i), self.line(def_offset)],
-                        message: format!(
-                            "P2 local constant `{name}` holds a numeric literal and is used inside `{call}(...)`; move the value to theme.rs or design_tokens.rs"
-                        ),
-                    });
-                }
+                self.check_identifier(code, i, end, &stack, &consts, findings);
                 i = end;
                 continue;
             }
@@ -185,9 +196,120 @@ impl Scan<'_> {
         }
     }
 
-    fn literal_initialized_consts<'c>(&self, code: &'c str) -> BTreeMap<&'c str, usize> {
+    fn check_literal(
+        &self,
+        code: &str,
+        start: usize,
+        end: usize,
+        stack: &[Frame],
+        reported_colors: &mut BTreeSet<usize>,
+        findings: &mut Vec<Finding>,
+    ) {
         let bytes = code.as_bytes();
-        let mut consts = BTreeMap::new();
+        if self.is_exempt(start)
+            || is_tuple_field(bytes, start)
+            || is_non_value_operand(bytes, start, end)
+            || is_array_length(bytes, start, stack)
+        {
+            return;
+        }
+        let literal = &code[start..end];
+        let line = self.line(start);
+        match context(stack) {
+            Context::Design { call, method, open } => {
+                let is_frame_index = method
+                    && call == FRAME_INDEX_METHOD
+                    && is_sole_argument(bytes, open, start, end);
+                if is_zero_literal(literal) || is_frame_index {
+                    return;
+                }
+                findings.push(Finding {
+                    line,
+                    trigger_lines: vec![line, self.line(open)],
+                    message: format!(
+                        "P1 numeric literal `{literal}` inside `{call}(...)`; use a theme.rs scale or design_tokens.rs token"
+                    ),
+                });
+            }
+            Context::Color { call, open } => {
+                if !reported_colors.insert(open) {
+                    return;
+                }
+                findings.push(Finding {
+                    line,
+                    trigger_lines: vec![line, self.line(open)],
+                    message: format!(
+                        "P3 raw color literal `{literal}` inside `{call}(...)`; use a ThemePalette color from theme.rs"
+                    ),
+                });
+            }
+            Context::Allowed => {}
+            Context::Free => {
+                if self.is_design_tokens && !is_zero_literal(literal) {
+                    findings.push(Finding {
+                        line,
+                        trigger_lines: vec![line],
+                        message: format!(
+                            "P2 numeric literal `{literal}` in design_tokens.rs outside `mod dim`; reference a theme.rs scale"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    fn check_identifier(
+        &self,
+        code: &str,
+        start: usize,
+        end: usize,
+        stack: &[Frame],
+        consts: &BTreeMap<&str, Vec<usize>>,
+        findings: &mut Vec<Finding>,
+    ) {
+        if self.is_exempt(start) {
+            return;
+        }
+        let bytes = code.as_bytes();
+        let name = &code[start..end];
+        if COLOR_STRUCTS.contains(&name)
+            && bytes.get(skip_whitespace(bytes, end)) == Some(&b'{')
+            && !is_type_position(code, start)
+        {
+            let line = self.line(start);
+            findings.push(Finding {
+                line,
+                trigger_lines: vec![line],
+                message: format!(
+                    "P3 raw color struct literal `{name} {{ .. }}`; use a ThemePalette color from theme.rs"
+                ),
+            });
+            return;
+        }
+        let Some(defs) = consts.get(name) else {
+            return;
+        };
+        if !is_local_reference(code, start) {
+            return;
+        }
+        let Context::Design { call, open, .. } = context(stack) else {
+            return;
+        };
+        let line = self.line(start);
+        let mut trigger_lines = vec![line, self.line(open)];
+        trigger_lines.extend(defs.iter().map(|&def| self.line(def)));
+        findings.push(Finding {
+            line,
+            trigger_lines,
+            message: format!(
+                "P2 local constant `{name}` holds a numeric literal and is used inside `{call}(...)`; move the value to theme.rs or design_tokens.rs"
+            ),
+        });
+    }
+
+    fn literal_initialized_consts<'c>(&self, code: &'c str) -> BTreeMap<&'c str, Vec<usize>> {
+        let bytes = code.as_bytes();
+        let mut consts: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         let mut i = 0usize;
         while i < bytes.len() {
             if !(is_ident_start(bytes[i]) && is_word_start(bytes, i)) {
@@ -197,38 +319,16 @@ impl Scan<'_> {
             let end = ident_end(bytes, i);
             let keyword = &code[i..end];
             if (keyword == "const" || keyword == "static")
+                && is_item_keyword(bytes, i)
                 && !self.is_exempt(i)
                 && let Some((name, init)) = const_name_and_initializer(code, end)
                 && contains_nonzero_literal(init)
             {
-                consts.insert(name, i);
+                consts.entry(name).or_default().push(i);
             }
             i = end;
         }
         consts
-    }
-
-    fn collect_raw_colors(&self, lines: &BTreeSet<usize>, findings: &mut Vec<Finding>) {
-        for &line_no in lines {
-            let Some(offset) = self.lexed.line_start_offset(line_no) else {
-                continue;
-            };
-            if self.is_exempt(offset) {
-                continue;
-            }
-            let Some(view) = self.lexed.line_view(line_no) else {
-                continue;
-            };
-            let code = view.code_no_strings.replace(RGBA_RETURN_TYPE, "");
-            if has_hardcoded_color(&code, &code, true) {
-                findings.push(Finding {
-                    line: line_no,
-                    trigger_lines: [line_no, line_no],
-                    message: "P3 raw color literal; use a ThemePalette color from theme.rs"
-                        .to_string(),
-                });
-            }
-        }
     }
 
     fn collect_value_helpers(&self, findings: &mut Vec<Finding>) {
@@ -245,9 +345,10 @@ impl Scan<'_> {
             let is_method_call =
                 i > 0 && bytes[i - 1] == b'.' && code[end..].trim_start().starts_with('(');
             if is_method_call && is_value_helper(name) && !self.is_exempt(i) {
+                let line = self.line(i);
                 findings.push(Finding {
-                    line: self.line(i),
-                    trigger_lines: [self.line(i), self.line(i)],
+                    line,
+                    trigger_lines: vec![line],
                     message: format!(
                         "P4 gpui helper `.{name}()` carries its value in the name; use a theme.rs scale or design_tokens.rs token"
                     ),
@@ -258,46 +359,138 @@ impl Scan<'_> {
     }
 }
 
+fn context(stack: &[Frame]) -> Context {
+    for frame in stack.iter().rev() {
+        match *frame {
+            Frame::Design { call, method, open } => return Context::Design { call, method, open },
+            Frame::Color { call, open } => return Context::Color { call, open },
+            Frame::Ratio | Frame::Index => return Context::Allowed,
+            Frame::Array | Frame::Other => {}
+        }
+    }
+    Context::Free
+}
+
 fn classify_call(code: &str, open: usize) -> Frame {
     let bytes = code.as_bytes();
-    let before = code[..open].trim_end();
-    let end = before.len();
+    let end = code[..open].trim_end().len();
     if end == 0 || !is_ident_byte(bytes[end - 1]) {
         return Frame::Other;
     }
-    let mut start = end;
-    while start > 0 && is_ident_byte(bytes[start - 1]) {
-        start -= 1;
-    }
-    if !is_word_start(bytes, start) {
+    let start = ident_start_before(bytes, end);
+    if !is_word_start(bytes, start) || is_preceded_by_keyword(code, start, "fn") {
         return Frame::Other;
     }
     let name = &code[start..end];
-    let preceded_by_fn = code[..start]
-        .trim_end()
-        .strip_suffix("fn")
-        .is_some_and(|rest| rest.bytes().last().is_none_or(|b| !is_ident_byte(b)));
-    if preceded_by_fn {
+    let segments = path_segments_before(code, start);
+    if !segments.is_empty() && !segments.contains(&GPUI_PATH_SEGMENT) {
         return Frame::Other;
     }
+    let method = start > 0 && bytes[start - 1] == b'.';
     if name == RATIO_CALL {
         return Frame::Ratio;
     }
-    match DESIGN_ARG_CALLS.iter().find(|call| **call == name) {
-        Some(call) => Frame::Design(call),
-        None => Frame::Other,
+    if let Some(call) = DESIGN_ARG_CALLS.iter().find(|call| **call == name) {
+        return Frame::Design { call, method, open };
+    }
+    if !method && let Some(call) = COLOR_CALLS.iter().find(|call| **call == name) {
+        return Frame::Color { call, open };
+    }
+    Frame::Other
+}
+
+fn classify_bracket(bytes: &[u8], open: usize) -> Frame {
+    match prev_non_whitespace(bytes, open) {
+        Some(p) if is_ident_byte(bytes[p]) || matches!(bytes[p], b')' | b']') => Frame::Index,
+        _ => Frame::Array,
     }
 }
 
-fn enclosing_design_call(stack: &[(Frame, usize)]) -> Option<(&'static str, usize)> {
-    for (frame, open) in stack.iter().rev() {
-        match frame {
-            Frame::Ratio => return None,
-            Frame::Design(call) => return Some((*call, *open)),
-            Frame::Other => {}
-        }
+fn is_array_length(bytes: &[u8], start: usize, stack: &[Frame]) -> bool {
+    matches!(stack.last(), Some(Frame::Array))
+        && prev_non_whitespace(bytes, start).is_some_and(|p| bytes[p] == b';')
+}
+
+fn is_non_value_operand(bytes: &[u8], start: usize, end: usize) -> bool {
+    let next = &bytes[skip_whitespace(bytes, end).min(bytes.len())..];
+    if [&b"=>"[..], b"..", b"==", b"!=", b"<", b">"]
+        .iter()
+        .any(|op| next.starts_with(op))
+    {
+        return true;
     }
-    None
+    let Some(p) = prev_non_whitespace(bytes, start) else {
+        return false;
+    };
+    let before = if p > 0 { Some(bytes[p - 1]) } else { None };
+    match bytes[p] {
+        b'<' => true,
+        b'>' => !matches!(before, Some(b'=' | b'-')),
+        b'=' => matches!(before, Some(b'=' | b'!' | b'<' | b'>' | b'.')),
+        b'.' => before == Some(b'.'),
+        _ => false,
+    }
+}
+
+fn is_sole_argument(bytes: &[u8], open: usize, start: usize, end: usize) -> bool {
+    prev_non_whitespace(bytes, start) == Some(open)
+        && bytes.get(skip_whitespace(bytes, end)) == Some(&b')')
+}
+
+fn is_local_reference(code: &str, start: usize) -> bool {
+    let before = &code[..start];
+    if before.ends_with("::") {
+        return path_segments_before(code, start).last() == Some(&SELF_PATH_SEGMENT);
+    }
+    if before.ends_with('.') {
+        return before.ends_with("..");
+    }
+    true
+}
+
+fn is_type_position(code: &str, start: usize) -> bool {
+    let bytes = code.as_bytes();
+    let mut head_end = start;
+    while code[..head_end].ends_with("::") {
+        head_end = ident_start_before(bytes, head_end - 2);
+    }
+    let head = code[..head_end].trim_end();
+    if head.ends_with("->") {
+        return true;
+    }
+    TYPE_POSITION_KEYWORDS
+        .iter()
+        .any(|kw| is_preceded_by_keyword(code, head.len(), kw))
+}
+
+fn path_segments_before(code: &str, start: usize) -> Vec<&str> {
+    let bytes = code.as_bytes();
+    let mut segments = Vec::new();
+    let mut end = start;
+    while code[..end].ends_with("::") {
+        let seg_end = end - 2;
+        let seg_start = ident_start_before(bytes, seg_end);
+        if seg_start == seg_end {
+            break;
+        }
+        segments.push(&code[seg_start..seg_end]);
+        end = seg_start;
+    }
+    segments
+}
+
+fn is_preceded_by_keyword(code: &str, start: usize, keyword: &str) -> bool {
+    code[..start]
+        .trim_end()
+        .strip_suffix(keyword)
+        .is_some_and(|rest| rest.bytes().last().is_none_or(|b| !is_ident_byte(b)))
+}
+
+fn is_item_keyword(bytes: &[u8], start: usize) -> bool {
+    let is_lifetime = start > 0 && bytes[start - 1] == b'\'';
+    let in_generic_params =
+        prev_non_whitespace(bytes, start).is_some_and(|p| matches!(bytes[p], b'<' | b','));
+    !is_lifetime && !in_generic_params
 }
 
 fn const_name_and_initializer(code: &str, after_keyword: usize) -> Option<(&str, &str)> {
@@ -320,21 +513,22 @@ fn const_name_and_initializer(code: &str, after_keyword: usize) -> Option<(&str,
         name = &code[pos..name_end];
     }
     let colon = skip_whitespace(bytes, name_end);
-    if bytes.get(colon) != Some(&b':') {
+    if bytes.get(colon) != Some(&b':') || bytes.get(colon + 1) == Some(&b':') {
         return None;
     }
-    let eq = find_at_depth_zero(bytes, colon + 1, b'=')?;
-    let semi = find_at_depth_zero(bytes, eq + 1, b';')?;
+    let eq = find_at_depth_zero(bytes, colon + 1, b'=', b";{}")?;
+    let semi = find_at_depth_zero(bytes, eq + 1, b';', b"}")?;
     Some((name, &code[eq + 1..semi]))
 }
 
-fn find_at_depth_zero(bytes: &[u8], from: usize, target: u8) -> Option<usize> {
+fn find_at_depth_zero(bytes: &[u8], from: usize, target: u8, stops: &[u8]) -> Option<usize> {
     let mut depth = 0usize;
-    let mut i = from;
-    while i < bytes.len() {
-        let b = bytes[i];
+    for (offset, &b) in bytes.iter().enumerate().skip(from) {
         if depth == 0 && b == target {
-            return Some(i);
+            return Some(offset);
+        }
+        if depth == 0 && stops.contains(&b) {
+            return None;
         }
         match b {
             b'(' | b'[' | b'{' => depth += 1,
@@ -346,7 +540,6 @@ fn find_at_depth_zero(bytes: &[u8], from: usize, target: u8) -> Option<usize> {
             }
             _ => {}
         }
-        i += 1;
     }
     None
 }
@@ -460,6 +653,8 @@ fn is_border_width_value(suffix: &str) -> bool {
 }
 
 fn numeric_literal_end(bytes: &[u8], start: usize) -> usize {
+    let is_radix =
+        bytes[start] == b'0' && matches!(bytes.get(start + 1), Some(b'x' | b'X' | b'o' | b'b'));
     let mut i = start;
     while i < bytes.len() {
         let b = bytes[i];
@@ -475,6 +670,16 @@ fn numeric_literal_end(bytes: &[u8], start: usize) -> usize {
                 i += 1;
                 continue;
             }
+        }
+        let is_exponent_sign = matches!(b, b'+' | b'-')
+            && !is_radix
+            && i >= start + 2
+            && matches!(bytes[i - 1], b'e' | b'E')
+            && bytes[i - 2].is_ascii_digit()
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
+        if is_exponent_sign {
+            i += 1;
+            continue;
         }
         break;
     }
@@ -508,11 +713,25 @@ fn is_zero_literal(literal: &str) -> bool {
     mantissa.bytes().all(|b| b == b'0' || b == b'.')
 }
 
+fn prev_non_whitespace(bytes: &[u8], before: usize) -> Option<usize> {
+    bytes[..before]
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+}
+
 fn skip_whitespace(bytes: &[u8], mut pos: usize) -> usize {
     while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
         pos += 1;
     }
     pos
+}
+
+fn ident_start_before(bytes: &[u8], end: usize) -> usize {
+    let mut start = end;
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    start
 }
 
 fn ident_end(bytes: &[u8], start: usize) -> usize {
