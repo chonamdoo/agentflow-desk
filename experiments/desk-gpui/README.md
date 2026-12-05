@@ -31,7 +31,7 @@ CODESIGN_IDENTITY=- sh experiments/desk-gpui/scripts/bundle-macos-app.sh
 open "experiments/desk-gpui/dist/AgentFlow.app"
 ```
 
-Signing comes from `scripts/codesign-identity.sh`. An explicit `CODESIGN_IDENTITY` wins (`-` means ad-hoc). Without it the script counts `Developer ID Application` identities in the keychain (`security find-identity -v -p codesigning`): exactly one signs with hardened runtime, none falls back to ad-hoc, and several fall back to ad-hoc and print the hashes to choose from. Agents always pass `CODESIGN_IDENTITY=-`; Developer ID signing is for human releases only (`design/SPEC/M5.md` §3). The selection logic is tested by `sh experiments/desk-gpui/scripts/test-codesign-identity.sh`.
+Signing comes from `scripts/codesign-identity.sh`. An explicit `CODESIGN_IDENTITY` wins (`-` means ad-hoc). Without it the script counts `Developer ID Application` identities in the keychain (`security find-identity -v -p codesigning`): exactly one signs with hardened runtime, none falls back to ad-hoc, and several fall back to ad-hoc and print the hashes to choose from. Agents always pass `CODESIGN_IDENTITY=-`; Developer ID signing is for human releases only (`design/SPEC/M5.md` §3). The selection logic is tested by `bash experiments/desk-gpui/scripts/test-codesign-identity.sh`.
 
 ### Explicit Flags
 

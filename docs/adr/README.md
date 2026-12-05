@@ -34,3 +34,4 @@
 
 - 0026: 예약. GPUI 화면 갤러리와 레이아웃 게이트(`design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md`)가 쓴다. 아직 파일 없음.
 - 0027: 진행 중. Desk 서버 기능 표지(capability) 슬라이스가 쓴다. 아직 main에 없음.
+- 0028: 진행 중. `0028-agy-first-class-provider-and-terms-boundary.md`(PR #228). 아직 main에 없음.

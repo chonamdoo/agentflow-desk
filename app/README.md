@@ -195,7 +195,7 @@ It's experimental. Start with the software factory on a test repository with aut
 | [GitHub](docs/archive-upstream/github.md) | Issues, pull requests, checks, reviews and evidence |
 | [Automations](docs/archive-upstream/automations.md) | Background jobs, schedules and writing your own |
 | [The software factory and the dark factory](docs/archive-upstream/software-factory.md) | Modes, pipelines, trusted authors, the scout, the vision, limits and the stop button |
-| [How the factory loop works](docs/archive-upstream/factory-loop.md) | What the factory does step by step |
+| [How the factory loop works](docs/factory-loop.md) | What the factory does step by step |
 | [Agent configuration](docs/archive-upstream/agent-config.md) | Memory, skills, subagents, MCP servers and hooks |
 | [Voice and images](docs/archive-upstream/voice-and-images.md) | Dictation, read-aloud and image generation |
 | [Usage and costs](docs/archive-upstream/usage-and-costs.md) | Reports, budgets and rate limits |

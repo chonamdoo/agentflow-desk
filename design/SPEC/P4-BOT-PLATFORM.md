@@ -181,6 +181,6 @@
 
 ### 5.3 통합·배선 게이트 (`F-10`, `M-11`)
 
-1. **Union 통합 게이트 (`F-10`):** GitHub CI는 켜져 있다(2026-12-05 기준 `.github/workflows`의 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 계속 금지한다. 각 Wave 통합 후보 SHA에서 로컬 `pnpm --dir app build`, `pnpm --dir app typecheck`, `pnpm --dir app test`, `drizzle-kit check`, 5종 정적 린트(`scripts/lint-af-boundaries.mjs`, `scripts/lint-single-core.mjs`, `scripts/lint-bot-walls.mjs`, `scripts/lint-electron-boundaries.mjs`, `scripts/lint-renderer-memory.mjs`), `AFDESK_B_OFF=1` Class A 행렬을 전부 통과시켜야 다음 Wave로 넘어간다.
+1. **Union 통합 게이트 (`F-10`):** GitHub CI는 켜져 있다(2026-12-05 기준 `.github/workflows`의 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 계속 금지한다. 각 Wave 통합 후보 SHA에서 로컬 `cargo test --manifest-path server-rs/Cargo.toml -p af-desk-db`, `pnpm --dir app typecheck`, `pnpm --dir app test`(P5 §스키마·테스트와 같다. `drizzle-kit check`는 `1c2b7368e`에서 없어졌다), 5종 정적 린트(`scripts/lint-af-boundaries.mjs`, `scripts/lint-single-core.mjs`, `scripts/lint-bot-walls.mjs`, `scripts/lint-electron-boundaries.mjs`, `scripts/lint-renderer-memory.mjs`), `AFDESK_B_OFF=1` Class A 행렬을 전부 통과시켜야 다음 Wave로 넘어간다.
 2. **전역 `watch` 커서·백오프 계약 (`M-11`):** Core `watch.rs`의 `--since-seq <u64>` / `--cursor <v1:...>` 영속 위치 기반 단조 커서 인계(`--cursor` 우선, 잘못된 커서 exit 2)와 Desk `projector.ts`의 상호 배타적 회전 규칙(진전·3,600초 만료 시 즉시 재시작; 무진전·3,600초 미만 종료 코드 1이면 첫 회부터 `1,000 ms`→`60,000 ms` 지수 백오프)을 `CONTRACTS.md` §10 기준으로 함께 검증한다.
 3. **유료 LLM 호출 0회 & Disable-to-Fail:** 모든 자동화 시험은 `FakeHarness`와 로컬 fixture만 사용하며, 보안·완료 가드를 끄면 반드시 실패하는 guard-off 회귀 시험을 포함한다.
