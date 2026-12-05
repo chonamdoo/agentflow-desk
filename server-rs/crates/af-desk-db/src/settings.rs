@@ -11,6 +11,152 @@ pub const SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY: &str = "draft_only";
 pub const RESPONSE_STYLE_PRESETS: &[&str] = &["default", "concise", "friendly", "custom", "none"];
 pub const RESPONSE_STYLE_DEFAULT_PRESET: &str = "default";
 pub const RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS: usize = 4000;
+pub const AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS: u64 = 10_000;
+pub const AF_ATTACH_DEFAULT_MAX_FAST_EXITS: u64 = 3;
+pub const AF_ATTACH_DEFAULT_BACKOFF_MS: u64 = 300_000;
+pub const AF_ATTACH_DEFAULT_MAX_STALLED_TURNS: u64 = 5;
+pub const AF_ATTACH_MAX_STALLED_TURNS_LIMIT: u64 = 100;
+pub const AF_ATTACH_SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AfAttachSettingsData {
+    pub fast_exit_threshold_ms: u64,
+    pub max_fast_exits: u64,
+    pub backoff_ms: u64,
+    pub max_stalled_turns: u64,
+}
+
+impl Default for AfAttachSettingsData {
+    fn default() -> Self {
+        Self {
+            fast_exit_threshold_ms: AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
+            max_fast_exits: AF_ATTACH_DEFAULT_MAX_FAST_EXITS,
+            backoff_ms: AF_ATTACH_DEFAULT_BACKOFF_MS,
+            max_stalled_turns: AF_ATTACH_DEFAULT_MAX_STALLED_TURNS,
+        }
+    }
+}
+
+pub fn read_af_attach_settings(settings: &Value) -> AfAttachSettingsData {
+    let section = settings
+        .get("af")
+        .and_then(Value::as_object)
+        .and_then(|af| af.get("attach"))
+        .and_then(Value::as_object);
+    let fast_exit_threshold_ms = section
+        .and_then(|obj| obj.get("fastExitThresholdMs"))
+        .and_then(Value::as_u64)
+        .filter(|value| *value <= AF_ATTACH_SAFE_INTEGER_MAX)
+        .unwrap_or(AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS);
+    let max_fast_exits = section
+        .and_then(|obj| obj.get("maxFastExits"))
+        .and_then(Value::as_u64)
+        .filter(|value| *value <= AF_ATTACH_SAFE_INTEGER_MAX)
+        .unwrap_or(AF_ATTACH_DEFAULT_MAX_FAST_EXITS);
+    let backoff_ms = section
+        .and_then(|obj| obj.get("backoffMs"))
+        .and_then(Value::as_u64)
+        .filter(|value| *value <= AF_ATTACH_SAFE_INTEGER_MAX)
+        .unwrap_or(AF_ATTACH_DEFAULT_BACKOFF_MS);
+    let max_stalled_turns = section
+        .and_then(|obj| obj.get("maxStalledTurns"))
+        .and_then(Value::as_u64)
+        .filter(|value| *value <= AF_ATTACH_MAX_STALLED_TURNS_LIMIT)
+        .unwrap_or(AF_ATTACH_DEFAULT_MAX_STALLED_TURNS);
+    AfAttachSettingsData {
+        fast_exit_threshold_ms,
+        max_fast_exits,
+        backoff_ms,
+        max_stalled_turns,
+    }
+}
+
+fn normalize_af_attach_in_place(settings: &mut Value) {
+    let normalized = read_af_attach_settings(settings);
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    if !root.get("af").is_some_and(Value::is_object) {
+        root.insert("af".to_string(), json!({}));
+    }
+    let Some(af_obj) = root.get_mut("af").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if !af_obj.get("attach").is_some_and(Value::is_object) {
+        af_obj.insert("attach".to_string(), json!({}));
+    }
+    let Some(attach_obj) = af_obj.get_mut("attach").and_then(Value::as_object_mut) else {
+        return;
+    };
+    attach_obj.insert(
+        "fastExitThresholdMs".to_string(),
+        json!(normalized.fast_exit_threshold_ms),
+    );
+    attach_obj.insert("maxFastExits".to_string(), json!(normalized.max_fast_exits));
+    attach_obj.insert("backoffMs".to_string(), json!(normalized.backoff_ms));
+    attach_obj.insert(
+        "maxStalledTurns".to_string(),
+        json!(normalized.max_stalled_turns),
+    );
+}
+
+fn validate_af_attach_int_field(
+    obj: &Map<String, Value>,
+    key: &str,
+    max_inclusive: Option<u64>,
+) -> Result<(), DbError> {
+    let Some(value) = obj.get(key) else {
+        return Ok(());
+    };
+    let Some(parsed) = value.as_u64() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: match max_inclusive {
+                Some(max) => format!("af.attach.{key} must be an integer between 0 and {max}"),
+                None => format!("af.attach.{key} must be a non-negative integer"),
+            },
+        });
+    };
+    let max = max_inclusive.unwrap_or(AF_ATTACH_SAFE_INTEGER_MAX);
+    if parsed > max {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: format!("af.attach.{key} must be an integer between 0 and {max}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_af_attach_patch(patch: &Value) -> Result<(), DbError> {
+    let Some(af) = patch.get("af") else {
+        return Ok(());
+    };
+    let Some(af_obj) = af.as_object() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "af must be an object".to_string(),
+        });
+    };
+    let Some(attach) = af_obj.get("attach") else {
+        return Ok(());
+    };
+    let Some(attach_obj) = attach.as_object() else {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "af.attach must be an object".to_string(),
+        });
+    };
+    validate_af_attach_int_field(attach_obj, "fastExitThresholdMs", None)?;
+    validate_af_attach_int_field(attach_obj, "maxFastExits", None)?;
+    validate_af_attach_int_field(attach_obj, "backoffMs", None)?;
+    validate_af_attach_int_field(
+        attach_obj,
+        "maxStalledTurns",
+        Some(AF_ATTACH_MAX_STALLED_TURNS_LIMIT),
+    )?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -267,6 +413,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     }
     validate_self_improvement_patch(patch)?;
     validate_response_style_patch(patch)?;
+    validate_af_attach_patch(patch)?;
     let Some(providers) = patch.get("providers") else {
         return Ok(());
     };
@@ -627,6 +774,14 @@ pub fn default_settings_json() -> Value {
             "budgets": [],
             "prices": []
         },
+        "af": {
+            "attach": {
+                "fastExitThresholdMs": AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
+                "maxFastExits": AF_ATTACH_DEFAULT_MAX_FAST_EXITS,
+                "backoffMs": AF_ATTACH_DEFAULT_BACKOFF_MS,
+                "maxStalledTurns": AF_ATTACH_DEFAULT_MAX_STALLED_TURNS
+            }
+        },
         "projects": {}
     })
 }
@@ -725,6 +880,7 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
     }
     deep_merge_in_place(&mut base, parsed);
     normalize_response_style_in_place(&mut base);
+    normalize_af_attach_in_place(&mut base);
     sync_setup_completion_fields(&mut base, None, false);
     Ok(base)
 }
@@ -1612,6 +1768,352 @@ mod tests {
         assert_eq!(
             repaired["responseStyle"],
             json!({ "preset": "concise", "customText": "" })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_patch_validates_af_attach() {
+        let dir = temp_dir("af-attach-validate");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        for bad_af in [json!(null), json!("bad"), json!(42), json!([])] {
+            let err = db
+                .patch_settings_json(&dir, &json!({ "af": bad_af }))
+                .expect_err("non-object af must fail");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                }
+            ));
+        }
+
+        for bad_attach in [json!(null), json!("bad"), json!(42), json!([])] {
+            let err = db
+                .patch_settings_json(&dir, &json!({ "af": { "attach": bad_attach } }))
+                .expect_err("non-object af.attach must fail");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                }
+            ));
+        }
+
+        for bad_stalled in [
+            json!(-1),
+            json!(101),
+            json!(1.5),
+            json!("5"),
+            json!(null),
+            json!(true),
+        ] {
+            let err = db
+                .patch_settings_json(
+                    &dir,
+                    &json!({ "af": { "attach": { "maxStalledTurns": bad_stalled } } }),
+                )
+                .expect_err("invalid maxStalledTurns must fail");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                }
+            ));
+        }
+
+        for legacy_key in ["fastExitThresholdMs", "maxFastExits", "backoffMs"] {
+            for bad_val in [json!(-1), json!(1.5), json!("10"), json!(null), json!(true)] {
+                let mut attach = Map::new();
+                attach.insert(legacy_key.to_string(), bad_val);
+                let err = db
+                    .patch_settings_json(
+                        &dir,
+                        &json!({ "af": { "attach": Value::Object(attach) } }),
+                    )
+                    .expect_err("invalid legacy af.attach field must fail");
+                assert!(matches!(
+                    err,
+                    DbError::InvalidInput {
+                        code: "invalid_settings_patch",
+                        ..
+                    }
+                ));
+            }
+        }
+
+        let missing_patch = db
+            .patch_settings_json(&dir, &json!({ "af": { "attach": {} } }))
+            .expect("empty af.attach patch keeps defaults");
+        assert_eq!(
+            read_af_attach_settings(&missing_patch),
+            AfAttachSettingsData::default()
+        );
+
+        let zero_stalled = db
+            .patch_settings_json(
+                &dir,
+                &json!({ "af": { "attach": { "maxStalledTurns": 0 } } }),
+            )
+            .expect("maxStalledTurns 0 means off and must succeed");
+        assert_eq!(zero_stalled["af"]["attach"]["maxStalledTurns"], json!(0));
+        assert_eq!(read_af_attach_settings(&zero_stalled).max_stalled_turns, 0);
+
+        let max_stalled = db
+            .patch_settings_json(
+                &dir,
+                &json!({ "af": { "attach": { "maxStalledTurns": 100 } } }),
+            )
+            .expect("maxStalledTurns 100 boundary must succeed");
+        assert_eq!(max_stalled["af"]["attach"]["maxStalledTurns"], json!(100));
+        assert_eq!(read_af_attach_settings(&max_stalled).max_stalled_turns, 100);
+
+        let legacy_zero = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "af": {
+                        "attach": {
+                            "fastExitThresholdMs": 0,
+                            "maxFastExits": 0,
+                            "backoffMs": 0
+                        }
+                    }
+                }),
+            )
+            .expect("legacy keys accept 0");
+        assert_eq!(
+            read_af_attach_settings(&legacy_zero),
+            AfAttachSettingsData {
+                fast_exit_threshold_ms: 0,
+                max_fast_exits: 0,
+                backoff_ms: 0,
+                max_stalled_turns: 100,
+            }
+        );
+
+        let legacy_large = db
+            .patch_settings_json(
+                &dir,
+                &json!({
+                    "af": {
+                        "progress": { "maxRetries": 7 },
+                        "attach": {
+                            "fastExitThresholdMs": 25_000,
+                            "maxFastExits": 101,
+                            "backoffMs": 1_000_000,
+                            "unknownExtra": "keep"
+                        }
+                    }
+                }),
+            )
+            .expect("legacy keys have no 100 cap and unknown keys pass through");
+        assert_eq!(
+            read_af_attach_settings(&legacy_large),
+            AfAttachSettingsData {
+                fast_exit_threshold_ms: 25_000,
+                max_fast_exits: 101,
+                backoff_ms: 1_000_000,
+                max_stalled_turns: 100,
+            }
+        );
+        assert_eq!(legacy_large["af"]["progress"]["maxRetries"], json!(7));
+        assert_eq!(legacy_large["af"]["attach"]["unknownExtra"], json!("keep"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn af_attach_legacy_keys_stay_within_safe_integer() {
+        let dir = temp_dir("af-attach-safe-int");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        for legacy_key in ["fastExitThresholdMs", "maxFastExits", "backoffMs"] {
+            let mut ok = Map::new();
+            ok.insert(legacy_key.to_string(), json!(AF_ATTACH_SAFE_INTEGER_MAX));
+            db.patch_settings_json(&dir, &json!({ "af": { "attach": ok } }))
+                .expect("safe integer max is accepted");
+
+            let mut too_big = Map::new();
+            too_big.insert(
+                legacy_key.to_string(),
+                json!(AF_ATTACH_SAFE_INTEGER_MAX + 1),
+            );
+            let err = db
+                .patch_settings_json(&dir, &json!({ "af": { "attach": too_big } }))
+                .expect_err("above safe integer must fail");
+            assert!(matches!(
+                err,
+                DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                }
+            ));
+        }
+
+        let stored = json!({ "af": { "attach": {
+            "fastExitThresholdMs": AF_ATTACH_SAFE_INTEGER_MAX + 1,
+            "maxFastExits": AF_ATTACH_SAFE_INTEGER_MAX + 1,
+            "backoffMs": AF_ATTACH_SAFE_INTEGER_MAX + 1
+        } } });
+        assert_eq!(
+            read_af_attach_settings(&stored),
+            AfAttachSettingsData::default()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn af_attach_settings_default_and_recover() {
+        let dir = temp_dir("af-attach-defaults");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+        let defaults = read_settings_json(&dir);
+        assert_eq!(
+            defaults["af"]["attach"],
+            json!({
+                "fastExitThresholdMs": 10_000,
+                "maxFastExits": 3,
+                "backoffMs": 300_000,
+                "maxStalledTurns": 5
+            })
+        );
+        assert_eq!(
+            read_af_attach_settings(&defaults),
+            AfAttachSettingsData {
+                fast_exit_threshold_ms: 10_000,
+                max_fast_exits: 3,
+                backoff_ms: 300_000,
+                max_stalled_turns: 5,
+            }
+        );
+        assert_eq!(
+            read_af_attach_settings(&json!({})),
+            AfAttachSettingsData::default()
+        );
+
+        fs::write(dir.join("settings.json"), r#"{"theme":"dark"}"#).expect("write legacy");
+        let legacy = try_read_settings_json(&dir).expect("legacy settings without af");
+        assert_eq!(
+            legacy["af"]["attach"],
+            json!({
+                "fastExitThresholdMs": 10_000,
+                "maxFastExits": 3,
+                "backoffMs": 300_000,
+                "maxStalledTurns": 5
+            })
+        );
+        assert_eq!(
+            read_af_attach_settings(&legacy),
+            AfAttachSettingsData::default()
+        );
+
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"af":{"progress":{"maxRetries":9},"attach":"corrupted"}}"#,
+        )
+        .expect("write corrupted af.attach");
+        let recovered_attach =
+            try_read_settings_json(&dir).expect("corrupted af.attach must recover");
+        assert_eq!(recovered_attach["af"]["progress"]["maxRetries"], json!(9));
+        assert_eq!(
+            read_af_attach_settings(&recovered_attach),
+            AfAttachSettingsData::default()
+        );
+
+        fs::write(dir.join("settings.json"), r#"{"af":"corrupted"}"#).expect("write corrupted af");
+        let recovered_af = try_read_settings_json(&dir).expect("corrupted af must recover");
+        assert_eq!(
+            read_af_attach_settings(&recovered_af),
+            AfAttachSettingsData::default()
+        );
+
+        fs::write(dir.join("settings.json"), r#"{"af":null}"#).expect("write null af");
+        let recovered_null_af = try_read_settings_json(&dir).expect("null af must recover");
+        assert_eq!(
+            read_af_attach_settings(&recovered_null_af),
+            AfAttachSettingsData::default()
+        );
+        assert_eq!(
+            recovered_null_af["af"]["attach"],
+            json!({
+                "fastExitThresholdMs": 10_000,
+                "maxFastExits": 3,
+                "backoffMs": 300_000,
+                "maxStalledTurns": 5
+            })
+        );
+
+        assert_eq!(
+            read_af_attach_settings(&json!({ "af": { "attach": { "maxStalledTurns": 100 } } }))
+                .max_stalled_turns,
+            100
+        );
+
+        let all_invalid = json!({
+            "af": {
+                "attach": {
+                    "fastExitThresholdMs": -1,
+                    "maxFastExits": "3",
+                    "backoffMs": 1.5,
+                    "maxStalledTurns": 101
+                }
+            }
+        });
+        assert_eq!(
+            read_af_attach_settings(&all_invalid),
+            AfAttachSettingsData::default()
+        );
+
+        for bad_stalled in [json!(-1), json!(101), json!(1.5), json!("5"), json!(null)] {
+            let raw = json!({ "af": { "attach": { "maxStalledTurns": bad_stalled } } });
+            assert_eq!(read_af_attach_settings(&raw).max_stalled_turns, 5);
+        }
+
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"af":{"attach":{"fastExitThresholdMs":0,"maxFastExits":-2,"backoffMs":60000,"maxStalledTurns":101}}}"#,
+        )
+        .expect("write mixed valid and invalid af.attach");
+        let mixed = try_read_settings_json(&dir).expect("mixed af.attach must recover per key");
+        assert_eq!(
+            read_af_attach_settings(&mixed),
+            AfAttachSettingsData {
+                fast_exit_threshold_ms: 0,
+                max_fast_exits: 3,
+                backoff_ms: 60_000,
+                max_stalled_turns: 5,
+            }
+        );
+        assert_eq!(
+            mixed["af"]["attach"],
+            json!({
+                "fastExitThresholdMs": 0,
+                "maxFastExits": 3,
+                "backoffMs": 60_000,
+                "maxStalledTurns": 5
+            })
+        );
+
+        let repaired = db
+            .patch_settings_json(
+                &dir,
+                &json!({ "af": { "attach": { "maxStalledTurns": 0 } } }),
+            )
+            .expect("patch repairs corrupted persisted af.attach");
+        assert_eq!(
+            read_af_attach_settings(&repaired),
+            AfAttachSettingsData {
+                fast_exit_threshold_ms: 0,
+                max_fast_exits: 3,
+                backoff_ms: 60_000,
+                max_stalled_turns: 0,
+            }
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -215,7 +215,7 @@ A2의 수락은 §4.1의 상태를 가진 가짜 `af`와 가짜 프로바이더�
 | A1 | 호출기의 `spawn_af_supervised`·`scope_exec_argv`, `af host id` 읽기, `af start`에 `--host`, 상태를 가진 가짜 `af`, origin을 코어 문법에 맞춤(E9) | 실제 `af`가 위임의 `start`를 거절하지 않는다. 카드에 호스트가 찍힌다 | `cargo test -p af-desk-server --test af_attach_loop_e2e invoker_` (T7, 가짜 `af` 자체 시험), `cargo test -p af-desk-server features::af_cli::cli` | D1. E9의 origin 형식은 Phase 2A 작업과 맞춘다 |
 | A2 | `attach_plan.rs`, `attach.rs`, `StartupStep::SpawnAfAttachLoop`, 헤드리스 워커, 거부·P3·부팅·종료 | **봇·룸 위임이 사람 손 없이 `run.done`까지 간다** | `cargo test -p af-desk-server --test af_attach_loop_e2e attach_` (T1~T6, T8~T12. 상태를 가진 가짜 `af`와 가짜 프로바이더, §4.1, 비용 0). §4.3은 사람 측정(선택)이고 수락 조건이 아니다 | A1, D2, D4, D5 |
 | — | **여기까지가 1차 출하다** | | | |
-| A3 | 되풀이 제한, 정체 상한, `attach_failed`·`attach_stalled`의 INBOX 표시, `attach_status()`를 `GET /api/af/state`에 싣기 | 왜 안 붙는지 화면에서 안다 | `cargo test -p af-desk-server --test af_attach_loop_e2e backoff_` (T13, T14) | A2, D6 |
+| A3 | 되풀이 제한, 정체 상한, `attach_failed`·`attach_stalled`의 INBOX 표시, `attach_status()`를 `GET /api/af/state`에 싣기. 계약과 하위 슬라이스 A3a~A3g는 `af-attach-a3-contracts.md` §8을 따른다 | 왜 안 붙는지 화면에서 안다 | `cargo test -p af-desk-server --test af_attach_loop_e2e backoff_` (T13, T14) | A2, D6 |
 | A4 | 붙인 워커를 Desk 세션으로 잇기(§7.4: 보기, 메시지, interrupt, 도구 승인) | 붙은 워커에 말을 걸 수 있다 | `cargo test -p af-desk-server --test af_attach_loop_e2e session_` `[제안: 시험 목록은 그때 정한다]` | A2 |
 | A5 | 진행 루프: `waiting.kind == "controller"`에 `waiting.argv`를 그대로 한 번(`continue`, `run-tasks`만) | `--managed`와 fan-out 조합이 돈다 | `cargo test -p af-desk-server --test af_progress_loop_e2e` | A2. §4.3의 2단계가 멈추면 1차 출하 안으로 당긴다 |
 | A6 | `attach_suppressed`(E-STOP, 공장 kill switch) | 멈추면 새 워커가 붙지 않는다 | T15 | A2, D3 |

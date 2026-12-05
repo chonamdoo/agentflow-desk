@@ -202,14 +202,47 @@ pub fn is_primary_shortcut_modifier(mods: &gpui::Modifiers) -> bool {
 pub mod space {
     pub const S0_5U: f32 = 2.0;
     pub const S1U: f32 = 4.0;
+    pub const S1_5U: f32 = 6.0;
     pub const S2U: f32 = 8.0;
+    pub const S2_5U: f32 = 10.0;
     pub const S3U: f32 = 12.0;
+    pub const S3_5U: f32 = 14.0;
     pub const S4U: f32 = 16.0;
     pub const S5U: f32 = 20.0;
     pub const S6U: f32 = 24.0;
     pub const S7U: f32 = 32.0;
     pub const S8U: f32 = 48.0;
     pub const S9U: f32 = 72.0;
+
+    pub mod legacy {
+        pub const PX1: f32 = 1.0;
+        pub const PX3: f32 = 3.0;
+        pub const PX5: f32 = 5.0;
+        pub const PX7: f32 = 7.0;
+        pub const PX9: f32 = 9.0;
+        pub const PX11: f32 = 11.0;
+        pub const PX13: f32 = 13.0;
+    }
+}
+
+pub const SPACE_SCALE: [f32; 13] = [
+    space::S0_5U,
+    space::S1U,
+    space::S1_5U,
+    space::S2U,
+    space::S2_5U,
+    space::S3U,
+    space::S3_5U,
+    space::S4U,
+    space::S5U,
+    space::S6U,
+    space::S7U,
+    space::S8U,
+    space::S9U,
+];
+
+pub mod border {
+    pub const HAIRLINE: f32 = 1.0;
 }
 
 pub mod spacing {
@@ -234,6 +267,16 @@ pub mod radius {
     pub const XXL: f32 = 22.0;
     pub const PILL: f32 = 999.0;
 }
+
+pub const RADIUS_SCALE: [f32; 7] = [
+    radius::XS,
+    radius::SM,
+    radius::MD,
+    radius::LG,
+    radius::XL,
+    radius::XXL,
+    radius::PILL,
+];
 
 pub mod motion {
     use std::time::Duration;
@@ -303,7 +346,27 @@ pub mod type_scale {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     pub const FONT_SANS: &str = "sans-serif";
     pub const FONT_MONO: &str = super::MONO_FONT_FAMILY;
+
+    pub mod legacy {
+        pub const T9_5: f32 = 9.5;
+        pub const T10_5: f32 = 10.5;
+        pub const T11_5: f32 = 11.5;
+        pub const T12: f32 = 12.0;
+        pub const T13: f32 = 13.0;
+        pub const T13_5: f32 = 13.5;
+    }
 }
+
+pub const TYPE_SCALE: [(f32, f32); 8] = [
+    (type_scale::XS3, type_scale::LH_XS3),
+    (type_scale::XS2, type_scale::LH_XS2),
+    (type_scale::UI, type_scale::LH_UI),
+    (type_scale::BODY, type_scale::LH_BODY),
+    (type_scale::TITLE, type_scale::LH_TITLE),
+    (type_scale::H2, type_scale::LH_H2),
+    (type_scale::DISPLAY, type_scale::LH_DISPLAY),
+    (type_scale::HERO, type_scale::LH_HERO),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
@@ -470,8 +533,8 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     on_danger_fg: 0xffffff,
     term_cursor: 0x3cb2f9,
     ansi_16: [
-        0x151920, 0xfd595f, 0x43cc87, 0xfbad35, 0x3cb2f9, 0xbd96f6, 0x00c0de, 0xbabec5,
-        0x656971, 0xff8a8e, 0x74dfa9, 0xffc76e, 0x78cbff, 0xd3b9fb, 0x5bd9ee, 0xf1f2f5,
+        0x151920, 0xfd595f, 0x43cc87, 0xfbad35, 0x3cb2f9, 0xbd96f6, 0x00c0de, 0xbabec5, 0x656971,
+        0xff8a8e, 0x74dfa9, 0xffc76e, 0x78cbff, 0xd3b9fb, 0x5bd9ee, 0xf1f2f5,
     ],
     agents: [
         0x9ab7f5, 0x68c7dd, 0xdaa1d4, 0xc0aaec, 0xee9f9e, 0x91c892, 0xd3b36e,
@@ -537,8 +600,8 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     on_danger_fg: 0xffffff,
     term_cursor: 0x006dbd,
     ansi_16: [
-        0x12151b, 0xd01d21, 0x007f43, 0xb26200, 0x006dbd, 0x7444b4, 0x00779a, 0x636870,
-        0x70757d, 0xe03b3f, 0x19995a, 0xda7000, 0x1b84d4, 0x8b5ad0, 0x0b91b5, 0x3d4149,
+        0x12151b, 0xd01d21, 0x007f43, 0xb26200, 0x006dbd, 0x7444b4, 0x00779a, 0x636870, 0x70757d,
+        0xe03b3f, 0x19995a, 0xda7000, 0x1b84d4, 0x8b5ad0, 0x0b91b5, 0x3d4149,
     ],
     agents: [
         0x4f6eb7, 0x00829d, 0x985593, 0x7d5fad, 0xac5154, 0x3e8343, 0x916a00,
@@ -1165,6 +1228,65 @@ mod tests {
     }
 
     #[test]
+    fn scale_arrays_ascend_and_match_named_steps() {
+        assert_eq!(
+            SPACE_SCALE,
+            [
+                2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 20.0, 24.0, 32.0, 48.0, 72.0
+            ]
+        );
+        assert_eq!(space::S0_5U, 2.0);
+        assert_eq!(space::S1_5U, 6.0);
+        assert_eq!(space::S2_5U, 10.0);
+        assert_eq!(space::S3_5U, 14.0);
+        assert_eq!(border::HAIRLINE, 1.0);
+        assert_eq!(RADIUS_SCALE, [5.0, 7.0, 9.0, 12.0, 16.0, 22.0, 999.0]);
+        assert_eq!(
+            TYPE_SCALE,
+            [
+                (10.0, 13.0),
+                (11.0, 15.0),
+                (12.5, 18.0),
+                (14.0, 22.0),
+                (15.5, 22.0),
+                (19.0, 26.0),
+                (27.0, 34.0),
+                (40.0, 44.0)
+            ]
+        );
+        assert!(SPACE_SCALE.windows(2).all(|w| w[0] < w[1]));
+        assert!(RADIUS_SCALE.windows(2).all(|w| w[0] < w[1]));
+        assert!(TYPE_SCALE.windows(2).all(|w| w[0].0 < w[1].0));
+
+        let space_legacy = [
+            space::legacy::PX1,
+            space::legacy::PX3,
+            space::legacy::PX5,
+            space::legacy::PX7,
+            space::legacy::PX9,
+            space::legacy::PX11,
+            space::legacy::PX13,
+        ];
+        assert_eq!(space_legacy, [1.0, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0]);
+        assert!(space_legacy.iter().all(|v| !SPACE_SCALE.contains(v)));
+
+        let type_legacy = [
+            type_scale::legacy::T9_5,
+            type_scale::legacy::T10_5,
+            type_scale::legacy::T11_5,
+            type_scale::legacy::T12,
+            type_scale::legacy::T13,
+            type_scale::legacy::T13_5,
+        ];
+        assert_eq!(type_legacy, [9.5, 10.5, 11.5, 12.0, 13.0, 13.5]);
+        assert!(
+            type_legacy
+                .iter()
+                .all(|v| TYPE_SCALE.iter().all(|(size, _)| size != v))
+        );
+    }
+
+    #[test]
     fn every_card_state_has_distinct_glyph_and_label() {
         let states = [
             "QUEUED",
@@ -1198,7 +1320,10 @@ mod tests {
                 let mut hairline = top_highlight_hairline(palette, strong);
                 let style = hairline.style();
                 assert_eq!(style.position, Some(gpui::Position::Absolute));
-                assert_eq!(style.size.width, Some(gpui::Length::Definite(px(0.0).into())));
+                assert_eq!(
+                    style.size.width,
+                    Some(gpui::Length::Definite(px(0.0).into()))
+                );
                 assert_eq!(
                     style.size.height,
                     Some(gpui::Length::Definite(px(0.0).into()))
@@ -1249,9 +1374,13 @@ mod tests {
             .border_1()
             .border_color(rgba(0x00000000));
         let mut hover_ref = gpui::StyleRefinement::default();
-        hover_ref = hover_ref.bg(palette.sidebar_hover_bg()).shadow(palette.lift_2());
+        hover_ref = hover_ref
+            .bg(palette.sidebar_hover_bg())
+            .shadow(palette.lift_2());
         let mut active_ref = gpui::StyleRefinement::default();
-        active_ref = active_ref.bg(palette.sidebar_active_bg()).shadow(palette.lift_1());
+        active_ref = active_ref
+            .bg(palette.sidebar_active_bg())
+            .shadow(palette.lift_1());
 
         let mut resolved = gpui::Style::default();
         resolved.refine(base_div.style());

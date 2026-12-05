@@ -62,8 +62,14 @@ run_json() {
   desired=$(read_file "$d/desired" live)
   provider=$(read_file "$d/provider" claude)
   extra=""
+  if [ -f "$d/waiting_kind" ]; then
+    wk=$(cat "$d/waiting_kind")
+    if [ -n "$wk" ]; then
+      extra=$(printf '%s,"waiting":{"kind":"%s"}' "$extra" "$wk")
+    fi
+  fi
   if [ "$desired" = done ]; then
-    extra=$(printf ',"run_done_event_sha256":"%s","summary":{"sha":"%s","run_done_event_sha256":"%s"}' "$DONE_SHA" "$HEAD_SHA" "$DONE_SHA")
+    extra=$(printf '%s,"run_done_event_sha256":"%s","summary":{"sha":"%s","run_done_event_sha256":"%s"}' "$extra" "$DONE_SHA" "$HEAD_SHA" "$DONE_SHA")
   fi
   printf '{"run":"%s","origin":"%s","host":%s,"provider":"%s","desired":"%s","card_state":"%s","attempt":{"task":"t1","n":%s},"turns":%s,"worktree":"%s","branch":"af/%s","exec_args":%s%s}' \
     "$1" "$(cat "$d/origin")" "$(host_json_of "$1")" "$provider" "$desired" "$(card_state_of "$1")" \
@@ -257,6 +263,12 @@ case "$cmd" in
     done
     [ $# -gt 0 ] || refuse_scope invalid_args 2
     [ "$role" = worker ] || refuse_scope invalid_args 2
+    if [ -f "$st/next_exit_before_status" ]; then
+      rc=$(cat "$st/next_exit_before_status")
+      rm -f "$st/next_exit_before_status"
+      printf 'af: exited before status\n' >&2
+      exit "$rc"
+    fi
     if [ -f "$st/next_refusal" ]; then
       code=$(cat "$st/next_refusal")
       rm -f "$st/next_refusal"
@@ -277,6 +289,21 @@ case "$cmd" in
       refuse_scope stale_attempt 2
     fi
     mkdir "$d/lock" 2>/dev/null || refuse_scope already_running 2
+    if [ -f "$st/admit_gate_dir" ]; then
+      ag=$(cat "$st/admit_gate_dir")
+      : > "$ag/waiting"
+      while [ ! -f "$ag/release" ]; do sleep 0.01; done
+      rm -f "$ag/waiting" "$ag/release"
+    fi
+    if [ -f "$st/admit_immediate_exit" ]; then
+      rc=$(cat "$st/admit_immediate_exit")
+      if [ -n "$status_file" ]; then
+        printf '{"scope":"admitted","run":"%s","leaf":"worker-1","pid":%s}\n' "$run" "$$" > "$status_file"
+      fi
+      printf 'late admitted immediate exit\n' >&2
+      rmdir "$d/lock" 2>/dev/null
+      exit "$rc"
+    fi
     gate="$d/admit.$$"
     child=""
     on_term() {

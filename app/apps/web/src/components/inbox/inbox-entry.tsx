@@ -155,6 +155,15 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     botState: "BLOCKED",
     silhouette: "shield",
   },
+  attach_stalled: {
+    tone: "failed",
+    icon: "blocked",
+    label: "attach_stalled",
+    opensOn: "",
+    resolvesVia: "",
+    botState: "BLOCKED",
+    silhouette: "shield",
+  },
   conflict: {
     tone: "refusal",
     icon: "controller",
