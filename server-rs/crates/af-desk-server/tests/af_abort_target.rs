@@ -93,9 +93,7 @@ impl Harness {
             lock_home: root.join("lock"),
             data_dir: Some(data_dir),
             web_dir: None,
-            migrations_dir: Some(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
-            ),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         };
         let state = Arc::new(
             ServerState::from_config(cfg, port, None)
