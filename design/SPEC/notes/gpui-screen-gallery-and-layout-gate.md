@@ -211,9 +211,9 @@ pub mod dim {
 ```
 
 - 묶음은 `surface::*`(컨테이너 안쪽 여백: 컴포저, 모달 본문, 카드, 패널, 팝오버, 목록 행), `control::*`(버튼·칩·입력·필의 높이, 좌우 패딩, 간격, 모서리, 글자 역할), `text_role::*`, `stack::*`(형제 간격), `indent::*`, `dim::*`로 나눈다.
-- 적용은 확장 트레이트 한 곳으로 한다: `.inset(surface::COMPOSER)`, `.text_role(text_role::UI)`, `.control(control::BUTTON_SM)`. `ADR-0008` §3의 드롭인 컴포넌트도 이 토큰을 쓴다.
+- 적용은 확장 트레이트 한 곳으로 한다: `.surface_inset(surface::COMPOSER)`, `.text_role(text_role::UI)`, `.control(control::BUTTON_SM)`. 이름이 `.inset()`이 아닌 것은 gpui `Styled::inset`과 겹치기 때문이다. `ADR-0008` §3의 드롭인 컴포넌트도 이 토큰을 쓴다.
 - **여백의 기준선.** `Inset`은 컨테이너의 **안쪽 테두리 선**(padding box 가장자리)부터 자식 상자 가장자리까지의 거리다. 테두리는 `border::HAIRLINE`으로 따로 센다. 위 사례에서 토큰은 14/12이고 바깥에서 잰 값은 1 + 14 = 15.0, 1 + 12 = 13.0이다. L09와 L08은 실측값에서 노드의 `border`를 뺀 뒤 토큰과 견준다.
-- **같음을 구조로 보장하는 순서.** 먼저 부모가 여백을 한 번만 주고 자식은 0으로 둔다. 자식이 자기 스크롤 영역이나 호버 배경을 가져서 안쪽에서 여백을 줘야 하면(복구 패널이 그 경우다) 자식 모두가 같은 `surface::*` 토큰을 `.inset()`으로 건다.
+- **같음을 구조로 보장하는 순서.** 먼저 부모가 여백을 한 번만 주고 자식은 0으로 둔다. 자식이 자기 스크롤 영역이나 호버 배경을 가져서 안쪽에서 여백을 줘야 하면(복구 패널이 그 경우다) 자식 모두가 같은 `surface::*` 토큰을 `.surface_inset()`으로 건다.
 - 숫자를 지역 상수로 옮겨 놓고 쓰는 우회(`const PAD: f32 = 13.0; … px(PAD)`)도 금지다(§4.5 P2).
 
 ### 4.3 눈금에 없는 값
@@ -384,8 +384,8 @@ FAIL L09 shared-inset  thread.composer/unsent-drafts@900x640/dark
 | 1 | S0 | 스파이크(§3.1 ①~④, §5.2 ①~④, gpui 최신판 확인). 제품 코드 변경 없음. 결과를 이 문서의 `[미확인]`에 반영 | `sh tools/gallery-spike.sh`가 조건 8개를 PASS/FAIL로 출력 | 없음 |
 | 2 | T0-a | `ADR-0008` §3.2 개정, `gpui-direct-design-value`(추가된 줄 검사)와 자체 시험 | `cargo test --manifest-path server-rs/Cargo.toml -p af-adr-lint`. 패널에 `px(13.0)` 한 줄을 더한 변이에서 `sh tools/lint-diff.sh --staged`가 실패하는 출력 | GPUI 스웜의 main 반영 |
 | 3 | T0-b | 기준선 파일, `--check-design-tokens`, `check-adr-ci.sh` 2단계 배선 | `sh tools/lint-diff.sh --base origin/main --check-design-tokens` 통과. 기준선 수를 1 올린 변이에서 실패 | T0-a, `af-review-gate` 작업과 순서 확인 |
-| 4 | T1-a | `design_tokens.rs`, `space`의 반 칸, `border::HAIRLINE`, `legacy` 모듈, codemod 도구(`af-desk-tools`의 새 bin, `--report`로 값 × 쓰임새 분류). 도구만 넣고 적용은 다음부터 | `cargo run --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-token-codemod -- --report` | T0-b |
-| 5 | T1-b… | 파일별 이전(순서는 §7.0). **값을 바꾸지 않는 치환만** 한다. 상수 대입이라 배치가 같다. 파일 하나나 작은 묶음에 PR 하나 | 그 파일의 기준선 수가 0이 된 diff, 기존 레이아웃 시험 16개 통과, G3가 있으면 "바뀐 화면 0" | T1-a |
+| 4 | T1-a | `space`의 반 칸, `border::HAIRLINE`, `legacy` 모듈, codemod 도구(`af-desk-tools`의 새 bin, `--report`로 값 × 쓰임새 분류). 도구만 넣고 적용은 다음부터 | `cargo run --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-token-codemod -- --report` | T0-b |
+| 5 | T1-b… | 파일별 이전(순서는 §7.0). `design_tokens.rs`는 첫 T1-b PR에서 그것을 처음 쓰는 파일과 함께 넣는다. 쓰는 곳 없이 먼저 넣지 않는다. **값을 바꾸지 않는 치환만** 한다. 상수 대입이라 배치가 같다. 파일 하나나 작은 묶음에 PR 하나 | 그 파일의 기준선 수가 0이 된 diff, 기존 레이아웃 시험 16개 통과, G3가 있으면 "바뀐 화면 0" | T1-a |
 | 6 | G1 | `gallery` feature, 등록부, 러너(패널 단계), 5크기 × 2테마, 정적 층, `ADR-0026`. 정적 층은 게이트에서 돌고, ubuntu CI에는 대기 목록 증가 금지 규칙만 들어간다(전체 정적 검사의 CI 배선은 G6). 결함이 잦았던 화면 5개부터: 봇 대화, 스레드 컴포저(복구 패널 포함), 프로젝트 헤더, 설정 일반, 봇 추가 모달 | `sh tools/gallery-gate.sh --only '*'`가 항목 수와 실행 시간을 출력(M6 실측). 갤러리를 지운 사본에서 제품 빌드 통과 | S0, GPUI 스웜의 main 반영 |
 | 7 | G2 | 트리 수집(D 또는 C), 노드 모델, L01~L03과 selftest. 관측 모드로 건수만 보고. G1에서 타이머 때문에 뺀 Busy 상태를 고정 시계와 함께 `thread.working-card/sending`으로 다시 올린다. 패널 안의 카드 배치는 뒤의 `thread_pane.rs` 포맷 커밋과 함께 올린다(ADR-0026 §2.6) | `--gallery selftest` 전부 검출. 같은 커밋 두 번의 JSON 동일 | G1 |
 | 8 | G3 | 좌표 비교(기준 커밋 대조, 캐시), 시트 v1(와이어프레임) | 여백 하나를 바꾼 변이 커밋에서 그 화면만 "바뀜" | G2 |
@@ -431,7 +431,7 @@ FAIL L09 shared-inset  thread.composer/unsent-drafts@900x640/dark
 | R7 | 치환 PR·새 린트 규칙과 진행 중인 스웜의 충돌 | 위험 | §7.0의 순서. 그래도 잦으면 파일 단위로 짧게 동결한다 |
 | R8 | 눈금으로 당기는 T2가 줄바꿈을 바꿔 새 결함을 만든다 | 위험 | T2를 G3 뒤에 두고 값 하나씩 시트로 본다 |
 | R9 | 실행 시간이 M6을 넘는다 | `[미확인]` | 픽셀 조합을 먼저 줄인다. 규칙 검사 범위는 줄이지 않는다 |
-| R10 | `px(숫자)` 5,370개 중 여백·크기·글자·모서리의 비율 | `[미확인]` | T1-a의 `--report`가 낸다. `dim`으로 갈 고유 크기가 많으면 `design_tokens.rs`를 컴포넌트별 하위 모듈로 나눈다 |
+| R10 | `px(숫자)` 5,370개 중 여백·크기·글자·모서리의 비율 | T1-a에서 확인(`88af0aa8e` 기준) | `af-token-codemod --report`로 셌다. 범위는 `gpui-direct-design-value` 대상 파일 70개(`theme.rs`, `ui_components*`, `gallery/`, 시험 경로 제외)이고, 파일 안의 시험 항목(`#[cfg(test)]`, `#[test]`가 붙은 것)과 `px(0.0)`은 세지 않았다. `design_tokens.rs`는 린트 대상(`dim` 모듈만 제외)이지만 토큰을 정의하는 파일이라 codemod는 보지 않는다. 처음 적은 5,370은 센 범위를 확인하지 못해 이 수와 견주지 않는다. 숫자 하나만 받는 `px(…)`는 5,074개로, 여백 2,988(58.9%), 글자 1,072(21.1%), 크기 479(9.4%), 메서드 인자가 아닌 자리 등 400(7.9%), 모서리 78(1.5%), 줄 높이 57(1.1%)이다. 값이 같은 토큰이 이미 있는 곳은 정식 눈금 2,722곳, `legacy` 1,181곳으로 모두 3,903곳(77%)이고, T1-b가 값을 바꾸지 않고 바로 치환할 수 있는 양이다. 나머지 1,171곳은 크기 473곳, 메서드 인자가 아닌 자리 등 400곳, 눈금에 없는 값 296곳, 줄 높이 22px처럼 같은 값의 토큰이 둘이라 고르지 않은 2곳이다. 크기 473곳은 서로 다른 값이 90가지라 `dim`을 컴포넌트별 하위 모듈로 나누는 안이 맞는지 T1-b 착수 때 정한다. 식 안에 숫자가 든 `px(…)` 28곳과 숫자 헬퍼 1,232곳은 따로 셌다. 헬퍼는 1rem = 16px로 환산했고(src에 `set_rem_size` 호출 없음), 이 환산은 rem 크기에 기대므로 도구는 보고만 하고 치환하지 않는다 |
 | R11 | 승인 주체를 기술적으로 가를 수 있는가 | `[미확인]` | §5.5 |
 
 사용자가 정할 것:
