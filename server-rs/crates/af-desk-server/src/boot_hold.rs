@@ -109,6 +109,7 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
     matches!(
         segments.as_slice(),
         ["automations", _, "run"]
+            | ["af", "attach", "retry"]
             | ["skills", "sync", "run" | "trust-key"]
             | [
                 "projects",

@@ -48,6 +48,7 @@ use crate::factory::loop_task::{
 };
 use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
+use crate::features::af_cli::attach_inbox::{AfAttachRead, spawn_af_inbox_broadcaster};
 use crate::hill_climb_runs::{HillClimbContext, try_handle_hill_climb_runs};
 use crate::http1::{
     BoxBody, ChunkSizeTracker, ChunkSizeWatch, HEADER_READ_TIMEOUT, MAX_HEADER_BYTES, MAX_HEADERS,
@@ -67,7 +68,7 @@ use crate::publish_credential::{
     collect_projection_forbidden_roots, load_publish_credential,
 };
 use crate::qa_browser::QaBrowserManager;
-use crate::routes_batch1::{Batch1Context, try_handle_batch1};
+use crate::routes_batch1::{AfAttachReadView, Batch1Context, try_handle_batch1};
 use crate::routes_batch2::automations_github_qa::{QaContext, handle_local_qa};
 use crate::routes_batch2::{Batch2Context, Batch2State, try_handle_batch2};
 use crate::routes_batch3::{Batch3Context, Batch3State, try_handle_batch3};
@@ -147,6 +148,10 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    pub fn af_attach_read_view(&self) -> Arc<dyn AfAttachReadView> {
+        Arc::new(AfAttachRead::new(self.af_attach.clone()))
+    }
+
     pub(crate) fn publish_qa_mobile_activity(
         &self,
         platform: Option<&str>,
@@ -321,6 +326,14 @@ impl ServerState {
             attach_cfg,
         );
         supervisor.spawn_loop();
+        if let Some(db) = self.db.clone() {
+            spawn_af_inbox_broadcaster(
+                &supervisor,
+                db,
+                Arc::clone(&self.batch4_state),
+                self.shutdown_tx.subscribe(),
+            );
+        }
         self.batch3_state
             .set_af_attach(Some(Arc::clone(&supervisor)));
         self.af_attach = Some(supervisor);
@@ -896,6 +909,10 @@ impl RunningServer {
 
     pub fn set_ws_reconcile_interval(&self, interval: Option<Duration>) {
         self.state.batch4_state.set_ws_reconcile_interval(interval);
+    }
+
+    pub fn publish_frame(&self, frame: serde_json::Value) {
+        self.state.batch4_state.publish_frame(frame);
     }
 
     pub async fn set_test_qa_browser_bin(&self, bin: PathBuf) {
@@ -3107,6 +3124,7 @@ async fn dispatch_authenticated(
         }
         let batch1_ctx = Batch1Context {
             db,
+            af_attach: Some(state.af_attach_read_view()),
             data_dir,
             version: &state.config.version,
             started_at: state.started_at,

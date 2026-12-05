@@ -986,6 +986,10 @@ impl<'a> Batch2Context<'a> {
     pub fn as_batch1(&self) -> Batch1Context<'a> {
         Batch1Context {
             db: self.db,
+            af_attach: self
+                .server_state
+                .as_ref()
+                .map(|state| state.af_attach_read_view()),
             data_dir: self.data_dir,
             version: self.version,
             started_at: Instant::now(),

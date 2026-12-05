@@ -241,6 +241,7 @@ async fn run_main_ws(
 ) {
     let mut db_rx = realtime.db_notify_tx.subscribe();
     let mut ephemeral_rx = realtime.subscribe_ephemeral();
+    let mut frame_rx = realtime.subscribe_frames();
     let head_seq = run_db(&db, |d| d.head_seq()).await.unwrap_or(0);
     let welcome = json!({
         "type": "hello",
@@ -347,6 +348,26 @@ async fn run_main_ws(
                             .await
                             .is_err()
                         {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            frame = frame_rx.recv() => {
+                match frame {
+                    Ok(text) => {
+                        if ws.send(Message::Text(text.as_ref().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        let resync = json!({
+                            "type": "resync",
+                            "reason": "too_far_behind",
+                            "seq": cursor_seq.max(0),
+                        });
+                        if ws.send(Message::Text(resync.to_string().into())).await.is_err() {
                             break;
                         }
                     }

@@ -11,8 +11,16 @@ use serde_json::{Value, json};
 
 use crate::capability::snapshot_value;
 use crate::providers::all_provider_dtos;
-use crate::routes_batch1::{Batch1Context, db_error_response, run_db};
+use crate::routes_batch1::{AfAttachReadView, Batch1Context, db_error_response, run_db};
 use crate::routes_wave0::json_response_opts;
+
+pub(crate) fn insert_attach_state(af: &mut Value, view: Option<&dyn AfAttachReadView>) {
+    if let Some(view) = view
+        && let Some(obj) = af.as_object_mut()
+    {
+        obj.insert("attach".to_string(), view.attach_state());
+    }
+}
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
     match path {
@@ -22,13 +30,19 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let host_mode = ctx.host_mode;
             let discovery = ctx.model_discovery.cloned();
             let capabilities = snapshot_value(&ctx.capability_probe);
+            let af_view = ctx.af_attach.clone();
             let res = run_db(ctx.db, move |db| {
                 let seq = db.head_seq()?;
                 let settings = try_read_settings_json(&data_dir)?;
                 let projects = db.list_projects(false)?;
                 let sessions = db.snapshot_sessions()?;
                 let archived_counts = db.archived_session_counts()?;
-                let inbox = db.list_inbox(Some("open"), None, 500)?;
+                let mut inbox = db.list_inbox(Some("open"), None, 500)?;
+                let af_inbox_version = af_view.as_deref().map(|view| {
+                    let (computed, version) = view.versioned_inbox();
+                    inbox.extend(computed);
+                    version
+                });
                 let accounts = db.list_provider_accounts().unwrap_or_default();
                 let automations_enabled = settings
                     .get("automations")
@@ -90,7 +104,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 let af_state = if projection.is_initialized() {
-                    Some(projection.build_af_state_json(machine_state_root.as_deref()))
+                    let mut af = projection.build_af_state_json(machine_state_root.as_deref());
+                    insert_attach_state(&mut af, af_view.as_deref());
+                    Some(af)
                 } else {
                     None
                 };
@@ -122,10 +138,13 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     "runner": runner_status,
                     "runners": runners,
                 });
-                if let Some(af) = af_state
-                    && let Some(obj) = body.as_object_mut()
-                {
-                    obj.insert("af".to_string(), af);
+                if let Some(obj) = body.as_object_mut() {
+                    if let Some(af) = af_state {
+                        obj.insert("af".to_string(), af);
+                    }
+                    if let Some(version) = af_inbox_version {
+                        obj.insert("afInboxVersion".to_string(), version);
+                    }
                 }
                 Ok(body)
             })
@@ -152,7 +171,8 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let payload = projection.build_af_state_json(machine_state_root.as_deref());
+            let mut payload = projection.build_af_state_json(machine_state_root.as_deref());
+            insert_attach_state(&mut payload, ctx.af_attach.as_deref());
             Some(json_response_opts(
                 StatusCode::OK,
                 &payload,
@@ -167,5 +187,42 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             Err(err) => db_error_response(err, ctx),
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use af_desk_db::InboxItemRecord;
+
+    use super::*;
+
+    struct FixedView;
+
+    impl AfAttachReadView for FixedView {
+        fn attach_state(&self) -> Value {
+            json!({ "running": false, "reason": "not_started", "blocked": [] })
+        }
+
+        fn computed_inbox(&self, _project_id: Option<&str>) -> Vec<InboxItemRecord> {
+            Vec::new()
+        }
+
+        fn versioned_inbox(&self) -> (Vec<InboxItemRecord>, Value) {
+            (Vec::new(), json!({ "serverId": "s", "revision": 1 }))
+        }
+    }
+
+    #[test]
+    fn insert_attach_state_omits_the_key_without_a_view_and_never_writes_null() {
+        let mut af = json!({ "cards": [] });
+        insert_attach_state(&mut af, None);
+        assert!(
+            af.as_object().is_some_and(|o| !o.contains_key("attach")),
+            "{af}"
+        );
+
+        insert_attach_state(&mut af, Some(&FixedView));
+        assert!(af["attach"].is_object(), "{af}");
+        assert_eq!(af["attach"]["reason"], "not_started");
     }
 }

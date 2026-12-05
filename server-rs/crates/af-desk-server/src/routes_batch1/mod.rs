@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use af_desk_db::{DbError, DeskDb};
+use af_desk_db::{DbError, DeskDb, InboxItemRecord};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -22,8 +22,17 @@ use crate::config::HostMode;
 use crate::model_discovery::ModelDiscoveryCache;
 use crate::routes_wave0::{HostRuntimeState, json_error_opts};
 
+pub const AF_INBOX_ID_PREFIX: &str = "af:";
+
+pub trait AfAttachReadView: Send + Sync {
+    fn attach_state(&self) -> serde_json::Value;
+    fn computed_inbox(&self, project_id: Option<&str>) -> Vec<InboxItemRecord>;
+    fn versioned_inbox(&self) -> (Vec<InboxItemRecord>, serde_json::Value);
+}
+
 pub struct Batch1Context<'a> {
     pub db: &'a Arc<DeskDb>,
+    pub af_attach: Option<Arc<dyn AfAttachReadView>>,
     pub data_dir: &'a Path,
     pub version: &'a str,
     pub started_at: Instant,
