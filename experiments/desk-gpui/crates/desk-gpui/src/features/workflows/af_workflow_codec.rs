@@ -11,6 +11,7 @@ pub const BUILTIN_APPROVAL_LOCK_NOTICE_KO: &str =
     "조사 보고서 확인과 사람 승인 단계는 내장 흐름 전용입니다.";
 pub const YAML_INVALID_FORM_LOCK_KO: &str =
     "YAML 원문에 문법 오류가 있어 단계 구성으로 덮어쓰지 않았습니다. 원문을 먼저 고쳐 주세요.";
+pub const DEFAULT_REVIEW_MIN_APPROVALS: u32 = 2;
 
 pub fn af_provider_scope_hint_ko(registry: &ProviderRegistry) -> String {
     let names: Vec<String> = registry
@@ -740,7 +741,7 @@ impl AfStageKind {
             workspace: matches!(self, Self::AgentStep).then(|| "integration".to_string()),
             prompt_ref: matches!(self, Self::AgentStep).then(|| "prompts/work.md".to_string()),
             scope: matches!(self, Self::Verify | Self::Review).then(|| "run".to_string()),
-            min_approvals: matches!(self, Self::Review).then_some(2),
+            min_approvals: matches!(self, Self::Review).then_some(DEFAULT_REVIEW_MIN_APPROVALS),
             disposition: matches!(self, Self::Done).then(|| "pr".to_string()),
             collector: matches!(self, Self::Plan | Self::AgentStep),
             rounds_max: match self {
@@ -2437,5 +2438,67 @@ edges:
         assert_eq!(review_eff.provider.as_deref(), Some("codex"));
         assert_eq!(review_eff.model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(review_eff.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn preserves_stored_min_approvals_keeps_absent_unset_and_defaults_new_review_nodes_to_two() {
+        let custom_three_yaml = "\
+id: custom-review-three
+version: 1
+kind: graph
+entry: work
+nodes:
+  work:   {kind: agent_step, phase: executing}
+  review: {kind: review, phase: verifying, scope: run, min_approvals: 3}
+  done:   {kind: done, disposition: pr}
+routes:
+  work:   {exited: review}
+  review: {approve: done, request-changes: work}
+";
+        let parsed_three =
+            parse_v2_composition_yaml(custom_three_yaml).expect("parse custom three yaml");
+        let review_node = parsed_three
+            .nodes
+            .iter()
+            .find(|n| n.id == "review")
+            .expect("review node");
+        assert_eq!(review_node.min_approvals, Some(3));
+
+        let serialized_three = serialize_v2_composition_yaml(&parsed_three);
+        assert!(serialized_three.contains("min_approvals: 3"));
+        assert!(!serialized_three.contains("min_approvals: 2"));
+
+        let absent_yaml = "\
+id: custom-review-absent
+version: 1
+kind: graph
+entry: work
+nodes:
+  work:   {kind: agent_step, phase: executing}
+  review: {kind: review, phase: verifying, scope: run}
+  done:   {kind: done, disposition: pr}
+routes:
+  work:   {exited: review}
+  review: {approve: done, request-changes: work}
+";
+        let mut parsed_absent =
+            parse_v2_composition_yaml(absent_yaml).expect("parse absent min_approvals yaml");
+        let absent_review = parsed_absent
+            .nodes
+            .iter()
+            .find(|n| n.id == "review")
+            .expect("review node");
+        assert_eq!(absent_review.min_approvals, None);
+
+        let created = AfStageKind::Review.default_node_draft("review_2".to_string());
+        assert_eq!(created.min_approvals, Some(2));
+        parsed_absent.nodes.push(created);
+        let serialized_with_new = serialize_v2_composition_yaml(&parsed_absent);
+        let added_line = serialized_with_new
+            .lines()
+            .take_while(|line| line.trim() != "routes:")
+            .find(|line| line.trim_start().starts_with("review_2:"))
+            .expect("serialized new review node line");
+        assert!(added_line.contains("kind: review") && added_line.contains("min_approvals: 2"));
     }
 }

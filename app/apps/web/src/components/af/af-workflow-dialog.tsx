@@ -71,6 +71,7 @@ import {
   type AfWorkflowDocument,
   type AfWorkflowStage,
   applyCollectorToStage,
+  DEFAULT_REVIEW_MIN_APPROVALS,
   defaultPolicyRoundsKey,
   defaultStageForKind,
   formatCompositionFinding,
@@ -1172,7 +1173,9 @@ export function AfWorkflowDialog({
                                   disposition:
                                     nextKind === "done" ? (stage.disposition ?? "pr") : null,
                                   minApprovals:
-                                    nextKind === "review" ? (stage.minApprovals ?? 2) : null,
+                                    nextKind === "review"
+                                      ? (stage.minApprovals ?? DEFAULT_REVIEW_MIN_APPROVALS)
+                                      : null,
                                   promptRef:
                                     nextKind === "agent_step"
                                       ? (stage.promptRef ?? "prompts/work.md")
@@ -1265,33 +1268,18 @@ export function AfWorkflowDialog({
                             </div>
                           )}
 
-                          {(selectedStage.kind === "review" ||
-                            selectedStage.minApprovals !== null) && (
+                          {selectedStage.kind === "review" && (
                             <div className="space-y-1">
-                              <label
-                                htmlFor="af-inspector-min-approvals"
-                                className="text-[11px] font-medium text-[var(--fg3)]"
-                              >
+                              <div className="text-[11px] font-medium text-[var(--fg3)]">
                                 최소 승인 수
-                              </label>
-                              <Input
+                              </div>
+                              <div
                                 id="af-inspector-min-approvals"
-                                type="number"
-                                min={1}
-                                max={5}
-                                disabled={draft.readOnly}
                                 data-testid="af-inspector-min-approvals"
-                                value={selectedStage.minApprovals ?? 2}
-                                onChange={(e) => {
-                                  const num = Number.parseInt(e.target.value, 10);
-                                  if (Number.isNaN(num)) return;
-                                  updateStage(selectedStage.name, (stage) => ({
-                                    ...stage,
-                                    minApprovals: Math.max(1, Math.min(5, num)),
-                                  }));
-                                }}
-                                className="h-7 text-xs"
-                              />
+                                className="flex h-7 items-center rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] px-2.5 text-xs text-[var(--fg2)]"
+                              >
+                                {selectedStage.minApprovals ?? DEFAULT_REVIEW_MIN_APPROVALS}
+                              </div>
                             </div>
                           )}
 

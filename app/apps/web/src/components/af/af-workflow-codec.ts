@@ -8,6 +8,8 @@ import {
 export const AF_MODEL_PRIORITY_SUMMARY =
   "이번 실행 선택 > 이 흐름의 기본 모델 > 프로젝트·호스트 기본값 > 프로필 리뷰어 설정 우선";
 
+export const DEFAULT_REVIEW_MIN_APPROVALS = 2;
+
 export type AfStageRoundsMax = number | string;
 
 export interface AfWorkflowStage {
@@ -228,7 +230,7 @@ export function defaultStageForKind(
     scope: option?.defaultScope ?? null,
     collector: kind === "plan" || kind === "agent_step",
     roundsMax: kind === "plan" || kind === "agent_step" ? defaultPolicyRoundsKey(kind) : null,
-    minApprovals: kind === "review" ? 2 : null,
+    minApprovals: kind === "review" ? DEFAULT_REVIEW_MIN_APPROVALS : null,
     promptRef: kind === "agent_step" ? "prompts/work.md" : null,
     disposition: kind === "done" ? "pr" : null,
     extraParams,

@@ -94,8 +94,9 @@ use crate::add_project_modal::AddProjectModal;
 use crate::bot_import_views::AddBotTab;
 use crate::connect_wizard_modal::{ConnectWizardCallbacks, ConnectWizardModal, WizardStep};
 use crate::features::workflows::af_start_modal::{AfStartModalCallbacks, AfStartTaskModal};
+use crate::features::workflows::af_workflow_codec::AfStageKind;
 use crate::features::workflows::af_workflow_modal::{
-    AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowTab,
+    AfWorkflowModal, AfWorkflowModalCallbacks, AfWorkflowTab, ReviewApprovalsProbe,
 };
 use crate::features::workflows::workflow_modal::{WorkflowModal, WorkflowTriggerChoice};
 use crate::mcp_install_modal::{McpInstallCallbacks, McpInstallModal, McpInstallStep};
@@ -1054,6 +1055,7 @@ fn audit_other_modals(
 
     let af_wf_probe: crate::bots_pane::LayoutProbe =
         Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let af_wf_review_probe: ReviewApprovalsProbe = Arc::new(std::sync::Mutex::new(None));
     let af_wf = cx.new(|cx| {
         let mut m = AfWorkflowModal::new(
             cx,
@@ -1071,6 +1073,7 @@ fn audit_other_modals(
         );
         m.theme_mode = theme_mode;
         m.layout_probe = Some(Arc::clone(&af_wf_probe));
+        m.review_approvals_probe = Some(Arc::clone(&af_wf_review_probe));
         m.state.project_name = "매우긴프로젝트이름테스트저장소".to_string();
         m.state.has_live_runs = true;
         m.state.active_run_count = 3;
@@ -1187,7 +1190,18 @@ fn audit_other_modals(
 
     for &(win_w, win_h) in &WINDOW_SIZES {
         af_wf_probe.lock().expect("af_wf_probe").clear();
-        af_wf.update(cx, |m, _| m.state.active_tab = AfWorkflowTab::Stages);
+        *af_wf_review_probe.lock().expect("af_wf_review_probe") = None;
+        af_wf.update(cx, |m, _| {
+            m.state.active_tab = AfWorkflowTab::Stages;
+            if let Some(review_idx) = m
+                .state
+                .parsed_graph
+                .as_ref()
+                .and_then(|g| g.nodes.iter().position(|n| n.kind == AfStageKind::Review))
+            {
+                m.state.selected_stage_idx = review_idx;
+            }
+        });
         let b1 = measure_scrim_modal(window, cx, win_w, win_h, palette, af_wf.clone());
         check_scrim_fit(
             &format!("af_workflow[{mode_label}]:Stages"),
@@ -1197,6 +1211,63 @@ fn audit_other_modals(
             failures,
         );
         {
+            if let Some((child_bounds, interactive_hitbox_count, label)) = af_wf_review_probe
+                .lock()
+                .expect("af_wf_review_probe")
+                .clone()
+            {
+                if child_bounds.len() != 1 {
+                    failures.push(format!(
+                        "af_workflow[{mode_label}]@{win_w}x{win_h} review min-approvals row: expected 1 read-only child (no adjust buttons), got {}",
+                        child_bounds.len()
+                    ));
+                }
+                if label != "최소 승인 수: 2명 (고정)" {
+                    failures.push(format!(
+                        "af_workflow[{mode_label}]@{win_w}x{win_h} review min-approvals label: expected '최소 승인 수: 2명 (고정)', got '{label}'"
+                    ));
+                }
+                match interactive_hitbox_count {
+                    Some(0) => {}
+                    Some(count) => {
+                        failures.push(format!(
+                            "af_workflow[{mode_label}]@{win_w}x{win_h} review min-approvals row: expected 0 interactive hitboxes, got {count}"
+                        ));
+                    }
+                    None => {
+                        failures.push(format!(
+                            "af_workflow[{mode_label}]@{win_w}x{win_h} review min-approvals row: failed to measure interactive hitbox count"
+                        ));
+                    }
+                }
+                if let Some(b) = child_bounds.first().copied() {
+                    let w = f32::from(b.size.width);
+                    let h = f32::from(b.size.height);
+                    println!(
+                        "REVIEW_MIN_APPROVALS[{mode_label}] {win_w}x{win_h}: w={w:.1} h={h:.1} hitboxes={interactive_hitbox_count:?} label={label}"
+                    );
+                    if w < 60.0 || h > 26.0 {
+                        failures.push(format!(
+                            "af_workflow[{mode_label}]@{win_w}x{win_h} review min-approvals fixed display: expected w>=60.0 && h<=26.0, got w={w:.1} h={h:.1}"
+                        ));
+                    }
+                    check_no_vertical_crush(
+                        &format!("af_workflow[{mode_label}]:review-min-approvals"),
+                        win_w,
+                        win_h,
+                        b,
+                        failures,
+                    );
+                } else {
+                    failures.push(format!(
+                        "af_workflow[{mode_label}]@{win_w}x{win_h}: missing review min-approvals child bounds"
+                    ));
+                }
+            } else {
+                failures.push(format!(
+                    "af_workflow[{mode_label}]@{win_w}x{win_h}: missing review min-approvals probe data"
+                ));
+            }
             let map = af_wf_probe.lock().expect("af_wf_probe");
             for (idx, label) in ["1. spec", "2. plan", "3. work"].iter().enumerate() {
                 let key = match idx {
@@ -1433,6 +1504,96 @@ fn audit_other_modals(
             b9c,
             failures,
         );
+    }
+
+    let custom_review_cases = [
+        (
+            "min-approvals-three",
+            "id: custom-three\nversion: 1\nkind: graph\nentry: work\nnodes:\n  work: {kind: agent_step, phase: executing}\n  review: {kind: review, phase: verifying, scope: run, min_approvals: 3}\n  done: {kind: done, disposition: pr}\nroutes:\n  work: {exited: review}\n  review: {approve: done, request-changes: work}\n",
+            "최소 승인 수: 3명 (고정)",
+        ),
+        (
+            "min-approvals-absent",
+            "# block comment\nid: custom-absent\nversion: 1\nkind: graph\nmodel: top-model\nentry: work\nnodes:\n  work:\n    kind: agent_step\n    phase: executing\n    model: work-model\n    effort: high\n  review:\n    kind: review\n    phase: verifying\n    scope: run\n  done:\n    kind: done\n    disposition: pr\nroutes:\n  work:\n    exited: review\n  review:\n    approve: done\n    request-changes: work\n",
+            "최소 승인 수: 2명 (고정)",
+        ),
+    ];
+    for (case_name, yaml_text, expected_label) in custom_review_cases {
+        *af_wf_review_probe.lock().expect("af_wf_review_probe") = None;
+        let custom_item = desk_protocol::AfCompositionItem {
+            id: case_name.to_string(),
+            selector: format!(".agent-flow/compositions/{case_name}.yaml"),
+            source: desk_protocol::AfCompositionSource::Custom,
+            read_only: false,
+            cloneable: true,
+            label: case_name.to_string(),
+            summary: case_name.to_string(),
+            disposition: Some(desk_protocol::AfCompositionDisposition::Pr),
+            rel_path: Some(format!(".agent-flow/compositions/{case_name}.yaml")),
+            yaml: Some(yaml_text.to_string()),
+            sha256: Some("b".repeat(64)),
+            valid: true,
+            digest_expanded: None,
+            fuel_bound: None,
+            errors: Vec::new(),
+            nodes: None,
+            edges: None,
+            nodes_summary: None,
+            has_active_run: Some(false),
+        };
+        af_wf.update(cx, |m, _| {
+            m.state.load_composition_item(&custom_item);
+            m.state.active_tab = AfWorkflowTab::Stages;
+            if let Some(review_idx) = m
+                .state
+                .parsed_graph
+                .as_ref()
+                .and_then(|g| g.nodes.iter().position(|n| n.kind == AfStageKind::Review))
+            {
+                m.state.selected_stage_idx = review_idx;
+            }
+        });
+        let _ = measure_scrim_modal(window, cx, 1280.0, 800.0, palette, af_wf.clone());
+        if let Some((child_bounds, interactive_hitbox_count, label)) = af_wf_review_probe
+            .lock()
+            .expect("af_wf_review_probe")
+            .clone()
+        {
+            if child_bounds.len() != 1 {
+                failures.push(format!(
+                    "af_workflow[{mode_label}]:{case_name} review min-approvals row: expected 1 read-only child, got {}",
+                    child_bounds.len()
+                ));
+            }
+            if interactive_hitbox_count != Some(0) {
+                failures.push(format!(
+                    "af_workflow[{mode_label}]:{case_name} review min-approvals row: expected 0 interactive hitboxes, got {interactive_hitbox_count:?}"
+                ));
+            }
+            if label != expected_label {
+                failures.push(format!(
+                    "af_workflow[{mode_label}]:{case_name} review min-approvals label: expected '{expected_label}', got '{label}'"
+                ));
+            }
+            if let Some(b) = child_bounds.first().copied() {
+                println!(
+                    "REVIEW_MIN_APPROVALS[{mode_label}] {case_name}: w={:.1} h={:.1} hitboxes={interactive_hitbox_count:?} label={label}",
+                    f32::from(b.size.width),
+                    f32::from(b.size.height)
+                );
+                check_no_vertical_crush(
+                    &format!("af_workflow[{mode_label}]:{case_name}"),
+                    1280.0,
+                    800.0,
+                    b,
+                    failures,
+                );
+            }
+        } else {
+            failures.push(format!(
+                "af_workflow[{mode_label}]:{case_name}: missing review min-approvals probe data"
+            ));
+        }
     }
 }
 
