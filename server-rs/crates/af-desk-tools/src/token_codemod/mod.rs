@@ -158,6 +158,7 @@ fn run(options: &Options, stdout: &mut dyn Write) -> Result<(), String> {
     let table = TokenTable::parse(&theme_src)?;
     let files = selected_files(options)?;
     let io = |e: std::io::Error| e.to_string();
+    writeln!(stdout, "rustfmt: {}", rustfmt_version()).map_err(io)?;
     match options.mode {
         Mode::Report => {
             let mut summaries = Vec::new();
@@ -180,34 +181,52 @@ fn run(options: &Options, stdout: &mut dyn Write) -> Result<(), String> {
             let apply = options.mode == Mode::Apply;
             let mut total = 0usize;
             let mut imports = 0usize;
-            let mut touched = 0usize;
+            let mut listing = Vec::new();
+            let mut outputs = Vec::new();
             for rel in &files {
                 let src = read(&options.root, rel)?;
                 let plan = plan_source(&src, &table).map_err(|e| format!("{rel}: {e}"))?;
                 if plan.is_empty() {
                     continue;
                 }
-                write_plan(stdout, rel, &plan).map_err(io)?;
+                write_plan(&mut listing, rel, &plan).map_err(io)?;
                 total += plan.substitutions.len();
                 imports += usize::from(plan.import.is_some());
-                touched += 1;
                 if apply {
-                    let path = options.root.join(rel);
                     let rewritten = keep_rustfmt_clean(&src, apply_plan(&src, &plan))
-                        .map_err(|e| format!("{rel}: {e}"))?;
-                    fs::write(&path, rewritten)
+                        .map_err(|e| format!("{rel}: {e}; no file was written"))?;
+                    outputs.push((options.root.join(rel), rewritten));
+                } else {
+                    outputs.push((options.root.join(rel), String::new()));
+                }
+            }
+            if apply {
+                for (path, content) in &outputs {
+                    fs::write(path, content)
                         .map_err(|e| format!("write {}: {e}", path.display()))?;
                 }
             }
+            stdout.write_all(&listing).map_err(io)?;
             let verb = if apply { "applied" } else { "dry-run" };
             writeln!(
                 stdout,
-                "{verb}: {total} substitutions and {imports} import edits in {touched} files"
+                "{verb}: {total} substitutions and {imports} import edits in {} files",
+                outputs.len()
             )
             .map_err(io)?;
         }
     }
     Ok(())
+}
+
+fn rustfmt_version() -> String {
+    Command::new(RUSTFMT)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map_or_else(|| "unavailable".to_string(), |v| v.trim().to_string())
 }
 
 fn keep_rustfmt_clean(original: &str, rewritten: String) -> Result<String, String> {

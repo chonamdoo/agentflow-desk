@@ -162,10 +162,72 @@ fn apply_keeps_every_px_value_and_matches_expected_output() {
     }
 
     let again = stdout(&run(&root, "--apply"));
+    let lines: Vec<&str> = again.lines().collect();
+    assert!(lines[0].starts_with("rustfmt: "), "{again}");
     assert_eq!(
-        again,
-        "applied: 0 substitutions and 0 import edits in 0 files\n"
+        lines[1..],
+        ["applied: 0 substitutions and 0 import edits in 0 files"]
     );
+}
+
+#[test]
+fn dirty_files_get_token_edits_without_reformatting() {
+    let root = fresh_copy("dirty");
+    let dirty = "use gpui::{Styled, div, px};\n\nuse crate::theme::space;\n\npub fn messy() -> impl Styled {\n    div().gap(px(8.0))  .p( px(6.0) ).w(px(240.0))\n}\n";
+    fs::write(root.join("messy.rs"), dirty).expect("write dirty file");
+    stdout(&run(&root, "--apply"));
+    let expected = "use gpui::{Styled, div, px};\n\nuse crate::theme::space;\n\npub fn messy() -> impl Styled {\n    div().gap(px(space::S2U))  .p( px(space::S1_5U) ).w(px(240.0))\n}\n";
+    assert_eq!(
+        fs::read_to_string(root.join("messy.rs")).expect("read"),
+        expected
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_formatter_failure_writes_no_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = fresh_copy("atomic");
+    fs::write(
+        root.join("zz_last.rs"),
+        "use gpui::{div, px};\n\nuse crate::theme::space;\n\npub fn last() {\n    div().gap(px(8.0));\n    let _ = \"FAIL_FORMAT\";\n}\n",
+    )
+    .expect("write failing file");
+    let fake_dir = root.with_file_name("token_codemod_atomic_bin");
+    fs::create_dir_all(&fake_dir).expect("fake bin dir");
+    let fake = fake_dir.join("rustfmt");
+    fs::write(
+        &fake,
+        "#!/bin/sh\ninput=$(cat)\ncase \"$input\" in *FAIL_FORMAT*) echo forced >&2; exit 1;; esac\nprintf '%s\\n' \"$input\"\n",
+    )
+    .expect("write fake rustfmt");
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let path = format!(
+        "{}:{}",
+        fake_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let snapshot: Vec<Vec<u8>> = TARGETS
+        .iter()
+        .chain(["zz_last.rs"].iter())
+        .map(|rel| fs::read(root.join(rel)).expect("read before"))
+        .collect();
+
+    let output = Command::new(BIN)
+        .env("PATH", path)
+        .args(["--root", &root.display().to_string(), "--apply"])
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no file was written"));
+    for (rel, before) in TARGETS.iter().chain(["zz_last.rs"].iter()).zip(&snapshot) {
+        assert_eq!(
+            &fs::read(root.join(rel)).expect("read after"),
+            before,
+            "{rel} was written although formatting failed"
+        );
+    }
 }
 
 #[test]

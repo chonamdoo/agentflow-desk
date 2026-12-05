@@ -384,8 +384,8 @@ FAIL L09 shared-inset  thread.composer/unsent-drafts@900x640/dark
 | 1 | S0 | 스파이크(§3.1 ①~④, §5.2 ①~④, gpui 최신판 확인). 제품 코드 변경 없음. 결과를 이 문서의 `[미확인]`에 반영 | `sh tools/gallery-spike.sh`가 조건 8개를 PASS/FAIL로 출력 | 없음 |
 | 2 | T0-a | `ADR-0008` §3.2 개정, `gpui-direct-design-value`(추가된 줄 검사)와 자체 시험 | `cargo test --manifest-path server-rs/Cargo.toml -p af-adr-lint`. 패널에 `px(13.0)` 한 줄을 더한 변이에서 `sh tools/lint-diff.sh --staged`가 실패하는 출력 | GPUI 스웜의 main 반영 |
 | 3 | T0-b | 기준선 파일, `--check-design-tokens`, `check-adr-ci.sh` 2단계 배선 | `sh tools/lint-diff.sh --base origin/main --check-design-tokens` 통과. 기준선 수를 1 올린 변이에서 실패 | T0-a, `af-review-gate` 작업과 순서 확인 |
-| 4 | T1-a | `design_tokens.rs`, `space`의 반 칸, `border::HAIRLINE`, `legacy` 모듈, codemod 도구(`af-desk-tools`의 새 bin, `--report`로 값 × 쓰임새 분류). 도구만 넣고 적용은 다음부터 | `cargo run --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-token-codemod -- --report` | T0-b |
-| 5 | T1-b… | 파일별 이전(순서는 §7.0). **값을 바꾸지 않는 치환만** 한다. 상수 대입이라 배치가 같다. 파일 하나나 작은 묶음에 PR 하나 | 그 파일의 기준선 수가 0이 된 diff, 기존 레이아웃 시험 16개 통과, G3가 있으면 "바뀐 화면 0" | T1-a |
+| 4 | T1-a | `space`의 반 칸, `border::HAIRLINE`, `legacy` 모듈, codemod 도구(`af-desk-tools`의 새 bin, `--report`로 값 × 쓰임새 분류). 도구만 넣고 적용은 다음부터 | `cargo run --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-token-codemod -- --report` | T0-b |
+| 5 | T1-b… | 파일별 이전(순서는 §7.0). `design_tokens.rs`는 첫 T1-b PR에서 그것을 처음 쓰는 파일과 함께 넣는다. 쓰는 곳 없이 먼저 넣지 않는다. **값을 바꾸지 않는 치환만** 한다. 상수 대입이라 배치가 같다. 파일 하나나 작은 묶음에 PR 하나 | 그 파일의 기준선 수가 0이 된 diff, 기존 레이아웃 시험 16개 통과, G3가 있으면 "바뀐 화면 0" | T1-a |
 | 6 | G1 | `gallery` feature, 등록부, 러너(패널 단계), 5크기 × 2테마, 정적 층, `ADR-0026`. 정적 층은 게이트에서 돌고, ubuntu CI에는 대기 목록 증가 금지 규칙만 들어간다(전체 정적 검사의 CI 배선은 G6). 결함이 잦았던 화면 5개부터: 봇 대화, 스레드 컴포저(복구 패널 포함), 프로젝트 헤더, 설정 일반, 봇 추가 모달 | `sh tools/gallery-gate.sh --only '*'`가 항목 수와 실행 시간을 출력(M6 실측). 갤러리를 지운 사본에서 제품 빌드 통과 | S0, GPUI 스웜의 main 반영 |
 | 7 | G2 | 트리 수집(D 또는 C), 노드 모델, L01~L03과 selftest. 관측 모드로 건수만 보고. G1에서 타이머 때문에 뺀 스레드 컴포저 `sending`(Busy) 상태를 고정 시계와 함께 다시 올린다 | `--gallery selftest` 전부 검출. 같은 커밋 두 번의 JSON 동일 | G1 |
 | 8 | G3 | 좌표 비교(기준 커밋 대조, 캐시), 시트 v1(와이어프레임) | 여백 하나를 바꾼 변이 커밋에서 그 화면만 "바뀜" | G2 |

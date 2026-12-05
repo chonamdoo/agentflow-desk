@@ -14,9 +14,11 @@ const BLOCK_INDENT: &str = "    ";
 #[derive(Debug, Clone, PartialEq)]
 pub struct UseStmt {
     pub range: Range<usize>,
+    pub item_start: usize,
     pub line: usize,
     pub path: String,
     pub conditional: bool,
+    pub public: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -37,28 +39,62 @@ pub fn file_scope_uses(src: &str, tokens: &[Token]) -> Vec<UseStmt> {
             depth += 1;
         } else if token.is_punct(src, "}") {
             depth = depth.saturating_sub(1);
-        } else if depth == 0 && token.is_ident(src, "use") {
+        } else if depth == 0
+            && token.is_ident(src, "use")
+            && let Some(visibility_start) = use_item_start(src, tokens, i)
+        {
             let Some(semi) = (i..tokens.len()).find(|k| tokens[*k].is_punct(src, ";")) else {
                 break;
             };
-            let is_plain = i == 0 || !tokens[i - 1].is_ident(src, "pub");
-            let conditional = attributes_before(src, tokens, i)
-                .into_iter()
-                .any(|body| is_cfg_attribute(src, &tokens[body]));
-            if is_plain {
-                uses.push(UseStmt {
-                    range: token.start..tokens[semi].end,
-                    line: token.line,
-                    path: join_tokens(src, &tokens[i + 1..semi]),
-                    conditional,
-                });
-            }
+            let attributes = attributes_before(src, tokens, visibility_start);
+            let conditional = attributes
+                .iter()
+                .any(|body| is_cfg_attribute(src, &tokens[body.clone()]));
+            let first = attributes
+                .last()
+                .map_or(visibility_start, |body| body.start - 2);
+            uses.push(UseStmt {
+                range: token.start..tokens[semi].end,
+                item_start: tokens[first].start,
+                line: token.line,
+                path: join_tokens(src, &tokens[i + 1..semi]),
+                conditional,
+                public: visibility_start != i,
+            });
             i = semi + 1;
             continue;
         }
         i += 1;
     }
     uses
+}
+
+fn use_item_start(src: &str, tokens: &[Token], use_at: usize) -> Option<usize> {
+    let Some(prev) = use_at.checked_sub(1) else {
+        return Some(use_at);
+    };
+    let before = tokens[prev];
+    if before.is_ident(src, "pub") {
+        return Some(prev);
+    }
+    if before.is_punct(src, ")") {
+        let mut depth = 0usize;
+        for k in (0..=prev).rev() {
+            if tokens[k].is_punct(src, ")") {
+                depth += 1;
+            } else if tokens[k].is_punct(src, "(") {
+                depth -= 1;
+                if depth == 0 {
+                    return k.checked_sub(1).filter(|v| tokens[*v].is_ident(src, "pub"));
+                }
+            }
+        }
+        return None;
+    }
+    [";", "}", "]"]
+        .iter()
+        .any(|p| before.is_punct(src, p))
+        .then_some(use_at)
 }
 
 pub fn theme_items(stmt: &UseStmt) -> Option<Vec<String>> {
@@ -91,7 +127,7 @@ pub fn imported_modules(uses: &[UseStmt], conditional: bool) -> BTreeSet<String>
 pub fn import_edit(src: &str, uses: &[UseStmt], needed: &BTreeSet<String>) -> Option<ImportEdit> {
     let theme_uses: Vec<&UseStmt> = uses
         .iter()
-        .filter(|u| !u.conditional && u.path.starts_with(THEME_PREFIX))
+        .filter(|u| !u.conditional && !u.public && u.path.starts_with(THEME_PREFIX))
         .collect();
     let added: Vec<String> = needed.iter().cloned().collect();
     if let Some(first) = theme_uses.first() {
@@ -123,7 +159,7 @@ pub fn import_edit(src: &str, uses: &[UseStmt], needed: &BTreeSet<String>) -> Op
         ),
     };
     let position = if insert.ends_with('\n') {
-        at.range.start
+        at.item_start
     } else {
         at.range.end
     };
@@ -138,11 +174,12 @@ pub fn import_edit(src: &str, uses: &[UseStmt], needed: &BTreeSet<String>) -> Op
 fn crate_use_block<'a>(src: &str, uses: &'a [UseStmt]) -> Option<Vec<&'a UseStmt>> {
     let first = uses
         .iter()
-        .position(|u| !u.conditional && u.path.starts_with(CRATE_PREFIX))?;
+        .position(|u| !u.conditional && !u.public && u.path.starts_with(CRATE_PREFIX))?;
     let mut block = vec![&uses[first]];
     for pair in uses[first..].windows(2) {
-        let gap = &src[pair[0].range.end..pair[1].range.start];
-        if pair[1].conditional || gap.matches('\n').count() > 1 || !gap.trim().is_empty() {
+        let gap = &src[pair[0].range.end..pair[1].item_start];
+        let separate = pair[1].conditional || pair[1].public;
+        if separate || gap.matches('\n').count() > 1 || !gap.trim().is_empty() {
             break;
         }
         block.push(&pair[1]);

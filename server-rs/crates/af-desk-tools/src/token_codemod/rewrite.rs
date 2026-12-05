@@ -195,6 +195,32 @@ mod tests {
     }
 
     #[test]
+    fn precise_capture_bounds_are_not_use_items() {
+        let src = "use gpui::px;\n\nfn f<'a>() -> impl Styled + use<'a> {\n    let x = 1;\n    div().gap(px(8.0))\n}\n";
+        let expected = "use gpui::px;\n\nuse crate::theme::space;\n\nfn f<'a>() -> impl Styled + use<'a> {\n    let x = 1;\n    div().gap(px(space::S2U))\n}\n";
+        assert_eq!(rewrite(src), expected);
+    }
+
+    #[test]
+    fn public_imports_count_and_restricted_visibility_keeps_its_cfg() {
+        let reexported = "pub use crate::theme::space;\n\nfn f() {\n    div().gap(px(8.0));\n}\n";
+        let expected =
+            "pub use crate::theme::space;\n\nfn f() {\n    div().gap(px(space::S2U));\n}\n";
+        assert_eq!(rewrite(reexported), expected);
+
+        let gated = "#[cfg(test)]\npub(crate) use crate::theme::space;\nuse crate::theme::radius;\n\nfn f() {\n    div().gap(px(8.0));\n}\n";
+        let expected = "#[cfg(test)]\npub(crate) use crate::theme::space;\nuse crate::theme::radius;\n\nfn f() {\n    div().gap(px(crate::theme::space::S2U));\n}\n";
+        assert_eq!(rewrite(gated), expected);
+    }
+
+    #[test]
+    fn new_import_goes_above_the_next_items_attributes() {
+        let src = "#[allow(unused_imports)]\nuse crate::ui_components::chip;\nuse crate::zeta::Zeta;\n\nfn f() {\n    div().gap(px(8.0));\n}\n";
+        let expected = "use crate::theme::space;\n#[allow(unused_imports)]\nuse crate::ui_components::chip;\nuse crate::zeta::Zeta;\n\nfn f() {\n    div().gap(px(space::S2U));\n}\n";
+        assert_eq!(rewrite(src), expected);
+    }
+
+    #[test]
     fn inline_modules_get_qualified_paths() {
         let src = "use crate::theme::space;\nmod inner {\n    fn f() {\n        div().gap(px(8.0));\n    }\n}\n";
         let expected = "use crate::theme::space;\nmod inner {\n    fn f() {\n        div().gap(px(crate::theme::space::S2U));\n    }\n}\n";

@@ -68,6 +68,23 @@ const BORDER: [&str; 7] = [
 ];
 
 const GPUI_CRATE: &str = "gpui";
+const ITEM_KEYWORDS: [&str; 15] = [
+    "fn",
+    "impl",
+    "struct",
+    "enum",
+    "union",
+    "trait",
+    "mod",
+    "const",
+    "static",
+    "type",
+    "use",
+    "unsafe",
+    "async",
+    "extern",
+    "macro_rules",
+];
 const REM_PX: f32 = 16.0;
 const BOX_SUFFIX_REMS: [(&str, f32); 29] = [
     ("0p5", 0.125),
@@ -536,20 +553,45 @@ pub fn test_item_ranges(src: &str, tokens: &[Token]) -> Vec<Range<usize>> {
 }
 
 fn item_end(src: &str, tokens: &[Token], start: usize) -> Option<usize> {
+    let in_list = !starts_item(src, tokens, start);
     let mut nesting = 0usize;
     for (offset, token) in tokens.get(start..)?.iter().enumerate() {
         let at = start + offset;
+        if token.kind != Kind::Punct {
+            continue;
+        }
         match token.text(src) {
-            "(" | "[" if token.kind == Kind::Punct => nesting += 1,
-            ")" | "]" if token.kind == Kind::Punct => nesting = nesting.saturating_sub(1),
-            ";" if token.kind == Kind::Punct && nesting == 0 => return Some(at),
-            "{" if token.kind == Kind::Punct && nesting == 0 => {
-                return matching_brace(src, tokens, at);
+            "(" | "[" => nesting += 1,
+            ")" | "]" | "}" if nesting == 0 => return Some(at.saturating_sub(1).max(start)),
+            ")" | "]" => nesting -= 1,
+            ";" if nesting == 0 => return Some(at),
+            "," if nesting == 0 && in_list => return Some(at),
+            "{" if nesting == 0 => {
+                let close = matching_brace(src, tokens, at)?;
+                let trailing_comma =
+                    in_list && tokens.get(close + 1).is_some_and(|t| t.is_punct(src, ","));
+                return Some(if trailing_comma { close + 1 } else { close });
             }
             _ => {}
         }
     }
     None
+}
+
+fn starts_item(src: &str, tokens: &[Token], start: usize) -> bool {
+    let mut k = start;
+    if tokens.get(k).is_some_and(|t| t.is_ident(src, "pub")) {
+        k += 1;
+        if tokens.get(k).is_some_and(|t| t.is_punct(src, "(")) {
+            let Some(close) = closing_paren(src, tokens, k) else {
+                return false;
+            };
+            k = close + 1;
+        }
+    }
+    tokens
+        .get(k)
+        .is_some_and(|t| t.kind == Kind::Ident && ITEM_KEYWORDS.contains(&t.text(src)))
 }
 
 pub fn matching_brace(src: &str, tokens: &[Token], open: usize) -> Option<usize> {
@@ -588,6 +630,14 @@ mod tests {
             .map(|s| (s.usage, s.resolution.token.as_deref()))
             .collect();
         assert_eq!(sites, vec![(Usage::Gap, Some("space::S2U"))]);
+    }
+
+    #[test]
+    fn test_only_fields_and_arms_end_at_their_own_comma() {
+        let src = "struct Options {\n    #[cfg(test)]\n    probe: bool,\n    width: f32,\n}\nimpl Options {\n    fn live() {\n        div().gap(px(8.0));\n    }\n}\nfn build() -> Options {\n    Options {\n        #[cfg(test)]\n        probe: true,\n        width: 1.0,\n    }\n}\nfn after_literal() {\n    div().gap(px(8.0));\n}\nfn pick(kind: Kind) {\n    match kind {\n        #[cfg(test)]\n        Kind::Probe => div().gap(px(8.0)),\n        Kind::Live => div().gap(px(8.0)),\n    };\n}\nfn tail() {\n    let o = Options {\n        width: 1.0,\n        #[cfg(test)]\n        probe: true\n    };\n    div().gap(px(8.0));\n}\n";
+        let scan = scan_source(src, &table());
+        let lines: Vec<usize> = scan.px_literals.iter().map(|s| s.line).collect();
+        assert_eq!(lines, vec![8, 19, 25, 34]);
     }
 
     #[test]
