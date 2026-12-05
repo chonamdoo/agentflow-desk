@@ -121,6 +121,7 @@ pub(crate) struct StreamTerminal {
     pub(crate) transient_error: Option<String>,
     pub(crate) saw_text: bool,
     pub(crate) completed: bool,
+    pub(crate) saw_json_record: bool,
 }
 
 impl StreamTerminal {
@@ -162,10 +163,6 @@ impl StreamTerminal {
 pub(crate) fn is_fatal_cli_error_record(val: &Value) -> bool {
     val.get("is_error").and_then(Value::as_bool) == Some(true)
         || val.get("type").and_then(Value::as_str) == Some("turn.failed")
-}
-
-pub(crate) fn stdout_is_json_stream(stdout: &str) -> bool {
-    stdout.trim_start().starts_with(['{', '['])
 }
 
 fn cap_stream_terminal_text(text: &str, cap: usize) -> String {
@@ -623,7 +620,7 @@ where
             if status.success() && !failed {
                 let mut parsed =
                     parse_captured_output_for_dialect(dialect, &stdout, truncated, streamed_files);
-                if truncated && stdout_is_json_stream(&stdout) {
+                if truncated && stream_terminal.saw_json_record {
                     parsed.text = stream_terminal.text.unwrap_or_default();
                 }
                 let machine_fallback =
@@ -1646,6 +1643,7 @@ impl StreamingUsageTracker {
     }
 
     fn observe_stream_terminal(&mut self, value: &Value) {
+        self.stream_terminal.saw_json_record = true;
         match value {
             Value::Array(items) => {
                 for item in items.iter().filter(|item| item.is_object()) {
@@ -3013,5 +3011,19 @@ done
                 .text
                 .ends_with("[stdout truncated at 1048576 bytes]")
         );
+    }
+
+    #[tokio::test]
+    async fn codex_banner_before_jsonl_past_cap_keeps_the_final_message() {
+        let body = format!(
+            r#"printf '%s\n' 'Reading prompt from stdin...'
+printf '%s\n' '{{"type":"thread.started","thread_id":"t-banner"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_message","text":"early"}}}}'
+{PAST_STDOUT_CAP}printf '%s\n' '{{"type":"item.completed","item":{{"id":"m2","type":"agent_message","text":"final answer"}}}}'
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}}}}'
+"#
+        );
+        let output = run_fake_codex(&body).await.expect("turn succeeds");
+        assert_eq!(output.parsed.text, "final answer");
     }
 }

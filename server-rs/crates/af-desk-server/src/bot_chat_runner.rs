@@ -32,7 +32,7 @@ use crate::providers::drivers::{
     JsonStreamIngestor, ProviderCli, StreamTerminal, StreamingUsageTracker, TurnHandles,
     bind_api_key_env_for_spec, execute_managed_one_shot, frame_prompt, json_f64, json_i64,
     non_empty_trimmed, parse_json_objects_rev, parse_json_values_fwd, parse_single_json_payload,
-    resolve_account_env_for_spec, run_turn_with_evidence, stdout_is_json_stream,
+    resolve_account_env_for_spec, run_turn_with_evidence,
 };
 use crate::providers::{
     AccountRuntimeEnv as ProviderAccountRuntimeEnv, BotRouting, BotTurnContext, BotWriteMode,
@@ -583,7 +583,7 @@ where
     if out.status.success() && !failed {
         let mut parsed =
             parse_legacy_subagent_output(&out.stdout, out.stdout_truncated, out.streamed_files);
-        if out.stdout_truncated && stdout_is_json_stream(&out.stdout) {
+        if out.stdout_truncated && out.stream_terminal.saw_json_record {
             parsed.text = out.stream_terminal.text.clone().unwrap_or_default();
         }
         let machine_fallback =
@@ -8523,5 +8523,17 @@ done
 "#;
         let output = run_fake_cursor(body).await.expect("turn succeeds");
         assert!(output.parsed.text.starts_with("plain ppp"));
+    }
+
+    #[tokio::test]
+    async fn legacy_banner_before_jsonl_past_cap_keeps_the_final_result() {
+        let body = format!(
+            r#"printf '%s\n' 'Cursor Agent starting...'
+printf '%s\n' '{{"type":"assistant","text":"early"}}'
+{PAST_STDOUT_CAP}printf '%s\n' '{{"type":"result","subtype":"success","result":"cursor final"}}'
+"#
+        );
+        let output = run_fake_cursor(&body).await.expect("turn succeeds");
+        assert_eq!(output.parsed.text, "cursor final");
     }
 }
