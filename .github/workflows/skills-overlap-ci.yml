@@ -62,13 +62,11 @@ jobs:
           no_base=""
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
             base="${PR_BASE_SHA}"
-          elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
-            if [[ -n "${PUSH_BEFORE_SHA}" && ! "${PUSH_BEFORE_SHA}" =~ ^0+$ ]]; then
-              base="${PUSH_BEFORE_SHA}"
-            else
-              base="$(git rev-parse --verify -q 'HEAD^1' || true)"
-              [[ -n "${base}" ]] || no_base="1"
-            fi
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" && -n "${PUSH_BEFORE_SHA}" && ! "${PUSH_BEFORE_SHA}" =~ ^0+$ ]]; then
+            base="${PUSH_BEFORE_SHA}"
+          else
+            base="$(git rev-parse --verify -q 'HEAD^1' || true)"
+            [[ -n "${base}" ]] || no_base="1"
           fi
           echo "sha=${base}" >> "${GITHUB_OUTPUT}"
           echo "none=${no_base}" >> "${GITHUB_OUTPUT}"

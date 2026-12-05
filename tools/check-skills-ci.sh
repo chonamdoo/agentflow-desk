@@ -163,7 +163,7 @@ fi
 if [[ "${NO_BASE}" -eq 0 && -z "${BASE_LOCK}" ]]; then
   BASE_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --verify -q "${BASE_REF}^{commit}" || true)"
   if [[ -z "${BASE_COMMIT}" ]]; then
-    git -C "${REPO_ROOT}" fetch --no-tags origin "${BASE_REF}" || true
+    git -C "${REPO_ROOT}" fetch --no-tags origin "${BASE_REF#origin/}" || true
     BASE_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --verify -q "${BASE_REF}^{commit}" || true)"
   fi
   if [[ -z "${BASE_COMMIT}" ]]; then

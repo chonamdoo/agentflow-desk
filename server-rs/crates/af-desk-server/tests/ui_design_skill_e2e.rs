@@ -177,6 +177,20 @@ fn boot_backfill_moves_a_bot_off_a_revoked_default_release() {
         Ok(())
     })
     .expect("pin the bot to the revoked release");
+    let installed_dir = bots_root
+        .join(&bot_id)
+        .join("skills/multi-platform-ui-design");
+    fs::remove_dir_all(&installed_dir).expect("remove installed skill dir");
+    for (rel, bytes) in &revoked.files {
+        let path = installed_dir.join(rel);
+        fs::create_dir_all(path.parent().expect("file parent")).expect("create stale dir");
+        fs::write(&path, bytes).expect("write stale revoked file");
+    }
+    assert!(
+        fs::read_to_string(installed_dir.join("references/platform-token-mapping.md"))
+            .expect("read stale reference")
+            .contains("`env(safe-area-inset-*)`")
+    );
 
     let installed_tree = |db: &DeskDb| {
         db.list_bot_skills(&bot_id)
