@@ -286,3 +286,33 @@ origin = "issue-194-part2"
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/desk-gpui-workflows-no-qa-or-transport/positive"
 negative = ".agent-flow/checks/fixtures/desk-gpui-workflows-no-qa-or-transport/negative"
+
+[[rules]]
+id = "agy-no-credential-io"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "server-rs 크레이트는 .gemini·antigravity-cli 자격 증명 파일을 읽거나 복사·이동하지 않고 키체인 조회 API와 security CLI를 호출하지 않는다 (is_agy_dir_initialized 존재 확인만 허용)"
+scope_globs = ["server-rs/crates/**"]
+command = [".agent-flow/checks/agy-no-credential-io.sh"]
+timeout_sec = 30
+origin = "ADR-0028"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/agy-no-credential-io/positive"
+negative = ".agent-flow/checks/fixtures/agy-no-credential-io/negative"
+
+[[rules]]
+id = "agy-argv-allowlist"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "agy 실행 파일 호출은 허용된 모듈에만 두고 약관 경계 금지 플래그를 소스에 넣지 않는다"
+scope_globs = ["server-rs/crates/**/*.rs"]
+command = [".agent-flow/checks/agy-argv-allowlist.sh"]
+timeout_sec = 30
+origin = "ADR-0028"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/agy-argv-allowlist/positive"
+negative = ".agent-flow/checks/fixtures/agy-argv-allowlist/negative"
