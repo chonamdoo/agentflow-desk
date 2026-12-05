@@ -1173,8 +1173,14 @@ fn remote_image_upstream_reply(path: &str, port: u16) -> Vec<u8> {
         out
     };
     let oversized = vec![0u8; MAX_REMOTE_IMAGE_BYTES + 1];
-    match path {
+    match path.split('?').next().unwrap_or_default() {
         "/ok.png" => ok(Some("image/png"), REMOTE_IMAGE_PNG, true),
+        "/early-hints.png" => {
+            let mut out =
+                b"HTTP/1.1 103 Early Hints\r\nLink: </ok.png>; rel=preload\r\n\r\n".to_vec();
+            out.extend(ok(Some("image/png"), REMOTE_IMAGE_PNG, true));
+            out
+        }
         "/redirect-ok" => redirect("/ok.png".to_string()),
         "/redirect-loopback" => redirect(format!("http://127.0.0.1:{port}/ok.png")),
         "/redirect-private" => redirect(format!("http://10.0.0.7:{port}/ok.png")),
@@ -1368,17 +1374,44 @@ async fn remote_image_fetch_requires_single_use_grant_and_blocks_private_hosts()
     assert_eq!(body, REMOTE_IMAGE_PNG);
     assert_eq!(headers["content-type"], "image/png");
     assert_eq!(headers["x-content-type-options"], "nosniff");
-    assert!(
-        headers["content-security-policy"]
-            .to_str()
-            .expect("csp")
-            .contains("sandbox")
+    assert_eq!(
+        headers["content-security-policy"],
+        "default-src 'none'; style-src 'unsafe-inline'; sandbox"
     );
     assert_eq!(hit_count(&hits, "/ok.png"), 1);
     let (st, _, body) = send_raw(port, "GET", &format!("/api/remote-image/{id}"), None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(error_code(&body), "image_not_found");
     assert_eq!(hit_count(&hits, "/ok.png"), 1);
+
+    let bracketed = "/ok.png?filter[w]=800";
+    let (st, _, body) = fetch_remote_image_via_grant(port, &public(bracketed)).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, REMOTE_IMAGE_PNG);
+    assert_eq!(hit_count(&hits, bracketed), 1);
+
+    let (st, _, body) = fetch_remote_image_via_grant(port, &public("/early-hints.png")).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, REMOTE_IMAGE_PNG);
+
+    let rebinding_host = "203.0.113.11";
+    state.batch2_state.set_test_remote_image_resolution(
+        &format!("{rebinding_host}:{up_port}"),
+        Some(vec![up_addr]),
+    );
+    let (st, _, body) = fetch_remote_image_via_grant(
+        port,
+        &format!("http://{rebinding_host}:{up_port}/rebound.png"),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(error_code(&body), "ssrf_blocked");
+    assert_eq!(hit_count(&hits, "/rebound.png"), 0);
 
     let (st, _, body) = fetch_remote_image_via_grant(port, &public("/redirect-ok")).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -1427,4 +1460,39 @@ async fn remote_image_fetch_requires_single_use_grant_and_blocks_private_hosts()
     srv_task.abort();
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn remote_image_url_guard_blocks_reserved_ranges() {
+    for blocked in [
+        "http://0.1.2.3/a.png",
+        "http://0.255.255.255/a.png",
+        "http://198.18.0.1/a.png",
+        "http://198.19.255.254/a.png",
+        "http://240.0.0.1/a.png",
+        "http://254.1.2.3/a.png",
+        "http://[64:ff9b::808:808]/a.png",
+        "http://[64:ff9b::7f00:1]/a.png",
+        "http://[2002:808:808::1]/a.png",
+        "http://[2002:7f00:1::1]/a.png",
+    ] {
+        assert!(
+            validate_ssrf_remote_image_url(blocked).is_err(),
+            "{blocked} must be blocked"
+        );
+    }
+    for allowed in [
+        "http://1.0.0.1/a.png",
+        "http://198.17.255.254/a.png",
+        "http://198.20.0.1/a.png",
+        "http://203.0.113.10/a.png",
+        "http://[64:ff9c::808:808]/a.png",
+        "http://[2001:4860::8888]/a.png",
+        "http://[2003::1]/a.png",
+    ] {
+        assert!(
+            validate_ssrf_remote_image_url(allowed).is_ok(),
+            "{allowed} must stay allowed"
+        );
+    }
 }

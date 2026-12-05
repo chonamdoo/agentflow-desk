@@ -29,6 +29,7 @@ use crate::routes_batch1::Batch1Context;
 use crate::routes_wave0::{HostRuntimeState, json_error_opts};
 
 const GRANT_TTL: Duration = Duration::from_secs(60);
+pub const MAX_REMOTE_IMAGE_GRANTS: usize = 200;
 const PAIR_CODE_TTL: Duration = Duration::from_secs(300);
 const MOBILE_SESSION_DAYS: i64 = 30;
 const MAX_ACTIVE_PAIR_CODES: usize = 64;
@@ -137,7 +138,12 @@ pub struct VerifiedMobileSession {
 #[derive(Default)]
 pub struct Batch2State {
     pub remote_image_grants: Mutex<HashMap<String, (String, Instant)>>,
+    #[cfg(any(test, feature = "test-support"))]
     remote_image_connect_overrides: Mutex<HashMap<String, std::net::SocketAddr>>,
+    #[cfg(any(test, feature = "test-support"))]
+    remote_image_resolve_overrides: Mutex<HashMap<String, Vec<std::net::SocketAddr>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    remote_image_grant_ttl: Mutex<Option<Duration>>,
     pub ws_tickets: Mutex<HashMap<String, Instant>>,
     pub diagnostics: Mutex<DiagnosticsState>,
     pub setup_status_cache: crate::setup_status::SetupStatusCache,
@@ -150,13 +156,45 @@ impl Batch2State {
     pub fn issue_remote_image_grant(&self, url: String) -> (String, String) {
         let id = new_uuid();
         let now = Instant::now();
-        let expires_at = (Utc::now() + chrono::Duration::seconds(GRANT_TTL.as_secs() as i64))
+        let ttl = self.remote_image_grant_ttl();
+        let expires_at = (Utc::now() + chrono::Duration::milliseconds(ttl.as_millis() as i64))
             .to_rfc3339_opts(SecondsFormat::Millis, true);
         if let Ok(mut map) = self.remote_image_grants.lock() {
             map.retain(|_, (_, exp)| *exp > now);
-            map.insert(id.clone(), (url, now + GRANT_TTL));
+            while map.len() >= MAX_REMOTE_IMAGE_GRANTS {
+                let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(key, _)| key.clone())
+                else {
+                    break;
+                };
+                map.remove(&oldest);
+            }
+            map.insert(id.clone(), (url, now + ttl));
         }
         (id, expires_at)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn remote_image_grant_ttl(&self) -> Duration {
+        self.remote_image_grant_ttl
+            .lock()
+            .ok()
+            .and_then(|ttl| *ttl)
+            .unwrap_or(GRANT_TTL)
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn remote_image_grant_ttl(&self) -> Duration {
+        GRANT_TTL
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_remote_image_grant_ttl(&self, ttl: Option<Duration>) {
+        if let Ok(mut guard) = self.remote_image_grant_ttl.lock() {
+            *guard = ttl;
+        }
     }
 
     pub fn take_remote_image_grant(&self, id: &str) -> Option<String> {
@@ -166,6 +204,7 @@ impl Batch2State {
         map.remove(id).map(|(url, _)| url)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_test_remote_image_connect_override(
         &self,
         authority: &str,
@@ -183,6 +222,7 @@ impl Batch2State {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn remote_image_connect_override(
         &self,
         authority: &str,
@@ -192,6 +232,36 @@ impl Batch2State {
             .ok()?
             .get(authority)
             .copied()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_remote_image_resolution(
+        &self,
+        authority: &str,
+        addrs: Option<Vec<std::net::SocketAddr>>,
+    ) {
+        if let Ok(mut map) = self.remote_image_resolve_overrides.lock() {
+            match addrs {
+                Some(addrs) => {
+                    map.insert(authority.to_string(), addrs);
+                }
+                None => {
+                    map.remove(authority);
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn remote_image_resolution(
+        &self,
+        authority: &str,
+    ) -> Option<Vec<std::net::SocketAddr>> {
+        self.remote_image_resolve_overrides
+            .lock()
+            .ok()?
+            .get(authority)
+            .cloned()
     }
 
     pub fn issue_ws_ticket(&self) -> String {
@@ -1012,7 +1082,48 @@ pub async fn try_handle_batch2(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_pair_host, normalize_pair_scope, pair_verification_code};
+    use super::{
+        Batch2State, MAX_REMOTE_IMAGE_GRANTS, normalize_pair_host, normalize_pair_scope,
+        pair_verification_code,
+    };
+
+    #[test]
+    fn remote_image_grants_are_capped_and_evict_the_oldest_first() {
+        let state = Batch2State::default();
+        let (first, _) = state.issue_remote_image_grant("https://img.example/first.png".into());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let (second, _) = state.issue_remote_image_grant("https://img.example/second.png".into());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let mut last = String::new();
+        for n in 0..MAX_REMOTE_IMAGE_GRANTS - 1 {
+            last = state
+                .issue_remote_image_grant(format!("https://img.example/{n}.png"))
+                .0;
+        }
+        let held = state.remote_image_grants.lock().expect("grants").len();
+        assert_eq!(held, MAX_REMOTE_IMAGE_GRANTS);
+        assert_eq!(state.take_remote_image_grant(&first), None);
+        assert_eq!(
+            state.take_remote_image_grant(&second).as_deref(),
+            Some("https://img.example/second.png")
+        );
+        assert!(state.take_remote_image_grant(&last).is_some());
+    }
+
+    #[test]
+    fn remote_image_grant_expires_after_its_ttl() {
+        let state = Batch2State::default();
+        state.set_test_remote_image_grant_ttl(Some(std::time::Duration::from_millis(30)));
+        let (expired, _) = state.issue_remote_image_grant("https://img.example/old.png".into());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(state.take_remote_image_grant(&expired), None);
+        state.set_test_remote_image_grant_ttl(None);
+        let (live, _) = state.issue_remote_image_grant("https://img.example/live.png".into());
+        assert_eq!(
+            state.take_remote_image_grant(&live).as_deref(),
+            Some("https://img.example/live.png")
+        );
+    }
 
     #[test]
     fn pair_verification_code_matches_golden_vector() {
