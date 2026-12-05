@@ -178,6 +178,9 @@ impl ServerFixture {
         fs::create_dir_all(&lock_home).expect("create lock dir");
         fs::create_dir_all(&data_dir).expect("create data dir");
         let af = FakeAf::install(&root.join("bin"));
+        let state_root = root.join("state-a");
+        fs::create_dir_all(&state_root).expect("create state root");
+        af.knob("state_root", &state_root.display().to_string());
         fs::write(
             data_dir.join("tools.lock.json"),
             json!({ "schema": 1, "af": { "path": af.bin.display().to_string() } }).to_string(),
@@ -258,20 +261,24 @@ impl ServerFixture {
         (status, serde_json::from_slice(&raw).expect("parse json"))
     }
 
+    async fn route_start_raw(&self, repo: &Path, card: &str, extra: Value) -> (StatusCode, Value) {
+        let mut body = json!({
+            "project": repo.display().to_string(),
+            "card": card,
+            "task": "hello",
+            "human": false,
+            "host": "client-chosen-host"
+        });
+        if let (Some(dst), Some(src)) = (body.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        self.request(Method::POST, "/api/af/start", body).await
+    }
+
     async fn route_start(&self, repo: &Path, card: &str) -> Value {
-        let (st, body) = self
-            .request(
-                Method::POST,
-                "/api/af/start",
-                json!({
-                    "project": repo.display().to_string(),
-                    "card": card,
-                    "task": "hello",
-                    "human": false,
-                    "host": "client-chosen-host"
-                }),
-            )
-            .await;
+        let (st, body) = self.route_start_raw(repo, card, json!({})).await;
         assert_eq!(st, StatusCode::OK, "{body}");
         body
     }
@@ -470,17 +477,97 @@ async fn invoker_delegation_start_passes_host_and_core_grammar_origin() {
 }
 
 #[tokio::test]
-async fn invoker_start_omits_host_when_host_id_is_unavailable() {
+async fn invoker_route_start_fails_closed_when_host_id_is_unavailable() {
     let fx = ServerFixture::start("nohost").await;
     fx.af.knob("host_id_fail", "1");
     let repo = fx.create_git_repo("repo-nohost");
 
+    let (st, body) = fx.route_start_raw(&repo, "c-nohost", json!({})).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "host_id_unavailable", "{body}");
+    assert!(fx.af.calls_of(("start", "")).is_empty());
+    assert_eq!(fx.af.calls_of(("host", "id")).len(), 1);
+
+    fs::remove_file(fx.af.state.join("host_id_fail")).expect("clear knob");
     let res = fx.route_start(&repo, "c-nohost").await;
     assert_eq!(res["code"], 0, "{res}");
     let starts = fx.af.calls_of(("start", ""));
     assert_eq!(starts.len(), 1);
-    assert!(!starts[0].argv.iter().any(|a| a == "--host"), "{starts:?}");
+    assert_eq!(starts[0].flag("--host"), Some(FAKE_HOST_ID));
     assert!(!starts[0].argv.iter().any(|a| a == "client-chosen-host"));
+}
+
+#[tokio::test]
+async fn invoker_delegation_fails_closed_when_host_id_is_unavailable() {
+    let fx = ServerFixture::start("deleg-nohost").await;
+    fx.af.knob("host_id_fail", "1");
+    let repo = fx.create_git_repo("repo-deleg-nohost");
+
+    let commit = fx.commit_room_card_delegation(&repo).await;
+    assert_eq!(commit["execution"]["delegated"], false, "{commit}");
+    assert_eq!(
+        commit["execution"]["fallbackReasonCode"], "host_id_unavailable",
+        "{commit}"
+    );
+    assert!(fx.af.calls_of(("start", "")).is_empty());
+    let records = fx
+        .open_db()
+        .list_af_delegations(Some("proj-attach"), None)
+        .expect("list delegations");
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].status, "FAILED");
+    let receipt = records[0].receipt_json.clone().expect("receipt");
+    assert_eq!(receipt["fallbackReasonCode"], "host_id_unavailable");
+}
+
+#[tokio::test]
+async fn invoker_route_start_rejects_client_host_in_argv_before_any_af_call() {
+    let fx = ServerFixture::start("argv-host").await;
+    let repo = fx.create_git_repo("repo-argv-host");
+    for extra in [
+        json!(["--host", FAKE_HOST_ID]),
+        json!([format!("--host={FAKE_HOST_ID}")]),
+    ] {
+        let (st, body) = fx
+            .route_start_raw(&repo, "c-argv", json!({ "argv": extra }))
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+    }
+    assert!(fx.af.calls().is_empty(), "{:?}", fx.af.calls());
+}
+
+#[tokio::test]
+async fn invoker_host_id_cache_follows_the_resolved_state_root() {
+    let fx = ServerFixture::start("roots").await;
+    let repo = fx.create_git_repo("repo-roots");
+    let id_a = "0190a1b2-c3d4-7e5f-8a9b-0000000000aa";
+    let id_b = "0190a1b2-c3d4-7e5f-8a9b-0000000000bb";
+    fs::write(fx.root.join("state-a").join("host-id"), format!("{id_a}\n")).expect("host-id a");
+    let root_b = fx.root.join("state-b");
+    fs::create_dir_all(&root_b).expect("create state-b");
+    fs::write(root_b.join("host-id"), format!("{id_b}\n")).expect("host-id b");
+
+    assert_eq!(fx.route_start(&repo, "c-a1").await["code"], 0);
+    assert_eq!(fx.route_start(&repo, "c-a2").await["code"], 0);
+    fx.af.knob("state_root", &root_b.display().to_string());
+    assert_eq!(fx.route_start(&repo, "c-b1").await["code"], 0);
+
+    let hosts: Vec<Option<String>> = fx
+        .af
+        .calls_of(("start", ""))
+        .iter()
+        .map(|c| c.flag("--host").map(ToString::to_string))
+        .collect();
+    assert_eq!(
+        hosts,
+        vec![
+            Some(id_a.to_string()),
+            Some(id_a.to_string()),
+            Some(id_b.to_string())
+        ]
+    );
+    assert_eq!(fx.af.calls_of(("host", "id")).len(), 2);
 }
 
 #[tokio::test]
@@ -583,6 +670,7 @@ async fn invoker_spawn_af_supervised_outlives_its_handle_and_logs_the_call() {
         argv: &argv,
         stdout: Stdio::null(),
         stderr: Stdio::null(),
+        publish_credential: None,
     })
     .await
     .expect("spawn supervised af");
@@ -631,12 +719,58 @@ async fn invoker_spawn_af_supervised_refuses_anything_but_scope_exec() {
         argv: &argv,
         stdout: Stdio::null(),
         stderr: Stdio::null(),
+        publish_credential: None,
     })
     .await
     .expect_err("non scope exec argv must be refused");
     assert_eq!(err.code, "af_supervised_argv_invalid");
+    let no_separator: Vec<String> = ["scope", "exec", "--run", "r", "--attempt", "1", "/bin/true"]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let err = spawn_af_supervised(AfSupervisedSpawn {
+        home_dir: &home,
+        cwd: &home,
+        argv: &no_separator,
+        stdout: Stdio::null(),
+        stderr: Stdio::null(),
+        publish_credential: None,
+    })
+    .await
+    .expect_err("scope exec without `--` must be refused");
+    assert_eq!(err.code, "af_supervised_argv_invalid");
     assert!(af.calls().is_empty());
     assert!(!home.join("af-calls.jsonl").exists());
+
+    let good: Vec<String> = [
+        "scope",
+        "exec",
+        "--run",
+        "r",
+        "--attempt",
+        "1",
+        "--",
+        "/bin/true",
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect();
+    let missing_cwd = root.join("no-such-dir");
+    let err = spawn_af_supervised(AfSupervisedSpawn {
+        home_dir: &home,
+        cwd: &missing_cwd,
+        argv: &good,
+        stdout: Stdio::null(),
+        stderr: Stdio::null(),
+        publish_credential: None,
+    })
+    .await
+    .expect_err("spawn in a missing cwd must fail");
+    assert_eq!(err.code, "af_invoke_failed", "{err:?}");
+    assert!(
+        !home.join("af-calls.jsonl").exists(),
+        "a spawn that never started must not be audited as a call"
+    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -827,5 +961,211 @@ fn invoker_fake_af_records_host_human_marker_and_term() {
     assert_eq!(exit.code(), Some(143));
     assert_eq!(af.run_file(&hosted, "signals").trim(), "TERM");
     assert_eq!(af.board_run(&hosted)["card_state"], "IDLE");
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn scope_exec_with<'a>(
+    run: &'a str,
+    status: &'a str,
+    flags: &[&'a str],
+    worker: &'a str,
+) -> Vec<&'a str> {
+    let mut out = vec!["scope", "exec", "--run", run];
+    out.extend_from_slice(flags);
+    out.extend([
+        "--attempt",
+        "1",
+        "--status-file",
+        status,
+        "--",
+        "/bin/sh",
+        "-c",
+        worker,
+    ]);
+    out
+}
+
+#[test]
+fn invoker_fake_af_failed_worker_does_not_advance_the_run() {
+    let root = temp_root("fake-fail");
+    let af = FakeAf::install(&root.join("bin"));
+    let run = af.start_run("card:f1", Some(FAKE_HOST_ID));
+    let status = root.join("s.json").display().to_string();
+    let out = af.run(&scope_exec_with(
+        &run,
+        &status,
+        &["--role", "worker"],
+        "exit 7",
+    ));
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    let board = af.board_run(&run);
+    assert_eq!(board["turns"], 0);
+    assert_eq!(board["desired"], "live");
+    assert_eq!(board["card_state"], "IDLE");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn invoker_fake_af_checks_role_task_host_and_keeps_exec_args() {
+    let root = temp_root("fake-args");
+    let af = FakeAf::install(&root.join("bin"));
+    let status_path = root.join("s.json");
+    let status = status_path.display().to_string();
+
+    let bad_host = af.run(&[
+        "start",
+        "--origin",
+        "card:a1",
+        "--host",
+        "not-a-uuid",
+        "task",
+    ]);
+    assert_eq!(bad_host.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_host.stdout).contains("invalid_host"));
+
+    let out = af.run(&[
+        "start",
+        "--origin",
+        "card:a2",
+        "--host",
+        FAKE_HOST_ID,
+        "--exec-arg",
+        "--permission-mode",
+        "--exec-arg",
+        "acceptEdits",
+        "task",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let requested: Value = serde_json::from_str(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .expect("requested line"),
+    )
+    .expect("requested json");
+    let run = requested["run"].as_str().expect("run").to_string();
+    assert_eq!(
+        af.board_run(&run)["exec_args"],
+        json!(["--permission-mode", "acceptEdits"])
+    );
+
+    let no_role = af.run(&scope_exec_with(&run, &status, &[], "true"));
+    assert_eq!(no_role.status.code(), Some(2));
+    assert_eq!(
+        status_file_scope(&status_path).expect("status")["code"],
+        "invalid_args"
+    );
+    let task_role = af.run(&scope_exec_with(&run, &status, &["--role", "task"], "true"));
+    assert_eq!(task_role.status.code(), Some(2));
+    assert_eq!(
+        status_file_scope(&status_path).expect("status")["code"],
+        "invalid_args"
+    );
+    let wrong_task = af.run(&scope_exec_with(
+        &run,
+        &status,
+        &["--role", "worker", "--task", "t9"],
+        "true",
+    ));
+    assert_eq!(wrong_task.status.code(), Some(2));
+    assert_eq!(
+        status_file_scope(&status_path).expect("status")["code"],
+        "stale_attempt"
+    );
+    let ok = af.run(&scope_exec_with(
+        &run,
+        &status,
+        &["--role", "worker", "--task", "t1"],
+        "true",
+    ));
+    assert_eq!(ok.status.code(), Some(0));
+    assert_eq!(af.board_run(&run)["turns"], 1);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn invoker_fake_af_abort_right_after_admitted_always_stops_the_worker() {
+    let root = temp_root("fake-abort-race");
+    let af = FakeAf::install(&root.join("bin"));
+    for i in 0..5 {
+        let run = af.start_run(&format!("card:race{i}"), None);
+        let status_path = root.join(format!("race{i}.json"));
+        let mut supervisor = Command::new(&af.bin)
+            .args(scope_exec_with(
+                &run,
+                &status_path.display().to_string(),
+                &["--role", "worker"],
+                "while :; do sleep 0.05; done",
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn supervisor");
+        wait_until("admitted", || {
+            status_file_scope(&status_path).is_some_and(|v| v["scope"] == "admitted")
+        });
+        assert_eq!(af.run(&["abort", "--run", &run]).status.code(), Some(0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exited = loop {
+            if let Some(code) = supervisor.try_wait().expect("try_wait") {
+                break Some(code);
+            }
+            if Instant::now() > deadline {
+                let _ = supervisor.kill();
+                let _ = supervisor.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(exited.is_some(), "worker survived abort on round {i}");
+        assert_eq!(af.board_run(&run)["card_state"], "CANCELLED");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn invoker_fake_af_call_records_stay_whole_under_concurrency() {
+    let root = temp_root("fake-log");
+    let af = FakeAf::install(&root.join("bin"));
+    let args: Vec<String> = (0..40).map(|i| format!("--project=p{i:03}")).collect();
+    let mut kids = Vec::new();
+    for _ in 0..24 {
+        kids.push(
+            Command::new(&af.bin)
+                .arg("status")
+                .args(&args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn fake af"),
+        );
+    }
+    for mut kid in kids {
+        let _ = kid.wait();
+    }
+    let raw = fs::read_to_string(af.state.join("calls.log")).expect("calls.log");
+    let mut in_record = false;
+    let mut arg_count = 0usize;
+    let mut records = 0usize;
+    for line in raw.lines() {
+        match line {
+            "CALL" => {
+                assert!(!in_record, "interleaved record");
+                in_record = true;
+                arg_count = 0;
+            }
+            "END" => {
+                assert!(in_record, "END without CALL");
+                assert_eq!(arg_count, 41, "record lost or gained args");
+                in_record = false;
+                records += 1;
+            }
+            l if l.starts_with("ARG ") => arg_count += 1,
+            l if l.starts_with("HUMAN ") => {}
+            other => panic!("unexpected line {other:?}"),
+        }
+    }
+    assert_eq!(records, 24);
     let _ = fs::remove_dir_all(&root);
 }

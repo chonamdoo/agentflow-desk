@@ -277,6 +277,10 @@ if [ "$VERB" = "state-root" ]; then
   exit 0
 fi
 env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+if [ "$VERB" = "host" ]; then
+  printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n'
+  exit 0
+fi
 if [ "$VERB" = "publish" ]; then
   printf 'protocol=https\nhost=github.com\n\n' | git credential fill > "$CAPTURE_DIR/git-fill-github.txt" 2>&1
   printf 'protocol=https\nhost=evil.example\n\n' | git credential fill > "$CAPTURE_DIR/git-fill-other.txt" 2>&1 || true
@@ -1049,6 +1053,10 @@ if [ "$VERB" = "state-root" ]; then
   exit 0
 fi
 env > "$CAPTURE_DIR/${{VERB}}-env.txt"
+if [ "$VERB" = "host" ]; then
+  printf '0190a1b2-c3d4-7e5f-8a9b-00000000f00d\n'
+  exit 0
+fi
 if [ "$VERB" = "publish" ]; then
   printf 'published ok raw=%s\n' "${{GH_TOKEN:-}}"
   exit 0

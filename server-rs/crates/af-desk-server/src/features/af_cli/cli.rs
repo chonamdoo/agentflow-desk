@@ -34,7 +34,7 @@ const AF_LONG_WRITE_TIMEOUT: Duration = Duration::from_secs(600);
 const AF_KILL_GRACE: Duration = Duration::from_secs(2);
 
 static AF_CALLS_LOG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static DESK_HOST_IDS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+static DESK_HOST_IDS: OnceLock<Mutex<HashMap<(PathBuf, PathBuf), String>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfCallKind {
@@ -289,11 +289,6 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let body = if op == "start" {
-            with_desk_host(body, desk_host_id(ctx.data_dir).await)
-        } else {
-            body
-        };
         let (mut argv, needs_project) = match build_af_op_argv(op, &body) {
             Ok(Some(v)) => v,
             Ok(None) => {
@@ -315,6 +310,18 @@ pub async fn handle(
                 ));
             }
         };
+        if op == "start" {
+            let Some(host_id) = desk_host_id(ctx.data_dir).await else {
+                return Some(json_error_opts(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "host_id_unavailable",
+                    "이 데스크톱의 호스트 id를 `af host id`로 얻지 못해 af start를 부르지 않았습니다.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            argv = with_host_arg(argv, &host_id);
+        }
         let cwd = if needs_project {
             let pid = body.get("project").and_then(Value::as_str).unwrap_or("");
             match resolve_af_project_cwd(ctx.data_dir, pid) {
@@ -342,7 +349,7 @@ pub async fn handle(
         } else {
             AfCallKind::Write
         };
-        let human = matches!(op, "abort" | "abort-run" | "claim" | "close")
+        let human = matches!(op, "start" | "abort" | "abort-run" | "claim" | "close")
             || body.get("human").and_then(Value::as_bool).unwrap_or(false);
         let force_cleanup = body.get("forceCleanup").and_then(Value::as_bool);
         let publish_cred = ctx_publish_credential(ctx);
@@ -351,7 +358,7 @@ pub async fn handle(
             cwd: &cwd,
             argv: &argv,
             kind,
-            human: human || op == "start",
+            human,
             timeout_override: None,
             kill_grace_override: None,
             state_root_override: None,
@@ -836,12 +843,6 @@ pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
             out.push(request_id);
             out.push("--origin".to_string());
             out.push(origin);
-            if op == "start"
-                && let Some(host) = non_empty_body_str(body, &["host"])
-            {
-                out.push("--host".to_string());
-                out.push(host.to_string());
-            }
             if let Some(title) = non_empty_body_str(body, &["title"]) {
                 out.push("--title".to_string());
                 out.push(title.to_string());
@@ -920,6 +921,13 @@ pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
             if let Some(extra) = body.get("argv").and_then(Value::as_array) {
                 for item in extra {
                     if let Some(s) = item.as_str() {
+                        if s == "--host" || s.starts_with("--host=") {
+                            return Err((
+                                "invalid_request",
+                                "`--host`는 Desk만 정합니다. 요청의 argv에 넣을 수 없습니다."
+                                    .to_string(),
+                            ));
+                        }
                         out.push(s.to_string());
                     }
                 }
@@ -1506,19 +1514,27 @@ pub async fn invoke_af_with_env(
     af_bin_env: Option<&str>,
     state_root_env: Option<&str>,
 ) -> Result<AfInvokeResult, AfInvokeError> {
-    let publish_credential = opts.publish_credential;
-    let AfLaunch {
-        exe_path,
-        state_root,
-    } = resolve_af_launch(
+    let launch = resolve_af_launch(
         opts.home_dir,
         opts.cwd,
         opts.state_root_override,
         af_bin_env,
         state_root_env,
-        publish_credential.is_some(),
+        opts.publish_credential.is_some(),
     )
     .await?;
+    run_af_with_launch(opts, launch).await
+}
+
+async fn run_af_with_launch(
+    opts: AfInvokeOptions<'_>,
+    launch: AfLaunch,
+) -> Result<AfInvokeResult, AfInvokeError> {
+    let publish_credential = opts.publish_credential;
+    let AfLaunch {
+        exe_path,
+        state_root,
+    } = launch;
     let exe_str = exe_path.display().to_string();
 
     let mut cmd = Command::new(&exe_path);
@@ -1632,18 +1648,13 @@ pub async fn invoke_af_with_env(
     })
 }
 
-pub(crate) fn with_desk_host(mut body: Value, host_id: Option<String>) -> Value {
-    if let Some(map) = body.as_object_mut() {
-        match host_id {
-            Some(id) => {
-                map.insert("host".to_string(), Value::String(id));
-            }
-            None => {
-                map.remove("host");
-            }
-        }
-    }
-    body
+pub(crate) fn with_host_arg(mut argv: Vec<String>, host_id: &str) -> Vec<String> {
+    let at = argv
+        .iter()
+        .position(|a| a == "--origin")
+        .map_or(argv.len().min(1), |i| (i + 2).min(argv.len()));
+    argv.splice(at..at, ["--host".to_string(), host_id.to_string()]);
+    argv
 }
 
 fn parse_host_id(stdout: &str) -> Option<String> {
@@ -1655,35 +1666,65 @@ fn parse_host_id(stdout: &str) -> Option<String> {
     (canonical == trimmed).then_some(canonical)
 }
 
-pub async fn desk_host_id(home_dir: &Path) -> Option<String> {
-    let cache = DESK_HOST_IDS.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(id) = cache
+fn cached_host_id(key: &(PathBuf, PathBuf)) -> Option<String> {
+    DESK_HOST_IDS
+        .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .ok()
-        .and_then(|guard| guard.get(home_dir).cloned())
+        .and_then(|guard| guard.get(key).cloned())
+}
+
+fn remember_host_id(key: (PathBuf, PathBuf), id: &str) {
+    if let Ok(mut guard) = DESK_HOST_IDS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
     {
+        guard.insert(key, id.to_string());
+    }
+}
+
+pub async fn desk_host_id(home_dir: &Path) -> Option<String> {
+    let (af_bin_env, state_root_env) = read_effective_af_env(home_dir, None).ok()?;
+    let launch = resolve_af_launch(
+        home_dir,
+        home_dir,
+        None,
+        af_bin_env.as_deref(),
+        state_root_env.as_deref(),
+        false,
+    )
+    .await
+    .ok()?;
+    let key = launch
+        .state_root
+        .clone()
+        .map(|root| (launch.exe_path.clone(), root));
+    if let Some(id) = key.as_ref().and_then(cached_host_id) {
         return Some(id);
     }
     let argv = ["host".to_string(), "id".to_string()];
-    let out = invoke_af_with_options(AfInvokeOptions {
-        home_dir,
-        cwd: home_dir,
-        argv: &argv,
-        kind: AfCallKind::Read,
-        human: false,
-        timeout_override: None,
-        kill_grace_override: None,
-        state_root_override: None,
-        publish_credential: None,
-    })
+    let out = run_af_with_launch(
+        AfInvokeOptions {
+            home_dir,
+            cwd: home_dir,
+            argv: &argv,
+            kind: AfCallKind::Read,
+            human: false,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: None,
+        },
+        launch,
+    )
     .await
     .ok()?;
     if out.timed_out || out.code != Some(0) {
         return None;
     }
     let id = parse_host_id(&out.stdout)?;
-    if let Ok(mut guard) = cache.lock() {
-        guard.insert(home_dir.to_path_buf(), id.clone());
+    if let Some(key) = key {
+        remember_host_id(key, &id);
     }
     Some(id)
 }
@@ -1713,7 +1754,15 @@ pub fn scope_exec_argv(
 }
 
 fn is_scope_exec_argv(argv: &[String]) -> bool {
-    matches!(argv, [verb, sub, ..] if verb == "scope" && sub == "exec")
+    let [verb, sub, rest @ ..] = argv else {
+        return false;
+    };
+    verb == "scope"
+        && sub == "exec"
+        && rest
+            .iter()
+            .position(|a| a == "--")
+            .is_some_and(|sep| rest.get(sep + 1).is_some_and(|w| !w.is_empty()))
 }
 
 pub struct AfSupervisedSpawn<'a> {
@@ -1722,6 +1771,7 @@ pub struct AfSupervisedSpawn<'a> {
     pub argv: &'a [String],
     pub stdout: Stdio,
     pub stderr: Stdio,
+    pub publish_credential: Option<&'a PublishCredentialHandle>,
 }
 
 #[derive(Debug)]
@@ -1736,9 +1786,10 @@ pub async fn spawn_af_supervised(
     if !is_scope_exec_argv(spawn.argv) {
         return Err(AfInvokeError {
             code: "af_supervised_argv_invalid",
-            message: "spawn_af_supervised only launches `af scope exec`".to_string(),
+            message: "spawn_af_supervised only launches `af scope exec ... -- <argv>`".to_string(),
         });
     }
+    let isolation_active = spawn.publish_credential.is_some();
     let (af_bin_env, state_root_env) = read_effective_af_env(spawn.home_dir, None)?;
     let AfLaunch {
         exe_path,
@@ -1749,10 +1800,29 @@ pub async fn spawn_af_supervised(
         None,
         af_bin_env.as_deref(),
         state_root_env.as_deref(),
-        false,
+        isolation_active,
     )
     .await?;
     let exe_str = exe_path.display().to_string();
+    let mut cmd = Command::new(&exe_path);
+    cmd.args(spawn.argv)
+        .current_dir(spawn.cwd)
+        .stdin(Stdio::null())
+        .stdout(spawn.stdout)
+        .stderr(spawn.stderr)
+        .kill_on_drop(false)
+        .env_remove("AF_HUMAN_SURFACE");
+    strip_publish_credential_env_with_isolation(&mut cmd, isolation_active);
+    if let Some(ref root) = state_root {
+        cmd.env("AGENT_FLOW_STATE_ROOT", root);
+    }
+    let child = cmd.spawn().map_err(|err| AfInvokeError {
+        code: "af_invoke_failed",
+        message: redact_error_message(
+            format!("Failed to spawn {exe_str}: {err}"),
+            spawn.publish_credential,
+        ),
+    })?;
     append_af_call_audit(
         &AfInvokeOptions {
             home_dir: spawn.home_dir,
@@ -1763,28 +1833,12 @@ pub async fn spawn_af_supervised(
             timeout_override: None,
             kill_grace_override: None,
             state_root_override: None,
-            publish_credential: None,
+            publish_credential: spawn.publish_credential,
         },
         &exe_str,
         None,
         "",
     )?;
-    let mut cmd = Command::new(&exe_path);
-    cmd.args(spawn.argv)
-        .current_dir(spawn.cwd)
-        .stdin(Stdio::null())
-        .stdout(spawn.stdout)
-        .stderr(spawn.stderr)
-        .kill_on_drop(false)
-        .env_remove("AF_HUMAN_SURFACE");
-    strip_publish_credential_env_with_isolation(&mut cmd, false);
-    if let Some(ref root) = state_root {
-        cmd.env("AGENT_FLOW_STATE_ROOT", root);
-    }
-    let child = cmd.spawn().map_err(|err| AfInvokeError {
-        code: "af_invoke_failed",
-        message: format!("Failed to spawn {exe_str}: {err}"),
-    })?;
     Ok(AfSupervisedChild {
         child,
         exe: exe_str,
@@ -1882,7 +1936,7 @@ fn read_incidents_store(data_dir: &Path) -> Value {
 mod tests {
     use serde_json::json;
 
-    use super::{build_af_op_argv, parse_host_id, with_desk_host};
+    use super::{build_af_op_argv, is_scope_exec_argv, parse_host_id, with_host_arg};
 
     #[test]
     fn build_af_op_argv_start_passes_flags_and_worker_model_effort() {
@@ -1930,19 +1984,17 @@ mod tests {
     }
 
     #[test]
-    fn build_af_op_argv_start_passes_desk_host_after_origin() {
+    fn with_host_arg_places_desk_host_after_origin_and_ignores_body_host() {
         let host = "0190a1b2-c3d4-7e5f-8a9b-000000000042";
         let (argv, _) = build_af_op_argv(
             "start",
-            &with_desk_host(
-                json!({ "requestId": "req-7", "origin": "card:c7", "task": "t" }),
-                Some(host.to_string()),
-            ),
+            &json!({ "requestId": "req-7", "origin": "card:c7", "task": "t", "host": "client" }),
         )
         .expect("build argv")
         .expect("some argv");
+        assert!(!argv.iter().any(|a| a == "--host" || a == "client"));
         assert_eq!(
-            argv,
+            with_host_arg(argv, host),
             vec![
                 "start",
                 "--request-id",
@@ -1957,16 +2009,32 @@ mod tests {
     }
 
     #[test]
-    fn with_desk_host_replaces_or_drops_client_supplied_host() {
-        let body = json!({ "task": "t", "host": "client-chosen" });
-        let replaced = with_desk_host(body.clone(), Some("server-id".to_string()));
-        assert_eq!(replaced["host"], "server-id");
-        let dropped = with_desk_host(body, None);
-        assert!(dropped.get("host").is_none());
-        let (argv, _) = build_af_op_argv("start", &dropped)
-            .expect("build argv")
-            .expect("some argv");
-        assert!(!argv.iter().any(|a| a == "--host" || a == "client-chosen"));
+    fn build_af_op_argv_start_rejects_client_host_in_argv() {
+        for extra in [json!(["--host", "x"]), json!(["--host=x"])] {
+            let err = build_af_op_argv("start", &json!({ "task": "t", "argv": extra }))
+                .expect_err("client --host must be refused");
+            assert_eq!(err.0, "invalid_request");
+        }
+        assert!(
+            build_af_op_argv("start", &json!({ "task": "t", "argv": ["--hostile"] }))
+                .expect("other flags pass")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn is_scope_exec_argv_requires_separator_and_worker_argv() {
+        let words = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(is_scope_exec_argv(&words(&[
+            "scope", "exec", "--run", "r", "--", "w"
+        ])));
+        assert!(!is_scope_exec_argv(&words(&[
+            "scope", "exec", "--run", "r"
+        ])));
+        assert!(!is_scope_exec_argv(&words(&[
+            "scope", "exec", "--run", "r", "--"
+        ])));
+        assert!(!is_scope_exec_argv(&words(&["start", "--", "w"])));
     }
 
     #[test]

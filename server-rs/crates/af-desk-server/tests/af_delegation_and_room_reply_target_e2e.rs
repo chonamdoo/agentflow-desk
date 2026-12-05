@@ -225,6 +225,10 @@ fn build_fake_af_script(
 set -eu
 cmd="${{1:-}}"
 case "$cmd" in
+  host)
+    printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+    exit 0
+    ;;
   state-root)
     exit 1
     ;;
@@ -512,7 +516,7 @@ async fn direct_bot_and_room_delegate_af_support_callback_and_graceful_fallback(
     assert_eq!(missing_af_fb["prefill"]["defaultBranch"], "main");
 
     fixture.install_fake_af(
-        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"state-root\" ]; then exit 1; fi\nprintf '%s\\n' '{\"refused\":\"dirty_leader\"}' >&2\nexit 2\n",
+        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"state-root\" ]; then exit 1; fi\nif [ \"${1:-}\" = \"host\" ]; then echo 0190a1b2-c3d4-7e5f-8a9b-00000000f00d; exit 0; fi\nprintf '%s\\n' '{\"refused\":\"dirty_leader\"}' >&2\nexit 2\n",
     );
     let (st, declined_fb) = fixture
         .request(
@@ -772,6 +776,10 @@ async fn concurrent_room_card_commits_serialize_and_invoke_af_start_once() {
 set -eu
 cmd="${{1:-}}"
 case "$cmd" in
+  host)
+    printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+    exit 0
+    ;;
   state-root)
     exit 1
     ;;
@@ -1338,6 +1346,10 @@ async fn af_done_without_run_done_event_sha256_fails_closed_not_done_verified() 
 set -eu
 cmd="${1:-}"
 case "$cmd" in
+  host)
+    printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+    exit 0
+    ;;
   state-root)
     exit 1
     ;;
@@ -1446,6 +1458,10 @@ set -eu
 printf 'CMD:%s\n' "$*" >> "{log}"
 cmd="${{1:-}}"
 case "$cmd" in
+  host)
+    printf '%s\n' '0190a1b2-c3d4-7e5f-8a9b-00000000f00d'
+    exit 0
+    ;;
   state-root)
     exit 1
     ;;

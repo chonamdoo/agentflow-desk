@@ -7,15 +7,18 @@ mkdir -p "$st/runs" "$st/wt"
 HOST_ID="0190a1b2-c3d4-7e5f-8a9b-00000000f00d"
 DONE_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 HEAD_SHA="0123456789abcdef0123456789abcdef01234567"
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
-{
-  printf 'CALL\n'
-  printf 'HUMAN %s\n' "${AF_HUMAN_SURFACE:-unset}"
-  for a in "$@"; do
-    printf 'ARG %s\n' "$a"
-  done
-  printf 'END\n'
-} >> "$st/calls.log"
+record="CALL
+HUMAN ${AF_HUMAN_SURFACE:-unset}
+"
+for a in "$@"; do
+  record="${record}ARG ${a}
+"
+done
+until mkdir "$st/calls.lock" 2>/dev/null; do sleep 0.01; done
+printf '%sEND\n' "$record" >> "$st/calls.log"
+rmdir "$st/calls.lock"
 
 read_file() {
   if [ -f "$1" ]; then cat "$1"; else printf '%s' "$2"; fi
@@ -40,6 +43,18 @@ host_json_of() {
   if [ -n "$h" ]; then printf '"%s"' "$h"; else printf null; fi
 }
 
+exec_args_json_of() {
+  sep=""
+  printf '['
+  if [ -f "$st/runs/$1/exec_args" ]; then
+    while IFS= read -r line; do
+      printf '%s"%s"' "$sep" "$line"
+      sep=","
+    done < "$st/runs/$1/exec_args"
+  fi
+  printf ']'
+}
+
 run_json() {
   d="$st/runs/$1"
   desired=$(read_file "$d/desired" live)
@@ -47,9 +62,10 @@ run_json() {
   if [ "$desired" = done ]; then
     extra=$(printf ',"run_done_event_sha256":"%s","summary":{"sha":"%s","run_done_event_sha256":"%s"}' "$DONE_SHA" "$HEAD_SHA" "$DONE_SHA")
   fi
-  printf '{"run":"%s","origin":"%s","host":%s,"desired":"%s","card_state":"%s","attempt":{"task":"t1","n":%s},"turns":%s,"worktree":"%s","branch":"af/%s","exec_args":[]%s}' \
+  printf '{"run":"%s","origin":"%s","host":%s,"desired":"%s","card_state":"%s","attempt":{"task":"t1","n":%s},"turns":%s,"worktree":"%s","branch":"af/%s","exec_args":%s%s}' \
     "$1" "$(cat "$d/origin")" "$(host_json_of "$1")" "$desired" "$(card_state_of "$1")" \
-    "$(read_file "$d/attempt_n" 1)" "$(read_file "$d/turns" 0)" "$(cat "$d/worktree")" "$1" "$extra"
+    "$(read_file "$d/attempt_n" 1)" "$(read_file "$d/turns" 0)" "$(cat "$d/worktree")" "$1" \
+    "$(exec_args_json_of "$1")" "$extra"
 }
 
 card_json() {
@@ -86,6 +102,10 @@ cmd="${1:-}"
 
 case "$cmd" in
   state-root)
+    if [ -f "$st/state_root" ]; then
+      printf '{"resolved":"%s"}\n' "$(cat "$st/state_root")"
+      exit 0
+    fi
     exit 1
     ;;
   host)
@@ -94,6 +114,10 @@ case "$cmd" in
         printf 'af: cannot resolve or initialize host-id\n' >&2
         exit 1
       fi
+      if [ -n "${AGENT_FLOW_STATE_ROOT:-}" ] && [ -f "$AGENT_FLOW_STATE_ROOT/host-id" ]; then
+        cat "$AGENT_FLOW_STATE_ROOT/host-id"
+        exit 0
+      fi
       printf '%s\n' "$HOST_ID"
       exit 0
     fi
@@ -101,25 +125,32 @@ case "$cmd" in
     exit 2
     ;;
   start)
-    request=""; origin=""; host=""; task=""
+    request=""; origin=""; host=""; task=""; exec_args=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --request-id) request="$2"; shift 2 ;;
         --origin) origin="$2"; shift 2 ;;
         --host) host="$2"; shift 2 ;;
-        --title|--provider|--composition|--model|--effort|--route|--flow|--reason|--spec|--profile|--exec-arg)
+        --exec-arg) exec_args="${exec_args}${2}
+"; shift 2 ;;
+        --title|--provider|--composition|--model|--effort|--route|--flow|--reason|--spec|--profile)
           shift 2 ;;
         --*) shift ;;
         *) task="$1"; shift ;;
       esac
     done
-    if [ -n "$request" ] && ! printf '%s' "$request" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'; then
+    if [ -n "$request" ] && ! printf '%s' "$request" | grep -Eq "$UUID_RE"; then
       printf '{"refused":"invalid_request_id"}\n'
       exit 2
     fi
     if [ -n "$origin" ] && ! printf '%s' "$origin" | grep -Eq '^[a-z]+:[A-Za-z0-9_-]{1,64}$'; then
       printf '{"refused":"invalid_origin","message":"--origin must match ^[a-z]+:[A-Za-z0-9_-]{1,64}$"}\n'
       printf 'af: invalid_origin\n' >&2
+      exit 2
+    fi
+    if [ -n "$host" ] && ! printf '%s' "$host" | grep -Eq "$UUID_RE"; then
+      printf '{"refused":"invalid_host"}\n'
+      printf 'af: invalid_host\n' >&2
       exit 2
     fi
     if [ -n "$host" ] && [ -f "$st/kit_caps" ] && ! grep -q 'afdesk/2' "$st/kit_caps"; then
@@ -138,6 +169,7 @@ case "$cmd" in
     printf '%s' "$origin" > "$d/origin"
     printf '%s' "$request" > "$d/request"
     printf '%s' "$task" > "$d/task"
+    printf '%s' "$exec_args" > "$d/exec_args"
     printf 1 > "$d/attempt_n"
     printf 0 > "$d/turns"
     printf '%s' "$st/wt/$run" > "$d/worktree"
@@ -200,18 +232,21 @@ case "$cmd" in
       exit 2
     fi
     shift
-    run=""; attempt=""; status_file=""
+    run=""; attempt=""; status_file=""; role=""; task=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --) shift; break ;;
         --run) run="$2"; shift 2 ;;
         --attempt) attempt="$2"; shift 2 ;;
         --status-file) status_file="$2"; shift 2 ;;
-        --role|--task|--stdio|--status-fd) shift 2 ;;
+        --role) role="$2"; shift 2 ;;
+        --task) task="$2"; shift 2 ;;
+        --stdio|--status-fd) shift 2 ;;
         *) refuse_scope invalid_args 2 ;;
       esac
     done
     [ $# -gt 0 ] || refuse_scope invalid_args 2
+    [ "$role" = worker ] || refuse_scope invalid_args 2
     if [ -f "$st/next_refusal" ]; then
       code=$(cat "$st/next_refusal")
       rm -f "$st/next_refusal"
@@ -228,28 +263,44 @@ case "$cmd" in
     if [ "$attempt" != "$(read_file "$d/attempt_n" 1)" ]; then
       refuse_scope stale_attempt 2
     fi
-    mkdir "$d/lock" 2>/dev/null || refuse_scope already_running 2
-    if [ -n "$status_file" ]; then
-      printf '{"scope":"admitted","run":"%s","leaf":"worker-1","pid":%s}\n' "$run" "$$" > "$status_file"
+    if [ -n "$task" ] && [ "$task" != t1 ]; then
+      refuse_scope stale_attempt 2
     fi
+    mkdir "$d/lock" 2>/dev/null || refuse_scope already_running 2
+    gate="$d/admit.$$"
     child=""
     on_term() {
       printf 'TERM\n' >> "$d/signals"
       [ -n "$child" ] && kill "$child" 2>/dev/null
+      rm -f "$d/worker_pid" "$gate"
       rmdir "$d/lock" 2>/dev/null
       exit 143
     }
     trap on_term TERM
-    (cd "$(cat "$d/worktree")" && exec "$@") &
+    wt=$(cat "$d/worktree")
+    (while [ ! -f "$gate" ]; do sleep 0.01; done; cd "$wt" && exec "$@") &
     child=$!
     printf '%s' "$child" > "$d/worker_pid"
+    if [ "$(read_file "$d/desired" live)" != live ]; then
+      kill "$child" 2>/dev/null
+      wait "$child" 2>/dev/null
+      rm -f "$d/worker_pid"
+      rmdir "$d/lock" 2>/dev/null
+      refuse_scope run_not_live 2
+    fi
+    if [ -n "$status_file" ]; then
+      printf '{"scope":"admitted","run":"%s","leaf":"worker-1","pid":%s}\n' "$run" "$$" > "$status_file"
+    fi
+    : > "$gate"
     wait "$child"
     rc=$?
-    rm -f "$d/worker_pid"
-    turns=$(( $(read_file "$d/turns" 0) + 1 ))
-    printf '%s' "$turns" > "$d/turns"
-    if [ "$(read_file "$d/desired" live)" = live ] && [ "$turns" -ge "$(read_file "$st/turns_to_done" 1)" ]; then
-      printf done > "$d/desired"
+    rm -f "$d/worker_pid" "$gate"
+    if [ "$rc" -eq 0 ]; then
+      turns=$(( $(read_file "$d/turns" 0) + 1 ))
+      printf '%s' "$turns" > "$d/turns"
+      if [ "$(read_file "$d/desired" live)" = live ] && [ "$turns" -ge "$(read_file "$st/turns_to_done" 1)" ]; then
+        printf done > "$d/desired"
+      fi
     fi
     rmdir "$d/lock" 2>/dev/null
     exit "$rc"
