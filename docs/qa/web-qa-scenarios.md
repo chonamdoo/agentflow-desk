@@ -94,7 +94,7 @@ This document defines the UI element/action inventory and executable QA scenario
   5. Open Inspector `Permissions` tab and adjust `Autonomy level` slider from `0` (`L0 Ask`) to `2` (`L2 Bounded`).
   6. Submit direct prompt `"Summarize active workspace checks"` via `bot-run-prompt-input` and `bot-run-submit-btn`.
   7. Verify run entry appears in `bot-runs-list`, reload the page (`page.reload()`), re-select the bot, and confirm run entry and `L2` autonomy persist.
-  8. Click `estop-toggle-btn` to engage E-Stop, verify disabled controls, click `estop-toggle-btn` again to release E-Stop (fail-closed `paused` state), and resume the bot via `inspector-toggle-bot-state` (`Resume Bot`).
+  8. Click `estop-toggle-btn` to engage E-Stop, verify disabled controls, click `estop-toggle-btn` again to release E-Stop (fail-closed `paused` state; since #225 release works only for a `desktop_owner:` or `ssh_attach:` actor, which a loopback session with the install token cookie is, and any other session gets 403 `biometric_required`), and resume the bot via `inspector-toggle-bot-state` (`Resume Bot`).
 - **expected**:
   - `bot-workspace` is visible with height > 0.
   - Scenario Pack installs at L0 and auto-focuses `bot-thread-view`.

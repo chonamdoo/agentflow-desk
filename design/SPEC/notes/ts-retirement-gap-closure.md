@@ -159,12 +159,14 @@ method: 소스 읽기뿐이다. 실행해서 확인한 것은 없다. 근거 줄
 | `channels.delivery` | `/webhooks/*`, `channels/inbound*`, `channels/ingress`, `channels/status`, `channels/connectors/:p/{send,test,webhook}` | `not_built` | U9 |
 | `connectors.runtime` | `connectors/:id/{test,oauth/*,sync,send-request,send-execute}` | `not_built` | U9 |
 | `github.sync` | `github/connection`, `projects/:id/github/sync`, `GET /prs/*`, `sessions/:id/github`, 이슈 상세 | `not_built` → P5 뒤 `gh` 로그인이 없으면 `missing_dependency` | P5 |
-| `github.pr_merge` | `POST /prs/*/merge` | `not_built` | P6 |
+| `github.pr_merge` | `POST /prs/*/merge` | `not_built` → P6 뒤 `gh` 로그인이 없으면 `missing_dependency`. 판정은 `github.sync`가 쓰는 `gh` 로그인 검사를 그대로 쓴다(U4: 병합은 `gh` 로그인이 있는 기계에서만) | P6 |
 | `factory.set_type`, `factory.follow_ups` | `factory/set-type`, `follow-ups/*`, `spot-check/file-issue` | `not_built` | 공장 S11, 3차 |
 | `images.remote_fetch` | `GET /remote-image/*` | `not_built` | P3 |
 | `app.self_update` | `updates/{install,restart,rollback}` | `disabled` | — (C1·C2가 버튼을 지운 뒤 행과 arm 삭제) |
 | `qa.summary_model` | 경로 없음(알림만) | `not_built` | P7 |
 | §1.4의 것 | 그 표의 경로 | `not_built` | F5 |
+
+`af.gc_run`(`POST /api/af/gc`, U12′)을 닫는 원본도 이 표 하나로 둔다. 2026-12-05 기준 그 닫힘은 `features/af_cli/cli.rs`의 `gc` 분기에 따로 있다.
 
 ## 3. 갈림길의 대안 비교
 
@@ -197,7 +199,7 @@ method: 소스 읽기뿐이다. 실행해서 확인한 것은 없다. 근거 줄
 | **K0a** | 기능 표지 표, 관문, snapshot 필드, 오류 필드. §2.5의 경로 전부가 거절된다(S2, S3, S6, S7 포함) | `server:capability/*`(새), `server.rs`, `snapshot.rs`, `routes_wave0.rs`, `app/packages/contracts/src/ws.ts`와 `capabilities.ts`(새) | `cargo test --test capability_contract` (T1~T5) | 없음 |
 | **F1** | 로그인 라우트와 면제 삭제, 생체 키 실제 삭제 | `network_mobile_config.rs`, `auth.rs` | `cargo test --test mobile_auth_surface` (T6, T7) | U2 |
 | **F2** | 모바일 세션의 E-STOP 해제 거절(`biometric_required`), `browser_ops` 실행 거절, 죽은 스텁 arm과 G7·G10 삭제 | `bots_platform.rs` | `cargo test --test bots_fail_closed` (T8~T10) | U3. 호출자의 세션 범위를 핸들러가 볼 수 있는지 `[미확인]`(§6 V6) |
-| **F3** | `abort-run`, `abort`의 `request_id`→`--request`·`card`→`--origin card:`, 대상 없는 `abort` 거절, `claim`, `gc`, `close` | `features/af_cli/cli.rs` | `cargo test features::af_cli::cli` 와 `cargo test --test af_abort_target` (T11~T14) | **병렬 작업(`cli.rs`, 위임)과 조율.** 붙이기 루프 A1도 같은 파일이다. U5 |
+| **F3** | `abort-run`, `abort`의 `request_id`→`--request`·`card`→`--origin card:`, 대상 없는 `abort` 거절, `claim`, `gc`(U12′: af를 부르지 않고 503으로 닫음), `close` | `features/af_cli/cli.rs` | `cargo test features::af_cli::cli` 와 `cargo test --test af_abort_target` (T11~T14) | **병렬 작업(`cli.rs`, 위임)과 조율.** 붙이기 루프 A1도 같은 파일이다. U5 |
 | F4 | 관문 뒤에 남은 죽은 스텁 arm 삭제(동작 변경 없음) | `automations_github_qa.rs`, `channels_connectors.rs`, `studios_workbench_factory.rs`, `providers_secrets.rs`, `sessions_inbox_orch.rs` (파일마다 PR) | K0a의 T2가 그대로 통과 | K0a |
 | F5 | §1.4: 호출부를 확인해 (a)/(c)를 가르고, 메모리 전용 셋을 영속화하거나 닫는다 | §1.4의 파일(F4 뒤) | `cargo test --test capability_contract extras_` | K0a, F4, §6 V7 |
 
@@ -260,7 +262,7 @@ F3 ──┴─ P6 (cli.rs: 병렬 작업·A1과 차례를 정한다)      공�
 | T11 | `abort-run {project,run}` → 가짜 `af`가 받은 인자가 `abort --run <run>`이다 | 매핑을 빼면 400 |
 | T12 | `abort {project,request_id}` → `abort --request <id>` | 빼면 대상 없는 `abort`가 기록돼 실패 |
 | T13 | 대상이 없는 `abort`는 400 `abort_target_required`이고 `af`가 불리지 않는다 | 가드를 빼면 실패 |
-| T14 | `claim`·`gc`·`close`의 인자가 `M1.md` §4와 같다 | 빼면 400 |
+| T14 | `claim`·`close`의 인자가 `M1.md` §4와 같고, `gc`는 U12′대로 af를 부르지 않고 503 `capability_unavailable`(`af.gc_run`, `missing_dependency`)이다(`af_abort_target.rs::t14_claim_close_follow_m1_and_gc_is_unavailable`) | 빼면 400 |
 | T15 | 웹: 표지가 "없음"이면 진입점이 없고, id가 빠진 snapshot도 "없음"으로 본다 | 선택자를 빼면 실패 |
 | T16 | 웹: 컴퓨터 상태 다섯이 모두 표시 문구를 갖고 `user_takeover`에서 화면을 가린다 | 매핑을 빼면 실패 |
 | T17 | GPUI: 표지 오류 본문이 `CapabilityUnavailable{capability,reason}`으로 해석된다 | 해석을 빼면 실패 |
@@ -337,6 +339,6 @@ F3 ──┴─ P6 (cli.rs: 병렬 작업·A1과 차례를 정한다)      공�
 
 | # | 결정 |
 |---|---|
-| U12 | `af gc`는 코어에 `gc --run <run>`을 구현한다(af 저장소). 계약 `CONTRACTS.md` §16.3과 `M1.md` §4의 `gc --run`은 그대로 둔다. 코어에 들어가기 전까지 Desk의 `POST /api/af/gc`는 `capability_unavailable`(`af.gc_run`, `core_missing`)로 닫는다 |
+| U12 | (U12′로 대체됨) `af gc`는 코어에 `gc --run <run>`을 구현한다(af 저장소). 계약 `CONTRACTS.md` §16.3과 `M1.md` §4의 `gc --run`은 그대로 둔다. 코어에 들어가기 전까지 Desk의 `POST /api/af/gc`는 `capability_unavailable`(`af.gc_run`, `core_missing`)로 닫는다 |
 | U13 | `CONTRACTS.md` §26.3에 "봇·세션 토큰은 `estop`을 해제할 수 없다"를 더한다. MCP `desk.bots.estop`의 해제는 설치 토큰만 허용한다 |
-| U12′ | (2026-12-05 개정, 사용자) U12를 C로 바꾼다. af 코어의 워크트리 정리 규칙(§7.5: `worker.exited`, int 조상, 미커밋 0, ignored 소유 증명, archive 봉인, `agentFlow/docs/design/agent-flow-v2-design.md:390-392`)과 Desk 계약의 `gc --run` 조건(`CONTRACTS.md:919`)이 어긋나 지금 구현하면 미커밋 작업 손실 경로가 생긴다. 계약은 그대로 두고 `POST /api/af/gc`는 `capability_unavailable`(`af.gc_run`, `missing_dependency`, 503)로 닫는다. 실제 정리는 af 코어 3단계(`design.md:2189`)에서 §7.5대로 구현한다 |
+| U12′ | (2026-12-05 개정, 사용자) U12를 C로 바꾼다. af 코어의 워크트리 정리 규칙(§7.5: `worker.exited`, int 조상, 미커밋 0, ignored 소유 증명, archive 봉인, `agentFlow/docs/design/agent-flow-v2-design.md:390-392`)과 Desk 계약의 `gc --run` 조건(`CONTRACTS.md:963`)이 어긋나 지금 구현하면 미커밋 작업 손실 경로가 생긴다. 계약은 그대로 두고 `POST /api/af/gc`는 `capability_unavailable`(`af.gc_run`, `missing_dependency`, 503)로 닫는다. 실제 정리는 af 코어 3단계(`design.md:2189`)에서 §7.5대로 구현한다 |

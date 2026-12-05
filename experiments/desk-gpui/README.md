@@ -22,14 +22,16 @@ sh experiments/desk-gpui/scripts/launch-real-desk.sh
 
 Auto-discovery reads `server.json` + `install-token`, verifies `GET /api/health`, and defaults `--state-file` to `<home>/gpui-pty-bindings.json`. If server discovery or startup fails on interactive launch, the window displays a **Retry** banner.
 
-### Unsigned Local macOS `.app` Bundle
+### Local macOS `.app` Bundle
 
 Build a standalone `experiments/desk-gpui/dist/AgentFlow.app` (bundling `desk-gpui`, `Resources/bin/af-desk-server`, `Resources/drizzle`, `Resources/web` when available, and `Resources/bin/af` when available):
 
 ```bash
-sh experiments/desk-gpui/scripts/bundle-macos-app.sh
+CODESIGN_IDENTITY=- sh experiments/desk-gpui/scripts/bundle-macos-app.sh
 open "experiments/desk-gpui/dist/AgentFlow.app"
 ```
+
+Signing comes from `scripts/codesign-identity.sh`. An explicit `CODESIGN_IDENTITY` wins (`-` means ad-hoc). Without it the script counts `Developer ID Application` identities in the keychain (`security find-identity -v -p codesigning`): exactly one signs with hardened runtime, none falls back to ad-hoc, and several fall back to ad-hoc and print the hashes to choose from. Agents always pass `CODESIGN_IDENTITY=-`; Developer ID signing is for human releases only (`design/SPEC/M5.md` §3). The selection logic is tested by `bash experiments/desk-gpui/scripts/test-codesign-identity.sh`.
 
 ### Explicit Flags
 

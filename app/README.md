@@ -1,3 +1,5 @@
+> upstream 원문이다. 이 저장소의 서버·데스크톱과 다르다. Desk 서버는 `server-rs/`, 데스크톱은 `experiments/desk-gpui/`이고, 아래의 `npx codeden`, Electron 설치본, TS 서버 안내는 이 저장소에 맞지 않는다. `app/` 작업 안내는 `AGENTS.md`를 본다.
+
 <div align="center">
 
 # CodeDen
@@ -12,7 +14,7 @@
 
 </div>
 
-![A CodeDen agent session: the conversation on the left, the changes the agent made on the right](docs/images/session.png)
+![A CodeDen agent session: the conversation on the left, the changes the agent made on the right](docs/archive-upstream/images/session.png)
 
 ```sh
 npx codeden
@@ -65,7 +67,7 @@ Run as many sessions as you like, side by side, with different agents on differe
 - **No duplicate work.** If you start something that's already running, CodeDen asks whether to wait, skip, join or start anyway.
 - **Hand off between providers.** When one agent hits its usage limit, carry on in another with the same code and a summary of the work so far.
 
-![Asking the orchestrator what's going on across projects](docs/images/orchestrator.png)
+![Asking the orchestrator what's going on across projects](docs/archive-upstream/images/orchestrator.png)
 
 ### 3. A software factory
 
@@ -77,7 +79,7 @@ Turn on the software factory for a project, and the GitHub issues you file becom
 
 Every pull request comes with its test results, and screenshots when the look of the app changed. A second agent, usually on a different provider, reviews the work before it reaches you. You merge it, or switch on auto-merge and let the factory merge it for you. Only issues from people you trust are picked up.
 
-![The factory panel: the live Bug, Feature and Docs pipelines, the agent pool and the budget](docs/images/factory-panel.png)
+![The factory panel: the live Bug, Feature and Docs pipelines, the agent pool and the budget](docs/archive-upstream/images/factory-panel.png)
 
 ### 4. A dark factory
 
@@ -87,7 +89,7 @@ A dark factory doesn't wait for you to file issues. You write down your vision f
 - **Stay in control.** Set how many agents run at once and a daily budget. Mark the areas agents must never touch. The factory pauses itself after repeated failures, and one click stops everything.
 - **It learns.** Reviewers note the rules of your codebase, so later agents get them right the first time.
 
-Both factory levels are **experimental**. Try them on a test repository first. Read [The software factory and the dark factory](docs/software-factory.md) before you start.
+Both factory levels are **experimental**. Try them on a test repository first. Read [The software factory and the dark factory](docs/archive-upstream/software-factory.md) before you start.
 
 ## Works with the agents you already use
 
@@ -115,9 +117,9 @@ Mix and match freely. Each session picks its own agent and model, and the factor
 - **Next-step suggestions.** When an agent finishes, CodeDen suggests a few follow-up prompts you can send with one click.
 - **From your phone.** Turn on network access, scan a QR code, and check on your agents from your phone or tablet.
 
-![The inbox with a conflict, an approval and a pull request ready for review](docs/images/inbox.png)
+![The inbox with a conflict, an approval and a pull request ready for review](docs/archive-upstream/images/inbox.png)
 
-![The usage report: totals, daily spend by model and a breakdown per model](docs/images/usage-reports.png)
+![The usage report: totals, daily spend by model and a breakdown per model](docs/archive-upstream/images/usage-reports.png)
 
 ## Safe by default
 
@@ -126,7 +128,7 @@ Mix and match freely. Each session picks its own agent and model, and the factor
 - **Risky actions ask first.** By default agents can edit and run ordinary commands in their own copy of the code. Anything risky comes to your inbox for approval first: changing files outside the project, force-pushing, deleting branches, installing software globally, or touching secrets.
 - **No stored logins.** CodeDen uses your agents' and GitHub's own sign-ins and never stores them. Optional API keys go in your operating system's keychain.
 
-Full details: [Security](docs/security.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
+Full details: [Security](docs/archive-upstream/security.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## Get started
 
@@ -144,17 +146,17 @@ Full details: [Security](docs/security.md). To report a vulnerability, see [SECU
 npx codeden
 ```
 
-Or install the **desktop app** from the [latest release](https://github.com/leonvanzyl/codeden/releases/latest): `CodeDen-Setup-<version>.exe` on Windows, a `.dmg` on macOS, an AppImage or `.deb` on Linux. If Windows or macOS warns about an unsigned app the first time, see [The desktop app](docs/desktop.md#unsigned-builds).
+Or install the **desktop app** from the [latest release](https://github.com/leonvanzyl/codeden/releases/latest): `CodeDen-Setup-<version>.exe` on Windows, a `.dmg` on macOS, an AppImage or `.deb` on Linux. If Windows or macOS warns about an unsigned app the first time, see [The desktop app](docs/archive-upstream/desktop.md#unsigned-builds).
 
 1. **The setup checklist** finds your agents, GitHub and git, and only asks about what's missing. Each problem has a one-click fix: an install command, or a **Sign in** button.
 2. **Add a project.** Pick a folder on your computer, or paste a GitHub link to clone one.
 3. **Start a session** and tell the agent what to build.
 
-![The first-run setup checklist](docs/images/setup.png)
+![The first-run setup checklist](docs/archive-upstream/images/setup.png)
 
-Something not working? Run `npx codeden doctor` to check your setup from the terminal. For a full walkthrough, see [Getting started](docs/getting-started.md).
+Something not working? Run `npx codeden doctor` to check your setup from the terminal. For a full walkthrough, see [Getting started](docs/archive-upstream/getting-started.md).
 
-CodeDen updates itself: when a new version is out, a banner offers **Update now**. Command-line options, settings files and update details are in the [Reference](docs/reference.md).
+CodeDen updates itself: when a new version is out, a banner offers **Update now**. Command-line options, settings files and update details are in the [Reference](docs/archive-upstream/reference.md).
 
 ## FAQ
 
@@ -180,32 +182,32 @@ Agents in the middle of a task keep going. Run `codeden` again and it picks up w
 Windows, macOS and Linux.
 
 **Is the dark factory safe to leave running?**
-It's experimental. Start with the software factory on a test repository with auto-merge off. Set a budget, the people you trust and the areas agents must not touch, and keep the stop button in reach. See [The software factory and the dark factory](docs/software-factory.md).
+It's experimental. Start with the software factory on a test repository with auto-merge off. Set a budget, the people you trust and the areas agents must not touch, and keep the stop button in reach. See [The software factory and the dark factory](docs/archive-upstream/software-factory.md).
 
 ## Documentation
 
 | Guide | |
 |---|---|
-| [Getting started](docs/getting-started.md) | Install, setup, your first project and session |
-| [The desktop app](docs/desktop.md) | Install, notifications, updates and where data lives |
-| [Orchestration](docs/orchestration.md) | The orchestrator, project managers and agent sessions |
-| [Workbench](docs/workbench.md) | Changes, comments, undo, forks, hand-offs, files, terminal, browser and search |
-| [GitHub](docs/github.md) | Issues, pull requests, checks, reviews and evidence |
-| [Automations](docs/automations.md) | Background jobs, schedules and writing your own |
-| [The software factory and the dark factory](docs/software-factory.md) | Modes, pipelines, trusted authors, the scout, the vision, limits and the stop button |
+| [Getting started](docs/archive-upstream/getting-started.md) | Install, setup, your first project and session |
+| [The desktop app](docs/archive-upstream/desktop.md) | Install, notifications, updates and where data lives |
+| [Orchestration](docs/archive-upstream/orchestration.md) | The orchestrator, project managers and agent sessions |
+| [Workbench](docs/archive-upstream/workbench.md) | Changes, comments, undo, forks, hand-offs, files, terminal, browser and search |
+| [GitHub](docs/archive-upstream/github.md) | Issues, pull requests, checks, reviews and evidence |
+| [Automations](docs/archive-upstream/automations.md) | Background jobs, schedules and writing your own |
+| [The software factory and the dark factory](docs/archive-upstream/software-factory.md) | Modes, pipelines, trusted authors, the scout, the vision, limits and the stop button |
 | [How the factory loop works](docs/factory-loop.md) | What the factory does step by step |
-| [Agent configuration](docs/agent-config.md) | Memory, skills, subagents, MCP servers and hooks |
-| [Voice and images](docs/voice-and-images.md) | Dictation, read-aloud and image generation |
-| [Usage and costs](docs/usage-and-costs.md) | Reports, budgets and rate limits |
-| [Phones, tablets and network access](docs/remote-access.md) | Using CodeDen from your phone |
-| [Security](docs/security.md) | The security model in detail |
-| [Troubleshooting](docs/troubleshooting.md) | `doctor`, logs and common problems |
-| [Reference](docs/reference.md) | Settings, data folder, command-line options and updates |
-| [Architecture](docs/architecture.md) | How CodeDen is built |
+| [Agent configuration](docs/archive-upstream/agent-config.md) | Memory, skills, subagents, MCP servers and hooks |
+| [Voice and images](docs/archive-upstream/voice-and-images.md) | Dictation, read-aloud and image generation |
+| [Usage and costs](docs/archive-upstream/usage-and-costs.md) | Reports, budgets and rate limits |
+| [Phones, tablets and network access](docs/archive-upstream/remote-access.md) | Using CodeDen from your phone |
+| [Security](docs/archive-upstream/security.md) | The security model in detail |
+| [Troubleshooting](docs/archive-upstream/troubleshooting.md) | `doctor`, logs and common problems |
+| [Reference](docs/archive-upstream/reference.md) | Settings, data folder, command-line options and updates |
+| [Architecture](docs/archive-upstream/architecture.md) | How CodeDen is built |
 
 ## Contributing
 
-Bug reports, ideas and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) to get set up, and [CHANGELOG.md](CHANGELOG.md) for what's changed.
+Bug reports, ideas and pull requests are welcome. See [CONTRIBUTING.md](docs/archive-upstream/CONTRIBUTING.md) to get set up, and [CHANGELOG.md](CHANGELOG.md) for what's changed.
 
 ## License
 
