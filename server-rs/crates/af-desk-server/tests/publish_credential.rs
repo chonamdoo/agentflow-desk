@@ -385,7 +385,7 @@ printf '{{"ok":true,"verb":"%s"}}\n' "$VERB"
             json!({ "project": repo_dir.display().to_string(), "run": "run-cd5-1" }),
         ),
         (
-            "/api/af/abort",
+            "/api/af/abort-run",
             "abort",
             json!({ "project": repo_dir.display().to_string(), "run": "run-cd5-1" }),
         ),
