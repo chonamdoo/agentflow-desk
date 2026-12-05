@@ -1617,7 +1617,7 @@ fn parse_github_remote_url(url: &str) -> Option<RepoRef> {
     RepoRef::parse(clean).ok()
 }
 
-fn parse_autonomy_mode(raw: &str) -> AutonomyMode {
+pub(crate) fn parse_autonomy_mode(raw: &str) -> AutonomyMode {
     match raw.trim().to_ascii_lowercase().as_str() {
         "manual" => AutonomyMode::Manual,
         "software_factory" | "autopilot" => AutonomyMode::SoftwareFactory,
@@ -1626,7 +1626,7 @@ fn parse_autonomy_mode(raw: &str) -> AutonomyMode {
     }
 }
 
-fn parse_factory_limits(raw: Option<&Value>) -> FactoryLimits {
+pub(crate) fn parse_factory_limits(raw: Option<&Value>) -> FactoryLimits {
     raw.and_then(|val| serde_json::from_value::<FactoryLimits>(val.clone()).ok())
         .unwrap_or_default()
 }

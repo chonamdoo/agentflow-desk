@@ -9,7 +9,10 @@ use std::path::Path;
 use af_desk_db::factory::normalize_factory_autonomy_mode;
 use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::{GlobalFactoryCommand, new_uuid, now_iso};
-use af_factory_core::{BoardRunCheck, ItemEvent, WorkType};
+use af_factory_core::{
+    BoardRunCheck, FactoryLimits, ItemEvent, LimitValidationError, WorkType,
+    validate_limits_for_mode,
+};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -75,6 +78,38 @@ fn vision_error_response(
 ) -> Response<Full<Bytes>> {
     let (status, code) = err.http_status_and_code();
     ctx.err(status, code, &err.to_string())
+}
+
+fn resolve_effective_limits(
+    requested: Option<&Value>,
+    stored: Option<&Value>,
+) -> Result<FactoryLimits, serde_json::Error> {
+    match requested {
+        Some(Value::Null) => Ok(FactoryLimits::default()),
+        Some(lim) => serde_json::from_value(lim.clone()),
+        None => Ok(loop_task::parse_factory_limits(stored)),
+    }
+}
+
+fn limit_validation_error_response(
+    err: LimitValidationError,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
+    let (status, message) = match err {
+        LimitValidationError::DailyBudgetRequired => (
+            StatusCode::CONFLICT,
+            "A positive dailyBudgetUsd limit is required before enabling software_factory or dark_factory mode",
+        ),
+        LimitValidationError::AutoMergeUnavailable => (
+            StatusCode::CONFLICT,
+            "autoMerge is not available in this factory",
+        ),
+        LimitValidationError::InvalidItemBudget => (
+            StatusCode::BAD_REQUEST,
+            "itemBudgetUsd must be a positive finite number",
+        ),
+    };
+    ctx.err(status, err.code(), message)
 }
 
 /// Handles Dark Factory global and project-scoped API routes.
@@ -349,6 +384,22 @@ async fn handle_project_autonomy_put(
             }
             Err(err) => return vision_error_response(err, ctx),
         }
+    }
+
+    let effective_limits =
+        match resolve_effective_limits(limits.as_ref(), project.factory_limits.as_ref()) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    &format!("Invalid factory limits: {err}"),
+                );
+            }
+        };
+    let core_mode = loop_task::parse_autonomy_mode(mode);
+    if let Err(err) = validate_limits_for_mode(core_mode, &effective_limits) {
+        return limit_validation_error_response(err, ctx);
     }
 
     let pid_notify = project_id.clone();
