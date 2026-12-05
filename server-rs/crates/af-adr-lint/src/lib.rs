@@ -8,6 +8,7 @@ pub mod manifests;
 pub mod rejection_pairing;
 pub mod rules;
 pub mod text;
+pub mod token_baseline;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,6 +18,7 @@ use crate::diff::{DiffSource, load_diff_text, load_file_content, parse_unified_d
 use crate::manifests::check_all_manifests;
 use crate::rejection_pairing::check_rejection_test_pairing;
 use crate::rules::{RuleContext, check_file_diff};
+use crate::token_baseline::check_design_tokens;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Violation {
@@ -41,12 +43,13 @@ pub struct LintConfig {
     pub repo_root: PathBuf,
     pub diff_source: Option<DiffSource>,
     pub check_manifests: bool,
+    pub check_design_tokens: bool,
     pub allow_legacy_ts: bool,
 }
 
 pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
-    if config.diff_source.is_none() && !config.check_manifests {
-        return Err("specify one of --staged, --base <ref>, --diff <range>, --diff-file <path>, or --check-manifests".to_string());
+    if config.diff_source.is_none() && !config.check_manifests && !config.check_design_tokens {
+        return Err("specify one of --staged, --base <ref>, --diff <range>, --diff-file <path>, --check-manifests, or --check-design-tokens".to_string());
     }
 
     let mut violations = Vec::new();
@@ -78,6 +81,14 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
 
     if config.check_manifests {
         check_all_manifests(&config.repo_root, &mut violations);
+    }
+
+    if config.check_design_tokens {
+        check_design_tokens(
+            &config.repo_root,
+            config.diff_source.as_ref(),
+            &mut violations,
+        )?;
     }
 
     finalize_violations(&mut violations);

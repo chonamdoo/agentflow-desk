@@ -3242,3 +3242,560 @@ fn gpui_direct_design_value_r1_struct_path_const_args() {
         "expected P3 with `0x112233`, got {found:?}"
     );
 }
+
+const TOKEN_BASELINE: &str = "experiments/desk-gpui/design-token-baseline.json";
+const TOKEN_PANE: &str = "experiments/desk-gpui/crates/desk-gpui/src/reports_pane.rs";
+const TOKEN_PANE_BODY: &str =
+    "pub fn header() -> Div {\n    div()\n        .p(px(12.0))\n        .gap_1()\n}\n";
+
+fn token_baseline_json(entries: &[(&str, [usize; 4])]) -> String {
+    let rows: Vec<String> = entries
+        .iter()
+        .map(|(path, c)| {
+            format!(
+                "    \"{path}\": {{ \"P1\": {}, \"P2\": {}, \"P3\": {}, \"P4\": {} }}",
+                c[0], c[1], c[2], c[3]
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        "{\n  \"files\": {}\n}\n".to_string()
+    } else {
+        format!("{{\n  \"files\": {{\n{}\n  }}\n}}\n", rows.join(",\n"))
+    }
+}
+
+fn token_repo(prefix: &str, baseline: Option<&str>) -> TempDir {
+    let repo = TempDir::new(prefix);
+    run_git_cmd(repo.path(), &["init", "-b", "main"]);
+    repo.write(TOKEN_PANE, TOKEN_PANE_BODY);
+    repo.write(
+        "experiments/desk-gpui/crates/desk-gpui/src/theme.rs",
+        "pub fn f() -> Pixels { px(13.0) }\n",
+    );
+    if let Some(text) = baseline {
+        repo.write(TOKEN_BASELINE, text);
+    }
+    run_git_cmd(repo.path(), &["add", "."]);
+    run_git_cmd(repo.path(), &["commit", "-m", "init"]);
+    repo
+}
+
+fn check_tokens(repo: &TempDir) -> Output {
+    let root = repo.path().to_str().expect("utf8 path");
+    run_cli(
+        &[
+            "--base",
+            "main",
+            "--check-design-tokens",
+            "--repo-root",
+            root,
+        ],
+        &[],
+    )
+}
+
+#[test]
+fn design_token_baseline_print_matches_tree_counts() {
+    let repo = token_repo("token-print", None);
+    let root = repo.path().to_str().expect("utf8 path");
+    let out = run_cli(&["--print-design-token-baseline", "--repo-root", root], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])
+    );
+}
+
+#[test]
+fn design_token_baseline_fails_when_a_file_count_rises() {
+    let repo = token_repo(
+        "token-rise",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    let same = check_tokens(&repo);
+    assert_eq!(
+        same.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&same.stderr)
+    );
+
+    repo.write(
+        TOKEN_PANE,
+        &format!("{TOKEN_PANE_BODY}pub fn body() -> Div {{\n    div().p(px(13.0))\n}}\n"),
+    );
+    let rose = check_tokens(&repo);
+    assert_eq!(rose.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&rose.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "[{DIRECT_DESIGN_VALUE}] {TOKEN_PANE}:1: P1 count 2 exceeds 1 in {TOKEN_BASELINE}"
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(": P4 count"), "{stderr}");
+
+    repo.write(
+        TOKEN_PANE,
+        "pub fn header() -> Div {\n    div()\n        .gap_1()\n}\n",
+    );
+    let dropped = check_tokens(&repo);
+    assert_eq!(dropped.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&dropped.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "[{DIRECT_DESIGN_VALUE}] {TOKEN_BASELINE}:1: P1 baseline for {TOKEN_PANE} is 1 but the file has 0; lower it to 0"
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("P4 baseline"), "{stderr}");
+
+    repo.write(
+        TOKEN_BASELINE,
+        &token_baseline_json(&[(TOKEN_PANE, [0, 0, 0, 1])]),
+    );
+    let lowered = check_tokens(&repo);
+    assert_eq!(
+        lowered.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&lowered.stderr)
+    );
+}
+
+#[test]
+fn design_token_baseline_rejects_entries_for_missing_paths() {
+    let repo = token_repo(
+        "token-deleted",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    run_git_cmd(repo.path(), &["rm", "-q", TOKEN_PANE]);
+    repo.write(
+        "experiments/desk-gpui/crates/desk-gpui/src/other_pane.rs",
+        "pub fn f() -> Div { div() }\n",
+    );
+    run_git_cmd(repo.path(), &["add", "."]);
+    let stale = check_tokens(&repo);
+    assert_eq!(stale.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "{TOKEN_BASELINE}:1: entry {TOKEN_PANE} names no tracked source file"
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn design_token_baseline_moves_an_entry_only_with_a_git_rename() {
+    let renamed = "experiments/desk-gpui/crates/desk-gpui/src/reports_view.rs";
+    let repo = token_repo(
+        "token-rename",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    run_git_cmd(repo.path(), &["mv", TOKEN_PANE, renamed]);
+    repo.write(
+        TOKEN_BASELINE,
+        &token_baseline_json(&[(renamed, [1, 0, 0, 1])]),
+    );
+    let moved = check_tokens(&repo);
+    assert_eq!(
+        moved.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&moved.stderr)
+    );
+
+    repo.write(
+        TOKEN_BASELINE,
+        &token_baseline_json(&[(renamed, [2, 0, 0, 1])]),
+    );
+    let rose = check_tokens(&repo);
+    assert_eq!(rose.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&rose.stderr);
+    assert!(
+        stderr.contains(&format!("P1 baseline for {renamed} rises from 1 to 2")),
+        "{stderr}"
+    );
+
+    let unrelated = "experiments/desk-gpui/crates/desk-gpui/src/unrelated_pane.rs";
+    let copy = token_repo(
+        "token-norename",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    run_git_cmd(copy.path(), &["rm", "-q", TOKEN_PANE]);
+    copy.write(
+        unrelated,
+        "pub fn other() -> Div {\n    div().w(px(40.0)).h_8()\n}\n",
+    );
+    run_git_cmd(copy.path(), &["add", "."]);
+    copy.write(
+        TOKEN_BASELINE,
+        &token_baseline_json(&[(unrelated, [1, 0, 0, 1])]),
+    );
+    let moved_without_rename = check_tokens(&copy);
+    assert_eq!(moved_without_rename.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&moved_without_rename.stderr);
+    assert!(
+        stderr.contains(&format!("P1 baseline for {unrelated} rises from 0 to 1")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn design_token_baseline_rename_from_an_exempt_path_carries_no_allowance() {
+    let gallery = "experiments/desk-gpui/crates/desk-gpui/src/gallery/g.rs";
+    let target = "experiments/desk-gpui/crates/desk-gpui/src/a.rs";
+    let repo = token_repo(
+        "token-gallery",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    repo.write(gallery, "pub fn g() -> Div {\n    div().p(px(7.0))\n}\n");
+    run_git_cmd(repo.path(), &["add", "."]);
+    run_git_cmd(repo.path(), &["commit", "-q", "-m", "gallery"]);
+
+    run_git_cmd(repo.path(), &["mv", gallery, target]);
+    let unlisted = check_tokens(&repo);
+    assert_eq!(unlisted.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&unlisted.stderr);
+    assert!(
+        stderr.contains(&format!("{target}:1: P1 count 1 exceeds 0")),
+        "{stderr}"
+    );
+
+    repo.write(
+        TOKEN_BASELINE,
+        &token_baseline_json(&[(target, [1, 0, 0, 0]), (TOKEN_PANE, [1, 0, 0, 1])]),
+    );
+    let listed = check_tokens(&repo);
+    assert_eq!(listed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&listed.stderr);
+    assert!(
+        stderr.contains(&format!("P1 baseline for {target} rises from 0 to 1")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn design_token_baseline_staged_reads_the_index() {
+    let repo = token_repo(
+        "token-staged",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    let root = repo.path().to_str().expect("utf8 path");
+    let staged = || {
+        run_cli(
+            &["--staged", "--check-design-tokens", "--repo-root", root],
+            &[],
+        )
+    };
+
+    repo.write(
+        TOKEN_PANE,
+        &format!("{TOKEN_PANE_BODY}pub fn body() -> Div {{\n    div().p(px(13.0))\n}}\n"),
+    );
+    run_git_cmd(repo.path(), &["add", TOKEN_PANE]);
+    repo.write(TOKEN_PANE, TOKEN_PANE_BODY);
+    let raised = staged();
+    assert_eq!(raised.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&raised.stderr);
+    assert!(
+        stderr.contains(&format!("{TOKEN_PANE}:1: P1 count 2 exceeds 1")),
+        "{stderr}"
+    );
+
+    run_git_cmd(repo.path(), &["add", TOKEN_PANE]);
+    repo.write(
+        TOKEN_BASELINE,
+        &token_baseline_json(&[(TOKEN_PANE, [2, 0, 0, 1])]),
+    );
+    let unstaged_baseline = staged();
+    assert_eq!(
+        unstaged_baseline.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&unstaged_baseline.stderr)
+    );
+
+    run_git_cmd(repo.path(), &["add", TOKEN_BASELINE]);
+    let staged_baseline = staged();
+    assert_eq!(staged_baseline.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&staged_baseline.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "P1 baseline for {TOKEN_PANE} rises from 1 to 2 against HEAD"
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn design_token_baseline_staged_renames_come_from_the_index() {
+    let copy = "experiments/desk-gpui/crates/desk-gpui/src/reports_copy.rs";
+    let repo = token_repo(
+        "token-staged-rename",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    repo.write(copy, TOKEN_PANE_BODY);
+    repo.write(
+        TOKEN_BASELINE,
+        &token_baseline_json(&[(copy, [1, 0, 0, 1]), (TOKEN_PANE, [1, 0, 0, 1])]),
+    );
+    run_git_cmd(repo.path(), &["add", copy, TOKEN_BASELINE]);
+    fs::remove_file(repo.path().join(TOKEN_PANE)).expect("remove working copy");
+
+    let root = repo.path().to_str().expect("utf8 path");
+    let out = run_cli(
+        &["--staged", "--check-design-tokens", "--repo-root", root],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "P1 baseline for {copy} rises from 0 to 1 against HEAD"
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn design_token_baseline_ignores_untracked_scratch_files() {
+    let repo = token_repo(
+        "token-untracked",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    repo.write(
+        "experiments/desk-gpui/crates/desk-gpui/src/scratch.rs",
+        "pub fn s() -> Div { div().p(px(13.0)).gap_2() }\n",
+    );
+    let out = check_tokens(&repo);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn design_token_baseline_fails_fast_without_the_source_tree() {
+    let repo = TempDir::new("token-noroot");
+    run_git_cmd(repo.path(), &["init", "-b", "main"]);
+    repo.write("README.md", "x\n");
+    repo.write(TOKEN_BASELINE, &token_baseline_json(&[]));
+    run_git_cmd(repo.path(), &["add", "."]);
+    run_git_cmd(repo.path(), &["commit", "-m", "init"]);
+    let out = check_tokens(&repo);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("no tracked .rs files under experiments/desk-gpui/crates/desk-gpui/src"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn design_token_check_requires_a_base_or_staged_source() {
+    let repo = token_repo(
+        "token-nosource",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    let root = repo.path().to_str().expect("utf8 path");
+    let diff_file = repo.path().join("empty.diff");
+    fs::write(&diff_file, "").expect("write diff file");
+    let diff_file = diff_file.to_str().expect("utf8 path");
+    for args in [
+        vec!["--check-design-tokens", "--repo-root", root],
+        vec![
+            "--diff-file",
+            diff_file,
+            "--check-design-tokens",
+            "--repo-root",
+            root,
+        ],
+        vec![
+            "--diff",
+            "HEAD..HEAD",
+            "--check-design-tokens",
+            "--repo-root",
+            root,
+        ],
+    ] {
+        let out = run_cli(&args, &[]);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("--check-design-tokens requires --base <ref> or --staged"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn design_token_baseline_counts_each_class_once_per_color_call() {
+    let repo = token_repo("token-mixed-color", None);
+    repo.write(
+        TOKEN_PANE,
+        "const LOCAL_H: f32 = 0.5;\npub fn c() -> Hsla {\n    hsla(LOCAL_H, 0.5, 0.5, 1.0)\n}\n",
+    );
+    run_git_cmd(repo.path(), &["add", "."]);
+    let root = repo.path().to_str().expect("utf8 path");
+    let out = run_cli(&["--print-design-token-baseline", "--repo-root", root], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        token_baseline_json(&[(TOKEN_PANE, [0, 1, 1, 0])])
+    );
+}
+
+#[test]
+fn design_token_baseline_requires_zero_for_unlisted_files_and_missing_baseline() {
+    let repo = token_repo(
+        "token-unlisted",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    let new_pane = "experiments/desk-gpui/crates/desk-gpui/src/features/qa/pane.rs";
+    repo.write(new_pane, "pub fn f() -> Div { div().gap_2() }\n");
+    run_git_cmd(repo.path(), &["add", new_pane]);
+    let unlisted = check_tokens(&repo);
+    assert_eq!(unlisted.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&unlisted.stderr);
+    assert!(
+        stderr.contains(&format!("{new_pane}:1: P4 count 1 exceeds 0")),
+        "{stderr}"
+    );
+
+    let bare = token_repo("token-missing", None);
+    let missing = check_tokens(&bare);
+    assert_eq!(missing.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains(&format!("{TOKEN_PANE}:1: P1 count 1 exceeds 0")),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn design_token_baseline_cannot_rise_against_the_base_commit() {
+    let repo = token_repo(
+        "token-ratchet",
+        Some(&token_baseline_json(&[(TOKEN_PANE, [1, 0, 0, 1])])),
+    );
+    repo.write(
+        TOKEN_BASELINE,
+        &token_baseline_json(&[(TOKEN_PANE, [2, 0, 0, 1])]),
+    );
+    let raised = check_tokens(&repo);
+    assert_eq!(raised.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&raised.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "[{DIRECT_DESIGN_VALUE}] {TOKEN_BASELINE}:1: P1 baseline for {TOKEN_PANE} rises from 1 to 2"
+        )),
+        "{stderr}"
+    );
+
+    let other = "experiments/desk-gpui/crates/desk-gpui/src/settings_pane.rs";
+    repo.write(
+        TOKEN_BASELINE,
+        &token_baseline_json(&[(other, [0, 0, 0, 3]), (TOKEN_PANE, [1, 0, 0, 1])]),
+    );
+    let added = check_tokens(&repo);
+    assert_eq!(added.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&added.stderr);
+    assert!(
+        stderr.contains(&format!("P4 baseline for {other} rises from 0 to 3")),
+        "{stderr}"
+    );
+
+    repo.write(TOKEN_PANE, "pub fn header() -> Div {\n    div()\n}\n");
+    repo.write(TOKEN_BASELINE, &token_baseline_json(&[]));
+    let lowered = check_tokens(&repo);
+    assert_eq!(
+        lowered.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&lowered.stderr)
+    );
+}
+
+#[test]
+fn design_token_baseline_rejects_malformed_baseline() {
+    for bad in [
+        "{\"files\": {\"a.rs\": {\"P1\": 1.5}}}",
+        "{\"files\": {\"a.rs\": {\"P9\": 1}}}",
+        "{\"files\": {\"a.rs\": {\"P1\": -1}}}",
+        "{\"files\": {}, \"extra\": {}}",
+        "{\"files\": {\"a.rs\": {\"P1\": 1}, \"a.rs\": {\"P1\": 1}}}",
+        "{\"files\": {}} trailing",
+        "[]",
+    ] {
+        let repo = token_repo("token-malformed", Some(bad));
+        let out = check_tokens(&repo);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{bad}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn check_adr_ci_stage2_runs_design_token_baseline_check() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script_src = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("repo root")
+        .join("tools/check-adr-ci.sh");
+    let script_body = fs::read_to_string(&script_src).expect("read tools/check-adr-ci.sh");
+
+    let sandbox = TempDir::new("ci-stage2-tokens");
+    let args_file = sandbox.path().join("lint-args.txt");
+    sandbox.write("tools/check-adr-ci.sh", &script_body);
+    sandbox.write(
+        "tools/lint-diff.sh",
+        &format!(
+            "#!/bin/sh\necho \"$@\" > '{}'\nexit 1\n",
+            args_file.display()
+        ),
+    );
+    sandbox.write("bin/cargo", "#!/bin/sh\nexit 0\n");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for rel in ["tools/check-adr-ci.sh", "tools/lint-diff.sh", "bin/cargo"] {
+            let p = sandbox.path().join(rel);
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        }
+    }
+
+    let path_env = format!("{}:/usr/bin:/bin", sandbox.path().join("bin").display());
+    let out = Command::new("bash")
+        .arg(sandbox.path().join("tools/check-adr-ci.sh"))
+        .args(["--base", "main"])
+        .env("PATH", &path_env)
+        .env_remove("CI")
+        .output()
+        .expect("run check-adr-ci");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("[stage 2/10]"));
+    let args = fs::read_to_string(&args_file).expect("stage 2 invoked lint-diff.sh");
+    let args: Vec<&str> = args.split_whitespace().collect();
+    assert_eq!(
+        args,
+        [
+            "--base",
+            "main",
+            "--check-manifests",
+            "--check-design-tokens"
+        ]
+    );
+}

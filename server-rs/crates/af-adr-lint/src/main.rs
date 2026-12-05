@@ -5,10 +5,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use af_adr_lint::diff::DiffSource;
+use af_adr_lint::token_baseline::{Snapshot, count_tree, nonzero_counts, render_baseline};
 use af_adr_lint::{LintConfig, run_lint};
 
 enum CliAction {
     Help,
+    PrintDesignTokenBaseline(PathBuf),
     Run(LintConfig),
 }
 
@@ -27,6 +29,18 @@ fn main() -> ExitCode {
         CliAction::Help => {
             println!("{}", usage());
             return ExitCode::SUCCESS;
+        }
+        CliAction::PrintDesignTokenBaseline(repo_root) => {
+            return match count_tree(&repo_root, Snapshot::WorkingTree) {
+                Ok(counts) => {
+                    print!("{}", render_baseline(&nonzero_counts(&counts)));
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("af-adr-lint: {err}");
+                    ExitCode::from(2)
+                }
+            };
         }
         CliAction::Run(cfg) => cfg,
     };
@@ -51,6 +65,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut repo_root: Option<PathBuf> = None;
     let mut diff_source: Option<DiffSource> = None;
     let mut check_manifests = false;
+    let mut check_design_tokens = false;
+    let mut print_design_token_baseline = false;
     let mut allow_legacy_ts = env::var("ADR_ALLOW_LEGACY_TS").as_deref() == Ok("1");
 
     let mut i = 0usize;
@@ -79,6 +95,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "--check-manifests" => {
                 check_manifests = true;
             }
+            "--check-design-tokens" => {
+                check_design_tokens = true;
+            }
+            "--print-design-token-baseline" => {
+                print_design_token_baseline = true;
+            }
             "--allow-legacy-ts" => {
                 allow_legacy_ts = true;
             }
@@ -89,7 +111,11 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         i += 1;
     }
 
-    if diff_source.is_none() && !check_manifests {
+    if diff_source.is_none()
+        && !check_manifests
+        && !check_design_tokens
+        && !print_design_token_baseline
+    {
         return Err("missing mode flag".to_string());
     }
 
@@ -99,10 +125,20 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             .map_err(|err| format!("failed to resolve current directory: {err}"))?,
     };
 
+    if print_design_token_baseline {
+        if diff_source.is_some() || check_manifests || check_design_tokens {
+            return Err(
+                "--print-design-token-baseline cannot be combined with other modes".to_string(),
+            );
+        }
+        return Ok(CliAction::PrintDesignTokenBaseline(resolved_root));
+    }
+
     Ok(CliAction::Run(LintConfig {
         repo_root: resolved_root,
         diff_source,
         check_manifests,
+        check_design_tokens,
         allow_legacy_ts,
     }))
 }
@@ -127,5 +163,5 @@ fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 }
 
 fn usage() -> &'static str {
-    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--allow-legacy-ts]"
+    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--allow-legacy-ts]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]"
 }
