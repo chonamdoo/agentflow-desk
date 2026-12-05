@@ -193,9 +193,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-DRIZZLE_DIR="$REPO_ROOT/app/apps/server/drizzle"
-if [ ! -d "$DRIZZLE_DIR" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -d "$PRIMARY_REPO_ROOT/app/apps/server/drizzle" ]; then
-  DRIZZLE_DIR="$PRIMARY_REPO_ROOT/app/apps/server/drizzle"
+DRIZZLE_DIR="$REPO_ROOT/server-rs/crates/af-desk-db/migrations"
+if [ ! -d "$DRIZZLE_DIR" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -d "$PRIMARY_REPO_ROOT/server-rs/crates/af-desk-db/migrations" ]; then
+  DRIZZLE_DIR="$PRIMARY_REPO_ROOT/server-rs/crates/af-desk-db/migrations"
 fi
 if [ -d "$DRIZZLE_DIR" ]; then
   mkdir -p "$RESOURCES_DIR/drizzle"

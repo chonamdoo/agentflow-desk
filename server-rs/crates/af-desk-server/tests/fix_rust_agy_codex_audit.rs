@@ -12,9 +12,7 @@ use af_desk_server::agy_acp::{extract_executor_error_frame, guard_non_user_slash
 use af_desk_server::bot_chat_runner::resolve_mentioned_bot;
 use af_desk_server::chat_attachments::{ingest_chat_attachments, validate_chat_attachments};
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::readonly_brief_mcp::{
-    DeskProjectBriefBackend, ReadOnlyBriefMcpServer,
-};
+use af_desk_server::readonly_brief_mcp::{DeskProjectBriefBackend, ReadOnlyBriefMcpServer};
 use af_desk_server::room_runner::resolve_room_mentioned_bots;
 use af_desk_server::server::spawn_server;
 use http::{Method, Request, StatusCode};
@@ -40,7 +38,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -256,18 +254,20 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
     db.update_session(&active_101.id, &json!({ "status": "completed" }))
         .expect("complete active 101 before skip click");
 
-    let sessions_before_skip = db.list_sessions(Some("proj-1"), None, None, true).expect("list").len();
+    let sessions_before_skip = db
+        .list_sessions(Some("proj-1"), None, None, true)
+        .expect("list")
+        .len();
     let (skip_res, _) = db
-        .accept_triage_inbox_item(
-            &skip_item_id,
-            &json!({ "conflict": { "action": "skip" } }),
-        )
+        .accept_triage_inbox_item(&skip_item_id, &json!({ "conflict": { "action": "skip" } }))
         .expect("skip after conflict");
     assert_eq!(skip_res["item"]["status"], "resolved");
     assert_eq!(skip_res["item"]["resolution"]["decision"], "skip");
     assert_eq!(skip_res["start"]["status"], "skipped");
     assert_eq!(
-        db.list_sessions(Some("proj-1"), None, None, true).expect("list").len(),
+        db.list_sessions(Some("proj-1"), None, None, true)
+            .expect("list")
+            .len(),
         sessions_before_skip
     );
     assert!(
@@ -326,7 +326,9 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
     assert_eq!(join_res["start"]["sessionId"], active_102.id);
     assert_eq!(join_res["start"]["session"]["id"], active_102.id);
     assert_eq!(
-        db.list_sessions(Some("proj-1"), None, None, true).expect("list").len(),
+        db.list_sessions(Some("proj-1"), None, None, true)
+            .expect("list")
+            .len(),
         sessions_before_join
     );
 
@@ -337,7 +339,10 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
         .as_str()
         .expect("join missing id")
         .to_string();
-    let sessions_before_missing = db.list_sessions(Some("proj-1"), None, None, true).expect("list").len();
+    let sessions_before_missing = db
+        .list_sessions(Some("proj-1"), None, None, true)
+        .expect("list")
+        .len();
     let join_missing_err = db
         .accept_triage_inbox_item(
             &join_missing_id,
@@ -352,7 +357,9 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
         }
     ));
     assert_eq!(
-        db.list_sessions(Some("proj-1"), None, None, true).expect("list").len(),
+        db.list_sessions(Some("proj-1"), None, None, true)
+            .expect("list")
+            .len(),
         sessions_before_missing
     );
 
@@ -591,8 +598,7 @@ fn p3_1_utf16_bom_text_attachments_transcode_to_utf8_and_reject_invalid() {
                 "dataBase64": encode_base64(&bad_bytes),
             }]
         });
-        let err = validate_chat_attachments(&body)
-            .expect_err(&format!("expected 415 for {label}"));
+        let err = validate_chat_attachments(&body).expect_err(&format!("expected 415 for {label}"));
         assert_eq!(err.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{label}");
     }
 
@@ -619,10 +625,7 @@ async fn p2_4_project_detail_and_readonly_mcp_surface_project_config_diagnostics
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let pid = created["project"]["id"]
-        .as_str()
-        .expect("pid")
-        .to_string();
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
 
     let (st, clean_detail) = http_req(
         port,

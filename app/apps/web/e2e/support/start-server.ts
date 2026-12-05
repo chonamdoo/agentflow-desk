@@ -76,7 +76,7 @@ if (!existsSync(tokenPath)) {
   writeFileSync(tokenPath, `${token}\n`, { mode: 0o600 });
 }
 
-const migrationsDir = join(repoRoot, "app", "apps", "server", "drizzle");
+const migrationsDir = join(repoRoot, "server-rs", "crates", "af-desk-db", "migrations");
 const webDir = join(repoRoot, "app", "apps", "web", "dist");
 const args = [
   "--host",

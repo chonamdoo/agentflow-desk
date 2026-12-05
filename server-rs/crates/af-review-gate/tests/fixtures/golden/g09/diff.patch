@@ -1,0 +1,12 @@
+diff --git a/docs/adr/0018-first.md b/docs/adr/0018-first.md
+new file mode 100644
+--- /dev/null
++++ b/docs/adr/0018-first.md
+@@ -0,0 +1,1 @@
++# ADR 0018 First
+diff --git a/docs/adr/0018-second.md b/docs/adr/0018-second.md
+new file mode 100644
+--- /dev/null
++++ b/docs/adr/0018-second.md
+@@ -0,0 +1,1 @@
++# ADR 0018 Second

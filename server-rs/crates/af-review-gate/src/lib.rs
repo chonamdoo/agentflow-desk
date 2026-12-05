@@ -1,10 +1,14 @@
 #![forbid(unsafe_code)]
 
+pub mod breaker;
+pub mod conform;
 pub mod disposition;
 pub mod eligibility;
+pub mod eval;
 pub mod git_io;
 pub mod judge;
 pub mod manifest;
+pub mod metrics;
 pub mod policy;
 pub mod position;
 pub mod rounds;

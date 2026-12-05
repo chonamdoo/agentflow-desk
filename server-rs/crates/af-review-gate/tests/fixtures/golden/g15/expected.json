@@ -1,0 +1,10 @@
+{
+  "decision": "accept",
+  "ages": [
+    "new_since_last_review",
+    "present_at_first_review",
+    "pre_existing"
+  ],
+  "c4_numerator": 2,
+  "c4_denominator": 3
+}

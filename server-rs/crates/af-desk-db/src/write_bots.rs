@@ -7560,8 +7560,7 @@ mod bot_name_dedup_tests {
 
     fn open_temp_db() -> (PathBuf, DeskDb) {
         let dir = std::env::temp_dir().join(format!("af-bot-dedup-{}", uuid::Uuid::new_v4()));
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = crate::test_support::migrations_dir();
         let db = DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("open test db");
         (dir, db)
     }
@@ -7645,8 +7644,7 @@ mod bot_name_dedup_tests {
     fn bot_chat_tool_events_and_duplicate_lookup_persist_across_db_reopen() {
         let (dir, db) = open_temp_db();
         let db_path = dir.join("desk.sqlite");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = crate::test_support::migrations_dir();
 
         let bot = db
             .create_bot(&json!({
@@ -8433,8 +8431,7 @@ mod bot_name_dedup_tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         let db_path = dir.join("test.sqlite");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = crate::test_support::migrations_dir();
 
         {
             let db = DeskDb::open(&db_path, Some(&migrations)).expect("open initial db");
@@ -8729,7 +8726,10 @@ mod bot_name_dedup_tests {
             ),
         ] {
             let locked_bot = db.create_bot(&payload).expect(label);
-            assert_eq!(locked_bot["writeMode"], "read_only", "{label} must default read_only");
+            assert_eq!(
+                locked_bot["writeMode"], "read_only",
+                "{label} must default read_only"
+            );
             let locked_id = locked_bot["botId"].as_str().expect("locked id");
             let locked_patch_err = db
                 .update_bot(locked_id, &json!({ "writeMode": "workspace_write" }))

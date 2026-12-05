@@ -6,7 +6,7 @@ use std::time::Duration;
 use af_desk_db::{DbError, DeskDb};
 use tokio::sync::Notify;
 
-use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 
 const ABANDONED_FAILURE_CONTENT: &str = "실행 실패 · 작업이 비정상 종료되었습니다.";
 const ABANDON_RETRY_MAX_ATTEMPTS: usize = 3;
