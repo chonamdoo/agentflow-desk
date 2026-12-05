@@ -114,7 +114,7 @@ pub fn reviewed_releases() -> Result<&'static [ReviewedRelease], SkillBundleErro
     }
 }
 
-/// Finds a reviewed non-revoked release by `(id, version)`.
+/// Finds a reviewed release by `(id, version)`, revoked releases included.
 pub fn find_reviewed_release(
     id: &str,
     version: &str,

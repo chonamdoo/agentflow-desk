@@ -426,6 +426,43 @@ fn overlapping_mcp_tool_against_existing_skill_fails() {
 }
 
 #[test]
+fn revoked_latest_release_is_skipped_for_overlap_pairs_but_kept_in_all_releases() {
+    let tmp = TempDirGuard::new("revoked-select");
+    write_skill(
+        tmp.path(),
+        "release-helper",
+        "1.9.0",
+        "release-helper",
+        "Prepare changelogs and release tags for mobile builds.",
+        "# Release Helper 1.9.0\nTag releases cleanly.",
+    );
+    write_skill(
+        tmp.path(),
+        "release-helper",
+        "1.10.0",
+        "release-helper",
+        "List verified immutable desk skills and their metadata entries.",
+        "# Release Helper 1.10.0\nInspect verified immutable desk skills.",
+    );
+
+    let skills = load_skills_from_dir(tmp.path()).expect("load skills");
+    let tools = desk_skills_mcp_tools().expect("built-in tools");
+    let config = OverlapConfig {
+        revoked: [("release-helper".to_string(), "1.10.0".to_string())].into(),
+        ..OverlapConfig::default()
+    };
+    let report = check_overlap(&skills, &tools, &config).expect("check overlap");
+    assert!(report.passed, "{:?}", report.violations);
+    let latest: Vec<&str> = report
+        .latest_releases
+        .iter()
+        .map(|r| r.version.as_str())
+        .collect();
+    assert_eq!(latest, vec!["1.9.0"]);
+    assert_eq!(report.all_releases.len(), 2);
+}
+
+#[test]
 fn semver_multi_version_selects_highest_version_over_lexicographic() {
     let tmp = TempDirGuard::new("semver-select");
     write_skill(
@@ -572,6 +609,7 @@ fn allowlist_permits_sibling_pair_while_catching_unlisted_overlap() {
     let config = OverlapConfig {
         threshold: DEFAULT_OVERLAP_THRESHOLD,
         allowlist: Some(allowlist),
+        ..OverlapConfig::default()
     };
 
     let report = check_overlap(&skills, &[], &config).expect("check overlap");
