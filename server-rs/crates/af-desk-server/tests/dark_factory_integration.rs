@@ -155,7 +155,10 @@ async fn boot_hold_blocks_factory_mutations_and_allows_reads_downgrades_and_kill
         )
         .await;
         assert_eq!(st, StatusCode::CONFLICT, "mode={blocked_mode}");
-        assert_eq!(err["error"]["code"], "host_boot_hold", "mode={blocked_mode}");
+        assert_eq!(
+            err["error"]["code"], "host_boot_hold",
+            "mode={blocked_mode}"
+        );
     }
 
     for safe_mode in ["manual", "assisted"] {
@@ -639,7 +642,9 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
         .iter()
         .find(|i| i["id"] == "item-hygiene")
         .expect("hygiene item");
-    let checks = hygiene_item["item"]["mergeChecks"].as_array().expect("checks");
+    let checks = hygiene_item["item"]["mergeChecks"]
+        .as_array()
+        .expect("checks");
     assert_eq!(checks.len(), 1);
     assert_eq!(checks[0]["prNumber"], 8);
 

@@ -25,12 +25,8 @@ pub fn migrate_legacy_project_autonomy_mode_on_conn(
 }
 
 /// Canonical Dark Factory project autonomy modes.
-pub const FACTORY_AUTONOMY_MODES: &[&str] = &[
-    "manual",
-    "assisted",
-    "software_factory",
-    "dark_factory",
-];
+pub const FACTORY_AUTONOMY_MODES: &[&str] =
+    &["manual", "assisted", "software_factory", "dark_factory"];
 
 /// Normalizes a Dark Factory project autonomy mode string to its canonical wire value.
 pub fn normalize_factory_autonomy_mode(raw: &str) -> Option<&'static str> {
@@ -392,12 +388,7 @@ impl DeskDb {
                     params![vp, now, pid],
                 )?;
                 let updated = get_project_on_conn(tx, &pid)?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "project.updated",
-                    &json!({ "project": updated }),
-                )?;
+                append_event_on_conn(tx, None, "project.updated", &json!({ "project": updated }))?;
                 Ok(updated)
             })
         })
@@ -1018,7 +1009,9 @@ mod tests {
         assert_eq!(reloaded.autonomy_mode, "dark_factory");
         assert_eq!(reloaded.factory_limits, Some(json!({ "maxConcurrent": 2 })));
 
-        let state = db.get_factory_project_state(&proj.id).expect("factory state");
+        let state = db
+            .get_factory_project_state(&proj.id)
+            .expect("factory state");
         assert_eq!(state["loop"]["state"], "idle");
         assert_eq!(state["loop"]["loop"]["mode"], "dark_factory");
     }
@@ -1103,7 +1096,11 @@ mod tests {
             .as_array()
             .expect("mergeChecks array");
         assert_eq!(checks.len(), 4);
-        assert!(checks.iter().all(|c| c["prNumber"] != 10 && c["prNumber"] != 11));
+        assert!(
+            checks
+                .iter()
+                .all(|c| c["prNumber"] != 10 && c["prNumber"] != 11)
+        );
         assert!(checks.iter().any(|c| c["prNumber"] == 12));
         assert!(checks.iter().any(|c| c["prNumber"] == 13));
         assert!(checks.iter().any(|c| c["name"] == "ci/build"));
@@ -1130,12 +1127,8 @@ mod tests {
             .create_project(&json!({ "name": "Atomic Probe", "path": "/tmp/probe" }))
             .expect("create project");
 
-        db.set_project_factory_mode(
-            &proj.id,
-            "autopilot",
-            Some(&json!({ "maxConcurrent": 3 })),
-        )
-        .expect("set autopilot -> software_factory");
+        db.set_project_factory_mode(&proj.id, "autopilot", Some(&json!({ "maxConcurrent": 3 })))
+            .expect("set autopilot -> software_factory");
         assert_eq!(
             db.get_project(&proj.id).expect("reload").autonomy_mode,
             "software_factory"
@@ -1190,7 +1183,9 @@ mod tests {
             db.patch_settings_json(&dir, &json!({ "autonomy": { "default": "full" } }))
                 .expect("set global default full");
             let (proj, _) = db
-                .create_project(&json!({ "name": "Legacy Restricted", "path": dir.display().to_string() }))
+                .create_project(
+                    &json!({ "name": "Legacy Restricted", "path": dir.display().to_string() }),
+                )
                 .expect("create project");
             db.with_conn(|conn| {
                 conn.execute(
@@ -1204,7 +1199,9 @@ mod tests {
         };
 
         let reopened = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen migrated db");
-        let migrated = reopened.get_project(&proj_id).expect("load migrated project");
+        let migrated = reopened
+            .get_project(&proj_id)
+            .expect("load migrated project");
         assert_eq!(migrated.autonomy.as_deref(), Some("read_only"));
         assert_eq!(migrated.autonomy_mode, "assisted");
 

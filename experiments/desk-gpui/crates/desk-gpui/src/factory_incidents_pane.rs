@@ -10,8 +10,8 @@ use desk_protocol::{
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Pixels, Point, ScrollHandle, SharedString,
-    ShapedLine, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
+    KeyDownEvent, MouseButton, ParentElement, Pixels, Point, ScrollHandle, ShapedLine,
+    SharedString, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine,
     div, prelude::*, px, rgb, rgba, size,
 };
 use serde_json::{Value, json};
@@ -29,8 +29,8 @@ use crate::theme::{
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
-    render_pill_toggle_button, render_secondary_button,
-    render_secondary_button_frame, render_segmented_toggle_group, render_segmented_toggle_item,
+    render_pill_toggle_button, render_secondary_button, render_secondary_button_frame,
+    render_segmented_toggle_group, render_segmented_toggle_item,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -54,9 +54,15 @@ impl FactoryIncidentsTab {
 
     pub fn subtitle_ko(self) -> &'static str {
         match self {
-            Self::Factory => "실행 방식을 고르고 할 일을 추가하거나 자동 개발 진행 상황을 확인합니다.",
-            Self::Vision => "자동 실행의 기준이 되는 목표, 대상 사용자, 원칙, 제외 범위, 품질 기준을 마크다운으로 관리합니다.",
-            Self::Incidents => "발생한 문제를 초안으로 기록하고 검토·승인·게시 단계를 직접 결정합니다.",
+            Self::Factory => {
+                "실행 방식을 고르고 할 일을 추가하거나 자동 개발 진행 상황을 확인합니다."
+            }
+            Self::Vision => {
+                "자동 실행의 기준이 되는 목표, 대상 사용자, 원칙, 제외 범위, 품질 기준을 마크다운으로 관리합니다."
+            }
+            Self::Incidents => {
+                "발생한 문제를 초안으로 기록하고 검토·승인·게시 단계를 직접 결정합니다."
+            }
         }
     }
 }
@@ -95,8 +101,12 @@ pub const fn autonomy_mode_description_ko(mode: FactoryAutonomyMode) -> &'static
     match mode {
         FactoryAutonomyMode::Manual => "사용자가 작업을 직접 추가하고 실행할 때만 동작합니다.",
         FactoryAutonomyMode::Assisted => "할 일을 찾아 제안하면, 사용자가 승인한 뒤 실행합니다.",
-        FactoryAutonomyMode::SoftwareFactory => "비전 문서를 기준으로 구현·검증·PR까지 자동 진행하고, 머지만 사람이 승인합니다.",
-        FactoryAutonomyMode::DarkFactory => "비전 문서와 안전 기준을 통과하면 탐색부터 완료까지 자동으로 반복 실행합니다.",
+        FactoryAutonomyMode::SoftwareFactory => {
+            "비전 문서를 기준으로 구현·검증·PR까지 자동 진행하고, 머지만 사람이 승인합니다."
+        }
+        FactoryAutonomyMode::DarkFactory => {
+            "비전 문서와 안전 기준을 통과하면 탐색부터 완료까지 자동으로 반복 실행합니다."
+        }
     }
 }
 
@@ -161,19 +171,19 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
     {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
-            message: "선택한 프로젝트나 작업 항목을 찾지 못했습니다. 새로고침한 뒤 확인해 주세요.".to_string(),
+            message: "선택한 프로젝트나 작업 항목을 찾지 못했습니다. 새로고침한 뒤 확인해 주세요."
+                .to_string(),
         };
     }
 
-    if matches!(
-        parsed_code.as_deref(),
-        Some("unauthorized" | "forbidden")
-    ) || lower.contains("http error 401")
+    if matches!(parsed_code.as_deref(), Some("unauthorized" | "forbidden"))
+        || lower.contains("http error 401")
         || lower.contains("http error 403")
     {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
-            message: "권한이 없어 요청을 처리하지 못했습니다. 연결 상태를 확인해 주세요.".to_string(),
+            message: "권한이 없어 요청을 처리하지 못했습니다. 연결 상태를 확인해 주세요."
+                .to_string(),
         };
     }
 
@@ -185,7 +195,8 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
     {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
-            message: "입력한 내용을 처리하지 못했습니다. 필수 항목을 확인한 뒤 다시 시도해 주세요.".to_string(),
+            message: "입력한 내용을 처리하지 못했습니다. 필수 항목을 확인한 뒤 다시 시도해 주세요."
+                .to_string(),
         };
     }
 
@@ -214,20 +225,22 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
     {
         return FactoryBannerError {
             kind: FactoryErrorKind::General,
-            message: "로컬 서버에 연결하지 못했습니다. 서버 실행 상태를 확인한 뒤 다시 시도해 주세요.".to_string(),
+            message:
+                "로컬 서버에 연결하지 못했습니다. 서버 실행 상태를 확인한 뒤 다시 시도해 주세요."
+                    .to_string(),
         };
     }
 
-    let has_korean = trimmed.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
-    let has_ascii_error_prefix = trimmed
-        .split_once(':')
-        .is_some_and(|(prefix, _)| {
-            let p = prefix.trim();
-            !p.is_empty()
-                && p.bytes().any(|b| b.is_ascii_alphabetic())
-                && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-'))
-        });
+    let has_korean = trimmed
+        .chars()
+        .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+    let has_ascii_error_prefix = trimmed.split_once(':').is_some_and(|(prefix, _)| {
+        let p = prefix.trim();
+        !p.is_empty()
+            && p.bytes().any(|b| b.is_ascii_alphabetic())
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-'))
+    });
     let looks_raw_protocol = lower.contains("http")
         || lower.contains("status")
         || lower.contains("transport")
@@ -258,7 +271,8 @@ pub fn merge_vision_starter_template(existing: &str) -> (String, usize) {
         missing.push("# 목표\n- 이 프로젝트가 해결하려는 핵심 문제와 목표를 적습니다.");
     }
     if !summary.has_users {
-        missing.push("# 대상 사용자\n- 이 기능을 실제로 사용하는 대상과 주요 사용 상황을 적습니다.");
+        missing
+            .push("# 대상 사용자\n- 이 기능을 실제로 사용하는 대상과 주요 사용 상황을 적습니다.");
     }
     if !summary.has_principles {
         missing.push("# 원칙\n- 구현할 때 반드시 지켜야 할 설계·운영 원칙을 적습니다.");
@@ -318,10 +332,7 @@ pub fn move_cursor_vertical(text: &str, cursor_utf8: usize, delta_lines: isize) 
 
 pub fn line_start_utf8(text: &str, cursor_utf8: usize) -> usize {
     let clamped = floor_char_boundary(text, cursor_utf8);
-    text[..clamped]
-        .rfind('\n')
-        .map(|idx| idx + 1)
-        .unwrap_or(0)
+    text[..clamped].rfind('\n').map(|idx| idx + 1).unwrap_or(0)
 }
 
 pub fn line_end_utf8(text: &str, cursor_utf8: usize) -> usize {
@@ -349,7 +360,12 @@ fn next_char_boundary_utf8(text: &str, cursor_utf8: usize) -> usize {
     if clamped >= text.len() {
         return text.len();
     }
-    clamped + text[clamped..].chars().next().map(char::len_utf8).unwrap_or(0)
+    clamped
+        + text[clamped..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(0)
 }
 
 const MAX_VISION_UNDO_STEPS: usize = 64;
@@ -498,7 +514,10 @@ impl VisionEditorState {
         if self.buffer.text() == next_text {
             return;
         }
-        let before = self.ime_undo_baseline.take().unwrap_or_else(|| self.snapshot());
+        let before = self
+            .ime_undo_baseline
+            .take()
+            .unwrap_or_else(|| self.snapshot());
         set_composer(&mut self.buffer, next_text);
         self.selection_anchor = None;
         self.push_undo_if_changed(before);
@@ -509,7 +528,10 @@ impl VisionEditorState {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
     ) {
-        let before = self.ime_undo_baseline.take().unwrap_or_else(|| self.snapshot());
+        let before = self
+            .ime_undo_baseline
+            .take()
+            .unwrap_or_else(|| self.snapshot());
         let effective_range = range_utf16.or_else(|| {
             if self.buffer.is_composing() {
                 None
@@ -538,11 +560,8 @@ impl VisionEditorState {
                 self.active_selection_utf16()
             }
         });
-        self.buffer.replace_and_mark_text_in_range(
-            effective_range,
-            new_text,
-            new_selected_range,
-        );
+        self.buffer
+            .replace_and_mark_text_in_range(effective_range, new_text, new_selected_range);
         self.selection_anchor = None;
     }
 
@@ -763,8 +782,7 @@ pub(crate) fn is_project_vision_save_in_flight(
     active_project_id: Option<&str>,
     in_flight_vision_saves: &HashSet<String>,
 ) -> bool {
-    vision_saving
-        || active_project_id.is_some_and(|pid| in_flight_vision_saves.contains(pid))
+    vision_saving || active_project_id.is_some_and(|pid| in_flight_vision_saves.contains(pid))
 }
 
 pub(crate) fn can_start_vision_save(
@@ -1033,7 +1051,11 @@ pub struct FactoryIncidentsPane {
 
 impl FactoryIncidentsPane {
     /// Creates a new [`FactoryIncidentsPane`] bound to the shared Tokio runtime.
-    pub(crate) fn new(cx: &mut Context<Self>, runtime: Arc<Runtime>, factory_stop: Entity<FactoryStopControl>) -> Self {
+    pub(crate) fn new(
+        cx: &mut Context<Self>,
+        runtime: Arc<Runtime>,
+        factory_stop: Entity<FactoryStopControl>,
+    ) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
@@ -1141,8 +1163,7 @@ impl FactoryIncidentsPane {
         let (merged, added) = merge_vision_starter_template(self.vision_text());
         if added == 0 {
             self.error_message = None;
-            self.status_message =
-                Some("권장 항목 5개가 이미 모두 작성되어 있습니다.".to_string());
+            self.status_message = Some("권장 항목 5개가 이미 모두 작성되어 있습니다.".to_string());
             cx.notify();
             return;
         }
@@ -1283,7 +1304,10 @@ impl FactoryIncidentsPane {
                     }
                     if let Some((factory_res, sc_res, vision_res)) = project_bundle {
                         match factory_res {
-                            Ok(st) if Some(st.project_id.as_str()) == pane.active_project_id.as_deref() => {
+                            Ok(st)
+                                if Some(st.project_id.as_str())
+                                    == pane.active_project_id.as_deref() =>
+                            {
                                 pane.factory_state = Some(st);
                             }
                             Ok(_) => pane.factory_state = None,
@@ -1870,7 +1894,10 @@ impl FactoryIncidentsPane {
                     let idx = line
                         .closest_index_for_position(relative, line_height)
                         .unwrap_or_else(|idx| idx);
-                    return floor_char_boundary(text, (offset + idx.min(seg.len())).min(text.len()));
+                    return floor_char_boundary(
+                        text,
+                        (offset + idx.min(seg.len())).min(text.len()),
+                    );
                 }
                 y += height;
                 offset += seg.len() + 1;
@@ -1879,7 +1906,9 @@ impl FactoryIncidentsPane {
         }
 
         let ix = Self::field_index(field);
-        if let (Some(bounds), Some(line)) = (self.field_bounds[ix], self.field_single_lines[ix].as_ref()) {
+        if let (Some(bounds), Some(line)) =
+            (self.field_bounds[ix], self.field_single_lines[ix].as_ref())
+        {
             let rel_x = (point.x - bounds.left()).max(px(0.0));
             let idx = line.closest_index_for_x(rel_x).min(text.len());
             return floor_char_boundary(text, idx);
@@ -1938,10 +1967,11 @@ impl FactoryIncidentsPane {
                     _ => {}
                 }
             }
-            match self
-                .vision_editor
-                .handle_keystroke(ks.key.as_str(), primary_mod, ks.modifiers.shift)
-            {
+            match self.vision_editor.handle_keystroke(
+                ks.key.as_str(),
+                primary_mod,
+                ks.modifiers.shift,
+            ) {
                 VisionKeyOutcome::SaveRequested => {
                     self.save_vision(cx);
                     cx.stop_propagation();
@@ -2040,8 +2070,8 @@ impl FactoryIncidentsPane {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let is_multiline = field == FiField::VisionText;
-        let focused =
-            self.active_field_for_current_tab() == Some(field) && self.focus_handle.is_focused(window);
+        let focused = self.active_field_for_current_tab() == Some(field)
+            && self.focus_handle.is_focused(window);
         let buf = self.composer_for(field);
         let mut box_el = div()
             .id(id)
@@ -2142,7 +2172,11 @@ impl FactoryIncidentsPane {
         )
     }
 
-    pub(crate) fn render_top_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
+    pub(crate) fn render_top_bar(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         self.probe_children(
             "fi-top-bar",
             div()
@@ -2159,25 +2193,27 @@ impl FactoryIncidentsPane {
                 .justify_between()
                 .gap(px(10.0))
                 .child(self.render_top_bar_title_group(palette, cx))
-                .child(self.probe_children(
-                    "fi-top-actions",
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(self.factory_stop.clone())
-                        .child(
-                            render_secondary_button_frame("fi-refresh-btn", palette)
-                                .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
-                                .child(icon_svg(
-                                    IconName::Refresh,
-                                    12.0,
-                                    Hsla::from(rgb(palette.fg2)),
-                                ))
-                                .child("새로고침"),
-                        ),
-                )),
+                .child(
+                    self.probe_children(
+                        "fi-top-actions",
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(self.factory_stop.clone())
+                            .child(
+                                render_secondary_button_frame("fi-refresh-btn", palette)
+                                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                                    .child(icon_svg(
+                                        IconName::Refresh,
+                                        12.0,
+                                        Hsla::from(rgb(palette.fg2)),
+                                    ))
+                                    .child("새로고침"),
+                            ),
+                    ),
+                ),
         )
     }
 
@@ -2352,7 +2388,9 @@ impl FactoryIncidentsPane {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-                    .child(Self::render_vision_checklist_card_header(title, ok, palette))
+                    .child(Self::render_vision_checklist_card_header(
+                        title, ok, palette,
+                    ))
                     .child(
                         div()
                             .whitespace_nowrap()
@@ -2933,13 +2971,15 @@ impl FactoryIncidentsPane {
                                         .px(px(space::S2U))
                                         .py(px(4.5))
                                         .rounded(px(radius::SM))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.item_spec(
-                                                id_spec_req.clone(),
-                                                "changes_requested",
-                                                cx,
-                                            );
-                                        })),
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.item_spec(
+                                                    id_spec_req.clone(),
+                                                    "changes_requested",
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                     )
                                 })
                                 .child(
@@ -2952,9 +2992,11 @@ impl FactoryIncidentsPane {
                                     .py(px(4.5))
                                     .rounded(px(radius::SM))
                                     .text_color(rgb(palette.fg))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.item_retry(id_retry.clone(), "rereview", cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.item_retry(id_retry.clone(), "rereview", cx);
+                                        },
+                                    )),
                                 )
                                 .child(
                                     render_secondary_button(
@@ -2965,9 +3007,11 @@ impl FactoryIncidentsPane {
                                     .px(px(space::S2U))
                                     .py(px(4.5))
                                     .rounded(px(radius::SM))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.item_retry(id_rebuild.clone(), "rebuild", cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.item_retry(id_rebuild.clone(), "rebuild", cx);
+                                        },
+                                    )),
                                 )
                                 .child(
                                     render_secondary_button(
@@ -2979,13 +3023,15 @@ impl FactoryIncidentsPane {
                                     .py(px(4.5))
                                     .rounded(px(radius::SM))
                                     .text_color(rgb(palette.done))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.item_spot_check(
-                                            id_spot_ok.clone(),
-                                            "looks_good",
-                                            cx,
-                                        );
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.item_spot_check(
+                                                id_spot_ok.clone(),
+                                                "looks_good",
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                 )
                                 .child(
                                     render_secondary_button(
@@ -2997,13 +3043,15 @@ impl FactoryIncidentsPane {
                                     .py(px(4.5))
                                     .rounded(px(radius::SM))
                                     .text_color(rgb(palette.needs))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.item_spot_check(
-                                            id_spot_prob.clone(),
-                                            "problem",
-                                            cx,
-                                        );
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.item_spot_check(
+                                                id_spot_prob.clone(),
+                                                "problem",
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                 )
                                 .child(
                                     div()
@@ -3328,9 +3376,18 @@ impl FactoryIncidentsPane {
 
         if drafts.is_empty() {
             let steps = [
-                ("1. 초안 등록", "증상과 재현 방법을 로컬 초안으로 기록합니다."),
-                ("2. 원인 확인·분류", "진단 전달, 담당자 변경, 중복 항목 합치기를 진행합니다."),
-                ("3. 승인 후 게시", "검토를 마친 뒤 사용자가 직접 승인하고 게시합니다."),
+                (
+                    "1. 초안 등록",
+                    "증상과 재현 방법을 로컬 초안으로 기록합니다.",
+                ),
+                (
+                    "2. 원인 확인·분류",
+                    "진단 전달, 담당자 변경, 중복 항목 합치기를 진행합니다.",
+                ),
+                (
+                    "3. 승인 후 게시",
+                    "검토를 마친 뒤 사용자가 직접 승인하고 게시합니다.",
+                ),
             ];
             let mut step_row = div().w_full().flex().flex_wrap().gap(px(8.0));
             for (title, body) in steps {
@@ -3740,7 +3797,11 @@ impl EntityInputHandler for FactoryIncidentsPane {
         let field = self.active_field_for_current_tab()?;
         let utf8_idx = self.utf8_index_for_point(field, point);
         if field == FiField::VisionText {
-            return Some(self.vision_editor.range_to_utf16(&(utf8_idx..utf8_idx)).start);
+            return Some(
+                self.vision_editor
+                    .range_to_utf16(&(utf8_idx..utf8_idx))
+                    .start,
+            );
         }
         Some(
             self.composer_for(field)
@@ -3834,22 +3895,16 @@ impl Render for FactoryIncidentsPane {
             );
         }
 
-        root.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(render_centered_block_scroll_viewport(
-                    "factory-incidents-scroll",
-                    &self.main_scroll,
-                    20.0,
-                    16.0,
-                    16.0,
-                    centered_col,
-                )),
-        )
+        root.child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(
+            render_centered_block_scroll_viewport(
+                "factory-incidents-scroll",
+                &self.main_scroll,
+                20.0,
+                16.0,
+                16.0,
+                centered_col,
+            ),
+        ))
     }
 }
 
@@ -3983,45 +4038,53 @@ impl gpui::Element for FiFieldHook {
         };
         let palette = self.palette;
         let marked = self.marked.clone();
-        let layout_id = window.request_measured_layout(style, move |known, available, window, _| {
-            let width = match known.width {
-                Some(w) => w.max(px(120.0)),
-                None => match available.width {
-                    AvailableSpace::Definite(w) => w.max(px(120.0)),
-                    AvailableSpace::MinContent => {
-                        return size(px(0.0), px(VISION_MIN_CONTENT_HEIGHT_PX));
-                    }
-                    AvailableSpace::MaxContent => px(720.0),
-                },
-            };
-            let font = if is_empty {
-                gpui::font(type_scale::FONT_SANS)
-            } else {
-                gpui::font(MONO_FONT_FAMILY)
-            };
-            let color: Hsla = if is_empty {
-                rgb(palette.fg4).into()
-            } else {
-                rgb(palette.fg).into()
-            };
-            let local_marked = if is_empty { None } else { marked.clone() };
-            let runs = Self::build_line_runs(palette, display.len(), local_marked, &font, color);
-            let line_height = px(VISION_LINE_HEIGHT_PX);
-            let wrapped_h = window
-                .text_system()
-                .shape_text(display.clone(), px(type_scale::UI), &runs, Some(width), None)
-                .map(|lines| {
-                    lines
-                        .iter()
-                        .fold(px(0.0), |acc, l| acc + l.size(line_height).height)
-                })
-                .unwrap_or_else(|_| {
-                    let count = display.split('\n').count().max(1) as f32;
-                    px(count * VISION_LINE_HEIGHT_PX)
-                });
-            let total_h = (wrapped_h + px(8.0)).max(px(VISION_MIN_CONTENT_HEIGHT_PX));
-            size(width, total_h)
-        });
+        let layout_id =
+            window.request_measured_layout(style, move |known, available, window, _| {
+                let width = match known.width {
+                    Some(w) => w.max(px(120.0)),
+                    None => match available.width {
+                        AvailableSpace::Definite(w) => w.max(px(120.0)),
+                        AvailableSpace::MinContent => {
+                            return size(px(0.0), px(VISION_MIN_CONTENT_HEIGHT_PX));
+                        }
+                        AvailableSpace::MaxContent => px(720.0),
+                    },
+                };
+                let font = if is_empty {
+                    gpui::font(type_scale::FONT_SANS)
+                } else {
+                    gpui::font(MONO_FONT_FAMILY)
+                };
+                let color: Hsla = if is_empty {
+                    rgb(palette.fg4).into()
+                } else {
+                    rgb(palette.fg).into()
+                };
+                let local_marked = if is_empty { None } else { marked.clone() };
+                let runs =
+                    Self::build_line_runs(palette, display.len(), local_marked, &font, color);
+                let line_height = px(VISION_LINE_HEIGHT_PX);
+                let wrapped_h = window
+                    .text_system()
+                    .shape_text(
+                        display.clone(),
+                        px(type_scale::UI),
+                        &runs,
+                        Some(width),
+                        None,
+                    )
+                    .map(|lines| {
+                        lines
+                            .iter()
+                            .fold(px(0.0), |acc, l| acc + l.size(line_height).height)
+                    })
+                    .unwrap_or_else(|_| {
+                        let count = display.split('\n').count().max(1) as f32;
+                        px(count * VISION_LINE_HEIGHT_PX)
+                    });
+                let total_h = (wrapped_h + px(8.0)).max(px(VISION_MIN_CONTENT_HEIGHT_PX));
+                size(width, total_h)
+            });
         (layout_id, ())
     }
 
@@ -4074,13 +4137,7 @@ impl gpui::Element for FiFieldHook {
                 Self::build_line_runs(self.palette, display.len(), local_marked, &font, color);
             let lines: Vec<WrappedLine> = window
                 .text_system()
-                .shape_text(
-                    display,
-                    px(type_scale::UI),
-                    &runs,
-                    Some(wrap_width),
-                    None,
-                )
+                .shape_text(display, px(type_scale::UI), &runs, Some(wrap_width), None)
                 .map(|small| small.into_iter().collect())
                 .unwrap_or_default();
             let caret_pos = if is_empty {
@@ -4182,9 +4239,14 @@ impl gpui::Element for FiFieldHook {
                 let sel_color = rgba(self.palette.text_selection_bg);
                 match state.lines {
                     FiFieldLines::Single(line) => {
-                        if self.focused && !self.text.is_empty() && self.selected.start < self.selected.end {
-                            let s0 = floor_char_boundary(&self.text, self.selected.start).min(line.len());
-                            let s1 = floor_char_boundary(&self.text, self.selected.end).min(line.len());
+                        if self.focused
+                            && !self.text.is_empty()
+                            && self.selected.start < self.selected.end
+                        {
+                            let s0 = floor_char_boundary(&self.text, self.selected.start)
+                                .min(line.len());
+                            let s1 =
+                                floor_char_boundary(&self.text, self.selected.end).min(line.len());
                             if s1 > s0 {
                                 let x0 = origin.x + line.x_for_index(s0);
                                 let x1 = origin.x + line.x_for_index(s1);
@@ -4200,7 +4262,10 @@ impl gpui::Element for FiFieldHook {
                         let _ = line.paint(origin, line_height, window, cx);
                     }
                     FiFieldLines::Wrapped(lines) => {
-                        if self.focused && !self.text.is_empty() && self.selected.start < self.selected.end {
+                        if self.focused
+                            && !self.text.is_empty()
+                            && self.selected.start < self.selected.end
+                        {
                             paint_wrapped_selection(
                                 &self.text,
                                 &self.selected,

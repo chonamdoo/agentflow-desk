@@ -391,7 +391,9 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 if let Ok((r, c)) = measure_entity_box(fi_pane.clone(), w, h, window, cx) {
                     verify_bounds("factory_incidents", theme, w, h, r, &c, &mut failures);
                 } else {
-                    failures.push(format!("factory_incidents/{tab:?}/{theme:?}@{w}x{h}: failed"));
+                    failures.push(format!(
+                        "factory_incidents/{tab:?}/{theme:?}@{w}x{h}: failed"
+                    ));
                 }
             }
 
@@ -408,9 +410,19 @@ fn run_all_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 wb_pane.update(cx, |p, cx| p.set_tab(tab, cx));
                 if let Ok((r, c)) = measure_entity_box(wb_pane.clone(), 380.0, h - 52.0, window, cx)
                 {
-                    verify_bounds("workbench_drawer", theme, 380.0, h - 52.0, r, &c, &mut failures);
+                    verify_bounds(
+                        "workbench_drawer",
+                        theme,
+                        380.0,
+                        h - 52.0,
+                        r,
+                        &c,
+                        &mut failures,
+                    );
                 } else {
-                    failures.push(format!("workbench_drawer/{tab:?}/{theme:?}@380x{h}: failed"));
+                    failures.push(format!(
+                        "workbench_drawer/{tab:?}/{theme:?}@380x{h}: failed"
+                    ));
                 }
             }
         }
