@@ -95,6 +95,56 @@ pub fn load_policy_from_base_blob(
     })
 }
 
+pub fn load_blob_bytes_at_ref(
+    repo_root: &Path,
+    git_ref: &str,
+    rel_path: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let commit_sha = resolve_commit_sha(repo_root, git_ref)?;
+    let clean_rel = validate_relative_policy_path(rel_path)?;
+    let blob_spec = format!("{commit_sha}:{clean_rel}");
+
+    let type_output = git_command(repo_root)
+        .args(["-c", "core.quotepath=false", "cat-file", "-t", &blob_spec])
+        .output()
+        .map_err(|err| format!("failed to execute git cat-file: {err}"))?;
+
+    if !type_output.status.success() {
+        let stderr = String::from_utf8_lossy(&type_output.stderr);
+        if is_missing_tree_path_error(&stderr) {
+            return Ok(None);
+        }
+        return Err(format!(
+            "git cat-file -t {blob_spec} failed (exit {:?}): {}",
+            type_output.status.code(),
+            stderr.trim()
+        ));
+    }
+
+    let obj_type = String::from_utf8_lossy(&type_output.stdout)
+        .trim()
+        .to_string();
+    if obj_type != "blob" {
+        return Err(format!(
+            "git object {blob_spec} has unexpected object type '{obj_type}'"
+        ));
+    }
+
+    let blob_output = git_command(repo_root)
+        .args(["-c", "core.quotepath=false", "cat-file", "blob", &blob_spec])
+        .output()
+        .map_err(|err| format!("failed to execute git cat-file blob: {err}"))?;
+    if !blob_output.status.success() {
+        let stderr = String::from_utf8_lossy(&blob_output.stderr);
+        return Err(format!(
+            "git cat-file blob {blob_spec} failed (exit {:?}): {}",
+            blob_output.status.code(),
+            stderr.trim()
+        ));
+    }
+    Ok(Some(blob_output.stdout))
+}
+
 pub fn load_git_diff_and_paths(
     repo_root: &Path,
     base_sha: &str,

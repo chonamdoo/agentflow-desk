@@ -191,10 +191,18 @@ impl TailscaleServeError {
             "tailscale_status_invalid" => {
                 Self::new(StatusCode::BAD_GATEWAY, "tailscale_status_invalid", msg)
             }
-            "tailscale_needs_login" => Self::new(StatusCode::CONFLICT, "tailscale_needs_login", msg),
+            "tailscale_needs_login" => {
+                Self::new(StatusCode::CONFLICT, "tailscale_needs_login", msg)
+            }
             "tailscale_not_installed" => Self::not_installed(),
-            "tailscale_not_running" => Self::new(StatusCode::CONFLICT, "tailscale_not_running", msg),
-            _ => Self::new(StatusCode::SERVICE_UNAVAILABLE, "tailscale_unavailable", msg),
+            "tailscale_not_running" => {
+                Self::new(StatusCode::CONFLICT, "tailscale_not_running", msg)
+            }
+            _ => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "tailscale_unavailable",
+                msg,
+            ),
         }
     }
 }
@@ -457,10 +465,7 @@ impl TailscaleServeManager {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.runtime
-            .lock()
-            .ok()
-            .is_some_and(|g| g.active.is_some())
+        self.runtime.lock().ok().is_some_and(|g| g.active.is_some())
     }
 
     pub fn active_ingress_port(&self) -> Option<u16> {
@@ -850,7 +855,8 @@ impl TailscaleServeManager {
     }
 
     async fn probe_once(&self, bin: &Path) -> TailscaleProbeResult {
-        let out = run_tailscale_command(bin, &["status", "--json"], TAILSCALE_COMMAND_TIMEOUT).await;
+        let out =
+            run_tailscale_command(bin, &["status", "--json"], TAILSCALE_COMMAND_TIMEOUT).await;
         match out {
             Ok(cmd) if cmd.timed_out => unconfigured_probe(
                 true,
@@ -1022,10 +1028,9 @@ impl TailscaleServeManager {
                             .error_code
                             .clone()
                             .unwrap_or_else(|| "tailscale_status_failed".to_string()),
-                        message: probe
-                            .error_message
-                            .clone()
-                            .unwrap_or_else(|| "Tailscale status check failed transiently.".to_string()),
+                        message: probe.error_message.clone().unwrap_or_else(|| {
+                            "Tailscale status check failed transiently.".to_string()
+                        }),
                     }
                 };
                 let (still_active, last_error) = self
@@ -1168,9 +1173,7 @@ impl TailscaleServeManager {
         }
 
         let last_error = self.runtime.lock().ok().and_then(|mut g| {
-            if clear_error
-                && g.last_error.as_ref().map(|e| &e.code) == err_code_opt.as_ref()
-            {
+            if clear_error && g.last_error.as_ref().map(|e| &e.code) == err_code_opt.as_ref() {
                 g.last_error = None;
                 g.last_error_serve_port = None;
             }
@@ -1340,8 +1343,7 @@ impl TailscaleServeManager {
             ));
         }
         if probe.available && probe.backend_state == "Stopped" {
-            if let Ok(cmd) =
-                run_tailscale_command(&bin, &["up"], TAILSCALE_SERVE_TIMEOUT).await
+            if let Ok(cmd) = run_tailscale_command(&bin, &["up"], TAILSCALE_SERVE_TIMEOUT).await
                 && !cmd.timed_out
                 && cmd.exit_code == Some(0)
             {
@@ -1559,7 +1561,10 @@ impl TailscaleServeManager {
         })
     }
 
-    pub async fn disable(&self, paired_device_count: u32) -> Result<TailscaleStatus, TailscaleServeError> {
+    pub async fn disable(
+        &self,
+        paired_device_count: u32,
+    ) -> Result<TailscaleStatus, TailscaleServeError> {
         let _guard = self.transition_lock.lock().await;
         let desired_port = self
             .snapshot_active()
@@ -1673,12 +1678,7 @@ impl TailscaleServeManager {
             };
             let _ = self.write_owner_file(&owner);
             let _ = &mut handle;
-            (
-                owner.host,
-                owner.serve_port,
-                owner.path,
-                owner.ingress_port,
-            )
+            (owner.host, owner.serve_port, owner.path, owner.ingress_port)
         } else if let Some(owner) = self.read_owner_file() {
             (owner.host, owner.serve_port, owner.path, owner.ingress_port)
         } else {
@@ -1757,8 +1757,8 @@ pub(crate) fn write_json_atomic_durable<T: Serialize>(
     {
         fs::create_dir_all(parent)?;
     }
-    let encoded = serde_json::to_vec_pretty(val)
-        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    let encoded =
+        serde_json::to_vec_pretty(val).map_err(|err| std::io::Error::other(err.to_string()))?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -2288,7 +2288,10 @@ pub fn parse_status_json(json_text: &str) -> TailscaleProbeResult {
 }
 
 pub fn format_tailscale_host(magic_dns_name: &str, serve_port: u16) -> String {
-    let host = magic_dns_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = magic_dns_name
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     if serve_port == DEFAULT_TAILSCALE_SERVE_PORT {
         host
     } else {
@@ -2323,7 +2326,12 @@ async fn check_serve_root_holder_raw(
     serve_path: &str,
     our_ingress_port: Option<u16>,
 ) -> ServeRootHolder {
-    let Ok(cmd) = run_tailscale_command(bin, &["serve", "status", "--json"], TAILSCALE_COMMAND_TIMEOUT).await
+    let Ok(cmd) = run_tailscale_command(
+        bin,
+        &["serve", "status", "--json"],
+        TAILSCALE_COMMAND_TIMEOUT,
+    )
+    .await
     else {
         return ServeRootHolder::Unreadable;
     };
@@ -2333,8 +2341,14 @@ async fn check_serve_root_holder_raw(
         }
         return ServeRootHolder::Unreadable;
     }
-    parse_serve_path_holder(&cmd.stdout, magic_dns_host, serve_port, serve_path, our_ingress_port)
-        .await
+    parse_serve_path_holder(
+        &cmd.stdout,
+        magic_dns_host,
+        serve_port,
+        serve_path,
+        our_ingress_port,
+    )
+    .await
 }
 
 async fn parse_serve_path_holder(
@@ -2574,13 +2588,17 @@ async fn probe_tcp_addr(addr: SocketAddr) -> bool {
 
 async fn is_loopback_port_alive(target: LoopbackProxyTarget) -> bool {
     match target.family {
-        LoopbackFamily::Ipv4 => probe_tcp_addr(SocketAddr::from(([127, 0, 0, 1], target.port))).await,
+        LoopbackFamily::Ipv4 => {
+            probe_tcp_addr(SocketAddr::from(([127, 0, 0, 1], target.port))).await
+        }
         LoopbackFamily::Ipv6 => {
             probe_tcp_addr(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], target.port))).await
         }
         LoopbackFamily::Both => {
-            let mut v4 =
-                std::pin::pin!(probe_tcp_addr(SocketAddr::from(([127, 0, 0, 1], target.port))));
+            let mut v4 = std::pin::pin!(probe_tcp_addr(SocketAddr::from((
+                [127, 0, 0, 1],
+                target.port
+            ))));
             let mut v6 = std::pin::pin!(probe_tcp_addr(SocketAddr::from((
                 [0, 0, 0, 0, 0, 0, 0, 1],
                 target.port
@@ -2608,8 +2626,8 @@ async fn is_loopback_port_alive(target: LoopbackProxyTarget) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
     use crate::config::{Config, HostMode};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -2801,7 +2819,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
-        attach_port: None,
+            attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -2814,9 +2832,7 @@ mod tests {
             lock_home: lock_dir,
             data_dir: Some(data_dir.clone()),
             web_dir: None,
-            migrations_dir: Some(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
-            ),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         };
         let state = Arc::new(
             ServerState::from_config(config, 0, None)
@@ -2972,7 +2988,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
-        attach_port: None,
+            attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -2985,9 +3001,7 @@ mod tests {
             lock_home: lock_dir,
             data_dir: Some(data_dir.clone()),
             web_dir: None,
-            migrations_dir: Some(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
-            ),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         };
         let state = Arc::new(
             ServerState::from_config(config, 0, None)
@@ -3063,7 +3077,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
-        attach_port: None,
+            attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -3076,9 +3090,7 @@ mod tests {
             lock_home: lock_dir,
             data_dir: Some(data_dir.clone()),
             web_dir: None,
-            migrations_dir: Some(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
-            ),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         };
         let state = Arc::new(
             ServerState::from_config(config, 0, None)
@@ -3164,7 +3176,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
-        attach_port: None,
+            attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -3177,9 +3189,7 @@ mod tests {
             lock_home: lock_dir,
             data_dir: Some(data_dir.clone()),
             web_dir: None,
-            migrations_dir: Some(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
-            ),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         };
         let state = Arc::new(
             ServerState::from_config(config, 0, None)
@@ -3291,7 +3301,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
-        attach_port: None,
+            attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -3304,9 +3314,7 @@ mod tests {
             lock_home: lock_dir,
             data_dir: Some(data_dir.clone()),
             web_dir: None,
-            migrations_dir: Some(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
-            ),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         };
         let state = Arc::new(
             ServerState::from_config(config, 0, None)
@@ -3456,7 +3464,7 @@ mod tests {
         let config = Config {
             host: "127.0.0.1".to_string(),
             port: 0,
-        attach_port: None,
+            attach_port: None,
             token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             version: "0.7.10-ts-unit".to_string(),
             host_mode: HostMode::Normal,
@@ -3469,9 +3477,7 @@ mod tests {
             lock_home: lock_dir,
             data_dir: Some(data_dir.clone()),
             web_dir: None,
-            migrations_dir: Some(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
-            ),
+            migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
         };
         let state = Arc::new(
             ServerState::from_config(config, 0, None)
@@ -3495,7 +3501,10 @@ mod tests {
 
         let probe = manager.probe().await;
         assert_eq!(probe.backend_state, "Unavailable");
-        assert_eq!(probe.error_code.as_deref(), Some("tailscale_status_invalid"));
+        assert_eq!(
+            probe.error_code.as_deref(),
+            Some("tailscale_status_invalid")
+        );
         let probe_msg = probe.error_message.as_deref().unwrap_or("");
         assert!(probe_msg.contains("Tailscale GUI failed to start"));
         assert!(probe_msg.contains("Tailscale.CLIError error 3."));

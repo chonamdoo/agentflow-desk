@@ -15,8 +15,6 @@ import {
   SetNetworkAccessRequest,
   SetNetworkPasswordRequest,
   SetNetworkPasswordResponse,
-  SignInError,
-  SignInRequest,
   TailscalePairRequest,
 } from "../src";
 
@@ -75,11 +73,7 @@ describe("network access contracts", () => {
     roundTrip(SetNetworkPasswordRequest, { password: "a long enough password" });
     roundTrip(SetNetworkPasswordRequest, { generate: true });
     roundTrip(SetNetworkAccessRequest, { enabled: false });
-    roundTrip(SignInRequest, { password: "x" });
     roundTrip(AuthStatus, { remote: true, signedIn: false, networkEnabled: true });
-    roundTrip(SignInError, {
-      error: { code: "rate_limited", message: "Wait 2 s", retryAfterSec: 2 },
-    });
   });
 
   it("rejects bad requests", () => {

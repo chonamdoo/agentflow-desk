@@ -34,7 +34,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 async fn send_req(
@@ -267,7 +267,10 @@ async fn batch2_control_crud_af_compositions_secrets_ssrf_and_qa() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(list_before["kit"]["supportsCustomWorkflows"], true);
-    assert_eq!(list_before["builtins"].as_array().expect("builtins").len(), 7);
+    assert_eq!(
+        list_before["builtins"].as_array().expect("builtins").len(),
+        7
+    );
     assert_eq!(list_before["customs"].as_array().expect("customs").len(), 0);
 
     let (st, check_ok) = send_req(
@@ -694,8 +697,14 @@ async fn batch2_af_state_root_tools_lock_resolution_without_home_lock() {
     .await
     .expect("invoke_af_with_env should resolve state root tools.lock.json");
     assert_eq!(out.code, Some(0));
-    assert!(out.stdout.contains(&format!("project add {}", repo_dir.display())));
-    assert!(out.stdout.contains(&format!("STATE={}", state_root.display())));
+    assert!(
+        out.stdout
+            .contains(&format!("project add {}", repo_dir.display()))
+    );
+    assert!(
+        out.stdout
+            .contains(&format!("STATE={}", state_root.display()))
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

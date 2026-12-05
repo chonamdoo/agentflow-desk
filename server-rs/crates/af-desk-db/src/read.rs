@@ -1393,8 +1393,8 @@ impl DeskDb {
             let mut project_names = HashMap::new();
             {
                 let mut pstmt = conn.prepare("SELECT id, name FROM projects")?;
-                let prows =
-                    pstmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let prows = pstmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
                 for pr in prows {
                     let (id, name) = pr?;
                     project_names.insert(id, name);
@@ -1404,10 +1404,7 @@ impl DeskDb {
                 .entry("unassigned".to_string())
                 .or_insert_with(|| "홈 · 봇".to_string());
 
-            let ProviderAccountMetadata {
-                mut billing,
-                ..
-            } = load_provider_account_metadata(conn)?;
+            let ProviderAccountMetadata { mut billing, .. } = load_provider_account_metadata(conn)?;
 
             let mut totals = empty_totals();
             let mut total_sessions: HashSet<String> = HashSet::new();
@@ -1442,8 +1439,7 @@ impl DeskDb {
                 }
                 let norm_provider = normalize_usage_provider_id(&row.provider);
                 let norm_role = normalize_usage_role(&row.role);
-                let norm_source =
-                    normalize_usage_source(&row.source, row.automation_id.as_deref());
+                let norm_source = normalize_usage_source(&row.source, row.automation_id.as_deref());
                 if !row_matches_filters(
                     &row,
                     &norm_provider,
@@ -1453,7 +1449,8 @@ impl DeskDb {
                 ) {
                     continue;
                 }
-                let inp = uncached_ledger_input(&row.provider, row.input_tokens, row.cache_write_tokens);
+                let inp =
+                    uncached_ledger_input(&row.provider, row.input_tokens, row.cache_write_tokens);
                 let day = dt_utc
                     .with_timezone(&range.offset)
                     .format("%Y-%m-%d")
@@ -2646,7 +2643,11 @@ fn normalize_usage_provider_id(raw: &str) -> String {
             }
         }
     }
-    if cleaned.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+    if cleaned
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_lowercase)
+    {
         cleaned
     } else {
         "unknown".to_string()
@@ -2723,7 +2724,12 @@ fn rate_limit_window_label(window_id: &str) -> String {
 fn resolve_usage_timezone(data_dir: Option<&Path>, tz_offset_minutes: i32) -> String {
     if let Some(tz) = data_dir
         .map(read_usage_settings_json)
-        .and_then(|v| v.get("timezone").and_then(Value::as_str).map(str::trim).map(ToString::to_string))
+        .and_then(|v| {
+            v.get("timezone")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(ToString::to_string)
+        })
         .filter(|s| !s.is_empty())
     {
         return tz;
@@ -2749,7 +2755,11 @@ fn resolve_report_calendar_bounds(
             .flatten()
     };
     let from_date = parse_prefix_date(from)
-        .or_else(|| range.start_utc.map(|dt| dt.with_timezone(&range.offset).date_naive()))
+        .or_else(|| {
+            range
+                .start_utc
+                .map(|dt| dt.with_timezone(&range.offset).date_naive())
+        })
         .unwrap_or(today);
     let to_date = parse_prefix_date(to)
         .or_else(|| {
@@ -3001,14 +3011,11 @@ struct ProviderAccountMetadata {
     billing: BTreeMap<String, String>,
 }
 
-fn load_provider_account_metadata(
-    conn: &Connection,
-) -> Result<ProviderAccountMetadata, DbError> {
+fn load_provider_account_metadata(conn: &Connection) -> Result<ProviderAccountMetadata, DbError> {
     let mut labels = HashMap::new();
     let mut billing: BTreeMap<String, String> = BTreeMap::new();
-    let mut stmt = conn.prepare(
-        "SELECT id, provider_kind, label, auth_mode, enabled FROM provider_accounts",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT id, provider_kind, label, auth_mode, enabled FROM provider_accounts")?;
     let rows = stmt.query_map([], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -3050,7 +3057,10 @@ fn load_provider_account_metadata(
 fn sanitize_github_pr_ref(raw: Option<String>) -> Option<Value> {
     let val = parse_json_opt(raw)?;
     let obj = val.as_object()?;
-    let number = obj.get("number").and_then(Value::as_i64).filter(|&n| n > 0)?;
+    let number = obj
+        .get("number")
+        .and_then(Value::as_i64)
+        .filter(|&n| n > 0)?;
     let url = obj
         .get("url")
         .and_then(Value::as_str)
@@ -3929,7 +3939,7 @@ mod tests {
     use crate::write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput};
 
     fn migrations_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+        crate::test_support::migrations_dir()
     }
 
     #[test]

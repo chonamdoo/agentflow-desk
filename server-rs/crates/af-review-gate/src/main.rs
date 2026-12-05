@@ -1,29 +1,43 @@
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_review_gate::breaker::{
     BreakerEvent, BreakerGuards, BreakerState, evaluate_breaker, parse_breaker_events_json,
 };
+use af_review_gate::conform::check_trace_conformance;
 use af_review_gate::eligibility::{
     EligibilityGuards, EligibilityInput, HumanSlotEvidence, MergeEligibility, evaluate_eligibility,
     parse_principal,
 };
+use af_review_gate::eval::{
+    DEFAULT_LIVE_BUDGET_CASES, EVAL_RECEIPT_SCHEMA, EVAL_SCORE_REPORT_SCHEMA, EvalCase,
+    EvalCaseKind, EvalCassette, EvalError, EvalGuards, EvalReceipt, EvalScoreReport,
+    LiveRunRequest, check_eval_config_change, check_live_case_budget, compute_cases_bytes_seal,
+    is_ci_env_blocking, is_safe_case_id, parse_eval_case_json, parse_eval_cassette_json,
+    parse_eval_receipt_json, score_corpus, validate_iso_date, validate_live_run_request,
+    verify_cases_manifest_sha256,
+};
 use af_review_gate::git_io::{
-    LoadedBasePolicy, load_git_diff_and_paths, load_policy_from_base_blob, resolve_commit_sha,
+    LoadedBasePolicy, load_blob_bytes_at_ref, load_git_diff_and_paths, load_policy_from_base_blob,
+    resolve_commit_sha, validate_relative_policy_path,
 };
 use af_review_gate::judge::{GateDecision, GateGuards, judge};
 use af_review_gate::manifest::{
-    MANIFEST_SCHEMA, ManifestBuildInput, ReviewManifest, build_manifest,
+    HunkRange, MANIFEST_SCHEMA, ManifestBuildInput, ReviewManifest, build_manifest,
 };
 use af_review_gate::metrics::{compute_metrics, parse_metrics_input_json};
 use af_review_gate::policy::DEFAULT_POLICY_REL_PATH;
 use af_review_gate::rounds::{RoundStage, RoundState};
+use af_review_gate::sha256_hex;
 use af_review_gate::submission::{
-    ReviewSubmission, ReviewerRef, parse_submission_json, text_fallback,
+    ReviewSubmission, ReviewerRef, Verdict, parse_submission_json, text_fallback,
 };
 use af_review_gate::tier::{TierGuards, apply_raise, classify_tier_with_policy_sha};
 
@@ -41,6 +55,8 @@ fn main() -> ExitCode {
         "eligibility" => cmd_eligibility(&args[1..]),
         "metrics" => cmd_metrics(&args[1..]),
         "breaker" => cmd_breaker(&args[1..]),
+        "conform" => cmd_conform(&args[1..]),
+        "eval" => cmd_eval(&args[1..]),
         other => {
             eprintln!("af-review-gate: unknown subcommand '{other}'");
             print_usage();
@@ -1006,6 +1022,1125 @@ fn cmd_breaker(args: &[String]) -> ExitCode {
     }
 }
 
+fn cmd_conform(args: &[String]) -> ExitCode {
+    let mut trace_path: Option<PathBuf> = None;
+    let mut repo_root: Option<PathBuf> = None;
+    let mut base_ref: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--trace" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate conform: --trace requires a path");
+                    return ExitCode::from(2);
+                };
+                trace_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--repo-root" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate conform: --repo-root requires a path");
+                    return ExitCode::from(2);
+                };
+                repo_root = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate conform: --base requires a git ref");
+                    return ExitCode::from(2);
+                };
+                base_ref = Some(val.clone());
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate conform: --out requires a path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("af-review-gate conform: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(trace_path) = trace_path else {
+        eprintln!("af-review-gate conform: --trace is required");
+        return ExitCode::from(2);
+    };
+
+    let loaded_policy = match (repo_root.as_ref(), base_ref.as_deref()) {
+        (Some(root), Some(base)) => {
+            let base_sha = match resolve_commit_sha(root, base) {
+                Ok(sha) => sha,
+                Err(err) => {
+                    eprintln!("af-review-gate conform: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            match load_policy_from_base_blob(root, &base_sha, DEFAULT_POLICY_REL_PATH) {
+                Ok(loaded) => Some(loaded),
+                Err(err) => {
+                    eprintln!("af-review-gate conform: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        (None, None) => None,
+        _ => {
+            eprintln!("af-review-gate conform: --repo-root and --base must be provided together");
+            return ExitCode::from(2);
+        }
+    };
+
+    let raw_trace = match fs::read_to_string(&trace_path) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!(
+                "af-review-gate conform: failed to read trace {}: {err}",
+                trace_path.display()
+            );
+            return ExitCode::from(2);
+        }
+    };
+
+    let thresholds = loaded_policy.as_ref().map(|p| &p.policy.breaker);
+    let policy_ack = loaded_policy
+        .as_ref()
+        .and_then(|p| p.policy.breaker_ack.as_deref());
+    let report = check_trace_conformance(&raw_trace, thresholds, policy_ack);
+    let write_code = write_json_output(&report, out_path.as_ref());
+    if write_code != ExitCode::SUCCESS {
+        return write_code;
+    }
+
+    if report.parse_errors > 0 {
+        ExitCode::from(2)
+    } else if !report.valid {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_eval(args: &[String]) -> ExitCode {
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("af-review-gate eval: subcommand required (score, check, or run)");
+        return ExitCode::from(2);
+    };
+    match sub {
+        "score" => cmd_eval_score(&args[1..]),
+        "check" => cmd_eval_check(&args[1..]),
+        "run" => cmd_eval_run(&args[1..]),
+        other => {
+            eprintln!("af-review-gate eval: unknown subcommand '{other}'");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_eval_score(args: &[String]) -> ExitCode {
+    let mut cases_dir: Option<PathBuf> = None;
+    let mut cassettes_dir: Option<PathBuf> = None;
+    let mut seal_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cases-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval score: --cases-dir requires a path");
+                    return ExitCode::from(2);
+                };
+                cases_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--cassettes-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval score: --cassettes-dir requires a path");
+                    return ExitCode::from(2);
+                };
+                cassettes_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--seal" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval score: --seal requires a path");
+                    return ExitCode::from(2);
+                };
+                seal_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval score: --out requires a path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("af-review-gate eval score: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(cases_dir) = cases_dir else {
+        eprintln!("af-review-gate eval score: --cases-dir is required");
+        return ExitCode::from(2);
+    };
+    let Some(cassettes_dir) = cassettes_dir else {
+        eprintln!("af-review-gate eval score: --cassettes-dir is required");
+        return ExitCode::from(2);
+    };
+
+    let (cases_with_paths, cases_sha256) =
+        match load_and_verify_cases_dir(&cases_dir, seal_path.as_deref(), "eval score") {
+            Ok(loaded) => loaded,
+            Err(code) => return code,
+        };
+
+    let cassettes = match load_cassettes_dir(&cassettes_dir, "eval score") {
+        Ok(loaded) => loaded,
+        Err(code) => return code,
+    };
+
+    let cases: Vec<EvalCase> = cases_with_paths.into_iter().map(|(_, c)| c).collect();
+    let (results, score) = match score_corpus(&cases, &cassettes, None, &EvalGuards::default()) {
+        Ok(scored) => scored,
+        Err(err) => {
+            eprintln!("af-review-gate eval score: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let report = EvalScoreReport {
+        schema: EVAL_SCORE_REPORT_SCHEMA.to_string(),
+        cases_sha256,
+        results,
+        score,
+    };
+    write_json_output(&report, out_path.as_ref())
+}
+
+fn cmd_eval_check(args: &[String]) -> ExitCode {
+    let mut repo_root: Option<PathBuf> = None;
+    let mut base_ref: Option<String> = None;
+    let mut head_ref: Option<String> = None;
+    let mut config_path: Option<String> = None;
+    let mut cases_dir: Option<PathBuf> = None;
+    let mut seal_path: Option<PathBuf> = None;
+    let mut receipts_dir: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--repo-root" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval check: --repo-root requires a path");
+                    return ExitCode::from(2);
+                };
+                repo_root = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--base" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval check: --base requires a git ref");
+                    return ExitCode::from(2);
+                };
+                base_ref = Some(val.clone());
+                i += 2;
+            }
+            "--head" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval check: --head requires a git ref");
+                    return ExitCode::from(2);
+                };
+                head_ref = Some(val.clone());
+                i += 2;
+            }
+            "--config-path" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "af-review-gate eval check: --config-path requires a repo-relative path"
+                    );
+                    return ExitCode::from(2);
+                };
+                config_path = Some(val.clone());
+                i += 2;
+            }
+            "--cases-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval check: --cases-dir requires a path");
+                    return ExitCode::from(2);
+                };
+                cases_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--seal" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval check: --seal requires a path");
+                    return ExitCode::from(2);
+                };
+                seal_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--receipts-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!(
+                        "af-review-gate eval check: --receipts-dir requires a repo-relative path"
+                    );
+                    return ExitCode::from(2);
+                };
+                receipts_dir = Some(val.clone());
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval check: --out requires a path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("af-review-gate eval check: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(repo_root) = repo_root else {
+        eprintln!("af-review-gate eval check: --repo-root is required");
+        return ExitCode::from(2);
+    };
+    let Some(base_ref) = base_ref else {
+        eprintln!("af-review-gate eval check: --base is required");
+        return ExitCode::from(2);
+    };
+    let Some(config_path) = config_path else {
+        eprintln!("af-review-gate eval check: --config-path is required");
+        return ExitCode::from(2);
+    };
+    let Some(cases_dir) = cases_dir else {
+        eprintln!("af-review-gate eval check: --cases-dir is required");
+        return ExitCode::from(2);
+    };
+    let Some(receipts_dir) = receipts_dir else {
+        eprintln!("af-review-gate eval check: --receipts-dir is required");
+        return ExitCode::from(2);
+    };
+
+    let clean_config_rel = match validate_relative_policy_path(&config_path) {
+        Ok(rel) => rel,
+        Err(err) => {
+            eprintln!("af-review-gate eval check: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let clean_receipts_rel = match validate_relative_policy_path(&receipts_dir) {
+        Ok(rel) => rel,
+        Err(err) => {
+            eprintln!("af-review-gate eval check: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let base_bytes = match load_blob_bytes_at_ref(&repo_root, &base_ref, &clean_config_rel) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            eprintln!(
+                "af-review-gate eval check: config path '{clean_config_rel}' not found at base '{base_ref}'"
+            );
+            return ExitCode::from(2);
+        }
+        Err(err) => {
+            eprintln!("af-review-gate eval check: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let base_config_sha = sha256_hex(&base_bytes);
+
+    let head_bytes = if let Some(ref href) = head_ref {
+        match load_blob_bytes_at_ref(&repo_root, href, &clean_config_rel) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                eprintln!(
+                    "af-review-gate eval check: config path '{clean_config_rel}' not found at head '{href}'"
+                );
+                return ExitCode::from(2);
+            }
+            Err(err) => {
+                eprintln!("af-review-gate eval check: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        let candidate_path = repo_root.join(&clean_config_rel);
+        match read_contained_regular_file(&repo_root, &candidate_path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                eprintln!("af-review-gate eval check: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let head_config_sha = sha256_hex(&head_bytes);
+
+    if base_config_sha == head_config_sha {
+        let result = check_eval_config_change(
+            &base_config_sha,
+            &head_config_sha,
+            None,
+            None,
+            "",
+            None,
+            &EvalGuards::default(),
+        );
+        let write_code = write_json_output(&result, out_path.as_ref());
+        if write_code != ExitCode::SUCCESS {
+            return write_code;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let (cases_with_paths, cases_sha256) =
+        match load_and_verify_cases_dir(&cases_dir, seal_path.as_deref(), "eval check") {
+            Ok(loaded) => loaded,
+            Err(code) => return code,
+        };
+    let expected_case_ids: BTreeSet<String> = cases_with_paths
+        .into_iter()
+        .map(|(_, case)| case.id)
+        .collect();
+
+    let base_receipt_rel = format!("{clean_receipts_rel}/{base_config_sha}.json");
+    let baseline_receipt =
+        match read_optional_blob_receipt(&repo_root, &base_ref, &base_receipt_rel, "baseline") {
+            Ok(rec) => rec,
+            Err(code) => return code,
+        };
+
+    let head_receipt_rel = format!("{clean_receipts_rel}/{head_config_sha}.json");
+    let candidate_receipt = if let Some(ref href) = head_ref {
+        match read_optional_blob_receipt(&repo_root, href, &head_receipt_rel, "candidate") {
+            Ok(rec) => rec,
+            Err(code) => return code,
+        }
+    } else {
+        match read_optional_contained_receipt(
+            &repo_root,
+            &repo_root.join(&head_receipt_rel),
+            "candidate",
+        ) {
+            Ok(rec) => rec,
+            Err(code) => return code,
+        }
+    };
+
+    let result = check_eval_config_change(
+        &base_config_sha,
+        &head_config_sha,
+        baseline_receipt.as_ref(),
+        candidate_receipt.as_ref(),
+        &cases_sha256,
+        Some(&expected_case_ids),
+        &EvalGuards::default(),
+    );
+    let write_code = write_json_output(&result, out_path.as_ref());
+    if write_code != ExitCode::SUCCESS {
+        return write_code;
+    }
+
+    if result.passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn read_optional_blob_receipt(
+    repo_root: &Path,
+    git_ref: &str,
+    rel_path: &str,
+    label: &str,
+) -> Result<Option<EvalReceipt>, ExitCode> {
+    match load_blob_bytes_at_ref(repo_root, git_ref, rel_path) {
+        Ok(Some(bytes)) => {
+            let raw = String::from_utf8(bytes).map_err(|err| {
+                eprintln!(
+                    "af-review-gate eval check: {label} receipt {rel_path} at '{git_ref}' is not valid UTF-8: {err}"
+                );
+                ExitCode::from(2)
+            })?;
+            parse_eval_receipt_json(&raw).map(Some).map_err(|err| {
+                eprintln!("af-review-gate eval check: {label} {err}");
+                ExitCode::from(2)
+            })
+        }
+        Ok(None) => Ok(None),
+        Err(err) => {
+            eprintln!(
+                "af-review-gate eval check: failed to load {label} receipt from '{git_ref}': {err}"
+            );
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+fn read_optional_contained_receipt(
+    repo_root: &Path,
+    path: &Path,
+    label: &str,
+) -> Result<Option<EvalReceipt>, ExitCode> {
+    if let Err(err) = fs::symlink_metadata(path) {
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        eprintln!(
+            "af-review-gate eval check: failed to stat {label} receipt {}: {err}",
+            path.display()
+        );
+        return Err(ExitCode::from(2));
+    }
+    let bytes = read_contained_regular_file(repo_root, path).map_err(|err| {
+        eprintln!("af-review-gate eval check: {label} receipt: {err}");
+        ExitCode::from(2)
+    })?;
+    let raw = String::from_utf8(bytes).map_err(|err| {
+        eprintln!(
+            "af-review-gate eval check: {label} receipt {} is not valid UTF-8: {err}",
+            path.display()
+        );
+        ExitCode::from(2)
+    })?;
+    parse_eval_receipt_json(&raw).map(Some).map_err(|err| {
+        eprintln!("af-review-gate eval check: {label} {err}");
+        ExitCode::from(2)
+    })
+}
+
+fn cmd_eval_run(args: &[String]) -> ExitCode {
+    let mut live = false;
+    let mut config_path: Option<PathBuf> = None;
+    let mut cases_dir: Option<PathBuf> = None;
+    let mut repo_root: Option<PathBuf> = None;
+    let mut seal_path: Option<PathBuf> = None;
+    let mut budget = DEFAULT_LIVE_BUDGET_CASES;
+    let mut runner_cmd: Option<PathBuf> = None;
+    let mut cassettes_out: Option<PathBuf> = None;
+    let mut run_date: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--live" => {
+                live = true;
+                i += 1;
+            }
+            "--config" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval run: --config requires a path");
+                    return ExitCode::from(2);
+                };
+                config_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--cases-dir" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval run: --cases-dir requires a path");
+                    return ExitCode::from(2);
+                };
+                cases_dir = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--repo-root" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval run: --repo-root requires a path");
+                    return ExitCode::from(2);
+                };
+                repo_root = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--seal" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval run: --seal requires a path");
+                    return ExitCode::from(2);
+                };
+                seal_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--budget" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval run: --budget requires an integer");
+                    return ExitCode::from(2);
+                };
+                budget = match val.parse::<u32>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("af-review-gate eval run: invalid --budget '{val}'");
+                        return ExitCode::from(2);
+                    }
+                };
+                i += 2;
+            }
+            "--runner-cmd" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval run: --runner-cmd requires a binary path");
+                    return ExitCode::from(2);
+                };
+                runner_cmd = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--cassettes-out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval run: --cassettes-out requires a directory");
+                    return ExitCode::from(2);
+                };
+                cassettes_out = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--run-date" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval run: --run-date requires a YYYY-MM-DD value");
+                    return ExitCode::from(2);
+                };
+                run_date = Some(val.clone());
+                i += 2;
+            }
+            "--out" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("af-review-gate eval run: --out requires a path");
+                    return ExitCode::from(2);
+                };
+                out_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                eprintln!("af-review-gate eval run: unknown option '{other}'");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    if !live {
+        eprintln!("af-review-gate eval run: --live is required");
+        return ExitCode::from(2);
+    }
+
+    let ci_env_blocks = is_ci_env_blocking(env::var_os("CI").as_deref());
+    let guards = EvalGuards::default();
+    if ci_env_blocks {
+        eprintln!("af-review-gate eval run: {}", EvalError::LiveRunBlockedInCi);
+        return ExitCode::from(2);
+    }
+
+    let Some(config_path) = config_path else {
+        eprintln!("af-review-gate eval run: --config is required");
+        return ExitCode::from(2);
+    };
+    let Some(run_date) = run_date else {
+        eprintln!("af-review-gate eval run: --run-date YYYY-MM-DD is required");
+        return ExitCode::from(2);
+    };
+    if let Err(err) = validate_iso_date(&run_date) {
+        eprintln!("af-review-gate eval run: {err}");
+        return ExitCode::from(2);
+    }
+
+    let Some(runner_cmd) = runner_cmd else {
+        eprintln!(
+            "af-review-gate eval run: {}",
+            EvalError::MissingRunnerCommand
+        );
+        return ExitCode::from(2);
+    };
+    if runner_cmd.as_os_str().is_empty()
+        || !fs::metadata(&runner_cmd).is_ok_and(|meta| meta.is_file())
+    {
+        eprintln!(
+            "af-review-gate eval run: --runner-cmd '{}' must be an existing file",
+            runner_cmd.display()
+        );
+        return ExitCode::from(2);
+    }
+    let Some(cases_dir) = cases_dir else {
+        eprintln!("af-review-gate eval run: --cases-dir is required");
+        return ExitCode::from(2);
+    };
+
+    let config_bytes = match fs::read(&config_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!(
+                "af-review-gate eval run: failed to read config {}: {err}",
+                config_path.display()
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let config_sha256 = sha256_hex(&config_bytes);
+
+    let (mut cases_with_paths, cases_sha256) =
+        match load_and_verify_cases_dir(&cases_dir, seal_path.as_deref(), "eval run") {
+            Ok(loaded) => loaded,
+            Err(code) => return code,
+        };
+    cases_with_paths.sort_by(|a, b| a.1.id.cmp(&b.1.id));
+
+    let total_cases = u32::try_from(cases_with_paths.len()).unwrap_or(u32::MAX);
+    let req = LiveRunRequest {
+        ci_env_blocks,
+        budget_cases: budget,
+        total_cases,
+        has_runner_cmd: true,
+    };
+    let budget_limit = match validate_live_run_request(&req, &guards) {
+        Ok(limit) => limit,
+        Err(err @ EvalError::BudgetExceeded { .. }) => {
+            eprintln!("af-review-gate eval run: {err}");
+            return ExitCode::from(6);
+        }
+        Err(err) => {
+            eprintln!("af-review-gate eval run: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut case_hunks: Vec<BTreeMap<String, Vec<HunkRange>>> =
+        Vec::with_capacity(cases_with_paths.len());
+    for (_, case) in &cases_with_paths {
+        let hunks = match derive_trusted_case_hunks(case, repo_root.as_deref()) {
+            Ok(map) => map,
+            Err(err) => {
+                eprintln!("af-review-gate eval run: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        if case.kind == EvalCaseKind::Clean && hunks.is_empty() {
+            eprintln!(
+                "af-review-gate eval run: clean case '{}' requires --repo-root and base_sha/head_sha to derive trusted diff hunks",
+                case.id
+            );
+            return ExitCode::from(2);
+        }
+        case_hunks.push(hunks);
+    }
+
+    let canonical_cassettes_out = if let Some(ref dir) = cassettes_out {
+        if let Err(err) = fs::create_dir_all(dir) {
+            eprintln!(
+                "af-review-gate eval run: failed to create cassettes dir {}: {err}",
+                dir.display()
+            );
+            return ExitCode::from(2);
+        }
+        match fs::canonicalize(dir) {
+            Ok(canon) => Some(canon),
+            Err(err) => {
+                eprintln!(
+                    "af-review-gate eval run: failed to canonicalize cassettes dir {}: {err}",
+                    dir.display()
+                );
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut budget_used = 0u32;
+    let mut cassettes = Vec::with_capacity(cases_with_paths.len());
+
+    for ((case_path, case), hunks) in cases_with_paths.iter().zip(case_hunks.into_iter()) {
+        if let Err(err) = check_live_case_budget(budget_used, budget_limit, total_cases, &guards) {
+            eprintln!("af-review-gate eval run: {err}");
+            return ExitCode::from(6);
+        }
+
+        let output = match Command::new(&runner_cmd)
+            .arg(case_path)
+            .arg(&config_path)
+            .output()
+        {
+            Ok(out) => out,
+            Err(err) => {
+                eprintln!(
+                    "af-review-gate eval run: failed to spawn runner {}: {err}",
+                    runner_cmd.display()
+                );
+                return ExitCode::from(2);
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!(
+                "af-review-gate eval run: runner exited with {} on case '{}': {}",
+                output.status,
+                case.id,
+                stderr.trim()
+            );
+            return ExitCode::from(2);
+        }
+
+        budget_used = budget_used.saturating_add(1);
+        let stdout_str = String::from_utf8_lossy(&output.stdout).into_owned();
+        let cassette = build_trusted_runner_cassette(&case.id, stdout_str, hunks);
+
+        if let Some(ref canon_dir) = canonical_cassettes_out
+            && let Err(err) = write_contained_cassette(canon_dir, &case.id, &cassette)
+        {
+            eprintln!("af-review-gate eval run: {err}");
+            return ExitCode::from(2);
+        }
+
+        cassettes.push(cassette);
+    }
+
+    let cases: Vec<EvalCase> = cases_with_paths.into_iter().map(|(_, c)| c).collect();
+    let (results, score) = match score_corpus(&cases, &cassettes, None, &guards) {
+        Ok(scored) => scored,
+        Err(err) => {
+            eprintln!("af-review-gate eval run: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let receipt = EvalReceipt {
+        schema: EVAL_RECEIPT_SCHEMA.to_string(),
+        config_sha256,
+        cases_sha256,
+        results,
+        score,
+        budget_used,
+        budget_limit,
+        run_date,
+    };
+    write_json_output(&receipt, out_path.as_ref())
+}
+
+fn build_trusted_runner_cassette(
+    case_id: &str,
+    stdout_str: String,
+    hunks: BTreeMap<String, Vec<HunkRange>>,
+) -> EvalCassette {
+    if let Ok(submission) = parse_submission_json(&stdout_str) {
+        return EvalCassette {
+            case_id: case_id.to_string(),
+            submission,
+            format_valid: true,
+            hunks,
+            raw_submission: Some(stdout_str),
+        };
+    }
+    let raw_sha256 = sha256_hex(stdout_str.as_bytes());
+    EvalCassette {
+        case_id: case_id.to_string(),
+        submission: ReviewSubmission {
+            reviewer: ReviewerRef {
+                provider: "runner".to_string(),
+                model: "unknown".to_string(),
+                session: "eval-live".to_string(),
+            },
+            head_sha: "unknown".to_string(),
+            round: 1,
+            verdict: Verdict::RequestChanges,
+            coverage: Vec::new(),
+            findings: Vec::new(),
+            responses: Vec::new(),
+            escalate: None,
+            requested_at: None,
+            submitted_at: None,
+            raw_sha256,
+        },
+        format_valid: false,
+        hunks,
+        raw_submission: Some(stdout_str),
+    }
+}
+
+fn derive_trusted_case_hunks(
+    case: &EvalCase,
+    repo_root: Option<&Path>,
+) -> Result<BTreeMap<String, Vec<HunkRange>>, String> {
+    let (Some(root), Some(base_ref), Some(head_ref)) = (
+        repo_root,
+        case.base_sha.as_deref(),
+        case.head_sha.as_deref(),
+    ) else {
+        return Ok(BTreeMap::new());
+    };
+    let base_sha = resolve_commit_sha(root, base_ref)?;
+    let head_sha = resolve_commit_sha(root, head_ref)?;
+    let loaded_policy = load_policy_from_base_blob(root, &base_sha, DEFAULT_POLICY_REL_PATH)?;
+    let loaded_diff = load_git_diff_and_paths(root, &base_sha, &base_sha, &head_sha, None)?;
+    let manifest = build_manifest(&ManifestBuildInput {
+        base_sha: &base_sha,
+        head_sha: &head_sha,
+        range_base_sha: &base_sha,
+        round: 1,
+        diff_text: &loaded_diff.diff_text,
+        expected_paths: Some(&loaded_diff.expected_paths),
+        diff_truncated: loaded_diff.truncated,
+        policy: &loaded_policy.policy,
+        policy_sha256: Some(&loaded_policy.policy_sha256),
+    });
+    let mut hunks = BTreeMap::new();
+    for item in manifest.items {
+        if !item.hunks.is_empty() {
+            hunks.insert(item.path, item.hunks);
+        }
+    }
+    Ok(hunks)
+}
+
+static CASSETTE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_contained_cassette(
+    canon_dir: &Path,
+    case_id: &str,
+    cassette: &EvalCassette,
+) -> Result<(), String> {
+    if !is_safe_case_id(case_id) {
+        return Err(format!("refusing unsafe cassette case_id '{case_id}'"));
+    }
+    let dest = canon_dir.join(format!("{case_id}.json"));
+    if dest.parent() != Some(canon_dir) {
+        return Err(format!(
+            "refusing cassette write outside target directory: {}",
+            dest.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "refusing to overwrite symlink cassette path: {}",
+            dest.display()
+        ));
+    }
+    let serialized = serde_json::to_string_pretty(cassette)
+        .map_err(|err| format!("cassette serialization error: {err}"))?;
+    let seq = CASSETTE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = canon_dir.join(format!(".{case_id}.{}.{seq}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| {
+            format!(
+                "failed to create temp cassette {}: {err}",
+                tmp_path.display()
+            )
+        })?;
+    if let Err(err) = file
+        .write_all(format!("{serialized}\n").as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to write temp cassette {}: {err}",
+            tmp_path.display()
+        ));
+    }
+    drop(file);
+    if let Ok(meta) = fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "refusing to overwrite symlink cassette path: {}",
+            dest.display()
+        ));
+    }
+    if let Err(err) = fs::rename(&tmp_path, &dest) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to commit cassette {}: {err}",
+            dest.display()
+        ));
+    }
+    Ok(())
+}
+
+fn read_contained_regular_file(repo_root: &Path, candidate: &Path) -> Result<Vec<u8>, String> {
+    let canon_root = fs::canonicalize(repo_root).map_err(|err| {
+        format!(
+            "failed to canonicalize repo root {}: {err}",
+            repo_root.display()
+        )
+    })?;
+    let meta = fs::symlink_metadata(candidate)
+        .map_err(|err| format!("failed to stat {}: {err}", candidate.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink config path {}",
+            candidate.display()
+        ));
+    }
+    let canon_file = fs::canonicalize(candidate)
+        .map_err(|err| format!("failed to canonicalize {}: {err}", candidate.display()))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(format!(
+            "config path {} escapes repo root {}",
+            canon_file.display(),
+            canon_root.display()
+        ));
+    }
+    fs::read(&canon_file).map_err(|err| format!("failed to read {}: {err}", canon_file.display()))
+}
+
+fn load_and_verify_cases_dir(
+    cases_dir: &Path,
+    seal_override: Option<&Path>,
+    cmd: &str,
+) -> Result<(Vec<(PathBuf, EvalCase)>, String), ExitCode> {
+    let entries = fs::read_dir(cases_dir).map_err(|err| {
+        eprintln!(
+            "af-review-gate {cmd}: failed to read cases dir {}: {err}",
+            cases_dir.display()
+        );
+        ExitCode::from(2)
+    })?;
+
+    let mut json_paths: Vec<(String, PathBuf)> = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            eprintln!("af-review-gate {cmd}: failed reading cases dir entry: {err}");
+            ExitCode::from(2)
+        })?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.ends_with(".json") {
+            json_paths.push((name.to_string(), path));
+        }
+    }
+    json_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut byte_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(json_paths.len());
+    let mut raw_files: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(json_paths.len());
+    for (name, path) in json_paths {
+        let bytes = fs::read(&path).map_err(|err| {
+            eprintln!(
+                "af-review-gate {cmd}: failed to read case {}: {err}",
+                path.display()
+            );
+            ExitCode::from(2)
+        })?;
+        byte_entries.push((name, bytes.clone()));
+        raw_files.push((path, bytes));
+    }
+
+    let computed_seal = compute_cases_bytes_seal(&byte_entries);
+    let seal_file = seal_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cases_dir.join("cases.sha256"));
+    let expected_seal_raw = fs::read_to_string(&seal_file).map_err(|err| {
+        eprintln!(
+            "af-review-gate {cmd}: failed to read cases seal {}: {err}",
+            seal_file.display()
+        );
+        ExitCode::from(2)
+    })?;
+
+    verify_cases_manifest_sha256(&computed_seal, &expected_seal_raw, &EvalGuards::default())
+        .map_err(|err| {
+            eprintln!("af-review-gate {cmd}: {err}");
+            ExitCode::from(2)
+        })?;
+
+    let mut seen_case_ids = BTreeSet::new();
+    let mut parsed_cases: Vec<(PathBuf, EvalCase)> = Vec::with_capacity(raw_files.len());
+    for (path, bytes) in raw_files {
+        let text = String::from_utf8(bytes).map_err(|err| {
+            eprintln!(
+                "af-review-gate {cmd}: case {} is not valid UTF-8: {err}",
+                path.display()
+            );
+            ExitCode::from(2)
+        })?;
+        let case = parse_eval_case_json(&text).map_err(|err| {
+            eprintln!("af-review-gate {cmd}: {}: {err}", path.display());
+            ExitCode::from(2)
+        })?;
+        if !seen_case_ids.insert(case.id.clone()) {
+            eprintln!("af-review-gate {cmd}: duplicate eval case id '{}'", case.id);
+            return Err(ExitCode::from(2));
+        }
+        parsed_cases.push((path, case));
+    }
+
+    Ok((parsed_cases, computed_seal))
+}
+
+fn load_cassettes_dir(cassettes_dir: &Path, cmd: &str) -> Result<Vec<EvalCassette>, ExitCode> {
+    let entries = fs::read_dir(cassettes_dir).map_err(|err| {
+        eprintln!(
+            "af-review-gate {cmd}: failed to read cassettes dir {}: {err}",
+            cassettes_dir.display()
+        );
+        ExitCode::from(2)
+    })?;
+
+    let mut json_paths: Vec<PathBuf> = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            eprintln!("af-review-gate {cmd}: failed reading cassettes dir entry: {err}");
+            ExitCode::from(2)
+        })?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".json"))
+        {
+            json_paths.push(path);
+        }
+    }
+    json_paths.sort();
+
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut cassettes = Vec::with_capacity(json_paths.len());
+    for path in json_paths {
+        let raw = fs::read_to_string(&path).map_err(|err| {
+            eprintln!(
+                "af-review-gate {cmd}: failed to read cassette {}: {err}",
+                path.display()
+            );
+            ExitCode::from(2)
+        })?;
+        let cassette = parse_eval_cassette_json(&raw).map_err(|err| {
+            eprintln!("af-review-gate {cmd}: {}: {err}", path.display());
+            ExitCode::from(2)
+        })?;
+        if !seen_ids.insert(cassette.case_id.clone()) {
+            eprintln!(
+                "af-review-gate {cmd}: duplicate cassette case_id '{}'",
+                cassette.case_id
+            );
+            return Err(ExitCode::from(2));
+        }
+        cassettes.push(cassette);
+    }
+    Ok(cassettes)
+}
+
 fn read_breaker_events_file(path: &Path, cmd: &str) -> Result<Vec<BreakerEvent>, ExitCode> {
     let raw = fs::read_to_string(path).map_err(|err| {
         eprintln!(
@@ -1279,5 +2414,17 @@ fn print_usage() {
     eprintln!("  af-review-gate metrics --input <json> [--out <json>]");
     eprintln!(
         "  af-review-gate breaker --events <json> --repo-root <dir> --base <ref> [--out <json>]"
+    );
+    eprintln!(
+        "  af-review-gate conform --trace <jsonl> [--repo-root <dir> --base <ref>] [--out <json>]"
+    );
+    eprintln!(
+        "  af-review-gate eval score --cases-dir <dir> --cassettes-dir <dir> [--seal <file>] [--out <json>]"
+    );
+    eprintln!(
+        "  af-review-gate eval check --repo-root <dir> --base <ref> --config-path <rel> --cases-dir <dir> --receipts-dir <rel> [--head <ref>] [--seal <file>] [--out <json>]"
+    );
+    eprintln!(
+        "  af-review-gate eval run --live --config <path> --cases-dir <dir> --runner-cmd <bin> --run-date <YYYY-MM-DD> [--repo-root <dir>] [--seal <file>] [--budget <N>] [--cassettes-out <dir>] [--out <json>]"
     );
 }

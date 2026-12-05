@@ -1,0 +1,7 @@
+{
+  "decision": "needs_human",
+  "coverage_total": 10,
+  "coverage_skipped": 10,
+  "coverage_terminal": "partial",
+  "expected_reason": "partial_coverage_approve"
+}

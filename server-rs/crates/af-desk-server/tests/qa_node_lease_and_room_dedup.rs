@@ -33,7 +33,7 @@ fn temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 async fn send_json_with_token(
@@ -90,7 +90,9 @@ async fn send_json(
     send_json_with_token(port, method, path, TEST_TOKEN, body).await
 }
 
-async fn spawn_test_server(label: &str) -> (PathBuf, u16, Arc<ServerState>, tokio::task::JoinHandle<()>) {
+async fn spawn_test_server(
+    label: &str,
+) -> (PathBuf, u16, Arc<ServerState>, tokio::task::JoinHandle<()>) {
     let root = temp_dir(label);
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
@@ -592,11 +594,13 @@ async fn qa_grouping_discard_and_bounded_rooms_http_e2e() {
 
     let (st, rooms_list) = send_json(port, "GET", "/api/rooms", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(!rooms_list["rooms"]
-        .as_array()
-        .expect("rooms")
-        .iter()
-        .any(|r| r["roomId"] == "room-weekly"));
+    assert!(
+        !rooms_list["rooms"]
+            .as_array()
+            .expect("rooms")
+            .iter()
+            .any(|r| r["roomId"] == "room-weekly")
+    );
 
     task.abort();
     state.release_lock();

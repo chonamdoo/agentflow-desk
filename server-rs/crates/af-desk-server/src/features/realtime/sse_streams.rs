@@ -934,7 +934,6 @@ pub async fn handle_computer_stream(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -976,8 +975,7 @@ mod tests {
 
     #[tokio::test]
     async fn ag_ui_stream_forwards_bot_progress_isolates_other_bots_and_gates_terminal_messages() {
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("open in-memory db"));
         db.create_bot(&json!({
             "botId": "bot-sse-a",
