@@ -521,7 +521,7 @@ fn assert_provider_permission_flags(
             match profile {
                 ToolProfile::NoTools => assert!(spec.args.windows(2).any(|w| w == ["--tools", ""])),
                 ToolProfile::ReadOnlyExplorer => match isolation {
-                    IsolationScope::Session => {
+                    IsolationScope::Session | IsolationScope::AfWorker => {
                         assert!(
                             spec.args
                                 .windows(2)
