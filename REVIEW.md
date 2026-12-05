@@ -22,6 +22,73 @@ Based on Anthropic's ["How the Claude Code team does code review"](https://claud
 - **Drop pure style/nit noise**: omit formatting/taste nits; put non-blocking follow-ups in `followUps` / minor notes without blocking merge.
 - **Pre-existing issues**: tag untouched pre-existing defects separately as `Pre-existing` and do not block the PR unless the change introduces or worsens a regression.
 
+### Structured Dual-Review Submission Format (`af-review-gate`)
+
+Local dual reviews submit structured JSON matching `af-review-gate`'s `ReviewSubmission` schema (`server-rs/crates/af-review-gate/src/submission.rs`) verbatim so coverage, finding grounding, recurrence, and noise can be measured consistently across review paths:
+
+- **Top-level fields**:
+  - `reviewer`: `{ "provider": "<string>", "model": "<string>", "session": "<string>" }` (`provider` and `model` must be non-empty).
+  - `head_sha`: reviewed commit SHA (non-empty).
+  - `round`: 1-based review round (`1..=3`).
+  - `verdict`: `"approve"` | `"request_changes"`.
+  - `coverage` (optional array, defaults to `[]`): per-file coverage claim with `path` (POSIX relative path) and `state`:
+    - `{ "status": "reviewed" }`
+    - `{ "status": "skipped", "reason": "<non-empty reason>" }`
+  - `findings` (optional array, defaults to `[]`):
+    - `severity`: `"blocking"` | `"major"` | `"minor"` | `"pre_existing"`
+    - `kind` (defaults to `"defect"`): `"defect"` | `"style"` | `"diagnostic"` | `"cleanup"`
+    - `lens` (defaults to `"bug"`): `"bug"` | `"security"`
+    - `class`: rule ID or defect class tag (`string | null`)
+    - `path`: POSIX relative file path (`string | null`)
+    - `line`: 1-based line number (`u32 | null`)
+    - `side` (defaults to `"new"`): `"new"` | `"old"`
+    - `snippet`: code excerpt used for position grounding and `finding_id` anchoring (`string | null`)
+    - `message`: concise defect description (`string`)
+  - `responses` (optional array, defaults to `[]`): dispositions for prior-round findings:
+    - `finding_id`: SHA-256 hex ID of the prior finding
+    - `accepted`: `true` | `false`
+    - `outcome`: `"fixed"` | `"reviewer_wrong"` | `"intentional"` | `"not_worth_fixing"` | `null`
+    - `reason_sha256`: SHA-256 hex digest of off-ledger rationale text (`string | null`)
+  - `requested_at`, `submitted_at` (optional RFC 3339 timestamps, `string | null`): review request and submission timestamps for latency measurement.
+  - `raw_sha256` (optional string, auto-computed from raw payload when omitted or empty).
+- **Phase 1 (`observe`) non-blocking rule**: Through Phase 1 (`observe`), missing optional structured fields (or plain-text `REVIEW.md` fallback) are recorded for measurement without blocking local development flow. Local self-recorded finding closures are stored for observation only and are not used as `enforce` gate evidence.
+
+```json
+{
+  "reviewer": { "provider": "claude", "model": "claude-opus-5-5", "session": "local-r1" },
+  "head_sha": "0123456789abcdef",
+  "round": 1,
+  "verdict": "request_changes",
+  "coverage": [
+    { "path": "src/example.rs", "state": { "status": "reviewed" } },
+    { "path": "assets/large.bin", "state": { "status": "skipped", "reason": "binary_or_too_large" } }
+  ],
+  "findings": [
+    {
+      "severity": "major",
+      "kind": "defect",
+      "lens": "bug",
+      "class": "unchecked-unwrap",
+      "path": "src/example.rs",
+      "line": 42,
+      "side": "new",
+      "snippet": "let val = opt.unwrap();",
+      "message": "Unchecked unwrap on untrusted input"
+    }
+  ],
+  "responses": [
+    {
+      "finding_id": "0000000000000000000000000000000000000000000000000000000000000000",
+      "accepted": true,
+      "outcome": "intentional",
+      "reason_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+    }
+  ],
+  "requested_at": "2026-12-05T02:00:00Z",
+  "submitted_at": "2026-12-05T02:03:15Z"
+}
+```
+
 ## 4. Skip Paths
 
 Skip mechanical/generated files unless explicitly relevant:
