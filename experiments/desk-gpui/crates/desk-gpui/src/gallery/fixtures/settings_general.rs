@@ -1,12 +1,14 @@
 use desk_protocol::Project;
-use gpui::{AppContext, IntoElement};
+use gpui::{AppContext, IntoElement, ParentElement, ScrollHandle, Styled, div, px};
 use serde_json::json;
 
 use crate::gallery::registry::{
     FixtureCx, GalleryEntry, GalleryView, ScreenId, StateClass, ThemeSet, ViewportSet,
 };
 use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsTab};
+use crate::theme::space;
 use crate::ui_components::factory_stop::FactoryStopControl;
+use crate::ui_components::render_block_scroll_viewport;
 
 pub const ENTRIES: &[GalleryEntry] = &[GalleryEntry {
     screen: ScreenId::SettingsGeneral,
@@ -16,6 +18,8 @@ pub const ENTRIES: &[GalleryEntry] = &[GalleryEntry {
     viewports: ViewportSet::DEFAULT,
     themes: ThemeSet::DEFAULT,
     sources: &["settings_pane.rs"],
+    expect: None,
+    min_nodes: None,
 }];
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -55,5 +59,28 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         pane.active_tab = SettingsTab::General;
         pane
     });
-    Box::new(move || pane.clone().into_any_element())
+    let scroll = ScrollHandle::new();
+    Box::new(move || {
+        let body = div()
+            .w_full()
+            .px(px(space::S6U))
+            .py(px(space::S6U))
+            .flex()
+            .justify_center()
+            .child(pane.clone());
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(render_block_scroll_viewport(
+                "settings-body-scroll",
+                &scroll,
+                body,
+            ))
+            .into_any_element()
+    })
 }

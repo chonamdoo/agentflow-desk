@@ -21,6 +21,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
+        expect: None,
+        min_nodes: None,
     },
     GalleryEntry {
         screen: ScreenId::ThreadComposer,
@@ -30,6 +32,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
+        expect: None,
+        min_nodes: None,
     },
     GalleryEntry {
         screen: ScreenId::ThreadComposer,
@@ -39,6 +43,8 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
+        expect: None,
+        min_nodes: None,
     },
 ];
 
