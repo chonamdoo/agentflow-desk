@@ -919,7 +919,7 @@ function groupMembers() {
 function signalGroup(signal) { try { process.kill(-pgid, signal); } catch {} }
 function errorOf(step, reply) {
   if (reply.timeout) { summary.errors.push({ step, message: "timeout" }); return true; }
-  if (reply.error) { summary.errors.push({ step, code: reply.error.code, message: String(reply.error.message ?? "").slice(0, 300) }); return true; }
+  if (reply.error) { summary.errors.push({ step, code: reply.error.code, message: maskLine(String(reply.error.message ?? "")).slice(0, 300) }); return true; }
   return false;
 }
 function describeOptions(result) {
