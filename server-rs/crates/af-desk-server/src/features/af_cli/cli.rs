@@ -310,18 +310,6 @@ pub async fn handle(
                 ));
             }
         };
-        if op == "start" {
-            let Some(host_id) = desk_host_id(ctx.data_dir).await else {
-                return Some(json_error_opts(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "host_id_unavailable",
-                    "이 데스크톱의 호스트 id를 `af host id`로 얻지 못해 af start를 부르지 않았습니다.",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            };
-            argv = with_host_arg(argv, &host_id);
-        }
         let cwd = if needs_project {
             let pid = body.get("project").and_then(Value::as_str).unwrap_or("");
             match resolve_af_project_cwd(ctx.data_dir, pid) {
@@ -332,6 +320,19 @@ pub async fn handle(
         } else {
             ctx.data_dir.to_path_buf()
         };
+        let publish_cred = ctx_publish_credential(ctx);
+        if op == "start" {
+            let Some(host_id) = desk_host_id(ctx.data_dir, &cwd, publish_cred).await else {
+                return Some(json_error_opts(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "host_id_unavailable",
+                    "이 데스크톱의 호스트 id를 `af host id`로 얻지 못해 af start를 부르지 않았습니다.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            argv = with_host_arg(argv, &host_id);
+        }
         if op == "install" && !argv.iter().any(|a| a == "--root") {
             argv.push("--root".to_string());
             argv.push(cwd.display().to_string());
@@ -352,7 +353,6 @@ pub async fn handle(
         let human = matches!(op, "start" | "abort" | "abort-run" | "claim" | "close")
             || body.get("human").and_then(Value::as_bool).unwrap_or(false);
         let force_cleanup = body.get("forceCleanup").and_then(Value::as_bool);
-        let publish_cred = ctx_publish_credential(ctx);
         let mut res = invoke_af_with_options(AfInvokeOptions {
             home_dir: ctx.data_dir,
             cwd: &cwd,
@@ -1683,15 +1683,19 @@ fn remember_host_id(key: (PathBuf, PathBuf), id: &str) {
     }
 }
 
-pub async fn desk_host_id(home_dir: &Path) -> Option<String> {
+pub async fn desk_host_id(
+    home_dir: &Path,
+    cwd: &Path,
+    publish_credential: Option<&PublishCredentialHandle>,
+) -> Option<String> {
     let (af_bin_env, state_root_env) = read_effective_af_env(home_dir, None).ok()?;
     let launch = resolve_af_launch(
         home_dir,
-        home_dir,
+        cwd,
         None,
         af_bin_env.as_deref(),
         state_root_env.as_deref(),
-        false,
+        publish_credential.is_some(),
     )
     .await
     .ok()?;
@@ -1706,14 +1710,14 @@ pub async fn desk_host_id(home_dir: &Path) -> Option<String> {
     let out = run_af_with_launch(
         AfInvokeOptions {
             home_dir,
-            cwd: home_dir,
+            cwd,
             argv: &argv,
             kind: AfCallKind::Read,
             human: false,
             timeout_override: None,
             kill_grace_override: None,
             state_root_override: None,
-            publish_credential: None,
+            publish_credential,
         },
         launch,
     )
@@ -1816,14 +1820,14 @@ pub async fn spawn_af_supervised(
     if let Some(ref root) = state_root {
         cmd.env("AGENT_FLOW_STATE_ROOT", root);
     }
-    let child = cmd.spawn().map_err(|err| AfInvokeError {
+    let mut child = cmd.spawn().map_err(|err| AfInvokeError {
         code: "af_invoke_failed",
         message: redact_error_message(
             format!("Failed to spawn {exe_str}: {err}"),
             spawn.publish_credential,
         ),
     })?;
-    append_af_call_audit(
+    if let Err(err) = append_af_call_audit(
         &AfInvokeOptions {
             home_dir: spawn.home_dir,
             cwd: spawn.cwd,
@@ -1838,7 +1842,11 @@ pub async fn spawn_af_supervised(
         &exe_str,
         None,
         "",
-    )?;
+    ) {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(err);
+    }
     Ok(AfSupervisedChild {
         child,
         exe: exe_str,

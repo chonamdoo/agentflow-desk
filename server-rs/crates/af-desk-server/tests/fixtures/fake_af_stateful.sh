@@ -11,6 +11,7 @@ UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
 record="CALL
 HUMAN ${AF_HUMAN_SURFACE:-unset}
+CWD $(pwd -P)
 "
 for a in "$@"; do
   record="${record}ARG ${a}

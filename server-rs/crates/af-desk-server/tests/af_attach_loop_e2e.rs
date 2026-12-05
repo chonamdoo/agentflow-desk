@@ -31,6 +31,7 @@ fn migrations_dir() -> PathBuf {
 #[derive(Debug, Clone)]
 struct FakeCall {
     human: String,
+    cwd: String,
     argv: Vec<String>,
 }
 
@@ -87,6 +88,7 @@ impl FakeAf {
             if line == "CALL" {
                 current = Some(FakeCall {
                     human: String::new(),
+                    cwd: String::new(),
                     argv: Vec::new(),
                 });
             } else if line == "END" {
@@ -94,6 +96,8 @@ impl FakeAf {
             } else if let Some(call) = current.as_mut() {
                 if let Some(v) = line.strip_prefix("HUMAN ") {
                     call.human = v.to_string();
+                } else if let Some(v) = line.strip_prefix("CWD ") {
+                    call.cwd = v.to_string();
                 } else if let Some(v) = line.strip_prefix("ARG ") {
                     call.argv.push(v.to_string());
                 }
@@ -535,6 +539,80 @@ async fn invoker_route_start_rejects_client_host_in_argv_before_any_af_call() {
         assert_eq!(body["error"]["code"], "invalid_request", "{body}");
     }
     assert!(fx.af.calls().is_empty(), "{:?}", fx.af.calls());
+}
+
+#[tokio::test]
+async fn invoker_host_id_probes_run_in_the_start_cwd() {
+    let fx = ServerFixture::start("probe-cwd").await;
+    let repo = fx.create_git_repo("repo-probe-cwd");
+    let repo_real = fs::canonicalize(&repo)
+        .expect("canonical repo")
+        .display()
+        .to_string();
+    assert_eq!(fx.route_start(&repo, "c-cwd").await["code"], 0);
+    let calls = fx.af.calls();
+    for verb in [("state-root", ""), ("host", "id"), ("start", "")] {
+        let of_verb: Vec<&FakeCall> = calls
+            .iter()
+            .filter(|c| {
+                let (a, b) = c.verb();
+                a == verb.0 && (verb.1.is_empty() || b == verb.1)
+            })
+            .collect();
+        assert!(!of_verb.is_empty(), "no {verb:?} call");
+        for c in of_verb {
+            assert_eq!(c.cwd, repo_real, "{verb:?} ran outside the start cwd");
+        }
+    }
+}
+
+#[tokio::test]
+async fn invoker_spawn_af_supervised_reaps_its_child_when_the_audit_write_fails() {
+    let root = temp_root("supervised-audit-fail");
+    let home = root.join("home");
+    fs::create_dir_all(&home).expect("create home");
+    let af = FakeAf::install(&root.join("bin"));
+    write_lock(&home, &af);
+    let run = af.start_run("card:auditfail", Some(FAKE_HOST_ID));
+    let worktree = af.worktree(&run);
+    let marker = format!("a1-audit-fail-{}", uuid::Uuid::new_v4());
+    let worker = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "sleep 30; :".to_string(),
+        marker.clone(),
+    ];
+    let argv = scope_exec_argv(&run, Some("t1"), 1, &root.join("status.json"), &worker);
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o555)).expect("make home read-only");
+
+    let res = spawn_af_supervised(AfSupervisedSpawn {
+        home_dir: &home,
+        cwd: &worktree,
+        argv: &argv,
+        stdout: Stdio::null(),
+        stderr: Stdio::null(),
+        publish_credential: None,
+    })
+    .await;
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).expect("restore home");
+    let err = res.expect_err("audit write into a read-only home must fail");
+    assert_eq!(err.code, "af_audit_log_failed", "{err:?}");
+    std::thread::sleep(Duration::from_millis(500));
+    let survivors = Command::new("pgrep")
+        .args(["-f", &marker])
+        .output()
+        .expect("pgrep");
+    let survivors = String::from_utf8_lossy(&survivors.stdout)
+        .trim()
+        .to_string();
+    if !survivors.is_empty() {
+        let _ = Command::new("pkill").args(["-f", &marker]).status();
+    }
+    assert!(
+        survivors.is_empty(),
+        "Err from spawn_af_supervised left processes running: {survivors}"
+    );
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -1162,7 +1240,7 @@ fn invoker_fake_af_call_records_stay_whole_under_concurrency() {
                 records += 1;
             }
             l if l.starts_with("ARG ") => arg_count += 1,
-            l if l.starts_with("HUMAN ") => {}
+            l if l.starts_with("HUMAN ") || l.starts_with("CWD ") => {}
             other => panic!("unexpected line {other:?}"),
         }
     }

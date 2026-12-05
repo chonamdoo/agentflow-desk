@@ -752,7 +752,7 @@ pub async fn start_af_delegation(
         )),
     };
 
-    let Some(host_id) = desk_host_id(data_dir).await else {
+    let Some(host_id) = desk_host_id(data_dir, &project_path, None).await else {
         let reason =
             "이 데스크톱의 호스트 id를 `af host id`로 얻지 못해 af start를 부르지 않았습니다."
                 .to_string();
