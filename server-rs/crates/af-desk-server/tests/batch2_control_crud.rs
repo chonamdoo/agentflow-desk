@@ -1473,6 +1473,8 @@ fn remote_image_url_guard_blocks_reserved_ranges() {
         "http://254.1.2.3/a.png",
         "http://[64:ff9b::808:808]/a.png",
         "http://[64:ff9b::7f00:1]/a.png",
+        "http://[64:ff9b:1::808:808]/a.png",
+        "http://[64:ff9b:1:ffff::1]/a.png",
         "http://[2002:808:808::1]/a.png",
         "http://[2002:7f00:1::1]/a.png",
     ] {
@@ -1487,6 +1489,7 @@ fn remote_image_url_guard_blocks_reserved_ranges() {
         "http://198.20.0.1/a.png",
         "http://203.0.113.10/a.png",
         "http://[64:ff9c::808:808]/a.png",
+        "http://[64:ff9b:2::808:808]/a.png",
         "http://[2001:4860::8888]/a.png",
         "http://[2003::1]/a.png",
     ] {
