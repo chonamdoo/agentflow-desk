@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
+use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals, spawn_server};
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
@@ -44,6 +44,20 @@ async fn send(
     bearer: Option<&str>,
     body: Option<&Value>,
 ) -> (StatusCode, Value) {
+    let mut headers = vec![("host", format!("127.0.0.1:{port}"))];
+    if let Some(tok) = bearer {
+        headers.push(("authorization", format!("Bearer {tok}")));
+    }
+    send_with_headers(port, method, path, &headers, body).await
+}
+
+async fn send_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -54,12 +68,9 @@ async fn send(
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(path)
-        .header("host", format!("127.0.0.1:{port}"));
-    if let Some(tok) = bearer {
-        builder = builder.header("authorization", format!("Bearer {tok}"));
+    let mut builder = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        builder = builder.header(*name, value.as_str());
     }
     let payload = match body {
         Some(v) => {
@@ -275,6 +286,204 @@ async fn t8_mobile_standard_session_cannot_release_estop_but_install_token_can()
     assert!(!h.estop_flag());
 
     h.stop();
+}
+
+async fn mcp_estop(port: u16, bearer: &str, arguments: Value) -> (StatusCode, Value) {
+    send(
+        port,
+        "POST",
+        "/mcp",
+        Some(bearer),
+        Some(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "desk.bots.estop", "arguments": arguments }
+        })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn t8_mcp_bot_and_session_tokens_cannot_release_estop_but_install_token_can() {
+    let h = Harness::start("t8-mcp").await;
+    let bot_id = h.create_bot("mcp-estop-bot").await;
+    h.db()
+        .issue_mcp_token("bots-fail-closed-bot-token", "bot", &bot_id, None)
+        .expect("issue bot token");
+    h.db()
+        .issue_mcp_token(
+            "bots-fail-closed-session-token",
+            "session",
+            "sess-estop",
+            None,
+        )
+        .expect("issue session token");
+
+    let (st, engaged) = mcp_estop(h.port, TEST_TOKEN, json!({ "active": true })).await;
+    assert_eq!(st, StatusCode::OK, "install token engage failed: {engaged}");
+    assert!(h.estop_flag());
+
+    for token in [
+        "bots-fail-closed-bot-token",
+        "bots-fail-closed-session-token",
+    ] {
+        for arguments in [
+            json!({ "active": false }),
+            json!({ "enabled": false }),
+            json!({ "estop": false }),
+        ] {
+            let (st, refused) = mcp_estop(h.port, token, arguments.clone()).await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "{token} must not release with {arguments}: {refused}"
+            );
+            assert_eq!(refused["error"]["data"]["code"], "desktop_owner_required");
+            assert!(h.estop_flag(), "estop must stay engaged after {token}");
+        }
+        let (st, reengaged) = mcp_estop(h.port, token, json!({ "active": true })).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{token} engage must stay allowed: {reengaged}"
+        );
+        assert!(h.estop_flag());
+    }
+
+    let (st, released) = mcp_estop(h.port, TEST_TOKEN, json!({ "active": false })).await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "install token release failed: {released}"
+    );
+    assert!(!h.estop_flag());
+
+    h.stop();
+}
+
+#[tokio::test]
+async fn t8_ssh_attach_session_can_release_estop() {
+    let root = temp_dir("t8-attach");
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        token: TEST_TOKEN.to_string(),
+        version: "0.0.0-bots-fail-closed".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: Some(0),
+        headless_host: true,
+        instance_id: "inst-bots-fail-closed-attach".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: root.join("lock"),
+        data_dir: Some(root.join("data")),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+    let srv = spawn_server(cfg, None).await.expect("spawn server");
+    let attach_port = srv.ssh_attach_port().expect("attach port");
+    let forward_host = "127.0.0.1:54327".to_string();
+    let forward_origin = "http://127.0.0.1:54327".to_string();
+
+    let (st, issued) = send(
+        srv.port(),
+        "POST",
+        "/api/auth/device/issue",
+        Some(TEST_TOKEN),
+        Some(&json!({ "label": "attach-estop" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "device issue failed: {issued}");
+    let code = issued["code"].as_str().expect("code").to_string();
+
+    let exchange = send_raw_exchange(
+        attach_port,
+        &forward_host,
+        &forward_origin,
+        &json!({ "code": code, "deviceLabel": "attach-estop", "instanceId": srv.instance_id() }),
+    )
+    .await;
+    let attach_headers = vec![
+        ("host", forward_host.clone()),
+        ("origin", forward_origin.clone()),
+        ("cookie", exchange),
+    ];
+
+    let (st, engaged) = send(
+        srv.port(),
+        "POST",
+        "/api/bots/estop",
+        Some(TEST_TOKEN),
+        Some(&json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "engage failed: {engaged}");
+
+    let (st, released) = send_with_headers(
+        attach_port,
+        "POST",
+        "/api/bots/estop",
+        &attach_headers,
+        Some(&json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "ssh_attach release failed: {released}");
+    assert_eq!(released["estop"], false);
+
+    let (st, status) = send(
+        srv.port(),
+        "GET",
+        "/api/bots/status",
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status["estop"], false);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn send_raw_exchange(
+    attach_port: u16,
+    forward_host: &str,
+    forward_origin: &str,
+    body: &Value,
+) -> String {
+    let stream = TcpStream::connect(("127.0.0.1", attach_port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/auth/device/exchange")
+        .header("host", forward_host)
+        .header("origin", forward_origin)
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(
+            serde_json::to_vec(body).expect("serialize body"),
+        )))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    assert_eq!(resp.status(), StatusCode::OK, "device exchange failed");
+    let cookie_name = format!("codeden_attach_{attach_port}=");
+    resp.headers()
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|raw| raw.starts_with(&cookie_name))
+        .and_then(|raw| raw.split(';').next())
+        .expect("attach cookie")
+        .to_string()
 }
 
 #[tokio::test]

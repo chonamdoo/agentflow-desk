@@ -662,10 +662,6 @@ fn prune_old_backup_files(backups_dir: &std::path::Path, keep_latest: usize) {
     }
 }
 
-fn may_release_estop_without_biometric(actor: &str) -> bool {
-    actor.starts_with("desktop_owner:") || actor.starts_with("ssh_attach:")
-}
-
 fn browser_ops_unavailable_response(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     json_response_opts(
         StatusCode::NOT_IMPLEMENTED,
@@ -2225,7 +2221,7 @@ pub async fn handle(
                 .or_else(|| body.get("estop"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            if !enabled && !may_release_estop_without_biometric(ctx.actor) {
+            if !enabled && !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
                 return Some(ctx.err(
                     StatusCode::FORBIDDEN,
                     "biometric_required",

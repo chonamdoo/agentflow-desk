@@ -1337,6 +1337,13 @@ async fn handle_tool_call(
             .await
             .map(McpToolOutput::structured),
         "desk.bots.estop" => match parse_optional_estop_flag(&args) {
+            Ok(Some(false)) if !matches!(caller, McpCaller::HostInstallToken) => {
+                Err(DbError::Forbidden {
+                    code: "desktop_owner_required",
+                    message: "Only the host install token can release the E-STOP over MCP."
+                        .to_string(),
+                })
+            }
             Ok(Some(flag)) => {
                 mutated = true;
                 let res = run_db(ctx.db, move |db| db.set_estop(flag)).await;
