@@ -3093,6 +3093,12 @@ fn check_sidebar_stale_frame_clip(
     let settled = sidebar_draw(&task_pane, &probe, 360.0, 3, window, cx);
     for (label, frame) in [("cold start", &cold), ("after search", &after_search)] {
         let footer_top = px_f(frame.get("sidebar-footer").origin.y);
+        if px_f(frame.get("sidebar-scroll-region-clip").size.height) <= 0.0 {
+            failures.push(format!(
+                "sidebar_scroll stale frame {label} ({theme:?}): scroll region clip was not recorded"
+            ));
+            continue;
+        }
         println!(
             "[sidebar_scroll] stale frame {label} 360 ({theme:?}): split={} region_b={:.1} visible_b={:.1} footer_t={footer_top:.1}",
             frame.is_split(),
@@ -3317,6 +3323,52 @@ fn check_sidebar_reveal(
     }
     task_pane.update(cx, |pane, _| {
         pane.rooms.retain(|room| room.room_id != "r8");
+    });
+
+    sidebar_reset(task_pane, cx);
+    sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| {
+        pane.active_selection = SidebarSelection::Project("p7".to_string());
+        pane.active_session_id = Some("s-7-new".to_string());
+    });
+    let fallback = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| {
+        let mut task = pane.projects[7].tasks[0].clone();
+        task.id = "p7-new".to_string();
+        task.session_id = Some("s-7-new".to_string());
+        task.title = "새 대화".to_string();
+        pane.projects[7].tasks.insert(0, task);
+    });
+    let session_row = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    sidebar_set_offset(task_pane, cx, 0.0);
+    sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    task_pane.update(cx, |pane, _| {
+        pane.active_session_id = Some("s-7-0".to_string())
+    });
+    let session_change = sidebar_draw(task_pane, probe, 900.0, 3, window, cx);
+    println!(
+        "[sidebar_scroll] {case}: project fallback offset={:.1}, after session row loads offset={:.1}, after session change offset={:.1}",
+        fallback.offset_y, session_row.offset_y, session_change.offset_y
+    );
+    if fallback.offset_y > -EPS {
+        failures.push(format!(
+            "{case}: selected project row was not revealed while its session row was loading"
+        ));
+    }
+    if session_row.offset_y > fallback.offset_y - EPS {
+        failures.push(format!(
+            "{case}: session row loaded after selection was not revealed (offset {:.1} -> {:.1})",
+            fallback.offset_y, session_row.offset_y
+        ));
+    }
+    if session_change.offset_y > -EPS {
+        failures.push(format!(
+            "{case}: changing the project session did not reveal the new session row (offset {:.1})",
+            session_change.offset_y
+        ));
+    }
+    task_pane.update(cx, |pane, _| {
+        pane.projects[7].tasks.retain(|task| task.id != "p7-new");
     });
     sidebar_reset(task_pane, cx);
 }

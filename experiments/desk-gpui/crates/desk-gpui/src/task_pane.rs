@@ -260,9 +260,11 @@ type SidebarRevealKey = (SidebarSelection, Option<String>, Option<String>);
 
 struct SidebarReveal {
     needed: bool,
+    fallback_needed: bool,
     scroll: ScrollHandle,
     painted_offset_y: Rc<Cell<Option<Pixels>>>,
     emitted: Cell<bool>,
+    fallback_emitted: Cell<bool>,
 }
 
 impl SidebarReveal {
@@ -271,6 +273,18 @@ impl SidebarReveal {
             return row.into_any_element();
         }
         self.emitted.set(true);
+        self.reveal_wrapper(row)
+    }
+
+    fn wrap_fallback_if(&self, active: bool, row: impl IntoElement) -> AnyElement {
+        if !(self.needed && self.fallback_needed && active) {
+            return row.into_any_element();
+        }
+        self.fallback_emitted.set(true);
+        self.reveal_wrapper(row)
+    }
+
+    fn reveal_wrapper(&self, row: impl IntoElement) -> AnyElement {
         let scroll = self.scroll.clone();
         let painted_offset_y = Rc::clone(&self.painted_offset_y);
         div()
@@ -607,6 +621,7 @@ pub struct TaskListPane {
     sidebar_body_measure: Rc<Cell<Option<SidebarBodyMeasure>>>,
     sidebar_painted_offset_y: Rc<Cell<Option<Pixels>>>,
     sidebar_revealed_for: Option<SidebarRevealKey>,
+    sidebar_fallback_revealed_for: Option<SidebarRevealKey>,
     sidebar_rendered_layout: Option<SidebarBodyLayout>,
     callbacks: SidebarCallbacks,
     on_select_health_studio: Option<NavClickHandler>,
@@ -649,6 +664,7 @@ impl TaskListPane {
             sidebar_body_measure: Rc::new(Cell::new(None)),
             sidebar_painted_offset_y: Rc::new(Cell::new(None)),
             sidebar_revealed_for: None,
+            sidebar_fallback_revealed_for: None,
             sidebar_rendered_layout: None,
             callbacks,
             on_select_health_studio: None,
@@ -674,9 +690,8 @@ impl TaskListPane {
         }
     }
 
-    fn sidebar_reveal_needed(&self) -> bool {
-        let Some((selection, session_id, draft_project_id)) = self.sidebar_revealed_for.as_ref()
-        else {
+    fn sidebar_reveal_needed(&self, recorded: Option<&SidebarRevealKey>) -> bool {
+        let Some((selection, session_id, draft_project_id)) = recorded else {
             return self.sidebar_reveal_key_applies();
         };
         match &self.active_selection {
@@ -1722,16 +1737,21 @@ impl Render for TaskListPane {
         {
             self.sidebar_scroll.set_offset(Point::default());
             self.sidebar_revealed_for = None;
+            self.sidebar_fallback_revealed_for = None;
         }
         self.sidebar_rendered_layout = Some(body_layout);
         if !self.sidebar_reveal_key_applies() {
             self.sidebar_revealed_for = None;
+            self.sidebar_fallback_revealed_for = None;
         }
         let reveal = SidebarReveal {
-            needed: self.sidebar_reveal_needed(),
+            needed: self.sidebar_reveal_needed(self.sidebar_revealed_for.as_ref()),
+            fallback_needed: self
+                .sidebar_reveal_needed(self.sidebar_fallback_revealed_for.as_ref()),
             scroll: self.sidebar_scroll.clone(),
             painted_offset_y: Rc::clone(&self.sidebar_painted_offset_y),
             emitted: Cell::new(false),
+            fallback_emitted: Cell::new(false),
         };
 
         let primary_nav = div()
@@ -1943,8 +1963,20 @@ impl Render for TaskListPane {
                         this.handle_project_delete_click(&pid_for_delete, cx);
                     }),
                 );
-                let project_row =
-                    reveal.wrap_if(is_active && !has_visible_active_child, project_row);
+                let awaiting_active_child = is_active
+                    && (active_sid.is_some() || active_draft_pid.as_deref() == Some(&project.id))
+                    && !project.tasks.iter().any(|t| {
+                        is_project_task_active(
+                            t,
+                            active_sid.as_deref(),
+                            active_draft_pid.as_deref(),
+                        )
+                    });
+                let project_row = if awaiting_active_child {
+                    reveal.wrap_fallback_if(true, project_row)
+                } else {
+                    reveal.wrap_if(is_active && !has_visible_active_child, project_row)
+                };
                 flat_nav = if ix == 0 {
                     flat_nav.child(probe_single_child(
                         self.layout_probe.clone(),
@@ -2278,6 +2310,9 @@ impl Render for TaskListPane {
 
         if reveal.emitted.get() {
             self.sidebar_revealed_for = self.sidebar_reveal_key();
+        }
+        if reveal.fallback_emitted.get() {
+            self.sidebar_fallback_revealed_for = self.sidebar_reveal_key();
         }
 
         let region_probe = SidebarScrollRegionProbe {
