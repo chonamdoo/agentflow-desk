@@ -214,9 +214,9 @@ pub use ops_studios::{
     AutomationExportBundle, AutomationRecord, AutomationRunRecord, CreateAutomationRequest,
     FactoryAdmitRequest, FactoryAutonomyMode, FactoryDigestRecord, FactoryItemRecord,
     FactoryLessonRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
-    GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse, GithubConnectionStatus,
-    GithubIssueRecord, GithubPrRecord, IncidentActionResponse, IncidentRecordEntry,
-    IncidentsStoreResponse, ProjectAutomationSettings, ProjectVisionResponse,
+    FactoryWorkerStatus, GitCommitRequest, GitCommitResponse, GitPushRequest, GitPushResponse,
+    GithubConnectionStatus, GithubIssueRecord, GithubPrRecord, IncidentActionResponse,
+    IncidentRecordEntry, IncidentsStoreResponse, ProjectAutomationSettings, ProjectVisionResponse,
     ScorecardParticipantRow, StartThinkSessionRequest, StudioDeliverableRecord, StudioRecipeRecord,
     StudioRecord, UpdateAutomationRequest, UpsertGithubIssueRequest,
 };

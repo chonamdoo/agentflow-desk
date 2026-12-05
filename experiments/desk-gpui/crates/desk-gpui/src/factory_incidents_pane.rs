@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use desk_protocol::{
     DeskClient, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord, FactoryProjectState,
-    FactoryScorecard, IncidentRecordEntry, IncidentsStoreResponse, ProjectVisionResponse,
+    FactoryScorecard, FactoryWorkerStatus, IncidentRecordEntry, IncidentsStoreResponse,
+    ProjectVisionResponse,
 };
 use gpui::{
     App, AvailableSpace, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity,
@@ -931,6 +932,15 @@ pub fn factory_stage_badge(stage: &str) -> (&'static str, StatusTone) {
         "merged" | "shipped" => ("머지됨", StatusTone::Merged),
         "rejected" | "failed" | "reverted" => ("실패·반려", StatusTone::Failed),
         _ => ("대기 중", StatusTone::Idle),
+    }
+}
+
+pub const FACTORY_WORKER_DETACHED_KO: &str = "작업자 미연결: 켜도 실행되지 않아요";
+
+pub fn factory_worker_status_line_ko(worker: Option<&FactoryWorkerStatus>) -> Option<&'static str> {
+    match worker {
+        Some(status) if !status.attached => Some(FACTORY_WORKER_DETACHED_KO),
+        _ => None,
     }
 }
 
@@ -2364,6 +2374,23 @@ impl FactoryIncidentsPane {
             .child(status_pill(palette, "●", loop_label, loop_tone).flex_shrink_0())
     }
 
+    pub(crate) fn render_factory_worker_status(
+        &self,
+        palette: &'static ThemePalette,
+    ) -> Option<gpui::Div> {
+        let line = factory_worker_status_line_ko(
+            self.factory_state.as_ref().and_then(|s| s.worker.as_ref()),
+        )?;
+        Some(
+            div()
+                .w_full()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.needs))
+                .child(line),
+        )
+    }
+
     pub(crate) fn render_factory_everyday_buttons(
         &self,
         palette: &'static ThemePalette,
@@ -2553,6 +2580,9 @@ impl FactoryIncidentsPane {
                                 )),
                         ),
                 )
+                .when_some(self.render_factory_worker_status(palette), |d, line| {
+                    d.child(line)
+                })
                 .child(
                     div()
                         .w_full()

@@ -301,6 +301,17 @@ pub struct FactoryProjectState {
     pub digests: Vec<FactoryDigestRecord>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub lessons: Vec<FactoryLessonRecord>,
+    #[serde(default)]
+    pub worker: Option<FactoryWorkerStatus>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryWorkerStatus {
+    #[serde(default)]
+    pub attached: bool,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub reason: String,
 }
 
 /// Builder or reviewer scorecard metrics row.

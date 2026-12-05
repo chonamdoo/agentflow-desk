@@ -929,6 +929,7 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                         held: Vec::new(),
                         digests: Vec::new(),
                         lessons: Vec::new(),
+                        worker: None,
                     }),
                     Some(FactoryScorecard {
                         project_id: "p1".to_string(),

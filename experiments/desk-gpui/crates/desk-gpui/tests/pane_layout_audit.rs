@@ -5099,6 +5099,7 @@ fn measure_all_secondary_screens(
                     lesson: json!({ "summary": "실측 검증 우선" }),
                     last_seen_at: "2026-12-04T00:00:00Z".to_string(),
                 }],
+                worker: None,
             }),
             Some(FactoryScorecard {
                 project_id: "p1".to_string(),

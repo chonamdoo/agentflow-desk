@@ -131,6 +131,29 @@ export interface FactoryApi {
 
 const enc = encodeURIComponent;
 
+export class FactoryNotConnectedError extends Error {
+  readonly reason: string;
+  constructor(reason: string) {
+    super(`Factory worker not attached: ${reason}`);
+    this.name = "FactoryNotConnectedError";
+    this.reason = reason;
+  }
+}
+
+function detachedWorkerReason(v: unknown): string | null {
+  if (typeof v !== "object" || v === null || !("worker" in v)) return null;
+  const { worker } = v;
+  if (typeof worker !== "object" || worker === null) return null;
+  if (!("attached" in worker) || worker.attached !== false) return null;
+  return "reason" in worker && typeof worker.reason === "string" ? worker.reason : "";
+}
+
+function parseFactoryStatus(v: unknown): FactoryStatus {
+  const reason = detachedWorkerReason(v);
+  if (reason !== null) throw new FactoryNotConnectedError(reason);
+  return FactoryStatus.parse(v);
+}
+
 const globalStopSetting = GlobalKillSwitchResponse.transform(({ killSwitch, revision }) => ({
   killSwitch,
   killSwitchRevision: revision,
@@ -159,7 +182,7 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
     return result;
   };
   return {
-    status: (id) => get(`${p(id)}/factory`, (v) => FactoryStatus.parse(v)),
+    status: (id) => get(`${p(id)}/factory`, parseFactoryStatus),
     item: (id, itemId) =>
       get(`${p(id)}/factory/items/${enc(itemId)}`, (v) => FactoryItemResponse.parse(v)),
     scorecard: (id, days) =>
