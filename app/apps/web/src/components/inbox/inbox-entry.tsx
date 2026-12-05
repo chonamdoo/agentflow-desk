@@ -156,12 +156,12 @@ export const INBOX_KIND_SPEC: Record<InboxItemKind, InboxKindMeta> = {
     silhouette: "shield",
   },
   attach_stalled: {
-    tone: "failed",
-    icon: "blocked",
+    tone: "needs",
+    icon: "needs",
     label: "attach_stalled",
-    opensOn: "",
-    resolvesVia: "",
-    botState: "BLOCKED",
+    opensOn: "진전 없는 턴이 이어져 워커 연결이 멈춤",
+    resolvesVia: "다시 붙이기 실행 또는 작업 상태 변경",
+    botState: "NEEDS_YOU",
     silhouette: "shield",
   },
   conflict: {

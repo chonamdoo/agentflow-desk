@@ -90,6 +90,7 @@ export const enPages = {
   "inbox.group.spot_check": "Spot-checks",
   "inbox.group.run_failed": "Failed runs",
   "inbox.group.attach_failed": "Worker attachment failures",
+  "inbox.group.attach_stalled": "Stalled worker attachments",
   "inbox.group.conflict": "File conflicts",
   "inbox.group.cleanup_failed": "Worktrees not removed",
   "inbox.group.triage": "Triage decisions",

@@ -3,7 +3,7 @@ import { type InboxItem, type InboxItemKind, inboxWaitsOnYou } from "@codeden/co
 export type InboxFilter = "all" | "asks" | "reviews" | "problems";
 
 export interface InboxGroup {
-  id: Exclude<InboxItemKind, "attach_stalled">;
+  id: InboxItemKind;
   title: string;
   items: InboxItem[];
 }
@@ -17,6 +17,7 @@ const GROUPS: { id: InboxGroup["id"]; title: string; filter: Exclude<InboxFilter
   { id: "spot_check", title: "Spot-checks", filter: "reviews" },
   { id: "run_failed", title: "Failed runs", filter: "problems" },
   { id: "attach_failed", title: "Worker attachment failures", filter: "problems" },
+  { id: "attach_stalled", title: "Stalled worker attachments", filter: "problems" },
   { id: "conflict", title: "File conflicts", filter: "problems" },
   { id: "cleanup_failed", title: "Worktrees not removed", filter: "problems" },
   { id: "triage", title: "Triage decisions", filter: "asks" },

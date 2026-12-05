@@ -1,4 +1,4 @@
-import { type InboxItem, inboxAttempts } from "@codeden/contracts";
+import { AF_INBOX_READ_ONLY_CODE, type InboxItem, inboxAttempts } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { ArrowRightLeft, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
@@ -10,7 +10,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
-import { isComputedPrOutageItem } from "@/lib/inbox";
+import { isAfInboxItem, isComputedPrOutageItem } from "@/lib/inbox";
 import { useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { useUiStore } from "@/stores/ui";
 
@@ -55,19 +55,28 @@ export function RunFailedActions({
   const handOff = () =>
     session && useUiStore.getState().setHandoff({ sessionId: session.id, provider: null });
   const retry = useMutation({
-    mutationFn: () => client.retryInbox(item.id),
+    mutationFn: () => {
+      if (isAfInboxItem(item)) {
+        return Promise.reject(
+          new ApiRequestError(409, AF_INBOX_READ_ONLY_CODE, "af inbox items are read-only"),
+        );
+      }
+      return client.retryInbox(item.id);
+    },
     // Refused because the provider can't run (e.g. its usage limit, which the setup checks don't
     // know): the work can still continue elsewhere.
     onError: (e: Error) =>
-      toast.error("Retry failed", {
-        description: e.message,
-        ...(e instanceof ApiRequestError && e.code === "provider_unavailable" && session
-          ? { action: { label: "Continue on another provider", onClick: handOff } }
-          : {}),
-      }),
+      e instanceof ApiRequestError && e.code === AF_INBOX_READ_ONLY_CODE
+        ? toast.error("읽기 전용 작업 항목입니다", { description: e.message })
+        : toast.error("Retry failed", {
+            description: e.message,
+            ...(e instanceof ApiRequestError && e.code === "provider_unavailable" && session
+              ? { action: { label: "Continue on another provider", onClick: handOff } }
+              : {}),
+          }),
     onSuccess: () => toast.success("Retrying"),
   });
-  if (isComputedPrOutageItem(item)) return null;
+  if (isAfInboxItem(item) || isComputedPrOutageItem(item)) return null;
   const attempts = inboxAttempts(item);
   return (
     <>

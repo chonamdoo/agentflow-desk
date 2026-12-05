@@ -1,4 +1,9 @@
-import { githubPrId, type InboxItem, type Snapshot } from "@codeden/contracts";
+import {
+  AF_INBOX_READ_ONLY_CODE,
+  githubPrId,
+  type InboxItem,
+  type Snapshot,
+} from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { ExternalLink, Eye, GitMerge, GitPullRequest, Play, RotateCcw } from "lucide-react";
@@ -6,8 +11,8 @@ import { toast } from "sonner";
 import { SPOT_CHECKS_ANCHOR } from "@/components/factory/spot-checks";
 import { ChecksBadge, ReviewDecisionBadge } from "@/components/github/github-bits";
 import { Button } from "@/components/ui/button";
-import { useClient } from "@/lib/api";
-import { isComputedPrOutageItem } from "@/lib/inbox";
+import { ApiRequestError, useClient } from "@/lib/api";
+import { isAfInboxItem, isComputedPrOutageItem } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
 import { useLayoutStore } from "@/stores/layout";
@@ -67,7 +72,10 @@ export function InboxActions({ item }: { item: InboxItem }) {
   const navigate = useNavigate();
   const openTab = useLayoutStore((s) => s.openRightTab);
   const prId = prIdOf(item);
-  const fail = (e: Error) => toast.error("Couldn't update the item", { description: e.message });
+  const fail = (e: Error) =>
+    e instanceof ApiRequestError && e.code === AF_INBOX_READ_ONLY_CODE
+      ? toast.error("읽기 전용 작업 항목입니다", { description: e.message })
+      : toast.error("Couldn't update the item", { description: e.message });
   const settleItem = (status: "resolved" | "dismissed") => {
     queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
       s
@@ -80,7 +88,14 @@ export function InboxActions({ item }: { item: InboxItem }) {
     void queryClient.invalidateQueries({ queryKey: snapshotKey });
   };
   const dismiss = useMutation({
-    mutationFn: () => client.resolveInbox(item.id, { status: "dismissed" }),
+    mutationFn: () => {
+      if (isAfInboxItem(item)) {
+        return Promise.reject(
+          new ApiRequestError(409, AF_INBOX_READ_ONLY_CODE, "af inbox items are read-only"),
+        );
+      }
+      return client.resolveInbox(item.id, { status: "dismissed" });
+    },
     onError: fail,
     onSuccess: () => {
       settleItem("dismissed");
@@ -89,7 +104,14 @@ export function InboxActions({ item }: { item: InboxItem }) {
   });
   // Changed setup commands (#390): resolving allows them in new worktrees from then on.
   const allowSetup = useMutation({
-    mutationFn: () => client.resolveInbox(item.id, { status: "resolved" }),
+    mutationFn: () => {
+      if (isAfInboxItem(item)) {
+        return Promise.reject(
+          new ApiRequestError(409, AF_INBOX_READ_ONLY_CODE, "af inbox items are read-only"),
+        );
+      }
+      return client.resolveInbox(item.id, { status: "resolved" });
+    },
     onError: fail,
     onSuccess: () => {
       settleItem("resolved");
@@ -150,6 +172,8 @@ export function InboxActions({ item }: { item: InboxItem }) {
       Dismiss
     </Button>
   );
+
+  if (isAfInboxItem(item)) return null;
 
   switch (item.kind) {
     case "pr_review": {

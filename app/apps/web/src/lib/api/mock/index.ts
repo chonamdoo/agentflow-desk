@@ -1,6 +1,9 @@
 import {
   AF_CANCELLATION_STAGE_LABEL,
   AF_DIAGNOSIS_VERDICT_LABEL,
+  AF_INBOX_READ_ONLY_CODE,
+  AfAttachRetryRequest,
+  type AfAttachRetryResponse,
   type AfState,
   DEFAULT_UI_REFLECT_DEADLINE_MS,
   type MessageSender,
@@ -512,6 +515,9 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
     },
 
     async resolveInbox(itemId, resolution) {
+      if (itemId.startsWith("af:")) {
+        throw new ApiRequestError(409, AF_INBOX_READ_ONLY_CODE, "af inbox items are read-only");
+      }
       const item = world.snapshot.inbox.find((i) => i.id === itemId);
       if (!item) throw new Error("Inbox item not found");
       const now = new Date().toISOString();
@@ -526,6 +532,9 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       return next;
     },
     async retryInbox(itemId) {
+      if (itemId.startsWith("af:")) {
+        throw new ApiRequestError(409, AF_INBOX_READ_ONLY_CODE, "af inbox items are read-only");
+      }
       const item = world.snapshot.inbox.find((i) => i.id === itemId);
       if (!item) throw new Error("Inbox item not found");
       const session = world.snapshot.sessions.find((s) => s.id === item.sessionId);
@@ -549,6 +558,26 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       const settings = Settings.parse(deepMerge(world.snapshot.settings, patch));
       world.emitDomain({ type: "settings.updated", sessionId: null, payload: { settings } });
       return settings;
+    },
+    async retryAfAttach(input) {
+      const parsed = AfAttachRetryRequest.parse(input);
+      const failedId = `af:${parsed.project}:${parsed.card}:attach_failed`;
+      const stalledId = `af:${parsed.project}:${parsed.card}:attach_stalled`;
+      const cleared: AfAttachRetryResponse["cleared"] = [];
+      for (const entry of world.snapshot.inbox) {
+        if (entry.status !== "open") continue;
+        if (entry.id === failedId) cleared.push("backoff");
+        if (entry.id === stalledId) cleared.push("stalled");
+      }
+      if (cleared.length > 0) {
+        world.snapshot = {
+          ...world.snapshot,
+          inbox: world.snapshot.inbox.filter(
+            (entry) => entry.id !== failedId && entry.id !== stalledId,
+          ),
+        };
+      }
+      return { ok: true, cleared };
     },
     async afOp(op, body) {
       const result = { code: 0, stdout: "", stderr: "", timedOut: false };
