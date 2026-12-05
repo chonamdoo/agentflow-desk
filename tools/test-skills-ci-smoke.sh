@@ -98,7 +98,7 @@ metadata:
 Verify ALTER TABLE statements avoid full table locks.
 EOF
 
-echo "==> [smoke 1/4] Clean multi-version fixture runs tier1 on ALL releases and keeps tier2 disabled even with OPENAI_API_KEY"
+echo "==> [smoke 1/5] Clean multi-version fixture runs tier1 on ALL releases and keeps tier2 disabled even with OPENAI_API_KEY"
 : > "${STUB_LOG}"
 OUT_1="${TMP_DIR}/smoke1.out"
 PATH="${STUB_BIN}:${PATH}" \
@@ -133,7 +133,7 @@ if grep -qE "^(doctor|similarity-check)\|" "${STUB_LOG}"; then
   exit 1
 fi
 
-echo "==> [smoke 2/4] Opting in with --enable-tier2-embeddings stages ONLY highest SemVer (1.10.0, not 1.9.0) for similarity-check"
+echo "==> [smoke 2/5] Opting in with --enable-tier2-embeddings stages ONLY highest SemVer (1.10.0, not 1.9.0) for similarity-check"
 : > "${STUB_LOG}"
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
@@ -163,7 +163,7 @@ mkdir -p "${DUP_ROOT}/alpha-copy/1.0.0"
 sed 's/^name: alpha-check$/name: alpha-copy/' "${CLEAN_ROOT}/alpha-check/1.10.0/SKILL.md" \
   > "${DUP_ROOT}/alpha-copy/1.0.0/SKILL.md"
 
-echo "==> [smoke 3/4] Duplicate/overlapping skill fixture must fail with exit 1"
+echo "==> [smoke 3/5] Duplicate/overlapping skill fixture must fail with exit 1"
 set +e
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
@@ -193,7 +193,7 @@ cat > "${BAD_MCP}" <<'EOF'
 }
 EOF
 
-echo "==> [smoke 4/4] Colliding MCP server tool fixture must fail with exit 1"
+echo "==> [smoke 4/5] Colliding MCP server tool fixture must fail with exit 1"
 set +e
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
@@ -205,5 +205,52 @@ if [[ "${MCP_EC}" -ne 1 ]]; then
   echo "ERROR: expected exit code 1 for colliding MCP catalog fixture, got ${MCP_EC}" >&2
   exit 1
 fi
+
+REVOKED_LOCK="${TMP_DIR}/revoked-skills.lock.json"
+cat > "${REVOKED_LOCK}" <<'EOF'
+{
+  "skills": [
+    {
+      "id": "alpha-check",
+      "releases": [
+        { "version": "1.9.0", "revoked": true },
+        { "version": "1.10.0", "revoked": false }
+      ]
+    },
+    {
+      "id": "beta-check",
+      "releases": [{ "version": "1.0.0", "revoked": false }]
+    }
+  ]
+}
+EOF
+
+echo "==> [smoke 5/5] Lock-revoked alpha-check@1.9.0 skips tier1 but stays in the overlap release set"
+: > "${STUB_LOG}"
+OUT_5="${TMP_DIR}/smoke5.out"
+PATH="${STUB_BIN}:${PATH}" \
+  AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
+  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}" --skills-lock "${REVOKED_LOCK}" --require-skillevaluator --skip-cargo-tests \
+  | tee "${OUT_5}"
+
+grep -q "releases=3," "${OUT_5}" || {
+  echo "ERROR: expected the overlap check to count all 3 releases including the revoked one" >&2
+  exit 1
+}
+grep -q "tier1: skip alpha-check@1.9.0 (revoked in skills lock)" "${OUT_5}" || {
+  echo "ERROR: expected tier1 skip notice for revoked alpha-check@1.9.0" >&2
+  exit 1
+}
+if grep -q "^tier1|alpha-check@1.9.0|" "${STUB_LOG}"; then
+  echo "ERROR: tier1 must NOT run on lock-revoked alpha-check@1.9.0; stub log:" >&2
+  cat "${STUB_LOG}" >&2
+  exit 1
+fi
+grep -q "^tier1|alpha-check@1.10.0|" "${STUB_LOG}" && grep -q "^tier1|beta-check@1.0.0|" "${STUB_LOG}" || {
+  echo "ERROR: expected tier1 to keep running on non-revoked releases; stub log:" >&2
+  cat "${STUB_LOG}" >&2
+  exit 1
+}
 
 echo "PASS: check-skills-ci.sh smoke tests succeeded."

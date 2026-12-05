@@ -58,7 +58,7 @@ const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-f
 const DEEP_RESEARCH_SKILL_ID: &str = "deep-research";
 const DEEP_RESEARCH_SKILL_VERSION: &str = "1.0.0";
 const MULTI_PLATFORM_UI_DESIGN_SKILL_ID: &str = "multi-platform-ui-design";
-const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.0";
+const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.1";
 
 pub fn is_market_research_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     let template_match = origin_template_id

@@ -1785,6 +1785,41 @@
             "origin": "agentflow-desk",
             "upstream": null
           },
+          "revoked": true
+        },
+        {
+          "version": "1.0.1",
+          "source": {
+            "path": "skills/desk/multi-platform-ui-design/1.0.1",
+            "baseCommit": "628d572cea24bc6b97b7f53495bec0baba4c682f"
+          },
+          "files": [
+            {
+              "relPath": "SKILL.md",
+              "sha256": "d3a390c0cb036d09a5835e77c31f1afc9716be4245de015f3a963c6ddedb6aec",
+              "bytes": 10565
+            },
+            {
+              "relPath": "references/platform-token-mapping.md",
+              "sha256": "ec4d908d1e912664a91c71c41f80e485f6abd11bf14871136f48c4caa9b46b79",
+              "bytes": 15062
+            }
+          ],
+          "tree": {
+            "algo": "desk-tree-v1",
+            "sha256": "e5d7b6b7472ab203088d95d4ee3b9128f4d1029586decd0d52cbeba707777b6d"
+          },
+          "body": {
+            "algo": "desk-body-v1",
+            "sha256": "366cf7b5539f32d61138db8f0dbb17b4f323ac1acba88e00ba52bfc6c2ef18bb",
+            "bytes": 10230
+          },
+          "toolPolicy": [],
+          "license": "MIT",
+          "provenance": {
+            "origin": "agentflow-desk",
+            "upstream": null
+          },
           "revoked": false
         }
       ]

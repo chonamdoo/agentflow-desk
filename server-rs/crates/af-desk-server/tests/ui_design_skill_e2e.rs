@@ -55,9 +55,9 @@ fn ui_design_bot_auto_equips_and_backfills_multi_platform_ui_design_release() {
     fs::create_dir_all(&data_dir).expect("create data dir");
     let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
 
-    let expected_release = find_reviewed_release("multi-platform-ui-design", "1.0.0")
+    let expected_release = find_reviewed_release("multi-platform-ui-design", "1.0.1")
         .expect("load reviewed releases")
-        .expect("multi-platform-ui-design@1.0.0 must exist");
+        .expect("multi-platform-ui-design@1.0.1 must exist");
 
     let bot = db
         .create_bot(&json!({
@@ -86,7 +86,7 @@ fn ui_design_bot_auto_equips_and_backfills_multi_platform_ui_design_release() {
         .iter()
         .find(|s| s.get("skillId").and_then(Value::as_str) == Some("multi-platform-ui-design"))
         .expect("multi-platform-ui-design installed");
-    assert_eq!(installed["version"], "1.0.0");
+    assert_eq!(installed["version"], "1.0.1");
     assert_eq!(installed["treeSha256"], expected_release.release.tree.sha256);
 
     let room_bot = db

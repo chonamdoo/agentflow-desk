@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 SKILLS_ROOT="${REPO_ROOT}/skills/desk"
+SKILLS_LOCK="${REPO_ROOT}/skills/skills.lock.json"
 THRESHOLD="0.55"
 ALLOWLIST_PATH=""
 REQUIRE_SKILLEVALUATOR=0
@@ -19,6 +20,7 @@ Usage: tools/check-skills-ci.sh [OPTIONS]
 
 Options:
   --skills-root <dir>          Skills directory to inspect (default: skills/desk)
+  --skills-lock <file>         Skills lock whose revoked releases skip tier1 (default: skills/skills.lock.json)
   --threshold <float>          Description similarity threshold in (0, 1] (default: 0.55)
   --allowlist <file>           Optional overlap allowlist JSON (default: skills/overlap-allowlist.json if present)
   --mcp-catalog <file>         Additional MCP tool catalog JSON to check (repeatable)
@@ -35,6 +37,11 @@ while [[ $# -gt 0 ]]; do
     --skills-root)
       [[ $# -ge 2 ]] || { echo "Missing value for --skills-root" >&2; exit 2; }
       SKILLS_ROOT="$2"
+      shift 2
+      ;;
+    --skills-lock)
+      [[ $# -ge 2 ]] || { echo "Missing value for --skills-lock" >&2; exit 2; }
+      SKILLS_LOCK="$2"
       shift 2
       ;;
     --threshold)
@@ -198,7 +205,9 @@ if [[ ! -s "${ALL_RELEASES_TSV}" ]]; then
   exit 1
 fi
 
-echo "==> [3/4] Running skillevaluator tier1 (--no-llm) on every release from Rust catalog SSOT"
+echo "==> [3/4] Running skillevaluator tier1 (--no-llm) on every non-revoked release from Rust catalog SSOT"
+TIER1_RELEASES_TSV="${TMP_DIR}/tier1-releases.tsv"
+"${SKILLS_CI_HELPER_BIN}" tier1-releases "${ALL_RELEASES_TSV}" "${SKILLS_LOCK}" "${TIER1_RELEASES_TSV}"
 RELEASE_INDEX=0
 while IFS=$'\t' read -r skill_id skill_ver release_dir; do
   [[ -n "${skill_id}" ]] || continue
@@ -210,7 +219,7 @@ while IFS=$'\t' read -r skill_id skill_ver release_dir; do
 
   echo "    tier1: ${skill_id}@${skill_ver}"
   "${SKILLEVALUATOR_BIN}" tier1 "${staged_release_dir}" --no-llm -r cli -o "${report_dir}"
-done < "${ALL_RELEASES_TSV}"
+done < "${TIER1_RELEASES_TSV}"
 
 echo "==> [4/4] Checking skillevaluator tier2 embedding deduplication"
 if [[ "${ENABLE_TIER2_EMBEDDINGS}" -eq 0 ]]; then

@@ -36,6 +36,7 @@ issue: chonamdoo/agentflow-desk#178
 - 보존 목록은 서명 채널 봉투(64 KiB)를 키우므로 운영자가 `desk-skills channel prune --keep-latest K`로 명시적으로 줄인다. 스킬마다 활성화 순서상 최신 K개·활성 릴리스·철회 릴리스는 남기고, 정리된 릴리스의 URI는 더 이상 제공하지 않는다(-32602). 클라이언트나 봇이 그 URI를 고정해 두었다면 끊기므로, 봇 고정본(§2.4)과 Desk 캐시 정리 기준(§2.6)에 걸린 릴리스는 정리하지 않는다.
 - 검증 실패 릴리스는 목록에서 조용히 빠지지 않는다: `skills/list`는 오류를 반환하거나 해당 항목의 실패를 `_meta`로 명시하고, 서버는 stderr에 기록한다.
 - **게시 관문은 교집합이다**: SEP-2640(512 파일·16 MiB) ∩ Claude Code(텍스트 100 KB/파일·400 KB/스킬) ∩ 코어(safe_tree 허용 목록, 경로 문자 `[A-Za-z0-9._/-]`, 주입 32 KiB, 동반 파일 256 KiB/개·텍스트 64개·1 MiB, 서명 봉투 64 KiB, 루트 `manifest.yaml` 허용·스키마 검증). 관문을 통과하지 못하면 릴리스를 만들지 않는다.
+- **잠금 파일의 `revoked`.** `skills/skills.lock.json`의 릴리스 항목에 `revoked: true`를 붙이면 그 릴리스는 자동 스킬 선택(가장 높은 릴리스 고르기), 번들 고정, MCP 게시 목록에서 빠지고 `tools/check-skills-ci.sh`의 skillevaluator tier1 대상에서도 빠진다. 디렉터리와 `files`·`tree`·`body` 다이제스트는 그대로 두며, 겹침 검사·Feature Map 검사·다이제스트 검증·`af-skills verify --base-lock` 불변성 검사는 철회된 릴리스에도 계속 적용된다. 철회는 같은 스킬의 새 릴리스가 잠금에 함께 들어가고, 옛 릴리스가 바이트를 다시 쓰지 않고는 통과할 수 없는 관문에 걸릴 때만 하며, 저장소 소유자가 승인한 PR로만 표시한다. 한 번 붙인 표시는 되돌리지 않는다. 첫 사례는 `multi-platform-ui-design@1.0.0`이다. skillspector가 `references/platform-token-mapping.md` 161행 표 셀의 CSS `env(safe-area-inset-*)`를 셸 명령어로 읽어 `static_parse_limit`(`command_word_boundary`)로 분석을 끝내지 못한 오탐 때문에 tier1이 실패했고, 그 셀만 고친 `1.0.1`로 대체했다. 나중에 스캐너가 고쳐져도 이 철회는 풀지 않는다.
 
 ### 2.2 서버 응답
 
