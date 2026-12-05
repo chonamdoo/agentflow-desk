@@ -178,11 +178,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 }
             };
             let folder_path = PathBuf::from(&folder);
-            let provider = session.provider.clone();
-            let cmds =
-                tokio::task::spawn_blocking(move || read_slash_commands(&folder_path, &provider))
-                    .await
-                    .unwrap_or_default();
+            let cmds = tokio::task::spawn_blocking(move || read_slash_commands(&folder_path))
+                .await
+                .unwrap_or_default();
             Some(json_response_opts(
                 StatusCode::OK,
                 &cmds,

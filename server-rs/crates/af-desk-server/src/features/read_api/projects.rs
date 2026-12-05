@@ -28,7 +28,7 @@ pub struct SlashCommandEntry {
     pub description: String,
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
+    pub provider: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub argument_hint: Option<String>,
 }
@@ -158,21 +158,15 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             ))
         }
         Some("commands") => {
-            let q = parse_query_map(ctx.raw_query);
-            let provider = q
-                .get("provider")
-                .cloned()
-                .unwrap_or_else(|| SupportedProvider::ALL[0].id().to_string());
             let res = run_db(ctx.db, move |db| db.get_project(&id)).await;
             let project = match res {
                 Ok(p) => p,
                 Err(err) => return Some(db_error_response(err, ctx)),
             };
             let project_path = PathBuf::from(&project.path);
-            let cmds =
-                tokio::task::spawn_blocking(move || read_slash_commands(&project_path, &provider))
-                    .await
-                    .unwrap_or_default();
+            let cmds = tokio::task::spawn_blocking(move || read_slash_commands(&project_path))
+                .await
+                .unwrap_or_default();
             Some(json_response_opts(
                 StatusCode::OK,
                 &cmds,
@@ -297,19 +291,26 @@ fn read_project_checks(project_path: &Path) -> Vec<Value> {
     Vec::new()
 }
 
-pub(super) fn read_slash_commands(root: &Path, provider: &str) -> Vec<SlashCommandEntry> {
-    let claude_dir = root.join(".claude");
-    if is_missing_or_symlink_dir(&claude_dir) {
-        return Vec::new();
-    }
-    let commands_dir = claude_dir.join("commands");
-    if is_missing_or_symlink_dir(&commands_dir) {
-        return Vec::new();
-    }
-
-    let provider_id = normalize_provider_id(provider);
+pub(super) fn read_slash_commands(root: &Path) -> Vec<SlashCommandEntry> {
     let mut out = Vec::new();
-    let mut stack = vec![(commands_dir, String::new(), 0usize)];
+    let claude_dir = root.join(".claude");
+    if !is_missing_or_symlink_dir(&claude_dir) {
+        let commands_dir = claude_dir.join("commands");
+        if !is_missing_or_symlink_dir(&commands_dir) {
+            scan_provider_commands_dir(&commands_dir, SupportedProvider::Claude.id(), &mut out);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out.dedup_by(|a, b| a.name == b.name);
+    out
+}
+
+fn scan_provider_commands_dir(
+    commands_dir: &Path,
+    provider: &'static str,
+    out: &mut Vec<SlashCommandEntry>,
+) {
+    let mut stack = vec![(commands_dir.to_path_buf(), String::new(), 0usize)];
 
     while let Some((dir, prefix, depth)) = stack.pop() {
         let Ok(read_dir) = fs::read_dir(&dir) else {
@@ -366,7 +367,7 @@ pub(super) fn read_slash_commands(root: &Path, provider: &str) -> Vec<SlashComma
                 name,
                 description,
                 kind: "command",
-                provider: provider_id.clone(),
+                provider: Some(provider),
                 argument_hint,
             });
         }
@@ -377,30 +378,12 @@ pub(super) fn read_slash_commands(root: &Path, provider: &str) -> Vec<SlashComma
             stack.push(subdir);
         }
     }
-
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out.dedup_by(|a, b| a.name == b.name);
-    out
 }
 
 fn is_missing_or_symlink_dir(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink() || !m.is_dir())
         .unwrap_or(true)
-}
-
-fn normalize_provider_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let mut chars = trimmed.chars();
-    let first = chars.next()?;
-    if !first.is_ascii_lowercase() || trimmed.len() > 40 {
-        return None;
-    }
-    if chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
-        Some(trimmed)
-    } else {
-        None
-    }
 }
 
 fn read_command_metadata(path: &Path) -> (String, Option<String>) {
@@ -452,8 +435,25 @@ fn split_front_matter(text: &str) -> (Option<&str>, &str) {
     (None, text)
 }
 
+fn is_yaml_block_scalar_header(value: &str) -> bool {
+    matches!(value, "|" | ">" | "|-" | ">-" | "|+" | ">+")
+}
+
+fn strip_matching_outer_quotes(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|inner| inner.strip_suffix('\''))
+        })
+        .unwrap_or(value)
+}
+
 fn extract_front_matter_field(front_matter: &str, key: &str) -> Option<String> {
-    for line in front_matter.lines() {
+    let mut lines = front_matter.lines().peekable();
+    while let Some(line) = lines.next() {
         let Some(after_key) = line.strip_prefix(key) else {
             continue;
         };
@@ -461,16 +461,27 @@ fn extract_front_matter_field(front_matter: &str, key: &str) -> Option<String> {
             continue;
         };
         let value = after_colon.trim();
-        let unquoted = value
-            .strip_prefix('"')
-            .or_else(|| value.strip_prefix('\''))
-            .unwrap_or(value);
-        let unquoted = unquoted
-            .strip_suffix('"')
-            .or_else(|| unquoted.strip_suffix('\''))
-            .unwrap_or(unquoted)
-            .trim();
-        if !unquoted.is_empty() && unquoted != ">" && unquoted != "|" {
+        if value.is_empty() || is_yaml_block_scalar_header(value) {
+            let mut block_lines = Vec::new();
+            while let Some(next_line) = lines.peek() {
+                if next_line.starts_with(' ') || next_line.starts_with('\t') {
+                    block_lines.push(next_line.trim());
+                    lines.next();
+                } else if next_line.trim().is_empty() {
+                    block_lines.push("");
+                    lines.next();
+                } else {
+                    break;
+                }
+            }
+            let joined = block_lines.join("\n");
+            if !joined.trim().is_empty() {
+                return Some(joined);
+            }
+            continue;
+        }
+        let unquoted = strip_matching_outer_quotes(value).trim();
+        if !unquoted.is_empty() {
             return Some(unquoted.to_string());
         }
     }
