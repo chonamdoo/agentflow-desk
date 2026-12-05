@@ -236,31 +236,17 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
     assert!(pty_out.to_text().expect("txt").contains("echo hi"));
     let _ = pty_ws.close(None).await;
 
-    let mut host_ws = connect_ws(
+    let host_rejected = connect_ws(
         &format!("ws://127.0.0.1:{port}/ws/browser-host"),
         Some(token),
     )
     .await
-    .expect("browser host ws");
-    let mut ctrl_ws = connect_ws(&format!("ws://127.0.0.1:{port}/ws/browser"), Some(token))
+    .err();
+    assert_eq!(host_rejected, Some(StatusCode::NOT_IMPLEMENTED));
+    let ctrl_rejected = connect_ws(&format!("ws://127.0.0.1:{port}/ws/browser"), Some(token))
         .await
-        .expect("browser ctrl ws");
-    let _ = host_ws.next().await;
-    let _ = ctrl_ws.next().await;
-    ctrl_ws
-        .send(Message::Text(
-            json!({ "cmd": "screenshot" }).to_string().into(),
-        ))
-        .await
-        .expect("send ctrl");
-    let relayed = tokio::time::timeout(Duration::from_secs(2), host_ws.next())
-        .await
-        .expect("relay timeout")
-        .expect("relayed")
-        .expect("msg");
-    assert!(relayed.to_text().expect("txt").contains("screenshot"));
-    let _ = host_ws.close(None).await;
-    let _ = ctrl_ws.close(None).await;
+        .err();
+    assert_eq!(ctrl_rejected, Some(StatusCode::NOT_IMPLEMENTED));
 
     let (st, bot_resp, _) = http_req(
         port,

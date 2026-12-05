@@ -268,21 +268,6 @@ pub async fn handle(
         && !op.is_empty()
         && !op.contains('/')
     {
-        if op == "gc" {
-            return Some(json_response_opts(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &json!({
-                    "error": {
-                        "code": "capability_unavailable",
-                        "message": "af gc --run is not available in the installed af core",
-                        "capability": "af.gc_run",
-                        "reason": "missing_dependency",
-                    }
-                }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ));
-        }
         let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
             Ok(v) => v,
             Err(r) => return Some(*r),

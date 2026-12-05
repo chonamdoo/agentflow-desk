@@ -283,9 +283,9 @@ pub async fn try_handle_oncall_repro(
     };
     let clean = rest.trim_end_matches('/');
     if ctx.class_b_off {
-        return Some(json_error_opts(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "capability_unavailable",
+        return Some(crate::capability::unavailable_response_with_message(
+            crate::capability::Capability::OncallRepro,
+            crate::capability::Reason::Disabled,
             "On-call auto-repro is disabled because AFDESK_B_OFF=1.",
             ctx.csp_host,
             ctx.skip_csp,
