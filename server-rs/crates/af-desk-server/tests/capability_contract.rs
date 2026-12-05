@@ -60,7 +60,17 @@ const EXPECTED_IDS: &[&str] = &[
     "mcp_marketplace.preview",
     "setup.claude_sdk",
     "providers.history",
+    "bots.workspace_scan",
+    "bots.media_slots",
+    "mcp_marketplace.install_test",
+    "qa.headless_browser",
+    "qa.mobile_tooling",
+    "qa.ios_simulator_input",
+    "oncall.repro",
+    "af.gc_run",
 ];
+
+const RUNTIME_PROBED_IDS: &[&str] = &["qa.headless_browser", "qa.mobile_tooling", "oncall.repro"];
 
 const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
     (
@@ -287,6 +297,37 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "bots.library_index",
         "not_built",
     ),
+    (
+        "POST",
+        "/api/bots/workspace/scan",
+        "bots.workspace_scan",
+        "not_built",
+    ),
+    (
+        "POST",
+        "/api/bots/media-slots",
+        "bots.media_slots",
+        "not_built",
+    ),
+    (
+        "GET",
+        "/api/bots/media-slots",
+        "bots.media_slots",
+        "not_built",
+    ),
+    (
+        "POST",
+        "/api/mcp-marketplace/installs/inst-1/test",
+        "mcp_marketplace.install_test",
+        "not_built",
+    ),
+    (
+        "POST",
+        "/api/remote-image",
+        "images.remote_fetch",
+        "not_built",
+    ),
+    ("POST", "/api/af/gc", "af.gc_run", "missing_dependency"),
 ];
 
 struct Harness {
@@ -297,6 +338,10 @@ struct Harness {
 
 impl Harness {
     async fn start(label: &str) -> Self {
+        Self::start_with_upstream(label, None).await
+    }
+
+    async fn start_with_upstream(label: &str, legacy_upstream: Option<String>) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -315,7 +360,7 @@ impl Harness {
             host: "127.0.0.1".to_string(),
             token: TOKEN.to_string(),
             allowed_origins: Vec::new(),
-            legacy_upstream: None,
+            legacy_upstream,
             shadow_log: None,
             lock_home,
             data_dir: Some(data_dir.clone()),
@@ -331,6 +376,7 @@ impl Harness {
             resume_cmd: None,
         };
         let server = spawn_server(config, None).await.expect("spawn server");
+        server.computer_use().set_dry_run_os_commands(true);
         Self {
             server,
             data_dir,
@@ -406,21 +452,43 @@ async fn request(port: u16, token: Option<&str>, method: &str, path: &str) -> (S
     (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
 }
 
-async fn websocket_upgrade_status(port: u16, path: &str) -> u16 {
+async fn websocket_upgrade(port: u16, path: &str, token: Option<&str>) -> (u16, Value) {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
+    let auth = token
+        .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
+        .unwrap_or_default();
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).await.expect("write");
-    let mut buf = vec![0u8; 512];
-    let n = stream.read(&mut buf).await.expect("read");
-    let head = String::from_utf8_lossy(&buf[..n]).to_string();
-    head.split_whitespace()
+    let mut raw = Vec::new();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .expect("websocket response before timeout")
+            .expect("read");
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..read]);
+        if raw.starts_with(b"HTTP/1.1 101") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status = text
+        .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse().ok())
-        .unwrap_or_else(|| panic!("no status line in {head:?}"))
+        .unwrap_or_else(|| panic!("no status line in {text:?}"));
+    let body = text
+        .split_once("\r\n\r\n")
+        .and_then(|(_, body)| serde_json::from_str(body).ok())
+        .unwrap_or(Value::Null);
+    (status, body)
 }
 
 fn expected_status(reason: &str) -> StatusCode {
@@ -460,7 +528,7 @@ fn concrete_path(pattern: &str) -> String {
         .split('/')
         .map(|seg| match seg {
             "*" | "**" => "cap-probe",
-            other => other,
+            other => other.trim_end_matches('*'),
         })
         .collect::<Vec<_>>()
         .join("/")
@@ -468,9 +536,25 @@ fn concrete_path(pattern: &str) -> String {
 
 fn methods_for(verb: Verb) -> &'static [&'static str] {
     match verb {
-        Verb::Get => &["GET"],
+        Verb::Get => &["GET", "HEAD"],
         Verb::Post => &["POST"],
-        Verb::Any => &["GET", "POST"],
+        Verb::Any => &["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+    }
+}
+
+fn assert_rejected_for(
+    method: &str,
+    status: StatusCode,
+    body: &Value,
+    capability: &str,
+    reason: &str,
+    what: &str,
+) {
+    if method == "HEAD" {
+        assert_eq!(status, expected_status(reason), "{what}");
+        assert_eq!(body, &Value::Null, "{what}");
+    } else {
+        assert_rejected(status, body, capability, reason, what);
     }
 }
 
@@ -549,42 +633,106 @@ async fn t2_unavailable_routes_reject_without_doing_the_work() {
         );
     }
 
-    let (status, body) = request(
-        h.port(),
-        Some(TOKEN),
-        "POST",
+    for path in [
         "/api/bots/b-1/computer/action",
-    )
-    .await;
-    assert_rejected(
-        status,
-        &body,
-        "bots.computer_control",
-        expected_computer_reason(),
-        "computer action without helper",
-    );
+        "/api/computer/permissions/open",
+        "/api/computer/permissions/reset",
+    ] {
+        let (status, body) = request(h.port(), Some(TOKEN), "POST", path).await;
+        assert_rejected(
+            status,
+            &body,
+            "bots.computer_control",
+            expected_computer_reason(),
+            &format!("POST {path} without helper"),
+        );
+    }
+
+    for (method, path) in [
+        ("HEAD", "/api/bots/library"),
+        ("HEAD", "/api/prs/pr-1"),
+        ("PUT", "/api/channels/tickets"),
+        ("DELETE", "/api/bots/packs/p-1"),
+        ("PATCH", "/api/webhooks/w-1"),
+        ("OPTIONS", "/api/stt"),
+    ] {
+        let row = rows()
+            .find(|row| {
+                row.routes.iter().any(|r| {
+                    let concrete = concrete_path(r.pattern);
+                    concrete.split('/').count() == path.split('/').count()
+                        && concrete
+                            .split('/')
+                            .zip(path.split('/'))
+                            .all(|(a, b)| a == b || a == "cap-probe")
+                })
+            })
+            .unwrap_or_else(|| panic!("no row for {path}"));
+        let id = row.capability.id();
+        let reason = items[id]["reason"].as_str().expect("reason");
+        let (status, body) = request(h.port(), Some(TOKEN), method, path).await;
+        assert_rejected_for(
+            method,
+            status,
+            &body,
+            id,
+            reason,
+            &format!("{method} {path}"),
+        );
+    }
 
     let mut checked = 0usize;
     for row in rows() {
         let id = row.capability.id();
         let item = &items[id];
+        if RUNTIME_PROBED_IDS.contains(&id) && item["state"] == "available" {
+            continue;
+        }
         assert_eq!(
             item["state"], "unavailable",
             "{id} is expected to start unavailable"
         );
         let reason = item["reason"].as_str().expect("reason");
-        for route in row.routes {
+        for route in row.routes.iter().filter(|r| !r.pattern.starts_with("/ws/")) {
             let path = concrete_path(route.pattern);
             for method in methods_for(route.verb) {
                 let (status, body) = request(h.port(), Some(TOKEN), method, &path).await;
-                assert_rejected(status, &body, id, reason, &format!("{method} {path}"));
+                assert_rejected_for(
+                    method,
+                    status,
+                    &body,
+                    id,
+                    reason,
+                    &format!("{method} {path}"),
+                );
                 checked += 1;
             }
         }
     }
     assert!(checked >= FAKE_SUCCESS_PROBES.len(), "{checked}");
 
-    assert_eq!(websocket_upgrade_status(h.port(), "/ws/browser").await, 501);
+    let browser_reason = items["workbench.browser"]["reason"]
+        .as_str()
+        .expect("reason");
+    for path in ["/ws/browser", "/ws/browser-host"] {
+        let (status, body) = websocket_upgrade(h.port(), path, Some(TOKEN)).await;
+        assert_eq!(
+            u16::from(expected_status(browser_reason)),
+            status,
+            "{path}: {body}"
+        );
+        assert_rejected(
+            expected_status(browser_reason),
+            &body,
+            "workbench.browser",
+            browser_reason,
+            &format!("WS {path}"),
+        );
+        let (status, body) = websocket_upgrade(h.port(), path, None).await;
+        assert_eq!(status, 401, "unauthenticated WS {path}: {body}");
+        assert!(body["error"].get("capability").is_none(), "{body}");
+        assert_ne!(body["error"]["code"], "capability_unavailable", "{body}");
+    }
 
     assert_eq!(db_row_total(&h.data_dir), rows_before);
     assert_eq!(af_call_lines(&h.data_dir), af_before);
@@ -669,5 +817,42 @@ async fn t5_other_error_envelopes_keep_their_shape() {
     let (status, body) = request(h.port(), Some(TOKEN), "GET", "/api/updates").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.get("error").is_none(), "{body}");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn t6_gate_holds_when_a_legacy_upstream_is_configured() {
+    let h = Harness::start_with_upstream("t6", Some("http://127.0.0.1:9".to_string())).await;
+    let rows_before = db_row_total(&h.data_dir);
+    for (method, path, capability, reason) in [
+        (
+            "POST",
+            "/api/prs/pr-1/merge",
+            "github.pr_merge",
+            "not_built",
+        ),
+        (
+            "POST",
+            "/api/bots/tickets/issue",
+            "bots.action_tickets",
+            "not_built",
+        ),
+        (
+            "POST",
+            "/api/webhooks/slack",
+            "channels.delivery",
+            "not_built",
+        ),
+    ] {
+        let (status, body) = request(h.port(), Some(TOKEN), method, path).await;
+        assert_rejected(
+            status,
+            &body,
+            capability,
+            reason,
+            &format!("upstream {method} {path}"),
+        );
+    }
+    assert_eq!(db_row_total(&h.data_dir), rows_before);
     h.shutdown().await;
 }

@@ -1353,11 +1353,11 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ---
 
-## 28. Desk 서버 기능 표지 (`capabilities`, ADR-0026)
+## 28. Desk 서버 기능 표지 (`capabilities`, ADR-0027)
 
 이 표지는 Desk 서버가 클라이언트(웹, GPUI, iOS, Android)에게 "이 판의 서버가 할 수 있는가"를 알리는 장치다. §14의 kit 기능 표지(`afdesk/N`, `af`와 저장소 kit 사이)와 **층이 다르다.** 두 표지는 서로의 값을 읽거나 섞지 않는다.
 
-- **거절.** 서버는 인증과 boot-hold 판정 뒤, 라우트 분기 앞에서 표의 "없음" 경로를 일하지 않고 거절한다. 본문은 `{"error":{"code":"capability_unavailable","message":…,"capability":"<id>","reason":"<사유>"}}`다. `capability`와 `reason`은 이 거절에만 붙고, 다른 오류 봉투(`{"error":{"code","message"}}`)는 바뀌지 않는다.
+- **거절.** 서버는 인증과 boot-hold 판정 뒤, 라우트 분기 앞에서 표의 "없음" 경로를 일하지 않고 거절한다. 본문은 `{"error":{"code":"capability_unavailable","message":…,"capability":"<id>","reason":"<사유>"}}`다. WebSocket 업그레이드 거절도 같은 본문을 싣는다. `capability`와 `reason`은 이 거절에만 붙고, 다른 오류 봉투(`{"error":{"code","message"}}`)는 바뀌지 않는다. 핸들러가 실행 중 조건으로 `capability_unavailable`을 낼 때도 두 필드를 싣는다.
 - **사유(닫힌 집합).** `not_built`, `unsupported_platform`은 501, `missing_dependency`, `disabled`는 503이다. 클라이언트는 상태 코드가 아니라 `code`로 가른다.
 - **알림.** `GET /api/snapshot`의 `"capabilities":{"schema":1,"items":{"<id>":{"state":"available"}|{"state":"unavailable","reason":…}}}`. 거절과 알림은 같은 상태 값을 읽는다. `features`는 사용자 설정값이므로 그대로 둔다.
 - **클라이언트 규칙.** `items`에 id가 없거나 `schema`를 모르면 "없음"으로 본다.
@@ -1366,7 +1366,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ## 변경 기록
 
-### 2026-12-05, 설계 결정 (Desk 서버 기능 표지, U1, ADR-0026)
+### 2026-12-05, 설계 결정 (Desk 서버 기능 표지, U1, ADR-0027)
 
 | # | 무엇을 | 왜 | 닿는 패키지 |
 |---|---|---|---|

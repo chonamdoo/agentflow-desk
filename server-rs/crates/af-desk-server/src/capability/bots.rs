@@ -8,7 +8,11 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::BotsComputerControl,
-        routes: &[route(Verb::Post, "/api/bots/*/computer/action")],
+        routes: &[
+            route(Verb::Post, "/api/bots/*/computer/action"),
+            route(Verb::Post, "/api/computer/permissions/open"),
+            route(Verb::Post, "/api/computer/permissions/reset"),
+        ],
         state: computer_control,
     },
     Row {
@@ -58,6 +62,16 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/bots/*/onboarding/first-chat/accept"),
             route(Verb::Post, "/api/bots/*/mcp-connectors"),
         ],
+        state: not_built,
+    },
+    Row {
+        capability: Capability::BotsWorkspaceScan,
+        routes: &[route(Verb::Post, "/api/bots/workspace/scan")],
+        state: not_built,
+    },
+    Row {
+        capability: Capability::BotsMediaSlots,
+        routes: &[route(Verb::Any, "/api/bots/media-slots")],
         state: not_built,
     },
 ];

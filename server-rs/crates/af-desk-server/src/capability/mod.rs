@@ -13,6 +13,7 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 
 use crate::computer_use::ComputerUseManager;
+use crate::qa_browser::QaBrowserManager;
 use crate::routes_wave0::{ErrorBody, ErrorEnvelope, json_response_opts};
 
 pub const CAPABILITIES_SCHEMA: u32 = 1;
@@ -59,6 +60,14 @@ pub enum Capability {
     McpMarketplacePreview,
     SetupClaudeSdk,
     ProvidersHistory,
+    BotsWorkspaceScan,
+    BotsMediaSlots,
+    McpMarketplaceInstallTest,
+    QaHeadlessBrowser,
+    QaMobileTooling,
+    QaIosSimulatorInput,
+    OncallRepro,
+    AfGcRun,
 }
 
 impl Capability {
@@ -102,6 +111,14 @@ impl Capability {
         Capability::McpMarketplacePreview,
         Capability::SetupClaudeSdk,
         Capability::ProvidersHistory,
+        Capability::BotsWorkspaceScan,
+        Capability::BotsMediaSlots,
+        Capability::McpMarketplaceInstallTest,
+        Capability::QaHeadlessBrowser,
+        Capability::QaMobileTooling,
+        Capability::QaIosSimulatorInput,
+        Capability::OncallRepro,
+        Capability::AfGcRun,
     ];
 
     pub fn id(self) -> &'static str {
@@ -145,6 +162,14 @@ impl Capability {
             Capability::McpMarketplacePreview => "mcp_marketplace.preview",
             Capability::SetupClaudeSdk => "setup.claude_sdk",
             Capability::ProvidersHistory => "providers.history",
+            Capability::BotsWorkspaceScan => "bots.workspace_scan",
+            Capability::BotsMediaSlots => "bots.media_slots",
+            Capability::McpMarketplaceInstallTest => "mcp_marketplace.install_test",
+            Capability::QaHeadlessBrowser => "qa.headless_browser",
+            Capability::QaMobileTooling => "qa.mobile_tooling",
+            Capability::QaIosSimulatorInput => "qa.ios_simulator_input",
+            Capability::OncallRepro => "oncall.repro",
+            Capability::AfGcRun => "af.gc_run",
         }
     }
 }
@@ -222,11 +247,19 @@ pub struct Row {
 #[derive(Clone, Copy, Default)]
 pub struct ProbeCtx<'a> {
     computer_use: Option<&'a ComputerUseManager>,
+    qa_browser: Option<&'a QaBrowserManager>,
 }
 
 impl<'a> ProbeCtx<'a> {
     pub fn new(computer_use: Option<&'a ComputerUseManager>) -> Self {
-        Self { computer_use }
+        Self {
+            computer_use,
+            qa_browser: None,
+        }
+    }
+
+    pub(crate) fn with_qa_browser(self, qa_browser: Option<&'a QaBrowserManager>) -> Self {
+        Self { qa_browser, ..self }
     }
 
     fn computer_use_helper_installed(&self) -> bool {
@@ -245,6 +278,37 @@ fn not_built(_: &ProbeCtx<'_>) -> State {
 
 fn disabled(_: &ProbeCtx<'_>) -> State {
     State::Unavailable(Reason::Disabled)
+}
+
+fn missing_dependency(_: &ProbeCtx<'_>) -> State {
+    State::Unavailable(Reason::MissingDependency)
+}
+
+fn qa_headless_browser(probe: &ProbeCtx<'_>) -> State {
+    if probe
+        .qa_browser
+        .is_some_and(QaBrowserManager::has_browser_binary)
+    {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
+}
+
+fn qa_mobile_tooling(_: &ProbeCtx<'_>) -> State {
+    if crate::qa_browser::mobile::device_tooling_present() {
+        State::Available
+    } else {
+        State::Unavailable(Reason::MissingDependency)
+    }
+}
+
+fn oncall_repro(_: &ProbeCtx<'_>) -> State {
+    if crate::oncall_repro::is_oncall_repro_disabled() {
+        State::Unavailable(Reason::Disabled)
+    } else {
+        State::Available
+    }
 }
 
 fn computer_control(probe: &ProbeCtx<'_>) -> State {
@@ -283,12 +347,22 @@ pub fn unavailable_response(
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> Response<Full<Bytes>> {
+    unavailable_response_with_message(capability, reason, reason.message(), csp_host, skip_csp)
+}
+
+pub fn unavailable_response_with_message(
+    capability: Capability,
+    reason: Reason,
+    message: &str,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Response<Full<Bytes>> {
     json_response_opts(
         reason.status(),
         &ErrorEnvelope {
             error: ErrorBody {
                 code: CAPABILITY_UNAVAILABLE_CODE,
-                message: reason.message(),
+                message,
                 capability: Some(capability.id()),
                 reason: Some(reason.as_str()),
             },

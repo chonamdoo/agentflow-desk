@@ -1,0 +1,74 @@
+# ADR-0027: Desk 서버 기능 표지(`capabilities`)와 라우팅 전 거절 관문
+
+- **상태**: 채택 (Accepted)
+- **날짜**: 2026-12-05
+- **적용 범위**: `server-rs/crates/af-desk-server`, `app/packages/contracts`, 웹·GPUI·iOS·Android 클라이언트
+- **관련 ADR**: [`ADR-0001`](0001-coding-and-design-principles.md), [`ADR-0002`](0002-deletable-harness-working-bots-and-rust-core.md), [`ADR-0005`](0005-unified-product-ia-conversational-bots-and-invisible-core.md), [`ADR-0023`](0023-large-codebase-context-scoping-and-harness-boundaries.md)
+- **계약**: `design/SPEC/CONTRACTS.md` §28
+- **설계 근거**: TS 서버 은퇴 뒤 틈 닫기 설계 §2(기능 표지 계약), §7(부류와 삭제 조건), §8 U1 결정(2026-12-05)
+
+**결정 한 줄:** Desk 서버는 이 판에서 할 수 없는 일을 표 하나(`capability` 모듈)에 적고, 인증과 boot-hold 판정 뒤 라우트 분기 앞의 관문이 그 표에서 "없음"인 경로를 일하지 않고 `capability_unavailable`로 거절한다. 같은 표를 `GET /api/snapshot`의 `capabilities`로 알려 네 클라이언트가 진입점을 숨기거나 사유를 보인다.
+
+---
+
+## 1. 배경
+
+TS 서버를 은퇴한 뒤 Rust 서버에는 일을 하지 않고 `{ok:true}`를 돌려주는 경로가 남았다. PR 병합(`POST /api/prs/*/merge`), 행동 티켓 발급·소비(`POST /api/bots/tickets/{issue,dispatch}`), 팩 설치(`POST /api/bots/packs/*`), 백업 복원(`POST /api/bots/backups/restore`)이 그 예다. 클라이언트는 이 응답을 성공으로 보여 준다. 한편 클라이언트는 어떤 기능이 이 판에 없는지 미리 알 방법이 없어, 눌러 본 뒤에야 오류를 본다.
+
+오류 코드 `capability_unavailable`은 이미 있다(QA 브라우저 501, 온콜 재현 `AFDESK_B_OFF=1` 503). snapshot에도 `features` 필드가 있지만 사용자의 설정값(`automations`)을 담는다.
+
+## 2. 결정
+
+### 2.1 표와 관문
+
+- 표는 `server-rs/crates/af-desk-server/src/capability/`에 둔다. `mod.rs`는 닫힌 집합 `Capability`(`ALL`), 사유 `Reason`, 상태 `State`, 행 `Row { capability, routes, state }`, `match_route()`, `unavailable_response()`, `gate()`, `snapshot_value()`를 갖는다. 행은 레인 파일(`sessions`, `studio`, `bots`, `mobile`, `channels`, `github`, `misc`)에 나눠 둔다. 뒤의 슬라이스는 자기 레인 파일만 고친다.
+- 관문은 `server.rs`에서 두 곳에 놓인다. HTTP는 `dispatch_authenticated`의 boot-hold 판정 바로 뒤에 있다. WebSocket 업그레이드는 데스크톱 붙기 세션의 철회 재확인 뒤, `try_handle_batch4_ws` 바로 앞에 있다. 그래서 철회된 세션은 기능 거절보다 401을 먼저 받는다. 둘 다 같은 `capability::gate()`를 부른다.
+- 관문은 DB가 있는 서버에서 켜진다. 레거시 상류(`legacy_upstream`)를 설정해도 batch1~3 라우트는 DB와 `data_dir`이 있으면 이 서버가 직접 처리하므로 관문을 끄지 않는다. 끄지 않는 예외는 둘이다. DB가 없는 서버는 이 라우트들을 처리하지 않는다. `proxy_only` 요청(인증을 상류에 넘긴 요청)과 상류로 넘기는 WebSocket 업그레이드는 이 서버의 핸들러에 닿지 않는다.
+- WebSocket 거절도 HTTP와 같은 본문(§2.2)을 싣는다. 다른 WebSocket 거절(인증, 없는 경로)은 지금처럼 본문을 비운다.
+- 관문은 경로와 메서드만 본다. 본문이나 실행 중 상태에 따라 갈리는 거절은 핸들러가 같은 `unavailable_response()` 또는 `unavailable_response_with_message()`를 불러 `capability`와 `reason`을 싣는다. QA 브라우저와 모바일 QA(`qa.headless_browser`, `qa.mobile_tooling`, `qa.ios_simulator_input`), 온콜 재현(`oncall.repro`)이 이 방식이다.
+- 거절과 snapshot은 같은 `Row.state` 함수를 읽는다. 그래서 "된다고 알리고 거절"하거나 그 반대가 나올 수 없다.
+- 관문이 막은 핸들러의 가짜 성공 분기(`{ok:true}`)는 이 결정에서 지우지 않는다. 동작이 바뀌지 않는 삭제는 따로 한다(설계 F4).
+
+### 2.2 계약
+
+- 거절 본문: `{"error":{"code":"capability_unavailable","message":…,"capability":"<id>","reason":"<사유>"}}`. `capability`와 `reason`은 `ErrorBody`의 선택 필드다. 값이 없으면 직렬화하지 않으므로 다른 오류 응답은 바뀌지 않는다.
+- 사유는 닫힌 집합이다: `not_built`, `unsupported_platform`(501), `missing_dependency`, `disabled`(503). 클라이언트는 상태 코드가 아니라 `code`로 가른다.
+- 알림: snapshot의 `"capabilities":{"schema":1,"items":{"<id>":{"state":"available"}|{"state":"unavailable","reason":…}}}`. `features.automations`는 그대로 둔다.
+- 클라이언트는 `items`에 id가 없거나 `schema`를 모르면 "없음"으로 본다. TS 공유 계약은 `app/packages/contracts/src/capabilities.ts`의 `capabilityState()`가 이 규칙을 담는다.
+
+### 2.3 kit 기능 표지와의 관계
+
+`CONTRACTS.md` §14의 kit 기능 표지(`afdesk/N`)는 `af`가 저장소 kit의 계약 단계를 가리는 장치다. 이 ADR의 표지는 Desk 서버가 클라이언트에게 "이 판의 서버가 할 수 있는가"를 알리는 장치다. 두 표지는 층이 다르다. 서로의 값을 읽거나 섞지 않는다.
+
+### 2.4 초기 표
+
+설계 §2.5를 따른다. 예외와 보충은 다음과 같다.
+
+- `bots.computer_control`의 범위는 설계 §2.5와 다르다. 막는 경로는 `POST /api/bots/*/computer/action`, `POST /api/computer/permissions/open`, `POST /api/computer/permissions/reset` 셋이다. 권한 초기화는 지원하지 않는 플랫폼에서 일하지 않고 200을 돌려주므로 막는다(`computer_use/helper_client.rs` `reset_tcc_permissions`). 상태 조회, 스트림, 정지, 넘겨받기는 도우미가 없어도 열어 둔다. 정지와 넘겨받기는 사람이 제어를 되찾는 안전 경로이고, 상태와 스트림은 `helperAvailable`을 있는 그대로 알린다. 상태 값은 macOS가 아니면 `unsupported_platform`, 도우미 실행 파일이 없으면 `missing_dependency`, 있으면 `available`이다.
+- 설계 §1.4의 가짜 응답 경로는 이름을 새로 붙여 `not_built`로 넣었다: `images.connection_test`, `automations.import`, `automations.starter`, `automations.templates`, `automations.upcoming`, `automations.power_gate`, `agent_config.diff`, `mcp_marketplace.preview`, `setup.claude_sdk`, `providers.history`, `studios.backup_verify`, `studios.bot_command`, `bots.onboarding`.
+- 설계 이후 찾은 가짜 응답 경로를 더 넣었다. `bots.workspace_scan`(`POST /api/bots/workspace/scan`), `bots.media_slots`(`/api/bots/media-slots`의 모든 메서드), `mcp_marketplace.install_test`(`POST /api/mcp-marketplace/installs/**/test`)는 `not_built`다. `images.remote_fetch`는 `POST /api/remote-image`도 막는다. 꺼낼 수 없는 허가 id만 발급하기 때문이다.
+- `af.gc_run`(`POST /api/af/gc`)은 `missing_dependency`(503)다. af 코어의 워크트리 정리 규칙이 들어오기 전까지 닫는다(설계 U12′).
+- 실행 환경을 살피는 행: `qa.headless_browser`는 QA 브라우저 관리자가 실행 파일을 찾았는지, `qa.mobile_tooling`은 `adb`나 `xcrun`이 있는지, `oncall.repro`는 `AFDESK_B_OFF`를 본다. 셋 다 없거나 꺼져 있으면 각각 `missing_dependency`, `missing_dependency`, `disabled`다. `qa.ios_simulator_input`은 `not_built`다. 실행 중인 Android 가상 기기가 없을 때 같은 실행 중 조건은 snapshot에 미리 나타나지 않고 호출할 때 `qa.mobile_tooling`/`missing_dependency`로 거절된다.
+- 본문이나 메모리 상태에 따라 갈리는 §1.4의 두 경로는 경로만 보는 관문으로 막을 수 없어 표에 넣지 않았다. 담당은 설계 F5다. 모르는 id로 부른 `POST /api/channels/pairings/confirm`은 404 `pairing_not_found`로 고친다. triage 보고의 `recorded` 응답도 F5가 고친다.
+
+## 3. 부류 (ADR-0002 §2.3)
+
+| 대상 | 부류 | 삭제 조건 (Unship Trigger) |
+|---|---|---|
+| 관문, 거절 응답, 닫는 쪽 기본값(`capabilityState()`), `ErrorBody`의 두 선택 필드, `Capability` 집합과 행 자체 | A (영구) | 없음. 하지 않은 일을 했다고 하지 않는 규칙은 모델이나 CLI가 좋아져도 그대로다. 행이 없는 id는 클라이언트가 `not_built`로 닫으므로 구현한 기능도 행을 지우지 않는다 |
+| 실행 환경을 살피는 상태 함수(`computer_control`: 플랫폼과 도우미, `qa_headless_browser`, `qa_mobile_tooling`, `oncall_repro`) | A (영구) | 없음. 기능이 구현된 뒤에도 그 판에서 쓸 수 있는지를 알린다 |
+| 고정 답 `not_built`(행의 `state: not_built`)와 그 행의 `routes` | B (지울 수 있음) | 그 기능을 구현하면 `state`를 실제로 살피는 함수(또는 `available`)로 바꾸고 `not_built` 고정 답을 지운다. 관문이 막을 필요가 없어진 `routes`도 지운다. 기능 자체를 지우면 행과 id를 함께 지우고 클라이언트 계약(`capabilities.ts`)에서도 뺀다 |
+
+## 4. 버린 대안
+
+- **`GET /api/capabilities` 신설**: 클라이언트 넷에 호출과 무효화 시점이 새로 생긴다.
+- **`/api/health`에 싣기**: 인증 없이 열린 경로라 기능 목록이 밖에 보인다.
+- **WS `hello`에 싣기**: HTTP만 쓰는 화면이 받지 못한다.
+- **알리지 않고 거절만**: 진입점을 미리 숨길 수 없다.
+- **핸들러마다 거절 추가**: 경로 수만큼 분기가 늘고, 알림과 거절이 다른 값을 읽을 수 있다.
+
+## 5. 확인 기준
+
+- `cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server --test capability_contract`(T1–T6). 관문, snapshot 필드, 선택 필드 생략, WebSocket 거절 본문, `HEAD` 수용, 레거시 상류 설정 시 관문을 하나씩 끄면 실패한다.
+- 기존 `capability_unavailable` 시험(`tests/qa_browser_cdp.rs`, `tests/qa_mobile_local_e2e.rs`, `tests/oncall_repro_e2e.rs`)이 `capability`와 `reason`까지 확인한다.
+- `app/packages/contracts/test/capabilities.test.ts`가 닫는 쪽 기본값과 거절 본문 해석을 고정한다.

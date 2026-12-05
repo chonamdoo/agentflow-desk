@@ -565,6 +565,8 @@ async fn oncall_repro_respects_boot_hold_prefix_boundary_and_adr0002_unship_seam
         .to_bytes();
     let unship_json: Value = serde_json::from_slice(&unship_bytes).expect("json");
     assert_eq!(unship_json["error"]["code"], "capability_unavailable");
+    assert_eq!(unship_json["error"]["capability"], "oncall.repro");
+    assert_eq!(unship_json["error"]["reason"], "disabled");
 
     let non_matching_prefix = try_handle_oncall_repro(
         &Method::GET,

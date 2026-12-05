@@ -502,13 +502,22 @@ pub(crate) async fn handle_local_qa(
                 .expect("static QA image headers are valid");
             with_sandboxed_artifact_headers(response)
         }
-        Err(err) => json_error_opts(
-            err.status,
-            err.code,
-            &err.message,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        Err(err) => match err.capability {
+            Some((capability, reason)) => crate::capability::unavailable_response_with_message(
+                capability,
+                reason,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+            None => json_error_opts(
+                err.status,
+                err.code,
+                &err.message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+        },
     })
 }
 

@@ -1,4 +1,7 @@
-use super::{Capability, Row, Verb, disabled, not_built, route};
+use super::{
+    Capability, Row, Verb, disabled, missing_dependency, not_built, oncall_repro,
+    qa_headless_browser, qa_mobile_tooling, route,
+};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -19,7 +22,10 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::ImagesRemoteFetch,
-        routes: &[route(Verb::Get, "/api/remote-image/**")],
+        routes: &[
+            route(Verb::Get, "/api/remote-image/**"),
+            route(Verb::Post, "/api/remote-image"),
+        ],
         state: not_built,
     },
     Row {
@@ -85,6 +91,11 @@ pub(super) const ROWS: &[Row] = &[
         state: not_built,
     },
     Row {
+        capability: Capability::McpMarketplaceInstallTest,
+        routes: &[route(Verb::Post, "/api/mcp-marketplace/installs/**/test")],
+        state: not_built,
+    },
+    Row {
         capability: Capability::SetupClaudeSdk,
         routes: &[
             route(Verb::Get, "/api/setup/claude-sdk"),
@@ -99,5 +110,30 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/providers/*/history/hide"),
         ],
         state: not_built,
+    },
+    Row {
+        capability: Capability::QaHeadlessBrowser,
+        routes: &[],
+        state: qa_headless_browser,
+    },
+    Row {
+        capability: Capability::QaMobileTooling,
+        routes: &[],
+        state: qa_mobile_tooling,
+    },
+    Row {
+        capability: Capability::QaIosSimulatorInput,
+        routes: &[],
+        state: not_built,
+    },
+    Row {
+        capability: Capability::OncallRepro,
+        routes: &[route(Verb::Any, "/api/oncall/**")],
+        state: oncall_repro,
+    },
+    Row {
+        capability: Capability::AfGcRun,
+        routes: &[route(Verb::Post, "/api/af/gc")],
+        state: missing_dependency,
     },
 ];

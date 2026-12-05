@@ -674,6 +674,8 @@ async fn local_mobile_qa_endpoints_enforce_determinism_security_and_honest_ios_s
         .await;
     assert_eq!(ios_blocked_status, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(ios_blocked["error"]["code"], "capability_unavailable");
+    assert_eq!(ios_blocked["error"]["capability"], "qa.ios_simulator_input");
+    assert_eq!(ios_blocked["error"]["reason"], "not_built");
     assert!(
         ios_blocked["error"]["message"]
             .as_str()

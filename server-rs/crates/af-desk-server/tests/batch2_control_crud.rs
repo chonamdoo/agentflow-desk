@@ -464,24 +464,17 @@ async fn batch2_control_crud_af_compositions_secrets_ssrf_and_qa() {
     assert!(validate_ssrf_remote_image_url("http://169.254.169.254/latest").is_err());
     assert!(validate_ssrf_remote_image_url("http://localhost:8080/a.png").is_err());
     assert!(validate_ssrf_remote_image_url("file:///etc/passwd").is_err());
-    let (st, _) = send_req(
-        port,
-        "POST",
-        "/api/remote-image",
-        Some(&json!({ "url": "http://169.254.169.254/latest/meta-data" })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    let (st, grant) = send_req(
+    let (st, body) = send_req(
         port,
         "POST",
         "/api/remote-image",
         Some(&json!({ "url": "https://93.184.216.34/pic.png" })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
-    let gid = grant["id"].as_str().expect("gid").to_string();
-    let (st, body) = send_req(port, "GET", &format!("/api/remote-image/{gid}"), None).await;
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body["error"]["code"], "capability_unavailable");
+    assert_eq!(body["error"]["capability"], "images.remote_fetch");
+    let (st, body) = send_req(port, "GET", "/api/remote-image/grant-1", None).await;
     assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
     assert_eq!(body["error"]["code"], "capability_unavailable");
     assert_eq!(body["error"]["capability"], "images.remote_fetch");

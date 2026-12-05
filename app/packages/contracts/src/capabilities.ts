@@ -43,6 +43,14 @@ export const CapabilityId = z.enum([
   "mcp_marketplace.preview",
   "setup.claude_sdk",
   "providers.history",
+  "bots.workspace_scan",
+  "bots.media_slots",
+  "mcp_marketplace.install_test",
+  "qa.headless_browser",
+  "qa.mobile_tooling",
+  "qa.ios_simulator_input",
+  "oncall.repro",
+  "af.gc_run",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

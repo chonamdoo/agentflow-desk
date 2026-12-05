@@ -236,13 +236,13 @@ async fn batch4_standalone_ws_sse_mcp_runner_and_exclusive_lock() {
     assert!(pty_out.to_text().expect("txt").contains("echo hi"));
     let _ = pty_ws.close(None).await;
 
-    let host_ws = connect_ws(
+    let host_rejected = connect_ws(
         &format!("ws://127.0.0.1:{port}/ws/browser-host"),
         Some(token),
     )
     .await
-    .expect("browser host ws");
-    drop(host_ws);
+    .err();
+    assert_eq!(host_rejected, Some(StatusCode::NOT_IMPLEMENTED));
     let ctrl_rejected = connect_ws(&format!("ws://127.0.0.1:{port}/ws/browser"), Some(token))
         .await
         .err();

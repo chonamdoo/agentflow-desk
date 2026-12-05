@@ -7,6 +7,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Any, "/api/sessions/**/browser/**"),
             route(Verb::Any, "/api/browser/**"),
             route(Verb::Any, "/ws/browser"),
+            route(Verb::Any, "/ws/browser-host"),
         ],
         state: not_built,
     },
