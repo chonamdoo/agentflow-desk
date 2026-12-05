@@ -531,7 +531,7 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
         token,
         Method::PUT,
         &format!("/api/projects/{pid}/autonomy"),
-        Some(json!({ "mode": "autopilot", "limits": { "maxConcurrent": 2 } })),
+        Some(json!({ "mode": "autopilot", "limits": { "maxConcurrent": 2, "dailyBudgetUsd": 20.0 } })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -769,7 +769,10 @@ async fn autonomy_kill_switch_gates_tick_scout_hygiene_and_snapshot_automations(
     assert_eq!(tick_honest["state"], "idle");
     assert_eq!(tick_honest["executed"], false);
     assert_eq!(tick_honest["queuedCount"], 1);
-    assert_eq!(tick_honest["loop"]["limits"], json!({ "maxConcurrent": 2 }));
+    assert_eq!(
+        tick_honest["loop"]["limits"],
+        json!({ "maxConcurrent": 2, "dailyBudgetUsd": 20.0 })
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -785,6 +788,7 @@ async fn worker_status() {
         .await
         .expect("spawn server");
     let port = srv.port();
+    let build_disabled = json!({ "attached": false, "reason": "build_disabled" });
     let detached = json!({ "attached": false, "reason": "no_autonomous_worker_attached" });
 
     let (st, created) = http_req(
@@ -833,11 +837,34 @@ async fn worker_status() {
         token,
         Method::PUT,
         &format!("/api/projects/{pid}/autonomy"),
-        Some(json!({ "mode": "software_factory" })),
+        Some(json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 20.0 } })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(sf["mode"], "software_factory");
+
+    let settle_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut settled = false;
+    while tokio::time::Instant::now() < settle_deadline {
+        let (st, current) = http_req(
+            port,
+            token,
+            Method::GET,
+            &format!("/api/projects/{pid}/factory"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        if current["worker"] == build_disabled {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        settled,
+        "supervisor pass should record build_disabled with attached=false"
+    );
 
     let (st, tick) = http_req(
         port,
@@ -849,8 +876,8 @@ async fn worker_status() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(tick["executed"], false);
-    assert_eq!(tick["reason"], "no_autonomous_worker_attached");
-    assert_eq!(tick["worker"], detached);
+    assert_eq!(tick["reason"], "build_disabled");
+    assert_eq!(tick["worker"], build_disabled);
 
     let (st, after_tick) = http_req(
         port,
@@ -862,7 +889,7 @@ async fn worker_status() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(after_tick["loop"]["loop"]["executed"], false);
-    assert_eq!(after_tick["worker"], detached);
+    assert_eq!(after_tick["worker"], build_disabled);
 
     let (st, df) = http_req(
         port,
@@ -886,7 +913,313 @@ async fn worker_status() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(scout["executed"], false);
     assert_eq!(scout["reason"], "scout_not_implemented");
-    assert_eq!(scout["worker"], detached);
+    assert_eq!(scout["worker"], build_disabled);
+
+    let (st, manual_down) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "manual" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(manual_down["mode"], "manual");
+
+    let (st, after_manual) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(after_manual["worker"], detached);
+
+    srv.shutdown().await;
+
+    let hold_srv = spawn_server(test_config(&root, token, HostMode::BootHold), None)
+        .await
+        .expect("spawn boot-hold server");
+    let hold_port = hold_srv.port();
+    let (st, hold_created) = http_req(
+        hold_port,
+        token,
+        Method::GET,
+        &format!("/api/projects/{pid}/factory"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hold_created["worker"], detached);
+
+    hold_srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn autonomy_put_requires_daily_budget_for_autonomous_modes_and_preserves_state_on_409() {
+    let root = unique_temp_dir("autonomy-budget");
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir git");
+    let token = "df-budget-token-0123456789abcdef";
+    let srv = spawn_server(test_config(&root, token, HostMode::Normal), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Budget Proj", "path": repo })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "factory": { "enabled": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/vision"),
+        Some(json!({ "vision": "# Goals\n- Require daily budget" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, manual_ok) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "manual" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(manual_ok["mode"], "manual");
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        &format!("/api/projects/{pid}"),
+        Some(json!({ "factoryLimits": { "autoMerge": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, downgrade) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "manual" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "manual downgrade must not be blocked by stored limits: {downgrade}"
+    );
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        &format!("/api/projects/{pid}"),
+        Some(json!({ "factoryLimits": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for autonomous_mode in ["software_factory", "dark_factory"] {
+        let (st, err) = http_req(
+            port,
+            token,
+            Method::PUT,
+            &format!("/api/projects/{pid}/autonomy"),
+            Some(json!({ "mode": autonomous_mode })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "mode={autonomous_mode} body={err}"
+        );
+        assert_eq!(
+            err["error"]["code"], "daily_budget_required",
+            "mode={autonomous_mode} body={err}"
+        );
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty()),
+            "mode={autonomous_mode} body={err}"
+        );
+
+        let (st, snap) = http_req(port, token, Method::GET, "/api/snapshot", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let snap_proj = snap["projects"]
+            .as_array()
+            .expect("projects")
+            .iter()
+            .find(|p| p["id"] == pid)
+            .expect("project in snapshot");
+        assert_eq!(
+            snap_proj["autonomyMode"], "manual",
+            "mode must not persist on 409 for {autonomous_mode}"
+        );
+        assert_eq!(snap_proj["factoryLimits"], Value::Null);
+
+        let (st, factory_state) = http_req(
+            port,
+            token,
+            Method::GET,
+            &format!("/api/projects/{pid}/factory"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(factory_state["loop"]["loop"]["mode"], "manual");
+        assert_eq!(
+            factory_state["worker"],
+            json!({ "attached": false, "reason": "no_autonomous_worker_attached" })
+        );
+    }
+
+    let (st, zero_budget_err) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 0.0 } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{zero_budget_err}");
+    assert_eq!(zero_budget_err["error"]["code"], "daily_budget_required");
+
+    let (st, auto_merge_err) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({
+            "mode": "software_factory",
+            "limits": { "dailyBudgetUsd": 25.0, "autoMerge": true }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{auto_merge_err}");
+    assert_eq!(auto_merge_err["error"]["code"], "auto_merge_unavailable");
+
+    let (st, item_budget_err) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({
+            "mode": "software_factory",
+            "limits": { "dailyBudgetUsd": 25.0, "itemBudgetUsd": 0.0 }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{item_budget_err}");
+    assert_eq!(item_budget_err["error"]["code"], "invalid_item_budget");
+
+    let (st, sf_ok) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "software_factory", "limits": { "dailyBudgetUsd": 25.0 } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sf_ok}");
+    assert_eq!(sf_ok["mode"], "software_factory");
+    assert_eq!(sf_ok["factoryLimits"]["dailyBudgetUsd"], 25.0);
+
+    let (st, df_inherited_ok) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "dark_factory" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{df_inherited_ok}");
+    assert_eq!(df_inherited_ok["mode"], "dark_factory");
+    assert_eq!(df_inherited_ok["factoryLimits"]["dailyBudgetUsd"], 25.0);
+
+    let (st, clear_budget_err) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "software_factory", "limits": Value::Null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{clear_budget_err}");
+    assert_eq!(clear_budget_err["error"]["code"], "daily_budget_required");
+
+    let (st, snap_after_clear) = http_req(port, token, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_proj = snap_after_clear["projects"]
+        .as_array()
+        .expect("projects")
+        .iter()
+        .find(|p| p["id"] == pid)
+        .expect("project in snapshot");
+    assert_eq!(snap_proj["autonomyMode"], "dark_factory");
+    assert_eq!(snap_proj["factoryLimits"]["dailyBudgetUsd"], 25.0);
+
+    let (st, replace_without_budget_err) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "software_factory", "limits": { "maxOpenPrs": 1 } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{replace_without_budget_err}");
+    assert_eq!(
+        replace_without_budget_err["error"]["code"],
+        "daily_budget_required"
+    );
+
+    let (st, manual_clear_ok) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "manual", "limits": Value::Null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{manual_clear_ok}");
+    assert_eq!(manual_clear_ok["mode"], "manual");
+    assert_eq!(manual_clear_ok["factoryLimits"], Value::Null);
+
+    let (st, df_with_budget_ok) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &format!("/api/projects/{pid}/autonomy"),
+        Some(json!({ "mode": "dark_factory", "limits": { "dailyBudgetUsd": 15.0 } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{df_with_budget_ok}");
+    assert_eq!(df_with_budget_ok["mode"], "dark_factory");
+    assert_eq!(df_with_budget_ok["factoryLimits"]["dailyBudgetUsd"], 15.0);
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
