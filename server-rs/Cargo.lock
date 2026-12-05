@@ -104,6 +104,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "af-review-gate"
+version = "0.1.0"
+dependencies = [
+ "af-adr-lint",
+ "af-arch-lint",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "af-shadow-verifier"
 version = "0.1.0"
 dependencies = [
