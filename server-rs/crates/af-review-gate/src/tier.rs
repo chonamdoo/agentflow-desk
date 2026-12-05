@@ -9,7 +9,7 @@ use crate::manifest::{
 };
 use crate::policy::GatePolicy;
 
-const DEFAULT_HUMAN_REQUIRED_GLOBS: [&str; 46] = [
+const DEFAULT_HUMAN_REQUIRED_GLOBS: [&str; 47] = [
     "REVIEW.md",
     "AGENTS.md",
     "CLAUDE.md",
@@ -24,6 +24,7 @@ const DEFAULT_HUMAN_REQUIRED_GLOBS: [&str; 46] = [
     "tools/check-skills-ci.sh",
     "tools/test-skills-ci-smoke.sh",
     "app/apps/server/drizzle/**",
+    "server-rs/crates/af-desk-db/migrations/**",
     "**/migrations/**",
     "server-rs/crates/af-desk-db/src/migrate.rs",
     "design/SPEC/CONTRACTS.md",
