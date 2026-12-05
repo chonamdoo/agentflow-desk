@@ -63,7 +63,7 @@ Additional flags:
 - `Cmd+3`: Focus **Terminal** (multi-tab PTY + Korean IME + `Cmd+V` bracketed paste)
 - `Cmd+4`: Focus **Diff** (virtualized file list & unified diff lines)
 - `Cmd+5`: Focus **Inbox** (open approvals/notices, Approve/Deny/Dismiss, Jump to Session; `af:` items read-only)
-- `Cmd+6`: Focus **Bots** (native Bot Workspace: bot rail, starter auto-fill, Korean-IME-safe prompt composer, runs, pause/resume & E-STOP; the 5-stage walkthrough card stays empty because #225 removed the bot walkthrough route and the backend loads `walkthrough: None`)
+- `Cmd+6`: Focus **Bots** (native Bot Workspace: bot rail, starter auto-fill, Korean-IME-safe prompt composer, runs, pause/resume & E-STOP)
 - `Cmd+Shift+W`: **Open Web UI** (opens the connected loopback Desk URL in the default browser)
 - `Cmd+K`: Focus sidebar quick filter (Korean-IME-safe; `Esc` clears/blurs)
 - `Cmd+Shift+T`: Toggle AgentFlow v2 **Dark / Light** theme across all panes and Terminal ANSI palette
