@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use af_adr_lint::diff::DiffSource;
-use af_adr_lint::token_baseline::{count_tree, render_baseline};
+use af_adr_lint::token_baseline::{Snapshot, count_tree, nonzero_counts, render_baseline};
 use af_adr_lint::{LintConfig, run_lint};
 
 enum CliAction {
@@ -31,9 +31,9 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         CliAction::PrintDesignTokenBaseline(repo_root) => {
-            return match count_tree(&repo_root) {
+            return match count_tree(&repo_root, Snapshot::WorkingTree) {
                 Ok(counts) => {
-                    print!("{}", render_baseline(&counts));
+                    print!("{}", render_baseline(&nonzero_counts(&counts)));
                     ExitCode::SUCCESS
                 }
                 Err(err) => {

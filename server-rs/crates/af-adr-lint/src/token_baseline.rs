@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::process::Command;
 
 use crate::Violation;
 use crate::design_values::{Pattern, PatternCounts, RULE_ID, count_gpui_direct_design_values};
-use crate::diff::run_git;
+use crate::diff::DiffSource;
 use crate::lexer::{Language, lex_source};
 
 pub const BASELINE_PATH: &str = "experiments/desk-gpui/design-token-baseline.json";
@@ -14,51 +15,82 @@ const FILES_KEY: &str = "files";
 
 pub type TokenCounts = BTreeMap<String, PatternCounts>;
 
-pub fn count_tree(repo_root: &Path) -> Result<TokenCounts, String> {
-    let mut rel_paths = Vec::new();
-    collect_rs_files(&repo_root.join(SCAN_ROOT), SCAN_ROOT, &mut rel_paths)?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Snapshot {
+    WorkingTree,
+    Index,
+}
+
+pub fn count_tree(repo_root: &Path, snapshot: Snapshot) -> Result<TokenCounts, String> {
+    let listing = run_git(
+        repo_root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "ls-files",
+            "-z",
+            "--",
+            SCAN_ROOT,
+        ],
+    )?;
+    let rel_paths: Vec<&str> = listing
+        .split('\0')
+        .filter(|path| path.ends_with(".rs"))
+        .collect();
+    if rel_paths.is_empty() {
+        return Err(format!("no tracked .rs files under {SCAN_ROOT}"));
+    }
     let mut counts = TokenCounts::new();
     for rel_path in rel_paths {
-        let source = fs::read_to_string(repo_root.join(&rel_path))
-            .map_err(|err| format!("failed to read {rel_path}: {err}"))?;
+        let Some(source) = read_snapshot_file(repo_root, snapshot, rel_path)? else {
+            continue;
+        };
         let lexed = lex_source(Language::Rust, &source);
-        if let Some(file_counts) = count_gpui_direct_design_values(&rel_path, &lexed)
-            && file_counts.iter().any(|count| *count > 0)
-        {
-            counts.insert(rel_path, file_counts);
+        if let Some(file_counts) = count_gpui_direct_design_values(rel_path, &lexed) {
+            counts.insert(rel_path.to_string(), file_counts);
         }
     }
     Ok(counts)
 }
 
-fn collect_rs_files(dir: &Path, rel_dir: &str, out: &mut Vec<String>) -> Result<(), String> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(format!("failed to read {rel_dir}: {err}")),
-    };
-    let mut children = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| format!("failed to read {rel_dir}: {err}"))?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|name| format!("non-UTF-8 path under {rel_dir}: {name:?}"))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|err| format!("failed to stat {rel_dir}/{name}: {err}"))?;
-        children.push((name, file_type));
+fn read_snapshot_file(
+    repo_root: &Path,
+    snapshot: Snapshot,
+    rel_path: &str,
+) -> Result<Option<String>, String> {
+    match snapshot {
+        Snapshot::WorkingTree => match fs::read_to_string(repo_root.join(rel_path)) {
+            Ok(text) => Ok(Some(text)),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("failed to read {rel_path}: {err}")),
+        },
+        Snapshot::Index => load_at_ref(repo_root, "", rel_path),
     }
-    children.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, file_type) in children {
-        let rel_path = format!("{rel_dir}/{name}");
-        if file_type.is_dir() {
-            collect_rs_files(&dir.join(&name), &rel_path, out)?;
-        } else if file_type.is_file() && name.ends_with(".rs") {
-            out.push(rel_path);
-        }
+}
+
+pub fn nonzero_counts(counts: &TokenCounts) -> TokenCounts {
+    counts
+        .iter()
+        .filter(|(_, file_counts)| file_counts.iter().any(|count| *count > 0))
+        .map(|(path, file_counts)| (path.clone(), *file_counts))
+        .collect()
+}
+
+fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .current_dir(repo_root)
+        .args(args)
+        .output()
+        .map_err(|err| format!("failed to execute git: {err}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed (exit {:?}): {}",
+            args.join(" "),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub fn render_baseline(counts: &TokenCounts) -> String {
@@ -275,14 +307,31 @@ impl JsonParser<'_> {
 
 pub fn check_design_tokens(
     repo_root: &Path,
-    ratchet_base: Option<&str>,
+    source: Option<&DiffSource>,
     violations: &mut Vec<Violation>,
 ) -> Result<(), String> {
-    let current = count_tree(repo_root)?;
-    let baseline = match fs::read_to_string(repo_root.join(BASELINE_PATH)) {
-        Ok(text) => parse_baseline(&text).map_err(|err| format!("{BASELINE_PATH}: {err}"))?,
-        Err(err) if err.kind() == ErrorKind::NotFound => TokenCounts::new(),
-        Err(err) => return Err(format!("failed to read {BASELINE_PATH}: {err}")),
+    let (base_ref, snapshot) = match source {
+        Some(DiffSource::Staged) => ("HEAD".to_string(), Snapshot::Index),
+        Some(DiffSource::Base(git_ref)) => {
+            let merge_base = run_git(
+                repo_root,
+                &[
+                    "-c",
+                    "core.quotepath=false",
+                    "merge-base",
+                    git_ref.as_str(),
+                    "HEAD",
+                ],
+            )?;
+            (merge_base.trim().to_string(), Snapshot::WorkingTree)
+        }
+        _ => return Err("--check-design-tokens requires --base <ref> or --staged".to_string()),
+    };
+
+    let current = count_tree(repo_root, snapshot)?;
+    let baseline = match read_snapshot_file(repo_root, snapshot, BASELINE_PATH)? {
+        Some(text) => parse_baseline(&text).map_err(|err| format!("{BASELINE_PATH}: {err}"))?,
+        None => TokenCounts::new(),
     };
 
     for (path, file_counts) in &current {
@@ -304,38 +353,103 @@ pub fn check_design_tokens(
         }
     }
 
-    let Some(base_ref) = ratchet_base else {
-        return Ok(());
-    };
-    let Some(base_text) = load_at_ref(repo_root, base_ref, BASELINE_PATH)? else {
+    for (path, entry) in &baseline {
+        let Some(file_counts) = current.get(path) else {
+            violations.push(baseline_violation(format!(
+                "entry {path} names no tracked source file checked by {RULE_ID}; remove it, or move it to the path git reports as its rename"
+            )));
+            continue;
+        };
+        for pattern in Pattern::ALL {
+            let recorded = entry[pattern as usize];
+            let count = file_counts[pattern as usize];
+            if recorded > count {
+                violations.push(baseline_violation(format!(
+                    "{} baseline for {path} is {recorded} but the file has {count}; lower it to {count}",
+                    pattern.label()
+                )));
+            }
+        }
+    }
+
+    let Some(base_text) = load_at_ref(repo_root, &base_ref, BASELINE_PATH)? else {
         return Ok(());
     };
     let base_baseline = parse_baseline(&base_text)
         .map_err(|err| format!("{BASELINE_PATH} at {base_ref}: {err}"))?;
-    for (path, file_counts) in &baseline {
-        let before = base_baseline.get(path).copied().unwrap_or([0; 4]);
+    let renames = renamed_sources(repo_root, &base_ref, snapshot)?;
+    for (path, entry) in &baseline {
+        let before = base_baseline
+            .get(path)
+            .or_else(|| renames.get(path).and_then(|old| base_baseline.get(old)))
+            .copied()
+            .unwrap_or([0; 4]);
         for pattern in Pattern::ALL {
-            let after = file_counts[pattern as usize];
+            let after = entry[pattern as usize];
             let previous = before[pattern as usize];
             if after > previous {
-                violations.push(Violation {
-                    path: BASELINE_PATH.to_string(),
-                    line: 1,
-                    rule: RULE_ID,
-                    message: format!(
-                        "{} baseline for {path} rises from {previous} to {after} against {base_ref}; the baseline may only go down",
-                        pattern.label()
-                    ),
-                });
+                violations.push(baseline_violation(format!(
+                    "{} baseline for {path} rises from {previous} to {after} against {base_ref}; the baseline may only go down",
+                    pattern.label()
+                )));
             }
         }
     }
     Ok(())
 }
 
+fn baseline_violation(message: String) -> Violation {
+    Violation {
+        path: BASELINE_PATH.to_string(),
+        line: 1,
+        rule: RULE_ID,
+        message,
+    }
+}
+
+fn renamed_sources(
+    repo_root: &Path,
+    base_ref: &str,
+    snapshot: Snapshot,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut args = vec![
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "-M",
+        "--name-status",
+        "-z",
+    ];
+    if snapshot == Snapshot::Index {
+        args.push("--cached");
+    }
+    args.extend([base_ref, "--", SCAN_ROOT]);
+    let output = run_git(repo_root, &args)?;
+    let mut fields = output.split('\0').filter(|field| !field.is_empty());
+    let mut renames = BTreeMap::new();
+    while let Some(status) = fields.next() {
+        let paired = status.starts_with('R') || status.starts_with('C');
+        let Some(first) = fields.next() else {
+            break;
+        };
+        if !paired {
+            continue;
+        }
+        let Some(second) = fields.next() else {
+            break;
+        };
+        if status.starts_with('R') {
+            renames.insert(second.to_string(), first.to_string());
+        }
+    }
+    Ok(renames)
+}
+
 fn load_at_ref(repo_root: &Path, git_ref: &str, rel_path: &str) -> Result<Option<String>, String> {
-    let commit = format!("{git_ref}^{{commit}}");
-    run_git(repo_root, &["rev-parse", "--verify", "--quiet", &commit])?;
+    if !git_ref.is_empty() {
+        let commit = format!("{git_ref}^{{commit}}");
+        run_git(repo_root, &["rev-parse", "--verify", "--quiet", &commit])?;
+    }
     let object = format!("{git_ref}:{rel_path}");
     if run_git(repo_root, &["cat-file", "-e", &object]).is_err() {
         return Ok(None);

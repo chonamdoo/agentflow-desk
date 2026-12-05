@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::diff::{DiffSource, load_diff_text, load_file_content, parse_unified_diff, run_git};
+use crate::diff::{DiffSource, load_diff_text, load_file_content, parse_unified_diff};
 use crate::manifests::check_all_manifests;
 use crate::rejection_pairing::check_rejection_test_pairing;
 use crate::rules::{RuleContext, check_file_diff};
@@ -84,36 +84,15 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
     }
 
     if config.check_design_tokens {
-        let ratchet_base =
-            design_token_ratchet_base(&config.repo_root, config.diff_source.as_ref())?;
-        check_design_tokens(&config.repo_root, ratchet_base.as_deref(), &mut violations)?;
+        check_design_tokens(
+            &config.repo_root,
+            config.diff_source.as_ref(),
+            &mut violations,
+        )?;
     }
 
     finalize_violations(&mut violations);
     Ok(violations)
-}
-
-fn design_token_ratchet_base(
-    repo_root: &Path,
-    source: Option<&DiffSource>,
-) -> Result<Option<String>, String> {
-    match source {
-        Some(DiffSource::Staged) => Ok(Some("HEAD".to_string())),
-        Some(DiffSource::Base(git_ref)) => {
-            let merge_base = run_git(
-                repo_root,
-                &[
-                    "-c",
-                    "core.quotepath=false",
-                    "merge-base",
-                    git_ref.as_str(),
-                    "HEAD",
-                ],
-            )?;
-            Ok(Some(merge_base.trim().to_string()))
-        }
-        Some(DiffSource::Range(_) | DiffSource::DiffFile(_)) | None => Ok(None),
-    }
 }
 
 pub fn lint_diff_text(diff_text: &str, allow_legacy_ts: bool) -> Vec<Violation> {

@@ -277,7 +277,7 @@ pub fn count_gpui_direct_design_values(path: &str, lexed: &LexedFile) -> Option<
     for finding in findings {
         if finding
             .color_call
-            .is_none_or(|open| counted_color_calls.insert(open))
+            .is_none_or(|open| counted_color_calls.insert((open, finding.pattern as usize)))
         {
             counts[finding.pattern as usize] += 1;
         }
