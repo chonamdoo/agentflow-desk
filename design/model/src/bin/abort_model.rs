@@ -2402,11 +2402,14 @@ fn main12(show: bool) -> bool {
     ok
 }
 
-type State15 = [i32; 11];
-const F15: [&str; 11] = [
-    "run", "intent", "want", "pc", "lock", "jo", "x1", "x2", "o1", "o2", "adopt",
+type State15 = [i32; 20];
+const F15: [&str; 20] = [
+    "run", "intent", "want", "pc", "lock", "adopt", "joA", "xA1", "xA2", "oA1", "oA2", "gA1",
+    "gA2", "joB", "xB1", "xB2", "oB1", "oB2", "gB1", "gB2",
 ];
-const INIT15: State15 = [L, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const INIT15: State15 = [L, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const OWN15: [usize; 2] = [6, 13];
+const WHO15: [&str; 2] = ["A", "B"];
 
 #[derive(Clone, Copy)]
 struct Cfg15 {
@@ -2417,6 +2420,9 @@ struct Cfg15 {
     wait_all: bool,
     adopt_recheck: bool,
     pdeathsig: bool,
+    job_claim: bool,
+    claim_leaf_check: bool,
+    claim_recheck: bool,
 }
 
 impl Default for Cfg15 {
@@ -2429,6 +2435,9 @@ impl Default for Cfg15 {
             wait_all: true,
             adopt_recheck: true,
             pdeathsig: true,
+            job_claim: true,
+            claim_leaf_check: true,
+            claim_recheck: true,
         }
     }
 }
@@ -2441,46 +2450,76 @@ fn joined15(x: i32) -> bool {
     x == 2 || x == 3
 }
 
+fn xlock15(j: usize, k: usize) -> i32 {
+    (1 + 4 * j + k) as i32
+}
+
+fn olock15(j: usize, k: usize) -> i32 {
+    (3 + 4 * j + k) as i32
+}
+
 fn members15(s: &State15) -> i32 {
-    s[5] + i32::from(live15(s[6]))
-        + i32::from(live15(s[7]))
-        + i32::from(s[8] != 0)
-        + i32::from(s[9] != 0)
+    OWN15
+        .iter()
+        .map(|&b| {
+            s[b] + i32::from(live15(s[b + 1]))
+                + i32::from(live15(s[b + 2]))
+                + i32::from(s[b + 3] != 0)
+                + i32::from(s[b + 4] != 0)
+        })
+        .sum()
+}
+
+fn joined_other15(s: &State15, me: usize, k: usize) -> bool {
+    OWN15
+        .iter()
+        .flat_map(|&b| [b + 1 + k, b + 3 + k])
+        .any(|i| i != me && joined15(s[i]))
+}
+
+fn admitted15(s: &State15) -> i32 {
+    OWN15
+        .iter()
+        .flat_map(|&b| [b + 1, b + 2, b + 3, b + 4])
+        .map(|i| i32::from(s[i] == 3))
+        .sum()
 }
 
 fn kill_all15(s: &State15) -> State15 {
     let mut t = *s;
     t[4] = 0;
-    t[5] = 0;
-    t[6] = 0;
-    t[7] = 0;
-    t[8] = 0;
-    t[9] = 0;
+    for &b in &OWN15 {
+        for i in b..b + 7 {
+            t[i] = 0;
+        }
+    }
     t
 }
 
-fn owner_gone15(s: &State15) -> State15 {
+fn owner_gone15(s: &State15, j: usize) -> State15 {
+    let b = OWN15[j];
     let mut t = *s;
-    t[5] = 0;
+    t[b] = 0;
     for k in 0..2 {
-        let x = s[6 + k];
+        let x = s[b + 1 + k];
         if live15(x) {
-            t[8 + k] = s[8 + k].max(x);
-            if s[4] == k as i32 + 1 {
-                t[4] = k as i32 + 3;
+            let (o, g) = (s[b + 3 + k], s[b + 5 + k]);
+            if o == 0 || g == 0 || x >= o {
+                t[b + 3 + k] = o.max(x);
+                t[b + 5 + k] = if o > x { g } else { 0 };
+            }
+            if s[4] == xlock15(j, k) {
+                t[4] = olock15(j, k);
             }
         }
-        t[6 + k] = 0;
+        t[b + 1 + k] = 0;
     }
     t
 }
 
 fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
-    let [run, intent, want, pc, lock, jo, x1, x2, o1, o2, adopt] = *s;
-    let xs = [x1, x2];
-    let os = [o1, o2];
+    let [run, intent, want, pc, lock, adopt, ..] = *s;
     let mem = members15(s);
-    let live_now = i32::from(live15(x1)) + i32::from(live15(x2));
     let can_go = run == L && intent == 0;
     let o = std::cell::RefCell::new(Vec::new());
     let env = |lab: String, t: State15| {
@@ -2529,56 +2568,66 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
         t[3] = 0;
         env(format!("crash:중단 명령(pc={pc})"), t);
     }
-    if jo == 1 {
-        env(
-            "crash:job 주인(af continue). 슬롯 실행기는 아직 살아 있다".to_string(),
-            owner_gone15(s),
-        );
-    }
-    for k in 0..2 {
-        let slot = k as i32 + 1;
-        let x = xs[k];
-        if live15(x) {
-            let mut t = *s;
-            t[6 + k] = 5;
-            if lock == slot {
-                t[4] = 0;
+    for j in 0..2 {
+        let b = OWN15[j];
+        let w = WHO15[j];
+        if s[b] == 1 {
+            env(
+                format!("crash:job 주인 {w}(af continue). 슬롯 실행기는 아직 살아 있다"),
+                owner_gone15(s, j),
+            );
+        }
+        for k in 0..2 {
+            let slot = k as i32 + 1;
+            let (xi, oi, gi) = (b + 1 + k, b + 3 + k, b + 5 + k);
+            let (x, ox) = (s[xi], s[oi]);
+            let (xl, ol) = (xlock15(j, k), olock15(j, k));
+            if live15(x) {
+                let mut t = *s;
+                t[xi] = 5;
+                if lock == xl {
+                    t[4] = 0;
+                }
+                env(
+                    format!("crash:{w} 의 슬롯 {slot} 실행기(리뷰어는 PDEATHSIG 로 함께 죽음)"),
+                    t,
+                );
             }
-            env(
-                format!("crash:슬롯 {slot} 실행기(리뷰어는 PDEATHSIG 로 함께 죽음)"),
-                t,
-            );
-        }
-        if x == 1 && lock != 0 {
-            let mut t = *s;
-            t[6 + k] = 5;
-            env(format!("gate:슬롯 {slot} run lock busy → 건너뜀"), t);
-        }
-        if x == 1 && lock == 0 && joined15(os[k]) {
-            let mut t = *s;
-            t[6 + k] = 5;
-            env(
-                format!("gate:슬롯 {slot} 같은 프로바이더의 잎이 2초 넘게 남음 → already_running"),
-                t,
-            );
-        }
-        if os[k] != 0 {
-            let mut t = *s;
-            t[8 + k] = 0;
-            if lock == slot + 2 {
-                t[4] = 0;
+            if x == 1 && lock != 0 {
+                let mut t = *s;
+                t[xi] = 5;
+                env(format!("gate:{w} 의 슬롯 {slot} run lock busy → 건너뜀"), t);
             }
-            env(format!("crash:슬롯 {slot} 의 고아 실행기"), t);
-        }
-        if os[k] == 1 && lock == 0 && joined15(x) {
-            let mut t = *s;
-            t[8 + k] = 0;
-            env(
-                format!(
-                    "gate:슬롯 {slot} 고아 실행기, 같은 프로바이더의 잎이 남음 → already_running"
-                ),
-                t,
-            );
+            if x == 1 && lock == 0 && joined_other15(s, xi, k) {
+                let mut t = *s;
+                t[xi] = 5;
+                env(
+                    format!(
+                        "gate:{w} 의 슬롯 {slot} 같은 프로바이더의 잎이 2초 넘게 남음 → already_running"
+                    ),
+                    t,
+                );
+            }
+            if ox != 0 {
+                let mut t = *s;
+                t[oi] = 0;
+                t[gi] = 0;
+                if lock == ol {
+                    t[4] = 0;
+                }
+                env(format!("crash:{w} 의 슬롯 {slot} 고아 실행기"), t);
+            }
+            if ox == 1 && lock == 0 && joined_other15(s, oi, k) {
+                let mut t = *s;
+                t[oi] = 0;
+                t[gi] = 0;
+                env(
+                    format!(
+                        "gate:{w} 의 슬롯 {slot} 고아 실행기, 같은 프로바이더의 잎이 남음 → already_running"
+                    ),
+                    t,
+                );
+            }
         }
     }
 
@@ -2627,34 +2676,64 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
         );
     }
 
-    if jo == 0 && adopt == 0 && can_go && lock == 0 {
-        let mut t = *s;
-        t[5] = 1;
-        prog(
-            "outside:af continue 가 lock 아래 검사 후 control 잎에 가입, 리뷰 job 준비".to_string(),
-            t,
-        );
+    let no_owner = OWN15.iter().all(|&b| s[b] == 0);
+    let leaves_gone = !OWN15
+        .iter()
+        .any(|&b| joined15(s[b + 3]) || joined15(s[b + 4]));
+    let claim_free = !c.job_claim || (no_owner && (!c.claim_leaf_check || leaves_gone));
+    for j in 0..2 {
+        let b = OWN15[j];
+        let w = WHO15[j];
+        if s[b] == 0 && adopt == 0 && can_go && lock == 0 && claim_free {
+            let mut t = *s;
+            t[b] = 1;
+            if c.job_claim {
+                for &b2 in &OWN15 {
+                    for k in 0..2 {
+                        if t[b2 + 3 + k] != 0 {
+                            t[b2 + 5 + k] = 1;
+                        }
+                    }
+                }
+            }
+            prog(
+                format!(
+                    "outside:af continue {w} 가 lock 아래 검사 후 control 잎에 가입, 리뷰 job 준비"
+                ),
+                t,
+            );
+        }
     }
-    if jo == 1 {
+    for j in 0..2 {
+        let b = OWN15[j];
+        let w = WHO15[j];
+        if s[b] != 1 {
+            continue;
+        }
+        let xs = [s[b + 1], s[b + 2]];
+        let live_now = i32::from(live15(xs[0])) + i32::from(live15(xs[1]));
         for k in 0..2 {
             let slot = k as i32 + 1;
             let ordered = k == 0 || xs[0] != 0;
             if xs[k] == 0 && ordered && live_now < c.max_parallel {
                 if c.launch_check && !can_go {
                     prog(
-                        format!("job 주인:슬롯 {slot} 을 띄우기 전에 표지를 봄 → 2 로 끝남"),
-                        owner_gone15(s),
+                        format!("job 주인 {w}:슬롯 {slot} 을 띄우기 전에 표지를 봄 → 2 로 끝남"),
+                        owner_gone15(s, j),
                     );
                 } else {
                     let mut t = *s;
-                    t[6 + k] = 1;
-                    prog(format!("job 주인:슬롯 {slot} 실행기를 띄움"), t);
+                    t[b + 1 + k] = 1;
+                    prog(format!("job 주인 {w}:슬롯 {slot} 실행기를 띄움"), t);
                 }
             }
             if xs[k] == 4 {
                 let mut t = *s;
-                t[6 + k] = 6;
-                prog(format!("job 주인:슬롯 {slot} 의 collected.json 수거"), t);
+                t[b + 1 + k] = 6;
+                prog(
+                    format!("job 주인 {w}:슬롯 {slot} 의 collected.json 수거"),
+                    t,
+                );
             }
         }
         let busy = xs.iter().any(|&x| live15(x) || x == 4);
@@ -2663,157 +2742,204 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
         let some = xs.contains(&6);
         if !busy && failed {
             prog(
-                "job 주인:거부·죽은 슬롯이 있음 → 아무 사실도 채택하지 않고 끝남".to_string(),
-                owner_gone15(s),
+                format!("job 주인 {w}:거부·죽은 슬롯이 있음 → 아무 사실도 채택하지 않고 끝남"),
+                owner_gone15(s, j),
             );
         }
         let ready = if c.wait_all { !busy && all } else { some };
         if ready && lock == 0 {
             if c.adopt_recheck && !can_go {
                 prog(
-                    "job 주인:덧붙이기 직전에 표지·정지를 봄 → 쓰지 않고 끝남".to_string(),
-                    owner_gone15(s),
+                    format!("job 주인 {w}:덧붙이기 직전에 표지·정지를 봄 → 쓰지 않고 끝남"),
+                    owner_gone15(s, j),
                 );
             } else if !can_go {
                 viol(
-                    "job 주인:표지를 다시 보지 않고 evidence.review 채택".to_string(),
+                    format!("job 주인 {w}:표지를 다시 보지 않고 evidence.review 채택"),
                     "I12 표지·정지 뒤에 사실이 채택됨",
                 );
             } else if !all {
                 viol(
-                    "job 주인:수거된 슬롯만으로 evidence.review 채택".to_string(),
+                    format!("job 주인 {w}:수거된 슬롯만으로 evidence.review 채택"),
                     "I12 모든 슬롯이 수거되기 전에 사실이 채택됨",
                 );
             } else {
                 let mut t = *s;
-                t[5] = 0;
-                t[6] = 0;
-                t[7] = 0;
-                t[10] = 1;
+                t[b] = 0;
+                t[b + 1] = 0;
+                t[b + 2] = 0;
+                t[5] = 1;
                 prog(
-                    "job 주인:lock 아래에서 슬롯 번호 순으로 evidence.review·cost.call 기록"
-                        .to_string(),
+                    format!(
+                        "job 주인 {w}:lock 아래에서 슬롯 번호 순으로 evidence.review·cost.call 기록"
+                    ),
                     t,
                 );
             }
         }
     }
-    for k in 0..2 {
-        let slot = k as i32 + 1;
-        let x = xs[k];
-        let other_x = os[k];
-        if x == 1 && lock == 0 && can_go && joined15(other_x) && !c.slot_single_check {
-            viol(
-                format!("gate:슬롯 {slot} 가입"),
-                "I13 한 프로바이더에 리뷰어 둘(이전 job 의 고아 실행기의 잎이 살아 있음)",
-            );
-        }
-        if x == 1 && lock == 0 && (!can_go || !joined15(other_x)) {
-            let mut t = *s;
-            if can_go {
-                t[6 + k] = 2;
-                t[4] = slot;
-                prog(
-                    format!("gate:슬롯 {slot} 검사 통과, 리뷰어가 review-<seq>-{slot} 잎에 가입"),
-                    t,
-                );
-            } else {
-                t[6 + k] = 5;
-                prog(format!("gate:슬롯 {slot} 거부(run_not_live) → 건너뜀"), t);
-            }
-        }
-        if x == 2 && lock == slot {
-            if c.gate_recheck[k] && !can_go {
-                let mut t = *s;
-                t[6 + k] = 5;
-                t[4] = 0;
-                prog(
-                    format!("gate:슬롯 {slot} 재확인에서 표지를 봄 → 리뷰어를 끝내고 거부"),
-                    t,
-                );
-            } else if !can_go {
+    for j in 0..2 {
+        let b = OWN15[j];
+        let w = WHO15[j];
+        for k in 0..2 {
+            let slot = k as i32 + 1;
+            let (xi, oi, gi) = (b + 1 + k, b + 3 + k, b + 5 + k);
+            let (x, ox, g) = (s[xi], s[oi], s[gi]);
+            let (xl, ol) = (xlock15(j, k), olock15(j, k));
+            let x_other = joined_other15(s, xi, k);
+            if x == 1 && lock == 0 && can_go && x_other && !c.slot_single_check {
                 viol(
-                    format!("gate:슬롯 {slot} 승인"),
-                    "I11 표지·정지 뒤에 리뷰어가 가입 중에서 살아 있음으로 감",
+                    format!("gate:{w} 의 슬롯 {slot} 가입"),
+                    "I13 한 프로바이더에 리뷰어 둘(다른 job 의 실행기의 잎이 살아 있음)",
                 );
-            } else {
+            }
+            if x == 1 && lock == 0 && (!can_go || !x_other) {
                 let mut t = *s;
-                t[6 + k] = 3;
-                t[4] = 0;
+                if can_go {
+                    t[xi] = 2;
+                    t[4] = xl;
+                    prog(
+                        format!(
+                            "gate:{w} 의 슬롯 {slot} 검사 통과, 리뷰어가 review-<seq>-{slot} 잎에 가입"
+                        ),
+                        t,
+                    );
+                } else {
+                    t[xi] = 5;
+                    prog(
+                        format!("gate:{w} 의 슬롯 {slot} 거부(run_not_live) → 건너뜀"),
+                        t,
+                    );
+                }
+            }
+            if x == 2 && lock == xl {
+                if c.gate_recheck[k] && !can_go {
+                    let mut t = *s;
+                    t[xi] = 5;
+                    t[4] = 0;
+                    prog(
+                        format!(
+                            "gate:{w} 의 슬롯 {slot} 재확인에서 표지를 봄 → 리뷰어를 끝내고 거부"
+                        ),
+                        t,
+                    );
+                } else if !can_go {
+                    viol(
+                        format!("gate:{w} 의 슬롯 {slot} 승인"),
+                        "I11 표지·정지 뒤에 리뷰어가 가입 중에서 살아 있음으로 감",
+                    );
+                } else if admitted15(s) >= c.max_parallel {
+                    viol(
+                        format!("gate:{w} 의 슬롯 {slot} 승인"),
+                        "I14 run 에서 승인된 리뷰어 수가 review.max_parallel 을 넘음",
+                    );
+                } else {
+                    let mut t = *s;
+                    t[xi] = 3;
+                    t[4] = 0;
+                    prog(
+                        format!("gate:{w} 의 슬롯 {slot} 승인 바이트 → 리뷰어 exec, lock 해제"),
+                        t,
+                    );
+                }
+            }
+            if x == 3 {
+                let mut t = *s;
+                t[xi] = 4;
                 prog(
-                    format!("gate:슬롯 {slot} 승인 바이트 → 리뷰어 exec, lock 해제"),
+                    format!(
+                        "{w} 의 슬롯 {slot} 실행기:리뷰어 끝남 → 유출 검사 후 collected.json rename"
+                    ),
                     t,
                 );
             }
-        }
-        if x == 3 {
-            let mut t = *s;
-            t[6 + k] = 4;
-            prog(
-                format!("슬롯 {slot} 실행기:리뷰어 끝남 → 유출 검사 후 collected.json rename"),
-                t,
-            );
-        }
-        let ox = os[k];
-        if ox == 1 && lock == 0 && can_go && joined15(x) && !c.slot_single_check {
-            viol(
-                format!("슬롯 {slot} 의 고아 실행기:가입"),
-                "I13 한 프로바이더에 리뷰어 둘(새 job 의 슬롯 잎이 살아 있음)",
-            );
-        }
-        if ox == 1 && lock == 0 && (!can_go || !joined15(x)) {
-            let mut t = *s;
-            if can_go {
-                t[8 + k] = 2;
-                t[4] = slot + 2;
-                prog(
-                    format!("슬롯 {slot} 의 고아 실행기:게이트 검사 통과, 리뷰어 가입"),
-                    t,
-                );
-            } else {
-                t[8 + k] = 0;
-                prog(format!("슬롯 {slot} 의 고아 실행기:게이트 거부 → 끝남"), t);
-            }
-        }
-        if ox == 2 && lock == slot + 2 {
-            if c.gate_recheck[k] && !can_go {
-                let mut t = *s;
-                t[8 + k] = 0;
-                t[4] = 0;
-                prog(
-                    format!("슬롯 {slot} 의 고아 실행기:재확인에서 표지를 봄 → 거부"),
-                    t,
-                );
-            } else if !can_go {
+            let o_other = joined_other15(s, oi, k);
+            if ox == 1 && lock == 0 && can_go && o_other && !c.slot_single_check {
                 viol(
-                    format!("슬롯 {slot} 의 고아 실행기:승인"),
-                    "I11 표지·정지 뒤에 리뷰어가 가입 중에서 살아 있음으로 감",
+                    format!("{w} 의 슬롯 {slot} 고아 실행기:가입"),
+                    "I13 한 프로바이더에 리뷰어 둘(다른 job 의 실행기의 잎이 살아 있음)",
                 );
-            } else {
-                let mut t = *s;
-                t[8 + k] = 3;
-                t[4] = 0;
-                prog(format!("슬롯 {slot} 의 고아 실행기:승인 → 리뷰어 exec"), t);
             }
-        }
-        if ox == 3 {
-            let mut t = *s;
-            t[8 + k] = 0;
-            prog(
-                format!("슬롯 {slot} 의 고아 실행기:리뷰어 끝남, 결과는 버려짐"),
-                t,
-            );
-        }
-        if c.pdeathsig && ox != 0 && (lock == 0 || lock == slot + 2) {
-            let mut t = *s;
-            t[8 + k] = 0;
-            t[4] = 0;
-            prog(
-                format!(
-                    "슬롯 {slot} 의 고아 실행기:PDEATHSIG(SIGTERM) → lock 아래에서 자기 잎을 끝내고 끝남"
-                ),
-                t,
-            );
+            if ox == 1 && lock == 0 && (!can_go || !o_other) {
+                let mut t = *s;
+                if can_go {
+                    t[oi] = 2;
+                    t[4] = ol;
+                    prog(
+                        format!("{w} 의 슬롯 {slot} 고아 실행기:게이트 검사 통과, 리뷰어 가입"),
+                        t,
+                    );
+                } else {
+                    t[oi] = 0;
+                    t[gi] = 0;
+                    prog(
+                        format!("{w} 의 슬롯 {slot} 고아 실행기:게이트 거부 → 끝남"),
+                        t,
+                    );
+                }
+            }
+            if ox == 2 && lock == ol {
+                if c.gate_recheck[k] && !can_go {
+                    let mut t = *s;
+                    t[oi] = 0;
+                    t[gi] = 0;
+                    t[4] = 0;
+                    prog(
+                        format!("{w} 의 슬롯 {slot} 고아 실행기:재확인에서 표지를 봄 → 거부"),
+                        t,
+                    );
+                } else if !can_go {
+                    viol(
+                        format!("{w} 의 슬롯 {slot} 고아 실행기:승인"),
+                        "I11 표지·정지 뒤에 리뷰어가 가입 중에서 살아 있음으로 감",
+                    );
+                } else if c.claim_recheck && g == 1 {
+                    let mut t = *s;
+                    t[oi] = 0;
+                    t[gi] = 0;
+                    t[4] = 0;
+                    prog(
+                        format!(
+                            "{w} 의 슬롯 {slot} 고아 실행기:재확인에서 review-job 이 새 주인의 것 → 거부"
+                        ),
+                        t,
+                    );
+                } else if admitted15(s) >= c.max_parallel {
+                    viol(
+                        format!("{w} 의 슬롯 {slot} 고아 실행기:승인"),
+                        "I14 run 에서 승인된 리뷰어 수가 review.max_parallel 을 넘음",
+                    );
+                } else {
+                    let mut t = *s;
+                    t[oi] = 3;
+                    t[4] = 0;
+                    prog(
+                        format!("{w} 의 슬롯 {slot} 고아 실행기:승인 → 리뷰어 exec"),
+                        t,
+                    );
+                }
+            }
+            if ox == 3 {
+                let mut t = *s;
+                t[oi] = 0;
+                t[gi] = 0;
+                prog(
+                    format!("{w} 의 슬롯 {slot} 고아 실행기:리뷰어 끝남, 결과는 버려짐"),
+                    t,
+                );
+            }
+            if c.pdeathsig && ox != 0 && (lock == 0 || lock == ol) {
+                let mut t = *s;
+                t[oi] = 0;
+                t[gi] = 0;
+                t[4] = 0;
+                prog(
+                    format!(
+                        "{w} 의 슬롯 {slot} 고아 실행기:PDEATHSIG(SIGTERM) → lock 아래에서 자기 잎을 끝내고 끝남"
+                    ),
+                    t,
+                );
+            }
         }
     }
     if adopt == 1 && can_go && lock == 0 {
@@ -2878,7 +3004,7 @@ fn check15(name: &str, c: &Cfg15, must: &[&str], show: bool) -> bool {
         Some(cycle_class15),
         Some(term),
     );
-    let props = ["I6", "I11", "I12", "I13", "C", "L1", "L1e", "L2"];
+    let props = ["I6", "I11", "I12", "I13", "I14", "C", "L1", "L1e", "L2"];
     let ok = report(
         name,
         &res,
@@ -2909,7 +3035,7 @@ fn check15(name: &str, c: &Cfg15, must: &[&str], show: bool) -> bool {
 fn main15(show: bool) -> bool {
     let mut ok = true;
     println!(
-        "== 모델 15: 병렬 리뷰 슬롯(job 주인, 슬롯 실행기 둘, 고아 실행기, 리뷰어 둘)과 중단·일시정지·재개 =="
+        "== 모델 15: 병렬 리뷰 슬롯(job 주인 둘, 주인마다 슬롯 실행기 둘·고아 실행기, 리뷰어)과 중단·일시정지·재개 =="
     );
     ok &= check15(
         "설계(모든 장치 켬, max_parallel 2)",
@@ -2946,7 +3072,7 @@ fn main15(show: bool) -> bool {
         true,
     );
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
-    let muts: [(Cfg15, &str, &[&str]); 4] = [
+    let muts: [(Cfg15, &str, &[&str]); 7] = [
         (
             Cfg15 {
                 gate_recheck: [true, false],
@@ -2978,6 +3104,33 @@ fn main15(show: bool) -> bool {
             },
             "게이트 4단계의 같은 프로바이더 리뷰 잎 검사 끔",
             &["I13"],
+        ),
+        (
+            Cfg15 {
+                max_parallel: 1,
+                job_claim: false,
+                ..Cfg15::default()
+            },
+            "run 의 review-job 소유 끔(job 주인마다 셈, max_parallel 1)",
+            &["I14"],
+        ),
+        (
+            Cfg15 {
+                max_parallel: 1,
+                claim_leaf_check: false,
+                ..Cfg15::default()
+            },
+            "소유를 잡을 때 이전 job 의 리뷰 잎을 보지 않음(max_parallel 1)",
+            &["I14"],
+        ),
+        (
+            Cfg15 {
+                max_parallel: 1,
+                claim_recheck: false,
+                ..Cfg15::default()
+            },
+            "슬롯 6단계에서 review-job 소유를 다시 보지 않음(max_parallel 1)",
+            &["I14"],
         ),
     ];
     let mut n = 0;
