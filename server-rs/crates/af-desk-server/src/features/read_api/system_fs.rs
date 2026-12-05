@@ -663,10 +663,8 @@ mod tests {
 
     #[test]
     fn list_fs_directories_skips_git_probe_on_macos_tcc_protected_home_subdirs() {
-        let root = std::env::temp_dir().join(format!(
-            "af-tcc-fs-test-{}",
-            af_desk_db::write::new_uuid()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("af-tcc-fs-test-{}", af_desk_db::write::new_uuid()));
         let fake_home = root.join("home");
         let data_dir = root.join("data");
         fs::create_dir_all(&data_dir).expect("data dir");
@@ -679,8 +677,8 @@ mod tests {
             .expect("nested desktop git dir");
 
         let home_str = fake_home.display().to_string();
-        let home_payload = list_fs_directories_payload(None, false, &home_str, &data_dir)
-            .expect("list home");
+        let home_payload =
+            list_fs_directories_payload(None, false, &home_str, &data_dir).expect("list home");
         let entries = home_payload["entries"].as_array().expect("entries array");
 
         for protected in MACOS_TCC_PROTECTED_HOME_DIRS {
@@ -761,8 +759,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let locked_dir = fake_home.join("locked");
             fs::create_dir_all(&locked_dir).expect("locked dir");
-            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000))
-                .expect("chmod 000");
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
             let locked_str = locked_dir.display().to_string();
             let err = list_fs_directories_payload(Some(&locked_str), false, &home_str, &data_dir);
             fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755))
