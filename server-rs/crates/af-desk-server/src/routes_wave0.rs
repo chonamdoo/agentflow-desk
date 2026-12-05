@@ -53,6 +53,10 @@ pub struct HostResumeResponse {
 pub struct ErrorBody<'a> {
     pub code: &'a str,
     pub message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -444,7 +448,12 @@ pub fn json_error_opts(
     json_response_opts(
         status,
         &ErrorEnvelope {
-            error: ErrorBody { code, message },
+            error: ErrorBody {
+                code,
+                message,
+                capability: None,
+                reason: None,
+            },
         },
         csp_host,
         skip_csp,

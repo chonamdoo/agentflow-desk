@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use af_skill_bundle::lock::read_skill_lock_file;
 use af_skill_bundle::store::frontmatter::parse_skill_frontmatter;
 use af_skill_bundle::tree::compute_desk_body_v1;
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ pub const DEFAULT_OVERLAP_THRESHOLD: f64 = 0.55;
 pub const ALLOWLIST_SCHEMA_VERSION: u32 = 1;
 
 const CHECK_OVERLAP_USAGE: &str = "Usage:
-  desk-skills check-overlap --skills-root <dir> [--mcp-catalog <json>]... [--threshold <0..1>] [--allowlist <json>] [--format <human|json>] [--no-builtin-mcp]";
+  desk-skills check-overlap --skills-root <dir> [--mcp-catalog <json>]... [--threshold <0..1>] [--allowlist <json>] [--skills-lock <json>] [--format <human|json>] [--no-builtin-mcp]";
 
 const ENGLISH_STOPWORDS: &[&str] = &[
     "a", "about", "all", "an", "and", "any", "are", "as", "at", "be", "by", "can", "for", "from",
@@ -166,6 +167,7 @@ pub struct AllowlistEntry {
 pub struct OverlapConfig {
     pub threshold: f64,
     pub allowlist: Option<OverlapAllowlist>,
+    pub revoked: BTreeSet<(String, String)>,
 }
 
 impl Default for OverlapConfig {
@@ -173,6 +175,7 @@ impl Default for OverlapConfig {
         Self {
             threshold: DEFAULT_OVERLAP_THRESHOLD,
             allowlist: None,
+            revoked: BTreeSet::new(),
         }
     }
 }
@@ -373,9 +376,25 @@ pub fn run_overlap_cli(args: &[String]) -> Result<OverlapCliOutcome, OverlapCliE
         Some(path) => Some(load_allowlist_file(path).map_err(OverlapCliError::Failed)?),
         None => None,
     };
+    let revoked = match parsed.skills_lock_path.as_deref() {
+        Some(path) => read_skill_lock_file(path)
+            .map_err(|e| OverlapCliError::Failed(format!("{}: {e}", path.display())))?
+            .skills
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .releases
+                    .iter()
+                    .filter(|rel| rel.revoked)
+                    .map(|rel| (entry.id.clone(), rel.version.clone()))
+            })
+            .collect(),
+        None => BTreeSet::new(),
+    };
     let config = OverlapConfig {
         threshold: parsed.threshold,
         allowlist,
+        revoked,
     };
     let report = check_overlap(&skills, &mcp_tools, &config).map_err(OverlapCliError::Failed)?;
     let output = match parsed.format {
@@ -581,7 +600,7 @@ pub fn check_overlap(
 
     let mut raw_findings = Vec::new();
     detect_duplicate_skill_releases(skills, &mut raw_findings);
-    let active_skills = select_highest_semver_per_skill(skills);
+    let active_skills = select_highest_semver_per_skill(skills, &config.revoked);
 
     check_skill_pairs(&active_skills, config.threshold, &mut raw_findings);
     check_mcp_tool_pairs(mcp_tools, config.threshold, &mut raw_findings);
@@ -711,6 +730,7 @@ struct ParsedOverlapCliArgs {
     mcp_catalogs: Vec<PathBuf>,
     threshold: f64,
     allowlist_path: Option<PathBuf>,
+    skills_lock_path: Option<PathBuf>,
     format: ReportFormat,
     include_builtin_mcp: bool,
 }
@@ -723,6 +743,7 @@ fn parse_overlap_cli_args(args: &[String]) -> Result<ParsedCliAction, OverlapCli
     let mut threshold = DEFAULT_OVERLAP_THRESHOLD;
     let mut threshold_seen = false;
     let mut allowlist_path: Option<PathBuf> = None;
+    let mut skills_lock_path: Option<PathBuf> = None;
     let mut format = ReportFormat::Human;
     let mut format_seen = false;
     let mut include_builtin_mcp = true;
@@ -771,6 +792,16 @@ fn parse_overlap_cli_args(args: &[String]) -> Result<ParsedCliAction, OverlapCli
                 }
                 allowlist_path = Some(PathBuf::from(next_cli_value(args, &mut i, "--allowlist")?));
             }
+            "--skills-lock" => {
+                if skills_lock_path.is_some() {
+                    return Err(usage("Duplicate '--skills-lock' flag".to_string()));
+                }
+                skills_lock_path = Some(PathBuf::from(next_cli_value(
+                    args,
+                    &mut i,
+                    "--skills-lock",
+                )?));
+            }
             "--format" => {
                 if format_seen {
                     return Err(usage("Duplicate '--format' flag".to_string()));
@@ -806,6 +837,7 @@ fn parse_overlap_cli_args(args: &[String]) -> Result<ParsedCliAction, OverlapCli
         mcp_catalogs,
         threshold,
         allowlist_path,
+        skills_lock_path,
         format,
         include_builtin_mcp,
     }))
@@ -1070,9 +1102,15 @@ fn detect_duplicate_skill_releases(skills: &[SkillRecord], findings: &mut Vec<Ov
     }
 }
 
-fn select_highest_semver_per_skill(skills: &[SkillRecord]) -> Vec<&SkillRecord> {
+fn select_highest_semver_per_skill<'a>(
+    skills: &'a [SkillRecord],
+    revoked: &BTreeSet<(String, String)>,
+) -> Vec<&'a SkillRecord> {
     let mut best_by_id: BTreeMap<&str, &SkillRecord> = BTreeMap::new();
-    for skill in skills {
+    for skill in skills
+        .iter()
+        .filter(|s| !revoked.contains(&(s.id.clone(), s.version.clone())))
+    {
         best_by_id
             .entry(skill.id.as_str())
             .and_modify(|current| {

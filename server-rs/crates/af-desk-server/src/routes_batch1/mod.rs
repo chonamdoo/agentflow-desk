@@ -17,6 +17,7 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 
+use crate::capability::ProbeCtx;
 use crate::config::HostMode;
 use crate::model_discovery::ModelDiscoveryCache;
 use crate::routes_wave0::{HostRuntimeState, json_error_opts};
@@ -32,6 +33,7 @@ pub struct Batch1Context<'a> {
     pub skip_csp: bool,
     pub host_mode: HostMode,
     pub raw_query: Option<&'a str>,
+    pub capability_probe: ProbeCtx<'a>,
 }
 
 pub async fn try_handle_batch1(

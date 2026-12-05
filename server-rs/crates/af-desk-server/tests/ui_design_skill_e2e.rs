@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+use std::cmp::Ordering;
 use std::fs;
 use std::path::PathBuf;
 
 use af_desk_db::DeskDb;
 use af_desk_server::routes_batch3::bots_platform::{
-    backfill_default_bot_skills_on_boot, ensure_default_skills_for_bot, is_ui_design_bot,
+    backfill_default_bot_skills_on_boot, compare_stable_first, ensure_default_skills_for_bot,
+    is_ui_design_bot,
 };
 use af_skill_bundle::registry::find_reviewed_release;
 use serde_json::{Value, json};
@@ -62,9 +64,9 @@ fn ui_design_bot_auto_equips_and_backfills_multi_platform_ui_design_release() {
     let db =
         DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
 
-    let expected_release = find_reviewed_release("multi-platform-ui-design", "1.0.0")
+    let expected_release = find_reviewed_release("multi-platform-ui-design", "1.0.1")
         .expect("load reviewed releases")
-        .expect("multi-platform-ui-design@1.0.0 must exist");
+        .expect("multi-platform-ui-design@1.0.1 must exist");
 
     let bot = db
         .create_bot(&json!({
@@ -93,7 +95,7 @@ fn ui_design_bot_auto_equips_and_backfills_multi_platform_ui_design_release() {
         .iter()
         .find(|s| s.get("skillId").and_then(Value::as_str) == Some("multi-platform-ui-design"))
         .expect("multi-platform-ui-design installed");
-    assert_eq!(installed["version"], "1.0.0");
+    assert_eq!(installed["version"], "1.0.1");
     assert_eq!(
         installed["treeSha256"],
         expected_release.release.tree.sha256
@@ -121,4 +123,135 @@ fn ui_design_bot_auto_equips_and_backfills_multi_platform_ui_design_release() {
             .iter()
             .any(|s| s.get("skillId").and_then(Value::as_str) == Some("multi-platform-ui-design"))
     );
+}
+
+#[test]
+fn boot_backfill_moves_a_bot_off_a_revoked_default_release() {
+    let tmp = TempRoot::new("revoked-upgrade");
+    let data_dir = tmp.path.join("data");
+    fs::create_dir_all(&data_dir).expect("create data dir");
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let revoked = find_reviewed_release("multi-platform-ui-design", "1.0.0")
+        .expect("load reviewed releases")
+        .expect("multi-platform-ui-design@1.0.0 must exist");
+    assert!(revoked.release.revoked);
+    let live = find_reviewed_release("multi-platform-ui-design", "1.0.1")
+        .expect("load reviewed releases")
+        .expect("multi-platform-ui-design@1.0.1 must exist");
+
+    let bot = db
+        .create_bot(&json!({
+            "slug": "ui-design",
+            "displayName": "UI 디자인",
+            "kind": "assistant",
+            "role": "4플랫폼 UI 설계",
+            "autonomyLevel": 0,
+            "originTemplateId": "ui-design"
+        }))
+        .expect("create ui-design bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+    let bots_root = data_dir.join("bots");
+    assert!(
+        ensure_default_skills_for_bot(&db, &bots_root, &bot_id, "ui-design", Some("ui-design"))
+            .expect("auto equip")
+    );
+    db.with_conn(|conn| {
+        for table in ["bot_skills", "bot_skill_catalog"] {
+            conn.execute(
+                &format!(
+                    "UPDATE {table} SET git_commit = ?1, tree_sha256 = ?2 WHERE bot_id = ?3 AND skill_id = ?4"
+                ),
+                [
+                    revoked.release.source.base_commit.as_str(),
+                    revoked.release.tree.sha256.as_str(),
+                    bot_id.as_str(),
+                    "multi-platform-ui-design",
+                ],
+            )?;
+        }
+        conn.execute(
+            "UPDATE bot_skill_catalog SET version = '1.0.0' WHERE bot_id = ?1 AND skill_id = ?2",
+            [bot_id.as_str(), "multi-platform-ui-design"],
+        )?;
+        Ok(())
+    })
+    .expect("pin the bot to the revoked release");
+    let installed_dir = bots_root
+        .join(&bot_id)
+        .join("skills/multi-platform-ui-design");
+    fs::remove_dir_all(&installed_dir).expect("remove installed skill dir");
+    for (rel, bytes) in &revoked.files {
+        let path = installed_dir.join(rel);
+        fs::create_dir_all(path.parent().expect("file parent")).expect("create stale dir");
+        fs::write(&path, bytes).expect("write stale revoked file");
+    }
+    assert!(
+        fs::read_to_string(installed_dir.join("references/platform-token-mapping.md"))
+            .expect("read stale reference")
+            .contains("`env(safe-area-inset-*)`")
+    );
+
+    let installed_tree = |db: &DeskDb| {
+        db.list_bot_skills(&bot_id)
+            .expect("list bot skills")
+            .iter()
+            .find(|s| s.get("skillId").and_then(Value::as_str) == Some("multi-platform-ui-design"))
+            .map(|s| (s["version"].clone(), s["treeSha256"].clone()))
+            .expect("multi-platform-ui-design installed")
+    };
+    assert_eq!(
+        installed_tree(&db),
+        (json!("1.0.0"), json!(revoked.release.tree.sha256))
+    );
+
+    let equipped = backfill_default_bot_skills_on_boot(&db, &data_dir).expect("boot backfill");
+    assert_eq!(equipped, 1);
+    assert_eq!(
+        installed_tree(&db),
+        (json!("1.0.1"), json!(live.release.tree.sha256))
+    );
+    assert_eq!(
+        backfill_default_bot_skills_on_boot(&db, &data_dir).expect("second boot backfill"),
+        0
+    );
+
+    let canon_bots_root = fs::canonicalize(&data_dir)
+        .expect("canon data")
+        .join("bots");
+    let resolved = db
+        .resolve_pinned_bot_skill_for_turn(&bot_id, &canon_bots_root, "multi-platform-ui-design")
+        .expect("resolve upgraded skill from disk");
+    let binding = resolved.release_binding.expect("verified release binding");
+    assert_eq!(binding.version, "1.0.1");
+    assert_eq!(binding.tree_sha256, live.release.tree.sha256);
+    let reference = fs::read_to_string(
+        canon_bots_root
+            .join(&bot_id)
+            .join("skills/multi-platform-ui-design/references/platform-token-mapping.md"),
+    )
+    .expect("read installed reference");
+    assert!(reference.contains("CSS `env()` + `safe-area-inset-*`"));
+    assert!(!reference.contains("`env(safe-area-inset-*)`"));
+}
+
+#[test]
+fn default_skill_upgrade_prefers_stable_releases() {
+    assert_eq!(
+        compare_stable_first("1.0.0", "1.0.0-rc.1"),
+        Ordering::Greater
+    );
+    assert_eq!(
+        compare_stable_first("1.0.1", "1.0.2-rc.1"),
+        Ordering::Greater
+    );
+    assert_eq!(compare_stable_first("1.0.1", "1.0.0"), Ordering::Greater);
+    assert_eq!(
+        compare_stable_first("1.0.0-rc.2", "1.0.0-rc.10"),
+        Ordering::Less
+    );
+    let picked = ["1.0.0", "1.0.2-rc.1", "1.0.1", "1.0.0-rc.1"]
+        .into_iter()
+        .max_by(|a, b| compare_stable_first(a, b));
+    assert_eq!(picked, Some("1.0.1"));
 }

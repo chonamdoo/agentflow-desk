@@ -38,7 +38,10 @@ and pixel density, and the frames are drawn 1:1, edge to edge.
    `viewport` message: the first size at once, then debounced (120 ms after the resize
    settles, at least every 400 ms during a long drag). DPR changes (another screen, zoom)
    re-report.
-2. **One viewer owns the size** (`apps/server/src/realtime/browser-viewport.ts`). The first
+2. **One viewer owns the size** (was `apps/server/src/realtime/browser-viewport.ts`, removed in
+   `1c2b7368e`; `/ws/browser` is now relayed by
+   `server-rs/crates/af-desk-server/src/features/realtime/ws_hub.rs:136`, and whether the Rust
+   relay keeps the ownership rule below is [미확인]). The first
    viewer to report owns it. Another viewer takes it over by *claiming*: its window gains
    focus, the panel is pressed, or a fixed size is picked. The page follows the owner's
    reports; the others are remembered. When the owner leaves, the viewer that claimed most

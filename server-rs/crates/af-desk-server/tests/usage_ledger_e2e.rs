@@ -213,15 +213,15 @@ case "$*" in
         printf '%s\n' '{{"type":"item.completed","item":{{"id":"ci1","type":"agent_message","text":"part 1"}}}}'
         printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":80,"cached_input_tokens":0,"output_tokens":20}}}}'
         ;;
-      *"codex-interrupt-t2"*)
-        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-int-t1"}}'
-        printf '%s\n' '{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":30,"cached_input_tokens":0,"output_tokens":10}}}}}}'
-        /bin/sleep 5
-        ;;
       *"codex-interrupt-t3"*)
         printf '%s\n' '{{"type":"thread.started","thread_id":"codex-int-t1"}}'
         printf '%s\n' '{{"type":"item.completed","item":{{"id":"ci3","type":"agent_message","text":"resumed after cancel"}}}}'
         printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":120,"cached_input_tokens":0,"output_tokens":40}}}}'
+        ;;
+      *"codex-interrupt-t2"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"codex-int-t1"}}'
+        printf '%s\n' '{{"type":"token_count","info":{{"last_token_usage":{{"input_tokens":30,"cached_input_tokens":0,"output_tokens":10}}}}}}'
+        /bin/sleep 5
         ;;
       *"queue-first-slow"*)
         /bin/sleep 0.15
@@ -715,6 +715,14 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         .to_string();
     let long_snap = fx.wait_session_idle(&long_sid, 1).await;
     assert_eq!(long_snap["turns"][0]["status"], "completed");
+    let long_texts: Vec<&str> = long_snap["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|rec| rec["item"]["kind"] == "assistant_message")
+        .filter_map(|rec| rec["item"]["text"].as_str())
+        .collect();
+    assert_eq!(long_texts, vec!["long output ok"], "{long_snap}");
     let (status, long_usage) = fx
         .request(
             Method::GET,
@@ -891,7 +899,7 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
 }
 
 #[tokio::test]
-async fn when_busy_queue_codex_cancel_resume_and_agy_thinking_tokens_work_end_to_end() {
+async fn when_busy_queue_runs_followup_after_first_turn_end_to_end() {
     let fx = Fixture::start("2026-12-01T00:00:00Z").await;
     let repo_dir = fx.root.join("repo");
     fs::create_dir_all(&repo_dir).expect("repo dir");
@@ -935,6 +943,15 @@ async fn when_busy_queue_codex_cancel_resume_and_agy_thinking_tokens_work_end_to
         .filter_map(|rec| rec["item"]["text"].as_str())
         .collect();
     assert_eq!(texts, vec!["first queued reply", "second queued reply"]);
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn codex_interrupt_then_resume_records_usage_deltas_end_to_end() {
+    let fx = Fixture::start("2026-12-01T00:00:00Z").await;
+    let repo_dir = fx.root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
 
     let (st, int_sess) = fx
         .request(
@@ -986,6 +1003,15 @@ async fn when_busy_queue_codex_cancel_resume_and_agy_thinking_tokens_work_end_to
         .await;
     assert_eq!(st, StatusCode::OK, "{int_usage}");
     assert_eq!(int_usage["totals"]["totalTokens"], 160, "{int_usage}");
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn agy_thinking_tokens_are_recorded_and_priced_end_to_end() {
+    let fx = Fixture::start("2026-12-01T00:00:00Z").await;
+    let repo_dir = fx.root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
 
     let (st, agy_sess) = fx
         .request(

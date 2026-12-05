@@ -19,6 +19,7 @@ use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
     redacted_marker,
 };
+use af_skills_mcp::overlap::compare_semver;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -58,7 +59,7 @@ const FORBIDDEN_SKILL_PATH_SEGMENTS: &[&str] = &[".git", ".agent-flow", "agent-f
 const DEEP_RESEARCH_SKILL_ID: &str = "deep-research";
 const DEEP_RESEARCH_SKILL_VERSION: &str = "1.0.0";
 const MULTI_PLATFORM_UI_DESIGN_SKILL_ID: &str = "multi-platform-ui-design";
-const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.0";
+const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.1";
 
 pub fn is_market_research_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     let template_match = origin_template_id
@@ -109,34 +110,62 @@ pub fn ensure_default_skills_for_bot(
         return Ok(false);
     };
     let releases = af_skill_bundle::registry::reviewed_releases().map_err(|e| e.to_string())?;
-    let Some(release) = releases
-        .iter()
-        .find(|r| r.id == skill_id && r.release.version == skill_version)
-    else {
-        return Ok(false);
-    };
-    if release.release.revoked {
-        return Ok(false);
-    }
     let existing = db.list_bot_skills(bot_id).map_err(|e| e.to_string())?;
-    let already_installed = existing.iter().any(|skill| {
-        skill
-            .get("skillId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| id == skill_id)
-    });
-    if already_installed {
-        return Ok(false);
-    }
+    let installed_tree = existing
+        .iter()
+        .find(|skill| skill.get("skillId").and_then(Value::as_str) == Some(skill_id))
+        .map(|skill| {
+            skill
+                .get("treeSha256")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        });
+    let release = match installed_tree {
+        None => {
+            let Some(release) = releases
+                .iter()
+                .find(|r| r.id == skill_id && r.release.version == skill_version)
+            else {
+                return Ok(false);
+            };
+            if release.release.revoked {
+                return Ok(false);
+            }
+            release
+        }
+        Some(tree) => {
+            let on_revoked = releases
+                .iter()
+                .any(|r| r.id == skill_id && r.release.revoked && r.release.tree.sha256 == tree);
+            if !on_revoked {
+                return Ok(false);
+            }
+            let Some(release) = releases
+                .iter()
+                .filter(|r| r.id == skill_id && !r.release.revoked)
+                .max_by(|a, b| compare_stable_first(&a.release.version, &b.release.version))
+            else {
+                return Ok(false);
+            };
+            release
+        }
+    };
     db.install_bot_skill_release(
         bot_id,
         bots_root,
         skill_id,
-        skill_version,
+        &release.release.version,
         &release.release.tree.sha256,
     )
     .map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+pub fn compare_stable_first(left: &str, right: &str) -> std::cmp::Ordering {
+    let is_stable = |v: &str| !v.split('+').next().unwrap_or(v).contains('-');
+    is_stable(left)
+        .cmp(&is_stable(right))
+        .then_with(|| compare_semver(left, right))
 }
 
 pub fn backfill_default_bot_skills_on_boot(
@@ -2084,6 +2113,76 @@ async fn handle_room_card_commit(
             db_error_response(err, &b1)
         }
     }
+}
+
+fn library_sha256_or_null(raw: &Value) -> Value {
+    match raw.as_str() {
+        Some(s)
+            if s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
+        {
+            Value::String(s.to_string())
+        }
+        _ => Value::Null,
+    }
+}
+
+fn page_library_entry(page: &Value) -> Value {
+    json!({
+        "id": page["pageId"],
+        "botId": page["botId"],
+        "category": "pages",
+        "subtype": "bot_page",
+        "title": page["title"],
+        "integrity": "DRAFT",
+        "expectedSha256": library_sha256_or_null(&page["compiledSha256"]),
+        "observedSha256": Value::Null,
+        "visibility": page["visibility"],
+        "version": page["currentVersion"],
+        "updatedAt": page["updatedAt"],
+    })
+}
+
+fn playbook_library_entry(playbook: &Value) -> Value {
+    let expected = library_sha256_or_null(&playbook["playbookSha256"]);
+    let approved = playbook["status"] == "owner_approved";
+    let integrity = match (approved, expected.is_null()) {
+        (true, false) => "SEALED",
+        (true, true) => "TAMPERED",
+        (false, _) => "DRAFT",
+    };
+    let mut entry = json!({
+        "id": playbook["playbookId"],
+        "botId": playbook["botId"],
+        "category": "apps",
+        "subtype": "playbook",
+        "title": playbook["name"],
+        "integrity": integrity,
+        "expectedSha256": expected,
+        "observedSha256": Value::Null,
+        "updatedAt": playbook["updatedAt"],
+    });
+    if integrity == "TAMPERED" {
+        entry["tamperReason"] = json!("approved_app_missing_valid_digest");
+    }
+    entry
+}
+
+const MAX_RENDERED_LIBRARY_ROWS: usize = 50;
+
+fn sort_and_cap_library_entries(entries: &mut Vec<Value>) {
+    entries.sort_by(|a, b| {
+        let a_at = a["updatedAt"].as_i64().unwrap_or(i64::MIN);
+        let b_at = b["updatedAt"].as_i64().unwrap_or(i64::MIN);
+        b_at.cmp(&a_at).then_with(|| {
+            a["id"]
+                .as_str()
+                .unwrap_or_default()
+                .cmp(b["id"].as_str().unwrap_or_default())
+        })
+    });
+    entries.truncate(MAX_RENDERED_LIBRARY_ROWS);
 }
 
 fn parse_health_summary_days(raw: Option<&str>) -> Result<u32, String> {
@@ -4452,17 +4551,16 @@ async fn handle_bot_subroute(
         let bid = bot_id.clone();
         let res = run_db(ctx.db, move |db| {
             let pages = db.list_bot_pages(&bid)?;
-            let skills = db.list_bot_skills(&bid)?;
             let playbooks = db.list_bot_playbooks(&bid)?;
-            Ok((pages, skills, playbooks))
+            Ok((pages, playbooks))
         })
         .await;
         return Some(match res {
-            Ok((pages, skills, playbooks)) => {
-                let mut entries = Vec::with_capacity(pages.len() + skills.len() + playbooks.len());
-                entries.extend(pages);
-                entries.extend(skills);
-                entries.extend(playbooks);
+            Ok((pages, playbooks)) => {
+                let mut entries = Vec::with_capacity(pages.len() + playbooks.len());
+                entries.extend(pages.iter().map(page_library_entry));
+                entries.extend(playbooks.iter().map(playbook_library_entry));
+                sort_and_cap_library_entries(&mut entries);
                 let total = entries.len();
                 json_response_opts(
                     StatusCode::OK,

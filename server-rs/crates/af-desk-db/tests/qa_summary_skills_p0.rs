@@ -765,14 +765,34 @@ fn legacy_promoted_skill_with_dotfile_and_large_asset_resolves_cleanly() {
 }
 
 #[test]
-fn all_72_reviewed_desk_releases_install_and_resolve_via_bot_pin() {
+fn non_revoked_desk_releases_install_via_bot_pin_and_revoked_ones_are_refused() {
     let db = open_db();
     seed_project_and_bot(&db);
     let bots_root = temp_bots_root("all-72-bot-pins");
 
     let releases = reviewed_releases().expect("reviewed releases");
-    assert!(releases.len() >= 72);
-    for rel in releases {
+    let (revoked, live): (Vec<_>, Vec<_>) = releases.iter().partition(|r| r.release.revoked);
+    assert!(live.len() >= 72);
+    assert!(!revoked.is_empty());
+    for rel in revoked {
+        let err = db
+            .install_bot_skill_release(
+                "bot-qa",
+                &bots_root,
+                &rel.id,
+                &rel.release.version,
+                &rel.release.tree.sha256,
+            )
+            .expect_err("revoked release must not install");
+        match err {
+            DbError::Conflict { code, .. } => assert_eq!(code, "release_revoked"),
+            other => panic!(
+                "expected release_revoked for {}@{}, got {other:?}",
+                rel.id, rel.release.version
+            ),
+        }
+    }
+    for rel in live {
         let installed = db
             .install_bot_skill_release(
                 "bot-qa",

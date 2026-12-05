@@ -20,6 +20,7 @@ if [[ ! -x "${SKILLS_CI_HELPER_BIN}" ]]; then
   exit 1
 fi
 
+REPO_LOCK="${REPO_ROOT}/skills/skills.lock.json"
 STUB_BIN="${TMP_DIR}/stub-bin"
 STUB_LOG="${TMP_DIR}/skillevaluator-calls.log"
 mkdir -p "${STUB_BIN}"
@@ -98,14 +99,14 @@ metadata:
 Verify ALTER TABLE statements avoid full table locks.
 EOF
 
-echo "==> [smoke 1/4] Clean multi-version fixture runs tier1 on ALL releases and keeps tier2 disabled even with OPENAI_API_KEY"
+echo "==> [smoke 1/10] Clean multi-version fixture runs tier1 on ALL releases and keeps tier2 disabled even with OPENAI_API_KEY"
 : > "${STUB_LOG}"
 OUT_1="${TMP_DIR}/smoke1.out"
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
   AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
   OPENAI_API_KEY="sk-dummy-must-never-trigger-tier2" \
-  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}/" --require-skillevaluator --skip-cargo-tests \
+  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}/" --base-lock "${REPO_LOCK}" --require-skillevaluator --skip-cargo-tests \
   | tee "${OUT_1}"
 
 grep -q "tier2: disabled by default" "${OUT_1}" || {
@@ -133,7 +134,7 @@ if grep -qE "^(doctor|similarity-check)\|" "${STUB_LOG}"; then
   exit 1
 fi
 
-echo "==> [smoke 2/4] Opting in with --enable-tier2-embeddings stages ONLY highest SemVer (1.10.0, not 1.9.0) for similarity-check"
+echo "==> [smoke 2/10] Opting in with --enable-tier2-embeddings stages ONLY highest SemVer (1.10.0, not 1.9.0) for similarity-check"
 : > "${STUB_LOG}"
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
@@ -142,6 +143,7 @@ PATH="${STUB_BIN}:${PATH}" \
   SKILL_EVAL_EMBEDDING_BASE_URL="http://127.0.0.1:11434/v1" \
   bash "${CI_SCRIPT}" \
     --skills-root "${CLEAN_ROOT}" \
+    --base-lock "${REPO_LOCK}" \
     --require-skillevaluator \
     --enable-tier2-embeddings \
     --skip-cargo-tests
@@ -163,12 +165,12 @@ mkdir -p "${DUP_ROOT}/alpha-copy/1.0.0"
 sed 's/^name: alpha-check$/name: alpha-copy/' "${CLEAN_ROOT}/alpha-check/1.10.0/SKILL.md" \
   > "${DUP_ROOT}/alpha-copy/1.0.0/SKILL.md"
 
-echo "==> [smoke 3/4] Duplicate/overlapping skill fixture must fail with exit 1"
+echo "==> [smoke 3/10] Duplicate/overlapping skill fixture must fail with exit 1"
 set +e
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
   AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
-  bash "${CI_SCRIPT}" --skills-root "${DUP_ROOT}" --require-skillevaluator --skip-cargo-tests
+  bash "${CI_SCRIPT}" --skills-root "${DUP_ROOT}" --base-lock "${REPO_LOCK}" --require-skillevaluator --skip-cargo-tests
 DUP_EC=$?
 set -e
 if [[ "${DUP_EC}" -ne 1 ]]; then
@@ -193,16 +195,141 @@ cat > "${BAD_MCP}" <<'EOF'
 }
 EOF
 
-echo "==> [smoke 4/4] Colliding MCP server tool fixture must fail with exit 1"
+echo "==> [smoke 4/10] Colliding MCP server tool fixture must fail with exit 1"
 set +e
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
   AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
-  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}" --mcp-catalog "${BAD_MCP}" --require-skillevaluator --skip-cargo-tests
+  bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}" --mcp-catalog "${BAD_MCP}" --base-lock "${REPO_LOCK}" --require-skillevaluator --skip-cargo-tests
 MCP_EC=$?
 set -e
 if [[ "${MCP_EC}" -ne 1 ]]; then
   echo "ERROR: expected exit code 1 for colliding MCP catalog fixture, got ${MCP_EC}" >&2
+  exit 1
+fi
+
+command -v jq >/dev/null 2>&1 || {
+  echo "ERROR: jq is required to build the skills lock fixtures for smoke steps 5-8; install jq and rerun" >&2
+  exit 1
+}
+
+MPUD='.skills[] | select(.id == "multi-platform-ui-design") | .releases[]'
+UNREVOKED_BASE="${TMP_DIR}/unrevoked-base.lock.json"
+jq "(${MPUD} | select(.version == \"1.0.0\") | .revoked) = false" "${REPO_LOCK}" > "${UNREVOKED_BASE}"
+
+echo "==> [smoke 5/10] Revoked multi-platform-ui-design@1.0.0, unchanged since the base lock, skips tier1 but stays in the overlap release set"
+: > "${STUB_LOG}"
+OUT_5="${TMP_DIR}/smoke5.out"
+PATH="${STUB_BIN}:${PATH}" \
+  AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
+  bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --base-lock "${UNREVOKED_BASE}" --require-skillevaluator --skip-cargo-tests \
+  | tee "${OUT_5}"
+
+SKILL_MD_COUNT="$(find "${REPO_ROOT}/skills/desk" -name SKILL.md | wc -l | tr -d ' ')"
+grep -q "releases=${SKILL_MD_COUNT}," "${OUT_5}" || {
+  echo "ERROR: expected the overlap check to count all ${SKILL_MD_COUNT} releases including the revoked one" >&2
+  exit 1
+}
+grep -q "tier1: skip multi-platform-ui-design@1.0.0 (revoked in skills lock, unchanged since base lock)" "${OUT_5}" || {
+  echo "ERROR: expected tier1 skip notice for revoked multi-platform-ui-design@1.0.0" >&2
+  exit 1
+}
+if grep -q "^tier1|multi-platform-ui-design@1.0.0|" "${STUB_LOG}"; then
+  echo "ERROR: tier1 must NOT run on revoked multi-platform-ui-design@1.0.0; stub log:" >&2
+  cat "${STUB_LOG}" >&2
+  exit 1
+fi
+grep -q "^tier1|multi-platform-ui-design@1.0.1|" "${STUB_LOG}" || {
+  echo "ERROR: expected tier1 to run on multi-platform-ui-design@1.0.1; stub log:" >&2
+  cat "${STUB_LOG}" >&2
+  exit 1
+}
+
+expect_ci_exit_1() {
+  local label="$1"
+  local expected_code="$2"
+  shift 2
+  local out="${TMP_DIR}/expect-exit-1.out"
+  set +e
+  PATH="${STUB_BIN}:${PATH}" \
+    AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+    AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
+    bash "${CI_SCRIPT}" --skills-root "${CLEAN_ROOT}" --require-skillevaluator --skip-cargo-tests "$@" \
+    > "${out}" 2>&1
+  local ec=$?
+  set -e
+  cat "${out}"
+  if [[ "${ec}" -ne 1 ]]; then
+    echo "ERROR: expected exit code 1 for ${label}, got ${ec}" >&2
+    exit 1
+  fi
+  grep -q "^${expected_code}: " "${out}" || {
+    echo "ERROR: expected ${expected_code} in the output for ${label}" >&2
+    exit 1
+  }
+}
+
+UNREVOKED_LOCK="${TMP_DIR}/unrevoked.lock.json"
+cp "${UNREVOKED_BASE}" "${UNREVOKED_LOCK}"
+echo "==> [smoke 6/10] Unrevoking multi-platform-ui-design@1.0.0 against the base lock must fail with exit 1"
+expect_ci_exit_1 "unrevoked release" release_unrevoked --skills-lock "${UNREVOKED_LOCK}" --base-lock "${REPO_LOCK}"
+
+BORN_LOCK="${TMP_DIR}/born-revoked.lock.json"
+BORN_BASE="${TMP_DIR}/born-revoked-base.lock.json"
+jq "(${MPUD} | select(.version == \"1.0.1\") | .revoked) = true" "${REPO_LOCK}" > "${BORN_LOCK}"
+jq '(.skills[] | select(.id == "multi-platform-ui-design") | .releases) |= map(select(.version != "1.0.1"))' "${REPO_LOCK}" > "${BORN_BASE}"
+echo "==> [smoke 7/10] A release added already revoked must fail with exit 1"
+expect_ci_exit_1 "born-revoked release" release_born_revoked --skills-lock "${BORN_LOCK}" --base-lock "${BORN_BASE}"
+
+MODIFIED_BASE="${TMP_DIR}/modified-base.lock.json"
+jq "(${MPUD} | select(.version == \"1.0.0\")) |= (.revoked = false | .tree.sha256 = \"$(printf '0%.0s' {1..64})\")" "${REPO_LOCK}" > "${MODIFIED_BASE}"
+echo "==> [smoke 8/10] Revoking and modifying a release in one change must fail with exit 1"
+expect_ci_exit_1 "revoked and modified release" release_rewritten --base-lock "${MODIFIED_BASE}"
+
+echo "==> [smoke 9/10] A base ref that resolves to HEAD counts as no base, so tier1 also runs on revoked releases"
+: > "${STUB_LOG}"
+OUT_9="${TMP_DIR}/smoke9.out"
+PATH="${STUB_BIN}:${PATH}" \
+  AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
+  bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --base-ref HEAD --require-skillevaluator --skip-cargo-tests \
+  | tee "${OUT_9}"
+
+grep -q "Base ref HEAD resolves to HEAD; treating it as no base" "${OUT_9}" || {
+  echo "ERROR: expected the HEAD base ref to be treated as no base" >&2
+  exit 1
+}
+if grep -q "tier1: skip " "${OUT_9}"; then
+  echo "ERROR: tier1 must not skip any release without a base lock" >&2
+  exit 1
+fi
+grep -q "^tier1|multi-platform-ui-design@1.0.0|" "${STUB_LOG}" || {
+  echo "ERROR: expected tier1 to run on revoked multi-platform-ui-design@1.0.0 without a base lock; stub log:" >&2
+  cat "${STUB_LOG}" >&2
+  exit 1
+}
+
+echo "==> [smoke 10/10] A workflow_dispatch run uses HEAD^1 as the base ref, so the revoked release unchanged there skips tier1"
+: > "${STUB_LOG}"
+OUT_10="${TMP_DIR}/smoke10.out"
+PATH="${STUB_BIN}:${PATH}" \
+  AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
+  AF_SKILLS_CI_HELPER_BIN="${SKILLS_CI_HELPER_BIN}" \
+  bash "${CI_SCRIPT}" --skills-root "${REPO_ROOT}/skills/desk" --base-ref HEAD^1 --require-skillevaluator --skip-cargo-tests \
+  | tee "${OUT_10}"
+
+grep -q "Verifying skills lock against base lock" "${OUT_10}" || {
+  echo "ERROR: expected the HEAD^1 base ref to be verified as a base lock" >&2
+  exit 1
+}
+grep -q "tier1: skip multi-platform-ui-design@1.0.0 (revoked in skills lock, unchanged since base lock)" "${OUT_10}" || {
+  echo "ERROR: expected tier1 skip notice for revoked multi-platform-ui-design@1.0.0 with the HEAD^1 base ref" >&2
+  exit 1
+}
+if grep -q "^tier1|multi-platform-ui-design@1.0.0|" "${STUB_LOG}"; then
+  echo "ERROR: tier1 must NOT run on revoked multi-platform-ui-design@1.0.0 with the HEAD^1 base ref; stub log:" >&2
+  cat "${STUB_LOG}" >&2
   exit 1
 fi
 

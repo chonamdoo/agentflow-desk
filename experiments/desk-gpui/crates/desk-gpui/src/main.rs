@@ -70,7 +70,7 @@ use desk_protocol::{
     ConnectorGateState, DeskState, DiffScope, ExternalConnectorKind, ExternalConnectorStatus,
     HostMode, InboxItemStatus, ProjectRemoveBlocker, ProviderAccountWithStatus,
     ResumableSessionEntry, StartSessionOutcome, TokenCountsSummary, UsageReportResponse,
-    UsageSessionSummary, WalkthroughGraph,
+    UsageSessionSummary,
 };
 use gpui::{
     Animation, AnimationExt, App, Application, Bounds, ClipboardItem, ContentMask, Context,
@@ -101,10 +101,9 @@ use crate::banners::{
 use crate::bench::BenchTracker;
 use crate::bot_import_views::AddBotImportHandlers;
 use crate::bots_pane::{
-    BotChatMessageView, BotListItemView, BotRunItemView, BotWalkthroughNodeView,
-    BotWalkthroughView, BotsComposerPaste, BotsCopySelection, BotsCutSelection, BotsFindInChat,
-    BotsPane,
-    BotsPaneCallbacks, BotsSelectAll, display_bot_title,
+    BotChatMessageView, BotListItemView, BotRunItemView, BotsComposerPaste, BotsCopySelection,
+    BotsCutSelection, BotsFindInChat, BotsPane, BotsPaneCallbacks, BotsSelectAll,
+    display_bot_title,
 };
 use crate::channels_ops_view::{ChannelsOpsCopy, ChannelsOpsPaste};
 use crate::cli::{
@@ -8009,7 +8008,6 @@ impl DeskApp {
             BackendMsg::BotScopeLoaded {
                 bot_id,
                 runs,
-                walkthrough,
                 genui_blocks,
                 routines,
                 integrations,
@@ -8025,7 +8023,6 @@ impl DeskApp {
             } => {
                 let run_views: Vec<BotRunItemView> =
                     runs.into_iter().map(bot_run_to_view).collect();
-                let walkthrough_view = walkthrough.map(walkthrough_to_view);
                 let allow_metadata_snapshot = self
                     .backend
                     .should_apply_bot_metadata_snapshot(&bot_id, requested_at);
@@ -8043,7 +8040,6 @@ impl DeskApp {
                             pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
                         }
                     }
-                    pane.set_walkthrough(&bot_id, walkthrough_view, cx);
                     pane.set_genui_blocks(&bot_id, genui_blocks, cx);
                     pane.set_routines(&bot_id, routines, cx);
                     pane.set_bot_integrations_and_automations(
@@ -11137,25 +11133,6 @@ fn bot_run_to_view(run: BotRunSummary) -> BotRunItemView {
         prompt: run.prompt,
         summary: run.summary,
         created_at: run.created_at,
-    }
-}
-
-fn walkthrough_to_view(graph: WalkthroughGraph) -> BotWalkthroughView {
-    let total_node_count = graph.total_node_count.max(graph.nodes.len());
-    let nodes = graph
-        .nodes
-        .into_iter()
-        .map(|node| BotWalkthroughNodeView {
-            node_id: node.node_id,
-            label: node.label,
-            kind: node.kind,
-            summary: node.summary,
-            file_paths: node.file_paths,
-        })
-        .collect();
-    BotWalkthroughView {
-        total_node_count,
-        nodes,
     }
 }
 
