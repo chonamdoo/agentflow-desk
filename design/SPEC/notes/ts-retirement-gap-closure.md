@@ -159,7 +159,7 @@ method: 소스 읽기뿐이다. 실행해서 확인한 것은 없다. 근거 줄
 | `channels.delivery` | `/webhooks/*`, `channels/inbound*`, `channels/ingress`, `channels/status`, `channels/connectors/:p/{send,test,webhook}` | `not_built` | U9 |
 | `connectors.runtime` | `connectors/:id/{test,oauth/*,sync,send-request,send-execute}` | `not_built` | U9 |
 | `github.sync` | `github/connection`, `projects/:id/github/sync`, `GET /prs/*`, `sessions/:id/github`, 이슈 상세 | `not_built` → P5 뒤 `gh` 로그인이 없으면 `missing_dependency` | P5 |
-| `github.pr_merge` | `POST /prs/*/merge` | `not_built` | P6 |
+| `github.pr_merge` | `POST /prs/*/merge` | `not_built` → P6 뒤 `gh` 로그인이 없으면 `missing_dependency`. 판정은 `github.sync`가 쓰는 `gh` 로그인 검사를 그대로 쓴다(U4: 병합은 `gh` 로그인이 있는 기계에서만) | P6 |
 | `factory.set_type`, `factory.follow_ups` | `factory/set-type`, `follow-ups/*`, `spot-check/file-issue` | `not_built` | 공장 S11, 3차 |
 | `images.remote_fetch` | `GET /remote-image/*` | `not_built` | P3 |
 | `app.self_update` | `updates/{install,restart,rollback}` | `disabled` | — (C1·C2가 버튼을 지운 뒤 행과 arm 삭제) |
