@@ -78,28 +78,6 @@ impl From<DbError> for SessionTurnDispatchError {
     }
 }
 
-fn unimplemented_derived_session_action(action: &str) -> Option<(&'static str, &'static str)> {
-    match action {
-        "side-chat" => Some((
-            "side_chat_not_implemented",
-            "Read-only side-chat sessions are not implemented yet and cannot mutate the parent session.",
-        )),
-        "review" => Some((
-            "review_session_not_implemented",
-            "Read-only review sessions are not implemented yet and cannot mutate the parent session.",
-        )),
-        "handoff" => Some((
-            "handoff_session_not_implemented",
-            "Derived handoff sessions are not implemented yet and cannot mutate the parent session.",
-        )),
-        "promote" => Some((
-            "promote_session_not_implemented",
-            "Session promotion is not implemented yet and cannot mutate the parent session.",
-        )),
-        _ => None,
-    }
-}
-
 fn session_turn_error_response(
     ctx: &Batch3Context<'_>,
     err: SessionTurnDispatchError,
@@ -716,11 +694,6 @@ pub async fn handle(
             }
             if let Some(qrest) = action.strip_prefix("queue") {
                 return handle_queue(method, sid, qrest, ctx).await;
-            }
-            if *method == Method::POST
-                && let Some((code, message)) = unimplemented_derived_session_action(action)
-            {
-                return Some(ctx.err(StatusCode::NOT_IMPLEMENTED, code, message));
             }
             if matches!(
                 action,
@@ -1846,14 +1819,40 @@ mod tests {
         let ingress = IngressMode::Local;
         let data_dir = std::env::temp_dir();
 
-        let expected_codes = [
-            ("side-chat", "side_chat_not_implemented"),
-            ("review", "review_session_not_implemented"),
-            ("handoff", "handoff_session_not_implemented"),
-            ("promote", "promote_session_not_implemented"),
+        let expected_capabilities = [
+            ("side-chat", "sessions.side_chat"),
+            ("review", "sessions.review"),
+            ("handoff", "sessions.handoff"),
+            ("promote", "sessions.promote"),
         ];
         let payload = serde_json::to_vec(&json!({ "text": "read-only question" })).expect("json");
-        for (action, expected_code) in expected_codes {
+        let probe = crate::capability::ProbeCtx::default();
+        for (action, expected_capability) in expected_capabilities {
+            let api_path = format!("/api/sessions/{}/{action}", session.id);
+            let gate_resp = crate::capability::gate(&Method::POST, &api_path, &probe, None, true)
+                .expect("capability gate matched");
+            assert_eq!(
+                gate_resp.status(),
+                StatusCode::NOT_IMPLEMENTED,
+                "action={action}"
+            );
+            let bytes = gate_resp
+                .into_body()
+                .collect()
+                .await
+                .expect("body")
+                .to_bytes();
+            let parsed: Value = serde_json::from_slice(&bytes).expect("json body");
+            assert_eq!(
+                parsed["error"]["code"], "capability_unavailable",
+                "action={action}"
+            );
+            assert_eq!(
+                parsed["error"]["capability"], expected_capability,
+                "action={action}"
+            );
+            assert_eq!(parsed["error"]["reason"], "not_built", "action={action}");
+
             let ctx = Batch3Context {
                 model_discovery: &model_discovery,
                 db: &db,
@@ -1873,17 +1872,10 @@ mod tests {
                 body: &payload,
             };
             let path = format!("/sessions/{}/{action}", session.id);
-            let resp = super::handle(&Method::POST, &path, &ctx)
-                .await
-                .expect("route matched");
-            assert_eq!(
-                resp.status(),
-                StatusCode::NOT_IMPLEMENTED,
-                "action={action}"
+            assert!(
+                super::handle(&Method::POST, &path, &ctx).await.is_none(),
+                "dead stub arm for {action} must be removed"
             );
-            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
-            let parsed: Value = serde_json::from_slice(&bytes).expect("json body");
-            assert_eq!(parsed["error"]["code"], expected_code, "action={action}");
         }
 
         assert!(
