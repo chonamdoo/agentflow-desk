@@ -325,7 +325,7 @@ if command -v codesign >/dev/null 2>&1; then
   fi
   codesign_target "$APP_DIR"
   codesign --verify --deep --strict --verbose=2 "$APP_DIR"
-  echo "Built and signed bundle ($CODESIGN_IDENTITY_LABEL): $APP_DIR"
+  echo "Built and signed bundle ($(codesign_result_label)): $APP_DIR"
 else
   echo "Built unsigned local bundle: $APP_DIR"
 fi

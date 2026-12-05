@@ -230,10 +230,8 @@ pub enum ComputerHelperSigning {
 }
 
 impl ComputerStatusDto {
-    pub fn needs_adhoc_regrant_hint(&self) -> bool {
-        self.helper_available
-            && self.signing == Some(ComputerHelperSigning::Adhoc)
-            && (!self.accessibility_granted || !self.screen_recording_granted)
+    pub fn shows_adhoc_signing_notice(&self) -> bool {
+        self.helper_available && self.signing == Some(ComputerHelperSigning::Adhoc)
     }
 }
 
@@ -670,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn computer_status_signing_parses_optional_field_and_drives_adhoc_hint() {
+    fn computer_status_signing_parses_optional_field_and_drives_adhoc_notice() {
         let base = json!({
             "platform": "macos",
             "helperAvailable": true,
@@ -683,7 +681,7 @@ mod tests {
 
         let legacy: ComputerStatusDto = serde_json::from_value(base.clone()).unwrap();
         assert_eq!(legacy.signing, None);
-        assert!(!legacy.needs_adhoc_regrant_hint());
+        assert!(!legacy.shows_adhoc_signing_notice());
         assert!(
             serde_json::to_value(&legacy)
                 .unwrap()
@@ -702,7 +700,7 @@ mod tests {
             let status: ComputerStatusDto = serde_json::from_value(value).unwrap();
             assert_eq!(status.signing, Some(expected), "{wire}");
             assert_eq!(
-                status.needs_adhoc_regrant_hint(),
+                status.shows_adhoc_signing_notice(),
                 expected == ComputerHelperSigning::Adhoc,
                 "{wire}"
             );
@@ -711,11 +709,9 @@ mod tests {
         let mut adhoc_granted: ComputerStatusDto = serde_json::from_value(base.clone()).unwrap();
         adhoc_granted.signing = Some(ComputerHelperSigning::Adhoc);
         adhoc_granted.accessibility_granted = true;
-        assert!(!adhoc_granted.needs_adhoc_regrant_hint());
-        adhoc_granted.screen_recording_granted = false;
-        assert!(adhoc_granted.needs_adhoc_regrant_hint());
+        assert!(adhoc_granted.shows_adhoc_signing_notice());
         adhoc_granted.helper_available = false;
-        assert!(!adhoc_granted.needs_adhoc_regrant_hint());
+        assert!(!adhoc_granted.shows_adhoc_signing_notice());
         assert_eq!(
             serde_json::to_value(&adhoc_granted).unwrap()["signing"],
             json!("adhoc")

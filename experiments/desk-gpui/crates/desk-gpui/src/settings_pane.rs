@@ -559,7 +559,7 @@ fn sync_response_style_custom_buffer(
     }
 }
 
-pub(crate) const COMPUTER_ADHOC_REGRANT_HINT: &str = "개발 빌드(임시 서명)라 다시 빌드하면 권한이 풀려요. 시스템 설정에서 AgentFlow를 지우고 다시 허용하세요.";
+pub(crate) const COMPUTER_ADHOC_SIGNING_NOTICE: &str = "개발 빌드(임시 서명)라서 다시 빌드할 때마다 권한이 풀립니다. 권한이 풀렸다면 시스템 설정에서 AgentFlow를 지운 뒤 다시 허용해 주시기 바랍니다. 임시 서명 빌드에서는 권한을 다시 허용해도 봇의 컴퓨터 제어 연결이 거부될 수 있으므로, 정식 서명으로 다시 빌드해 주시기 바랍니다.";
 
 pub(crate) fn computer_permission_badge(granted: bool) -> (&'static str, &'static str, StatusTone) {
     if granted {
@@ -1861,7 +1861,7 @@ impl SettingsPane {
         if self
             .computer_status
             .as_ref()
-            .is_some_and(ComputerStatusDto::needs_adhoc_regrant_hint)
+            .is_some_and(ComputerStatusDto::shows_adhoc_signing_notice)
         {
             let notice = div()
                 .w_full()
@@ -1875,7 +1875,7 @@ impl SettingsPane {
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
                 .text_color(rgb(palette.fg2))
-                .child(COMPUTER_ADHOC_REGRANT_HINT);
+                .child(COMPUTER_ADHOC_SIGNING_NOTICE);
             card = card.child(self.probe_children(
                 "computer-control-signing-notice",
                 div().w_full().flex_shrink_0().child(notice),

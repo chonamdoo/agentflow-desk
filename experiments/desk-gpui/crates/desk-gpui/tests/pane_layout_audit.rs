@@ -3520,6 +3520,28 @@ fn measure_settings_computer_control(
             true,
         ),
         (
+            "adhoc-all-granted",
+            ComputerStatusDto {
+                platform: "macos".to_string(),
+                helper_available: true,
+                helper_path: Some(
+                    "/Applications/AgentFlow.app/Contents/Helpers/AgentFlowComputerUse.app"
+                        .to_string(),
+                ),
+                accessibility_granted: true,
+                screen_recording_granted: true,
+                session_locked: false,
+                signing: Some(ComputerHelperSigning::Adhoc),
+                active_sessions: Vec::new(),
+                estop_active: false,
+            },
+            Some((
+                "컴퓨터 제어 상태를 다시 확인하고 있습니다...".to_string(),
+                false,
+            )),
+            true,
+        ),
+        (
             "developer-id-missing-ax",
             ComputerStatusDto {
                 platform: "macos".to_string(),
