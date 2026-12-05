@@ -366,7 +366,12 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     let initial_four = [
         ("wi-1", 1, "DB 스키마 작성", "CHECK 제약 유지"),
         ("wi-2", 1, "레거시 로그 삭제", "보존 기간 7일 미만만"),
-        ("wi-3", 1, "REST 엔드포인트 구현", "허위 완료는 반드시 HTTP 400"),
+        (
+            "wi-3",
+            1,
+            "REST 엔드포인트 구현",
+            "허위 완료는 반드시 HTTP 400",
+        ),
         ("wi-4", 1, "컴팩션 재주입 경계", "상한 1536 바이트 이하"),
     ];
     for (id, seq, title, constraint) in initial_four {
@@ -677,8 +682,16 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     );
 
     for (id, title, constraint) in [
-        ("wi-6", "오토 컴팩션 토큰 급감 감지", "35% 이상 급감 시 재주입"),
-        ("wi-7", "스냅샷 하위 호환 검증", "serde(default) workItems 유지"),
+        (
+            "wi-6",
+            "오토 컴팩션 토큰 급감 감지",
+            "35% 이상 급감 시 재주입",
+        ),
+        (
+            "wi-7",
+            "스냅샷 하위 호환 검증",
+            "serde(default) workItems 유지",
+        ),
     ] {
         let (st, _) = http_req(
             srv.port,
@@ -725,11 +738,23 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     );
 
     let expected_open = [
-        ("wi-3", "REST 엔드포인트 구현", "허위 완료는 반드시 HTTP 400"),
+        (
+            "wi-3",
+            "REST 엔드포인트 구현",
+            "허위 완료는 반드시 HTTP 400",
+        ),
         ("wi-4", "컴팩션 재주입 경계", "상한 1536 바이트 이하"),
         ("wi-5", "스레드 체크리스트 바", "raw hex 0건 + nowrap 필수"),
-        ("wi-6", "오토 컴팩션 토큰 급감 감지", "35% 이상 급감 시 재주입"),
-        ("wi-7", "스냅샷 하위 호환 검증", "serde(default) workItems 유지"),
+        (
+            "wi-6",
+            "오토 컴팩션 토큰 급감 감지",
+            "35% 이상 급감 시 재주입",
+        ),
+        (
+            "wi-7",
+            "스냅샷 하위 호환 검증",
+            "serde(default) workItems 유지",
+        ),
     ];
     let forbidden_closed = [
         ("wi-1", "DB 스키마 작성", "CHECK 제약 유지"),
@@ -1086,7 +1111,10 @@ async fn adversarial_compaction_e2e_preserves_open_work_items_and_blocks_false_c
     .await
     .expect("mcp transition on archived project");
     assert_eq!(st_pmcp, StatusCode::CONFLICT, "resp={pmcp}");
-    assert_eq!(pmcp["error"]["data"]["code"].as_str(), Some("session_archived"));
+    assert_eq!(
+        pmcp["error"]["data"]["code"].as_str(),
+        Some("session_archived")
+    );
 }
 
 #[tokio::test]
@@ -1507,7 +1535,11 @@ print(json.dumps({"type": "result", "subtype": "success", "result": "claude mcp 
         assert_eq!(st_msg, StatusCode::OK);
 
         let snap = wait_for_session_idle(srv.port, &sid, false).await;
-        assert_eq!(snap["session"]["status"].as_str(), Some("idle"), "snap={snap}");
+        assert_eq!(
+            snap["session"]["status"].as_str(),
+            Some("idle"),
+            "snap={snap}"
+        );
         assert_eq!(
             snap["turns"][0]["status"].as_str(),
             Some("completed"),
@@ -1640,7 +1672,11 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "outp
     assert_eq!(st_msg, StatusCode::OK);
 
     let snap = wait_for_session_idle(srv.port, &sid, false).await;
-    assert_eq!(snap["session"]["status"].as_str(), Some("idle"), "snap={snap}");
+    assert_eq!(
+        snap["session"]["status"].as_str(),
+        Some("idle"),
+        "snap={snap}"
+    );
     assert_eq!(
         snap["turns"][0]["status"].as_str(),
         Some("completed"),
@@ -1823,7 +1859,11 @@ for raw in sys.stdin:
     assert_eq!(st_msg, StatusCode::OK);
 
     let snap = wait_for_session_idle(srv.port, &sid, false).await;
-    assert_eq!(snap["session"]["status"].as_str(), Some("idle"), "snap={snap}");
+    assert_eq!(
+        snap["session"]["status"].as_str(),
+        Some("idle"),
+        "snap={snap}"
+    );
     assert_eq!(
         snap["turns"][0]["status"].as_str(),
         Some("completed"),

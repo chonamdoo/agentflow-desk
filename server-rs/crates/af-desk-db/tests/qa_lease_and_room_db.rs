@@ -42,7 +42,9 @@ fn idempotent_migrations_upgrade_existing_db_and_reopen_cleanly() {
         }))
         .expect("create room");
     assert_eq!(room["roomId"], "r-mig");
-    let done = db1.advance_p4_room("r-mig", &json!({})).expect("complete standup");
+    let done = db1
+        .advance_p4_room("r-mig", &json!({}))
+        .expect("complete standup");
     assert_eq!(done["state"], "COMPLETED");
     db1.close().expect("close first");
 
@@ -454,9 +456,7 @@ fn qa_grouping_mismatch_discard_and_bounded_rooms_work_end_to_end() {
     assert_eq!(room_after_qa["turnSeq"], 0);
     assert_eq!(room_after_qa["qaCount"], 1);
 
-    let discarded = db
-        .discard_qa_request("req-group-1")
-        .expect("discard draft");
+    let discarded = db.discard_qa_request("req-group-1").expect("discard draft");
     assert_eq!(discarded["state"], "closed");
     assert!(discarded["discardedAt"].as_str().is_some());
 
@@ -548,9 +548,7 @@ fn qa_grouping_mismatch_discard_and_bounded_rooms_work_end_to_end() {
         .expect("archive");
     assert_eq!(archived["state"], "ARCHIVED");
     assert!(archived["archivedAt"].is_number());
-    let active_list = db
-        .list_p4_rooms_filtered(None, false)
-        .expect("list active");
+    let active_list = db.list_p4_rooms_filtered(None, false).expect("list active");
     assert!(!active_list.iter().any(|r| r["roomId"] == "room-standup"));
 }
 

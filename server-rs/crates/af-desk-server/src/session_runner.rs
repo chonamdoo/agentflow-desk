@@ -11133,8 +11133,8 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let dir = std::env::temp_dir().join(format!("af-anchor-evict-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let migrations = af_desk_db::test_support::migrations_dir();
-        let db = af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations))
-            .expect("open db");
+        let db =
+            af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db");
         let (sess, _) = db
             .create_session(&json!({ "provider": "claude", "cwd": dir.display().to_string() }))
             .expect("create session");

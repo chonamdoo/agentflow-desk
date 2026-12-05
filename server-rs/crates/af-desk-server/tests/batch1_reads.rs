@@ -458,7 +458,10 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
     assert_eq!(st, StatusCode::OK);
     let limits: Value = serde_json::from_slice(&raw_limits).expect("limits json");
     assert_eq!(limits["warnPercent"], 82, "limits={limits}");
-    assert_eq!(limits["billing"]["claude"], "subscription", "limits={limits}");
+    assert_eq!(
+        limits["billing"]["claude"], "subscription",
+        "limits={limits}"
+    );
     assert_eq!(limits["billing"]["codex"], "api", "limits={limits}");
     let windows = limits["windows"].as_array().expect("windows array");
     assert_eq!(windows.len(), 4);
@@ -512,7 +515,10 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
     assert_eq!(report["query"]["from"], "2026-11-28");
     assert_eq!(report["query"]["to"], "2026-11-29");
     assert_eq!(report["timezone"], "Asia/Seoul");
-    assert_eq!(report["days"], serde_json::json!(["2026-11-28", "2026-11-29"]));
+    assert_eq!(
+        report["days"],
+        serde_json::json!(["2026-11-28", "2026-11-29"])
+    );
 
     assert_eq!(report["totals"]["turns"], 3);
     assert_eq!(report["totals"]["sessions"], 2);
@@ -531,8 +537,17 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
             .unwrap_or_else(|| panic!("missing series.{dim} in {report}"));
         assert!(!arr.is_empty(), "expected non-empty series.{dim}");
         for entry in arr {
-            assert_eq!(entry["dailyCostUsd"].as_array().expect("dailyCostUsd").len(), 2);
-            assert_eq!(entry["dailyTokens"].as_array().expect("dailyTokens").len(), 2);
+            assert_eq!(
+                entry["dailyCostUsd"]
+                    .as_array()
+                    .expect("dailyCostUsd")
+                    .len(),
+                2
+            );
+            assert_eq!(
+                entry["dailyTokens"].as_array().expect("dailyTokens").len(),
+                2
+            );
             assert!(entry["key"].is_string());
             assert!(entry["label"].is_string());
             assert!(entry["estimatedCostUsd"].is_number());
@@ -541,7 +556,11 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
     }
 
     assert!(report["byDay"].as_array().is_some_and(|a| a.len() == 2));
-    assert!(report["byProvider"].as_array().is_some_and(|a| a.len() == 2));
+    assert!(
+        report["byProvider"]
+            .as_array()
+            .is_some_and(|a| a.len() == 2)
+    );
     assert!(report["byModel"].as_array().is_some_and(|a| a.len() == 3));
     assert!(report["byProject"].as_array().is_some_and(|a| a.len() == 2));
 
@@ -549,10 +568,16 @@ async fn usage_limits_and_report_satisfy_web_ios_android_and_gpui_contracts() {
     assert_eq!(top_sessions.len(), 2);
     for row in top_sessions {
         let role = row["role"].as_str().expect("role");
-        assert!(matches!(role, "agent" | "pm" | "orchestrator"), "bad role={role}");
+        assert!(
+            matches!(role, "agent" | "pm" | "orchestrator"),
+            "bad role={role}"
+        );
         let source = row["source"].as_str().expect("source");
         assert!(
-            matches!(source, "user" | "orchestrator" | "pm" | "automation" | "factory"),
+            matches!(
+                source,
+                "user" | "orchestrator" | "pm" | "automation" | "factory"
+            ),
             "bad source={source}"
         );
         assert!(row["lastAt"].as_str().is_some());

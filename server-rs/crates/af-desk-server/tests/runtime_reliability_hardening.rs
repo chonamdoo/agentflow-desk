@@ -158,10 +158,7 @@ async fn agy_probe_requires_manual_refresh_and_probe_all_excludes_agy_without_sp
     let fake_agy = root.join("bin/agy");
     write_fake_cli(
         &fake_agy,
-        &format!(
-            "#!/bin/sh\ntouch \"{}\"\nexit 99\n",
-            agy_marker.display()
-        ),
+        &format!("#!/bin/sh\ntouch \"{}\"\nexit 99\n", agy_marker.display()),
     );
     let server = spawn_test_server(&root, Some(fake_agy)).await;
     let port = server.port();
@@ -244,9 +241,9 @@ async fn agy_probe_requires_manual_refresh_and_probe_all_excludes_agy_without_sp
     assert_eq!(st_all, StatusCode::OK);
     let results = all_resp["results"].as_array().expect("results array");
     assert!(
-        !results
-            .iter()
-            .any(|r| r["id"] == "acc-agy-1" || r["id"] == "acc-antigravity-1" || r["id"] == "default:agy"),
+        !results.iter().any(|r| r["id"] == "acc-agy-1"
+            || r["id"] == "acc-antigravity-1"
+            || r["id"] == "default:agy"),
         "probe-all must exclude agy/antigravity: {results:?}"
     );
 
@@ -381,7 +378,10 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
         if snap["session"]["status"] == "idle" {
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "turn did not finish");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn did not finish"
+        );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let call_count = fs::read_to_string(&call_log)
@@ -396,7 +396,13 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
     let wt_dirty = root.join("wt-http-dirty");
     run_git_sync(
         &approved,
-        &["worktree", "add", "-b", "http-dirty", wt_dirty.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "http-dirty",
+            wt_dirty.to_str().unwrap(),
+        ],
     );
     fs::write(wt_dirty.join("untracked.txt"), "keep me\n").expect("write untracked");
     let (_, dirty_sess) = http_req(
@@ -436,7 +442,13 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
     let wt_ext = root.join("wt-http-ext");
     run_git_sync(
         &external,
-        &["worktree", "add", "-b", "http-ext", wt_ext.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "http-ext",
+            wt_ext.to_str().unwrap(),
+        ],
     );
     let (_, ext_sess) = http_req(
         port,
@@ -474,7 +486,13 @@ async fn http_session_messages_queue_idempotency_and_archive_worktree_safety() {
     let wt_clean = root.join("wt-http-clean");
     run_git_sync(
         &approved,
-        &["worktree", "add", "-b", "http-clean", wt_clean.to_str().unwrap()],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "http-clean",
+            wt_clean.to_str().unwrap(),
+        ],
     );
     let (_, clean_sess) = http_req(
         port,

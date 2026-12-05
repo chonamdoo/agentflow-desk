@@ -1791,7 +1791,10 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         .windows(2)
         .filter(|w| w[0] == "--add-dir" && w[1] == att_dir.display().to_string())
         .count();
-    assert_eq!(add_dir_count, 1, "claude must dedupe --add-dir: {claude_args:?}");
+    assert_eq!(
+        add_dir_count, 1,
+        "claude must dedupe --add-dir: {claude_args:?}"
+    );
     assert!(
         claude_args
             .windows(2)
@@ -1801,15 +1804,14 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
     let canon_att_dir = fs::canonicalize(&att_dir).unwrap_or_else(|_| att_dir.clone());
     let expected_read_rule = format!("Read(/{}/**)", canon_att_dir.display());
     assert!(
-        claude_args.windows(2).any(|w| {
-            w[0] == "--allowedTools" && w[1].contains(&expected_read_rule)
-        }),
+        claude_args
+            .windows(2)
+            .any(|w| { w[0] == "--allowedTools" && w[1].contains(&expected_read_rule) }),
         "claude NoTools with attachments must scope Read to attachment dir ({expected_read_rule}): {claude_args:?}"
     );
     assert!(
         !claude_args.windows(2).any(|w| {
-            w[0] == "--allowedTools"
-                && w[1].split(',').any(|entry| entry.trim() == "Read")
+            w[0] == "--allowedTools" && w[1].split(',').any(|entry| entry.trim() == "Read")
         }),
         "claude NoTools with attachments must not grant bare unscoped Read: {claude_args:?}"
     );
@@ -1863,10 +1865,8 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         af_desk_server::providers::BotWriteMode::WorkspaceWrite,
         af_desk_server::providers::BotTurnContext::Direct,
     );
-    let bww_root = std::env::temp_dir().join(format!(
-        "af-bww-conf-{}",
-        af_desk_db::write::new_uuid()
-    ));
+    let bww_root =
+        std::env::temp_dir().join(format!("af-bww-conf-{}", af_desk_db::write::new_uuid()));
     let bww_ws_dir = bww_root.join("bot-ws");
     let bww_staged_dir = bww_root.join("bot-staged");
     fs::create_dir_all(&bww_ws_dir).expect("bww ws dir");
@@ -1892,9 +1892,11 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         cwd: Some(bww_ws_dir.as_path()),
     });
     let claude_bww_args = &claude_bww.spawn_spec().args;
-    assert!(claude_bww_args.windows(2).any(|w| {
-        w[0] == "--tools" && w[1] == "Read,Edit,Write,Glob,Grep,WebSearch,WebFetch"
-    }));
+    assert!(
+        claude_bww_args.windows(2).any(|w| {
+            w[0] == "--tools" && w[1] == "Read,Edit,Write,Glob,Grep,WebSearch,WebFetch"
+        })
+    );
     assert!(
         claude_bww_args
             .windows(2)

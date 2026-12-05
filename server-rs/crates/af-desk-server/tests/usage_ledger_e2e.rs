@@ -58,7 +58,12 @@ impl Fixture {
         Self { server, root }
     }
 
-    async fn request(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
         let port = self.server.port();
         let socket = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -348,13 +353,24 @@ fn parses_claude_codex_and_agy_cli_usage_snapshots() {
 
     let codex = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"rateLimitReachedType":"workspace_member_credits_depleted","primary":{"usedPercent":100,"windowDurationMins":300},"secondary":{"usedPercent":12,"windowDurationMins":10080}}}}"#;
     let codex = extract_cli_usage_snapshot("codex", codex).expect("account limit update");
-    assert!(codex.rate_limits.iter().any(|w| w.window_id == "account" && w.status == "restricted"));
-    assert!(codex.rate_limits.iter().any(|w| w.window_id == "weekly" && w.status == "ok" && w.used_percent == Some(12.0)));
+    assert!(
+        codex
+            .rate_limits
+            .iter()
+            .any(|w| w.window_id == "account" && w.status == "restricted")
+    );
+    assert!(
+        codex
+            .rate_limits
+            .iter()
+            .any(|w| w.window_id == "weekly" && w.status == "ok" && w.used_percent == Some(12.0))
+    );
     let sparse = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"rateLimitReachedType":null,"secondary":{"usedPercent":38,"windowDurationMins":10080}}}}"#;
     let sparse = extract_cli_usage_snapshot("codex", sparse).expect("sparse weekly update");
     assert_eq!(sparse.rate_limits.len(), 1);
     assert_eq!(sparse.rate_limits[0].window_id, "weekly");
-    let claude = r#"{"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":0.75}}}"#;
+    let claude =
+        r#"{"rate_limits_available":true,"rate_limits":{"seven_day":{"utilization":0.75}}}"#;
     let claude = extract_cli_usage_snapshot("claude", claude).expect("weekly plan observation");
     assert_eq!(claude.rate_limits[0].used_percent, Some(0.75));
 
@@ -367,7 +383,8 @@ fn parses_claude_codex_and_agy_cli_usage_snapshots() {
     assert_eq!(agy_snap.reasoning_tokens, 40);
 
     let claude_mu = r#"{"type":"result","subtype":"success","total_cost_usd":0.05,"usage":{"input_tokens":0,"output_tokens":0},"modelUsage":{"claude-sonnet-5-5":{"inputTokens":400,"outputTokens":100,"cacheReadInputTokens":50,"cacheCreationInputTokens":25}}}"#;
-    let claude_mu_snap = extract_cli_usage_snapshot("claude", claude_mu).expect("claude modelUsage");
+    let claude_mu_snap =
+        extract_cli_usage_snapshot("claude", claude_mu).expect("claude modelUsage");
     assert_eq!(claude_mu_snap.input_tokens, 400);
     assert_eq!(claude_mu_snap.output_tokens, 100);
     assert_eq!(claude_mu_snap.cache_read_tokens, 50);
@@ -404,7 +421,10 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{proj}");
-    let project_id = proj["project"]["id"].as_str().expect("project id").to_string();
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
 
     let (status, claude_sess) = fx
         .request(
@@ -420,7 +440,10 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{claude_sess}");
-    let claude_sid = claude_sess["sessionId"].as_str().expect("claude sid").to_string();
+    let claude_sid = claude_sess["sessionId"]
+        .as_str()
+        .expect("claude sid")
+        .to_string();
     let claude_snap = fx.wait_session_idle(&claude_sid, 1).await;
     assert_eq!(claude_snap["turns"][0]["status"], "completed");
 
@@ -449,7 +472,10 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{codex_sess}");
-    let codex_sid = codex_sess["sessionId"].as_str().expect("codex sid").to_string();
+    let codex_sid = codex_sess["sessionId"]
+        .as_str()
+        .expect("codex sid")
+        .to_string();
     let codex_snap = fx.wait_session_idle(&codex_sid, 1).await;
     assert_eq!(codex_snap["turns"][0]["status"], "completed");
 
@@ -510,7 +536,11 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     assert_eq!(breakdown["totals"]["turns"], 3, "{breakdown}");
     let buckets = breakdown["buckets"].as_array().expect("buckets");
     assert_eq!(buckets.len(), 2, "{breakdown}");
-    assert!(buckets.iter().any(|b| b["key"] == "claude" && b["totals"]["turns"] == 1));
+    assert!(
+        buckets
+            .iter()
+            .any(|b| b["key"] == "claude" && b["totals"]["turns"] == 1)
+    );
     assert!(buckets.iter().any(|b| {
         b["key"] == "codex"
             && b["totals"]["turns"] == 2
@@ -544,7 +574,11 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     assert_eq!(codex_weekly["usedPercent"], 12.0, "{codex_weekly}");
 
     let (status, claude_sess_usage) = fx
-        .request(Method::GET, &format!("/api/usage/sessions/{claude_sid}"), None)
+        .request(
+            Method::GET,
+            &format!("/api/usage/sessions/{claude_sid}"),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{claude_sess_usage}");
     assert_eq!(claude_sess_usage["turns"], 1);
@@ -552,12 +586,18 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     assert_eq!(claude_sess_usage["totals"]["costUsd"], 0.1234);
 
     let (status, codex_sess_usage) = fx
-        .request(Method::GET, &format!("/api/usage/sessions/{codex_sid}"), None)
+        .request(
+            Method::GET,
+            &format!("/api/usage/sessions/{codex_sid}"),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{codex_sess_usage}");
     assert_eq!(codex_sess_usage["turns"], 1);
     assert_eq!(codex_sess_usage["totals"]["totalTokens"], 2500);
-    let codex_cost = codex_sess_usage["totals"]["costUsd"].as_f64().expect("codex cost");
+    let codex_cost = codex_sess_usage["totals"]["costUsd"]
+        .as_f64()
+        .expect("codex cost");
     assert!(
         (codex_cost - 0.01025).abs() < 1e-6,
         "expected estimated codex cost 0.01025, got {codex_cost}"
@@ -569,16 +609,18 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     assert_eq!(status, StatusCode::OK, "{bot_sess_usage}");
     assert_eq!(bot_sess_usage["turns"], 1);
     assert_eq!(bot_sess_usage["totals"]["totalTokens"], 700);
-    let bot_cost = bot_sess_usage["totals"]["costUsd"].as_f64().expect("bot cost");
+    let bot_cost = bot_sess_usage["totals"]["costUsd"]
+        .as_f64()
+        .expect("bot cost");
     assert!(
         (bot_cost - 0.002775).abs() < 1e-6,
         "expected estimated bot cost 0.002775, got {bot_cost}"
     );
 
     assert!(
-        report["byProject"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|b| b["key"] == "unassigned" && b["label"] == "홈 · 봇")),
+        report["byProject"].as_array().is_some_and(|arr| arr
+            .iter()
+            .any(|b| b["key"] == "unassigned" && b["label"] == "홈 · 봇")),
         "expected unassigned project bucket in {report}"
     );
 
@@ -599,15 +641,34 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     assert_eq!(codex_snap_2["turns"][1]["status"], "completed");
 
     let (status, codex_after_resume) = fx
-        .request(Method::GET, &format!("/api/usage/sessions/{codex_sid}"), None)
+        .request(
+            Method::GET,
+            &format!("/api/usage/sessions/{codex_sid}"),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{codex_after_resume}");
     assert_eq!(codex_after_resume["turns"], 2, "{codex_after_resume}");
-    assert_eq!(codex_after_resume["totals"]["inputTokens"], 1600, "{codex_after_resume}");
-    assert_eq!(codex_after_resume["totals"]["cacheReadTokens"], 1200, "{codex_after_resume}");
-    assert_eq!(codex_after_resume["totals"]["outputTokens"], 650, "{codex_after_resume}");
-    assert_eq!(codex_after_resume["totals"]["reasoningTokens"], 150, "{codex_after_resume}");
-    assert_eq!(codex_after_resume["totals"]["totalTokens"], 3450, "{codex_after_resume}");
+    assert_eq!(
+        codex_after_resume["totals"]["inputTokens"], 1600,
+        "{codex_after_resume}"
+    );
+    assert_eq!(
+        codex_after_resume["totals"]["cacheReadTokens"], 1200,
+        "{codex_after_resume}"
+    );
+    assert_eq!(
+        codex_after_resume["totals"]["outputTokens"], 650,
+        "{codex_after_resume}"
+    );
+    assert_eq!(
+        codex_after_resume["totals"]["reasoningTokens"], 150,
+        "{codex_after_resume}"
+    );
+    assert_eq!(
+        codex_after_resume["totals"]["totalTokens"], 3450,
+        "{codex_after_resume}"
+    );
 
     let (status, _) = fx
         .request(
@@ -621,11 +682,18 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     assert_eq!(codex_snap_3["turns"][2]["status"], "completed");
 
     let (status, codex_with_bot) = fx
-        .request(Method::GET, &format!("/api/usage/sessions/{codex_sid}"), None)
+        .request(
+            Method::GET,
+            &format!("/api/usage/sessions/{codex_sid}"),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{codex_with_bot}");
     assert_eq!(codex_with_bot["turns"], 3, "{codex_with_bot}");
-    assert_eq!(codex_with_bot["totals"]["totalTokens"], 3975, "{codex_with_bot}");
+    assert_eq!(
+        codex_with_bot["totals"]["totalTokens"], 3975,
+        "{codex_with_bot}"
+    );
 
     let (status, long_sess) = fx
         .request(
@@ -641,11 +709,18 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{long_sess}");
-    let long_sid = long_sess["sessionId"].as_str().expect("long sid").to_string();
+    let long_sid = long_sess["sessionId"]
+        .as_str()
+        .expect("long sid")
+        .to_string();
     let long_snap = fx.wait_session_idle(&long_sid, 1).await;
     assert_eq!(long_snap["turns"][0]["status"], "completed");
     let (status, long_usage) = fx
-        .request(Method::GET, &format!("/api/usage/sessions/{long_sid}"), None)
+        .request(
+            Method::GET,
+            &format!("/api/usage/sessions/{long_sid}"),
+            None,
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{long_usage}");
     assert_eq!(long_usage["turns"], 1, "{long_usage}");
@@ -681,10 +756,7 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{created_room}");
-    let room_id = created_room["roomId"]
-        .as_str()
-        .expect("roomId")
-        .to_string();
+    let room_id = created_room["roomId"].as_str().expect("roomId").to_string();
 
     let (status, _) = fx
         .request(
@@ -698,7 +770,11 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     tokio::time::timeout(TIMEOUT, async {
         loop {
             let (st, usage) = fx
-                .request(Method::GET, &format!("/api/usage/sessions/room:{room_id}"), None)
+                .request(
+                    Method::GET,
+                    &format!("/api/usage/sessions/room:{room_id}"),
+                    None,
+                )
                 .await;
             if st == StatusCode::OK && usage["turns"].as_i64().unwrap_or(0) >= 1 {
                 break usage;
@@ -721,7 +797,11 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     let room_usage_after_drill = tokio::time::timeout(TIMEOUT, async {
         loop {
             let (st, usage) = fx
-                .request(Method::GET, &format!("/api/usage/sessions/room:{room_id}"), None)
+                .request(
+                    Method::GET,
+                    &format!("/api/usage/sessions/room:{room_id}"),
+                    None,
+                )
                 .await;
             if st == StatusCode::OK && usage["turns"].as_i64().unwrap_or(0) >= 3 {
                 break usage;
@@ -731,7 +811,10 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     })
     .await
     .expect("deep-drill room usage");
-    assert_eq!(room_usage_after_drill["turns"], 3, "{room_usage_after_drill}");
+    assert_eq!(
+        room_usage_after_drill["turns"], 3,
+        "{room_usage_after_drill}"
+    );
 
     let (status, _) = fx
         .request(
@@ -745,7 +828,11 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     let room_usage_after_fail = tokio::time::timeout(TIMEOUT, async {
         loop {
             let (st, usage) = fx
-                .request(Method::GET, &format!("/api/usage/sessions/room:{room_id}"), None)
+                .request(
+                    Method::GET,
+                    &format!("/api/usage/sessions/room:{room_id}"),
+                    None,
+                )
                 .await;
             if st == StatusCode::OK && usage["turns"].as_i64().unwrap_or(0) >= 4 {
                 break usage;
@@ -781,7 +868,10 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
         "{budgets}"
     );
     assert!(
-        budgets["budgets"][0]["budget"]["spentUsd"].as_f64().unwrap_or(0.0) > 0.1,
+        budgets["budgets"][0]["budget"]["spentUsd"]
+            .as_f64()
+            .unwrap_or(0.0)
+            > 0.1,
         "{budgets}"
     );
 
@@ -789,7 +879,11 @@ async fn live_session_and_bot_turns_record_usage_ledger_and_rate_limits_automati
     fs::remove_file(&settings_path).expect("remove settings file");
     fs::create_dir_all(&settings_path).expect("dir blocking settings file");
     let (status, settings_err) = fx
-        .request(Method::PUT, "/api/usage/settings", Some(json!({ "budgets": [] })))
+        .request(
+            Method::PUT,
+            "/api/usage/settings",
+            Some(json!({ "budgets": [] })),
+        )
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{settings_err}");
 

@@ -1399,8 +1399,11 @@ printf '%s\n' '{"result":"Fixture bot reply"}'
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert_eq!(missing_err["error"]["code"], "image_not_found");
 
-    fs::write(qa_root.join("shots/after.png"), b"\x89PNG\r\n\x1a\ntampered-bytes")
-        .expect("tamper png on disk");
+    fs::write(
+        qa_root.join("shots/after.png"),
+        b"\x89PNG\r\n\x1a\ntampered-bytes",
+    )
+    .expect("tamper png on disk");
     let (st, tampered_err) = http_req(
         port,
         token,

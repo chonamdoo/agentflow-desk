@@ -109,8 +109,7 @@ impl ChildServerFixture {
         };
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         loop {
-            if let Ok((StatusCode::OK, _)) =
-                fixture.request(Method::GET, "/api/health", None).await
+            if let Ok((StatusCode::OK, _)) = fixture.request(Method::GET, "/api/health", None).await
             {
                 break;
             }
@@ -161,10 +160,7 @@ impl ChildServerFixture {
         let req = builder
             .body(Full::new(Bytes::from(bytes)))
             .expect("build request");
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| e.to_string())?;
+        let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
         let status = resp.status();
         let raw = resp
             .into_body()
@@ -199,8 +195,8 @@ impl ChildServerFixture {
                     let still_pending = content == "생각 중…"
                         || content.contains("실행 중…")
                         || content == "1단계 심화 프롬프트 재작성 중…";
-                    let matched = expected_content_substr
-                        .is_none_or(|needle| content.contains(needle));
+                    let matched =
+                        expected_content_substr.is_none_or(|needle| content.contains(needle));
                     if !still_pending && (matched || content.starts_with("실행 실패")) {
                         return chat;
                     }
@@ -544,11 +540,19 @@ done
 
     let (st, list_resp) = fx.api(Method::GET, "/api/bots", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(list_resp["bots"][0]["subagentConfig"]["subAgents"].as_array().map(Vec::len), Some(3));
+    assert_eq!(
+        list_resp["bots"][0]["subagentConfig"]["subAgents"]
+            .as_array()
+            .map(Vec::len),
+        Some(3)
+    );
 
     let (st, detail_resp) = fx.api(Method::GET, "/api/bots/manual-orch", None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(detail_resp["subagentConfig"]["subAgents"][0]["effort"], "high");
+    assert_eq!(
+        detail_resp["subagentConfig"]["subAgents"][0]["effort"],
+        "high"
+    );
 
     let (st, sess) = fx
         .api(
@@ -581,16 +585,30 @@ done
         .filter(|rec| rec["item"]["kind"] == "assistant_message")
         .find_map(|rec| rec["item"]["text"].as_str())
         .expect("session assistant reply");
-    assert!(assistant_text.contains("최종 종합 보고"), "{assistant_text}");
-    assert!(!assistant_text.contains("<subagent_plan>"), "{assistant_text}");
-    assert!(!assistant_text.contains("<subagent_handback>"), "{assistant_text}");
+    assert!(
+        assistant_text.contains("최종 종합 보고"),
+        "{assistant_text}"
+    );
+    assert!(
+        !assistant_text.contains("<subagent_plan>"),
+        "{assistant_text}"
+    );
+    assert!(
+        !assistant_text.contains("<subagent_handback>"),
+        "{assistant_text}"
+    );
 
     let (st, bot_msgs) = fx
         .api(Method::GET, "/api/bots/manual-orch/messages", None)
         .await;
     assert_eq!(st, StatusCode::OK);
     let bot_reply = &bot_msgs["messages"][1];
-    assert!(!bot_reply["content"].as_str().unwrap_or("").contains("<subagent_plan>"));
+    assert!(
+        !bot_reply["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("<subagent_plan>")
+    );
     let tool_events = bot_reply["toolEvents"].as_array().expect("toolEvents");
     assert_eq!(tool_events.len(), 3, "{tool_events:?}");
 
@@ -641,9 +659,20 @@ done
     }
 
     let argv_all = fs::read_to_string(&argv_log).expect("argv log");
-    assert!(argv_all.contains("claude:") && argv_all.contains("--model claude-sonnet-5-5") && argv_all.contains("--effort high"), "{argv_all}");
-    assert!(argv_all.contains("agy:acp --stdio --process-per-session --sandbox"), "{argv_all}");
-    assert!(!argv_all.contains("agy:-p") && !argv_all.contains("agy:--print"), "{argv_all}");
+    assert!(
+        argv_all.contains("claude:")
+            && argv_all.contains("--model claude-sonnet-5-5")
+            && argv_all.contains("--effort high"),
+        "{argv_all}"
+    );
+    assert!(
+        argv_all.contains("agy:acp --stdio --process-per-session --sandbox"),
+        "{argv_all}"
+    );
+    assert!(
+        !argv_all.contains("agy:-p") && !argv_all.contains("agy:--print"),
+        "{argv_all}"
+    );
     let agy_rpc = fs::read_to_string(&agy_rpc_log).expect("agy rpc log");
     let agy_rpcs: Vec<Value> = agy_rpc
         .lines()
@@ -671,7 +700,12 @@ done
         }),
         "expected plan mode RPC on NoTools subagent: {agy_rpcs:?}"
     );
-    assert!(argv_all.contains("codex:") && argv_all.contains("-m gpt-6.2-sol") && argv_all.contains("model_reasoning_effort=low"), "{argv_all}");
+    assert!(
+        argv_all.contains("codex:")
+            && argv_all.contains("-m gpt-6.2-sol")
+            && argv_all.contains("model_reasoning_effort=low"),
+        "{argv_all}"
+    );
 
     let (st, csv_body) = fx
         .request_text(Method::GET, "/api/usage/export.csv", None)
@@ -687,15 +721,34 @@ done
         3,
         "expected 3 subagent ledger rows under parent session {session_id}: {csv_body}"
     );
-    assert!(subagent_rows.iter().any(|r| r.contains(&project_id) && r.contains(",claude,claude-sonnet-5-5,")));
-    assert!(subagent_rows.iter().any(|r| r.contains(&project_id) && r.contains(",agy,gemini-4-neon,")));
-    assert!(subagent_rows.iter().any(|r| r.contains(&project_id) && r.contains(",codex,gpt-6.2-sol,")));
+    assert!(
+        subagent_rows
+            .iter()
+            .any(|r| r.contains(&project_id) && r.contains(",claude,claude-sonnet-5-5,"))
+    );
+    assert!(
+        subagent_rows
+            .iter()
+            .any(|r| r.contains(&project_id) && r.contains(",agy,gemini-4-neon,"))
+    );
+    assert!(
+        subagent_rows
+            .iter()
+            .any(|r| r.contains(&project_id) && r.contains(",codex,gpt-6.2-sol,"))
+    );
 
     let (st, sess_usage) = fx
-        .api(Method::GET, &format!("/api/usage/sessions/{session_id}"), None)
+        .api(
+            Method::GET,
+            &format!("/api/usage/sessions/{session_id}"),
+            None,
+        )
         .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(sess_usage["turns"], 5, "plan + 3 subagents + synthesis: {sess_usage}");
+    assert_eq!(
+        sess_usage["turns"], 5,
+        "plan + 3 subagents + synthesis: {sess_usage}"
+    );
 
     fx.finish();
 }
@@ -762,7 +815,9 @@ exit 0
             "defaultModel": "gpt-6.2"
         }),
     ] {
-        let (st, created) = fx.api(Method::POST, "/api/provider-accounts", Some(acc)).await;
+        let (st, created) = fx
+            .api(Method::POST, "/api/provider-accounts", Some(acc))
+            .await;
         assert_eq!(st, StatusCode::CREATED, "{created}");
     }
 
@@ -825,8 +880,14 @@ exit 0
     for ev in tool_events {
         assert!(!ev["summary"].as_str().unwrap_or("").contains("0단계"));
     }
-    assert!(backup_log.exists(), "backup codex binary must have been invoked");
-    assert!(!agy_failover_marker.exists(), "agy must never run as auto-failover backup");
+    assert!(
+        backup_log.exists(),
+        "backup codex binary must have been invoked"
+    );
+    assert!(
+        !agy_failover_marker.exists(),
+        "agy must never run as auto-failover backup"
+    );
 
     let (st, _) = fx
         .api(
@@ -859,7 +920,11 @@ exit 0
     assert_eq!(st, StatusCode::CREATED, "{sent_estop}");
     tokio::time::sleep(Duration::from_millis(120)).await;
     let (st, estop_resp) = fx
-        .api(Method::POST, "/api/bots/estop", Some(json!({ "active": true })))
+        .api(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({ "active": true })),
+        )
         .await;
     assert_eq!(st, StatusCode::OK, "{estop_resp}");
 
@@ -912,7 +977,9 @@ async fn gemini_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop
             "vaultSecretRef": "vault:cur_vault_1"
         }),
     ] {
-        let (st, created) = fx.api(Method::POST, "/api/provider-accounts", Some(acc)).await;
+        let (st, created) = fx
+            .api(Method::POST, "/api/provider-accounts", Some(acc))
+            .await;
         assert_eq!(st, StatusCode::CREATED, "{created}");
     }
 
@@ -1039,16 +1106,27 @@ async fn gemini_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop
 
     let argv_text = fs::read_to_string(&argv_log).expect("argv log");
     assert!(
-        argv_text.contains("gemini:") && argv_text.contains("--approval-mode plan") && argv_text.contains("--sandbox") && argv_text.contains("<subagent_handback>"),
+        argv_text.contains("gemini:")
+            && argv_text.contains("--approval-mode plan")
+            && argv_text.contains("--sandbox")
+            && argv_text.contains("<subagent_handback>"),
         "{argv_text}"
     );
     assert!(
-        argv_text.contains("cursor:") && argv_text.contains("--mode plan") && argv_text.contains("<subagent_handback>"),
+        argv_text.contains("cursor:")
+            && argv_text.contains("--mode plan")
+            && argv_text.contains("<subagent_handback>"),
         "{argv_text}"
     );
     let env_text = fs::read_to_string(&env_log).expect("env log");
-    assert!(env_text.contains("GEMINI_API_KEY=gem-api-key-test"), "{env_text}");
-    assert!(env_text.contains("CURSOR_API_KEY=cur-api-key-test"), "{env_text}");
+    assert!(
+        env_text.contains("GEMINI_API_KEY=gem-api-key-test"),
+        "{env_text}"
+    );
+    assert!(
+        env_text.contains("CURSOR_API_KEY=cur-api-key-test"),
+        "{env_text}"
+    );
 
     let (st, sess) = fx
         .api(
@@ -1083,7 +1161,11 @@ async fn gemini_cursor_subagents_preserve_readonly_handback_apikey_env_and_estop
     .expect("subagents started before estop");
 
     let (st, estop_resp) = fx
-        .api(Method::POST, "/api/bots/estop", Some(json!({ "active": true })))
+        .api(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({ "active": true })),
+        )
         .await;
     assert_eq!(st, StatusCode::OK, "{estop_resp}");
     let _ = fx.wait_session_idle(&sid, 1).await;
@@ -1196,7 +1278,11 @@ async fn subagent_estop_flushes_usage_synchronously_before_idle_without_drop_rac
     .expect("both subagents streamed usage before estop");
 
     let (st, estop_resp) = fx
-        .api(Method::POST, "/api/bots/estop", Some(json!({ "active": true })))
+        .api(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({ "active": true })),
+        )
         .await;
     assert_eq!(st, StatusCode::OK, "{estop_resp}");
     let _ = fx.wait_session_idle(&sid, 1).await;
@@ -1205,7 +1291,10 @@ async fn subagent_estop_flushes_usage_synchronously_before_idle_without_drop_rac
         .api(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
         .await;
     assert_eq!(st, StatusCode::OK, "{usage}");
-    assert_eq!(usage["turns"], 3, "expected planner + 2 subagents immediately: {usage}");
+    assert_eq!(
+        usage["turns"], 3,
+        "expected planner + 2 subagents immediately: {usage}"
+    );
     assert_eq!(usage["totals"]["inputTokens"], 460, "{usage}");
     assert_eq!(usage["totals"]["outputTokens"], 90, "{usage}");
     assert_eq!(usage["totals"]["reasoningTokens"], 10, "{usage}");
@@ -1247,7 +1336,9 @@ async fn api_key_without_endpoint_strips_inherited_base_url_env() {
             "vaultSecretRef": "vault:codex_key_1"
         }),
     ] {
-        let (st, created) = fx.api(Method::POST, "/api/provider-accounts", Some(acc)).await;
+        let (st, created) = fx
+            .api(Method::POST, "/api/provider-accounts", Some(acc))
+            .await;
         assert_eq!(st, StatusCode::CREATED, "{created}");
     }
 
@@ -1328,9 +1419,8 @@ async fn api_key_without_endpoint_strips_inherited_base_url_env() {
         "{captured}"
     );
     assert!(
-        captured.contains(
-            "codex:KEY=sk-openai-strip-test|OPENAI_BASE_URL=UNSET|OPENAI_API_BASE=UNSET"
-        ),
+        captured
+            .contains("codex:KEY=sk-openai-strip-test|OPENAI_BASE_URL=UNSET|OPENAI_API_BASE=UNSET"),
         "{captured}"
     );
 

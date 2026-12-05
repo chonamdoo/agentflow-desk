@@ -431,7 +431,9 @@ async fn provider_disable_routes_validation_and_session_enforcement() {
         token,
         Method::POST,
         "/api/sessions",
-        Some(json!({ "role": "worker", "provider": "codex", "cwd": repo_dir.display().to_string() })),
+        Some(
+            json!({ "role": "worker", "provider": "codex", "cwd": repo_dir.display().to_string() }),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);

@@ -358,7 +358,11 @@ async fn unlisted_and_cold_cache_models_reject_non_canonical_effort_on_post_and_
         Some(json!({ "effort": "ultra_invalid" })),
     )
     .await;
-    assert_eq!(st_bad_patch, StatusCode::BAD_REQUEST, "body={err_bad_patch}");
+    assert_eq!(
+        st_bad_patch,
+        StatusCode::BAD_REQUEST,
+        "body={err_bad_patch}"
+    );
     assert_eq!(err_bad_patch["error"]["code"], "invalid_effort");
 
     let (st_ok_patch, patched) = http_req(

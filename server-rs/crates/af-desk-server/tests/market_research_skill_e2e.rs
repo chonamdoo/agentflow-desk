@@ -92,10 +92,8 @@ struct TempRoot {
 
 impl TempRoot {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "af-mkt-skill-{label}-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("af-mkt-skill-{label}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&path).expect("create temp root");
         Self { path }
     }
@@ -111,8 +109,14 @@ impl Drop for TempRoot {
 fn market_research_bot_matcher_handles_slug_prefix_and_origin_template() {
     assert!(is_market_research_bot("market-research", None));
     assert!(is_market_research_bot("market-research-2", None));
-    assert!(is_market_research_bot("custom-slug", Some("market-research")));
-    assert!(is_market_research_bot("custom-slug", Some("market_research")));
+    assert!(is_market_research_bot(
+        "custom-slug",
+        Some("market-research")
+    ));
+    assert!(is_market_research_bot(
+        "custom-slug",
+        Some("market_research")
+    ));
     assert!(!is_market_research_bot("coding-lead", None));
     assert!(!is_market_research_bot("market-researcher", None));
     assert!(!is_market_research_bot("ui-design", Some("ui-design")));
@@ -165,7 +169,11 @@ async fn post_bots_auto_equips_deep_research_only_for_market_research_bots() {
         .join("skills")
         .join("deep-research")
         .join("SKILL.md");
-    assert!(materialized.is_file(), "expected {}", materialized.display());
+    assert!(
+        materialized.is_file(),
+        "expected {}",
+        materialized.display()
+    );
     let materialized_text = fs::read_to_string(&materialized).expect("read SKILL.md");
     assert!(materialized_text.contains("# Deep Research"));
 
@@ -194,9 +202,7 @@ async fn post_bots_auto_equips_deep_research_only_for_market_research_bots() {
     )
     .await;
     assert_eq!(tpl_skills_status, StatusCode::OK, "{tpl_skills_payload}");
-    let tpl_skills = tpl_skills_payload["skills"]
-        .as_array()
-        .expect("tpl skills");
+    let tpl_skills = tpl_skills_payload["skills"].as_array().expect("tpl skills");
     assert_eq!(tpl_skills.len(), 1, "{tpl_skills_payload}");
     assert_eq!(tpl_skills[0]["skillId"], "deep-research");
     assert_eq!(tpl_skills[0]["version"], "1.0.0");
@@ -208,7 +214,11 @@ async fn post_bots_auto_equips_deep_research_only_for_market_research_bots() {
         .join("skills")
         .join("deep-research")
         .join("SKILL.md");
-    assert!(tpl_skill_md.is_file(), "expected {}", tpl_skill_md.display());
+    assert!(
+        tpl_skill_md.is_file(),
+        "expected {}",
+        tpl_skill_md.display()
+    );
 
     let (coding_status, created_coding) = send_json(
         &server,
@@ -233,7 +243,11 @@ async fn post_bots_auto_equips_deep_research_only_for_market_research_bots() {
         None,
     )
     .await;
-    assert_eq!(coding_skills_status, StatusCode::OK, "{coding_skills_payload}");
+    assert_eq!(
+        coding_skills_status,
+        StatusCode::OK,
+        "{coding_skills_payload}"
+    );
     assert_eq!(
         coding_skills_payload["skills"]
             .as_array()

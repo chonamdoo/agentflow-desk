@@ -1283,7 +1283,9 @@ printf '{"type":"result","subtype":"success","session_id":"cli-sup-1","result":"
         .filter_map(|line| line.strip_prefix("ARG="))
         .collect();
     assert!(
-        !args.iter().any(|a| *a == "--permission-mode" || *a == "--dangerously-skip-permissions"),
+        !args
+            .iter()
+            .any(|a| *a == "--permission-mode" || *a == "--dangerously-skip-permissions"),
         "explicit supervised session must never receive --permission-mode or bypass flags: {args:?}"
     );
 }
@@ -1436,7 +1438,10 @@ async fn bot_routine_crud_exposes_canonical_fields_and_emits_realtime_events() {
         )
         .await;
     assert_eq!(bot_status, StatusCode::CREATED, "{bot_body}");
-    let bot_id = bot_body["bot"]["botId"].as_str().expect("botId").to_string();
+    let bot_id = bot_body["bot"]["botId"]
+        .as_str()
+        .expect("botId")
+        .to_string();
 
     let (create_status, created) = harness
         .req(
@@ -1453,7 +1458,10 @@ async fn bot_routine_crud_exposes_canonical_fields_and_emits_realtime_events() {
         )
         .await;
     assert_eq!(create_status, StatusCode::CREATED, "{created}");
-    let routine_id = created["routineId"].as_str().expect("routineId").to_string();
+    let routine_id = created["routineId"]
+        .as_str()
+        .expect("routineId")
+        .to_string();
     assert_eq!(created["routine"]["title"].as_str(), Some("매일 아침 QA"));
     assert_eq!(created["routine"]["cron"].as_str(), Some("0 9 * * *"));
     assert_eq!(created["routine"]["scheduleMode"].as_str(), Some("cron"));
@@ -1593,10 +1601,17 @@ async fn schedules_parse_and_calendar_deep_drill_http_contract() {
         )
         .await;
     assert_eq!(rt_status, StatusCode::CREATED, "{created_rt}");
-    let routine_id = created_rt["routineId"].as_str().expect("routineId").to_string();
+    let routine_id = created_rt["routineId"]
+        .as_str()
+        .expect("routineId")
+        .to_string();
 
     let (cal_status, cal) = harness
-        .req(Method::GET, "/api/schedules/calendar?tzOffsetMinutes=540", None)
+        .req(
+            Method::GET,
+            "/api/schedules/calendar?tzOffsetMinutes=540",
+            None,
+        )
         .await;
     assert_eq!(cal_status, StatusCode::OK, "{cal}");
     let routines = cal["routines"].as_array().expect("routines array");
@@ -1629,6 +1644,10 @@ async fn schedules_parse_and_calendar_deep_drill_http_contract() {
     assert_eq!(patch_status, StatusCode::OK, "{patched}");
     assert_eq!(patched["routine"]["deepDrill"].as_bool(), Some(false));
     assert_eq!(patched["routine"]["cron"].as_str(), Some("30 8 * * *"));
-    assert!(patched["routine"]["title"].as_str().is_some_and(|t| !t.is_empty()));
+    assert!(
+        patched["routine"]["title"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+    );
     assert!(patched["routine"]["daysOfWeek"].is_null());
 }

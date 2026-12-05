@@ -115,8 +115,11 @@ async fn http_and_ws_triage_dedup_and_runner_session_idle_lifecycle() {
     };
 
     let fake_cli = temp.join("fake-provider");
-    fs::write(&fake_cli, "#!/bin/sh\nsleep 5\necho '{\"result\":\"ok\"}'\n")
-        .expect("write fake cli");
+    fs::write(
+        &fake_cli,
+        "#!/bin/sh\nsleep 5\necho '{\"result\":\"ok\"}'\n",
+    )
+    .expect("write fake cli");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

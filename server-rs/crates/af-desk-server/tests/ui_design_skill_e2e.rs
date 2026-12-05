@@ -43,9 +43,15 @@ fn ui_design_bot_matcher_handles_slug_prefix_and_origin_template() {
     assert!(is_ui_design_bot("ui-design-bot-2", None));
     assert!(is_ui_design_bot("custom-slug", Some("ui-design")));
     assert!(is_ui_design_bot("custom-slug", Some("ui_design")));
-    assert!(is_ui_design_bot("custom-slug", Some("multi-platform-ui-design")));
+    assert!(is_ui_design_bot(
+        "custom-slug",
+        Some("multi-platform-ui-design")
+    ));
     assert!(!is_ui_design_bot("coding-lead", None));
-    assert!(!is_ui_design_bot("market-research", Some("market-research")));
+    assert!(!is_ui_design_bot(
+        "market-research",
+        Some("market-research")
+    ));
 }
 
 #[test]
@@ -53,7 +59,8 @@ fn ui_design_bot_auto_equips_and_backfills_multi_platform_ui_design_release() {
     let tmp = TempRoot::new("auto-equip");
     let data_dir = tmp.path.join("data");
     fs::create_dir_all(&data_dir).expect("create data dir");
-    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+    let db =
+        DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
 
     let expected_release = find_reviewed_release("multi-platform-ui-design", "1.0.0")
         .expect("load reviewed releases")
@@ -87,7 +94,10 @@ fn ui_design_bot_auto_equips_and_backfills_multi_platform_ui_design_release() {
         .find(|s| s.get("skillId").and_then(Value::as_str) == Some("multi-platform-ui-design"))
         .expect("multi-platform-ui-design installed");
     assert_eq!(installed["version"], "1.0.0");
-    assert_eq!(installed["treeSha256"], expected_release.release.tree.sha256);
+    assert_eq!(
+        installed["treeSha256"],
+        expected_release.release.tree.sha256
+    );
 
     let room_bot = db
         .create_bot(&json!({

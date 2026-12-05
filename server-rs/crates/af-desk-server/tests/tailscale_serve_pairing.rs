@@ -179,7 +179,10 @@ fn assert_canonical_pair_issuance(body: &Value, expected_base: &str, expected_sc
     assert_eq!(pair_uri.host_str(), Some("pair"));
     let params: Vec<(String, String)> = pair_uri.query_pairs().into_owned().collect();
     let keys: Vec<&str> = params.iter().map(|(k, _)| k.as_str()).collect();
-    assert_eq!(keys, ["host", "code", "env", "version", "scope", "expiresAt"]);
+    assert_eq!(
+        keys,
+        ["host", "code", "env", "version", "scope", "expiresAt"]
+    );
     let value_of = |key: &str| {
         params
             .iter()
@@ -193,9 +196,10 @@ fn assert_canonical_pair_issuance(body: &Value, expected_base: &str, expected_sc
     assert_eq!(value_of("version"), "0.1.0");
     assert_eq!(value_of("scope"), expected_scope);
     let expires_ms: i64 = value_of("expiresAt").parse().expect("expiresAt epoch ms");
-    let body_expires_ms = chrono::DateTime::parse_from_rfc3339(body["expiresAt"].as_str().expect("expiresAt"))
-        .expect("rfc3339 expiresAt")
-        .timestamp_millis();
+    let body_expires_ms =
+        chrono::DateTime::parse_from_rfc3339(body["expiresAt"].as_str().expect("expiresAt"))
+            .expect("rfc3339 expiresAt")
+            .timestamp_millis();
     assert_eq!(expires_ms, body_expires_ms);
 }
 
@@ -358,7 +362,10 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(closed_before_https["error"]["code"], "tailscale_not_enabled");
+    assert_eq!(
+        closed_before_https["error"]["code"],
+        "tailscale_not_enabled"
+    );
     assert!(closed_before_https.get("pairUri").is_none());
 
     let (st, pair_before_https) = send_http_with_headers(
@@ -478,7 +485,8 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     assert_ne!(ingress_port, main_port);
 
     let logged_args = fs::read_to_string(&args_log).expect("read args log");
-    let expected_serve_cmd = format!("serve --bg --yes --https=443 http://127.0.0.1:{ingress_port}");
+    let expected_serve_cmd =
+        format!("serve --bg --yes --https=443 http://127.0.0.1:{ingress_port}");
     assert!(logged_args.contains(&expected_serve_cmd));
 
     let (st, ts_pair) = send_http_with_headers(
@@ -505,7 +513,11 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
         ts_pair_host_param.as_deref(),
         Some("https://desk-mac.tailnet.ts.net")
     );
-    assert_canonical_pair_issuance(&ts_pair, "https://desk-mac.tailnet.ts.net", "mobile:standard");
+    assert_canonical_pair_issuance(
+        &ts_pair,
+        "https://desk-mac.tailnet.ts.net",
+        "mobile:standard",
+    );
     assert_eq!(ts_pair["host"], "desk-mac.tailnet.ts.net");
 
     let (st, ts_pair_default) = send_http_with_headers(
@@ -519,7 +531,11 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_canonical_pair_issuance(&ts_pair_default, "https://desk-mac.tailnet.ts.net", "mobile:standard");
+    assert_canonical_pair_issuance(
+        &ts_pair_default,
+        "https://desk-mac.tailnet.ts.net",
+        "mobile:standard",
+    );
 
     let (st, ts_pair_readonly) = send_http_with_headers(
         main_port,
@@ -532,7 +548,11 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_canonical_pair_issuance(&ts_pair_readonly, "https://desk-mac.tailnet.ts.net", "mobile:readonly");
+    assert_canonical_pair_issuance(
+        &ts_pair_readonly,
+        "https://desk-mac.tailnet.ts.net",
+        "mobile:readonly",
+    );
 
     let (st, mobile_pair) = send_http_with_headers(
         main_port,
@@ -551,7 +571,11 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
     );
     assert_eq!(mobile_pair["loopbackOnly"], false);
     assert_eq!(mobile_pair["tailscaleHttpsEnabled"], true);
-    assert_canonical_pair_issuance(&mobile_pair, "https://desk-mac.tailnet.ts.net", "mobile:standard");
+    assert_canonical_pair_issuance(
+        &mobile_pair,
+        "https://desk-mac.tailnet.ts.net",
+        "mobile:standard",
+    );
     assert_eq!(mobile_pair["host"], "desk-mac.tailnet.ts.net");
     let mobile_code = mobile_pair["code"]
         .as_str()
@@ -679,8 +703,7 @@ async fn tailscale_serve_preflight_ingress_pairing_isolation_and_teardown() {
         .await
         .expect("ws connect via tailscale ingress");
     let hello = ws.next().await.expect("hello").expect("hello ok");
-    let hello_json: Value =
-        serde_json::from_str(hello.to_text().expect("text")).expect("json");
+    let hello_json: Value = serde_json::from_str(hello.to_text().expect("text")).expect("json");
     assert_eq!(hello_json["type"], "hello");
     let _ = ws.close(None).await;
 
@@ -858,9 +881,8 @@ async fn afdesk_tailscale_bin_env_discovers_stub_binary_in_child_process() {
 
     let mut ready = false;
     for _ in 0..40 {
-        if let Ok(Ok((StatusCode::OK, _))) = tokio::time::timeout(
-            Duration::from_millis(200),
-            async {
+        if let Ok(Ok((StatusCode::OK, _))) =
+            tokio::time::timeout(Duration::from_millis(200), async {
                 if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
                     Ok::<_, ()>(
                         send_http_with_headers(port, "GET", "/api/health", None, None, &[], None)
@@ -869,9 +891,8 @@ async fn afdesk_tailscale_bin_env_discovers_stub_binary_in_child_process() {
                 } else {
                     Err(())
                 }
-            },
-        )
-        .await
+            })
+            .await
         {
             ready = true;
             break;
@@ -1324,9 +1345,8 @@ async fn tailscale_owner_persisted_and_reconciled_on_startup_and_check() {
 
     let mut ready = false;
     for _ in 0..40 {
-        if let Ok(Ok((StatusCode::OK, _))) = tokio::time::timeout(
-            Duration::from_millis(200),
-            async {
+        if let Ok(Ok((StatusCode::OK, _))) =
+            tokio::time::timeout(Duration::from_millis(200), async {
                 if TcpStream::connect(("127.0.0.1", child_port)).await.is_ok() {
                     Ok::<_, ()>(
                         send_http_with_headers(
@@ -1343,9 +1363,8 @@ async fn tailscale_owner_persisted_and_reconciled_on_startup_and_check() {
                 } else {
                     Err(())
                 }
-            },
-        )
-        .await
+            })
+            .await
         {
             ready = true;
             break;
@@ -2279,7 +2298,9 @@ async fn tailscale_allow_funnel_blocks_enable_and_pairing_and_stops_active_serve
         "tailscale_funnel_enabled"
     );
     assert!(
-        TcpStream::connect(("127.0.0.1", ingress_port)).await.is_err(),
+        TcpStream::connect(("127.0.0.1", ingress_port))
+            .await
+            .is_err(),
         "active ingress listener must be torn down when Funnel is enabled"
     );
 
@@ -2655,7 +2676,10 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(top_funnel_exchange["error"]["code"], "tailscale_funnel_enabled");
+    assert_eq!(
+        top_funnel_exchange["error"]["code"],
+        "tailscale_funnel_enabled"
+    );
     assert!(top_funnel_exchange.get("sessionToken").is_none());
 
     let (st, devices_after_top) = send_http_with_headers(
@@ -2687,9 +2711,12 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let ingress_port_2 =
-        u16::try_from(reenabled_1["tsIngressPort"].as_u64().expect("ingress port 2"))
-            .expect("u16 ingress port 2");
+    let ingress_port_2 = u16::try_from(
+        reenabled_1["tsIngressPort"]
+            .as_u64()
+            .expect("ingress port 2"),
+    )
+    .expect("u16 ingress port 2");
 
     let (st, pair_resp_2) = send_http_with_headers(
         main_port,
@@ -2702,7 +2729,10 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let code_2 = pair_resp_2["code"].as_str().expect("pair code 2").to_string();
+    let code_2 = pair_resp_2["code"]
+        .as_str()
+        .expect("pair code 2")
+        .to_string();
 
     fs::write(&unreadable_flag, "1").expect("enable unreadable flag");
     let (st, unreadable_exchange) = send_http_with_headers(
@@ -2746,7 +2776,10 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(fg_funnel_exchange["error"]["code"], "tailscale_funnel_enabled");
+    assert_eq!(
+        fg_funnel_exchange["error"]["code"],
+        "tailscale_funnel_enabled"
+    );
     assert!(fg_funnel_exchange.get("sessionToken").is_none());
     assert!(!data_dir.join("remote-access.json").exists());
 
@@ -2762,9 +2795,12 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let ingress_port_3 =
-        u16::try_from(reenabled_2["tsIngressPort"].as_u64().expect("ingress port 3"))
-            .expect("u16 ingress port 3");
+    let ingress_port_3 = u16::try_from(
+        reenabled_2["tsIngressPort"]
+            .as_u64()
+            .expect("ingress port 3"),
+    )
+    .expect("u16 ingress port 3");
 
     let (st, pair_resp_3) = send_http_with_headers(
         main_port,
@@ -2777,7 +2813,10 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let code_3 = pair_resp_3["code"].as_str().expect("pair code 3").to_string();
+    let code_3 = pair_resp_3["code"]
+        .as_str()
+        .expect("pair code 3")
+        .to_string();
 
     fs::write(&fg_funnel_flag, "1").expect("enable foreground funnel flag for main port check");
     let (st, fg_funnel_main_exchange) = send_http_with_headers(
@@ -2816,9 +2855,12 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let ingress_port_4 =
-        u16::try_from(reenabled_3["tsIngressPort"].as_u64().expect("ingress port 4"))
-            .expect("u16 ingress port 4");
+    let ingress_port_4 = u16::try_from(
+        reenabled_3["tsIngressPort"]
+            .as_u64()
+            .expect("ingress port 4"),
+    )
+    .expect("u16 ingress port 4");
 
     let (st, pair_resp_4) = send_http_with_headers(
         main_port,
@@ -2831,7 +2873,10 @@ async fn tailscale_funnel_blocks_preissued_pair_code_exchange_without_status_pol
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let code_4 = pair_resp_4["code"].as_str().expect("pair code 4").to_string();
+    let code_4 = pair_resp_4["code"]
+        .as_str()
+        .expect("pair code 4")
+        .to_string();
 
     let (st, ok_exchange) = send_http_with_headers(
         ingress_port_4,
@@ -2940,7 +2985,10 @@ async fn funnel_revokes_remote_codes_preserves_owner_and_blocks_reissue_and_port
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let remote_code = remote_pair["code"].as_str().expect("remote code").to_string();
+    let remote_code = remote_pair["code"]
+        .as_str()
+        .expect("remote code")
+        .to_string();
 
     let (st, remote_pair_2) = send_http_with_headers(
         main_port,
@@ -3045,7 +3093,10 @@ async fn funnel_revokes_remote_codes_preserves_owner_and_blocks_reissue_and_port
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(enable_diff_port["error"]["code"], "tailscale_funnel_enabled");
+    assert_eq!(
+        enable_diff_port["error"]["code"],
+        "tailscale_funnel_enabled"
+    );
     assert!(owner_path.is_file());
 
     fs::remove_file(&funnel_flag).expect("clear funnel flag");

@@ -8726,7 +8726,10 @@ mod bot_name_dedup_tests {
             ),
         ] {
             let locked_bot = db.create_bot(&payload).expect(label);
-            assert_eq!(locked_bot["writeMode"], "read_only", "{label} must default read_only");
+            assert_eq!(
+                locked_bot["writeMode"], "read_only",
+                "{label} must default read_only"
+            );
             let locked_id = locked_bot["botId"].as_str().expect("locked id");
             let locked_patch_err = db
                 .update_bot(locked_id, &json!({ "writeMode": "workspace_write" }))

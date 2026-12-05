@@ -186,10 +186,7 @@ async fn fs_list_blocks_and_hides_daemon_state_dirs_including_symlinks_and_dotdo
         #[cfg(unix)]
         workspace.join("link_to_af").display().to_string(),
         #[cfg(unix)]
-        format!(
-            "{}/missing_child",
-            workspace.join("link_to_data").display()
-        ),
+        format!("{}/missing_child", workspace.join("link_to_data").display()),
         #[cfg(unix)]
         format!(
             "{}/../missing_sibling",
@@ -554,13 +551,21 @@ async fn repairing_with_changed_public_key_revokes_previous_credentials_and_warn
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CONFLICT, "expected 409 conflict: {conflict}");
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "expected 409 conflict: {conflict}"
+    );
     assert_eq!(conflict["error"]["code"], "pairing_key_changed");
     assert_eq!(conflict["error"]["warning"], "host_key_changed");
     let revoked = conflict["error"]["revokedSessionIds"]
         .as_array()
         .expect("revokedSessionIds");
-    assert!(revoked.iter().any(|v| v.as_str() == Some(session_1.as_str())));
+    assert!(
+        revoked
+            .iter()
+            .any(|v| v.as_str() == Some(session_1.as_str()))
+    );
 
     let (st, _, _) = send_http(port, "GET", "/api/snapshot", Some(&token_1), None, None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
@@ -569,8 +574,7 @@ async fn repairing_with_changed_public_key_revokes_previous_credentials_and_warn
         fs::read_to_string(data_dir.join("remote-access.json")).expect("read remote-access.json");
     assert!(!persisted.contains(&session_1));
 
-    let (st, _, _) =
-        send_http(port, "GET", "/api/snapshot", Some(&token_other), None, None).await;
+    let (st, _, _) = send_http(port, "GET", "/api/snapshot", Some(&token_other), None, None).await;
     assert_eq!(st, StatusCode::OK);
 
     let (code_3, _) = issue_loopback_pair_code(port).await;
@@ -591,10 +595,7 @@ async fn repairing_with_changed_public_key_revokes_previous_credentials_and_warn
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let token_3 = ex_3["sessionToken"]
-        .as_str()
-        .expect("token_3")
-        .to_string();
+    let token_3 = ex_3["sessionToken"].as_str().expect("token_3").to_string();
     let (st, _, _) = send_http(port, "GET", "/api/snapshot", Some(&token_3), None, None).await;
     assert_eq!(st, StatusCode::OK);
 
@@ -676,8 +677,7 @@ async fn repairing_with_changed_public_key_revokes_previous_credentials_and_warn
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(bio_conflict["error"]["code"], "pairing_key_changed");
-    let (st, _, _) =
-        send_http(port, "GET", "/api/snapshot", Some(&token_other), None, None).await;
+    let (st, _, _) = send_http(port, "GET", "/api/snapshot", Some(&token_other), None, None).await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     srv.shutdown().await;
@@ -689,7 +689,11 @@ async fn cors_wildcard_with_credentials_is_blocked_in_config_routes_and_proxy() 
     let cfg_auth = AuthConfig::new(
         TEST_TOKEN.to_string(),
         4327,
-        &["*".to_string(), "  *  ".to_string(), "https://allowed.example".to_string()],
+        &[
+            "*".to_string(),
+            "  *  ".to_string(),
+            "https://allowed.example".to_string(),
+        ],
     );
     assert!(!cfg_auth.allowed_origins.contains("*"));
     assert!(cfg_auth.allowed_origins.contains("https://allowed.example"));
@@ -704,7 +708,12 @@ async fn cors_wildcard_with_credentials_is_blocked_in_config_routes_and_proxy() 
         .body(())
         .expect("req");
     let (parts, _) = req_wildcard_origin.into_parts();
-    match authorize_request(&parts, "127.0.0.1".parse().expect("ip"), &mutated_auth, false) {
+    match authorize_request(
+        &parts,
+        "127.0.0.1".parse().expect("ip"),
+        &mutated_auth,
+        false,
+    ) {
         AuthDecision::Respond(resp) => assert_eq!(resp.status(), StatusCode::FORBIDDEN),
         _ => panic!("Origin: * must always be rejected"),
     }
@@ -843,8 +852,15 @@ async fn cors_wildcard_with_credentials_is_blocked_in_config_routes_and_proxy() 
     let srv = spawn_server(proxy_cfg, None).await.expect("spawn proxy");
     let port = srv.port();
 
-    let (st_origin_star, _, _) =
-        send_http(port, "GET", "/api/health", Some(TEST_TOKEN), Some("*"), None).await;
+    let (st_origin_star, _, _) = send_http(
+        port,
+        "GET",
+        "/api/health",
+        Some(TEST_TOKEN),
+        Some("*"),
+        None,
+    )
+    .await;
     assert_eq!(st_origin_star, StatusCode::FORBIDDEN);
 
     let (st_bad, bad_hdrs, _) =

@@ -75,7 +75,13 @@ fn validate_room_members_tx(tx: &Connection, members: &[String]) -> Result<(), D
             )
             .optional()?;
         if let Some((slug, kind, role, state, origin_template_id)) = row
-            && !is_room_eligible_bot_fields(&slug, &kind, &role, &state, origin_template_id.as_deref())
+            && !is_room_eligible_bot_fields(
+                &slug,
+                &kind,
+                &role,
+                &state,
+                origin_template_id.as_deref(),
+            )
         {
             let reason = if matches!(state.trim(), "archived" | "estopped") {
                 format!("Bot {bot_id} ({slug}) cannot join a group room while {state}")

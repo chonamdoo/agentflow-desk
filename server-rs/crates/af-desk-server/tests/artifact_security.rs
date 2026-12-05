@@ -676,7 +676,10 @@ async fn session_artifacts_preserve_utf8_and_sanitize_control_filenames() {
     assert_eq!(ko_resp.status, StatusCode::OK);
     assert_sandboxed_headers(&ko_resp);
     assert_eq!(
-        ko_resp.headers.get("content-disposition").map(String::as_str),
+        ko_resp
+            .headers
+            .get("content-disposition")
+            .map(String::as_str),
         Some("inline; filename=\"__.png\"; filename*=UTF-8''%EA%B2%B0%EA%B3%BC.png")
     );
     assert_eq!(ko_resp.body.as_slice(), VALID_PNG);

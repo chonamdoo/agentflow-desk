@@ -353,8 +353,7 @@ pub fn write_desktop_backend_record(home_dir: &Path, record: &DesktopBackendReco
         return Err(err);
     }
     drop(file);
-    fs::rename(&tmp, &dest)
-        .with_context(|| format!("failed to persist {}", dest.display()))?;
+    fs::rename(&tmp, &dest).with_context(|| format!("failed to persist {}", dest.display()))?;
     Ok(())
 }
 
@@ -666,8 +665,7 @@ async fn spawn_and_wait_for_server_with_ports(
     let backend_entry = backend.backend_entry();
     let current_exe = std::env::current_exe().ok();
     let bundled_bin_dir = bundled_af_bin_dir(current_exe.as_deref());
-    let bundled_helper_bin =
-        bundled_computer_use_helper_bin(current_exe.as_deref(), launch_bin);
+    let bundled_helper_bin = bundled_computer_use_helper_bin(current_exe.as_deref(), launch_bin);
     let enriched_path = build_server_path(
         std::env::var_os("PATH").as_deref(),
         bundled_bin_dir.as_deref(),
@@ -784,7 +782,12 @@ async fn spawn_and_wait_for_server_with_ports(
         }
 
         managed.shutdown();
-        let tail = read_log_tail(&log_path, log_start_offset, LOG_TAIL_MAX_LINES, LOG_TAIL_MAX_BYTES);
+        let tail = read_log_tail(
+            &log_path,
+            log_start_offset,
+            LOG_TAIL_MAX_LINES,
+            LOG_TAIL_MAX_BYTES,
+        );
         bail!(
             "timed out after {}s waiting for local Desk server in {} (log: {}){}",
             timeout.as_secs(),
@@ -846,7 +849,9 @@ fn resolve_node_binary_with(
     }
 
     if let Some(home) = user_home {
-        if let Some(nvm_node) = find_latest_versioned_node(&home.join(".nvm/versions/node"), &["bin", NODE_EXE_NAME]) {
+        if let Some(nvm_node) =
+            find_latest_versioned_node(&home.join(".nvm/versions/node"), &["bin", NODE_EXE_NAME])
+        {
             return Ok(nvm_node);
         }
 
@@ -865,9 +870,10 @@ fn resolve_node_binary_with(
             home.join(".local/share/fnm/node-versions"),
             home.join("Library/Application Support/fnm/node-versions"),
         ] {
-            if let Some(fnm_node) =
-                find_latest_versioned_node(&fnm_versions_root, &["installation", "bin", NODE_EXE_NAME])
-            {
+            if let Some(fnm_node) = find_latest_versioned_node(
+                &fnm_versions_root,
+                &["installation", "bin", NODE_EXE_NAME],
+            ) {
                 return Ok(fnm_node);
             }
         }
@@ -1035,10 +1041,7 @@ fn resolve_migrations_dir_with(
     )
 }
 
-fn resolve_web_dir_with(
-    current_exe: Option<&Path>,
-    current_dir: Option<&Path>,
-) -> Option<PathBuf> {
+fn resolve_web_dir_with(current_exe: Option<&Path>, current_dir: Option<&Path>) -> Option<PathBuf> {
     resolve_bundled_or_repo_dir(
         &["../Resources/web", "web"],
         "app/apps/web/dist",
@@ -1392,11 +1395,20 @@ fn resolve_state_root_for_af(
         .with_context(|| format!("failed to execute {} state-root", bundled_af.display()))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        bail!("{} state-root failed ({}): {stderr}", bundled_af.display(), output.status);
+        bail!(
+            "{} state-root failed ({}): {stderr}",
+            bundled_af.display(),
+            output.status
+        );
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_state_root_output(&stdout)
-        .with_context(|| format!("invalid state-root output from {}: {}", bundled_af.display(), stdout.trim()))
+    parse_state_root_output(&stdout).with_context(|| {
+        format!(
+            "invalid state-root output from {}: {}",
+            bundled_af.display(),
+            stdout.trim()
+        )
+    })
 }
 
 fn parse_state_root_output(stdout: &str) -> Option<PathBuf> {
@@ -1459,10 +1471,7 @@ fn parse_af_version_output(stdout: &str) -> String {
     let Some(first_line) = stdout.lines().map(str::trim).find(|line| !line.is_empty()) else {
         return "unknown".to_string();
     };
-    let candidate = first_line
-        .strip_prefix("af ")
-        .unwrap_or(first_line)
-        .trim();
+    let candidate = first_line.strip_prefix("af ").unwrap_or(first_line).trim();
     if candidate.is_empty()
         || candidate.contains('/')
         || candidate.contains('\\')
@@ -1595,19 +1604,79 @@ fn set_executable_permissions(path: &Path) -> Result<()> {
 
 fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-        0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-        0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-        0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-        0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-        0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-        0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
         0xc671_78f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c, 0x1f83_d9ab,
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
         0x5be0_cd19,
     ];
 
@@ -1783,9 +1852,7 @@ fn open_server_log(path: &Path) -> Result<(File, File, u64)> {
         {
             stdout_file
                 .set_permissions(fs::Permissions::from_mode(0o600))
-                .with_context(|| {
-                    format!("failed to restrict permissions on {}", path.display())
-                })?;
+                .with_context(|| format!("failed to restrict permissions on {}", path.display()))?;
         }
     }
     let start_offset = stdout_file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -2005,7 +2072,8 @@ async fn wait_for_pid_exit<D: RecoveryDeps>(
             return false;
         }
         let step = poll_interval.max(Duration::from_millis(1));
-        deps.sleep(step.min(deadline.saturating_duration_since(now))).await;
+        deps.sleep(step.min(deadline.saturating_duration_since(now)))
+            .await;
     }
 }
 
@@ -2033,10 +2101,11 @@ fn remove_matching_exclusive_lock(home_dir: &Path, expected_pid: u32) {
         return;
     };
     let trimmed = raw.trim();
-    let parsed_pid = trimmed
-        .parse::<u32>()
-        .ok()
-        .or_else(|| serde_json::from_str::<ServerJsonPid>(trimmed).ok().map(|s| s.pid));
+    let parsed_pid = trimmed.parse::<u32>().ok().or_else(|| {
+        serde_json::from_str::<ServerJsonPid>(trimmed)
+            .ok()
+            .map(|s| s.pid)
+    });
     if parsed_pid == Some(expected_pid) {
         let _ = fs::remove_file(path);
     }
@@ -2069,9 +2138,9 @@ pub fn verify_backend_identity(
         return false;
     }
     let entry_matches = has_command_fragment(&live.command_line, &record.entry.to_string_lossy())
-        || fs::canonicalize(&record.entry)
-            .ok()
-            .is_some_and(|canon| has_command_fragment(&live.command_line, &canon.to_string_lossy()));
+        || fs::canonicalize(&record.entry).ok().is_some_and(|canon| {
+            has_command_fragment(&live.command_line, &canon.to_string_lossy())
+        });
     if !entry_matches {
         return false;
     }
@@ -2252,9 +2321,15 @@ mod tests {
         let path_bin = path_dir.join(NODE_EXE_NAME);
         let sys_bin = root.join("homebrew/bin/node");
         let home = root.join("home");
-        let nvm_v9 = home.join(".nvm/versions/node/v9.9.9/bin").join(NODE_EXE_NAME);
-        let nvm_v20 = home.join(".nvm/versions/node/v20.11.0/bin").join(NODE_EXE_NAME);
-        let nvm_v24 = home.join(".nvm/versions/node/v24.14.1/bin").join(NODE_EXE_NAME);
+        let nvm_v9 = home
+            .join(".nvm/versions/node/v9.9.9/bin")
+            .join(NODE_EXE_NAME);
+        let nvm_v20 = home
+            .join(".nvm/versions/node/v20.11.0/bin")
+            .join(NODE_EXE_NAME);
+        let nvm_v24 = home
+            .join(".nvm/versions/node/v24.14.1/bin")
+            .join(NODE_EXE_NAME);
 
         for bin in [&env_bin, &path_bin, &sys_bin, &nvm_v9, &nvm_v20, &nvm_v24] {
             write_executable(bin, "#!/bin/sh\nexit 0\n");
@@ -2290,8 +2365,8 @@ mod tests {
         .expect("system wins");
         assert_eq!(r_sys, sys_bin);
 
-        let r_nvm = resolve_node_binary_with(None, None, None, Some(&home), &[])
-            .expect("latest nvm wins");
+        let r_nvm =
+            resolve_node_binary_with(None, None, None, Some(&home), &[]).expect("latest nvm wins");
         assert_eq!(r_nvm, nvm_v24);
 
         let _ = fs::remove_dir_all(&root);
@@ -2348,8 +2423,13 @@ mod tests {
         fs::write(&dev_entry, "console.log('dev');\n").expect("write dev");
 
         assert_eq!(
-            resolve_server_entry_with(Some(&explicit), Some(&env_entry), Some(&app_exe), Some(&dev_cwd))
-                .expect("explicit"),
+            resolve_server_entry_with(
+                Some(&explicit),
+                Some(&env_entry),
+                Some(&app_exe),
+                Some(&dev_cwd)
+            )
+            .expect("explicit"),
             explicit
         );
         assert_eq!(
@@ -2708,7 +2788,8 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn sleep");
-        let mut server = ManagedDeskServer::from_child_with_grace(child, Duration::from_millis(500));
+        let mut server =
+            ManagedDeskServer::from_child_with_grace(child, Duration::from_millis(500));
         let pid = server.pid();
         assert!(pid > 1);
 
@@ -2852,7 +2933,10 @@ mod tests {
             Some(&live),
         ));
         assert!(!verify_backend_identity(
-            &DesktopBackendRecord { pid: 1, ..rec.clone() },
+            &DesktopBackendRecord {
+                pid: 1,
+                ..rec.clone()
+            },
             &home,
             Some(&live),
         ));
@@ -3213,18 +3297,14 @@ while true; do sleep 1; done
         let called_clone = called.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
 
-        let _guard = install_signal_cleanup_for(
-            &[signal_hook::consts::signal::SIGUSR1],
-            false,
-            move || {
+        let _guard =
+            install_signal_cleanup_for(&[signal_hook::consts::signal::SIGUSR1], false, move || {
                 called_clone.store(true, Ordering::SeqCst);
                 let _ = done_tx.send(());
-            },
-        )
-        .expect("install signal handler");
+            })
+            .expect("install signal handler");
 
-        signal_hook::low_level::raise(signal_hook::consts::signal::SIGUSR1)
-            .expect("raise SIGUSR1");
+        signal_hook::low_level::raise(signal_hook::consts::signal::SIGUSR1).expect("raise SIGUSR1");
         done_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("signal callback should fire promptly");
@@ -3324,7 +3404,10 @@ exit 1
             lock_json["af"]["path"].as_str(),
             Some(expected_target.to_string_lossy().as_ref())
         );
-        assert_eq!(lock_json["af"]["sha256"].as_str(), Some(bundled_sha.as_str()));
+        assert_eq!(
+            lock_json["af"]["sha256"].as_str(),
+            Some(bundled_sha.as_str())
+        );
 
         let logged_calls = fs::read_to_string(&calls_log).unwrap();
         assert_eq!(logged_calls.lines().count(), 1);
@@ -3350,8 +3433,7 @@ exit 1
 
         let broken_dir = root.join("broken/bin");
         write_executable(&broken_dir.join("af"), "#!/bin/sh\nexit 1\n");
-        let broken_res =
-            sync_bundled_af_if_present(Some(&broken_dir), OsStr::new("/usr/bin:/bin"));
+        let broken_res = sync_bundled_af_if_present(Some(&broken_dir), OsStr::new("/usr/bin:/bin"));
         assert_eq!(broken_res, None);
 
         let _ = fs::remove_dir_all(&root);

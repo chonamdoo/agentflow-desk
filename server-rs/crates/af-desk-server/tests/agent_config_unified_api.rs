@@ -176,12 +176,7 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     assert_eq!(global_files[0]["scope"], "user");
     assert_eq!(global_files[0]["exists"], false);
     assert_eq!(global_files[0]["isDefault"], false);
-    assert!(
-        global_files
-            .iter()
-            .skip(1)
-            .all(|f| f["role"] == "legacy")
-    );
+    assert!(global_files.iter().skip(1).all(|f| f["role"] == "legacy"));
 
     let (st, missing_global) = http_req(
         port,
@@ -276,7 +271,11 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED, "create default session: {default_sess}");
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create default session: {default_sess}"
+    );
     let default_sid = default_sess["sessionId"]
         .as_str()
         .expect("default sessionId")
@@ -290,14 +289,12 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let default_loaded_files = default_loaded["files"].as_array().expect("loaded files");
-    assert!(
-        default_loaded_files.iter().any(|f| {
-            f["root"] == "agentflow"
-                && f["role"] == "response_style"
-                && f["name"] == "응답 말투 (쉬운 설명 · 간결체)"
-                && f["isDefault"] == true
-        })
-    );
+    assert!(default_loaded_files.iter().any(|f| {
+        f["root"] == "agentflow"
+            && f["role"] == "response_style"
+            && f["name"] == "응답 말투 (쉬운 설명 · 간결체)"
+            && f["isDefault"] == true
+    }));
     assert!(
         !default_loaded_files
             .iter()
@@ -334,7 +331,10 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(read_global["exists"], true);
     assert_eq!(read_global["isDefault"], false);
-    assert_eq!(read_global["content"], "Always run tests before finishing.\n");
+    assert_eq!(
+        read_global["content"],
+        "Always run tests before finishing.\n"
+    );
     assert_eq!(read_global["sha256"], global_sha);
 
     let (st, conflict_put) = http_req(
@@ -380,7 +380,8 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     .await;
     assert_eq!(st, StatusCode::OK, "put project: {put_proj}");
     assert_eq!(
-        fs::read_to_string(proj_dir.join(".agent-flow/INSTRUCTIONS.md")).expect("read project file"),
+        fs::read_to_string(proj_dir.join(".agent-flow/INSTRUCTIONS.md"))
+            .expect("read project file"),
         "Keep API handlers stateless.\n"
     );
 
@@ -413,8 +414,16 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     assert_eq!(proj_files[0]["scope"], "project");
     assert_eq!(proj_files[0]["exists"], true);
     assert_eq!(proj_files[0]["projectId"], pid);
-    assert!(proj_files.iter().any(|f| f["root"] == "project" && f["path"] == "CLAUDE.md" && f["role"] == "legacy"));
-    assert!(proj_files.iter().any(|f| f["root"] == "project" && f["path"] == "AGENTS.md" && f["role"] == "legacy"));
+    assert!(
+        proj_files
+            .iter()
+            .any(|f| f["root"] == "project" && f["path"] == "CLAUDE.md" && f["role"] == "legacy")
+    );
+    assert!(
+        proj_files
+            .iter()
+            .any(|f| f["root"] == "project" && f["path"] == "AGENTS.md" && f["role"] == "legacy")
+    );
 
     let (st, diff_changed) = http_req(
         port,
@@ -477,7 +486,10 @@ async fn unified_instructions_crud_files_diff_and_sync_cli() {
     let backup_path = claude_out["backupPath"]
         .as_str()
         .expect("backupPath should be created when overwriting existing CLI file");
-    assert!(Path::new(backup_path).exists(), "backup file must exist at {backup_path}");
+    assert!(
+        Path::new(backup_path).exists(),
+        "backup file must exist at {backup_path}"
+    );
     let backup_contents = fs::read_to_string(backup_path).expect("read backup file");
     assert_eq!(
         backup_contents,
@@ -641,8 +653,11 @@ async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
     fs::create_dir_all(data_dir.join("skills-cache/releases/audit-skill/1.0.0"))
         .expect("mkdir cached skill");
 
-    fs::write(data_dir.join("INSTRUCTIONS.md"), "Global instructions rule.\n")
-        .expect("write global instructions");
+    fs::write(
+        data_dir.join("INSTRUCTIONS.md"),
+        "Global instructions rule.\n",
+    )
+    .expect("write global instructions");
     fs::write(
         proj_dir.join(".agent-flow/INSTRUCTIONS.md"),
         "Project instructions rule.\n",
@@ -696,7 +711,10 @@ async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let pid = proj_resp["project"]["id"].as_str().expect("pid").to_string();
+    let pid = proj_resp["project"]["id"]
+        .as_str()
+        .expect("pid")
+        .to_string();
 
     let (st, sess_resp) = http_req(
         port,
@@ -778,7 +796,13 @@ async fn loaded_session_hooks_skills_and_mcp_stubs_return_real_results() {
             }
         }
     });
-    let (st, mcp_put) = http_req(port, Method::PUT, "/api/agent-config/mcp", Some(initial_mcp)).await;
+    let (st, mcp_put) = http_req(
+        port,
+        Method::PUT,
+        "/api/agent-config/mcp",
+        Some(initial_mcp),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "put mcp: {mcp_put}");
 
     let (st, mcp_diff_add) = http_req(
@@ -943,7 +967,10 @@ async fn agentflow_root_enforces_forbidden_paths_and_rejects_symlinks() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let pid = proj_resp["project"]["id"].as_str().expect("pid").to_string();
+    let pid = proj_resp["project"]["id"]
+        .as_str()
+        .expect("pid")
+        .to_string();
 
     for forbidden in [".credentials.json", ".env", "remote-access.json"] {
         let (st_get, body_get) = http_req(
@@ -969,7 +996,12 @@ async fn agentflow_root_enforces_forbidden_paths_and_rejects_symlinks() {
         }
     }
 
-    for invalid_rel in ["remote-access.json", "desk.db", "../secret.md", "sub/INSTRUCTIONS.md"] {
+    for invalid_rel in [
+        "remote-access.json",
+        "desk.db",
+        "../secret.md",
+        "sub/INSTRUCTIONS.md",
+    ] {
         let enc: String = url::form_urlencoded::byte_serialize(invalid_rel.as_bytes()).collect();
         let (st, _) = http_req(
             port,
@@ -978,7 +1010,10 @@ async fn agentflow_root_enforces_forbidden_paths_and_rejects_symlinks() {
             None,
         )
         .await;
-        assert!(matches!(st, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN));
+        assert!(matches!(
+            st,
+            StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN
+        ));
     }
 
     #[cfg(unix)]
@@ -1033,7 +1068,9 @@ async fn agentflow_root_enforces_forbidden_paths_and_rejects_symlinks() {
 #[cfg(unix)]
 #[tokio::test]
 async fn project_claude_and_codex_roots_reject_symlinks_on_get_put_delete_and_diff() {
-    if run_with_isolated_home("project_claude_and_codex_roots_reject_symlinks_on_get_put_delete_and_diff") {
+    if run_with_isolated_home(
+        "project_claude_and_codex_roots_reject_symlinks_on_get_put_delete_and_diff",
+    ) {
         return;
     }
     let root = unique_temp_dir("root-symlinks");
@@ -1090,7 +1127,10 @@ async fn project_claude_and_codex_roots_reject_symlinks_on_get_put_delete_and_di
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
-    let pid = proj_resp["project"]["id"].as_str().expect("pid").to_string();
+    let pid = proj_resp["project"]["id"]
+        .as_str()
+        .expect("pid")
+        .to_string();
 
     let (st, sym_proj_resp) = http_req(
         port,
@@ -1116,8 +1156,13 @@ async fn project_claude_and_codex_roots_reject_symlinks_on_get_put_delete_and_di
             Some(p) => format!("root={root_name}&projectId={p}&path={rel}"),
             None => format!("root={root_name}&path={rel}"),
         };
-        let (st_get, body_get) =
-            http_req(port, Method::GET, &format!("/api/agent-config/file?{qs}"), None).await;
+        let (st_get, body_get) = http_req(
+            port,
+            Method::GET,
+            &format!("/api/agent-config/file?{qs}"),
+            None,
+        )
+        .await;
         assert_eq!(st_get, StatusCode::BAD_REQUEST, "GET {qs}: {body_get}");
         assert_eq!(body_get["error"]["code"], "invalid_path");
 

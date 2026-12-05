@@ -962,7 +962,10 @@ async fn per_ingress_security_matrix_across_local_ssh_attach_and_tailscale_remot
     )
     .await;
     assert_eq!(local_qa_post.status, StatusCode::CREATED);
-    assert_eq!(local_qa_post.json["submittedBy"], "desktop_owner:local-human");
+    assert_eq!(
+        local_qa_post.json["submittedBy"],
+        "desktop_owner:local-human"
+    );
 
     let local_runner_status =
         send_req(srv.port(), "GET", "/runner/status", &local_headers, None).await;

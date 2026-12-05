@@ -82,7 +82,9 @@ pub(crate) fn validate_response_style_patch(patch: &Value) -> Result<(), DbError
         let Some(preset) = preset_val.as_str() else {
             return Err(DbError::InvalidInput {
                 code: "invalid_settings_patch",
-                message: "responseStyle.preset must be one of: default, concise, friendly, custom, none".to_string(),
+                message:
+                    "responseStyle.preset must be one of: default, concise, friendly, custom, none"
+                        .to_string(),
             });
         };
         if !is_valid_response_style_preset(preset) {
@@ -222,9 +224,13 @@ pub fn is_provider_disabled(id: &str, disabled: &[String]) -> bool {
 }
 
 pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
-    if !patch.is_object() || patch.get("factory").is_some_and(|factory| {
-        !factory.is_object() || factory.get("killSwitch").is_some() || factory.get("killSwitchRevision").is_some()
-    }) {
+    if !patch.is_object()
+        || patch.get("factory").is_some_and(|factory| {
+            !factory.is_object()
+                || factory.get("killSwitch").is_some()
+                || factory.get("killSwitchRevision").is_some()
+        })
+    {
         return Err(DbError::InvalidInput {
             code: "invalid_settings_patch",
             message: "Change the global stop setting through /api/factory/kill-switch".into(),
@@ -391,9 +397,7 @@ pub(crate) fn is_unattended_started_by(started_by: &Value) -> bool {
             .unwrap_or_default(),
         _ => "",
     };
-    !kind.is_empty()
-        && !kind.eq_ignore_ascii_case("human")
-        && !kind.eq_ignore_ascii_case("user")
+    !kind.is_empty() && !kind.eq_ignore_ascii_case("human") && !kind.eq_ignore_ascii_case("user")
 }
 
 pub(crate) fn is_unattended_session_input(input: &Value) -> bool {
@@ -405,9 +409,7 @@ pub(crate) fn is_unattended_session_input(input: &Value) -> bool {
     if has_automation_run {
         return true;
     }
-    input
-        .get("startedBy")
-        .is_some_and(is_unattended_started_by)
+    input.get("startedBy").is_some_and(is_unattended_started_by)
 }
 
 pub(crate) fn with_autonomy_explicit_meta(start_meta: Option<&Value>, explicit: bool) -> Value {
@@ -521,7 +523,10 @@ pub fn resolve_session_body_with_enabled_provider(
                 .and_then(|a| a.get("default"))
                 .and_then(Value::as_str),
         );
-        (project_autonomy.or(settings_autonomy).unwrap_or("auto"), false)
+        (
+            project_autonomy.or(settings_autonomy).unwrap_or("auto"),
+            false,
+        )
     };
     if let Some(obj) = out.as_object_mut() {
         obj.insert("provider".to_string(), Value::String(chosen));
@@ -696,12 +701,20 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
         Err(err) => return Err(err.into()),
     };
     let parsed: Value = serde_json::from_slice(&bytes)?;
-    if !parsed.is_object() || parsed.get("factory").is_some_and(|factory| {
-        !factory.is_object()
-            || factory.get("killSwitch").is_some_and(|v| !v.is_boolean())
-            || factory.get("killSwitchRevision").is_some_and(|v| !v.is_u64())
-    }) {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid persisted factory settings").into());
+    if !parsed.is_object()
+        || parsed.get("factory").is_some_and(|factory| {
+            !factory.is_object()
+                || factory.get("killSwitch").is_some_and(|v| !v.is_boolean())
+                || factory
+                    .get("killSwitchRevision")
+                    .is_some_and(|v| !v.is_u64())
+        })
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid persisted factory settings",
+        )
+        .into());
     }
     if validate_self_improvement_patch(&parsed).is_err() {
         return Err(std::io::Error::new(
@@ -1115,11 +1128,8 @@ mod tests {
         assert_eq!(defaults["setup"]["completedAt"], Value::Null);
         assert!(!is_setup_completed(&defaults));
 
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"setupCompleted": true}"#,
-        )
-        .expect("write legacy flat");
+        fs::write(dir.join("settings.json"), r#"{"setupCompleted": true}"#)
+            .expect("write legacy flat");
         let from_flat = read_settings_json(&dir);
         assert_eq!(from_flat["setupCompleted"], json!(true));
         assert_eq!(from_flat["setup"]["completed"], json!(true));
@@ -1234,8 +1244,7 @@ mod tests {
         assert_eq!(defs["autonomy"]["default"], json!("auto"));
 
         let dir = temp_dir("option1-autonomy");
-        let db =
-            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
         let proj_dir = dir.join("proj");
         fs::create_dir_all(&proj_dir).expect("mkdir proj");
         let (proj, _) = db
@@ -1313,10 +1322,7 @@ mod tests {
         )
         .expect("explicit overrides project");
         assert_eq!(human_explicit["autonomy"], json!("full"));
-        assert_eq!(
-            human_explicit["startMeta"]["autonomyExplicit"],
-            json!(true)
-        );
+        assert_eq!(human_explicit["startMeta"]["autonomyExplicit"], json!(true));
 
         db.update_project(&proj.id, &json!({ "autonomy": null }))
             .expect("clear project autonomy");
@@ -1343,8 +1349,7 @@ mod tests {
     #[test]
     fn project_autonomy_mode_never_leaks_into_session_permissions() {
         let dir = temp_dir("factory-mode-isolation");
-        let db =
-            DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
         let proj_dir = dir.join("proj");
         fs::create_dir_all(&proj_dir).expect("mkdir proj");
         let (proj, _) = db
@@ -1482,8 +1487,11 @@ mod tests {
             ResponseStyleSettingsData::default()
         );
 
-        fs::write(dir.join("settings.json"), r#"{"theme":"dark","locale":"en"}"#)
-            .expect("write legacy settings");
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"theme":"dark","locale":"en"}"#,
+        )
+        .expect("write legacy settings");
         let legacy = try_read_settings_json(&dir).expect("legacy settings without responseStyle");
         assert_eq!(
             legacy["responseStyle"],
@@ -1525,7 +1533,10 @@ mod tests {
 
         let too_long = "가".repeat(RESPONSE_STYLE_CUSTOM_TEXT_MAX_CHARS + 1);
         let over_limit = db
-            .patch_settings_json(&dir, &json!({ "responseStyle": { "customText": too_long } }))
+            .patch_settings_json(
+                &dir,
+                &json!({ "responseStyle": { "customText": too_long } }),
+            )
             .expect_err("customText exceeding 4000 Unicode chars must fail");
         assert!(matches!(
             over_limit,

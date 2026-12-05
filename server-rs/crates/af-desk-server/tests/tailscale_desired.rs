@@ -1181,9 +1181,10 @@ async fn legacy_upgrade_migrates_missing_desired_file_only_on_live_route_ownersh
     )
     .await
     .expect("spawn disabled server");
-    let after_dis: Value =
-        serde_json::from_str(&fs::read_to_string(&desired_path).expect("read desired after disable"))
-            .expect("parse desired after disable");
+    let after_dis: Value = serde_json::from_str(
+        &fs::read_to_string(&desired_path).expect("read desired after disable"),
+    )
+    .expect("parse desired after disable");
     assert_eq!(
         after_dis["desired"].as_bool(),
         Some(false),
@@ -1212,9 +1213,8 @@ async fn legacy_upgrade_migrates_missing_desired_file_only_on_live_route_ownersh
     let dir_root = temp_dir("desired-dir-guard");
     let dir_data = dir_root.join("data");
     fs::create_dir_all(dir_data.join(TAILSCALE_DESIRED_FILE)).expect("create blocking dir");
-    let dir_manager = af_desk_server::tailscale_serve::TailscaleServeManager::with_data_dir(Some(
-        dir_data,
-    ));
+    let dir_manager =
+        af_desk_server::tailscale_serve::TailscaleServeManager::with_data_dir(Some(dir_data));
     assert!(
         !dir_manager.ensure_desired_if_absent(443),
         "blocking directory at desired path must be rejected"
