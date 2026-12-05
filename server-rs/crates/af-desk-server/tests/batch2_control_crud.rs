@@ -1023,3 +1023,99 @@ async fn patch_project_autonomy_validates_and_drives_session_creation_inheritanc
     state.release_lock();
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn github_dispatch_precedes_qa_for_qa_requests_github_approve() {
+    let root = temp_dir("github-dispatch-qa");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let cfg = Config {
+        host: "127.0.0.1".to_string(),
+        port,
+        token: TEST_TOKEN.to_string(),
+        version: "0.7.10-b2".to_string(),
+        host_mode: HostMode::Normal,
+        attach_port: None,
+        headless_host: true,
+        instance_id: "inst-b2-gh-qa".to_string(),
+        legacy_upstream: None,
+        shadow_log: None,
+        allowed_origins: Vec::new(),
+        resume_cmd: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+    };
+    let state = Arc::new(
+        ServerState::from_config(cfg, port, None)
+            .await
+            .expect("from_config"),
+    );
+    let signals = ShutdownSignals::register().expect("signals");
+    let srv_state = Arc::clone(&state);
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_with_signals(listener, srv_state, signals).await;
+    });
+
+    let (st, created_proj) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({ "path": repo_dir.display().to_string(), "name": "GhQaProj" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created_proj["project"]["id"]
+        .as_str()
+        .expect("pid")
+        .to_string();
+
+    let (st, created_qa) = send_req(
+        port,
+        "POST",
+        "/api/qa/requests",
+        Some(&json!({
+            "requestId": "github",
+            "projectId": pid,
+            "afRun": "run-gh-dispatch",
+            "commitSha": "deadbeef"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created_qa["requestId"], "github");
+    assert_eq!(created_qa["state"], "draft");
+
+    let (st, body) = send_req(
+        port,
+        "POST",
+        "/api/qa/requests/github/approve",
+        Some(&json!({ "approvedBy": "owner" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "unexpected body: {body}");
+    assert_eq!(body["error"]["code"], "not_found");
+
+    let (st, list_body) = send_req(port, "GET", "/api/qa/requests", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let stored = list_body["requests"]
+        .as_array()
+        .expect("requests array")
+        .iter()
+        .find(|item| item["requestId"] == "github")
+        .expect("github qa request present");
+    assert_eq!(stored["state"], "draft");
+
+    srv_task.abort();
+    state.release_lock();
+    let _ = fs::remove_dir_all(&root);
+}
