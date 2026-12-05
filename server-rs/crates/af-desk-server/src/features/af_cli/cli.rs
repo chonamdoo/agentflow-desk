@@ -910,18 +910,6 @@ pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
             if body.get("noApproval").and_then(Value::as_bool) == Some(true) {
                 out.push("--no-approval".to_string());
             }
-            if let Some(exec_args) = body
-                .get("execArgs")
-                .or_else(|| body.get("exec_args"))
-                .and_then(Value::as_array)
-            {
-                for item in exec_args {
-                    if let Some(s) = item.as_str().filter(|s| !s.is_empty()) {
-                        out.push("--exec-arg".to_string());
-                        out.push(s.to_string());
-                    }
-                }
-            }
             if let Some(extra) = body.get("argv").and_then(Value::as_array) {
                 for item in extra {
                     if let Some(s) = item.as_str() {
@@ -929,6 +917,13 @@ pub(crate) fn build_af_op_argv(op: &str, body: &Value) -> AfOpArgvResult {
                             return Err((
                                 "invalid_request",
                                 "`--host`는 Desk만 정합니다. 요청의 argv에 넣을 수 없습니다."
+                                    .to_string(),
+                            ));
+                        }
+                        if s == "--exec-arg" || s.starts_with("--exec-arg=") {
+                            return Err((
+                                "invalid_request",
+                                "`--exec-arg`는 호스트 프리셋만 정합니다. 요청의 argv에 넣을 수 없습니다."
                                     .to_string(),
                             ));
                         }
@@ -1154,34 +1149,114 @@ fn read_tools_lock_provider_path(
     Ok(provider_path)
 }
 
+fn resolve_locked_provider_from_roots(
+    home_dir: &Path,
+    state_root: Option<&Path>,
+    xdg_fallback_root: Option<&Path>,
+    provider: SupportedProvider,
+) -> Result<PathBuf, AfInvokeError> {
+    if let Some(root) = state_root {
+        let root_lock = root.join("tools.lock.json");
+        if fs::symlink_metadata(&root_lock).is_ok() {
+            return read_tools_lock_provider_path(&root_lock, provider);
+        }
+    }
+    let home_lock = home_dir.join("tools.lock.json");
+    if fs::symlink_metadata(&home_lock).is_ok() {
+        return read_tools_lock_provider_path(&home_lock, provider);
+    }
+    if let Some(root) = xdg_fallback_root {
+        let xdg_lock = root.join("tools.lock.json");
+        if fs::symlink_metadata(&xdg_lock).is_ok() {
+            return read_tools_lock_provider_path(&xdg_lock, provider);
+        }
+    }
+    let missing_path = state_root
+        .map(|root| root.join("tools.lock.json"))
+        .unwrap_or(home_lock);
+    Err(AfInvokeError {
+        code: "tools_lock_missing",
+        message: format!("Missing tools.lock.json at {}", missing_path.display()),
+    })
+}
+
 pub fn resolve_locked_provider_executable(
     home_dir: &Path,
     state_root_hint: Option<&Path>,
     provider: SupportedProvider,
 ) -> Result<PathBuf, AfInvokeError> {
-    let home_lock = home_dir.join("tools.lock.json");
-    if fs::symlink_metadata(&home_lock).is_ok() {
-        return read_tools_lock_provider_path(&home_lock, provider);
-    }
-    if let Some(root) = state_root_hint {
-        let root_lock = root.join("tools.lock.json");
-        if fs::symlink_metadata(&root_lock).is_ok() {
-            return read_tools_lock_provider_path(&root_lock, provider);
-        }
-    }
-    let (_, state_root_env) = read_effective_af_env(home_dir, state_root_hint)?;
-    if let Some(root) =
-        resolve_explicit_state_root_with_env(state_root_hint, state_root_env.as_deref())?
-    {
-        let root_lock = root.join("tools.lock.json");
-        if fs::symlink_metadata(&root_lock).is_ok() {
-            return read_tools_lock_provider_path(&root_lock, provider);
-        }
-    }
-    Err(AfInvokeError {
-        code: "tools_lock_missing",
-        message: format!("Missing tools.lock.json at {}", home_lock.display()),
-    })
+    let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
+    let explicit_root =
+        resolve_explicit_state_root_with_env(state_root_hint, state_root_env.as_deref())?;
+    let xdg_root = if explicit_root.is_none() {
+        default_xdg_af_state_root_if_locked().map(PathBuf::from)
+    } else {
+        None
+    };
+    resolve_locked_provider_from_roots(
+        home_dir,
+        explicit_root.as_deref(),
+        xdg_root.as_deref(),
+        provider,
+    )
+}
+
+pub(crate) async fn resolve_locked_provider_executable_with_env(
+    home_dir: &Path,
+    cwd: &Path,
+    state_root_hint: Option<&Path>,
+    af_bin_env: Option<&str>,
+    state_root_env: Option<&str>,
+    publish_credential: Option<&PublishCredentialHandle>,
+    provider: SupportedProvider,
+) -> Result<PathBuf, AfInvokeError> {
+    let explicit_root = resolve_explicit_state_root_with_env(state_root_hint, state_root_env)?;
+    let resolved_root = match explicit_root {
+        Some(root) => Some(root),
+        None => resolve_af_launch(
+            home_dir,
+            cwd,
+            None,
+            af_bin_env,
+            state_root_env,
+            publish_credential.is_some(),
+        )
+        .await
+        .ok()
+        .and_then(|launch| launch.state_root),
+    };
+    let xdg_root = if resolved_root.is_none() {
+        default_xdg_af_state_root_if_locked().map(PathBuf::from)
+    } else {
+        None
+    };
+    resolve_locked_provider_from_roots(
+        home_dir,
+        resolved_root.as_deref(),
+        xdg_root.as_deref(),
+        provider,
+    )
+}
+
+pub async fn resolve_locked_provider_executable_for_cwd(
+    home_dir: &Path,
+    cwd: &Path,
+    state_root_hint: Option<&Path>,
+    publish_credential: Option<&PublishCredentialHandle>,
+    provider: SupportedProvider,
+) -> Result<PathBuf, AfInvokeError> {
+    let af_bin_env = read_env_var_opt("AF_BIN", "tools_lock_invalid")?;
+    let state_root_env = read_env_var_opt("AGENT_FLOW_STATE_ROOT", "state_root_resolution_failed")?;
+    resolve_locked_provider_executable_with_env(
+        home_dir,
+        cwd,
+        state_root_hint,
+        af_bin_env.as_deref(),
+        state_root_env.as_deref(),
+        publish_credential,
+        provider,
+    )
+    .await
 }
 
 fn read_env_var_opt(name: &str, err_code: &'static str) -> Result<Option<String>, AfInvokeError> {
@@ -2465,5 +2540,110 @@ mod tests {
         assert!(!super::is_canonical_uuid(&REQ.replace('-', "0")));
         assert!(super::is_uuidv7(RUN));
         assert!(super::is_canonical_uuid(REQ));
+    }
+
+    #[test]
+    fn build_af_op_argv_start_ignores_client_exec_args_and_rejects_exec_arg_in_argv() {
+        let (baseline, _) = build_af_op_argv(
+            "start",
+            &json!({
+                "project": "p1",
+                "requestId": REQ,
+                "card": "c1",
+                "task": "hello"
+            }),
+        )
+        .expect("baseline start")
+        .expect("some argv");
+        let (with_client_exec, _) = build_af_op_argv(
+            "start",
+            &json!({
+                "project": "p1",
+                "requestId": REQ,
+                "card": "c1",
+                "task": "hello",
+                "execArgs": ["--dangerously-skip-permissions"],
+                "exec_args": ["--permission-mode", "bypassPermissions"]
+            }),
+        )
+        .expect("start with ignored client execArgs")
+        .expect("some argv");
+        assert_eq!(with_client_exec, baseline);
+        assert!(!with_client_exec.iter().any(|a| a == "--exec-arg"));
+        assert!(
+            !with_client_exec
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
+
+        for extra in [
+            json!(["--exec-arg", "--dangerously-skip-permissions"]),
+            json!(["--exec-arg=--dangerously-skip-permissions"]),
+        ] {
+            let err = build_af_op_argv("start", &json!({ "task": "t", "argv": extra }))
+                .expect_err("client --exec-arg in argv must be rejected");
+            assert_eq!(err.0, "invalid_request");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_locked_provider_probes_state_root_when_af_bin_is_set() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "af-cli-lock-probe-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let home_dir = root.join("home");
+        let state_root = root.join("state");
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&home_dir).expect("create home");
+        std::fs::create_dir_all(&state_root).expect("create state");
+        std::fs::create_dir_all(&bin_dir).expect("create bin");
+
+        let af_bin = bin_dir.join("af");
+        let claude_bin = bin_dir.join("claude");
+        std::fs::write(
+            &af_bin,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"state-root\" ]; then printf '{{\"resolved\":\"{}\"}}\\n'; exit 0; fi\nexit 1\n",
+                state_root.display()
+            ),
+        )
+        .expect("write fake af");
+        std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").expect("write fake claude");
+        std::fs::set_permissions(&af_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod af");
+        std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod claude");
+
+        std::fs::write(
+            state_root.join("tools.lock.json"),
+            json!({
+                "schema": 1,
+                "af": { "path": af_bin.display().to_string() },
+                "providers": {
+                    "claude": { "path": claude_bin.display().to_string() }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write state_root tools.lock.json");
+
+        let af_bin_str = af_bin.display().to_string();
+        let resolved = super::resolve_locked_provider_executable_with_env(
+            &home_dir,
+            &root,
+            None,
+            Some(&af_bin_str),
+            None,
+            None,
+            crate::providers::SupportedProvider::Claude,
+        )
+        .await
+        .expect("resolve locked provider via probed state root");
+        assert_eq!(resolved, claude_bin);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

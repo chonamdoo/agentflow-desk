@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -23,7 +23,7 @@ use crate::features::af_cli::attach_plan::{
 };
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, AfSupervisedSpawn, desk_host_id, invoke_af_with_options,
-    resolve_locked_provider_executable, scope_exec_argv, spawn_af_supervised,
+    resolve_locked_provider_executable_for_cwd, scope_exec_argv, spawn_af_supervised,
 };
 use crate::providers::{
     AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
@@ -40,6 +40,7 @@ const DEFAULT_ADMIT_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_MAX_LOG_BYTES: usize = 256 * 1024;
 const STATUS_POLL_STEP: Duration = Duration::from_millis(20);
 const REFUSAL_EXIT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(150);
 const NO_SCOPE_GUIDANCE: &str = "Run `af scope init` and start a new run (no_scope).";
 
 #[derive(Debug, Clone)]
@@ -95,7 +96,7 @@ enum ScopeObservation {
 }
 
 struct LiveSupervisor {
-    pid: Option<u32>,
+    term_tx: Option<oneshot::Sender<()>>,
     watcher: JoinHandle<()>,
 }
 
@@ -172,7 +173,7 @@ pub fn build_headless_worker_argv(
         instructions: &instructions,
         handoff_context: None,
         permission,
-        isolation: IsolationScope::Session,
+        isolation: IsolationScope::AfWorker,
         account_env: &account_env,
         routing: None,
         readonly_mcp: None,
@@ -191,8 +192,11 @@ pub fn build_headless_worker_argv(
             provider_args.extend(exec_args.iter().cloned());
         }
         SupportedProvider::Codex => {
-            let insert_at = provider_args.len().saturating_sub(1);
-            provider_args.splice(insert_at..insert_at, exec_args.iter().cloned());
+            let exec_pos = provider_args
+                .iter()
+                .position(|arg| arg == "exec")
+                .unwrap_or(0);
+            provider_args.splice(exec_pos..exec_pos, exec_args.iter().cloned());
         }
         SupportedProvider::Agy => return Err("unsupported"),
     }
@@ -323,15 +327,52 @@ async fn send_sigterm_to_supervisor(pid: u32) {
         .await;
 }
 
+async fn terminate_owned_child_gracefully(
+    child: &mut tokio::process::Child,
+    counter: &AtomicU64,
+) -> Option<i32> {
+    if let Ok(Some(status)) = child.try_wait() {
+        return status.code();
+    }
+    if let Some(pid) = child.id() {
+        counter.fetch_add(1, Ordering::SeqCst);
+        send_sigterm_to_supervisor(pid).await;
+    }
+    child.wait().await.ok().and_then(|s| s.code())
+}
+
+async fn drain_pipe_loggers(mut stdout_task: JoinHandle<()>, mut stderr_task: JoinHandle<()>) {
+    let drain = async {
+        let _ = (&mut stdout_task).await;
+        let _ = (&mut stderr_task).await;
+    };
+    if tokio::time::timeout(PIPE_DRAIN_GRACE, drain).await.is_err() {
+        stdout_task.abort();
+        stderr_task.abort();
+    }
+}
+
+async fn wait_for_stop(
+    local_stop_rx: &mut watch::Receiver<bool>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    tokio::select! {
+        _ = local_stop_rx.wait_for(|v| *v) => {}
+        _ = shutdown_rx.wait_for(|v| *v) => {}
+    }
+}
+
 pub struct AfAttachSupervisor {
     home_dir: PathBuf,
     host_mode: HostModeHandle,
     publish_credential: Option<Arc<PublishCredentialHandle>>,
     shutdown_rx: watch::Receiver<bool>,
+    local_stop_tx: watch::Sender<bool>,
     config: AfAttachConfig,
     wake: Arc<Notify>,
     tick_lock: tokio::sync::Mutex<()>,
     shutting_down: AtomicBool,
+    term_signals_sent: AtomicU64,
     inner: Mutex<AttachInner>,
 }
 
@@ -346,22 +387,30 @@ impl AfAttachSupervisor {
         if host_mode.current_mode() == HostMode::Normal {
             cleanup_stale_status_files(&home_dir);
         }
+        let (local_stop_tx, _) = watch::channel(false);
         Arc::new(Self {
             home_dir,
             host_mode,
             publish_credential,
             shutdown_rx,
+            local_stop_tx,
             config,
             wake: Arc::new(Notify::new()),
             tick_lock: tokio::sync::Mutex::new(()),
             shutting_down: AtomicBool::new(false),
+            term_signals_sent: AtomicU64::new(0),
             inner: Mutex::new(AttachInner::default()),
         })
+    }
+
+    pub fn term_signals_sent(&self) -> u64 {
+        self.term_signals_sent.load(Ordering::SeqCst)
     }
 
     pub fn spawn_loop(self: &Arc<Self>) {
         let supervisor = Arc::clone(self);
         let mut shutdown_rx = self.shutdown_rx.clone();
+        let mut local_stop_rx = self.local_stop_tx.subscribe();
         let wake = Arc::clone(&self.wake);
         let poll_interval = self.config.poll_interval;
         let handle = tokio::spawn(async move {
@@ -385,10 +434,8 @@ impl AfAttachSupervisor {
                         }
                         let _ = supervisor.tick_once().await;
                     }
-                    changed = shutdown_rx.changed() => {
-                        if changed.is_err() || *shutdown_rx.borrow() {
-                            break;
-                        }
+                    _ = wait_for_stop(&mut local_stop_rx, &mut shutdown_rx) => {
+                        break;
                     }
                 }
             }
@@ -471,16 +518,23 @@ impl AfAttachSupervisor {
             })
             .unwrap_or_else(|| (self.home_dir.clone(), None));
 
+        let mut local_stop_rx = self.local_stop_tx.subscribe();
+        let mut shutdown_rx = self.shutdown_rx.clone();
+
         let host_id = match hinted_host_id {
             Some(id) => id,
             None => {
-                let Some(id) = desk_host_id(
-                    &self.home_dir,
-                    &probe_cwd,
-                    self.publish_credential.as_deref(),
-                )
-                .await
-                else {
+                let id_opt = tokio::select! {
+                    res = desk_host_id(
+                        &self.home_dir,
+                        &probe_cwd,
+                        self.publish_credential.as_deref(),
+                    ) => res,
+                    _ = wait_for_stop(&mut local_stop_rx, &mut shutdown_rx) => {
+                        return AttachTickReport::default();
+                    }
+                };
+                let Some(id) = id_opt else {
                     if let Ok(mut guard) = self.inner.lock() {
                         guard.reason = Some("host_id_unavailable".to_string());
                     }
@@ -502,18 +556,22 @@ impl AfAttachSupervisor {
             "--all".to_string(),
             "--board".to_string(),
         ];
-        let board_res = invoke_af_with_options(AfInvokeOptions {
-            home_dir: &self.home_dir,
-            cwd: &probe_cwd,
-            argv: &board_argv,
-            kind: AfCallKind::Read,
-            human: false,
-            timeout_override: None,
-            kill_grace_override: None,
-            state_root_override: None,
-            publish_credential: self.publish_credential.as_deref(),
-        })
-        .await;
+        let board_res = tokio::select! {
+            res = invoke_af_with_options(AfInvokeOptions {
+                home_dir: &self.home_dir,
+                cwd: &probe_cwd,
+                argv: &board_argv,
+                kind: AfCallKind::Read,
+                human: false,
+                timeout_override: None,
+                kill_grace_override: None,
+                state_root_override: None,
+                publish_credential: self.publish_credential.as_deref(),
+            }) => res,
+            _ = wait_for_stop(&mut local_stop_rx, &mut shutdown_rx) => {
+                return AttachTickReport::default();
+            }
+        };
         let Ok(board_out) = board_res else {
             return AttachTickReport::default();
         };
@@ -584,27 +642,35 @@ impl AfAttachSupervisor {
 
     async fn attach_target(self: &Arc<Self>, target: AttachTarget, report: &mut AttachTickReport) {
         let card_composite = format!("{}:{}", target.project_id, target.card_key);
-        let provider_bin =
-            match resolve_locked_provider_executable(&self.home_dir, None, target.provider) {
-                Ok(path) => path,
-                Err(_) => {
-                    if let Ok(mut guard) = self.inner.lock() {
-                        guard
-                            .self_refusals
-                            .insert(card_composite.clone(), "provider_not_locked".to_string());
-                    }
-                    report
-                        .skipped
-                        .push((card_composite, "provider_not_locked".to_string()));
-                    return;
+        let worktree_path = Path::new(&target.worktree);
+        let provider_bin = match resolve_locked_provider_executable_for_cwd(
+            &self.home_dir,
+            worktree_path,
+            None,
+            self.publish_credential.as_deref(),
+            target.provider,
+        )
+        .await
+        {
+            Ok(path) => path,
+            Err(_) => {
+                if let Ok(mut guard) = self.inner.lock() {
+                    guard
+                        .self_refusals
+                        .insert(card_composite.clone(), "provider_not_locked".to_string());
                 }
-            };
+                report
+                    .skipped
+                    .push((card_composite, "provider_not_locked".to_string()));
+                return;
+            }
+        };
 
         let worker_argv = match build_headless_worker_argv(
             &provider_bin,
             target.provider,
             &target.exec_args,
-            Path::new(&target.worktree),
+            worktree_path,
         ) {
             Ok(argv) => argv,
             Err(reason) => {
@@ -617,6 +683,10 @@ impl AfAttachSupervisor {
                 return;
             }
         };
+
+        if self.is_stopping(&self.shutdown_rx) {
+            return;
+        }
 
         let attach_dir = attach_dir_for(&self.home_dir);
         if fs::create_dir_all(&attach_dir).is_err() {
@@ -633,7 +703,7 @@ impl AfAttachSupervisor {
 
         let spawned = match spawn_af_supervised(AfSupervisedSpawn {
             home_dir: &self.home_dir,
-            cwd: Path::new(&target.worktree),
+            cwd: worktree_path,
             argv: &scope_argv,
             stdout: Stdio::piped(),
             stderr: Stdio::piped(),
@@ -646,7 +716,6 @@ impl AfAttachSupervisor {
         };
 
         let mut child = spawned.child;
-        let pid = child.id();
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
         let log_path = attach_dir
@@ -660,39 +729,23 @@ impl AfAttachSupervisor {
 
         let (obs_tx, obs_rx) = oneshot::channel::<ScopeObservation>();
         let (done_tx, done_rx) = oneshot::channel::<()>();
+        let (term_tx, mut term_rx) = oneshot::channel::<()>();
         let supervisor = Arc::clone(self);
         let run_id = target.run.clone();
-        let status_file_for_task = status_file.clone();
         let rewake_delay = self.config.exit_rewake_delay;
+        let mut pending_stop = None;
+        match self.inner.lock() {
+            Ok(mut guard) if !self.is_stopping(&self.shutdown_rx) => {
+                let status_file_for_task = status_file.clone();
+                let watcher = tokio::spawn(async move {
+                    let mut obs_tx = Some(obs_tx);
+                    let mut admitted = false;
+                    let mut refusal_code: Option<String> = None;
 
-        let watcher = tokio::spawn(async move {
-            let mut obs_tx = Some(obs_tx);
-            let mut admitted = false;
-            let mut refusal_code: Option<String> = None;
-
-            let exit_code = loop {
-                if let Some(status) = read_scope_status_file(&status_file_for_task) {
-                    match status {
-                        ScopeStatusLine::Admitted => {
-                            admitted = true;
-                            if let Some(tx) = obs_tx.take() {
-                                let _ = tx.send(ScopeObservation::Admitted);
-                            }
-                            break child.wait().await.ok().and_then(|s| s.code());
-                        }
-                        ScopeStatusLine::Refused(code) => {
-                            refusal_code = Some(code.clone());
-                            if let Some(tx) = obs_tx.take() {
-                                let _ = tx.send(ScopeObservation::Refused(code));
-                            }
-                            break child.wait().await.ok().and_then(|s| s.code());
-                        }
-                    }
-                }
-                match tokio::time::timeout(STATUS_POLL_STEP, child.wait()).await {
-                    Ok(wait_res) => {
-                        let code = wait_res.ok().and_then(|s| s.code());
-                        if let Some(status) = read_scope_status_file(&status_file_for_task) {
+                    let exit_code = loop {
+                        if obs_tx.is_some()
+                            && let Some(status) = read_scope_status_file(&status_file_for_task)
+                        {
                             match status {
                                 ScopeStatusLine::Admitted => {
                                     admitted = true;
@@ -700,80 +753,146 @@ impl AfAttachSupervisor {
                                         let _ = tx.send(ScopeObservation::Admitted);
                                     }
                                 }
-                                ScopeStatusLine::Refused(ref_code) => {
-                                    refusal_code = Some(ref_code.clone());
+                                ScopeStatusLine::Refused(code) => {
+                                    refusal_code = Some(code.clone());
                                     if let Some(tx) = obs_tx.take() {
-                                        let _ = tx.send(ScopeObservation::Refused(ref_code));
+                                        let _ = tx.send(ScopeObservation::Refused(code));
                                     }
                                 }
                             }
-                        } else if let Some(tx) = obs_tx.take() {
-                            let _ = tx.send(ScopeObservation::ExitedBeforeStatus(code));
                         }
-                        break code;
-                    }
-                    Err(_) => continue,
-                }
-            };
 
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
-            let _ = fs::remove_file(&status_file_for_task);
-
-            if let Ok(mut guard) = supervisor.inner.lock() {
-                guard.live_children.remove(&run_id);
-                if refusal_code.as_deref() == Some("no_scope")
-                    || (refusal_code.is_none() && !admitted && exit_code == Some(78))
-                {
-                    guard
-                        .no_scope_runs
-                        .insert(run_id.clone(), NO_SCOPE_GUIDANCE.to_string());
-                }
-            }
-
-            let _ = done_tx.send(());
-
-            if admitted && !supervisor.is_stopping(&supervisor.shutdown_rx) {
-                let wake = Arc::clone(&supervisor.wake);
-                let mut shutdown_rx = supervisor.shutdown_rx.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = tokio::time::sleep(rewake_delay) => {
-                            if !*shutdown_rx.borrow() {
-                                wake.notify_one();
+                        if obs_tx.is_none() {
+                            tokio::select! {
+                                wait_res = child.wait() => {
+                                    break wait_res.ok().and_then(|s| s.code());
+                                }
+                                _ = &mut term_rx => {
+                                    break terminate_owned_child_gracefully(
+                                        &mut child,
+                                        &supervisor.term_signals_sent,
+                                    )
+                                    .await;
+                                }
+                            }
+                        } else {
+                            tokio::select! {
+                                wait_res = child.wait() => {
+                                    let code = wait_res.ok().and_then(|s| s.code());
+                                    if let Some(status) =
+                                        read_scope_status_file(&status_file_for_task)
+                                    {
+                                        match status {
+                                            ScopeStatusLine::Admitted => {
+                                                admitted = true;
+                                                if let Some(tx) = obs_tx.take() {
+                                                    let _ = tx.send(ScopeObservation::Admitted);
+                                                }
+                                            }
+                                            ScopeStatusLine::Refused(ref_code) => {
+                                                refusal_code = Some(ref_code.clone());
+                                                if let Some(tx) = obs_tx.take() {
+                                                    let _ = tx.send(ScopeObservation::Refused(
+                                                        ref_code,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(tx) = obs_tx.take() {
+                                        let _ = tx.send(ScopeObservation::ExitedBeforeStatus(
+                                            code,
+                                        ));
+                                    }
+                                    break code;
+                                }
+                                _ = &mut term_rx => {
+                                    let code = terminate_owned_child_gracefully(
+                                        &mut child,
+                                        &supervisor.term_signals_sent,
+                                    )
+                                    .await;
+                                    if let Some(tx) = obs_tx.take() {
+                                        let _ = tx.send(ScopeObservation::ExitedBeforeStatus(
+                                            code,
+                                        ));
+                                    }
+                                    break code;
+                                }
+                                _ = tokio::time::sleep(STATUS_POLL_STEP) => {}
                             }
                         }
-                        _ = shutdown_rx.changed() => {}
+                    };
+                    drop(term_rx);
+
+                    drain_pipe_loggers(stdout_task, stderr_task).await;
+                    let _ = fs::remove_file(&status_file_for_task);
+
+                    if let Ok(mut guard) = supervisor.inner.lock() {
+                        guard.live_children.remove(&run_id);
+                        if refusal_code.as_deref() == Some("no_scope")
+                            || (refusal_code.is_none() && !admitted && exit_code == Some(78))
+                        {
+                            guard
+                                .no_scope_runs
+                                .insert(run_id.clone(), NO_SCOPE_GUIDANCE.to_string());
+                        }
+                    }
+
+                    let _ = done_tx.send(());
+
+                    if admitted && !supervisor.is_stopping(&supervisor.shutdown_rx) {
+                        let wake = Arc::clone(&supervisor.wake);
+                        let mut shutdown_rx = supervisor.shutdown_rx.clone();
+                        let mut local_stop_rx = supervisor.local_stop_tx.subscribe();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = tokio::time::sleep(rewake_delay) => {
+                                    if !*shutdown_rx.borrow() && !*local_stop_rx.borrow() {
+                                        wake.notify_one();
+                                    }
+                                }
+                                _ = wait_for_stop(&mut local_stop_rx, &mut shutdown_rx) => {}
+                            }
+                        });
                     }
                 });
+                guard.live_children.insert(
+                    target.run.clone(),
+                    LiveSupervisor {
+                        term_tx: Some(term_tx),
+                        watcher,
+                    },
+                );
             }
-        });
+            _ => {
+                pending_stop = Some((child, stdout_task, stderr_task));
+            }
+        }
 
-        let already_stopping = if let Ok(mut guard) = self.inner.lock() {
-            if self.shutting_down.load(Ordering::SeqCst) {
-                true
-            } else {
-                guard
-                    .live_children
-                    .insert(target.run.clone(), LiveSupervisor { pid, watcher });
-                false
-            }
-        } else {
-            true
-        };
-
-        if already_stopping {
-            if let Some(child_pid) = pid {
-                send_sigterm_to_supervisor(child_pid).await;
-            }
+        if let Some((mut child, stdout_task, stderr_task)) = pending_stop {
+            let _ = tokio::time::timeout(
+                self.config.shutdown_wait_timeout,
+                terminate_owned_child_gracefully(&mut child, &self.term_signals_sent),
+            )
+            .await;
+            drain_pipe_loggers(stdout_task, stderr_task).await;
+            let _ = fs::remove_file(&status_file);
             return;
         }
 
-        match tokio::time::timeout(self.config.admit_wait_timeout, obs_rx).await {
-            Ok(Ok(ScopeObservation::Admitted)) => {
+        let mut local_stop_rx = self.local_stop_tx.subscribe();
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        let observed = tokio::select! {
+            res = tokio::time::timeout(self.config.admit_wait_timeout, obs_rx) => Some(res),
+            _ = wait_for_stop(&mut local_stop_rx, &mut shutdown_rx) => None,
+        };
+
+        match observed {
+            None => {}
+            Some(Ok(Ok(ScopeObservation::Admitted))) => {
                 report.attached_runs.push(target.run);
             }
-            Ok(Ok(ScopeObservation::Refused(code))) => {
+            Some(Ok(Ok(ScopeObservation::Refused(code)))) => {
                 if code == "no_scope"
                     && let Ok(mut guard) = self.inner.lock()
                 {
@@ -781,10 +900,13 @@ impl AfAttachSupervisor {
                         .no_scope_runs
                         .insert(target.run.clone(), NO_SCOPE_GUIDANCE.to_string());
                 }
-                let _ = tokio::time::timeout(REFUSAL_EXIT_DRAIN_TIMEOUT, done_rx).await;
+                tokio::select! {
+                    _ = tokio::time::timeout(REFUSAL_EXIT_DRAIN_TIMEOUT, done_rx) => {}
+                    _ = wait_for_stop(&mut local_stop_rx, &mut shutdown_rx) => {}
+                }
                 report.refused_runs.push((target.run, code));
             }
-            Ok(Ok(ScopeObservation::ExitedBeforeStatus(exit_code))) => {
+            Some(Ok(Ok(ScopeObservation::ExitedBeforeStatus(exit_code)))) => {
                 if exit_code == Some(78) {
                     if let Ok(mut guard) = self.inner.lock() {
                         guard
@@ -799,29 +921,19 @@ impl AfAttachSupervisor {
                         .refused_runs
                         .push((target.run, "exited_before_status".to_string()));
                 }
-                let _ = tokio::time::timeout(REFUSAL_EXIT_DRAIN_TIMEOUT, done_rx).await;
+                tokio::select! {
+                    _ = tokio::time::timeout(REFUSAL_EXIT_DRAIN_TIMEOUT, done_rx) => {}
+                    _ = wait_for_stop(&mut local_stop_rx, &mut shutdown_rx) => {}
+                }
             }
-            _ => {
+            Some(_) => {
                 report.attached_runs.push(target.run);
             }
         }
     }
 
-    pub async fn shutdown(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
-        self.wake.notify_waiters();
-
-        let loop_handle = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.loop_handle.take());
-        if let Some(handle) = loop_handle {
-            let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
-        }
-
-        let live: Vec<LiveSupervisor> = self
-            .inner
+    fn drain_live_children(&self) -> Vec<LiveSupervisor> {
+        self.inner
             .lock()
             .ok()
             .map(|mut guard| {
@@ -829,17 +941,45 @@ impl AfAttachSupervisor {
                     .into_values()
                     .collect()
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
 
-        for entry in &live {
-            if let Some(pid) = entry.pid {
-                send_sigterm_to_supervisor(pid).await;
+    pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.local_stop_tx.send(true);
+        self.wake.notify_waiters();
+
+        let deadline = tokio::time::Instant::now() + self.config.shutdown_wait_timeout;
+
+        let mut watchers = Vec::new();
+        for mut entry in self.drain_live_children() {
+            if let Some(tx) = entry.term_tx.take() {
+                let _ = tx.send(());
             }
+            watchers.push(entry.watcher);
         }
 
-        let _ = tokio::time::timeout(self.config.shutdown_wait_timeout, async {
-            for entry in live {
-                let _ = entry.watcher.await;
+        let loop_handle = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.loop_handle.take());
+        if let Some(handle) = loop_handle {
+            let _ = tokio::time::timeout_at(deadline, handle).await;
+        }
+
+        let _tick_drain = tokio::time::timeout_at(deadline, self.tick_lock.lock()).await;
+
+        for mut entry in self.drain_live_children() {
+            if let Some(tx) = entry.term_tx.take() {
+                let _ = tx.send(());
+            }
+            watchers.push(entry.watcher);
+        }
+
+        let _ = tokio::time::timeout_at(deadline, async {
+            for watcher in watchers {
+                let _ = watcher.await;
             }
         })
         .await;
@@ -847,5 +987,84 @@ impl AfAttachSupervisor {
 
     fn is_stopping(&self, shutdown_rx: &watch::Receiver<bool>) -> bool {
         self.shutting_down.load(Ordering::SeqCst) || *shutdown_rx.borrow()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::claude::CLAUDE_AF_WORKER_ISOLATION_ARGS;
+    use crate::providers::codex::CODEX_AF_WORKER_ISOLATION_ARGS;
+
+    #[test]
+    fn build_headless_worker_argv_places_codex_exec_args_before_exec_and_keeps_worktree_skills() {
+        let exec_args: Vec<String> = ["-a", "never", "-m", "gpt-5.4", "-s", "workspace-write"]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        let argv = build_headless_worker_argv(
+            Path::new("/opt/codex"),
+            SupportedProvider::Codex,
+            &exec_args,
+            Path::new("/tmp/wt"),
+        )
+        .expect("build codex argv");
+
+        let mut expected = vec![
+            "/opt/codex".to_string(),
+            "-a".to_string(),
+            "never".to_string(),
+            "-m".to_string(),
+            "gpt-5.4".to_string(),
+            "-s".to_string(),
+            "workspace-write".to_string(),
+            "exec".to_string(),
+            "--json".to_string(),
+            "--skip-git-repo-check".to_string(),
+        ];
+        expected.extend(
+            CODEX_AF_WORKER_ISOLATION_ARGS
+                .iter()
+                .map(ToString::to_string),
+        );
+        expected.push(ATTACH_FIRST_INPUT.to_string());
+
+        assert_eq!(argv, expected);
+        assert!(!argv.iter().any(|a| a == "skip_host_skill_discovery"));
+        assert!(!argv.iter().any(|a| a == "skill_search"));
+    }
+
+    #[test]
+    fn build_headless_worker_argv_for_claude_keeps_slash_commands_and_appends_exec_args() {
+        let exec_args: Vec<String> = ["--permission-mode", "auto", "--model", "claude-sonnet-4-5"]
+            .into_iter()
+            .map(ToString::to_string)
+            .collect();
+        let argv = build_headless_worker_argv(
+            Path::new("/opt/claude"),
+            SupportedProvider::Claude,
+            &exec_args,
+            Path::new("/tmp/wt"),
+        )
+        .expect("build claude argv");
+
+        let mut expected = vec![
+            "/opt/claude".to_string(),
+            "-p".to_string(),
+            ATTACH_FIRST_INPUT.to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--verbose".to_string(),
+            "--include-partial-messages".to_string(),
+        ];
+        expected.extend(
+            CLAUDE_AF_WORKER_ISOLATION_ARGS
+                .iter()
+                .map(ToString::to_string),
+        );
+        expected.extend(exec_args);
+
+        assert_eq!(argv, expected);
+        assert!(!argv.iter().any(|a| a == "--disable-slash-commands"));
     }
 }

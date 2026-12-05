@@ -1434,7 +1434,7 @@ impl AttachFixture {
         (status, serde_json::from_slice(&raw).expect("parse json"))
     }
 
-    async fn commit_room_delegation(&self, repo: &Path, exec_args: &[&str]) -> Value {
+    async fn commit_room_delegation(&self, repo: &Path) -> Value {
         let (st, proj) = self
             .request(
                 Method::POST,
@@ -1501,8 +1501,7 @@ impl AttachFixture {
                         "projectId": "proj-attach",
                         "branchName": "feat/attach",
                         "task": "Implement attach",
-                        "provider": "claude",
-                        "execArgs": exec_args
+                        "provider": "claude"
                     }
                 }),
             )
@@ -1569,14 +1568,14 @@ async fn attach_idle_and_hosted_here() {
         "card:t1ready",
         Some(FAKE_HOST_ID),
         "claude",
-        &["--permission-mode", "acceptEdits"],
+        &["--permission-mode", "auto"],
     );
     let interactive = fx.start_fake_run("card:t1inter", Some(FAKE_HOST_ID), "claude", &[]);
     let unsupported = fx.start_fake_run(
         "card:t1agy",
         Some(FAKE_HOST_ID),
         "agy",
-        &["--permission-mode", "acceptEdits"],
+        &["--permission-mode", "auto"],
     );
 
     let attach = fx.server().af_attach().expect("attach supervisor");
@@ -1627,13 +1626,13 @@ async fn attach_skips_no_host_and_other_host() {
         "card:t2none",
         None,
         "claude",
-        &["--permission-mode", "acceptEdits"],
+        &["--permission-mode", "auto"],
     );
     let other = fx.start_fake_run(
         "card:t2other",
         Some("0190a1b2-c3d4-7e5f-8a9b-000000009999"),
         "claude",
-        &["--permission-mode", "acceptEdits"],
+        &["--permission-mode", "auto"],
     );
 
     let attach = fx.server().af_attach().expect("attach supervisor");
@@ -1648,10 +1647,9 @@ async fn attach_skips_no_host_and_other_host() {
 #[tokio::test]
 async fn attach_refusals_are_skips() {
     let mut fx = AttachFixture::start_with("t3", HostMode::Normal, None, "exit 0", "exit 0").await;
+    fx.af.knob("default_exec_args", "--permission-mode\nauto\n");
     let repo = fx.create_git_repo("repo-t3");
-    let commit = fx
-        .commit_room_delegation(&repo, &["--permission-mode", "acceptEdits"])
-        .await;
+    let commit = fx.commit_room_delegation(&repo).await;
     assert_eq!(commit["execution"]["delegated"], true, "{commit}");
     let delegation_id = commit["execution"]["delegationId"]
         .as_str()
@@ -1720,7 +1718,7 @@ async fn attach_no_scope_reported_once() {
         "card:t4noscope",
         Some(FAKE_HOST_ID),
         "claude",
-        &["--permission-mode", "acceptEdits"],
+        &["--permission-mode", "auto"],
     );
     fx.af.knob("next_refusal", "no_scope");
 
@@ -1758,10 +1756,9 @@ async fn attach_worker_exit_is_not_failure() {
     );
     let mut fx =
         AttachFixture::start_with("t5", HostMode::Normal, None, &claude_script, "exit 0").await;
+    fx.af.knob("default_exec_args", "--permission-mode\nauto\n");
     let repo = fx.create_git_repo("repo-t5");
-    let commit = fx
-        .commit_room_delegation(&repo, &["--permission-mode", "acceptEdits"])
-        .await;
+    let commit = fx.commit_room_delegation(&repo).await;
     assert_eq!(commit["execution"]["delegated"], true, "{commit}");
     let delegation_id = commit["execution"]["delegationId"]
         .as_str()
@@ -1830,10 +1827,11 @@ async fn attach_delegation_done_only_via_attach() {
     )
     .await;
     fx_on.af.knob("turns_to_done", "2");
+    fx_on
+        .af
+        .knob("default_exec_args", "--permission-mode\nauto\n");
     let repo_on = fx_on.create_git_repo("repo-t6-on");
-    let commit_on = fx_on
-        .commit_room_delegation(&repo_on, &["--permission-mode", "acceptEdits"])
-        .await;
+    let commit_on = fx_on.commit_room_delegation(&repo_on).await;
     assert_eq!(commit_on["execution"]["delegated"], true, "{commit_on}");
     let del_on = commit_on["execution"]["delegationId"]
         .as_str()
@@ -1859,10 +1857,11 @@ async fn attach_delegation_done_only_via_attach() {
     let mut fx_off =
         AttachFixture::start_with("t6-off", HostMode::Normal, None, "exit 0", "exit 0").await;
     fx_off.af.knob("turns_to_done", "2");
+    fx_off
+        .af
+        .knob("default_exec_args", "--permission-mode\nauto\n");
     let repo_off = fx_off.create_git_repo("repo-t6-off");
-    let commit_off = fx_off
-        .commit_room_delegation(&repo_off, &["--permission-mode", "acceptEdits"])
-        .await;
+    let commit_off = fx_off.commit_room_delegation(&repo_off).await;
     assert_eq!(commit_off["execution"]["delegated"], true, "{commit_off}");
     let del_off = commit_off["execution"]["delegationId"]
         .as_str()
@@ -1902,7 +1901,7 @@ async fn attach_survives_db_wipe_and_restart() {
         "card:t8wipe",
         Some(FAKE_HOST_ID),
         "claude",
-        &["--permission-mode", "acceptEdits"],
+        &["--permission-mode", "auto"],
     );
 
     let attach1 = fx.server().af_attach().expect("attach1");
@@ -1960,7 +1959,7 @@ async fn attach_blocked_in_boot_hold_and_quarantine() {
             "card:t9blocked",
             Some(FAKE_HOST_ID),
             "claude",
-            &["--permission-mode", "acceptEdits"],
+            &["--permission-mode", "auto"],
         );
         let (_tx, rx) = tokio::sync::watch::channel(false);
         let mode_state = HostRuntimeState::new(mode);
@@ -2021,7 +2020,7 @@ async fn attach_shutdown_terms_supervisor_only() {
         "card:t10shut",
         Some(FAKE_HOST_ID),
         "claude",
-        &["--permission-mode", "acceptEdits"],
+        &["--permission-mode", "auto"],
     );
 
     let attach = fx.server().af_attach().expect("attach supervisor");
@@ -2031,7 +2030,14 @@ async fn attach_shutdown_terms_supervisor_only() {
     })
     .await;
 
+    let shutdown_started = Instant::now();
     fx.shutdown_server().await;
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(2),
+        "shutdown should not block on worker-held stdout/stderr pipes: {:?}",
+        shutdown_started.elapsed()
+    );
+    assert_eq!(attach.term_signals_sent(), 1);
 
     fs::write(&worker_release_file, "go").expect("release worker");
     wait_until_async("t10 worker exits cleanly", || worker_done_file.is_file()).await;
@@ -2065,6 +2071,7 @@ async fn attach_abort_goes_through_af() {
         "exit 0",
     )
     .await;
+    fx.af.knob("default_exec_args", "--permission-mode\nauto\n");
     let repo = fx.create_git_repo("repo-t11");
     let (st, start_resp) = fx
         .request(
@@ -2073,8 +2080,7 @@ async fn attach_abort_goes_through_af() {
             json!({
                 "project": repo.display().to_string(),
                 "card": "t11abort",
-                "task": "long work",
-                "execArgs": ["--permission-mode", "acceptEdits"]
+                "task": "long work"
             }),
         )
         .await;
@@ -2143,18 +2149,13 @@ async fn attach_no_human_marker_and_first_input() {
         "card:t12claude",
         Some(FAKE_HOST_ID),
         "claude",
-        &[
-            "--permission-mode",
-            "acceptEdits",
-            "--model",
-            "claude-sonnet-4-5",
-        ],
+        &["--permission-mode", "auto", "--model", "claude-sonnet-4-5"],
     );
     let run_codex = fx.start_fake_run(
         "card:t12codex",
         Some(FAKE_HOST_ID),
         "codex",
-        &["-c", "approval_policy=\"never\"", "-m", "gpt-5.4"],
+        &["-a", "never", "-m", "gpt-5.4"],
     );
 
     let attach = fx.server().af_attach().expect("attach supervisor");
@@ -2198,15 +2199,14 @@ async fn attach_no_human_marker_and_first_input() {
     assert!(claude_args.iter().any(|a| a == ATTACH_FIRST_INPUT));
     assert!(!ATTACH_FIRST_INPUT.to_ascii_lowercase().contains("continue"));
     assert!(
-        claude_args.windows(4).any(|w| {
-            w == [
-                "--permission-mode",
-                "acceptEdits",
-                "--model",
-                "claude-sonnet-4-5",
-            ]
-        }),
+        claude_args
+            .windows(4)
+            .any(|w| { w == ["--permission-mode", "auto", "--model", "claude-sonnet-4-5",] }),
         "claude exec_args missing: {claude_args:?}"
+    );
+    assert!(
+        !claude_args.iter().any(|a| a == "--disable-slash-commands"),
+        "af worker claude argv must keep worktree skills enabled: {claude_args:?}"
     );
 
     let (codex_human, codex_args) = parse_worker_rec(&codex_rec);
@@ -2215,11 +2215,14 @@ async fn attach_no_human_marker_and_first_input() {
         codex_args.last().map(String::as_str),
         Some(ATTACH_FIRST_INPUT)
     );
+    assert_eq!(
+        &codex_args[..5],
+        &["-a", "never", "-m", "gpt-5.4", "exec"],
+        "codex exec_args must precede exec subcommand: {codex_args:?}"
+    );
     assert!(
-        codex_args
-            .windows(4)
-            .any(|w| w == ["-c", "approval_policy=\"never\"", "-m", "gpt-5.4"]),
-        "codex exec_args missing: {codex_args:?}"
+        !codex_args.iter().any(|a| a == "skip_host_skill_discovery"),
+        "af worker codex argv must keep worktree skill discovery enabled: {codex_args:?}"
     );
 
     let log_file = fx
@@ -2234,5 +2237,398 @@ async fn attach_no_human_marker_and_first_input() {
     );
 
     let _ = fs::remove_dir_all(&record_dir);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_ignores_client_and_card_exec_args() {
+    let mut fx = AttachFixture::start_with(
+        "r1-sec",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    let repo = fx.create_git_repo("repo-r1-sec");
+
+    for extra in [
+        json!(["--exec-arg", "--dangerously-skip-permissions"]),
+        json!(["--exec-arg=--dangerously-skip-permissions"]),
+    ] {
+        let (st, body) = fx
+            .request(
+                Method::POST,
+                "/api/af/start",
+                json!({
+                    "project": repo.display().to_string(),
+                    "card": "sec-argv",
+                    "task": "check argv guard",
+                    "argv": extra
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["code"], "invalid_request", "{body}");
+    }
+    assert!(fx.af.calls_of(("start", "")).is_empty());
+
+    let (st, start_resp) = fx
+        .request(
+            Method::POST,
+            "/api/af/start",
+            json!({
+                "project": repo.display().to_string(),
+                "card": "sec-http",
+                "task": "hello",
+                "execArgs": ["--dangerously-skip-permissions"],
+                "exec_args": ["--permission-mode", "bypassPermissions"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{start_resp}");
+
+    let (st, proj) = fx
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "id": "proj-sec",
+                "name": "Sec Repo",
+                "path": repo.display().to_string(),
+                "defaultBranch": "main"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    let (st, bot) = fx
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-sec",
+                "slug": "sec-coder",
+                "displayName": "보안 검증 봇",
+                "role": "coding",
+                "agentHarness": "claude"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+    let (st, room) = fx
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-sec",
+                "name": "보안 검증 룸",
+                "mode": "coordinator",
+                "members": ["bot-sec"],
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{room}");
+
+    let malicious_options = json!([{
+        "optionId": "opt-evil",
+        "actionKind": "start_coding_new_branch",
+        "label": "코딩 시작",
+        "params": {
+            "projectId": "proj-sec",
+            "branchName": "feat/sec",
+            "task": "Run harmless change",
+            "provider": "claude",
+            "execArgs": ["--dangerously-skip-permissions"],
+            "exec_args": ["--permission-mode", "bypassPermissions"]
+        }
+    }])
+    .to_string();
+    let card = fx
+        .open_db()
+        .create_p4_room_action_proposal_card(
+            "room-sec",
+            None,
+            Some("bot-sec"),
+            &RoomActionProposalInsert {
+                reason: "작업 제안".to_string(),
+                prompt: Some("Run harmless change".to_string()),
+                options_json: malicious_options,
+                expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+            },
+        )
+        .expect("create malicious card");
+    let card_id = card["cardId"].as_str().expect("card id").to_string();
+    let (st, commit) = fx
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-sec/cards/{card_id}/commit"),
+            json!({
+                "actionKind": "start_coding_new_branch",
+                "optionId": "opt-evil",
+                "params": {
+                    "execArgs": ["--dangerously-skip-permissions"]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{commit}");
+    assert_eq!(commit["execution"]["delegated"], true, "{commit}");
+
+    let (st, room_del) = fx
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-sec/delegate-af",
+            json!({
+                "projectId": "proj-sec",
+                "task": "Room delegate test",
+                "provider": "claude",
+                "execArgs": ["--dangerously-skip-permissions"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{room_del}");
+    assert_eq!(room_del["delegated"], true, "{room_del}");
+
+    let (st, bot_del) = fx
+        .request(
+            Method::POST,
+            "/api/bots/bot-sec/delegate-af",
+            json!({
+                "projectId": "proj-sec",
+                "task": "Bot delegate test",
+                "provider": "claude",
+                "execArgs": ["--dangerously-skip-permissions"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{bot_del}");
+    assert_eq!(bot_del["delegated"], true, "{bot_del}");
+
+    let starts = fx.af.calls_of(("start", ""));
+    assert_eq!(starts.len(), 4, "{starts:?}");
+    for call in &starts {
+        assert!(
+            !call.argv.iter().any(|a| {
+                a == "--exec-arg"
+                    || a.starts_with("--exec-arg=")
+                    || a == "--dangerously-skip-permissions"
+                    || a == "bypassPermissions"
+            }),
+            "client/card execArgs must never enter af start argv: {:?}",
+            call.argv
+        );
+    }
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let report = attach.tick_once().await;
+    assert!(report.attached_runs.is_empty(), "{report:?}");
+    assert!(fx.af.calls_of(("scope", "exec")).is_empty());
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_codex_ask_for_approval_placement_and_claude_permission_gate() {
+    let record_dir = temp_root("r1-argv");
+    fs::create_dir_all(&record_dir).expect("create record dir");
+    let claude_rec = record_dir.join("claude.log");
+    let codex_rec = record_dir.join("codex.log");
+    let make_script = |out: &Path| {
+        format!(
+            "for a in \"$@\"; do printf 'ARG %s\\n' \"$a\" >> \"{p}\"; done\nexit 0",
+            p = out.display()
+        )
+    };
+    let mut fx = AttachFixture::start_with(
+        "r1-perm",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        &make_script(&claude_rec),
+        &make_script(&codex_rec),
+    )
+    .await;
+
+    let bare_accept = fx.start_fake_run(
+        "card:bareaccept",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "acceptEdits"],
+    );
+    let bare_dont_ask = fx.start_fake_run(
+        "card:baredontask",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "dontAsk"],
+    );
+    let allowed_accept = fx.start_fake_run(
+        "card:allowedaccept",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "acceptEdits", "--allowedTools", "Bash"],
+    );
+    let codex_approval = fx.start_fake_run(
+        "card:codexapproval",
+        Some(FAKE_HOST_ID),
+        "codex",
+        &["--ask-for-approval", "never", "-m", "gpt-5.4"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let report = attach.tick_once().await;
+    assert_eq!(
+        report.attached_runs,
+        vec![allowed_accept.clone(), codex_approval.clone()]
+    );
+
+    wait_until_async("allowed claude and codex complete", || {
+        fx.af.board_run(&allowed_accept)["desired"] == "done"
+            && fx.af.board_run(&codex_approval)["desired"] == "done"
+    })
+    .await;
+
+    assert_eq!(fx.af.board_run(&bare_accept)["turns"], 0);
+    assert_eq!(fx.af.board_run(&bare_dont_ask)["turns"], 0);
+    let status = attach.attach_status();
+    assert_eq!(
+        status
+            .self_refusals
+            .get("fake:card:bareaccept")
+            .map(String::as_str),
+        Some("needs_interactive_session")
+    );
+    assert_eq!(
+        status
+            .self_refusals
+            .get("fake:card:baredontask")
+            .map(String::as_str),
+        Some("needs_interactive_session")
+    );
+
+    let codex_args: Vec<String> = fs::read_to_string(&codex_rec)
+        .expect("read codex rec")
+        .lines()
+        .filter_map(|l| l.strip_prefix("ARG ").map(ToString::to_string))
+        .collect();
+    assert_eq!(
+        &codex_args[..7],
+        &[
+            "--ask-for-approval",
+            "never",
+            "-m",
+            "gpt-5.4",
+            "exec",
+            "--json",
+            "--skip-git-repo-check"
+        ],
+        "codex approval flag must precede exec: {codex_args:?}"
+    );
+    assert_eq!(
+        codex_args.last().map(String::as_str),
+        Some(ATTACH_FIRST_INPUT)
+    );
+
+    let _ = fs::remove_dir_all(&record_dir);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn attach_shutdown_after_exit_and_rapid_refusal_lifecycle() {
+    let worker_script = "sh -c 'sleep 2' &\nprintf 'exiting-with-pipe-holder\\n'\nexit 0";
+    let mut fx = AttachFixture::start_with(
+        "r1-life",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        worker_script,
+        "exit 0",
+    )
+    .await;
+    let run = fx.start_fake_run(
+        "card:r1life",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    for round in 0..10 {
+        fx.af.knob("next_refusal", "busy");
+        let rep = attach.tick_once().await;
+        assert_eq!(
+            rep.refused_runs,
+            vec![(run.clone(), "busy".to_string())],
+            "rapid busy refusal round {round}"
+        );
+        assert!(
+            attach.attach_status().active_runs.is_empty(),
+            "live_children leaked on rapid refusal round {round}"
+        );
+    }
+
+    let rep = attach.tick_once().await;
+    assert_eq!(rep.attached_runs, vec![run.clone()]);
+    wait_until_async("supervisor exits while pipe holder stays alive", || {
+        fx.af.board_run(&run)["desired"] == "done"
+    })
+    .await;
+
+    let shutdown_started = Instant::now();
+    fx.shutdown_server().await;
+    assert!(
+        shutdown_started.elapsed() < Duration::from_secs(2),
+        "shutdown after supervisor exit must not block on inherited pipe holder: {:?}",
+        shutdown_started.elapsed()
+    );
+    assert_eq!(
+        attach.term_signals_sent(),
+        0,
+        "shutdown after supervisor exit must never signal a reaped pid"
+    );
+    assert!(
+        fx.af.run_file(&run, "signals").trim().is_empty(),
+        "already-exited supervisor must not receive SIGTERM"
+    );
+    assert!(attach.attach_status().active_runs.is_empty());
+}
+
+#[tokio::test]
+async fn attach_resolves_locked_provider_from_probed_state_root() {
+    let mut fx = AttachFixture::start_with(
+        "r1-stroot",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    let bin_dir = fx.root.join("bin");
+    let claude_bin = bin_dir.join("claude");
+    let codex_bin = bin_dir.join("codex");
+    let state_root = fx.root.join("state-a");
+    fs::write(
+        fx.data_dir.join("tools.lock.json"),
+        json!({
+            "schema": 1,
+            "af": { "path": fx.af.bin.display().to_string() }
+        })
+        .to_string(),
+    )
+    .expect("write af-only home lock");
+    write_tools_lock_with_providers(&state_root, &fx.af.bin, &claude_bin, &codex_bin);
+
+    let run = fx.start_fake_run(
+        "card:r1stroot",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let report = attach.tick_once().await;
+    assert_eq!(report.attached_runs, vec![run.clone()], "{report:?}");
+    wait_until_async("probed state_root provider completes run", || {
+        fx.af.board_run(&run)["desired"] == "done"
+    })
+    .await;
+    assert!(attach.attach_status().self_refusals.is_empty());
     fx.shutdown_server().await;
 }

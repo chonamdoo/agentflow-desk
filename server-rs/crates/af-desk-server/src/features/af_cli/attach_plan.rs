@@ -293,32 +293,108 @@ fn unquote_toml_string(raw: &str) -> &str {
     trimmed
 }
 
+fn split_claude_tool_specs(raw: &str) -> Vec<&str> {
+    let mut specs = Vec::new();
+    let mut depth = 0usize;
+    let mut start: Option<usize> = None;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '(' => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+            }
+            ',' | ' ' | '\t' | '\n' | '\r' if depth == 0 => {
+                if let Some(s) = start.take() {
+                    let piece = raw[s..idx].trim();
+                    if !piece.is_empty() {
+                        specs.push(piece);
+                    }
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        let piece = raw[s..].trim();
+        if !piece.is_empty() {
+            specs.push(piece);
+        }
+    }
+    specs
+}
+
+fn is_claude_bash_tool_spec(spec: &str) -> bool {
+    spec == "Bash" || (spec.starts_with("Bash(") && spec.ends_with(')'))
+}
+
 pub fn exec_args_has_non_interactive_permission(
     provider: SupportedProvider,
     exec_args: &[String],
 ) -> bool {
     match provider {
         SupportedProvider::Claude => {
-            let mut non_interactive = false;
+            let mut permission_mode: Option<&str> = None;
+            let mut dangerously_skip = false;
+            let mut allows_bash_tool = false;
             let mut i = 0usize;
             while i < exec_args.len() {
                 let tok = exec_args[i].as_str();
                 if tok == "--dangerously-skip-permissions" {
-                    non_interactive = true;
+                    dangerously_skip = true;
                     i += 1;
                     continue;
                 }
                 if let Some((val, next)) = read_flag_value(exec_args, i, &["--permission-mode"]) {
-                    non_interactive = matches!(
-                        val.trim(),
-                        "acceptEdits" | "bypassPermissions" | "auto" | "dontAsk"
-                    );
+                    permission_mode = Some(val.trim());
+                    dangerously_skip = false;
                     i = next + 1;
+                    continue;
+                }
+                if tok == "--allowedTools" || tok == "--allowed-tools" {
+                    i += 1;
+                    while i < exec_args.len() && !exec_args[i].starts_with('-') {
+                        if split_claude_tool_specs(&exec_args[i])
+                            .into_iter()
+                            .any(is_claude_bash_tool_spec)
+                        {
+                            allows_bash_tool = true;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if let Some(val) = tok
+                    .strip_prefix("--allowedTools=")
+                    .or_else(|| tok.strip_prefix("--allowed-tools="))
+                {
+                    if split_claude_tool_specs(val)
+                        .into_iter()
+                        .any(is_claude_bash_tool_spec)
+                    {
+                        allows_bash_tool = true;
+                    }
+                    i += 1;
                     continue;
                 }
                 i += 1;
             }
-            non_interactive
+            if dangerously_skip {
+                return true;
+            }
+            match permission_mode {
+                Some("auto" | "bypassPermissions") => true,
+                Some("acceptEdits" | "dontAsk") => allows_bash_tool,
+                _ => false,
+            }
         }
         SupportedProvider::Codex => {
             let mut non_interactive = false;
@@ -591,7 +667,7 @@ mod tests {
                         "r1",
                         Some(HOST_A),
                         "claude",
-                        &["--permission-mode", "acceptEdits"],
+                        &["--permission-mode", "auto"],
                     )],
                     requests: vec![],
                 },
@@ -667,43 +743,38 @@ mod tests {
                         "live",
                         Some(HOST_A),
                         "claude",
-                        &["--permission-mode", "acceptEdits"],
+                        &["--permission-mode", "auto"],
                     ),
                     sample_run(
                         "noscope",
                         Some(HOST_A),
                         "claude",
-                        &["--permission-mode", "acceptEdits"],
+                        &["--permission-mode", "auto"],
                     ),
                     sample_run(
                         "backoff",
                         Some(HOST_A),
                         "claude",
-                        &["--permission-mode", "acceptEdits"],
+                        &["--permission-mode", "auto"],
                     ),
                     sample_run(
                         "nowt",
                         Some(HOST_A),
                         "claude",
-                        &["--permission-mode", "acceptEdits"],
+                        &["--permission-mode", "auto"],
                     ),
-                    sample_run(
-                        "agy",
-                        Some(HOST_A),
-                        "agy",
-                        &["--permission-mode", "acceptEdits"],
-                    ),
+                    sample_run("agy", Some(HOST_A), "agy", &["--permission-mode", "auto"]),
                     sample_run(
                         "interactive",
                         Some(HOST_A),
                         "claude",
-                        &["--permission-mode", "default"],
+                        &["--permission-mode", "acceptEdits"],
                     ),
                     sample_run(
                         "ready",
                         Some(HOST_A),
                         "claude",
-                        &["--permission-mode", "acceptEdits"],
+                        &["--permission-mode", "auto"],
                     ),
                 ],
                 requests: vec![],
@@ -758,13 +829,46 @@ mod tests {
             SupportedProvider::Claude,
             &words(&["--permission-mode", "default"])
         ));
-        assert!(exec_args_has_non_interactive_permission(
+        assert!(!exec_args_has_non_interactive_permission(
             SupportedProvider::Claude,
             &words(&["--permission-mode", "acceptEdits"])
         ));
-        assert!(exec_args_has_non_interactive_permission(
+        assert!(!exec_args_has_non_interactive_permission(
             SupportedProvider::Claude,
             &words(&["--permission-mode=dontAsk"])
+        ));
+        assert!(!exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
+            &words(&["--permission-mode", "acceptEdits", "--allowedTools", "Read"])
+        ));
+        assert!(exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
+            &words(&["--permission-mode", "acceptEdits", "--allowedTools", "Bash"])
+        ));
+        assert!(exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
+            &words(&[
+                "--permission-mode=dontAsk",
+                "--allowed-tools=Bash(af *),Edit,Read"
+            ])
+        ));
+        assert!(exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
+            &words(&[
+                "--permission-mode",
+                "dontAsk",
+                "--allowedTools",
+                "Read",
+                "Bash(git *)"
+            ])
+        ));
+        assert!(exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
+            &words(&["--permission-mode", "auto"])
+        ));
+        assert!(exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
+            &words(&["--permission-mode", "bypassPermissions"])
         ));
         assert!(exec_args_has_non_interactive_permission(
             SupportedProvider::Claude,
@@ -772,11 +876,14 @@ mod tests {
         ));
         assert!(!exec_args_has_non_interactive_permission(
             SupportedProvider::Claude,
+            &words(&["--permission-mode", "auto", "--permission-mode", "default"])
+        ));
+        assert!(!exec_args_has_non_interactive_permission(
+            SupportedProvider::Claude,
             &words(&[
+                "--dangerously-skip-permissions",
                 "--permission-mode",
-                "acceptEdits",
-                "--permission-mode",
-                "default"
+                "acceptEdits"
             ])
         ));
 
@@ -791,6 +898,10 @@ mod tests {
         assert!(exec_args_has_non_interactive_permission(
             SupportedProvider::Codex,
             &words(&["-a", "never"])
+        ));
+        assert!(exec_args_has_non_interactive_permission(
+            SupportedProvider::Codex,
+            &words(&["--ask-for-approval", "never"])
         ));
         assert!(exec_args_has_non_interactive_permission(
             SupportedProvider::Codex,

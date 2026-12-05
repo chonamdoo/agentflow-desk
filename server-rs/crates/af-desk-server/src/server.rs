@@ -90,28 +90,6 @@ struct BoundListenAddr {
     port: u16,
 }
 
-struct ServerBootstrapOptions {
-    resume_handler: Option<ResumeHandler>,
-    trust_anchors: af_skills_sync::TrustAnchors,
-    isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
-    publish_credential_override: Option<PublishCredentialOptions>,
-    test_tailscale_bin: Option<PathBuf>,
-    af_attach_config: Option<AfAttachConfig>,
-}
-
-impl ServerBootstrapOptions {
-    fn defaults(resume_handler: Option<ResumeHandler>) -> Self {
-        Self {
-            resume_handler,
-            trust_anchors: af_skills_sync::TrustAnchors::compiled(),
-            isolated_discovery: None,
-            publish_credential_override: None,
-            test_tailscale_bin: None,
-            af_attach_config: Some(AfAttachConfig::default()),
-        }
-    }
-}
-
 fn format_local_mcp_host(ip: IpAddr) -> String {
     match ip {
         IpAddr::V4(addr) if addr.is_unspecified() => "127.0.0.1".to_string(),
@@ -201,15 +179,21 @@ impl ServerState {
         local_addr: SocketAddr,
         resume_handler: Option<ResumeHandler>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::from_config_inner(
+        let mut state = Self::from_config_inner(
             config,
             BoundListenAddr {
                 ip: Some(local_addr.ip()),
                 port: local_addr.port(),
             },
-            ServerBootstrapOptions::defaults(resume_handler),
+            resume_handler,
+            af_skills_sync::TrustAnchors::compiled(),
+            None,
+            None,
+            None,
         )
-        .await
+        .await?;
+        state.init_af_attach(Some(AfAttachConfig::default()));
+        Ok(state)
     }
 
     pub async fn from_config_with_trust_anchors(
@@ -218,17 +202,21 @@ impl ServerState {
         resume_handler: Option<ResumeHandler>,
         trust_anchors: af_skills_sync::TrustAnchors,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let mut opts = ServerBootstrapOptions::defaults(resume_handler);
-        opts.trust_anchors = trust_anchors;
-        Self::from_config_inner(
+        let mut state = Self::from_config_inner(
             config,
             BoundListenAddr {
                 ip: None,
                 port: bound_port,
             },
-            opts,
+            resume_handler,
+            trust_anchors,
+            None,
+            None,
+            None,
         )
-        .await
+        .await?;
+        state.init_af_attach(Some(AfAttachConfig::default()));
+        Ok(state)
     }
 
     /// Initializes `ServerState` with explicit publish credential options (for isolated tests or custom data volume roots).
@@ -238,32 +226,60 @@ impl ServerState {
         resume_handler: Option<ResumeHandler>,
         publish_credential: Option<PublishCredentialOptions>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let mut opts = ServerBootstrapOptions::defaults(resume_handler);
-        opts.publish_credential_override = publish_credential;
-        Self::from_config_inner(
+        let mut state = Self::from_config_inner(
             config,
             BoundListenAddr {
                 ip: None,
                 port: bound_port,
             },
-            opts,
+            resume_handler,
+            af_skills_sync::TrustAnchors::compiled(),
+            None,
+            publish_credential,
+            None,
         )
-        .await
+        .await?;
+        state.init_af_attach(Some(AfAttachConfig::default()));
+        Ok(state)
+    }
+
+    fn init_af_attach(&mut self, af_attach_config: Option<AfAttachConfig>) {
+        let startup_plan = StartupPlan::for_mode(self.config.host_mode);
+        let Some(dir) = self.data_dir.as_ref() else {
+            return;
+        };
+        let Some(attach_cfg) = af_attach_config else {
+            return;
+        };
+        if self.config.legacy_upstream.is_some()
+            || !startup_plan.allows(StartupStep::SpawnAfAttachLoop)
+        {
+            return;
+        }
+        self.executed_startup_steps
+            .push(StartupStep::SpawnAfAttachLoop);
+        let supervisor = AfAttachSupervisor::new(
+            dir.clone(),
+            self.host_state.mode_handle(),
+            self.publish_credential.clone(),
+            self.shutdown_tx.subscribe(),
+            attach_cfg,
+        );
+        supervisor.spawn_loop();
+        self.batch3_state
+            .set_af_attach(Some(Arc::clone(&supervisor)));
+        self.af_attach = Some(supervisor);
     }
 
     async fn from_config_inner(
         config: Config,
         bound_addr: BoundListenAddr,
-        opts: ServerBootstrapOptions,
+        resume_handler: Option<ResumeHandler>,
+        trust_anchors: af_skills_sync::TrustAnchors,
+        isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
+        publish_credential_override: Option<PublishCredentialOptions>,
+        test_tailscale_bin: Option<PathBuf>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let ServerBootstrapOptions {
-            resume_handler,
-            trust_anchors,
-            isolated_discovery,
-            publish_credential_override,
-            test_tailscale_bin,
-            af_attach_config,
-        } = opts;
         let bound_port = bound_addr.port;
         if config.legacy_upstream.is_some()
             && (config.resume_cmd.is_some() || resume_handler.is_some())
@@ -548,28 +564,6 @@ impl ServerState {
             }
             _ => None,
         };
-        let af_attach = match (
-            &data_dir,
-            config.legacy_upstream.is_none(),
-            af_attach_config,
-        ) {
-            (Some(dir), true, Some(attach_cfg))
-                if startup_plan.allows(StartupStep::SpawnAfAttachLoop) =>
-            {
-                executed_startup_steps.push(StartupStep::SpawnAfAttachLoop);
-                let supervisor = AfAttachSupervisor::new(
-                    dir.clone(),
-                    host_state.mode_handle(),
-                    publish_credential.clone(),
-                    shutdown_tx.subscribe(),
-                    attach_cfg,
-                );
-                supervisor.spawn_loop();
-                batch3_state.set_af_attach(Some(Arc::clone(&supervisor)));
-                Some(supervisor)
-            }
-            _ => None,
-        };
         Ok(Self {
             config,
             auth,
@@ -591,7 +585,7 @@ impl ServerState {
             publish_credential,
             ssh_attach,
             skills_sync,
-            af_attach,
+            af_attach: None,
             qa_browser,
             executed_startup_steps,
             shutdown_tx,
@@ -938,9 +932,16 @@ pub async fn spawn_server_with_trust_anchors(
     resume_handler: Option<ResumeHandler>,
     trust_anchors: af_skills_sync::TrustAnchors,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    let mut opts = ServerBootstrapOptions::defaults(resume_handler);
-    opts.trust_anchors = trust_anchors;
-    spawn_server_inner(config, opts).await
+    spawn_server_inner(
+        config,
+        resume_handler,
+        trust_anchors,
+        None,
+        None,
+        None,
+        Some(AfAttachConfig::default()),
+    )
+    .await
 }
 
 pub async fn spawn_server_with_attach_config(
@@ -948,9 +949,16 @@ pub async fn spawn_server_with_attach_config(
     resume_handler: Option<ResumeHandler>,
     af_attach_config: Option<AfAttachConfig>,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    let mut opts = ServerBootstrapOptions::defaults(resume_handler);
-    opts.af_attach_config = af_attach_config;
-    spawn_server_inner(config, opts).await
+    spawn_server_inner(
+        config,
+        resume_handler,
+        af_skills_sync::TrustAnchors::compiled(),
+        None,
+        None,
+        None,
+        af_attach_config,
+    )
+    .await
 }
 
 pub async fn spawn_server_with_tailscale_bin(
@@ -958,9 +966,16 @@ pub async fn spawn_server_with_tailscale_bin(
     resume_handler: Option<ResumeHandler>,
     test_tailscale_bin: Option<PathBuf>,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    let mut opts = ServerBootstrapOptions::defaults(resume_handler);
-    opts.test_tailscale_bin = test_tailscale_bin;
-    spawn_server_inner(config, opts).await
+    spawn_server_inner(
+        config,
+        resume_handler,
+        af_skills_sync::TrustAnchors::compiled(),
+        None,
+        None,
+        test_tailscale_bin,
+        Some(AfAttachConfig::default()),
+    )
+    .await
 }
 
 /// Spawns a server with explicit publish credential options.
@@ -969,9 +984,16 @@ pub async fn spawn_server_with_publish_credential(
     resume_handler: Option<ResumeHandler>,
     publish_credential: Option<PublishCredentialOptions>,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    let mut opts = ServerBootstrapOptions::defaults(resume_handler);
-    opts.publish_credential_override = publish_credential;
-    spawn_server_inner(config, opts).await
+    spawn_server_inner(
+        config,
+        resume_handler,
+        af_skills_sync::TrustAnchors::compiled(),
+        None,
+        publish_credential,
+        None,
+        Some(AfAttachConfig::default()),
+    )
+    .await
 }
 
 /// Spawns a server with isolated `HOME`, `PATH`, and optional live model discovery suppression for tests.
@@ -981,28 +1003,44 @@ pub async fn spawn_server_with_isolated_discovery(
     bin_dir: PathBuf,
     disable_live_discovery: bool,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
-    let mut opts = ServerBootstrapOptions::defaults(None);
-    opts.isolated_discovery = Some((home, bin_dir, disable_live_discovery));
-    spawn_server_inner(config, opts).await
+    spawn_server_inner(
+        config,
+        None,
+        af_skills_sync::TrustAnchors::compiled(),
+        Some((home, bin_dir, disable_live_discovery)),
+        None,
+        None,
+        Some(AfAttachConfig::default()),
+    )
+    .await
 }
 
 async fn spawn_server_inner(
     config: Config,
-    opts: ServerBootstrapOptions,
+    resume_handler: Option<ResumeHandler>,
+    trust_anchors: af_skills_sync::TrustAnchors,
+    isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
+    publish_credential: Option<PublishCredentialOptions>,
+    test_tailscale_bin: Option<PathBuf>,
+    af_attach_config: Option<AfAttachConfig>,
 ) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
     let listener = bind_listener(&config.host, config.port).await?;
     let local_addr = listener.local_addr()?;
-    let state = Arc::new(
-        ServerState::from_config_inner(
-            config,
-            BoundListenAddr {
-                ip: Some(local_addr.ip()),
-                port: local_addr.port(),
-            },
-            opts,
-        )
-        .await?,
-    );
+    let mut inner_state = ServerState::from_config_inner(
+        config,
+        BoundListenAddr {
+            ip: Some(local_addr.ip()),
+            port: local_addr.port(),
+        },
+        resume_handler,
+        trust_anchors,
+        isolated_discovery,
+        publish_credential,
+        test_tailscale_bin,
+    )
+    .await?;
+    inner_state.init_af_attach(af_attach_config);
+    let state = Arc::new(inner_state);
     if let Err(err) = ServerState::start_ingresses(&state).await {
         if let Some(attach) = &state.af_attach {
             attach.shutdown().await;

@@ -55,7 +55,6 @@ pub struct AfDelegationParams {
     pub effort: Option<String>,
     pub managed: bool,
     pub taint: bool,
-    pub exec_args: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -681,19 +680,6 @@ pub async fn start_af_delegation(
             .filter(|s| !s.is_empty())
         {
             map.insert("effort".to_string(), Value::String(effort.to_string()));
-        }
-        if !params.exec_args.is_empty() {
-            map.insert(
-                "execArgs".to_string(),
-                Value::Array(
-                    params
-                        .exec_args
-                        .iter()
-                        .cloned()
-                        .map(Value::String)
-                        .collect(),
-                ),
-            );
         }
     }
 

@@ -1377,7 +1377,6 @@ async fn handle_rooms_route(
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     taint: room["taint"].as_i64().unwrap_or(0) != 0,
-                    exec_args: extract_exec_args_vec(&body),
                 },
                 ctx.state.subscribe_shutdown(),
             )
@@ -1409,26 +1408,6 @@ async fn handle_rooms_route(
         }
         _ => None,
     }
-}
-
-fn extract_exec_args_from_map(obj: &serde_json::Map<String, Value>) -> Vec<String> {
-    obj.get("execArgs")
-        .or_else(|| obj.get("exec_args"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn extract_exec_args_vec(obj: &Value) -> Vec<String> {
-    obj.as_object()
-        .map(extract_exec_args_from_map)
-        .unwrap_or_default()
 }
 
 fn redact_card_artifact_text(text: &str) -> String {
@@ -1937,7 +1916,6 @@ async fn handle_room_card_commit(
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                     taint: room["taint"].as_i64().unwrap_or(0) != 0,
-                    exec_args: extract_exec_args_from_map(&params),
                 },
                 ctx.state.subscribe_shutdown(),
             )
@@ -3267,7 +3245,6 @@ async fn handle_bot_subroute(
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
                 taint: false,
-                exec_args: extract_exec_args_vec(&body),
             },
             ctx.state.subscribe_shutdown(),
         )

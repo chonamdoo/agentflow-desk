@@ -175,7 +175,13 @@ case "$cmd" in
     printf '%s' "$request" > "$d/request"
     printf '%s' "$task" > "$d/task"
     printf '%s' "${provider:-claude}" > "$d/provider"
-    printf '%s' "$exec_args" > "$d/exec_args"
+    if [ -n "$exec_args" ]; then
+      printf '%s' "$exec_args" > "$d/exec_args"
+    elif [ -f "$st/default_exec_args" ]; then
+      cp "$st/default_exec_args" "$d/exec_args"
+    else
+      : > "$d/exec_args"
+    fi
     printf 1 > "$d/attempt_n"
     printf 0 > "$d/turns"
     printf '%s' "$st/wt/$run" > "$d/worktree"
