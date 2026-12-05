@@ -7,7 +7,7 @@ import { SPOT_CHECKS_ANCHOR } from "@/components/factory/spot-checks";
 import { ChecksBadge, ReviewDecisionBadge } from "@/components/github/github-bits";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
-import { isComputedPrOutageItem } from "@/lib/inbox";
+import { isAfInboxItem, isComputedPrOutageItem } from "@/lib/inbox";
 import { platform } from "@/lib/platform";
 import { snapshotKey } from "@/lib/queries";
 import { useLayoutStore } from "@/stores/layout";
@@ -150,6 +150,8 @@ export function InboxActions({ item }: { item: InboxItem }) {
       Dismiss
     </Button>
   );
+
+  if (isAfInboxItem(item)) return null;
 
   switch (item.kind) {
     case "pr_review": {

@@ -1,4 +1,11 @@
-import type { AfCapacity, AfCard, AfPr, AfRecordUiRenderRequest, AfRun } from "@codeden/contracts";
+import type {
+  AfAttachBlocked,
+  AfCapacity,
+  AfCard,
+  AfPr,
+  AfRecordUiRenderRequest,
+  AfRun,
+} from "@codeden/contracts";
 import {
   AlertTriangle,
   GitMerge,
@@ -15,6 +22,7 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { recordUiCardRendered } from "@/lib/af-diagnostics";
 import { cn } from "@/lib/utils";
+import { formatAttachBlockedReason } from "./af-attach";
 import { AfCardActions, type ExecuteAf } from "./af-card-actions";
 import { AfRequestBanner } from "./af-request-banner";
 import {
@@ -141,6 +149,7 @@ export function AfCardRow({
   card,
   matchingRun,
   matchingPr,
+  attachBlocked,
   capacity,
   grade,
   containment,
@@ -163,6 +172,7 @@ export function AfCardRow({
   card: AfCard;
   matchingRun?: AfRun;
   matchingPr?: AfPr;
+  attachBlocked?: AfAttachBlocked;
   capacity?: AfCapacity | null;
   grade?: string;
   containment?: string;
@@ -352,6 +362,24 @@ export function AfCardRow({
             </span>
           ))}
       </div>
+
+      {attachBlocked && (
+        <div
+          data-testid="af-card-attach-blocked"
+          data-attach-code={attachBlocked.code}
+          className={cn(
+            "mt-2 flex items-center gap-1.5 rounded-[var(--r-md)] border px-2.5 py-1.5 text-2xs",
+            attachBlocked.code === "stalled"
+              ? "border-[color-mix(in_oklch,var(--needs)_36%,transparent)] bg-[color-mix(in_oklch,var(--needs)_10%,var(--s1))] text-[var(--needs)]"
+              : attachBlocked.code === "backed_off"
+                ? "border-[color-mix(in_oklch,var(--failed)_36%,transparent)] bg-[color-mix(in_oklch,var(--failed)_10%,var(--s1))] text-[var(--failed)]"
+                : "border-[color-mix(in_oklch,var(--refusal)_36%,transparent)] bg-[color-mix(in_oklch,var(--refusal)_10%,var(--s1))] text-[var(--refusal)]",
+          )}
+        >
+          <AlertTriangle className="size-3.5 shrink-0" />
+          <span>{formatAttachBlockedReason(attachBlocked)}</span>
+        </div>
+      )}
 
       {isAborting && abortingSlow && (
         <div

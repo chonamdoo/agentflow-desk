@@ -1,3 +1,5 @@
+use af_factory_core::{ItemEvent, ItemState, next as next_factory_item_state};
+use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -106,8 +108,92 @@ fn is_held_factory_item(stage: &str, item: &Value) -> bool {
 const FACTORY_WORKER_DETACHED_REASON: &str = "no_autonomous_worker_attached";
 const FACTORY_SCOUT_NOT_IMPLEMENTED_REASON: &str = "scout_not_implemented";
 
+#[derive(Debug, Clone)]
+pub struct FactoryItemStateRow {
+    pub id: String,
+    pub project_id: String,
+    pub rev: i64,
+    pub work_key: String,
+    pub state: ItemState,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl FactoryItemStateRow {
+    pub fn to_api_json(&self) -> Result<Value, DbError> {
+        let mut item_val = serde_json::to_value(&self.state)?;
+        if let Some(obj) = item_val.as_object_mut() {
+            obj.insert(
+                "title".to_string(),
+                Value::String(self.state.issue.title.clone()),
+            );
+        }
+        Ok(json!({
+            "id": self.id,
+            "projectId": self.project_id,
+            "stage": self.state.stage().as_str(),
+            "workKey": self.work_key,
+            "rev": self.rev,
+            "item": item_val,
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at
+        }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FactoryLoopRow {
+    pub project_id: String,
+    pub state: String,
+    pub loop_data: Value,
+    pub updated_at: String,
+}
+
 fn factory_worker_status() -> Value {
     json!({ "attached": false, "reason": FACTORY_WORKER_DETACHED_REASON })
+}
+
+fn extract_worker_status(loop_obj: Option<&Value>) -> Value {
+    if let Some(worker) = loop_obj.and_then(|v| v.get("worker"))
+        && worker.get("attached").and_then(Value::as_bool).is_some()
+        && worker.get("reason").and_then(Value::as_str).is_some()
+    {
+        return worker.clone();
+    }
+    factory_worker_status()
+}
+
+fn serialize_factory_item_state(state: &ItemState) -> Result<String, DbError> {
+    let mut val = serde_json::to_value(state)?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "title".to_string(),
+            Value::String(state.issue.title.clone()),
+        );
+    }
+    Ok(serde_json::to_string(&val)?)
+}
+
+fn append_factory_item_event_on_conn(
+    tx: &Connection,
+    project_id: &str,
+    item_id: &str,
+    event: &ItemEvent,
+    at: &str,
+) -> Result<i64, DbError> {
+    let next_seq: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM factory_item_events \
+         WHERE project_id = ?1 AND item_id = ?2",
+        params![project_id, item_id],
+        |r| r.get(0),
+    )?;
+    let encoded = serde_json::to_string(event)?;
+    tx.execute(
+        "INSERT INTO factory_item_events (project_id, item_id, seq, event, at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![project_id, item_id, next_seq, encoded, at],
+    )?;
+    Ok(next_seq)
 }
 
 fn parse_existing_loop_object(raw: Option<String>) -> Value {
@@ -124,6 +210,16 @@ impl DeskDb {
         mode: &str,
         limits: Option<&Value>,
     ) -> Result<Value, DbError> {
+        self.set_project_factory_mode_at(project_id, mode, limits, Utc::now().timestamp())
+    }
+
+    pub fn set_project_factory_mode_at(
+        &self,
+        project_id: &str,
+        mode: &str,
+        limits: Option<&Value>,
+        enabled_at_ts: i64,
+    ) -> Result<Value, DbError> {
         let Some(canonical_mode) = normalize_factory_autonomy_mode(mode) else {
             return Err(DbError::InvalidInput {
                 code: "invalid_autonomy_mode",
@@ -139,6 +235,11 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let current_project = get_project_on_conn(tx, &pid)?;
+                let was_autonomous = matches!(
+                    current_project.autonomy_mode.as_str(),
+                    "software_factory" | "dark_factory"
+                );
+                let is_autonomous = matches!(canonical_mode, "software_factory" | "dark_factory");
                 tx.execute(
                     "UPDATE projects SET autonomy_mode = ?1, updated_at = ?2 WHERE id = ?3",
                     params![canonical_mode, now, pid],
@@ -170,6 +271,17 @@ impl DeskDb {
                         } else {
                             map.insert("limits".to_string(), lim.clone());
                         }
+                    }
+                    if is_autonomous {
+                        if !was_autonomous || !map.contains_key("factoryEnabledAt") {
+                            map.insert(
+                                "factoryEnabledAt".to_string(),
+                                Value::from(enabled_at_ts),
+                            );
+                        }
+                    } else {
+                        map.remove("factoryEnabledAt");
+                        map.remove("worker");
                     }
                 }
                 let loop_state = if current_project.kill_switch {
@@ -355,6 +467,7 @@ impl DeskDb {
                     "factory.loop.updated",
                     &json!({ "projectId": pid, "state": "idle", "action": act }),
                 )?;
+                let worker = extract_worker_status(Some(&loop_obj));
                 Ok(json!({
                     "ok": true,
                     "projectId": pid,
@@ -363,11 +476,399 @@ impl DeskDb {
                     "executed": false,
                     "queuedCount": queued_count,
                     "reason": reason,
-                    "worker": factory_worker_status(),
+                    "worker": worker,
                     "loop": loop_obj,
                     "updatedAt": now
                 }))
             })
+        })
+    }
+
+    pub fn record_factory_tick_request(
+        &self,
+        project_id: &str,
+        live_worker: Option<&Value>,
+    ) -> Result<Value, DbError> {
+        let pid = project_id.to_string();
+        let live_worker_val = live_worker.cloned();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let project = get_project_on_conn(tx, &pid)?;
+                if project.kill_switch {
+                    return Err(DbError::Conflict {
+                        code: "project_kill_switch_active",
+                        message: "Project kill-switch is active; resume the project factory first"
+                            .to_string(),
+                    });
+                }
+                if !matches!(
+                    project.autonomy_mode.as_str(),
+                    "software_factory" | "dark_factory"
+                ) {
+                    return Err(DbError::Conflict {
+                        code: "factory_loop_not_active",
+                        message:
+                            "Project must be in software_factory or dark_factory mode to run a factory tick"
+                                .to_string(),
+                    });
+                }
+                let queued_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM factory_items \
+                     WHERE project_id = ?1 AND LOWER(stage) = 'queued' \
+                       AND COALESCE(json_extract(item, '$.held'), 0) != 1",
+                    [&pid],
+                    |r| r.get(0),
+                )?;
+                let existing_row: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT state, loop FROM factory_loops WHERE project_id = ?1",
+                        [&pid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let (existing_state, existing_loop) = match existing_row {
+                    Some((st, raw)) => (Some(st), Some(raw)),
+                    None => (None, None),
+                };
+                let state = existing_state
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "idle".to_string());
+                let mut loop_obj = parse_existing_loop_object(existing_loop);
+                let worker_val = live_worker_val
+                    .clone()
+                    .unwrap_or_else(|| extract_worker_status(Some(&loop_obj)));
+                let reason = worker_val
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or(FACTORY_WORKER_DETACHED_REASON)
+                    .to_string();
+                if let Some(map) = loop_obj.as_object_mut() {
+                    map.insert(
+                        "mode".to_string(),
+                        Value::String(project.autonomy_mode.clone()),
+                    );
+                    map.insert("lastAction".to_string(), Value::String("tick".to_string()));
+                    map.insert("lastCheckedAt".to_string(), Value::String(now.clone()));
+                    map.insert("queuedCount".to_string(), Value::from(queued_count));
+                    map.insert("executed".to_string(), Value::Bool(false));
+                    map.insert("reason".to_string(), Value::String(reason.clone()));
+                    if let Some(live) = live_worker_val.as_ref() {
+                        map.insert("worker".to_string(), live.clone());
+                    }
+                }
+                let loop_json = serde_json::to_string(&loop_obj)?;
+                tx.execute(
+                    "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
+                    params![pid, state, loop_json, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.loop.updated",
+                    &json!({ "projectId": pid, "state": state, "action": "tick" }),
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "projectId": pid,
+                    "state": state,
+                    "action": "tick",
+                    "executed": false,
+                    "queuedCount": queued_count,
+                    "reason": reason,
+                    "worker": worker_val,
+                    "loop": loop_obj,
+                    "updatedAt": now
+                }))
+            })
+        })
+    }
+
+    pub fn get_factory_loop_row(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<FactoryLoopRow>, DbError> {
+        let pid = project_id.to_string();
+        self.with_conn(|conn| {
+            let row: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT state, loop, updated_at FROM factory_loops WHERE project_id = ?1 LIMIT 1",
+                    [&pid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            Ok(row.map(|(state, raw, updated_at)| FactoryLoopRow {
+                project_id: pid.clone(),
+                state,
+                loop_data: parse_existing_loop_object(Some(raw)),
+                updated_at,
+            }))
+        })
+    }
+
+    pub fn list_factory_item_states(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<FactoryItemStateRow>, DbError> {
+        let pid = project_id.to_string();
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, work_key, item, rev, created_at, updated_at FROM factory_items \
+                 WHERE project_id = ?1 ORDER BY created_at ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map([&pid], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut out = Vec::with_capacity(rows.len());
+            for (id, work_key, raw_item, rev, created_at, updated_at) in rows {
+                if let Ok(state) = serde_json::from_str::<ItemState>(&raw_item) {
+                    out.push(FactoryItemStateRow {
+                        id,
+                        project_id: pid.clone(),
+                        rev,
+                        work_key,
+                        state,
+                        created_at,
+                        updated_at,
+                    });
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn get_factory_item_state(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<Option<FactoryItemStateRow>, DbError> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        self.with_conn(|conn| {
+            let row: Option<(String, String, i64, String, String)> = conn
+                .query_row(
+                    "SELECT work_key, item, rev, created_at, updated_at FROM factory_items \
+                     WHERE id = ?1 AND project_id = ?2 LIMIT 1",
+                    params![iid, pid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((work_key, raw_item, rev, created_at, updated_at)) = row else {
+                return Ok(None);
+            };
+            let Ok(state) = serde_json::from_str::<ItemState>(&raw_item) else {
+                return Ok(None);
+            };
+            Ok(Some(FactoryItemStateRow {
+                id: iid,
+                project_id: pid,
+                rev,
+                work_key,
+                state,
+                created_at,
+                updated_at,
+            }))
+        })
+    }
+
+    pub fn find_factory_item_state_by_work_key(
+        &self,
+        project_id: &str,
+        work_key: &str,
+    ) -> Result<Option<FactoryItemStateRow>, DbError> {
+        let pid = project_id.to_string();
+        let wk = work_key.to_string();
+        self.with_conn(|conn| {
+            let row: Option<(String, String, i64, String, String)> = conn
+                .query_row(
+                    "SELECT id, item, rev, created_at, updated_at FROM factory_items \
+                     WHERE project_id = ?1 AND work_key = ?2 LIMIT 1",
+                    params![pid, wk],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((id, raw_item, rev, created_at, updated_at)) = row else {
+                return Ok(None);
+            };
+            let Ok(state) = serde_json::from_str::<ItemState>(&raw_item) else {
+                return Ok(None);
+            };
+            Ok(Some(FactoryItemStateRow {
+                id,
+                project_id: pid,
+                rev,
+                work_key: wk,
+                state,
+                created_at,
+                updated_at,
+            }))
+        })
+    }
+
+    pub fn insert_factory_item_from_issue(
+        &self,
+        project_id: &str,
+        state: &ItemState,
+        event: &ItemEvent,
+        at: &str,
+    ) -> Result<FactoryItemStateRow, DbError> {
+        let pid = project_id.to_string();
+        let item_state = state.clone();
+        let ev = event.clone();
+        let ts = at.to_string();
+        let stage = item_state.stage().as_str().to_string();
+        let work_key = item_state.work_key();
+        let encoded = serialize_factory_item_state(&item_state)?;
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "INSERT INTO factory_items (id, project_id, stage, work_key, item, rev, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)",
+                    params![item_state.id, pid, stage, work_key, encoded, ts],
+                )
+                .map_err(|err| work_key_conflict(err, &work_key))?;
+                append_factory_item_event_on_conn(tx, &pid, &item_state.id, &ev, &ts)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.item.updated",
+                    &json!({ "projectId": pid, "itemId": item_state.id, "stage": stage }),
+                )?;
+                Ok(FactoryItemStateRow {
+                    id: item_state.id.clone(),
+                    project_id: pid,
+                    rev: 1,
+                    work_key,
+                    state: item_state,
+                    created_at: ts.clone(),
+                    updated_at: ts,
+                })
+            })
+        })
+    }
+
+    pub fn apply_item_event(
+        &self,
+        project_id: &str,
+        item_id: &str,
+        expected_rev: i64,
+        event: &ItemEvent,
+        at: &str,
+    ) -> Result<FactoryItemStateRow, DbError> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        let ev = event.clone();
+        let ts = at.to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing: Option<(String, String, i64, String)> = tx
+                    .query_row(
+                        "SELECT work_key, item, rev, created_at FROM factory_items \
+                         WHERE id = ?1 AND project_id = ?2 LIMIT 1",
+                        params![iid, pid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                let Some((work_key, raw_item, current_rev, created_at)) = existing else {
+                    return Err(DbError::NotFound {
+                        code: "item_not_found",
+                        message: format!("Factory item {iid} not found"),
+                    });
+                };
+                if current_rev != expected_rev {
+                    return Err(DbError::Conflict {
+                        code: "factory_item_rev_mismatch",
+                        message: format!(
+                            "Factory item {iid} revision mismatch: expected {expected_rev}, actual {current_rev}"
+                        ),
+                    });
+                }
+                let current_state: ItemState = serde_json::from_str(&raw_item)?;
+                let next_state =
+                    next_factory_item_state(&current_state, ev.clone()).map_err(|rejected| {
+                        DbError::Conflict {
+                            code: "invalid_factory_transition",
+                            message: rejected.to_string(),
+                        }
+                    })?;
+                let next_stage = next_state.stage().as_str().to_string();
+                let next_rev = current_rev.saturating_add(1);
+                let encoded = serialize_factory_item_state(&next_state)?;
+                let updated = tx.execute(
+                    "UPDATE factory_items SET stage = ?3, item = ?4, rev = ?5, updated_at = ?6 \
+                     WHERE id = ?1 AND project_id = ?2 AND rev = ?7",
+                    params![iid, pid, next_stage, encoded, next_rev, ts, expected_rev],
+                )?;
+                if updated != 1 {
+                    return Err(DbError::Conflict {
+                        code: "factory_item_rev_mismatch",
+                        message: format!("Factory item {iid} changed concurrently"),
+                    });
+                }
+                append_factory_item_event_on_conn(tx, &pid, &iid, &ev, &ts)?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.item.updated",
+                    &json!({ "projectId": pid, "itemId": iid, "stage": next_stage }),
+                )?;
+                Ok(FactoryItemStateRow {
+                    id: iid,
+                    project_id: pid,
+                    rev: next_rev,
+                    work_key,
+                    state: next_state,
+                    created_at,
+                    updated_at: ts,
+                })
+            })
+        })
+    }
+
+    pub fn has_factory_digest_for_day(&self, project_id: &str, day: &str) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM factory_digests WHERE project_id = ?1 AND day = ?2",
+                params![project_id, day],
+                |r| r.get(0),
+            )?;
+            Ok(count > 0)
+        })
+    }
+
+    pub fn list_factory_item_events(
+        &self,
+        project_id: &str,
+        item_id: &str,
+    ) -> Result<Vec<(i64, Value, String)>, DbError> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT seq, event, at FROM factory_item_events \
+                 WHERE project_id = ?1 AND item_id = ?2 ORDER BY seq ASC",
+            )?;
+            let rows = stmt
+                .query_map(params![pid, iid], |r| {
+                    let seq: i64 = r.get(0)?;
+                    let raw: String = r.get(1)?;
+                    let at: String = r.get(2)?;
+                    let parsed = serde_json::from_str::<Value>(&raw).unwrap_or(Value::String(raw));
+                    Ok((seq, parsed, at))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
         })
     }
 
@@ -506,6 +1007,7 @@ impl DeskDb {
                     "updatedAt": updated_at
                 })
             });
+            let worker = extract_worker_status(loop_val.as_ref().and_then(|v| v.get("loop")));
             Ok(json!({
                 "projectId": pid,
                 "loop": loop_val,
@@ -513,8 +1015,51 @@ impl DeskDb {
                 "held": held,
                 "digests": digests,
                 "lessons": lessons,
-                "worker": factory_worker_status()
+                "worker": worker
             }))
+        })
+    }
+
+    pub fn merge_factory_loop_state(
+        &self,
+        project_id: &str,
+        state: &str,
+        loop_patch: &Value,
+    ) -> Result<Value, DbError> {
+        let pid = project_id.to_string();
+        let st = state.to_string();
+        let patch = loop_patch.clone();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT loop FROM factory_loops WHERE project_id = ?1",
+                        [&pid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let mut merged = parse_existing_loop_object(existing);
+                if let (Some(dst), Some(src)) = (merged.as_object_mut(), patch.as_object()) {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+                let loop_json = serde_json::to_string(&merged)?;
+                tx.execute(
+                    "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
+                     VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
+                    params![pid, st, loop_json, now],
+                )?;
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "factory.loop.updated",
+                    &json!({ "projectId": pid, "state": st }),
+                )?;
+                Ok(json!({ "projectId": pid, "state": st, "loop": merged, "updatedAt": now }))
+            })
         })
     }
 
@@ -1241,5 +1786,48 @@ mod tests {
         assert_eq!(again.autonomy_mode, "assisted");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_project_factory_mode_null_limits_clears_without_fallback_to_prior_limits() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
+        let (proj, _) = db
+            .create_project(&json!({ "name": "Clear Limits", "path": "/tmp/clear-limits" }))
+            .expect("create project");
+
+        db.set_project_factory_mode_at(
+            &proj.id,
+            "software_factory",
+            Some(&json!({ "dailyBudgetUsd": 25.0, "maxConcurrent": 2 })),
+            1_764_892_800,
+        )
+        .expect("set initial limits");
+        db.merge_factory_loop_state(
+            &proj.id,
+            "paused",
+            &json!({ "pausedReason": "daily_budget_required" }),
+        )
+        .expect("seed pausedReason");
+
+        let cleared = db
+            .set_project_factory_mode_at(
+                &proj.id,
+                "software_factory",
+                Some(&Value::Null),
+                1_764_892_900,
+            )
+            .expect("clear limits with null");
+        assert_eq!(cleared["factoryLimits"], Value::Null);
+        assert!(cleared["loop"].get("limits").is_none());
+        assert_eq!(cleared["loop"]["pausedReason"], "daily_budget_required");
+
+        let reloaded = db.get_project(&proj.id).expect("reload project");
+        assert_eq!(reloaded.factory_limits, None);
+        let state = db.get_factory_project_state(&proj.id).expect("state");
+        assert!(state["loop"]["loop"].get("limits").is_none());
+        assert_eq!(
+            state["loop"]["loop"]["pausedReason"],
+            "daily_budget_required"
+        );
     }
 }

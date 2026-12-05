@@ -1,5 +1,6 @@
 import {
   AfActionChoice,
+  type AfAttachRetryCleared,
   afActionChoiceKey,
   type InboxItem,
   type Snapshot,
@@ -23,6 +24,11 @@ import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import { useClient } from "@/lib/api";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import {
+  extractAttachRetryTarget,
+  formatAttachRetryCleared,
+  formatAttachRetryError,
+} from "./af-attach";
 import { afPendingMessage } from "./af-feedback";
 import { BEST_EFFORT_NOTICE, isBestEffortGrade, isBestEffortStdout } from "./af-scope-badge";
 import { AfTextDecision } from "./af-text-decision";
@@ -63,6 +69,8 @@ function kindLabel(kind: string): string {
       return "설정 변경";
     case "attach_failed":
       return "세션 연결 실패";
+    case "attach_stalled":
+      return "워커 연결 멈춤";
     case "conflict":
       return "파일 충돌";
     default:
@@ -76,8 +84,14 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
   const afState = useSnapshotData((s) => s.af, undefined);
   const [busy, setBusy] = useState(false);
   const [bestEffortNotice, setBestEffortNotice] = useState(false);
+  const [attachRetryCleared, setAttachRetryCleared] = useState<AfAttachRetryCleared[] | null>(null);
+  const [attachRetryError, setAttachRetryError] = useState<{
+    title: string;
+    description: string;
+  } | null>(null);
 
   const afPayload = (item.resolution as unknown as { af?: Record<string, unknown> })?.af;
+  const attachRetryTarget = extractAttachRetryTarget(item);
   const op = typeof afPayload?.op === "string" ? afPayload.op : null;
   const body = (afPayload?.body as Record<string, unknown>) ?? null;
   const action = (afPayload?.action as Record<string, unknown>) ?? null;
@@ -129,6 +143,42 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
     }
   };
 
+  const handleAttachRetry = async () => {
+    if (!attachRetryTarget) return false;
+    setBusy(true);
+    setAttachRetryError(null);
+    try {
+      const result = await client.retryAfAttach(attachRetryTarget);
+      setAttachRetryCleared(result.cleared);
+      await queryClient.invalidateQueries({ queryKey: snapshotKey });
+      const summary = formatAttachRetryCleared(result.cleared);
+      if (result.cleared.length > 0) toast.success(summary);
+      else toast.info(summary);
+      return true;
+    } catch (err) {
+      const formatted = formatAttachRetryError(err);
+      setAttachRetryCleared(null);
+      setAttachRetryError(formatted);
+      toast.error(formatted.title, { description: formatted.description });
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runSummary =
+    typeof body?.run_id === "string"
+      ? body.run_id
+      : typeof afPayload?.run === "string"
+        ? afPayload.run
+        : null;
+  const cardSummary =
+    typeof body?.card_id === "string"
+      ? body.card_id
+      : typeof afPayload?.cardKey === "string"
+        ? afPayload.cardKey
+        : null;
+
   const tone = kindTone(item.kind);
   const summaryItems: KeyValueItem[] = [
     { key: "kind", label: "Kind", value: <span className="mono">{item.kind}</span> },
@@ -155,11 +205,11 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
           },
         ]
       : []),
-    ...(typeof body?.run_id === "string"
-      ? [{ key: "run", label: "Run", value: <span className="mono">{body.run_id}</span> }]
+    ...(runSummary
+      ? [{ key: "run", label: "Run", value: <span className="mono">{runSummary}</span> }]
       : []),
-    ...(typeof body?.card_id === "string"
-      ? [{ key: "card", label: "Card", value: <span className="mono">{body.card_id}</span> }]
+    ...(cardSummary
+      ? [{ key: "card", label: "Card", value: <span className="mono">{cardSummary}</span> }]
       : []),
   ];
 
@@ -230,9 +280,48 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
         </div>
       )}
 
-      {op && body && (
+      {attachRetryCleared !== null && (
+        <div
+          role="status"
+          data-testid="af-attach-retry-result"
+          data-cleared={attachRetryCleared.join(",")}
+          className="rounded-lg border border-[color-mix(in_oklch,var(--done,var(--status-done))_40%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_10%,var(--s1,var(--card)))] px-3 py-2 text-xs text-[var(--done,var(--status-done))]"
+        >
+          {formatAttachRetryCleared(attachRetryCleared)}
+        </div>
+      )}
+
+      {attachRetryError && (
+        <div
+          role="alert"
+          data-testid="af-attach-retry-error"
+          className="rounded-lg border border-[color-mix(in_oklch,var(--failed,var(--status-failed))_40%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_10%,var(--s1,var(--card)))] px-3 py-2 text-xs text-[var(--failed,var(--status-failed))]"
+        >
+          <p className="m-0 font-medium">{attachRetryError.title}</p>
+          {attachRetryError.description && (
+            <p className="mt-0.5 mb-0 text-[var(--fg2,var(--muted-foreground))]">
+              {attachRetryError.description}
+            </p>
+          )}
+        </div>
+      )}
+
+      {((op && body) || attachRetryTarget) && (
         <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line,var(--border))] pt-2.5">
-          {op === "act" && action?.op === "approve" && (
+          {attachRetryTarget && (
+            <Button
+              size="sm"
+              disabled={busy}
+              data-testid="af-inbox-attach-retry"
+              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+              onClick={() => void handleAttachRetry()}
+            >
+              <RefreshCw className="mr-1.5 size-3.5" />
+              다시 붙이기
+            </Button>
+          )}
+
+          {op === "act" && action?.op === "approve" && body && (
             <Button
               size="sm"
               disabled={busy}
@@ -245,20 +334,22 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
             </Button>
           )}
 
-          {op === "act" && (action?.op === "spec_approve" || action?.op === "spec_confirm") && (
-            <Button
-              size="sm"
-              disabled={busy}
-              data-testid="af-inbox-spec-approve"
-              className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
-              onClick={() => void handleAction()}
-            >
-              <CheckCircle2 className="mr-1.5 size-3.5" />
-              {(action.label as string) || "규격 승인"}
-            </Button>
-          )}
+          {op === "act" &&
+            (action?.op === "spec_approve" || action?.op === "spec_confirm") &&
+            body && (
+              <Button
+                size="sm"
+                disabled={busy}
+                data-testid="af-inbox-spec-approve"
+                className="bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] hover:bg-[var(--action-hover,var(--foreground))]/90"
+                onClick={() => void handleAction()}
+              >
+                <CheckCircle2 className="mr-1.5 size-3.5" />
+                {(action.label as string) || "규격 승인"}
+              </Button>
+            )}
 
-          {op === "act" && action?.op === "decide" && action.input === "text" && (
+          {op === "act" && action?.op === "decide" && action.input === "text" && body && (
             <AfTextDecision
               key={String(body.action_key)}
               question={
@@ -272,7 +363,8 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
           {op === "act" &&
             action?.op === "decide" &&
             action.input !== "text" &&
-            choices.length > 0 && (
+            choices.length > 0 &&
+            body && (
               <div className="flex flex-wrap items-center gap-1.5">
                 {choices.map((value, index) => {
                   const choice = AfActionChoice.safeParse(value);
@@ -302,7 +394,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
               </div>
             )}
 
-          {(op === "abort" || op === "abort-run") && (
+          {(op === "abort" || op === "abort-run") && body && (
             <Button
               size="sm"
               variant="destructive"
@@ -315,7 +407,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
             </Button>
           )}
 
-          {op === "publish" && (
+          {op === "publish" && body && (
             <Button
               size="sm"
               disabled={busy}
@@ -328,7 +420,7 @@ export function AfInboxCard({ item }: { item: InboxItem }) {
             </Button>
           )}
 
-          {op === "reconcile" && (
+          {op === "reconcile" && body && (
             <Button
               size="sm"
               variant="outline"

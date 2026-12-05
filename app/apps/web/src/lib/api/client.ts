@@ -1,4 +1,6 @@
 import type {
+  AfAttachRetryRequest,
+  AfAttachRetryResponse,
   AfCompareDiagnosticsRequest,
   AfCompareDiagnosticsResponse,
   AfDiagnosticsStateResponse,
@@ -334,6 +336,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   readonly factory: FactoryApi;
 
   afOp(op: string, body?: unknown): Promise<AfOperationResult>;
+  retryAfAttach(input: AfAttachRetryRequest): Promise<AfAttachRetryResponse>;
   getHealth(): Promise<HealthResponse>;
   getHostStatus(): Promise<HostStatusResponse>;
   resumeHost(): Promise<HostResumeResponse>;

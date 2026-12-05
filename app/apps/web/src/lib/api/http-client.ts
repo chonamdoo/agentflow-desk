@@ -1,4 +1,6 @@
 import {
+  AfAttachRetryRequest,
+  AfAttachRetryResponse,
   AfCompareDiagnosticsResponse,
   AfDiagnosticsStateResponse,
   AfDiagnosticsToggle,
@@ -368,6 +370,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       }
       return res;
     },
+    retryAfAttach: (input) =>
+      post("/af/attach/retry", AfAttachRetryRequest.parse(input), AfAttachRetryResponse.parse),
     getHealth: () => get("/health", HealthResponse.parse),
     getHostStatus: () => get("/host/status", HostStatusResponse.parse),
     resumeHost: () => post("/host/resume", {}, HostResumeResponse.parse),

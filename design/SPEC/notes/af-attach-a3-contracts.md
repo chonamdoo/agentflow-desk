@@ -280,7 +280,7 @@ decision: 2026-12-06 사용자가 §10의 Q1~Q8을 모두 추천안으로 정했
 | S14 | `af_attach_settings_default_and_recover` (`af-desk-db`) | 빈 설정과 틀린 값이 든 파일에서 `read_af_attach_settings`가 `10000, 3, 300000, 5`를 낸다. `GET /api/settings`에 네 키가 있다 | 읽기 함수, 기본값 |
 | S15 | 계약 패키지 | `AfStateSchema`가 `attach`를 보존한다(스키마에서 빼면 값이 사라진다). `InboxItemKind`가 `attach_stalled`를 받는다. `Settings.parse({}).af.attach.maxStalledTurns === 5`이고 `-1`, `1.5`, `101`을 거절한다 | 스키마 세 곳 |
 | S16 | `desk-protocol` | `AfState`가 `attach.blocked[].code`를 읽는다. `"attach_stalled"`가 `Other`가 아니라 `AttachStalled`다. `retry_af_attach`가 `POST /api/af/attach/retry`에 `project`, `card`를 보낸다 | 타입, 열거형, 호출 |
-| S17 | `desk-gpui`, 웹 | `attach_stalled` 항목에만 "다시 붙이기"가 보이고 누르면 새 경로를 부른다. 다른 `af:` 항목에는 없다 | 버튼 조건 |
+| S17 | `desk-gpui`, 웹 | `attach_stalled`와 `attach_failed` 항목에만 "다시 붙이기"가 보이고 누르면 새 경로를 부른다. 다른 `af:` 항목에는 없다 | 버튼 조건 |
 
 `AFDESK_B_OFF=1`로 `af-attach-loop-rust.md` §4.2의 T1~T12를 다시 돌려 모두 통과하는 것을 본다.
 

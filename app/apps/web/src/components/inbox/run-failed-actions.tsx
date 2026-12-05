@@ -10,7 +10,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
-import { isComputedPrOutageItem } from "@/lib/inbox";
+import { isAfInboxItem, isComputedPrOutageItem } from "@/lib/inbox";
 import { useSession, useSetupStatus, useSnapshotData } from "@/lib/queries";
 import { useUiStore } from "@/stores/ui";
 
@@ -67,7 +67,7 @@ export function RunFailedActions({
       }),
     onSuccess: () => toast.success("Retrying"),
   });
-  if (isComputedPrOutageItem(item)) return null;
+  if (isAfInboxItem(item) || isComputedPrOutageItem(item)) return null;
   const attempts = inboxAttempts(item);
   return (
     <>
