@@ -222,7 +222,7 @@ launch    = len(slots) >= required 일 때만. 아니면 지금처럼 required�
 | (나) 잎 안의 리뷰어마다 따로 `review-*` 잎을 둔다 | `CONTRACTS.md` §4.3(잎 안의 af는 잎을 만들지 않는다)을 바꾸거나, 범위 밖 프로세스에 잎 생성을 맡기는 새 경로가 필요하다 | 잎 안 호출이 지금처럼 리뷰까지 한다. 남은 리뷰어가 (2)와 4단계에 보인다 | 잎 규칙과 감독자 경계를 고쳐야 한다(Class A 수술). 범위 밖에 맡기는 경로는 결국 (가)와 같은 범위 밖 호출이 된다 |
 | (다) 잎 안 주인의 소유를 그 워커 잎이 빌 때까지 살아 있는 것으로 본다 | `CONTRACTS.md` §4.5 (1)만 고친다 | 새 잎이 없다 | 워커 잎에는 워커 자신이 있으므로, 잎 안 주인이 한 번 죽으면 워커가 끝날 때까지 범위 밖 리뷰도, 같은 워커의 다시 부르기도 busy다 |
 
-(가)를 골랐고 모델 15의 설계가 이것이다. 사용자에게 보이는 변화가 있으므로 사람 확인이 필요하다.
+(가)를 골랐고 모델 15의 설계가 이것이다. 사용자가 2026-12-05에 승인했다.
 
 `gates_model.rs`에는 리뷰 잎이 없다(검색 0건). 병렬 리뷰가 일시정지와 보류의 성질에 닿는지는 `[미확인]`이고 M0 슬라이스에서 본다.
 
@@ -305,6 +305,7 @@ cgroup이 없는 호스트(macOS)는 종료 보장이 프로세스 그룹까지�
 | T-A10 | af | `min_approvals: 1`인 그래프는 여전히 V10으로 거부 | — |
 | T-A11 | af | `review.between_slots`는 `max_parallel = 1`에서 닿고 2에서 닿지 않는다. `review.all_launched`는 한 번 닿는다 | — |
 | T-A12 | af | `af review set`: 같은 프로바이더 두 번, 실행기 없는 프로바이더, 슬롯 수보다 큰 `max_parallel`은 2로 거부하고 파일이 그대로다. 손으로 쓴 다른 키와 주석이 남는다 | — |
+| T-A13 | af | 워커 잎 안에서 `af continue`를 부른다. 결정이 `Review`, `Blocked(review_unavailable)`, 재시도 시각이 지난 `Blocked(provider_unavailable)`인 세 경우 모두 종료 코드 2와 `forbidden_in_leaf`이고, 원장 바이트, `review-job` 소유, `review-*` 디렉터리와 잎이 그대로다 | 입구 거부를 빼면 리뷰어가 띄워지거나 소유·원장이 써져 실패 |
 | T-M | Desk | `abort_model`의 I11, I12, 변이 3개 | §5.4 |
 | T-D1 | Desk | 판정 표: af 출력 × 로그인 상태 × 꺼짐의 조합별 `usable`과 `reason`. agy의 `None`은 통과하지 않는다 | — |
 | T-D2 | Desk | `PUT config`가 가짜 `af`에 넘긴 인자를 그대로 비교. 서버가 프로필 파일을 쓰지 않았음을 확인 | 직접 쓰면 실패 |
@@ -340,7 +341,7 @@ sh tools/lint-diff.sh --staged
 | D-M | Desk | `abort_model`의 모델 15: job 주인 둘(워커 잎 안 포함), 리뷰어 슬롯 둘과 고아 실행기, 감독자가 죽은 잎, 워커 잎에 남은 리뷰어, I11, I12, I13, I14, 변이 10개, 겹침 3개(§5.4) | D-0 | `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model` |
 | D-1 | Desk | "최소 승인 수" 조절을 2 고정 표시로(GPUI, Web). 계약 변경 없음. 다른 슬라이스와 독립 | 없음 | GPUI와 Web의 해당 단위 시험, `lint-diff` |
 | A-1 | af | `af review show --json` | D-0 | `pytest tests/test_review_show.py` |
-| A-2 | af | 슬롯 실행기, `review.max_parallel`, 장애점 둘. 계약과 기준 코드의 차이를 메운다: `verify::owner_of`가 읽을 수 없는 소유 파일을 "없음"으로 본다(`verify.rs:4596`–`4607`, 계약은 거부). 잎 안의 (2)가 pid 파일만 본다(`review.rs:1592`–`1596`). 잎 안 리뷰어의 pid 파일이 spawn 뒤에 써지고(`supervise.rs:4426`–`4445`, `review.rs:2128`), 읽을 수 없으면 건너뛰며(`review.rs:487`), 직접 자식만 본다. 계약은 잎 안 리뷰 실행을 막는다(§5.4 (가)) | D-M | T-A1~T-A4, T-A11 |
+| A-2 | af | 슬롯 실행기, `review.max_parallel`, 장애점 둘. 계약과 기준 코드의 차이를 메운다: `verify::owner_of`가 읽을 수 없는 소유 파일을 "없음"으로 본다(`verify.rs:4596`–`4607`, 계약은 거부). 잎 안의 (2)가 pid 파일만 본다(`review.rs:1592`–`1596`). 잎 안 리뷰어의 pid 파일이 spawn 뒤에 써지고(`supervise.rs:4426`–`4445`, `review.rs:2128`), 읽을 수 없으면 건너뛰며(`review.rs:487`), 직접 자식만 본다. 계약은 잎 안 리뷰 실행을 막는다(§5.4 (가)): `review::run`의 입구에서, 리뷰 job에 닿는 모든 길(`lifecycle.rs:3148`–`3154`, `review.rs:1503`–`1522`)에 대해 아무것도 쓰지 않고 2 `forbidden_in_leaf` | D-M | T-A1~T-A4, T-A11, T-A13 |
 | A-3 | af | `af review set` | A-2 (`max_parallel` 키) | T-A12 |
 | A-4 | af | 단일 리뷰: `--review-floor`, genesis 고정, `required` 계산, 문구 | H1 승인, A-2 | T-A5~T-A10 |
 | A-5 | af | board `review` 필드, 능력 표지 `afdesk/6` | A-4 | board 스냅숏 시험 |
