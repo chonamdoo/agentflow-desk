@@ -533,8 +533,9 @@ fn is_struct_pattern(code: &str, name: usize, brace: usize) -> bool {
             return next == Some(b',');
         }
         if is_matches_macro(code, open) {
-            return find_at_depth_zero(bytes, open + 1, b',', b"")
-                .is_some_and(|comma| comma < unit_start);
+            return find_at_depth_zero(bytes, open + 1, b',', b"").is_some_and(|comma| {
+                comma < unit_start && !contains_word(&code[comma..unit_start], "if")
+            });
         }
         let Some((group_start, closer)) = pattern_group(code, open) else {
             return false;
@@ -715,6 +716,12 @@ fn is_matches_macro(code: &str, open: usize) -> bool {
 
 fn starts_with_word(next: &[u8], word: &[u8]) -> bool {
     next.starts_with(word) && next.get(word.len()).is_none_or(|&b| !is_ident_byte(b))
+}
+
+fn contains_word(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    (0..bytes.len())
+        .any(|i| is_word_start(bytes, i) && starts_with_word(&bytes[i..], word.as_bytes()))
 }
 
 fn is_array_length(bytes: &[u8], start: usize, stack: &[Frame]) -> bool {

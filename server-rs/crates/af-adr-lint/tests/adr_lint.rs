@@ -2288,6 +2288,34 @@ fn gpui_direct_design_value_flags_each_pattern_class() {
         ),
         (
             "P3",
+            "fn f(x: Rgba) -> bool { matches!(x, _ if x == Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) }",
+        ),
+        (
+            "P3",
+            "fn f(x: Option<Rgba>) -> bool { matches!(x, Some(y) if y == Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) }",
+        ),
+        (
+            "P3",
+            "fn f(x: Rgba) -> bool { matches!(x, _ if Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } == x) }",
+        ),
+        (
+            "P3",
+            "fn f(x: Rgba) { assert!(matches!(x, _ if x == Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })) }",
+        ),
+        (
+            "P3",
+            "fn f(x: Rgba) -> bool { matches!(x, y if true || Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } == y) }",
+        ),
+        (
+            "P3",
+            "fn f(x: Rgba) -> bool { matches!(x, _ if [Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }][0] == x) }",
+        ),
+        (
+            "P3",
+            "fn f(c: Rgba) -> bool { matches!(c, x if Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }.a > x.a) }",
+        ),
+        (
+            "P3",
             "fn f(c: Rgba) -> u8 { match c { x[0] Rgba { r: 1.0, g: 0.0, b: 0.0, a: 1.0 } => 1 } }",
         ),
         (
@@ -2450,6 +2478,7 @@ fn gpui_direct_design_value_allows_tokens_variables_and_closed_exceptions() {
         "fn f(c: Option<Rgba>) -> bool { matches!(c, Some(Rgba { .. })) }",
         "fn f(c: Rgba) { assert!(matches!(c, Rgba { .. })) }",
         "fn f(c: Rgba) -> bool { matches!(c, Rgba { .. },) }",
+        "fn f(c: Rgba) -> bool { matches!(c, motif @ Rgba { .. }) }",
         "fn f(c: Rgba) -> f32 { match c { ref c @ Rgba { a, .. } => a } }",
         "fn f(c: Rgba) -> f32 { match c { #[allow(unused)] Rgba { a, .. } => a } }",
         "fn f(c: Rgba) -> f32 { match c { | Rgba { a, .. } => a } }",
