@@ -48,6 +48,7 @@ const SMALL_INTEGER_MAX: u32 = 255;
 const MATCHES_MACRO: &str = "matches!";
 const MATCHES_IDENT: &str = "matches";
 const MACRO_RULES_IDENT: &str = "macro_rules";
+const REPEAT_MACROS: [&str; 2] = ["vec", "smallvec"];
 
 const BOX_PREFIXES: [&str; 29] = [
     "p", "pt", "pb", "px", "py", "pl", "pr", "m", "mt", "mb", "mx", "my", "ml", "mr", "inset",
@@ -188,18 +189,18 @@ impl Parse for MatchesArgs {
 struct MacroRepeat {
     elem: syn::Expr,
     _semi: syn::Token![;],
-    _len: syn::Expr,
+    len: syn::Expr,
 }
 
 impl Parse for MacroRepeat {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let elem: syn::Expr = input.parse()?;
         let _semi: syn::Token![;] = input.parse()?;
-        let _len: syn::Expr = input.parse()?;
+        let len: syn::Expr = input.parse()?;
         if !input.is_empty() {
             return Err(input.error("unexpected trailing tokens"));
         }
-        Ok(Self { elem, _semi, _len })
+        Ok(Self { elem, _semi, len })
     }
 }
 
@@ -669,6 +670,58 @@ impl SynConstCollector<'_> {
             literals: collector.literals,
         });
     }
+
+    fn collect_heuristic_consts(&mut self, range: Range<usize>) {
+        let fallback = self
+            .scan
+            .literal_initialized_consts(&self.scan.lexed.code_no_strings, range);
+        for (name, defs) in fallback {
+            self.consts.entry(name).or_default().extend(defs);
+        }
+    }
+
+    fn visit_macro_tokens(&mut self, mac: &syn::Macro, is_item_pos: bool) {
+        if mac.tokens.is_empty() || self.scan.is_exempt_span(mac.path.span()) {
+            return;
+        }
+        if is_matches_macro_path(&mac.path)
+            && let Ok(args) = syn::parse2::<MatchesArgs>(mac.tokens.clone())
+        {
+            self.visit_expr(&args.expr);
+            if let Some(guard) = &args.guard {
+                self.visit_expr(guard);
+            }
+            return;
+        }
+        if is_item_pos && let Ok(file) = syn::parse2::<syn::File>(mac.tokens.clone()) {
+            self.visit_file(&file);
+            return;
+        }
+        if is_repeat_macro(mac)
+            && let Ok(repeat) = syn::parse2::<MacroRepeat>(mac.tokens.clone())
+        {
+            self.visit_expr(&repeat.elem);
+            self.visit_expr(&repeat.len);
+            return;
+        }
+        if let Ok(exprs) =
+            Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated.parse2(mac.tokens.clone())
+        {
+            for expr in &exprs {
+                self.visit_expr(expr);
+            }
+            return;
+        }
+        if let Ok(stmts) = syn::Block::parse_within.parse2(mac.tokens.clone()) {
+            for stmt in &stmts {
+                self.visit_stmt(stmt);
+            }
+            return;
+        }
+        if let Some(range) = macro_inner_byte_range(mac) {
+            self.collect_heuristic_consts(range);
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for SynConstCollector<'_> {
@@ -764,29 +817,48 @@ impl<'ast> Visit<'ast> for SynConstCollector<'_> {
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
         match stmt {
             syn::Stmt::Local(local) if has_cfg_test(&local.attrs) => {}
-            syn::Stmt::Macro(stmt_macro) if has_cfg_test(&stmt_macro.attrs) => {}
+            syn::Stmt::Macro(stmt_macro) => {
+                if !has_cfg_test(&stmt_macro.attrs) {
+                    self.visit_macro_tokens(&stmt_macro.mac, false);
+                }
+            }
             syn::Stmt::Expr(expr, _) if has_cfg_test(expr_attrs(expr)) => {}
             _ => visit::visit_stmt(self, stmt),
         }
     }
 
-    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
-        if has_cfg_test(&item.attrs)
-            || self.scan.is_exempt_span(item.mac.path.span())
-            || is_macro_rules(&item.mac)
-        {
+    fn visit_expr(&mut self, expr: &'ast syn::Expr) {
+        if has_cfg_test(expr_attrs(expr)) {
             return;
         }
-        if let Ok(file) = syn::parse2::<syn::File>(item.mac.tokens.clone()) {
-            self.visit_file(&file);
-        } else if let Some(range) = macro_inner_byte_range(&item.mac) {
-            let fallback = self
-                .scan
-                .literal_initialized_consts(&self.scan.lexed.code_no_strings, range);
-            for (name, defs) in fallback {
-                self.consts.entry(name).or_default().extend(defs);
+        match expr {
+            syn::Expr::Macro(expr_macro) => self.visit_macro_tokens(&expr_macro.mac, false),
+            syn::Expr::Match(expr_match) => {
+                self.visit_expr(&expr_match.expr);
+                for arm in &expr_match.arms {
+                    if !has_cfg_test(&arm.attrs) {
+                        if let Some((_, guard)) = &arm.guard {
+                            self.visit_expr(guard);
+                        }
+                        self.visit_expr(&arm.body);
+                    }
+                }
             }
+            _ => visit::visit_expr(self, expr),
         }
+    }
+
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        if has_cfg_test(&item.attrs) || self.scan.is_exempt_span(item.mac.path.span()) {
+            return;
+        }
+        if is_macro_rules(&item.mac) {
+            if let Some(range) = macro_inner_byte_range(&item.mac) {
+                self.collect_heuristic_consts(range);
+            }
+            return;
+        }
+        self.visit_macro_tokens(&item.mac, true);
     }
 }
 
@@ -851,7 +923,9 @@ impl SynInitLiteralCollector<'_> {
             }
             return;
         }
-        if let Ok(repeat) = syn::parse2::<MacroRepeat>(mac.tokens.clone()) {
+        if is_repeat_macro(mac)
+            && let Ok(repeat) = syn::parse2::<MacroRepeat>(mac.tokens.clone())
+        {
             self.visit_expr(&repeat.elem);
             return;
         }
@@ -923,6 +997,7 @@ impl SynValueVisitor<'_> {
                 self.visit_path_const_args(&expr_path.path);
             }
             syn::Expr::Struct(expr_struct) => {
+                self.visit_path_const_args(&expr_struct.path);
                 if let Some(last) = expr_struct.path.segments.last() {
                     let name = last.ident.to_string();
                     if COLOR_STRUCTS.contains(&name.as_str())
@@ -990,6 +1065,9 @@ impl SynValueVisitor<'_> {
             }
             syn::Expr::Repeat(repeat) => {
                 self.visit_expr(&repeat.expr);
+                self.stack.push(Frame::Index);
+                self.visit_expr(&repeat.len);
+                self.stack.pop();
             }
             syn::Expr::Binary(bin) if is_comparison_op(&bin.op) => {
                 self.visit_expr_in_position(&bin.left, true);
@@ -1142,8 +1220,13 @@ impl SynValueVisitor<'_> {
             self.visit_file(&file);
             return;
         }
-        if let Ok(repeat) = syn::parse2::<MacroRepeat>(mac.tokens.clone()) {
+        if is_repeat_macro(mac)
+            && let Ok(repeat) = syn::parse2::<MacroRepeat>(mac.tokens.clone())
+        {
             self.visit_expr(&repeat.elem);
+            self.stack.push(Frame::Index);
+            self.visit_expr(&repeat.len);
+            self.stack.pop();
             return;
         }
         if let Ok(exprs) =
@@ -1273,7 +1356,20 @@ impl<'ast> Visit<'ast> for SynValueVisitor<'_> {
     }
 
     fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
-        if has_cfg_test(&item.attrs) || is_macro_rules(&item.mac) {
+        if has_cfg_test(&item.attrs) {
+            return;
+        }
+        if is_macro_rules(&item.mac) {
+            if !self.scan.is_exempt_span(item.mac.path.span())
+                && let Some(range) = macro_inner_byte_range(&item.mac)
+            {
+                self.scan.collect_values_heuristic_in_range(
+                    range,
+                    &self.stack,
+                    self.consts,
+                    self.findings,
+                );
+            }
             return;
         }
         self.visit_macro_tokens(&item.mac, true);
@@ -1323,10 +1419,11 @@ impl<'ast> Visit<'ast> for SynValueVisitor<'_> {
                 }
             }
             syn::Pat::TupleStruct(ts) => {
-                let is_type_ctor =
-                    ts.path.segments.last().is_some_and(|seg| {
-                        seg.ident.to_string().as_bytes()[0].is_ascii_uppercase()
-                    });
+                let is_type_ctor = ts
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| is_uppercase_ident(&seg.ident));
                 let prev = self.flag_color_struct_pats;
                 if !is_type_ctor {
                     self.flag_color_struct_pats = true;
@@ -1335,6 +1432,32 @@ impl<'ast> Visit<'ast> for SynValueVisitor<'_> {
                     self.visit_pat(elem);
                 }
                 self.flag_color_struct_pats = prev;
+            }
+            syn::Pat::Ident(pat_ident) => {
+                if matches!(context(&self.stack), Context::Color { .. })
+                    && pat_ident.by_ref.is_none()
+                    && pat_ident.mutability.is_none()
+                    && pat_ident.subpat.is_none()
+                    && !self.scan.is_exempt_span(pat_ident.ident.span())
+                {
+                    self.scan.record_const_ref_finding(
+                        &pat_ident.ident.to_string(),
+                        pat_ident.ident.span().start().line,
+                        true,
+                        &self.stack,
+                        self.consts,
+                        self.findings,
+                    );
+                }
+                if let Some((_, subpat)) = &pat_ident.subpat {
+                    self.visit_pat(subpat);
+                }
+            }
+            syn::Pat::Path(pat_path) => {
+                if matches!(context(&self.stack), Context::Color { .. }) {
+                    self.check_const_path(pat_path, true);
+                    self.visit_path_const_args(&pat_path.path);
+                }
             }
             syn::Pat::Lit(lit) => {
                 if matches!(context(&self.stack), Context::Color { .. }) {
@@ -1483,6 +1606,21 @@ fn is_macro_rules(mac: &syn::Macro) -> bool {
     mac.path.is_ident(MACRO_RULES_IDENT)
 }
 
+fn is_repeat_macro(mac: &syn::Macro) -> bool {
+    matches!(mac.delimiter, syn::MacroDelimiter::Bracket(_))
+        && mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| REPEAT_MACROS.contains(&seg.ident.to_string().as_str()))
+}
+
+fn is_uppercase_ident(ident: &syn::Ident) -> bool {
+    let text = ident.to_string();
+    let bare = text.strip_prefix("r#").unwrap_or(&text);
+    bare.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+}
+
 fn is_uppercase_path_expr(expr: &syn::Expr) -> bool {
     let syn::Expr::Path(expr_path) = expr else {
         return false;
@@ -1491,7 +1629,7 @@ fn is_uppercase_path_expr(expr: &syn::Expr) -> bool {
         .path
         .segments
         .last()
-        .is_some_and(|seg| seg.ident.to_string().as_bytes()[0].is_ascii_uppercase())
+        .is_some_and(|seg| is_uppercase_ident(&seg.ident))
 }
 
 fn macro_inner_byte_range(mac: &syn::Macro) -> Option<Range<usize>> {
@@ -1510,22 +1648,33 @@ fn has_cfg_test(attrs: &[syn::Attribute]) -> bool {
         if !attr.path().is_ident("cfg") {
             return false;
         }
-        let mut found_test = false;
-        let _ = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("test") {
-                found_test = true;
-            } else if meta.path.is_ident("all") {
-                let _ = meta.parse_nested_meta(|inner| {
-                    if inner.path.is_ident("test") {
-                        found_test = true;
-                    }
-                    Ok(())
-                });
-            }
-            Ok(())
-        });
-        found_test
+        match attr.parse_args::<syn::Meta>() {
+            Ok(meta) => cfg_meta_requires_test(&meta).unwrap_or(false),
+            Err(_) => false,
+        }
     })
+}
+
+fn cfg_meta_requires_test(meta: &syn::Meta) -> syn::Result<bool> {
+    match meta {
+        syn::Meta::Path(path) => Ok(path.is_ident("test")),
+        syn::Meta::NameValue(_) => Ok(false),
+        syn::Meta::List(list) => {
+            let items =
+                list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)?;
+            let mut sub_results = Vec::with_capacity(items.len());
+            for item in &items {
+                sub_results.push(cfg_meta_requires_test(item)?);
+            }
+            if list.path.is_ident("all") {
+                Ok(sub_results.into_iter().any(|requires| requires))
+            } else if list.path.is_ident("any") {
+                Ok(!sub_results.is_empty() && sub_results.into_iter().all(|requires| requires))
+            } else {
+                Ok(false)
+            }
+        }
+    }
 }
 
 fn expr_attrs(expr: &syn::Expr) -> &[syn::Attribute] {
@@ -2159,12 +2308,14 @@ fn is_tuple_field(bytes: &[u8], start: usize) -> bool {
 
 fn is_small_integer(literal: &str) -> bool {
     let compact: String = literal.chars().filter(|c| *c != '_').collect();
+    let unsigned = compact.strip_prefix('-').unwrap_or(&compact);
     let digits = NUMERIC_SUFFIXES
         .iter()
         .filter(|suffix| !suffix.starts_with('f'))
-        .find_map(|suffix| compact.strip_suffix(suffix))
-        .unwrap_or(&compact);
-    digits.bytes().all(|b| b.is_ascii_digit())
+        .find_map(|suffix| unsigned.strip_suffix(suffix))
+        .unwrap_or(unsigned);
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
         && digits
             .parse::<u32>()
             .is_ok_and(|value| value <= SMALL_INTEGER_MAX)
@@ -2173,22 +2324,23 @@ fn is_small_integer(literal: &str) -> bool {
 fn is_zero_literal(literal: &str) -> bool {
     let compact: String = literal.chars().filter(|c| *c != '_').collect();
     let lower = compact.to_ascii_lowercase();
+    let unsigned = lower.strip_prefix('-').unwrap_or(&lower);
     if let Some(digits) = ["0x", "0o", "0b"]
         .iter()
-        .find_map(|prefix| lower.strip_prefix(prefix))
+        .find_map(|prefix| unsigned.strip_prefix(prefix))
     {
         let digits = NUMERIC_SUFFIXES
             .iter()
             .find_map(|suffix| digits.strip_suffix(suffix))
             .unwrap_or(digits);
-        return digits.bytes().all(|b| b == b'0');
+        return !digits.is_empty() && digits.bytes().all(|b| b == b'0');
     }
     let unsuffixed = NUMERIC_SUFFIXES
         .iter()
-        .find_map(|suffix| lower.strip_suffix(suffix))
-        .unwrap_or(&lower);
+        .find_map(|suffix| unsigned.strip_suffix(suffix))
+        .unwrap_or(unsigned);
     let mantissa = unsuffixed.split('e').next().unwrap_or(unsuffixed);
-    mantissa.bytes().all(|b| b == b'0' || b == b'.')
+    !mantissa.is_empty() && mantissa.bytes().all(|b| b == b'0' || b == b'.')
 }
 
 fn prev_non_whitespace(bytes: &[u8], before: usize) -> Option<usize> {
