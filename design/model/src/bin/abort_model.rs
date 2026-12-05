@@ -2402,13 +2402,15 @@ fn main12(show: bool) -> bool {
     ok
 }
 
-type State15 = [i32; 20];
-const F15: [&str; 20] = [
-    "run", "intent", "want", "pc", "lock", "adopt", "joA", "xA1", "xA2", "oA1", "oA2", "gA1",
-    "gA2", "joB", "xB1", "xB2", "oB1", "oB2", "gB1", "gB2",
+type State15 = [i32; 22];
+const F15: [&str; 22] = [
+    "run", "intent", "want", "pc", "lock", "adopt", "r1", "r2", "joA", "xA1", "xA2", "oA1", "oA2",
+    "gA1", "gA2", "joB", "xB1", "xB2", "oB1", "oB2", "gB1", "gB2",
 ];
-const INIT15: State15 = [L, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-const OWN15: [usize; 2] = [6, 13];
+const INIT15: State15 = [
+    L, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const OWN15: [usize; 2] = [8, 15];
 const WHO15: [&str; 2] = ["A", "B"];
 
 #[derive(Clone, Copy)]
@@ -2423,6 +2425,10 @@ struct Cfg15 {
     job_claim: bool,
     claim_leaf_check: bool,
     claim_recheck: bool,
+    dead_leaf_check: bool,
+    stop_on_fail: bool,
+    inleaf_b: bool,
+    inleaf_claim: bool,
 }
 
 impl Default for Cfg15 {
@@ -2438,6 +2444,10 @@ impl Default for Cfg15 {
             job_claim: true,
             claim_leaf_check: true,
             claim_recheck: true,
+            dead_leaf_check: true,
+            stop_on_fail: true,
+            inleaf_b: false,
+            inleaf_claim: true,
         }
     }
 }
@@ -2458,36 +2468,50 @@ fn olock15(j: usize, k: usize) -> i32 {
     (3 + 4 * j + k) as i32
 }
 
-fn members15(s: &State15) -> i32 {
-    OWN15
-        .iter()
-        .map(|&b| {
-            s[b] + i32::from(live15(s[b + 1]))
-                + i32::from(live15(s[b + 2]))
-                + i32::from(s[b + 3] != 0)
-                + i32::from(s[b + 4] != 0)
-        })
-        .sum()
+fn inleaf15(c: &Cfg15, j: usize) -> bool {
+    c.inleaf_b && j == 1
 }
 
-fn joined_other15(s: &State15, me: usize, k: usize) -> bool {
-    OWN15
-        .iter()
-        .flat_map(|&b| [b + 1 + k, b + 3 + k])
-        .any(|i| i != me && joined15(s[i]))
+fn claims15(c: &Cfg15, j: usize) -> bool {
+    c.job_claim && (!inleaf15(c, j) || c.inleaf_claim)
+}
+
+fn members15(s: &State15) -> i32 {
+    s[6] + s[7]
+        + OWN15
+            .iter()
+            .map(|&b| {
+                s[b] + i32::from(live15(s[b + 1]))
+                    + i32::from(live15(s[b + 2]))
+                    + i32::from(s[b + 3] != 0)
+                    + i32::from(s[b + 4] != 0)
+            })
+            .sum::<i32>()
+}
+
+fn others15(s: &State15, c: &Cfg15, me: usize, k: usize, with_inleaf: bool) -> bool {
+    (0..2).any(|j| {
+        let b = OWN15[j];
+        let x_seen = with_inleaf || !inleaf15(c, j);
+        (b + 1 + k != me && x_seen && joined15(s[b + 1 + k]))
+            || (b + 3 + k != me && joined15(s[b + 3 + k]))
+    })
 }
 
 fn admitted15(s: &State15) -> i32 {
-    OWN15
-        .iter()
-        .flat_map(|&b| [b + 1, b + 2, b + 3, b + 4])
-        .map(|i| i32::from(s[i] == 3))
-        .sum()
+    s[6] + s[7]
+        + OWN15
+            .iter()
+            .flat_map(|&b| [b + 1, b + 2, b + 3, b + 4])
+            .map(|i| i32::from(s[i] == 3))
+            .sum::<i32>()
 }
 
 fn kill_all15(s: &State15) -> State15 {
     let mut t = *s;
     t[4] = 0;
+    t[6] = 0;
+    t[7] = 0;
     for &b in &OWN15 {
         for i in b..b + 7 {
             t[i] = 0;
@@ -2496,18 +2520,15 @@ fn kill_all15(s: &State15) -> State15 {
     t
 }
 
-fn owner_gone15(s: &State15, j: usize) -> State15 {
+fn owner_gone15(s: &State15, c: &Cfg15, j: usize) -> State15 {
     let b = OWN15[j];
     let mut t = *s;
     t[b] = 0;
     for k in 0..2 {
         let x = s[b + 1 + k];
-        if live15(x) {
-            let (o, g) = (s[b + 3 + k], s[b + 5 + k]);
-            if o == 0 || g == 0 || x >= o {
-                t[b + 3 + k] = o.max(x);
-                t[b + 5 + k] = if o > x { g } else { 0 };
-            }
+        if live15(x) && !inleaf15(c, j) {
+            t[b + 3 + k] = x;
+            t[b + 5 + k] = 0;
             if s[4] == xlock15(j, k) {
                 t[4] = olock15(j, k);
             }
@@ -2568,13 +2589,31 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
         t[3] = 0;
         env(format!("crash:중단 명령(pc={pc})"), t);
     }
+    for k in 0..2 {
+        if s[6 + k] == 1 {
+            let mut t = *s;
+            t[6 + k] = 0;
+            prog(
+                format!(
+                    "감독자가 죽은 review 잎(프로바이더 {}):남은 리뷰어가 스스로 끝남",
+                    k + 1
+                ),
+                t,
+            );
+        }
+    }
     for j in 0..2 {
         let b = OWN15[j];
         let w = WHO15[j];
+        let inl = inleaf15(c, j);
         if s[b] == 1 {
             env(
-                format!("crash:job 주인 {w}(af continue). 슬롯 실행기는 아직 살아 있다"),
-                owner_gone15(s, j),
+                if inl {
+                    format!("crash:워커 잎 안의 job 주인 {w}(리뷰어는 PDEATHSIG 로 함께 죽음)")
+                } else {
+                    format!("crash:job 주인 {w}(af continue). 슬롯 실행기는 아직 살아 있다")
+                },
+                owner_gone15(s, c, j),
             );
         }
         for k in 0..2 {
@@ -2593,12 +2632,26 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
                     t,
                 );
             }
+            if x == 3 && !inl {
+                let mut t = *s;
+                t[xi] = 5;
+                t[6 + k] = 1;
+                env(
+                    format!(
+                        "crash:{w} 의 슬롯 {slot} 실행기, 리뷰어는 잎에 살아남음(감독자가 죽은 잎)"
+                    ),
+                    t,
+                );
+            }
+            if inl {
+                continue;
+            }
             if x == 1 && lock != 0 {
                 let mut t = *s;
                 t[xi] = 5;
                 env(format!("gate:{w} 의 슬롯 {slot} run lock busy → 건너뜀"), t);
             }
-            if x == 1 && lock == 0 && joined_other15(s, xi, k) {
+            if x == 1 && lock == 0 && others15(s, c, xi, k, false) {
                 let mut t = *s;
                 t[xi] = 5;
                 env(
@@ -2617,7 +2670,19 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
                 }
                 env(format!("crash:{w} 의 슬롯 {slot} 고아 실행기"), t);
             }
-            if ox == 1 && lock == 0 && joined_other15(s, oi, k) {
+            if ox == 3 {
+                let mut t = *s;
+                t[oi] = 0;
+                t[gi] = 0;
+                t[6 + k] = 1;
+                env(
+                    format!(
+                        "crash:{w} 의 슬롯 {slot} 고아 실행기, 리뷰어는 잎에 살아남음(감독자가 죽은 잎)"
+                    ),
+                    t,
+                );
+            }
+            if ox == 1 && lock == 0 && others15(s, c, oi, k, false) {
                 let mut t = *s;
                 t[oi] = 0;
                 t[gi] = 0;
@@ -2676,50 +2741,77 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
         );
     }
 
-    let no_owner = OWN15.iter().all(|&b| s[b] == 0);
+    let no_claimant = (0..2).all(|j| !claims15(c, j) || s[OWN15[j]] == 0);
     let leaves_gone = !OWN15
         .iter()
         .any(|&b| joined15(s[b + 3]) || joined15(s[b + 4]));
-    let claim_free = !c.job_claim || (no_owner && (!c.claim_leaf_check || leaves_gone));
+    let dead_gone = s[6] == 0 && s[7] == 0;
     for j in 0..2 {
         let b = OWN15[j];
         let w = WHO15[j];
-        if s[b] == 0 && adopt == 0 && can_go && lock == 0 && claim_free {
-            let mut t = *s;
-            t[b] = 1;
-            if c.job_claim {
-                for &b2 in &OWN15 {
-                    for k in 0..2 {
-                        if t[b2 + 3 + k] != 0 {
-                            t[b2 + 5 + k] = 1;
-                        }
+        let inl = inleaf15(c, j);
+        let own_free = s[b] == 0 && s[b + 3] == 0 && s[b + 4] == 0;
+        if !(own_free && adopt == 0 && can_go && lock == 0) {
+            continue;
+        }
+        let claim = claims15(c, j);
+        let free = !claim
+            || (no_claimant
+                && (!c.claim_leaf_check || leaves_gone)
+                && (!c.dead_leaf_check || !inl || dead_gone));
+        if !free {
+            continue;
+        }
+        let mut t = *s;
+        t[b] = 1;
+        if claim {
+            if c.dead_leaf_check && !inl {
+                t[6] = 0;
+                t[7] = 0;
+            }
+            for &b2 in &OWN15 {
+                for k in 0..2 {
+                    if t[b2 + 3 + k] != 0 {
+                        t[b2 + 5 + k] = 1;
                     }
                 }
             }
-            prog(
-                format!(
-                    "outside:af continue {w} 가 lock 아래 검사 후 control 잎에 가입, 리뷰 job 준비"
-                ),
-                t,
-            );
         }
+        let what = match (claim, c.dead_leaf_check && !inl && !dead_gone) {
+            (false, _) => "소유 없이",
+            (true, true) => "감독자가 죽은 review 잎을 끝내고 지운 뒤 review-job 소유를 적고",
+            (true, false) => "review-job 소유를 적고",
+        };
+        prog(
+            if inl {
+                format!("inleaf:워커 잎 안의 af continue {w} 가 lock 아래 검사 후 {what} 시작")
+            } else {
+                format!(
+                    "outside:af continue {w} 가 lock 아래 검사, control 잎에 가입 후 {what} 시작"
+                )
+            },
+            t,
+        );
     }
     for j in 0..2 {
         let b = OWN15[j];
         let w = WHO15[j];
+        let inl = inleaf15(c, j);
         if s[b] != 1 {
             continue;
         }
         let xs = [s[b + 1], s[b + 2]];
         let live_now = i32::from(live15(xs[0])) + i32::from(live15(xs[1]));
+        let cap = if inl { 1 } else { c.max_parallel };
+        let failed = xs.contains(&5);
         for k in 0..2 {
             let slot = k as i32 + 1;
             let ordered = k == 0 || xs[0] != 0;
-            if xs[k] == 0 && ordered && live_now < c.max_parallel {
+            if xs[k] == 0 && ordered && live_now < cap && !(c.stop_on_fail && failed) {
                 if c.launch_check && !can_go {
                     prog(
                         format!("job 주인 {w}:슬롯 {slot} 을 띄우기 전에 표지를 봄 → 2 로 끝남"),
-                        owner_gone15(s, j),
+                        owner_gone15(s, c, j),
                     );
                 } else {
                     let mut t = *s;
@@ -2737,13 +2829,12 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
             }
         }
         let busy = xs.iter().any(|&x| live15(x) || x == 4);
-        let failed = xs.contains(&5);
         let all = xs.iter().all(|&x| x == 6);
         let some = xs.contains(&6);
         if !busy && failed {
             prog(
                 format!("job 주인 {w}:거부·죽은 슬롯이 있음 → 아무 사실도 채택하지 않고 끝남"),
-                owner_gone15(s, j),
+                owner_gone15(s, c, j),
             );
         }
         let ready = if c.wait_all { !busy && all } else { some };
@@ -2751,7 +2842,7 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
             if c.adopt_recheck && !can_go {
                 prog(
                     format!("job 주인 {w}:덧붙이기 직전에 표지·정지를 봄 → 쓰지 않고 끝남"),
-                    owner_gone15(s, j),
+                    owner_gone15(s, c, j),
                 );
             } else if !can_go {
                 viol(
@@ -2781,33 +2872,83 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
     for j in 0..2 {
         let b = OWN15[j];
         let w = WHO15[j];
+        let inl = inleaf15(c, j);
         for k in 0..2 {
             let slot = k as i32 + 1;
             let (xi, oi, gi) = (b + 1 + k, b + 3 + k, b + 5 + k);
             let (x, ox, g) = (s[xi], s[oi], s[gi]);
             let (xl, ol) = (xlock15(j, k), olock15(j, k));
-            let x_other = joined_other15(s, xi, k);
-            if x == 1 && lock == 0 && can_go && x_other && !c.slot_single_check {
-                viol(
-                    format!("gate:{w} 의 슬롯 {slot} 가입"),
-                    "I13 한 프로바이더에 리뷰어 둘(다른 job 의 실행기의 잎이 살아 있음)",
+            let dead = s[6 + k] == 1;
+            if inl {
+                if x == 1 && lock == 0 {
+                    if !can_go {
+                        let mut t = *s;
+                        t[xi] = 5;
+                        prog(
+                            format!("워커 잎 안의 {w}:슬롯 {slot} 띄우기 전 확인에서 거부"),
+                            t,
+                        );
+                    } else if dead || others15(s, c, xi, k, true) {
+                        viol(
+                            format!("워커 잎 안의 {w}:슬롯 {slot} 리뷰어를 띄움"),
+                            "I13 한 프로바이더에 리뷰어 둘(다른 job 의 리뷰어가 살아 있음)",
+                        );
+                    } else if admitted15(s) >= c.max_parallel {
+                        viol(
+                            format!("워커 잎 안의 {w}:슬롯 {slot} 리뷰어를 띄움"),
+                            "I14 run 에서 동시에 살아 있는 승인된 리뷰어 수가 review.max_parallel 을 넘음",
+                        );
+                    } else {
+                        let mut t = *s;
+                        t[xi] = 3;
+                        prog(
+                            format!(
+                                "워커 잎 안의 {w}:lock 아래 확인 후 슬롯 {slot} 리뷰어를 자식으로 띄움"
+                            ),
+                            t,
+                        );
+                    }
+                }
+                if x == 3 {
+                    let mut t = *s;
+                    t[xi] = 4;
+                    prog(format!("워커 잎 안의 {w}:슬롯 {slot} 리뷰어 끝남"), t);
+                }
+                continue;
+            }
+            if x == 1 && lock == 0 && can_go && dead && c.slot_single_check {
+                let mut t = *s;
+                t[6 + k] = 0;
+                prog(
+                    format!(
+                        "gate:{w} 의 슬롯 {slot} 4단계, 같은 프로바이더의 감독자가 죽은 잎을 끝내고 지움"
+                    ),
+                    t,
                 );
             }
-            if x == 1 && lock == 0 && (!can_go || !x_other) {
-                let mut t = *s;
-                if can_go {
+            let seen = others15(s, c, xi, k, false);
+            let step4_ok = !c.slot_single_check || (!seen && !dead);
+            if x == 1 && lock == 0 && (!can_go || step4_ok) {
+                if !can_go {
+                    let mut t = *s;
+                    t[xi] = 5;
+                    prog(
+                        format!("gate:{w} 의 슬롯 {slot} 거부(run_not_live) → 건너뜀"),
+                        t,
+                    );
+                } else if dead || others15(s, c, xi, k, true) {
+                    viol(
+                        format!("gate:{w} 의 슬롯 {slot} 가입"),
+                        "I13 한 프로바이더에 리뷰어 둘(다른 job 의 리뷰어가 살아 있음)",
+                    );
+                } else {
+                    let mut t = *s;
                     t[xi] = 2;
                     t[4] = xl;
                     prog(
                         format!(
                             "gate:{w} 의 슬롯 {slot} 검사 통과, 리뷰어가 review-<seq>-{slot} 잎에 가입"
                         ),
-                        t,
-                    );
-                } else {
-                    t[xi] = 5;
-                    prog(
-                        format!("gate:{w} 의 슬롯 {slot} 거부(run_not_live) → 건너뜀"),
                         t,
                     );
                 }
@@ -2831,7 +2972,7 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
                 } else if admitted15(s) >= c.max_parallel {
                     viol(
                         format!("gate:{w} 의 슬롯 {slot} 승인"),
-                        "I14 run 에서 승인된 리뷰어 수가 review.max_parallel 을 넘음",
+                        "I14 run 에서 동시에 살아 있는 승인된 리뷰어 수가 review.max_parallel 을 넘음",
                     );
                 } else {
                     let mut t = *s;
@@ -2853,27 +2994,50 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
                     t,
                 );
             }
-            let o_other = joined_other15(s, oi, k);
-            if ox == 1 && lock == 0 && can_go && o_other && !c.slot_single_check {
-                viol(
-                    format!("{w} 의 슬롯 {slot} 고아 실행기:가입"),
-                    "I13 한 프로바이더에 리뷰어 둘(다른 job 의 실행기의 잎이 살아 있음)",
+            let displaced = c.claim_recheck && g == 1;
+            if ox == 1 && lock == 0 && can_go && displaced {
+                let mut t = *s;
+                t[oi] = 0;
+                t[gi] = 0;
+                prog(
+                    format!(
+                        "{w} 의 슬롯 {slot} 고아 실행기:게이트 2단계에서 review-job 이 새 주인의 것 → 거부"
+                    ),
+                    t,
                 );
             }
-            if ox == 1 && lock == 0 && (!can_go || !o_other) {
+            if ox == 1 && lock == 0 && can_go && !displaced && dead && c.slot_single_check {
                 let mut t = *s;
-                if can_go {
-                    t[oi] = 2;
-                    t[4] = ol;
-                    prog(
-                        format!("{w} 의 슬롯 {slot} 고아 실행기:게이트 검사 통과, 리뷰어 가입"),
-                        t,
-                    );
-                } else {
+                t[6 + k] = 0;
+                prog(
+                    format!(
+                        "{w} 의 슬롯 {slot} 고아 실행기:4단계, 같은 프로바이더의 감독자가 죽은 잎을 끝내고 지움"
+                    ),
+                    t,
+                );
+            }
+            let o_seen = others15(s, c, oi, k, false);
+            let o_step4_ok = !c.slot_single_check || (!o_seen && !dead);
+            if ox == 1 && lock == 0 && (!can_go || (!displaced && o_step4_ok)) {
+                if !can_go {
+                    let mut t = *s;
                     t[oi] = 0;
                     t[gi] = 0;
                     prog(
                         format!("{w} 의 슬롯 {slot} 고아 실행기:게이트 거부 → 끝남"),
+                        t,
+                    );
+                } else if dead || others15(s, c, oi, k, true) {
+                    viol(
+                        format!("{w} 의 슬롯 {slot} 고아 실행기:가입"),
+                        "I13 한 프로바이더에 리뷰어 둘(다른 job 의 리뷰어가 살아 있음)",
+                    );
+                } else {
+                    let mut t = *s;
+                    t[oi] = 2;
+                    t[4] = ol;
+                    prog(
+                        format!("{w} 의 슬롯 {slot} 고아 실행기:게이트 검사 통과, 리뷰어 가입"),
                         t,
                     );
                 }
@@ -2893,21 +3057,10 @@ fn trans15(s: &State15, c: &Cfg15) -> Vec<Step<State15>> {
                         format!("{w} 의 슬롯 {slot} 고아 실행기:승인"),
                         "I11 표지·정지 뒤에 리뷰어가 가입 중에서 살아 있음으로 감",
                     );
-                } else if c.claim_recheck && g == 1 {
-                    let mut t = *s;
-                    t[oi] = 0;
-                    t[gi] = 0;
-                    t[4] = 0;
-                    prog(
-                        format!(
-                            "{w} 의 슬롯 {slot} 고아 실행기:재확인에서 review-job 이 새 주인의 것 → 거부"
-                        ),
-                        t,
-                    );
                 } else if admitted15(s) >= c.max_parallel {
                     viol(
                         format!("{w} 의 슬롯 {slot} 고아 실행기:승인"),
-                        "I14 run 에서 승인된 리뷰어 수가 review.max_parallel 을 넘음",
+                        "I14 run 에서 동시에 살아 있는 승인된 리뷰어 수가 review.max_parallel 을 넘음",
                     );
                 } else {
                     let mut t = *s;
@@ -3035,8 +3188,12 @@ fn check15(name: &str, c: &Cfg15, must: &[&str], show: bool) -> bool {
 fn main15(show: bool) -> bool {
     let mut ok = true;
     println!(
-        "== 모델 15: 병렬 리뷰 슬롯(job 주인 둘, 주인마다 슬롯 실행기 둘·고아 실행기, 리뷰어)과 중단·일시정지·재개 =="
+        "== 모델 15: 병렬 리뷰 슬롯(job 주인 둘, 주인마다 슬롯 실행기 둘·고아 실행기, 감독자가 죽은 잎, 워커 잎 안의 주인)과 중단·일시정지·재개 =="
     );
+    let inleaf = Cfg15 {
+        inleaf_b: true,
+        ..Cfg15::default()
+    };
     ok &= check15(
         "설계(모든 장치 켬, max_parallel 2)",
         &Cfg15::default(),
@@ -3048,6 +3205,16 @@ fn main15(show: bool) -> bool {
         &Cfg15 {
             max_parallel: 1,
             ..Cfg15::default()
+        },
+        &[],
+        true,
+    );
+    ok &= check15("설계(B 는 워커 잎 안, max_parallel 2)", &inleaf, &[], true);
+    ok &= check15(
+        "설계(B 는 워커 잎 안, max_parallel 1)",
+        &Cfg15 {
+            max_parallel: 1,
+            ..inleaf
         },
         &[],
         true,
@@ -3071,8 +3238,21 @@ fn main15(show: bool) -> bool {
         &[],
         true,
     );
+    ok &= check15(
+        "게이트 4단계의 같은 프로바이더 리뷰 잎 검사 끔(run 소유와 2단계 소유 확인이 덮는다)",
+        &Cfg15 {
+            slot_single_check: false,
+            ..Cfg15::default()
+        },
+        &[],
+        true,
+    );
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
-    let muts: [(Cfg15, &str, &[&str]); 7] = [
+    let mp1 = Cfg15 {
+        max_parallel: 1,
+        ..Cfg15::default()
+    };
+    let muts: [(Cfg15, &str, &[&str]); 9] = [
         (
             Cfg15 {
                 gate_recheck: [true, false],
@@ -3099,37 +3279,51 @@ fn main15(show: bool) -> bool {
         ),
         (
             Cfg15 {
-                slot_single_check: false,
-                ..Cfg15::default()
-            },
-            "게이트 4단계의 같은 프로바이더 리뷰 잎 검사 끔",
-            &["I13"],
-        ),
-        (
-            Cfg15 {
-                max_parallel: 1,
                 job_claim: false,
-                ..Cfg15::default()
+                ..mp1
             },
             "run 의 review-job 소유 끔(job 주인마다 셈, max_parallel 1)",
             &["I14"],
         ),
         (
             Cfg15 {
-                max_parallel: 1,
                 claim_leaf_check: false,
-                ..Cfg15::default()
+                ..mp1
             },
-            "소유를 잡을 때 이전 job 의 리뷰 잎을 보지 않음(max_parallel 1)",
+            "소유를 잡을 때 감독자가 산 이전 리뷰 잎을 보지 않음(max_parallel 1)",
+            &["I14"],
+        ),
+        (
+            Cfg15 {
+                dead_leaf_check: false,
+                ..mp1
+            },
+            "소유를 잡을 때 감독자가 죽은 리뷰 잎을 비우지 않음(max_parallel 1)",
+            &["I14"],
+        ),
+        (
+            Cfg15 {
+                claim_recheck: false,
+                ..mp1
+            },
+            "슬롯 게이트 2단계에서 review-job 소유를 보지 않음(max_parallel 1)",
+            &["I14"],
+        ),
+        (
+            Cfg15 {
+                stop_on_fail: false,
+                ..mp1
+            },
+            "실패한 슬롯이 있어도 남은 슬롯을 띄움(max_parallel 1)",
             &["I14"],
         ),
         (
             Cfg15 {
                 max_parallel: 1,
-                claim_recheck: false,
-                ..Cfg15::default()
+                inleaf_claim: false,
+                ..inleaf
             },
-            "슬롯 6단계에서 review-job 소유를 다시 보지 않음(max_parallel 1)",
+            "워커 잎 안의 af continue 가 소유를 적지 않음(max_parallel 1)",
             &["I14"],
         ),
     ];
