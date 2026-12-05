@@ -50,7 +50,7 @@ echo "[stage 1/10] af-adr-lint Rust self-test suite"
 cargo test --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-adr-lint
 
 echo "[stage 2/10] ADR diff + manifest lint (base=$BASE_REF)"
-LINT_ARGS=(--base "$BASE_REF" --check-manifests)
+LINT_ARGS=(--base "$BASE_REF" --check-manifests --check-design-tokens)
 if [ "$ALLOW_LEGACY_TS" -eq 1 ]; then
   LINT_ARGS+=(--allow-legacy-ts)
 fi
