@@ -20,9 +20,12 @@ use crate::chat_attachments::{
     rehydrate_saved_attachments_from_body, validate_chat_attachments,
 };
 use crate::event_hub::sync_db_events_and_notify;
+use crate::features::af_cli::attach_inbox::{
+    AF_INBOX_READ_ONLY_CODE, af_inbox_read_only_message, is_af_inbox_id, split_af_inbox_ids,
+};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
-use crate::routes_wave0::json_response_opts;
+use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn, spawn_session_turn};
 
 fn extract_prompt_text(body: &Value) -> Option<String> {
@@ -871,16 +874,31 @@ pub async fn handle(
             } else {
                 "open"
             };
+            let (ids, skipped_af_ids) = split_af_inbox_ids(ids);
             let res = run_db(ctx.db, move |db| db.mutate_inbox_items(&ids, target, None)).await;
             return Some(match res {
                 Ok(updated) => json_response_opts(
                     StatusCode::OK,
-                    &json!({ "ok": true, "updated": updated }),
+                    &json!({ "ok": true, "updated": updated, "skippedAfIds": skipped_af_ids }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
                 Err(err) => db_error_response(err, &b1),
             });
+        }
+        if let Some(iid) = rest
+            .strip_suffix("/resolve")
+            .or_else(|| rest.strip_suffix("/retry"))
+            && *method == Method::POST
+            && is_af_inbox_id(iid)
+        {
+            return Some(json_error_opts(
+                StatusCode::CONFLICT,
+                AF_INBOX_READ_ONLY_CODE,
+                &af_inbox_read_only_message(iid),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
         }
         if let Some(iid) = rest.strip_suffix("/resolve")
             && *method == Method::POST

@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use af_desk_db::settings::{read_af_attach_settings, read_settings_json};
 use af_desk_db::write::new_uuid;
 use af_redact::redact_sensitive_text_untruncated;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Notify, oneshot, watch};
@@ -85,6 +86,7 @@ pub struct AfAttachConfig {
     pub backoff_ms: u64,
     pub max_stall_turns: u32,
     pub class_b_off_override: Option<bool>,
+    pub host_settings: bool,
     pub clock: AttachClock,
 }
 
@@ -101,7 +103,45 @@ impl Default for AfAttachConfig {
             backoff_ms: DEFAULT_BACKOFF_MS,
             max_stall_turns: DEFAULT_MAX_STALL_TURNS,
             class_b_off_override: None,
+            host_settings: true,
             clock: AttachClock::system(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AttachLimits {
+    fast_exit_threshold_ms: u64,
+    max_fast_exits: u32,
+    backoff_ms: u64,
+    max_stall_turns: u32,
+}
+
+impl AttachLimits {
+    fn from_config(config: &AfAttachConfig) -> Self {
+        Self {
+            fast_exit_threshold_ms: config.fast_exit_threshold_ms,
+            max_fast_exits: config.max_fast_exits,
+            backoff_ms: config.backoff_ms,
+            max_stall_turns: config.max_stall_turns,
+        }
+    }
+
+    fn from_host_settings(home_dir: &Path) -> Self {
+        let settings = read_af_attach_settings(&read_settings_json(home_dir));
+        Self {
+            fast_exit_threshold_ms: settings.fast_exit_threshold_ms,
+            max_fast_exits: u32::try_from(settings.max_fast_exits).unwrap_or(u32::MAX),
+            backoff_ms: settings.backoff_ms,
+            max_stall_turns: u32::try_from(settings.max_stalled_turns).unwrap_or(u32::MAX),
+        }
+    }
+
+    fn for_config(config: &AfAttachConfig, home_dir: &Path) -> Self {
+        if config.host_settings {
+            Self::from_host_settings(home_dir)
+        } else {
+            Self::from_config(config)
         }
     }
 }
@@ -180,12 +220,17 @@ struct RunAttachRecord {
     pending_exit_fingerprint: Option<ProgressFingerprint>,
     stalled: bool,
     stalled_fingerprint: Option<ProgressFingerprint>,
+    first_fast_exit_at_ms: Option<u64>,
+    last_exit_at_ms: Option<u64>,
+    stalled_at_ms: Option<u64>,
 }
 
 impl RunAttachRecord {
     fn clear_fast_exit_state(&mut self) {
         self.consecutive_fast_exits = 0;
         self.backoff_until_ms = None;
+        self.first_fast_exit_at_ms = None;
+        self.last_exit_at_ms = None;
         self.last_exit_code = None;
         self.last_stderr_tail = None;
     }
@@ -194,6 +239,7 @@ impl RunAttachRecord {
         self.consecutive_stalled_turns = 0;
         self.stalled = false;
         self.stalled_fingerprint = None;
+        self.stalled_at_ms = None;
         self.pending_exit_fingerprint = None;
     }
 }
@@ -207,6 +253,7 @@ struct AttachInner {
     self_refusals: BTreeMap<String, String>,
     run_self_refusals: BTreeMap<String, String>,
     run_states: BTreeMap<String, RunAttachRecord>,
+    board_cards: BTreeMap<String, BoardCardRef>,
     pending_wake_cwd: Option<PathBuf>,
     pending_wake_host_id: Option<String>,
     loop_handle: Option<JoinHandle<()>>,
@@ -421,6 +468,42 @@ fn class_b_is_off() -> bool {
     parse_class_b_off_env(std::env::var("AFDESK_B_OFF").ok().as_deref())
 }
 
+#[derive(Debug, Clone)]
+struct BoardCardRef {
+    project: String,
+    card: String,
+    card_state: String,
+    host: Option<String>,
+    request_id: Option<String>,
+}
+
+fn collect_board_cards(board: &BoardSnapshot) -> BTreeMap<String, BoardCardRef> {
+    let mut cards = BTreeMap::new();
+    for project in &board.projects {
+        for card in &project.cards {
+            let Some(run_id) = card.run.as_deref() else {
+                continue;
+            };
+            cards.insert(
+                run_id.to_string(),
+                BoardCardRef {
+                    project: project.id.clone(),
+                    card: card.key.clone(),
+                    card_state: card.card_state.clone(),
+                    host: card
+                        .host
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    request_id: card.request_id.clone(),
+                },
+            );
+        }
+    }
+    cards
+}
+
 struct BoardRunMeta {
     composite_key: String,
     host: Option<String>,
@@ -560,6 +643,180 @@ async fn wait_for_stop(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachRetryCleared {
+    Backoff,
+    Stalled,
+}
+
+impl AttachRetryCleared {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Backoff => "backoff",
+            Self::Stalled => "stalled",
+        }
+    }
+}
+
+pub const ATTACH_FAILED_KIND: &str = "attach_failed";
+pub const ATTACH_STALLED_KIND: &str = "attach_stalled";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachBlockedCard {
+    pub project: String,
+    pub card: String,
+    pub run: String,
+    pub code: String,
+    pub until_ms: Option<u64>,
+    pub count: Option<u32>,
+    pub request_id: Option<String>,
+    pub since_ms: Option<u64>,
+    pub updated_ms: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub stderr_tail: Option<String>,
+    pub stalled_fingerprint: Option<ProgressFingerprint>,
+}
+
+impl AttachBlockedCard {
+    pub fn inbox_kind(&self) -> Option<&'static str> {
+        if self.code == AttachSkipReason::BackedOff.as_str() {
+            Some(ATTACH_FAILED_KIND)
+        } else if self.code == AttachSkipReason::Stalled.as_str() {
+            Some(ATTACH_STALLED_KIND)
+        } else {
+            None
+        }
+    }
+
+    pub fn inbox_id(&self) -> Option<String> {
+        self.inbox_kind()
+            .map(|kind| format!("af:{}:{}:{kind}", self.project, self.card))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachReport {
+    pub status: AttachStatus,
+    pub blocked: Vec<AttachBlockedCard>,
+}
+
+fn unavailable_attach_status() -> AttachStatus {
+    AttachStatus {
+        running: false,
+        host_id: None,
+        reason: Some("attach_state_unavailable".to_string()),
+        active_runs: Vec::new(),
+        no_scope_runs: BTreeMap::new(),
+        self_refusals: BTreeMap::new(),
+        runs: BTreeMap::new(),
+    }
+}
+
+fn blocked_cards(guard: &AttachInner, status: &AttachStatus) -> Vec<AttachBlockedCard> {
+    let Some(host_id) = guard.host_id.as_deref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (run_id, run_status) in &status.runs {
+        let code = match run_status.state {
+            RunAttachState::Failed => run_status.reason.clone(),
+            RunAttachState::Stalled => Some(AttachSkipReason::Stalled.as_str().to_string()),
+            RunAttachState::BackingOff => Some(AttachSkipReason::BackedOff.as_str().to_string()),
+            RunAttachState::Idle | RunAttachState::Attached => None,
+        };
+        let Some(code) = code else {
+            continue;
+        };
+        let Some(card) = guard.board_cards.get(run_id) else {
+            continue;
+        };
+        if card.card_state != "IDLE" || card.host.as_deref() != Some(host_id) {
+            continue;
+        }
+        let rec = guard.run_states.get(run_id);
+        let (count, until_ms, since_ms, updated_ms, stalled_fingerprint) = match run_status.state
+        {
+            RunAttachState::BackingOff => (
+                Some(run_status.consecutive_fast_exits),
+                run_status.backoff_until_ms,
+                rec.and_then(|r| r.first_fast_exit_at_ms),
+                rec.and_then(|r| r.last_exit_at_ms),
+                None,
+            ),
+            RunAttachState::Stalled => (
+                Some(run_status.consecutive_stalled_turns),
+                None,
+                rec.and_then(|r| r.stalled_at_ms),
+                rec.and_then(|r| r.stalled_at_ms),
+                rec.and_then(|r| r.stalled_fingerprint.clone()),
+            ),
+            _ => (None, None, None, None, None),
+        };
+        out.push(AttachBlockedCard {
+            project: card.project.clone(),
+            card: card.card.clone(),
+            run: run_id.clone(),
+            code,
+            until_ms,
+            count,
+            request_id: card.request_id.clone(),
+            since_ms,
+            updated_ms,
+            exit_code: run_status.last_exit_code,
+            stderr_tail: run_status.last_stderr_tail.clone(),
+            stalled_fingerprint,
+        });
+    }
+    out.sort_by(|a, b| {
+        (a.project.as_str(), a.card.as_str(), a.run.as_str()).cmp(&(
+            b.project.as_str(),
+            b.card.as_str(),
+            b.run.as_str(),
+        ))
+    });
+    out
+}
+
+pub fn epoch_ms_to_rfc3339(ms: u64) -> Option<String> {
+    let ms = i64::try_from(ms).ok()?;
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms).map(|dt| dt.to_rfc3339())
+}
+
+pub fn attach_contract_json(supervisor: Option<&AfAttachSupervisor>) -> Value {
+    let Some(supervisor) = supervisor else {
+        return json!({
+            "running": false,
+            "host_id": null,
+            "reason": "not_started",
+            "active_runs": [],
+            "blocked": [],
+        });
+    };
+    let report = supervisor.attach_report();
+    let blocked: Vec<Value> = report
+        .blocked
+        .iter()
+        .map(|card| {
+            json!({
+                "project": card.project,
+                "card": card.card,
+                "run": card.run,
+                "code": card.code,
+                "until": card.until_ms.and_then(epoch_ms_to_rfc3339),
+                "count": card.count,
+                "inbox_id": card.inbox_id(),
+            })
+        })
+        .collect();
+    json!({
+        "running": report.status.running,
+        "host_id": report.status.host_id,
+        "reason": report.status.reason,
+        "active_runs": report.status.active_runs,
+        "blocked": blocked,
+    })
+}
+
 pub struct AfAttachSupervisor {
     home_dir: PathBuf,
     host_mode: HostModeHandle,
@@ -567,6 +824,8 @@ pub struct AfAttachSupervisor {
     shutdown_rx: watch::Receiver<bool>,
     local_stop_tx: watch::Sender<bool>,
     config: AfAttachConfig,
+    limits: Mutex<AttachLimits>,
+    changes: watch::Sender<u64>,
     wake: Arc<Notify>,
     tick_lock: tokio::sync::Mutex<()>,
     shutting_down: AtomicBool,
@@ -588,6 +847,8 @@ impl AfAttachSupervisor {
             cleanup_stale_status_files(&home_dir);
         }
         let (local_stop_tx, _) = watch::channel(false);
+        let (changes, _) = watch::channel(0u64);
+        let limits = Mutex::new(AttachLimits::for_config(&config, &home_dir));
         Arc::new(Self {
             home_dir,
             host_mode,
@@ -595,6 +856,8 @@ impl AfAttachSupervisor {
             shutdown_rx,
             local_stop_tx,
             config,
+            limits,
+            changes,
             wake: Arc::new(Notify::new()),
             tick_lock: tokio::sync::Mutex::new(()),
             shutting_down: AtomicBool::new(false),
@@ -626,15 +889,33 @@ impl AfAttachSupervisor {
             .unwrap_or_else(class_b_is_off)
     }
 
+    fn limits(&self) -> AttachLimits {
+        self.limits
+            .lock()
+            .map(|guard| *guard)
+            .unwrap_or_else(|_| AttachLimits::from_config(&self.config))
+    }
+
+    fn refresh_limits(&self) {
+        if !self.config.host_settings {
+            return;
+        }
+        let fresh = AttachLimits::from_host_settings(&self.home_dir);
+        if let Ok(mut guard) = self.limits.lock() {
+            *guard = fresh;
+        }
+    }
+
     fn is_backoff_enabled(&self, b_off: bool) -> bool {
+        let limits = self.limits();
         !b_off
-            && self.config.fast_exit_threshold_ms > 0
-            && self.config.max_fast_exits > 0
-            && self.config.backoff_ms > 0
+            && limits.fast_exit_threshold_ms > 0
+            && limits.max_fast_exits > 0
+            && limits.backoff_ms > 0
     }
 
     fn is_stall_cap_enabled(&self, b_off: bool) -> bool {
-        !b_off && self.config.max_stall_turns > 0
+        !b_off && self.limits().max_stall_turns > 0
     }
 
     pub fn reset_run_limits(&self, run_id: &str) -> bool {
@@ -671,22 +952,24 @@ impl AfAttachSupervisor {
         let b_off = self.is_class_b_off();
         let backoff_enabled = self.is_backoff_enabled(b_off);
         let stall_enabled = self.is_stall_cap_enabled(b_off);
+        let limits = self.limits();
         let Some(rec) = guard.run_states.get_mut(run_id) else {
             return;
         };
         rec.admitted_at_ms = None;
         let attached_fp = rec.attached_fingerprint.take();
         let elapsed_ms = exited_at_ms.saturating_sub(admitted_at_ms);
-        let is_fast_exit = self.config.fast_exit_threshold_ms > 0
-            && elapsed_ms <= self.config.fast_exit_threshold_ms;
+        let is_fast_exit =
+            limits.fast_exit_threshold_ms > 0 && elapsed_ms <= limits.fast_exit_threshold_ms;
         if backoff_enabled {
             if is_fast_exit {
                 rec.consecutive_fast_exits = rec.consecutive_fast_exits.saturating_add(1);
+                rec.first_fast_exit_at_ms.get_or_insert(exited_at_ms);
+                rec.last_exit_at_ms = Some(exited_at_ms);
                 rec.last_exit_code = exit_code;
                 rec.last_stderr_tail = stderr_tail;
-                if rec.consecutive_fast_exits >= self.config.max_fast_exits {
-                    rec.backoff_until_ms =
-                        Some(exited_at_ms.saturating_add(self.config.backoff_ms));
+                if rec.consecutive_fast_exits >= limits.max_fast_exits {
+                    rec.backoff_until_ms = Some(exited_at_ms.saturating_add(limits.backoff_ms));
                 }
             } else {
                 rec.clear_fast_exit_state();
@@ -715,6 +998,7 @@ impl AfAttachSupervisor {
     ) {
         let backoff_enabled = self.is_backoff_enabled(b_off);
         let stall_enabled = self.is_stall_cap_enabled(b_off);
+        let limits = self.limits();
         let live_keys: BTreeSet<String> = guard.live_children.keys().cloned().collect();
         guard.run_states.retain(|run_id, _| {
             if live_keys.contains(run_id) {
@@ -738,7 +1022,7 @@ impl AfAttachSupervisor {
             } else {
                 if is_live
                     && let Some(admitted_at_ms) = rec.admitted_at_ms
-                    && now_ms.saturating_sub(admitted_at_ms) > self.config.fast_exit_threshold_ms
+                    && now_ms.saturating_sub(admitted_at_ms) > limits.fast_exit_threshold_ms
                 {
                     rec.clear_fast_exit_state();
                 }
@@ -763,7 +1047,10 @@ impl AfAttachSupervisor {
             if let Some(prev_fp) = rec.pending_exit_fingerprint.take() {
                 if meta.fingerprint == prev_fp {
                     rec.consecutive_stalled_turns = rec.consecutive_stalled_turns.saturating_add(1);
-                    if rec.consecutive_stalled_turns >= self.config.max_stall_turns {
+                    if rec.consecutive_stalled_turns >= limits.max_stall_turns {
+                        if !rec.stalled {
+                            rec.stalled_at_ms = Some(now_ms);
+                        }
                         rec.stalled = true;
                         rec.stalled_fingerprint = Some(meta.fingerprint.clone());
                     }
@@ -914,28 +1201,24 @@ impl AfAttachSupervisor {
     }
 
     pub fn attach_status_at(&self, now_ms: u64) -> AttachStatus {
+        match self.inner.lock() {
+            Ok(guard) => self.status_from_guard(&guard, now_ms),
+            Err(_) => unavailable_attach_status(),
+        }
+    }
+
+    fn status_from_guard(&self, guard: &AttachInner, now_ms: u64) -> AttachStatus {
         let mode_normal = self.host_mode.current_mode() == HostMode::Normal;
         let running = mode_normal
             && !self.shutting_down.load(Ordering::SeqCst)
             && !*self.shutdown_rx.borrow();
-        let Ok(guard) = self.inner.lock() else {
-            return AttachStatus {
-                running: false,
-                host_id: None,
-                reason: Some("attach_state_unavailable".to_string()),
-                active_runs: Vec::new(),
-                no_scope_runs: BTreeMap::new(),
-                self_refusals: BTreeMap::new(),
-                runs: BTreeMap::new(),
-            };
-        };
         let reason = if !mode_normal {
             Some("host_not_normal".to_string())
         } else {
             guard.reason.clone()
         };
         let b_off = self.is_class_b_off();
-        let runs = self.build_run_statuses(&guard, now_ms, b_off);
+        let runs = self.build_run_statuses(guard, now_ms, b_off);
         AttachStatus {
             running,
             host_id: guard.host_id.clone(),
@@ -947,11 +1230,75 @@ impl AfAttachSupervisor {
         }
     }
 
+    pub fn attach_report(&self) -> AttachReport {
+        self.attach_report_at(self.now_ms())
+    }
+
+    pub fn attach_report_at(&self, now_ms: u64) -> AttachReport {
+        let Ok(guard) = self.inner.lock() else {
+            return AttachReport {
+                status: unavailable_attach_status(),
+                blocked: Vec::new(),
+            };
+        };
+        let status = self.status_from_guard(&guard, now_ms);
+        let blocked = blocked_cards(&guard, &status);
+        AttachReport { status, blocked }
+    }
+
+    pub fn retry_card(&self, project: &str, card: &str) -> Vec<AttachRetryCleared> {
+        let b_off = self.is_class_b_off();
+        let backoff_enabled = self.is_backoff_enabled(b_off);
+        let stall_enabled = self.is_stall_cap_enabled(b_off);
+        let held = self.inner.lock().ok().and_then(|guard| {
+            let run_id = guard
+                .board_cards
+                .iter()
+                .find(|(_, c)| c.project == project && c.card == card)
+                .map(|(run_id, _)| run_id.clone())?;
+            let rec = guard.run_states.get(&run_id)?;
+            Some((
+                run_id,
+                backoff_enabled
+                    && (rec.backoff_until_ms.is_some() || rec.consecutive_fast_exits > 0),
+                stall_enabled && rec.stalled,
+            ))
+        });
+        let mut cleared = Vec::new();
+        if let Some((run_id, had_backoff, had_stall)) = held
+            && self.reset_run_limits(&run_id)
+        {
+            if had_backoff {
+                cleared.push(AttachRetryCleared::Backoff);
+            }
+            if had_stall {
+                cleared.push(AttachRetryCleared::Stalled);
+            }
+        }
+        self.mark_changed();
+        self.wake.notify_one();
+        cleared
+    }
+
+    pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn mark_changed(&self) {
+        self.changes.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
     pub async fn tick_once(self: &Arc<Self>) -> AttachTickReport {
         self.tick_once_at(self.now_ms()).await
     }
 
     pub async fn tick_once_at(self: &Arc<Self>, now_ms: u64) -> AttachTickReport {
+        let report = self.run_tick_at(now_ms).await;
+        self.mark_changed();
+        report
+    }
+
+    async fn run_tick_at(self: &Arc<Self>, now_ms: u64) -> AttachTickReport {
         let Ok(_tick_guard) = self.tick_lock.try_lock() else {
             return AttachTickReport::default();
         };
@@ -959,6 +1306,7 @@ impl AfAttachSupervisor {
         {
             return AttachTickReport::default();
         }
+        self.refresh_limits();
 
         let (probe_cwd, hinted_host_id) = self
             .inner
@@ -1042,6 +1390,7 @@ impl AfAttachSupervisor {
         let present_runs = collect_board_runs(&board);
         let existing_worktrees = collect_existing_worktrees(&board);
         let board_meta = collect_board_run_meta(&board);
+        let board_cards = collect_board_cards(&board);
         let b_off = self.is_class_b_off();
 
         let local = {
@@ -1053,6 +1402,7 @@ impl AfAttachSupervisor {
                 .retain(|run, _| present_runs.contains(run));
             guard.self_refusals.clear();
             guard.run_self_refusals.clear();
+            guard.board_cards = board_cards;
             self.reconcile_run_states(&mut guard, &board_meta, &host_id, now_ms, b_off);
             let stalled_runs = guard
                 .run_states
@@ -1357,6 +1707,7 @@ impl AfAttachSupervisor {
                             rec.attached_fingerprint = None;
                         }
                     }
+                    supervisor.mark_changed();
 
                     let _ = done_tx.send(());
 

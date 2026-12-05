@@ -3263,6 +3263,7 @@ async fn backoff_disabled_fast_exits_still_hit_stall_cap() {
     let clock = Arc::new(AtomicU64::new(8_000_000));
     let mut cfg = clocked_manual_attach_config(Arc::clone(&clock), Some(false));
     cfg.backoff_ms = 0;
+    cfg.host_settings = false;
     let mut fx = AttachFixture::start_with(
         "backoff-off-stall",
         HostMode::Normal,
@@ -3968,4 +3969,726 @@ async fn backoff_reset_run_limits_clears_backing_off_and_reattaches() {
 
     fx.shutdown_server().await;
     let _ = fs::remove_dir_all(&gate_dir);
+}
+
+const CONTRACT_PROJECT: &str = "fake";
+const ATTACH_LOOP_AF_VERBS: [&str; 4] = ["host", "status", "scope", "state-root"];
+
+fn af_inbox_id(card: &str, kind: &str) -> String {
+    format!("af:{CONTRACT_PROJECT}:{card}:{kind}")
+}
+
+fn rfc3339_ms(ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms)
+        .expect("valid epoch ms")
+        .to_rfc3339()
+}
+
+fn insert_db_inbox_item(data_dir: &Path, id: &str) {
+    let conn = af_desk_db::rusqlite::Connection::open(data_dir.join("agentflow.db"))
+        .expect("open agentflow.db");
+    conn.execute(
+        "INSERT INTO inbox_items (id, kind, status, priority, notify, title, created_at, updated_at) \
+         VALUES (?1, 'qa_review', 'open', 'normal', 'needs_you', 'db item', ?2, ?2)",
+        af_desk_db::rusqlite::params![id, af_desk_db::write::now_iso()],
+    )
+    .expect("insert inbox item");
+}
+
+fn write_projection_db(data_dir: &Path) {
+    let conn = af_desk_db::rusqlite::Connection::open(data_dir.join("projection.db"))
+        .expect("open projection.db");
+    conn.execute_batch(
+        "CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT NOT NULL, kit_json TEXT);
+         CREATE TABLE runs (origin TEXT, project TEXT NOT NULL, run TEXT NOT NULL, card_state TEXT, desired TEXT, row_json TEXT NOT NULL);
+         CREATE TABLE cards (project TEXT NOT NULL, key TEXT NOT NULL, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, exec_args_json TEXT);
+         CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+    )
+    .expect("create projection tables");
+}
+
+fn find_item<'a>(items: &'a Value, id: &str) -> Option<&'a Value> {
+    items.as_array()?.iter().find(|item| item["id"] == id)
+}
+
+fn has_item(items: &Value, id: &str) -> bool {
+    find_item(items, id).is_some()
+}
+
+impl AttachFixture {
+    async fn get(&self, path: &str) -> (StatusCode, Value) {
+        self.request(Method::GET, path, json!({})).await
+    }
+
+    async fn patch_attach_settings(&self, attach: Value) {
+        let (st, body) = self
+            .request(
+                Method::PATCH,
+                "/api/settings",
+                json!({ "af": { "attach": attach } }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+    }
+
+    fn db_inbox_rows(&self) -> usize {
+        self.open_db()
+            .list_inbox(None, None, 10_000)
+            .expect("list inbox rows")
+            .len()
+    }
+}
+
+async fn start_stall_fixture(
+    tag: &str,
+    class_b_off: Option<bool>,
+) -> (AttachFixture, String, String) {
+    let clock = Arc::new(AtomicU64::new(10_000_000));
+    let fx = AttachFixture::start_with(
+        tag,
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(clock, class_b_off)),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "50");
+    fx.patch_attach_settings(json!({ "fastExitThresholdMs": 0 }))
+        .await;
+    let card = format!("card:{tag}");
+    let run = fx.start_fake_run(
+        &card,
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    (fx, run, card)
+}
+
+async fn run_turns(attach: &Arc<AfAttachSupervisor>, run: &str, turns: u32) {
+    for turn in 1..=turns {
+        let rep = attach.tick_once().await;
+        assert_eq!(rep.attached_runs, vec![run.to_string()], "turn {turn}");
+        wait_until_async("worker turn exits", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+    }
+}
+
+async fn drive_to_stall(attach: &Arc<AfAttachSupervisor>, run: &str, card: &str, turns: u32) {
+    run_turns(attach, run, turns).await;
+    let capped = attach.tick_once().await;
+    assert!(capped.attached_runs.is_empty(), "{capped:?}");
+    let key = format!("{CONTRACT_PROJECT}:{card}");
+    assert!(
+        capped
+            .skipped
+            .iter()
+            .any(|(k, r)| *k == key && r == "stalled"),
+        "{capped:?}"
+    );
+}
+
+#[tokio::test]
+async fn contract_s1_af_state_carries_attach() {
+    let mut fx = AttachFixture::start_with(
+        "s1",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    let run = fx.start_fake_run(
+        "card:s1noscope",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    fx.af.knob("next_refusal", "no_scope");
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let first = attach.tick_once().await;
+    assert_eq!(
+        first.refused_runs,
+        vec![(run.clone(), "no_scope".to_string())]
+    );
+
+    let (st, state) = fx.get("/api/af/state").await;
+    assert_eq!(st, StatusCode::OK, "{state}");
+    let att = state["attach"].as_object().expect("attach is an object");
+    for camel in [
+        "hostId",
+        "activeRuns",
+        "noScopeRuns",
+        "selfRefusals",
+        "runs",
+    ] {
+        assert!(!att.contains_key(camel), "{camel} leaked: {state}");
+    }
+    assert_eq!(att["running"], true);
+    assert_eq!(att["host_id"], FAKE_HOST_ID);
+    assert!(att["reason"].is_null(), "{state}");
+    assert_eq!(att["active_runs"], json!([]));
+    assert_eq!(
+        att["blocked"],
+        json!([{
+            "project": CONTRACT_PROJECT,
+            "card": "card:s1noscope",
+            "run": run,
+            "code": "no_scope",
+            "until": null,
+            "count": null,
+            "inbox_id": null,
+        }])
+    );
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s2_snapshot_af_attach_matches_state() {
+    let mut fx = AttachFixture::start_with(
+        "s2",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    fx.start_fake_run(
+        "card:s2noscope",
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    fx.af.knob("next_refusal", "no_scope");
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    attach.tick_once().await;
+
+    let (st, snap) = fx.get("/api/snapshot").await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    assert!(
+        snap.as_object().is_some_and(|o| !o.contains_key("af")),
+        "no projection db means no af: {snap}"
+    );
+
+    write_projection_db(&fx.data_dir);
+    let (st, snap) = fx.get("/api/snapshot").await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    let (_, state) = fx.get("/api/af/state").await;
+    assert!(snap["af"]["attach"].is_object(), "{snap}");
+    assert_eq!(snap["af"]["attach"], state["attach"]);
+    assert_eq!(snap["af"]["attach"]["blocked"][0]["code"], "no_scope");
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s3_attach_absent_loop_reports_not_started() {
+    let mut fx = AttachFixture::start_with(
+        "s3",
+        HostMode::BootHold,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    assert!(fx.server().af_attach().is_none());
+    let expected = json!({
+        "running": false,
+        "host_id": null,
+        "reason": "not_started",
+        "active_runs": [],
+        "blocked": [],
+    });
+    let (st, state) = fx.get("/api/af/state").await;
+    assert_eq!(st, StatusCode::OK, "{state}");
+    assert_eq!(state["attach"], expected);
+
+    write_projection_db(&fx.data_dir);
+    let (st, snap) = fx.get("/api/snapshot").await;
+    assert_eq!(st, StatusCode::OK, "{snap}");
+    assert_eq!(snap["af"]["attach"], expected);
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s4_backoff_inbox_item_is_computed() {
+    let clock = Arc::new(AtomicU64::new(1_000_000));
+    let mut fx = AttachFixture::start_with(
+        "s4",
+        HostMode::Normal,
+        Some(clocked_manual_attach_config(
+            Arc::clone(&clock),
+            Some(false),
+        )),
+        "printf 'provider auth expired\\n' >&2\nexit 1",
+        "exit 0",
+    )
+    .await;
+    fx.af.knob("turns_to_done", "10");
+    let card = "card:s4fast";
+    let run = fx.start_fake_run(
+        card,
+        Some(FAKE_HOST_ID),
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let rows_before = fx.db_inbox_rows();
+    let (_, counts_before) = fx.get("/api/inbox/counts").await;
+
+    for attempt in 0..3u64 {
+        clock.store(1_000_000 + attempt * 1_000, Ordering::SeqCst);
+        let rep = attach.tick_once().await;
+        assert_eq!(rep.attached_runs, vec![run.clone()], "attempt {attempt}");
+        wait_until_async("fast-exit worker finishes", || {
+            attach.attach_status().active_runs.is_empty()
+        })
+        .await;
+    }
+
+    let id = af_inbox_id(card, "attach_failed");
+    let (st, list) = fx.get("/api/inbox").await;
+    assert_eq!(st, StatusCode::OK, "{list}");
+    let item = find_item(&list, &id).expect("attach_failed item listed");
+    assert_eq!(item["kind"], "attach_failed");
+    assert_eq!(item["status"], "open");
+    assert_eq!(item["priority"], "high");
+    assert_eq!(item["notify"], "failure");
+    assert_eq!(item["attempts"], 3);
+    assert_eq!(item["projectId"], CONTRACT_PROJECT);
+    assert_eq!(item["createdAt"], rfc3339_ms(1_000_000));
+    assert_eq!(item["updatedAt"], rfc3339_ms(1_002_000));
+    let af = &item["resolution"]["af"];
+    assert_eq!(af["project"], CONTRACT_PROJECT);
+    assert_eq!(af["cardKey"], card);
+    assert_eq!(af["run"], run.as_str());
+    assert_eq!(af["exitCode"], 1);
+    assert_eq!(af["backoffUntil"], rfc3339_ms(1_302_000));
+    assert!(
+        af["stderrTail"]
+            .as_str()
+            .is_some_and(|s| s.contains("provider auth expired")),
+        "{item}"
+    );
+
+    let (st, one) = fx.get(&format!("/api/inbox/{id}")).await;
+    assert_eq!(st, StatusCode::OK, "{one}");
+    assert_eq!(one["id"], id.as_str());
+
+    let (_, counts) = fx.get("/api/inbox/counts").await;
+    assert_eq!(
+        counts["open"].as_i64(),
+        counts_before["open"].as_i64().map(|n| n + 1)
+    );
+    assert_eq!(
+        counts["total"].as_i64(),
+        counts_before["total"].as_i64().map(|n| n + 1)
+    );
+    assert_eq!(counts["needsYou"], counts_before["needsYou"]);
+
+    let (_, snap) = fx.get("/api/snapshot").await;
+    assert!(has_item(&snap["inbox"], &id), "{snap}");
+    assert!(snap["afInboxVersion"]["serverId"].is_string(), "{snap}");
+    assert!(
+        snap["afInboxVersion"]["revision"]
+            .as_u64()
+            .is_some_and(|r| r > 0)
+    );
+
+    let (_, state) = fx.get("/api/af/state").await;
+    assert_eq!(
+        state["attach"]["blocked"],
+        json!([{
+            "project": CONTRACT_PROJECT,
+            "card": card,
+            "run": run,
+            "code": "backed_off",
+            "until": rfc3339_ms(1_302_000),
+            "count": 3,
+            "inbox_id": id,
+        }])
+    );
+    assert_eq!(fx.db_inbox_rows(), rows_before);
+
+    clock.store(1_302_000, Ordering::SeqCst);
+    let (_, list) = fx.get("/api/inbox").await;
+    assert!(!has_item(&list, &id), "{list}");
+    let (st, gone) = fx.get(&format!("/api/inbox/{id}")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{gone}");
+    assert_eq!(gone["error"]["code"], "inbox_item_not_found");
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s5_stalled_inbox_item_is_computed() {
+    let (mut fx, run, card) = start_stall_fixture("s5", Some(false)).await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let rows_before = fx.db_inbox_rows();
+    let (_, counts_before) = fx.get("/api/inbox/counts").await;
+    drive_to_stall(&attach, &run, &card, 5).await;
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 5);
+
+    let id = af_inbox_id(&card, "attach_stalled");
+    let (_, list) = fx.get("/api/inbox").await;
+    let item = find_item(&list, &id).expect("attach_stalled item listed");
+    assert_eq!(item["kind"], "attach_stalled");
+    assert_eq!(item["status"], "open");
+    assert_eq!(item["priority"], "high");
+    assert_eq!(item["notify"], "needs_you");
+    assert_eq!(item["attempts"], 5);
+    assert_eq!(item["createdAt"], rfc3339_ms(10_000_000));
+    assert_eq!(item["updatedAt"], item["createdAt"]);
+    assert_eq!(
+        item["resolution"]["af"],
+        json!({
+            "project": CONTRACT_PROJECT,
+            "cardKey": card,
+            "run": run,
+            "attempt": { "task": "t1", "n": 1 },
+            "waitingKind": null,
+            "cardState": "IDLE",
+            "turns": 5,
+        })
+    );
+    let (st, _) = fx.get(&format!("/api/inbox/{id}")).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, counts) = fx.get("/api/inbox/counts").await;
+    assert_eq!(
+        counts["needsYou"].as_i64(),
+        counts_before["needsYou"].as_i64().map(|n| n + 1)
+    );
+    assert_eq!(
+        counts["open"].as_i64(),
+        counts_before["open"].as_i64().map(|n| n + 1)
+    );
+    let (_, snap) = fx.get("/api/snapshot").await;
+    assert!(has_item(&snap["inbox"], &id), "{snap}");
+    let (_, state) = fx.get("/api/af/state").await;
+    assert_eq!(
+        state["attach"]["blocked"],
+        json!([{
+            "project": CONTRACT_PROJECT,
+            "card": card,
+            "run": run,
+            "code": "stalled",
+            "until": null,
+            "count": 5,
+            "inbox_id": id,
+        }])
+    );
+    assert_eq!(fx.db_inbox_rows(), rows_before);
+    fx.shutdown_server().await;
+
+    let (mut fx_off, run_off, card_off) = start_stall_fixture("s5off", Some(true)).await;
+    let attach_off = fx_off.server().af_attach().expect("attach supervisor");
+    run_turns(&attach_off, &run_off, 6).await;
+    assert_eq!(fx_off.af.calls_of(("scope", "exec")).len(), 6);
+    let (_, list_off) = fx_off.get("/api/inbox").await;
+    assert!(
+        !has_item(&list_off, &af_inbox_id(&card_off, "attach_stalled")),
+        "{list_off}"
+    );
+    let (_, state_off) = fx_off.get("/api/af/state").await;
+    assert_eq!(state_off["attach"]["blocked"], json!([]));
+    fx_off.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s6_attach_inbox_survives_db_wipe() {
+    let (mut fx, run, card) = start_stall_fixture("s6", Some(false)).await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    drive_to_stall(&attach, &run, &card, 5).await;
+    let id = af_inbox_id(&card, "attach_stalled");
+    assert!(fx.open_db().get_inbox_item(&id).is_err());
+
+    for db_file in ["agentflow.db", "agentflow.db-wal", "agentflow.db-shm"] {
+        let _ = fs::remove_file(fx.data_dir.join(db_file));
+    }
+    let (st, item) = fx.get(&format!("/api/inbox/{id}")).await;
+    assert_eq!(st, StatusCode::OK, "{item}");
+    assert_eq!(item["kind"], "attach_stalled");
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s7_attach_retry_clears_stall_without_af() {
+    let (mut fx, run, card) = start_stall_fixture("s7", Some(false)).await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    drive_to_stall(&attach, &run, &card, 5).await;
+    let id = af_inbox_id(&card, "attach_stalled");
+    let (_, before) = fx.get("/api/inbox").await;
+    assert!(has_item(&before, &id), "{before}");
+
+    let calls_before = fx.af.calls().len();
+    let (st, body) = fx
+        .request(
+            Method::POST,
+            "/api/af/attach/retry",
+            json!({ "project": CONTRACT_PROJECT, "card": card }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "ok": true, "cleared": ["stalled"] }));
+    let (_, after) = fx.get("/api/inbox").await;
+    assert!(!has_item(&after, &id), "{after}");
+
+    wait_until_async("retry wakes the attach loop", || {
+        fx.af.calls_of(("scope", "exec")).len() == 6
+    })
+    .await;
+    wait_until_async("woken turn exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    for call in &fx.af.calls()[calls_before..] {
+        assert!(
+            ATTACH_LOOP_AF_VERBS.contains(&call.verb().0),
+            "retry must not call af itself: {call:?}"
+        );
+    }
+
+    let (st, again) = fx
+        .request(
+            Method::POST,
+            "/api/af/attach/retry",
+            json!({ "project": CONTRACT_PROJECT, "card": card }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{again}");
+    assert_eq!(again, json!({ "ok": true, "cleared": [] }));
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s8_stall_clears_on_progress() {
+    let (mut fx, run, card) = start_stall_fixture("s8", Some(false)).await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    drive_to_stall(&attach, &run, &card, 5).await;
+    let id = af_inbox_id(&card, "attach_stalled");
+    let (_, before) = fx.get("/api/inbox").await;
+    assert!(has_item(&before, &id), "{before}");
+
+    fs::write(fx.af.state.join("runs").join(&run).join("attempt_n"), "2")
+        .expect("advance attempt_n");
+    let resumed = attach.tick_once().await;
+    assert_eq!(resumed.attached_runs, vec![run.clone()]);
+    wait_until_async("resumed turn exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    let (_, after) = fx.get("/api/inbox").await;
+    assert!(!has_item(&after, &id), "{after}");
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s9_af_inbox_mutations_are_guarded() {
+    let mut fx = AttachFixture::start_with(
+        "s9",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    insert_db_inbox_item(&fx.data_dir, "db-item-s9");
+    let af_id = af_inbox_id("card:s9", "attach_stalled");
+
+    for action in ["resolve", "retry"] {
+        let (st, body) = fx
+            .request(
+                Method::POST,
+                &format!("/api/inbox/{af_id}/{action}"),
+                json!({}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{action}: {body}");
+        assert_eq!(body["error"]["code"], "af_inbox_read_only");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("/api/af/attach/retry")),
+            "{body}"
+        );
+    }
+
+    let (st, dismissed) = fx
+        .request(
+            Method::POST,
+            "/api/inbox/dismiss",
+            json!({ "ids": [af_id, "db-item-s9"] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{dismissed}");
+    assert_eq!(dismissed["skippedAfIds"], json!([af_id]));
+    assert_eq!(dismissed["updated"], 1);
+    assert_eq!(
+        fx.open_db()
+            .get_inbox_item("db-item-s9")
+            .expect("db item")
+            .status,
+        "dismissed"
+    );
+
+    let (st, restored) = fx
+        .request(
+            Method::POST,
+            "/api/inbox/restore",
+            json!({ "ids": [af_id, "db-item-s9"] }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
+    assert_eq!(restored["skippedAfIds"], json!([af_id]));
+    assert_eq!(restored["updated"], 1);
+    assert_eq!(
+        fx.open_db()
+            .get_inbox_item("db-item-s9")
+            .expect("db item")
+            .status,
+        "open"
+    );
+    assert!(fx.open_db().get_inbox_item(&af_id).is_err());
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s10_attach_retry_blocked_in_boot_hold() {
+    let mut held = AttachFixture::start_with(
+        "s10bh",
+        HostMode::BootHold,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    let (st, body) = held
+        .request(
+            Method::POST,
+            "/api/af/attach/retry",
+            json!({ "project": CONTRACT_PROJECT, "card": "card:s10" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "host_boot_hold");
+    held.shutdown_server().await;
+
+    let mut no_loop =
+        AttachFixture::start_with("s10n", HostMode::Normal, None, "exit 0", "exit 0").await;
+    let (st, body) = no_loop
+        .request(Method::POST, "/api/af/attach/retry", json!({ "card": "x" }))
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_request");
+    let (st, body) = no_loop
+        .request(
+            Method::POST,
+            "/api/af/attach/retry",
+            json!({ "project": CONTRACT_PROJECT, "card": "card:s10" }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "attach_loop_not_running");
+    no_loop.shutdown_server().await;
+}
+
+type ContractWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect_contract_ws(fx: &AttachFixture) -> ContractWs {
+    let (st, ticket) = fx
+        .request(Method::POST, "/api/auth/ws-ticket", json!({}))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ticket}");
+    let ticket = ticket["ticket"].as_str().expect("ticket");
+    let url = format!("ws://127.0.0.1:{}/ws?ticket={ticket}", fx.server().port());
+    let (ws, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("ws connect");
+    ws
+}
+
+async fn next_inbox_frame(ws: &mut ContractWs, want: impl Fn(&Value) -> bool) -> Value {
+    use futures_util::StreamExt;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "timed out waiting for inbox frame");
+        let msg = tokio::time::timeout(remaining, ws.next())
+            .await
+            .expect("inbox frame before timeout")
+            .expect("ws open")
+            .expect("ws message");
+        if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+            let frame: Value = serde_json::from_str(text.as_str()).expect("frame json");
+            if frame["type"] == "inbox" && want(&frame) {
+                return frame;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn contract_s11_ws_inbox_frame_on_attach_change() {
+    let (mut fx, run, card) = start_stall_fixture("s11", Some(false)).await;
+    insert_db_inbox_item(&fx.data_dir, "db-item-s11");
+    let mut ws = connect_contract_ws(&fx).await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    let id = af_inbox_id(&card, "attach_stalled");
+
+    drive_to_stall(&attach, &run, &card, 5).await;
+    let stalled = next_inbox_frame(&mut ws, |f| has_item(&f["items"], &id)).await;
+    assert!(has_item(&stalled["items"], "db-item-s11"), "{stalled}");
+
+    let (st, body) = fx
+        .request(
+            Method::POST,
+            "/api/af/attach/retry",
+            json!({ "project": CONTRACT_PROJECT, "card": card }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let cleared = next_inbox_frame(&mut ws, |f| !has_item(&f["items"], &id)).await;
+    assert!(has_item(&cleared["items"], "db-item-s11"), "{cleared}");
+
+    let first = &stalled["afInboxVersion"];
+    let second = &cleared["afInboxVersion"];
+    assert!(first["serverId"].is_string(), "{stalled}");
+    assert_eq!(first["serverId"], second["serverId"]);
+    let rev1 = first["revision"].as_u64().expect("revision 1");
+    let rev2 = second["revision"].as_u64().expect("revision 2");
+    assert!(rev2 > rev1, "{rev1} -> {rev2}");
+
+    let (_, snap) = fx.get("/api/snapshot").await;
+    assert_eq!(snap["afInboxVersion"]["serverId"], second["serverId"]);
+    assert!(
+        snap["afInboxVersion"]["revision"]
+            .as_u64()
+            .is_some_and(|r| r > rev2),
+        "{snap}"
+    );
+    wait_until_async("woken turn exits", || {
+        attach.attach_status().active_runs.is_empty()
+    })
+    .await;
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn contract_s12_stall_cap_reads_host_setting() {
+    let (mut fx, run, card) = start_stall_fixture("s12", Some(false)).await;
+    fx.patch_attach_settings(json!({ "maxStalledTurns": 2 }))
+        .await;
+    let attach = fx.server().af_attach().expect("attach supervisor");
+    drive_to_stall(&attach, &run, &card, 2).await;
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 2);
+    let (_, state) = fx.get("/api/af/state").await;
+    assert_eq!(state["attach"]["blocked"][0]["code"], "stalled");
+    assert_eq!(state["attach"]["blocked"][0]["count"], 2);
+
+    fx.patch_attach_settings(json!({ "maxStalledTurns": 0 }))
+        .await;
+    run_turns(&attach, &run, 6).await;
+    assert_eq!(fx.af.calls_of(("scope", "exec")).len(), 8);
+    fx.shutdown_server().await;
 }

@@ -33,6 +33,7 @@ pub struct RealtimeEvent {
 pub struct Batch4State {
     pub events_tx: broadcast::Sender<RealtimeEvent>,
     pub ephemeral_tx: broadcast::Sender<EphemeralEvent>,
+    pub frame_tx: broadcast::Sender<Arc<str>>,
     pub db_notify_tx: broadcast::Sender<()>,
     pub browser_relay_tx: broadcast::Sender<String>,
     pub last_broadcast_seq: AtomicI64,
@@ -45,11 +46,13 @@ impl Default for Batch4State {
     fn default() -> Self {
         let (events_tx, _) = broadcast::channel(256);
         let (ephemeral_tx, _) = broadcast::channel(256);
+        let (frame_tx, _) = broadcast::channel(64);
         let (db_notify_tx, _) = broadcast::channel(256);
         let (browser_relay_tx, _) = broadcast::channel(128);
         Self {
             events_tx,
             ephemeral_tx,
+            frame_tx,
             db_notify_tx,
             browser_relay_tx,
             last_broadcast_seq: AtomicI64::new(0),
@@ -105,6 +108,14 @@ impl Batch4State {
             payload,
             ts: chrono::Utc::now().to_rfc3339(),
         });
+    }
+
+    pub fn publish_frame(&self, frame: Value) {
+        let _ = self.frame_tx.send(Arc::from(frame.to_string()));
+    }
+
+    pub fn subscribe_frames(&self) -> broadcast::Receiver<Arc<str>> {
+        self.frame_tx.subscribe()
     }
 
     pub fn publish_records(&self, records: &[EventRecord]) {

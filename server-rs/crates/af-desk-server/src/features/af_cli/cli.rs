@@ -65,6 +65,54 @@ pub struct AfInvokeOptions<'a> {
     pub publish_credential: Option<&'a PublishCredentialHandle>,
 }
 
+fn handle_attach_retry(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
+    let body = match parse_json_body_or_empty_obj(ctx.body, ctx) {
+        Ok(v) => v,
+        Err(r) => return *r,
+    };
+    let field = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    };
+    let (Some(project), Some(card)) = (field("project"), field("card")) else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "project and card are required",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let attach = ctx
+        .server_state
+        .as_deref()
+        .and_then(|state| state.af_attach.clone())
+        .filter(|attach| attach.attach_status().running);
+    let Some(attach) = attach else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "attach_loop_not_running",
+            "The attach loop is not running on this server.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let cleared: Vec<&str> = attach
+        .retry_card(&project, &card)
+        .into_iter()
+        .map(|c| c.as_str())
+        .collect();
+    json_response_opts(
+        StatusCode::OK,
+        &json!({ "ok": true, "cleared": cleared }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
 fn ctx_publish_credential<'a>(ctx: &'a Batch2Context<'_>) -> Option<&'a PublishCredentialHandle> {
     ctx.server_state
         .as_deref()
@@ -176,6 +224,10 @@ pub async fn handle(
         })
         .await;
         return Some(af_result_response(res, ctx));
+    }
+
+    if path == "/af/attach/retry" && *method == Method::POST {
+        return Some(handle_attach_retry(ctx));
     }
 
     if path == "/af/compositions" || path.starts_with("/af/compositions/") {
