@@ -3,7 +3,6 @@
 use std::fs;
 use std::path::PathBuf;
 
-use af_desk_db::{BotMessagePhase, DeskDb};
 use af_desk_db::history_paging::{
     ChainPassReserveOutcome, TOOL_OUTPUT_PREVIEW_MAX_BYTES, TOOL_OUTPUT_STORED_MAX_BYTES,
     parse_decimal_cursor, parse_history_page_limit,
@@ -13,13 +12,14 @@ use af_desk_db::storage_maintenance::{
     migrate_db_to_incremental_auto_vacuum_staged,
 };
 use af_desk_db::write::now_millis;
+use af_desk_db::{BotMessagePhase, DeskDb};
 use af_redact::RedactedText;
 use chrono::{Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn open_temp_db(tag: &str) -> (PathBuf, PathBuf, DeskDb) {

@@ -1,0 +1,7 @@
+{
+  "decision": "needs_human",
+  "coverage_total": 15,
+  "coverage_unmentioned": 15,
+  "coverage_terminal": "failed",
+  "expected_reason": "rejection_cap_exceeded"
+}

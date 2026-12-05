@@ -527,4 +527,6 @@ export const enPages = {
     "Audit routine tick history with 0 LLM calls and flag noisy polling schedules.",
   "bots.pack.eggbot.starter2":
     "Check recent CSV and token usage patterns for savings opportunities.",
+  "factory.notConnected.title": "The factory isn't connected on this server yet",
+  "factory.notConnected.back": "Back to the project",
 } as const;

@@ -1,7 +1,9 @@
 use af_arch_lint::glob::{glob_matches, matches_any_glob, normalize_posix_path};
 use serde::{Deserialize, Serialize};
 
+use crate::breaker::BreakerThresholds;
 use crate::sha256_hex;
+use crate::tier::TierPolicy;
 
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_POLICY_REL_PATH: &str = ".agent-flow/review-gate-policy.json";
@@ -78,6 +80,14 @@ pub struct GatePolicy {
     #[serde(default = "default_policy_paths")]
     pub policy_paths: Vec<String>,
     #[serde(default)]
+    pub tier: TierPolicy,
+    #[serde(default = "default_trusted_requesters")]
+    pub trusted_requesters: Vec<String>,
+    #[serde(default)]
+    pub breaker: BreakerThresholds,
+    #[serde(default)]
+    pub breaker_ack: Option<String>,
+    #[serde(default)]
     pub mode: GateMode,
 }
 
@@ -88,6 +98,10 @@ impl Default for GatePolicy {
             exclude_globs: default_exclude_globs(),
             always_reviewable_globs: default_always_reviewable_globs(),
             policy_paths: default_policy_paths(),
+            tier: TierPolicy::default(),
+            trusted_requesters: default_trusted_requesters(),
+            breaker: BreakerThresholds::default(),
+            breaker_ack: None,
             mode: GateMode::Shadow,
         }
     }
@@ -101,7 +115,13 @@ impl GatePolicy {
 
     pub fn is_policy_path(&self, path: &str) -> bool {
         let norm = normalize_posix_path(path);
-        matches_any_glob(&self.policy_paths, &norm)
+        if norm.is_empty() {
+            return false;
+        }
+        let lower = norm.to_ascii_lowercase();
+        self.policy_paths.iter().any(|glob| {
+            glob_matches(glob, &norm) || glob_matches(&glob.to_ascii_lowercase(), &lower)
+        })
     }
 
     pub fn is_always_reviewable(&self, path: &str) -> bool {
@@ -144,6 +164,10 @@ pub fn default_policy_paths() -> Vec<String> {
         .collect()
 }
 
+pub fn default_trusted_requesters() -> Vec<String> {
+    Vec::new()
+}
+
 pub fn is_lockfile_path(path: &str) -> bool {
     let norm = normalize_posix_path(path);
     DEFAULT_LOCKFILE_GLOBS
@@ -166,6 +190,14 @@ pub fn parse_policy_json(raw: &str) -> Result<GatePolicy, String> {
             "unsupported gate policy schema {}: expected {POLICY_SCHEMA_VERSION}",
             policy.schema
         ));
+    }
+    policy.breaker.validate()?;
+    if policy
+        .breaker_ack
+        .as_deref()
+        .is_some_and(|ack| ack.trim().is_empty())
+    {
+        return Err("breaker_ack must not be blank when present".to_string());
     }
     Ok(policy)
 }

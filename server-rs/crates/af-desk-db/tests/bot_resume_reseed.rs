@@ -7,7 +7,7 @@ use af_desk_db::{BotMessagePhase, BotResumeRotation, DbError, DeskDb};
 use serde_json::{Value, json};
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn setup_db_with_bot(bot_id: &str) -> DeskDb {

@@ -43,8 +43,8 @@ use crate::computer_use::takeover::{
     ArbiterOwner, BotTakeoverSession, TakeoverRegistry, TakeoverState,
 };
 use crate::computer_use::tree_diff::TreeDiffStore;
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::routes_batch1::run_db;
-use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 
 const CIRCUIT_CRASH_WINDOW: Duration = Duration::from_secs(60);
 const CIRCUIT_CRASH_THRESHOLD: usize = 3;
@@ -1432,7 +1432,7 @@ mod tests {
     use crate::computer_use::tree_diff::{TreeDiffStore, compute_tree_diff};
     use crate::computer_use::{ComputerRouteError, ComputerUseManager, classify_computer_method};
     use crate::config::{Config, HostMode};
-    use crate::routes_batch4::Batch4State;
+    use crate::event_hub::Batch4State;
     use crate::server::spawn_server;
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -1447,7 +1447,7 @@ mod tests {
     }
 
     fn migrations_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+        af_desk_db::test_support::migrations_dir()
     }
 
     fn open_test_db(dir: &Path) -> Arc<DeskDb> {

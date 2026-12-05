@@ -28,8 +28,7 @@ struct TestFixture {
 
 impl TestFixture {
     async fn start() -> Self {
-        let root =
-            std::env::temp_dir().join(format!("af-phase2a-e2e-{}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("af-phase2a-e2e-{}", uuid::Uuid::new_v4()));
         let lock_home = root.join("lock");
         let data_dir = root.join("data");
         fs::create_dir_all(&lock_home).expect("create lock dir");
@@ -45,10 +44,7 @@ impl TestFixture {
                 lock_home,
                 data_dir: Some(data_dir.clone()),
                 web_dir: None,
-                migrations_dir: Some(
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../../app/apps/server/drizzle"),
-                ),
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
                 version: "phase2a-e2e".to_string(),
                 instance_id: "phase2a-e2e".to_string(),
                 attach_port: None,
@@ -77,16 +73,15 @@ impl TestFixture {
     fn open_db(&self) -> DeskDb {
         DeskDb::open(
             &self.data_dir.join("agentflow.db"),
-            Some(
-                &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../app/apps/server/drizzle"),
-            ),
+            Some(&af_desk_db::test_support::migrations_dir()),
         )
         .expect("open db")
     }
 
     fn install_fake_af(&self, script_body: &str) -> PathBuf {
-        let af_bin = self.root.join(format!("fake-af-{}.sh", uuid::Uuid::new_v4()));
+        let af_bin = self
+            .root
+            .join(format!("fake-af-{}.sh", uuid::Uuid::new_v4()));
         fs::write(&af_bin, script_body).expect("write fake af");
         fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
         let lock_payload = json!({
@@ -168,7 +163,11 @@ impl TestFixture {
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             let (st, room) = self
-                .request(Method::GET, &format!("/api/bots/rooms/{room_id}"), Value::Null)
+                .request(
+                    Method::GET,
+                    &format!("/api/bots/rooms/{room_id}"),
+                    Value::Null,
+                )
                 .await;
             assert_eq!(st, StatusCode::OK, "{room}");
             let bot_count = room["messages"]
@@ -215,7 +214,12 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
     fs::set_permissions(script_path, fs::Permissions::from_mode(0o755)).expect("chmod provider");
 }
 
-fn build_fake_af_script(state_file: &Path, af_run_id: &str, branch: &str, worktree: &str) -> String {
+fn build_fake_af_script(
+    state_file: &Path,
+    af_run_id: &str,
+    branch: &str,
+    worktree: &str,
+) -> String {
     format!(
         r#"#!/bin/sh
 set -eu
@@ -359,7 +363,9 @@ async fn room_card_commit_delegates_to_af_core_and_posts_run_done_summary() {
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let rec = db.get_af_delegation(&delegation_id).expect("read delegation");
+        let rec = db
+            .get_af_delegation(&delegation_id)
+            .expect("read delegation");
         if rec.status == "DONE_VERIFIED" {
             assert_eq!(rec.af_run_id.as_deref(), Some("af-run-card-101"));
             break;
@@ -636,7 +642,10 @@ async fn room_reply_target_modes_workspace_info_and_duration_ms_work_end_to_end(
     assert_eq!(st, StatusCode::CREATED, "{created}");
     let ws_path = created["workspacePath"].as_str().expect("workspacePath");
     let ws_label = created["workspaceLabel"].as_str().expect("workspaceLabel");
-    assert!(ws_path.ends_with("data-workspaces/rooms/room-target-test"), "{ws_path}");
+    assert!(
+        ws_path.ends_with("data-workspaces/rooms/room-target-test"),
+        "{ws_path}"
+    );
     assert_eq!(ws_label, "room-target-test");
 
     let (st, listed) = fixture
@@ -894,7 +903,10 @@ esac
             },
         )
         .expect("create second card");
-    let archived_card_id = card_archived["cardId"].as_str().expect("card id").to_string();
+    let archived_card_id = card_archived["cardId"]
+        .as_str()
+        .expect("card id")
+        .to_string();
     let (st_arch, _) = fixture
         .request(
             Method::POST,
@@ -947,8 +959,7 @@ async fn boot_reconciles_orphaned_rooms_and_resumes_active_af_delegation_poller(
         .expect("git init");
     assert!(git_ok.success());
 
-    let migrations_dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+    let migrations_dir = af_desk_db::test_support::migrations_dir();
     let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir)).expect("open db");
 
     db.create_project(&json!({
@@ -976,7 +987,10 @@ async fn boot_reconciles_orphaned_rooms_and_resumes_active_af_delegation_poller(
         }))
         .expect("create active room");
     assert_eq!(room["state"], "TURN_ACTIVE");
-    let chain_id = room["activeChainId"].as_str().expect("chain id").to_string();
+    let chain_id = room["activeChainId"]
+        .as_str()
+        .expect("chain id")
+        .to_string();
     db.reserve_chain_pass(&chain_id, "pass-boot-orphan", 250)
         .expect("reserve chain pass");
 
@@ -1390,12 +1404,17 @@ esac
         .await;
     assert_eq!(st, StatusCode::OK, "{res}");
     assert_eq!(res["delegated"], true);
-    let delegation_id = res["delegationId"].as_str().expect("delegationId").to_string();
+    let delegation_id = res["delegationId"]
+        .as_str()
+        .expect("delegationId")
+        .to_string();
 
     let db = fixture.open_db();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let rec = db.get_af_delegation(&delegation_id).expect("read delegation");
+        let rec = db
+            .get_af_delegation(&delegation_id)
+            .expect("read delegation");
         if rec.status == "FAILED" {
             let receipt = rec.receipt_json.clone().unwrap_or_else(|| json!({}));
             assert_eq!(receipt["runDoneVerified"], false);

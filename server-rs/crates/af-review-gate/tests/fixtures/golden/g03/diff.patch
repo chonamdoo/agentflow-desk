@@ -1,0 +1,105 @@
+diff --git a/src/g03_000.rs b/src/g03_000.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_000.rs
+@@ -0,0 +1,2 @@
++pub fn f_0() -> usize { 0 }
++pub const C_0: usize = 0;
+diff --git a/src/g03_001.rs b/src/g03_001.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_001.rs
+@@ -0,0 +1,2 @@
++pub fn f_1() -> usize { 1 }
++pub const C_1: usize = 1;
+diff --git a/src/g03_002.rs b/src/g03_002.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_002.rs
+@@ -0,0 +1,2 @@
++pub fn f_2() -> usize { 2 }
++pub const C_2: usize = 2;
+diff --git a/src/g03_003.rs b/src/g03_003.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_003.rs
+@@ -0,0 +1,2 @@
++pub fn f_3() -> usize { 3 }
++pub const C_3: usize = 3;
+diff --git a/src/g03_004.rs b/src/g03_004.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_004.rs
+@@ -0,0 +1,2 @@
++pub fn f_4() -> usize { 4 }
++pub const C_4: usize = 4;
+diff --git a/src/g03_005.rs b/src/g03_005.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_005.rs
+@@ -0,0 +1,2 @@
++pub fn f_5() -> usize { 5 }
++pub const C_5: usize = 5;
+diff --git a/src/g03_006.rs b/src/g03_006.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_006.rs
+@@ -0,0 +1,2 @@
++pub fn f_6() -> usize { 6 }
++pub const C_6: usize = 6;
+diff --git a/src/g03_007.rs b/src/g03_007.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_007.rs
+@@ -0,0 +1,2 @@
++pub fn f_7() -> usize { 7 }
++pub const C_7: usize = 7;
+diff --git a/src/g03_008.rs b/src/g03_008.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_008.rs
+@@ -0,0 +1,2 @@
++pub fn f_8() -> usize { 8 }
++pub const C_8: usize = 8;
+diff --git a/src/g03_009.rs b/src/g03_009.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_009.rs
+@@ -0,0 +1,2 @@
++pub fn f_9() -> usize { 9 }
++pub const C_9: usize = 9;
+diff --git a/src/g03_010.rs b/src/g03_010.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_010.rs
+@@ -0,0 +1,2 @@
++pub fn f_10() -> usize { 10 }
++pub const C_10: usize = 10;
+diff --git a/src/g03_011.rs b/src/g03_011.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_011.rs
+@@ -0,0 +1,2 @@
++pub fn f_11() -> usize { 11 }
++pub const C_11: usize = 11;
+diff --git a/src/g03_012.rs b/src/g03_012.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_012.rs
+@@ -0,0 +1,2 @@
++pub fn f_12() -> usize { 12 }
++pub const C_12: usize = 12;
+diff --git a/src/g03_013.rs b/src/g03_013.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_013.rs
+@@ -0,0 +1,2 @@
++pub fn f_13() -> usize { 13 }
++pub const C_13: usize = 13;
+diff --git a/src/g03_014.rs b/src/g03_014.rs
+new file mode 100644
+--- /dev/null
++++ b/src/g03_014.rs
+@@ -0,0 +1,2 @@
++pub fn f_14() -> usize { 14 }
++pub const C_14: usize = 14;

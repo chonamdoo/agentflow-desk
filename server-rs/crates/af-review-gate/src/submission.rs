@@ -4,6 +4,7 @@ use af_arch_lint::glob::normalize_posix_path;
 use serde::{Deserialize, Serialize};
 
 use crate::sha256_hex;
+use crate::tier::EscalationRequest;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewerRef {
@@ -181,6 +182,8 @@ pub struct ReviewSubmission {
     pub findings: Vec<Finding>,
     #[serde(default)]
     pub responses: Vec<FindingResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalate: Option<EscalationRequest>,
     #[serde(default)]
     pub requested_at: Option<String>,
     #[serde(default)]
@@ -361,6 +364,7 @@ pub mod text_fallback {
             coverage,
             findings,
             responses: Vec::new(),
+            escalate: None,
             requested_at: None,
             submitted_at: None,
             raw_sha256: sha256_hex(raw.as_bytes()),
