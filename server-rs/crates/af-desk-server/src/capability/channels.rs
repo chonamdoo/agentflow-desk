@@ -4,8 +4,7 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::ChannelsDelivery,
         routes: &[
-            route(Verb::Any, "/api/webhooks"),
-            route(Verb::Any, "/api/webhooks/**"),
+            route(Verb::Any, "/api/webhooks*/**"),
             route(Verb::Any, "/api/channels/inbound"),
             route(Verb::Any, "/api/channels/inbound/**"),
             route(Verb::Get, "/api/channels/ingress"),

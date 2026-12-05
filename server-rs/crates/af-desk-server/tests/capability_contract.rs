@@ -211,6 +211,82 @@ const FAKE_SUCCESS_PROBES: &[(&str, &str, &str, &str)] = &[
         "voice.speech",
         "not_built",
     ),
+    ("POST", "/api/prs/merge", "github.pr_merge", "not_built"),
+    ("POST", "/api/prs//merge", "github.pr_merge", "not_built"),
+    ("GET", "/api/prs/", "github.sync", "not_built"),
+    (
+        "POST",
+        "/api/channels/connectors//send",
+        "channels.delivery",
+        "not_built",
+    ),
+    (
+        "PUT",
+        "/api/channels/connectors/slack/send",
+        "channels.delivery",
+        "not_built",
+    ),
+    (
+        "POST",
+        "/api/connectors//test",
+        "connectors.runtime",
+        "not_built",
+    ),
+    (
+        "POST",
+        "/api/projects//github/sync",
+        "github.sync",
+        "not_built",
+    ),
+    (
+        "POST",
+        "/api/projects/a/b/github/sync",
+        "github.sync",
+        "not_built",
+    ),
+    (
+        "POST",
+        "/api/projects//automations/starter",
+        "automations.starter",
+        "not_built",
+    ),
+    (
+        "POST",
+        "/api/projects/a/b/automations/starter",
+        "automations.starter",
+        "not_built",
+    ),
+    (
+        "GET",
+        "/api/sessions/a/b/github",
+        "github.sync",
+        "not_built",
+    ),
+    ("POST", "/api/webhooksx", "channels.delivery", "not_built"),
+    (
+        "POST",
+        "/api/sessions//review",
+        "sessions.review",
+        "not_built",
+    ),
+    (
+        "POST",
+        "/api/bots/templates//preview",
+        "bots.templates",
+        "not_built",
+    ),
+    (
+        "GET",
+        "/api/remote-image/a/b",
+        "images.remote_fetch",
+        "not_built",
+    ),
+    (
+        "GET",
+        "/api/bots/library/",
+        "bots.library_index",
+        "not_built",
+    ),
 ];
 
 struct Harness {

@@ -19,7 +19,7 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::ImagesRemoteFetch,
-        routes: &[route(Verb::Get, "/api/remote-image/*")],
+        routes: &[route(Verb::Get, "/api/remote-image/**")],
         state: not_built,
     },
     Row {
@@ -53,7 +53,7 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::AutomationsStarter,
-        routes: &[route(Verb::Post, "/api/projects/*/automations/starter")],
+        routes: &[route(Verb::Post, "/api/projects/**/automations/starter")],
         state: not_built,
     },
     Row {

@@ -5,10 +5,10 @@ pub(super) const ROWS: &[Row] = &[
         capability: Capability::GithubSync,
         routes: &[
             route(Verb::Get, "/api/github/connection"),
-            route(Verb::Post, "/api/projects/*/github/sync"),
+            route(Verb::Post, "/api/projects/**/github/sync"),
             route(Verb::Get, "/api/prs/**"),
-            route(Verb::Get, "/api/sessions/*/github"),
-            route(Verb::Get, "/api/projects/*/github/issues/*"),
+            route(Verb::Get, "/api/sessions/**/github"),
+            route(Verb::Get, "/api/projects/**/github/issues/*"),
         ],
         state: not_built,
     },

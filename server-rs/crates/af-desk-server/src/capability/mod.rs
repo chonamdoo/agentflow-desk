@@ -333,40 +333,49 @@ pub fn snapshot_value(probe: &ProbeCtx<'_>) -> Value {
 }
 
 fn path_matches(pattern: &str, path: &str) -> bool {
-    let (pattern_head, pattern_rest) = split_segment(pattern);
-    let (path_head, path_rest) = split_segment(path);
-    match pattern_head {
-        None => path_head.is_none(),
-        Some("**") => {
-            let mut remaining = path;
-            loop {
-                let (head, rest) = split_segment(remaining);
-                if head.is_none() {
-                    return false;
-                }
-                if path_matches(pattern_rest, rest) {
-                    return true;
-                }
-                remaining = rest;
-            }
-        }
-        Some(expected) => match path_head {
-            Some(actual) if expected == "*" || expected == actual => {
-                path_matches(pattern_rest, path_rest)
-            }
-            _ => false,
-        },
-    }
+    segments_match(segments(pattern), segments(path))
 }
 
-fn split_segment(path: &str) -> (Option<&str>, &str) {
-    let trimmed = path.trim_start_matches('/');
-    if trimmed.is_empty() {
-        return (None, trimmed);
+fn segments(path: &str) -> Option<&str> {
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn split_first(segments: Option<&str>) -> Option<(&str, Option<&str>)> {
+    let joined = segments?;
+    Some(match joined.split_once('/') {
+        Some((head, rest)) => (head, Some(rest)),
+        None => (joined, None),
+    })
+}
+
+fn segments_match(pattern: Option<&str>, path: Option<&str>) -> bool {
+    let Some((expected, pattern_rest)) = split_first(pattern) else {
+        return path.is_none();
+    };
+    if expected == "**" {
+        let mut remaining = path;
+        loop {
+            if segments_match(pattern_rest, remaining) {
+                return true;
+            }
+            match split_first(remaining) {
+                Some((_, rest)) => remaining = rest,
+                None => return false,
+            }
+        }
     }
-    match trimmed.find('/') {
-        Some(idx) => (Some(&trimmed[..idx]), &trimmed[idx..]),
-        None => (Some(trimmed), ""),
+    let Some((actual, path_rest)) = split_first(path) else {
+        return false;
+    };
+    segment_matches(expected, actual) && segments_match(pattern_rest, path_rest)
+}
+
+fn segment_matches(expected: &str, actual: &str) -> bool {
+    match expected.strip_suffix('*') {
+        Some(prefix) => actual.starts_with(prefix),
+        None => expected == actual,
     }
 }
 
@@ -384,6 +393,10 @@ mod tests {
             "/api/sessions/*/review",
             "/api/sessions/s1/review/"
         ));
+        assert!(path_matches(
+            "/api/sessions/*/review",
+            "/api/sessions//review"
+        ));
         assert!(!path_matches(
             "/api/sessions/*/review",
             "/api/sessions/review"
@@ -393,12 +406,21 @@ mod tests {
             "/api/sessions/a/b/review"
         ));
         assert!(path_matches("/api/prs/**/merge", "/api/prs/o/r/7/merge"));
-        assert!(!path_matches("/api/prs/**/merge", "/api/prs/merge"));
+        assert!(path_matches("/api/prs/**/merge", "/api/prs/merge"));
+        assert!(path_matches("/api/prs/**/merge", "/api/prs//merge"));
+        assert!(path_matches("/api/prs/**", "/api/prs/"));
         assert!(path_matches("/api/bots/packs/**", "/api/bots/packs/x/y"));
-        assert!(!path_matches("/api/bots/packs/**", "/api/bots/packs"));
+        assert!(path_matches("/api/bots/packs/**", "/api/bots/packs"));
+        assert!(path_matches("/api/webhooks*/**", "/api/webhooksx"));
+        assert!(path_matches("/api/webhooks*/**", "/api/webhooks/a/b"));
+        assert!(!path_matches("/api/webhooks*/**", "/api/webhook"));
         assert!(!path_matches(
             "/api/bots/*/workflows/*/**",
             "/api/bots/workflows/wf-1/handoffs/ho-1/complete"
+        ));
+        assert!(!path_matches(
+            "/api/bots/*/workflows/*",
+            "/api/bots/workflows/wf-1"
         ));
     }
 

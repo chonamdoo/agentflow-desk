@@ -4,8 +4,8 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::WorkbenchBrowser,
         routes: &[
-            route(Verb::Any, "/api/sessions/*/browser/**"),
-            route(Verb::Get, "/api/browser/dev-servers"),
+            route(Verb::Any, "/api/sessions/**/browser/**"),
+            route(Verb::Any, "/api/browser/**"),
             route(Verb::Any, "/ws/browser"),
         ],
         state: not_built,
