@@ -17,9 +17,9 @@ use tokio::sync::watch;
 use crate::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, execute_bot_turn, prepare_bot_chat_turn,
 };
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
-use crate::routes_batch4::{Batch4State, sync_db_events_and_notify};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 const MAX_CALENDAR_WINDOW_MS: i64 = 62 * 86_400_000;
@@ -50,10 +50,7 @@ impl ParsedCron {
     pub fn parse(expr: &str) -> Result<Self, String> {
         let fields: Vec<&str> = expr.split_whitespace().collect();
         if fields.len() != 5 {
-            return Err(format!(
-                "Expected 5 cron fields, got {}",
-                fields.len()
-            ));
+            return Err(format!("Expected 5 cron fields, got {}", fields.len()));
         }
 
         let mut minutes = [false; 60];
@@ -166,10 +163,7 @@ impl ParsedCron {
             let hour = cur_naive.hour() as usize;
             if !self.hours[hour] {
                 if let Some(next_h) = ((hour + 1)..24).find(|&h| self.hours[h]) {
-                    let Some(next) = cur_naive
-                        .date()
-                        .and_hms_opt(next_h as u32, 0, 0)
-                    else {
+                    let Some(next) = cur_naive.date().and_hms_opt(next_h as u32, 0, 0) else {
                         break;
                     };
                     cur_naive = next;
@@ -185,9 +179,7 @@ impl ParsedCron {
             let minute = cur_naive.minute() as usize;
             if !self.minutes[minute] {
                 if let Some(next_m) = ((minute + 1)..60).find(|&m| self.minutes[m]) {
-                    let Some(next) = cur_naive
-                        .date()
-                        .and_hms_opt(hour as u32, next_m as u32, 0)
+                    let Some(next) = cur_naive.date().and_hms_opt(hour as u32, next_m as u32, 0)
                     else {
                         break;
                     };
@@ -771,34 +763,22 @@ pub fn build_schedule_calendar(
         let meta = routine.get("meta").cloned().unwrap_or_else(|| json!({}));
         let title = routine_title(routine);
         let summary = format_schedule_summary(&meta);
-        routine_index.insert((bot_id.clone(), routine_id.clone()), (title.clone(), summary.clone()));
+        routine_index.insert(
+            (bot_id.clone(), routine_id.clone()),
+            (title.clone(), summary.clone()),
+        );
     }
 
     for run in &historical_runs {
-        let run_id = run
-            .get("runId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let bot_id = run
-            .get("botId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let bot_name = run
-            .get("botName")
-            .and_then(Value::as_str)
-            .unwrap_or(bot_id);
-        let bot_avatar_key = run
-            .get("botAvatarKey")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let run_id = run.get("runId").and_then(Value::as_str).unwrap_or_default();
+        let bot_id = run.get("botId").and_then(Value::as_str).unwrap_or_default();
+        let bot_name = run.get("botName").and_then(Value::as_str).unwrap_or(bot_id);
+        let bot_avatar_key = run.get("botAvatarKey").cloned().unwrap_or(Value::Null);
         let routine_id = run
             .get("routineId")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let created_at = run
-            .get("createdAt")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let created_at = run.get("createdAt").and_then(Value::as_i64).unwrap_or(0);
         let state = run
             .get("state")
             .and_then(Value::as_str)
@@ -841,10 +821,7 @@ pub fn build_schedule_calendar(
             .get("botName")
             .and_then(Value::as_str)
             .unwrap_or(bot_id);
-        let bot_avatar_key = routine
-            .get("botAvatarKey")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let bot_avatar_key = routine.get("botAvatarKey").cloned().unwrap_or(Value::Null);
         let routine_id = routine
             .get("routineId")
             .and_then(Value::as_str)
@@ -922,14 +899,8 @@ pub fn build_schedule_calendar(
             .filter(|s| !s.is_empty())
             .map(|s| Value::String(s.to_string()))
             .unwrap_or(Value::Null);
-        let days_of_week = meta
-            .get("daysOfWeek")
-            .cloned()
-            .unwrap_or(Value::Null);
-        let day_of_month = meta
-            .get("dayOfMonth")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let days_of_week = meta.get("daysOfWeek").cloned().unwrap_or(Value::Null);
+        let day_of_month = meta.get("dayOfMonth").cloned().unwrap_or(Value::Null);
 
         routine_items.push(json!({
             "routineId": routine_id,
@@ -1027,18 +998,9 @@ pub fn build_schedule_calendar(
         if upcoming.len() >= query.upcoming_limit {
             break;
         }
-        let bot_id = run
-            .get("botId")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let bot_name = run
-            .get("botName")
-            .and_then(Value::as_str)
-            .unwrap_or(bot_id);
-        let bot_avatar_key = run
-            .get("botAvatarKey")
-            .cloned()
-            .unwrap_or(Value::Null);
+        let bot_id = run.get("botId").and_then(Value::as_str).unwrap_or_default();
+        let bot_name = run.get("botName").and_then(Value::as_str).unwrap_or(bot_id);
+        let bot_avatar_key = run.get("botAvatarKey").cloned().unwrap_or(Value::Null);
         let routine_id = run
             .get("routineId")
             .and_then(Value::as_str)
@@ -1222,10 +1184,7 @@ pub fn parse_natural_language_schedule(
                 json!(dom),
                 format!("{minute} {hour} {dom} * *"),
             )
-        } else if text.contains("평일")
-            || text.contains("주중")
-            || lower.contains("weekday")
-        {
+        } else if text.contains("평일") || text.contains("주중") || lower.contains("weekday") {
             (
                 "weekdays",
                 json!([1, 2, 3, 4, 5]),
@@ -1352,10 +1311,16 @@ fn parse_interval_expression(text: &str, lower: &str) -> Option<(String, String)
         {
             let unit = tokens[idx + 2].trim_matches(|c: char| !c.is_ascii_alphabetic());
             if matches!(unit, "min" | "mins" | "minute" | "minutes") && (1..=59).contains(&num) {
-                return Some((format!("*/{num} * * * *"), strip_leading_schedule_tokens(text)));
+                return Some((
+                    format!("*/{num} * * * *"),
+                    strip_leading_schedule_tokens(text),
+                ));
             }
             if matches!(unit, "hr" | "hrs" | "hour" | "hours") && (1..=23).contains(&num) {
-                return Some((format!("0 */{num} * * *"), strip_leading_schedule_tokens(text)));
+                return Some((
+                    format!("0 */{num} * * *"),
+                    strip_leading_schedule_tokens(text),
+                ));
             }
         }
     }
@@ -1656,16 +1621,18 @@ pub async fn handle_parse_schedule_route(
         .get("nowMs")
         .and_then(Value::as_i64)
         .unwrap_or_else(now_millis);
-    Some(match parse_natural_language_schedule(text, tz_offset_minutes, now_ms) {
-        Ok(parsed) => json_response_opts(StatusCode::OK, &parsed, ctx.csp_host, ctx.skip_csp),
-        Err(msg) => json_error_opts(
-            StatusCode::BAD_REQUEST,
-            "invalid_schedule_text",
-            &msg,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
-    })
+    Some(
+        match parse_natural_language_schedule(text, tz_offset_minutes, now_ms) {
+            Ok(parsed) => json_response_opts(StatusCode::OK, &parsed, ctx.csp_host, ctx.skip_csp),
+            Err(msg) => json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_schedule_text",
+                &msg,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
+        },
+    )
 }
 
 /// Tracks per-routine dispatch cursors across background scheduler ticks.
@@ -1774,22 +1741,14 @@ pub fn collect_due_routine_slots(
             .get("missedPolicy")
             .and_then(Value::as_str)
             .unwrap_or("skip");
-        let max_catch_up = meta
-            .get("maxCatchUp")
-            .and_then(Value::as_u64)
-            .unwrap_or(1) as usize;
+        let max_catch_up = meta.get("maxCatchUp").and_then(Value::as_u64).unwrap_or(1) as usize;
         let lookback_floor = match missed_policy.trim().to_ascii_lowercase().as_str() {
             "catch_up" | "run_once" => now_ms.saturating_sub(86_400_000),
             _ => now_ms.saturating_sub(DEFAULT_MISSED_GRACE_MS),
         };
         let expand_start = since_ms.saturating_add(1).max(lookback_floor);
-        let window_occurrences = expand_routine_occurrences(
-            &meta,
-            expand_start,
-            now_ms,
-            0,
-            MAX_OCCURRENCES_PER_ROUTINE,
-        );
+        let window_occurrences =
+            expand_routine_occurrences(&meta, expand_start, now_ms, 0, MAX_OCCURRENCES_PER_ROUTINE);
         if window_occurrences.is_empty() {
             continue;
         }
@@ -1986,13 +1945,21 @@ async fn execute_dispatched_routine_run(
         }
         Ok((_, None)) => {
             let finish_id = run_id.clone();
-            let _ = run_db(&runtime.db, move |db| db.finish_bot_run(&finish_id, "DONE", None)).await;
+            let _ = run_db(&runtime.db, move |db| {
+                db.finish_bot_run(&finish_id, "DONE", None)
+            })
+            .await;
             sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
             return;
         }
         Err(err) => {
-            let terminal_state = if matches!(err, DbError::Forbidden { code: "estop_active", .. })
-            {
+            let terminal_state = if matches!(
+                err,
+                DbError::Forbidden {
+                    code: "estop_active",
+                    ..
+                }
+            ) {
                 "ESTOPPED"
             } else {
                 "FAILED"
@@ -2221,7 +2188,13 @@ mod tests {
         let mo_cron_start = ts_ms("2026-11-01T00:00:00+09:00");
         let mo_cron_end = ts_ms("2026-11-30T23:59:59+09:00");
         assert_eq!(
-            expand_routine_occurrences(&monthly_cron_only_time, mo_cron_start, mo_cron_end, 540, 10),
+            expand_routine_occurrences(
+                &monthly_cron_only_time,
+                mo_cron_start,
+                mo_cron_end,
+                540,
+                10
+            ),
             vec![ts_ms("2026-11-15T14:30:00+09:00")]
         );
         assert_eq!(
@@ -2277,7 +2250,10 @@ mod tests {
         assert!(select_due_slots(&slots, now_stale, "skip", 3).is_empty());
 
         let now_fresh = 1_200_000;
-        assert_eq!(select_due_slots(&slots, now_fresh, "skip", 3), vec![1_180_000]);
+        assert_eq!(
+            select_due_slots(&slots, now_fresh, "skip", 3),
+            vec![1_180_000]
+        );
         assert_eq!(
             select_due_slots(&slots, now_stale, "run_once", 3),
             vec![1_180_000]
@@ -2341,8 +2317,8 @@ mod tests {
             BotChatRuntime, RoutineSchedulerState, collect_due_routine_slots,
             dispatch_bot_routine_run,
         };
+        use crate::event_hub::Batch4State;
         use crate::routes_batch3::Batch3State;
-        use crate::routes_batch4::Batch4State;
 
         let dir = std::env::temp_dir().join(format!("sched-dispatch-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
@@ -2394,8 +2370,8 @@ mod tests {
 
         let t0 = 1_764_000_000_000i64;
         let mut sched_state = RoutineSchedulerState::new(t0 - 10_000);
-        let due = collect_due_routine_slots(&db, &mut sched_state, t0 + 905_000)
-            .expect("collect due");
+        let due =
+            collect_due_routine_slots(&db, &mut sched_state, t0 + 905_000).expect("collect due");
         assert_eq!(due.len(), 1);
 
         let runtime = BotChatRuntime {
@@ -2443,11 +2419,10 @@ mod tests {
             .list_bot_chat_messages(&bot_id, None)
             .expect("list messages");
         assert!(
-            msgs.iter()
-                .any(|m| m["role"] == "assistant"
-                    && m["content"]
-                        .as_str()
-                        .is_some_and(|c| c.contains("2단계 · 자동 실행 결과"))),
+            msgs.iter().any(|m| m["role"] == "assistant"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("2단계 · 자동 실행 결과"))),
             "expected deep drill combined result in bot messages"
         );
 
@@ -2480,8 +2455,8 @@ mod tests {
         use af_desk_db::DeskDb;
 
         use super::{BotChatRuntime, dispatch_bot_routine_run};
+        use crate::event_hub::Batch4State;
         use crate::routes_batch3::Batch3State;
-        use crate::routes_batch4::Batch4State;
 
         let dir = std::env::temp_dir().join(format!("sched-perm-deny-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
@@ -2551,14 +2526,10 @@ mod tests {
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
-        let run = dispatch_bot_routine_run(
-            runtime,
-            bot_id.clone(),
-            "rt-perm-guard".to_string(),
-            None,
-        )
-        .await
-        .expect("dispatch routine run");
+        let run =
+            dispatch_bot_routine_run(runtime, bot_id.clone(), "rt-perm-guard".to_string(), None)
+                .await
+                .expect("dispatch routine run");
         let run_id = run["runId"].as_str().expect("runId").to_string();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -2582,9 +2553,18 @@ mod tests {
 
         let transcript = fs::read_to_string(&log).expect("read transcript");
         assert!(transcript.contains(r#""optionId":"deny""#), "{transcript}");
-        assert!(transcript.contains(r#""outcome":"cancelled""#), "{transcript}");
-        assert!(!transcript.contains(r#""optionId":"allow""#), "{transcript}");
-        assert!(!transcript.contains(r#""optionId":"always""#), "{transcript}");
+        assert!(
+            transcript.contains(r#""outcome":"cancelled""#),
+            "{transcript}"
+        );
+        assert!(
+            !transcript.contains(r#""optionId":"allow""#),
+            "{transcript}"
+        );
+        assert!(
+            !transcript.contains(r#""optionId":"always""#),
+            "{transcript}"
+        );
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");
@@ -2619,16 +2599,14 @@ mod tests {
         assert_eq!(weekly["timeOfDay"], "14:30");
         assert_eq!(weekly["cron"], "30 14 * * 1,3,5");
 
-        let monthly =
-            parse_natural_language_schedule("매월 15일 오전 8시 비용 점검", 540, now)
-                .expect("parse monthly");
+        let monthly = parse_natural_language_schedule("매월 15일 오전 8시 비용 점검", 540, now)
+            .expect("parse monthly");
         assert_eq!(monthly["scheduleMode"], "monthly");
         assert_eq!(monthly["dayOfMonth"], 15);
         assert_eq!(monthly["cron"], "0 8 15 * *");
 
-        let interval =
-            parse_natural_language_schedule("30분마다 서버 상태 확인", 540, now)
-                .expect("parse interval");
+        let interval = parse_natural_language_schedule("30분마다 서버 상태 확인", 540, now)
+            .expect("parse interval");
         assert_eq!(interval["scheduleMode"], "custom");
         assert_eq!(interval["cron"], "*/30 * * * *");
 
@@ -2756,14 +2734,10 @@ mod tests {
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
-        let run = dispatch_bot_routine_run(
-            runtime,
-            bot_id.clone(),
-            "rt-deep-compare".to_string(),
-            None,
-        )
-        .await
-        .expect("dispatch");
+        let run =
+            dispatch_bot_routine_run(runtime, bot_id.clone(), "rt-deep-compare".to_string(), None)
+                .await
+                .expect("dispatch");
         let run_id = run["runId"].as_str().expect("runId").to_string();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -2774,7 +2748,10 @@ mod tests {
             {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for deep drill routine");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for deep drill routine"
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
@@ -2782,7 +2759,10 @@ mod tests {
             .expect("read counter")
             .lines()
             .count();
-        assert_eq!(call_count, 2, "routine deepDrill must execute both Pass 1 and Pass 2");
+        assert_eq!(
+            call_count, 2,
+            "routine deepDrill must execute both Pass 1 and Pass 2"
+        );
 
         drop(db);
         fs::remove_dir_all(dir).expect("cleanup");

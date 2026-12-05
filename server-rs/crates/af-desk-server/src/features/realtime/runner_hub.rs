@@ -17,8 +17,9 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::routes_batch1::run_db;
-use crate::routes_batch4::{Batch4HttpContext, Batch4State, sync_db_events_and_notify};
+use crate::routes_batch4::Batch4HttpContext;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 pub const RUNNER_WIRE_VERSION: u32 = 1;

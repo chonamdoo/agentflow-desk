@@ -4,23 +4,23 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use af_desk_db::{BotMessagePhase, DeskDb};
 use af_desk_db::history_paging::TOOL_OUTPUT_STORED_MAX_BYTES;
+use af_desk_db::rusqlite::params;
 use af_desk_db::write::now_millis;
+use af_desk_db::{BotMessagePhase, DeskDb};
 use af_desk_server::bot_chat_runner::{
     compact_bot_conversation_checkpoint, should_reseed_bot_resume,
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::disk_guard::{DiskGuard, StorageGate};
+use af_desk_server::event_hub::Batch4State;
 use af_desk_server::lock::DeskServerLock;
-use af_desk_server::routes_batch4::Batch4State;
 use af_desk_server::server::{RunningServer, spawn_server};
 use af_desk_server::storage_maintenance_task::run_storage_maintenance_tick;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
-use af_desk_db::rusqlite::params;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
@@ -158,8 +158,11 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
         .expect("nextBeforeSeq string")
         .to_string();
 
-    db.send_p4_room_message("room-page-e2e", &json!({ "content": "inserted mid-scroll" }))
-        .expect("insert mid-scroll");
+    db.send_p4_room_message(
+        "room-page-e2e",
+        &json!({ "content": "inserted mid-scroll" }),
+    )
+    .expect("insert mid-scroll");
 
     let (st, page2) = fixture
         .request(
@@ -272,10 +275,19 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
     assert_eq!(st, StatusCode::OK, "{blob_resp}");
     assert_eq!(blob_resp["byteLen"], TOOL_OUTPUT_STORED_MAX_BYTES as i64);
     assert_eq!(blob_resp["truncated"], true);
-    assert!(!blob_resp["content"].as_str().unwrap_or("").contains("sk-ant-api03"));
+    assert!(
+        !blob_resp["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("sk-ant-api03")
+    );
 
     let (st, missing_blob) = fixture
-        .request(Method::GET, "/api/bots/tool-output/tblob_missing", Value::Null)
+        .request(
+            Method::GET,
+            "/api/bots/tool-output/tblob_missing",
+            Value::Null,
+        )
         .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{missing_blob}");
     assert_eq!(missing_blob["error"]["code"], "blob_not_found");
@@ -318,7 +330,10 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
     assert_eq!(st, StatusCode::CREATED, "{ok_backup}");
     assert_eq!(ok_backup["integrityOk"], true);
     assert_eq!(ok_backup["foreignKeysOk"], true);
-    assert!(ok_backup.get("path").is_none(), "must not leak absolute server path");
+    assert!(
+        ok_backup.get("path").is_none(),
+        "must not leak absolute server path"
+    );
     let file_name = ok_backup["fileName"].as_str().expect("backup fileName");
     assert!(!file_name.contains('/') && !file_name.contains('\\'));
     let backup_path = fixture.root.join("data").join("backups").join(file_name);
@@ -466,14 +481,13 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
         })
         .expect("temp_blob registered and pinned from real attachment upload");
     assert!(registered_blobs >= 1);
-    assert!(pinned_blobs >= 1, "committed attachments must be pinned against 24h auto-deletion");
+    assert!(
+        pinned_blobs >= 1,
+        "committed attachments must be pinned against 24h auto-deletion"
+    );
 
     let (st, del_room) = fixture
-        .request(
-            Method::DELETE,
-            "/api/bots/rooms/room-page-e2e",
-            Value::Null,
-        )
+        .request(Method::DELETE, "/api/bots/rooms/room-page-e2e", Value::Null)
         .await;
     assert_eq!(st, StatusCode::OK, "{del_room}");
     assert_eq!(del_room["purgeQueued"], true);
@@ -487,7 +501,10 @@ async fn room_and_bot_cursor_paging_tool_output_blobs_and_verified_backups_work(
             .map_err(Into::into)
         })
         .expect("query pins after room delete");
-    assert_eq!(remaining_room_pins, 0, "room delete must unpin room attachments for GC");
+    assert_eq!(
+        remaining_room_pins, 0,
+        "room delete must unpin room attachments for GC"
+    );
     let (st, gone_room) = fixture
         .request(Method::GET, "/api/bots/rooms/room-page-e2e", Value::Null)
         .await;
@@ -680,9 +697,8 @@ async fn dc1_compaction_excludes_approval_and_run_messages_and_estop_guards_main
     })
     .expect("seed dc1 conversation");
 
-    let blocked_estop =
-        compact_bot_conversation_checkpoint(&db, "bot-dc1", "conv-dc1", 26, true)
-            .expect("compact under estop");
+    let blocked_estop = compact_bot_conversation_checkpoint(&db, "bot-dc1", "conv-dc1", 26, true)
+        .expect("compact under estop");
     assert!(blocked_estop.is_none());
 
     let no_resume_compact = af_desk_server::bot_chat_runner::resolve_bot_resume_decision(
@@ -716,10 +732,9 @@ async fn dc1_compaction_excludes_approval_and_run_messages_and_estop_guards_main
     assert!(!cp.summary.contains("sk-ant-api03"));
     assert!(cp.summary.contains("Ordinary research finding"));
 
-    let estop_readonly =
-        compact_bot_conversation_checkpoint(&db, "bot-dc1", "conv-dc1", 26, true)
-            .expect("read existing checkpoint under estop")
-            .expect("existing checkpoint must remain readable during estop");
+    let estop_readonly = compact_bot_conversation_checkpoint(&db, "bot-dc1", "conv-dc1", 26, true)
+        .expect("read existing checkpoint under estop")
+        .expect("existing checkpoint must remain readable during estop");
     assert_eq!(estop_readonly.summary, cp.summary);
 
     let reseed = af_desk_server::bot_chat_runner::resolve_bot_resume_decision(
@@ -797,15 +812,9 @@ async fn dc1_compaction_excludes_approval_and_run_messages_and_estop_guards_main
     let disk_guard = Arc::new(DiskGuard::new());
     disk_guard.set_override_free_bytes(Some((19u64 * 1024 * 1024 * 1024) / 10));
 
-    let report = run_storage_maintenance_tick(
-        &db,
-        &realtime,
-        &gate,
-        &disk_guard,
-        &root,
-        &["realtime_hub"],
-    )
-    .await;
+    let report =
+        run_storage_maintenance_tick(&db, &realtime, &gate, &disk_guard, &root, &["realtime_hub"])
+            .await;
     assert!(report.estop_active);
     assert_eq!(report.skipped_estop_screenshots, 1);
     assert!(report.skipped_low_disk);
@@ -847,7 +856,10 @@ async fn server_acquires_lock_before_opening_sqlite_database() {
     .err()
     .expect("second server must fail on lock contention");
     let msg = err.to_string().to_ascii_lowercase();
-    assert!(msg.contains("lock") || msg.contains("running"), "unexpected error: {msg}");
+    assert!(
+        msg.contains("lock") || msg.contains("running"),
+        "unexpected error: {msg}"
+    );
     assert!(
         !data_dir.join("agentflow.db").exists(),
         "server must fail lock acquisition BEFORE creating/opening SQLite DB"
@@ -894,7 +906,10 @@ async fn server_acquires_lock_before_opening_sqlite_database() {
         conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))
             .expect("read auto_vacuum mode")
     };
-    assert_eq!(mode, 2, "startup must migrate legacy DB to auto_vacuum=INCREMENTAL before open");
+    assert_eq!(
+        mode, 2,
+        "startup must migrate legacy DB to auto_vacuum=INCREMENTAL before open"
+    );
     started.shutdown().await;
 
     let _ = fs::remove_dir_all(root);

@@ -195,6 +195,10 @@ pub struct EligibilityInput {
     #[serde(default)]
     pub breaker_causes: Vec<String>,
     #[serde(default)]
+    pub breaker_inputs_sha256: Option<String>,
+    #[serde(default)]
+    pub breaker_trip_id: Option<String>,
+    #[serde(default)]
     pub allow_standard_human_requested: bool,
     #[serde(default = "default_trusted_requesters")]
     pub trusted_requesters: Vec<String>,
@@ -235,6 +239,10 @@ pub struct EligibilityReport {
     pub reasons: Vec<EligibilityReason>,
     pub head_sha: String,
     pub tier: RiskTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker_inputs_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker_trip_id: Option<String>,
 }
 
 pub fn evaluate_eligibility(
@@ -325,6 +333,8 @@ pub fn evaluate_eligibility(
         reasons,
         head_sha: input.current_head_sha.clone(),
         tier: input.tier_outcome.tier,
+        breaker_inputs_sha256: input.breaker_inputs_sha256.clone(),
+        breaker_trip_id: input.breaker_trip_id.clone(),
     }
 }
 

@@ -172,7 +172,7 @@ fi
 
 echo "==> [2.5/4] Verifying Desk Feature Map selector and route integrity"
 "${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}"
-"${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}" --feature-map "skills/desk/control-desk/1.0.1/references/desk-feature-map.md"
+"${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}" --feature-map "skills/desk/control-desk/1.0.2/references/desk-feature-map.md"
 "${FEATURE_MAP_CHECK_BIN}" --repo-root "${REPO_ROOT}" --self-test
 
 SKILLEVALUATOR_BIN=""
