@@ -5896,8 +5896,7 @@ mod tests {
     #[test]
     fn provider_resolution_keeps_explicit_enabled_preferences_and_skips_disabled_providers() {
         let dir = std::env::temp_dir().join(format!("bot-provider-{}", uuid::Uuid::new_v4()));
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("database");
         db.create_bot(&json!({"botId": "drill"})).expect("bot");
         assert_eq!(
@@ -6408,8 +6407,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("bot-sem-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
         let state = Arc::new(Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
@@ -6531,8 +6529,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
         let dir = std::env::temp_dir().join(format!("bot-deleg-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
         let state = Arc::new(Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
@@ -6840,8 +6837,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
         let dir = std::env::temp_dir().join(format!("bot-subpool-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
 
         db.create_bot(&json!({
@@ -7002,8 +6998,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
     fn subagent_pool_never_auto_pools_or_fails_over_onto_agy_but_keeps_manual_agy_slots() {
         let dir = std::env::temp_dir().join(format!("bot-agy-pool-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
         db.create_bot(&json!({"botId": "agy-pool", "slug": "agy-pool", "agentHarness": "codex"}))
             .expect("bot");
@@ -7188,8 +7183,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
     fn manual_subagent_slots_reject_archived_deleted_and_missing_key_accounts() {
         let dir = std::env::temp_dir().join(format!("bot-acc-reject-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("dir");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db");
 
         db.create_provider_account(&json!({
@@ -7276,8 +7270,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
     async fn resolve_account_runtime_env_injects_vault_api_keys_and_fails_closed() {
         let dir = std::env::temp_dir().join(format!("bot-env-bind-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("dir");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
 
         db.create_provider_account(&json!({
@@ -7700,8 +7693,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
 
         let dir = std::env::temp_dir().join(format!("bot-acp-cancel-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
         let state = Arc::new(Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
@@ -7878,8 +7870,7 @@ done
 
         let dir = std::env::temp_dir().join(format!("bot-precancel-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
         let state = Arc::new(Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
@@ -8044,8 +8035,7 @@ done
         )
         .expect("write project instructions");
 
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             Arc::new(DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db"));
         let bot = db
@@ -8264,8 +8254,7 @@ done
 
     #[tokio::test]
     async fn secret_in_tool_events_fallback_clears_tool_events_and_persists_failed_phase() {
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("open db"));
         db.create_bot(&json!({
             "botId": "bot-secret-tool-ev",

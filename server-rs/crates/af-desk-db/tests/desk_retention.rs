@@ -19,7 +19,7 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 fn open_temp_db(tag: &str) -> (PathBuf, PathBuf, DeskDb) {

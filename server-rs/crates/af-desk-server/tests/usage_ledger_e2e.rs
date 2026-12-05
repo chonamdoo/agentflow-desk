@@ -40,10 +40,7 @@ impl Fixture {
                 lock_home,
                 data_dir: Some(root.join("data")),
                 web_dir: None,
-                migrations_dir: Some(
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../../app/apps/server/drizzle"),
-                ),
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
                 version: "usage-ledger-e2e".to_string(),
                 instance_id: "usage-ledger-e2e".to_string(),
                 attach_port: None,

@@ -1798,8 +1798,7 @@ mod tests {
         use crate::routes_batch4::Batch4State;
         use crate::routes_wave0::HostRuntimeState;
 
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
         let (session, _) = db
             .create_session(&json!({ "provider": "claude", "cwd": "/tmp/ws" }))

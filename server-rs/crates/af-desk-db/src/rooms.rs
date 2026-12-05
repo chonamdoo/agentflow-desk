@@ -3683,13 +3683,10 @@ impl DeskDb {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     fn test_db() -> DeskDb {
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = crate::test_support::migrations_dir();
         DeskDb::open_in_memory(Some(&migrations)).expect("open in-memory db")
     }
 

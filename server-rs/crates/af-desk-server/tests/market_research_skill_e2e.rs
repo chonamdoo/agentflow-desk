@@ -18,7 +18,7 @@ use tokio::net::TcpStream;
 const TOKEN: &str = "market-research-skill-test-token-0123456789";
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 async fn start_server(root: &Path) -> RunningServer {

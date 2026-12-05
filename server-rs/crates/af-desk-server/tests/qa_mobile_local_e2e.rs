@@ -212,8 +212,7 @@ fi
         let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
         let server_path = format!("{}:{base_path}", bin_dir.display());
         let bin = env!("CARGO_BIN_EXE_af-desk-server");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
 
         let mut child = StdCommand::new(bin)
             .args([

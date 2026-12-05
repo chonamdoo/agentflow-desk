@@ -136,6 +136,7 @@ pub fn find_migrations_dir(explicit: Option<&Path>) -> Result<PathBuf, DbError> 
     }
     let mut candidates = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("server-rs/crates/af-desk-db/migrations"));
         candidates.push(cwd.join("drizzle"));
         candidates.push(cwd.join("apps/server/drizzle"));
         candidates.push(cwd.join("app/apps/server/drizzle"));
@@ -151,6 +152,7 @@ pub fn find_migrations_dir(explicit: Option<&Path>) -> Result<PathBuf, DbError> 
     }
     if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
         let base = PathBuf::from(manifest);
+        candidates.push(base.join("migrations"));
         candidates.push(base.join("../../../app/apps/server/drizzle"));
     }
     for cand in candidates {

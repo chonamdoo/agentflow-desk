@@ -45,10 +45,7 @@ impl TestFixture {
                 lock_home,
                 data_dir: Some(data_dir.clone()),
                 web_dir: None,
-                migrations_dir: Some(
-                    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                        .join("../../../app/apps/server/drizzle"),
-                ),
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
                 version: "phase2a-e2e".to_string(),
                 instance_id: "phase2a-e2e".to_string(),
                 attach_port: None,
@@ -77,10 +74,7 @@ impl TestFixture {
     fn open_db(&self) -> DeskDb {
         DeskDb::open(
             &self.data_dir.join("agentflow.db"),
-            Some(
-                &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../../app/apps/server/drizzle"),
-            ),
+            Some(&af_desk_db::test_support::migrations_dir()),
         )
         .expect("open db")
     }
@@ -947,8 +941,7 @@ async fn boot_reconciles_orphaned_rooms_and_resumes_active_af_delegation_poller(
         .expect("git init");
     assert!(git_ok.success());
 
-    let migrations_dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+    let migrations_dir = af_desk_db::test_support::migrations_dir();
     let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir)).expect("open db");
 
     db.create_project(&json!({

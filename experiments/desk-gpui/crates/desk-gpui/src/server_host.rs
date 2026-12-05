@@ -1029,7 +1029,7 @@ fn resolve_migrations_dir_with(
 ) -> Option<PathBuf> {
     resolve_bundled_or_repo_dir(
         &["../Resources/drizzle", "drizzle"],
-        "app/apps/server/drizzle",
+        "server-rs/crates/af-desk-db/migrations",
         current_exe,
         current_dir,
     )
@@ -2539,7 +2539,7 @@ mod tests {
 
         let repo_root = root.join("repo");
         let dev_cwd = repo_root.join("experiments/desk-gpui");
-        let repo_drizzle = repo_root.join("app/apps/server/drizzle");
+        let repo_drizzle = repo_root.join("server-rs/crates/af-desk-db/migrations");
         let repo_web = repo_root.join("app/apps/web/dist");
         fs::create_dir_all(&dev_cwd).expect("mkdir cwd");
         fs::create_dir_all(&repo_drizzle).expect("mkdir repo drizzle");

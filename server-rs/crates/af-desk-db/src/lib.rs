@@ -23,6 +23,7 @@ pub mod session_lifecycle;
 pub mod settings;
 pub mod skill_release;
 pub mod storage_maintenance;
+pub mod test_support;
 pub mod tool_schema;
 pub mod types;
 pub mod validation;

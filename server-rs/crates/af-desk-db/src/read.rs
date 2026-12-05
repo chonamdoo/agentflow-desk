@@ -3929,7 +3929,7 @@ mod tests {
     use crate::write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput};
 
     fn migrations_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+        crate::test_support::migrations_dir()
     }
 
     #[test]
