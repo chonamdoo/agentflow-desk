@@ -361,3 +361,18 @@ origin = "ADR-0028"
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/agy-forbidden-flags/positive"
 negative = ".agent-flow/checks/fixtures/agy-forbidden-flags/negative"
+
+[[rules]]
+id = "agy-no-text-driven-loop"
+kind = "check_adapter"
+mode = "blocking"
+enabled = true
+description = "parse_subagent_plan과 parse_room_response 호출이 agy(BotRouting::DeskMcpTools) 분기에 닿지 않고 agy는 text_only_one_shot=false를 유지한다"
+scope_globs = ["server-rs/crates/**/*.rs"]
+command = [".agent-flow/checks/agy-no-text-driven-loop.sh"]
+timeout_sec = 30
+origin = "ADR-0028"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/agy-no-text-driven-loop/positive"
+negative = ".agent-flow/checks/fixtures/agy-no-text-driven-loop/negative"
