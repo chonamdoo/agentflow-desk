@@ -229,7 +229,7 @@ impl TurnLauncher for AgyAdapter {
                 env,
                 env_remove,
             },
-            plan,
+            plan: Box::new(plan),
         }
     }
 }

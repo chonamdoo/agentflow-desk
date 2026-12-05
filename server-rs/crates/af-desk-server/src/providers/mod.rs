@@ -943,7 +943,7 @@ pub enum TurnTransport {
     },
     AcpSession {
         spawn: ProcessSpec,
-        plan: AcpTurnPlan,
+        plan: Box<AcpTurnPlan>,
     },
 }
 

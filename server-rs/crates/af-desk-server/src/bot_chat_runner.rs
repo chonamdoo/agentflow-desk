@@ -1849,7 +1849,7 @@ pub fn try_build_bot_pass_invocation(
                 args: spawn.args,
                 env: spawn.env,
                 env_remove: spawn.env_remove,
-                acp_turn: Some(plan),
+                acp_turn: Some(*plan),
             },
         });
     }

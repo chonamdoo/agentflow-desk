@@ -307,7 +307,7 @@ where
     enum CollectRaceOutcome {
         Cancelled,
         Collected(
-            Result<Result<CollectedChildOutput, std::io::Error>, tokio::time::error::Elapsed>,
+            Box<Result<Result<CollectedChildOutput, std::io::Error>, tokio::time::error::Elapsed>>,
         ),
     }
     let race_outcome = tokio::select! {
@@ -329,7 +329,7 @@ where
                 tracker,
                 on_progress,
             ),
-        ) => CollectRaceOutcome::Collected(outcome),
+        ) => CollectRaceOutcome::Collected(Box::new(outcome)),
     };
 
     let collected = match race_outcome {
@@ -343,7 +343,7 @@ where
             cli_err.usage = usage_sink.lock().ok().and_then(|g| g.clone()).map(Box::new);
             return Err(cli_err);
         }
-        CollectRaceOutcome::Collected(outcome) => outcome,
+        CollectRaceOutcome::Collected(outcome) => *outcome,
     };
 
     let CollectedChildOutput {
