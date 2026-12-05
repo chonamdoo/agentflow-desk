@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 use crate::Violation;
 use crate::lexer::{ByteRange, LexedFile};
@@ -76,6 +77,12 @@ struct Finding {
     trigger_lines: Vec<usize>,
     color_call: Option<usize>,
     message: String,
+}
+
+struct ConstDef {
+    keyword: usize,
+    literals: Vec<usize>,
+    nonzero: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -223,16 +230,13 @@ impl Scan<'_> {
         if self.is_exempt(start)
             || is_tuple_field(bytes, start)
             || is_array_length(bytes, start, stack)
+            || is_non_value_operand(bytes, start, end)
         {
             return;
         }
         let literal = &code[start..end];
         let line = self.line(start);
-        let context = context(stack);
-        if !matches!(context, Context::Color { .. }) && is_non_value_operand(bytes, start, end) {
-            return;
-        }
-        match context {
+        match context(stack) {
             Context::Design { call, method, open } => {
                 let is_frame_index = method
                     && call == FRAME_INDEX_METHOD
@@ -281,7 +285,7 @@ impl Scan<'_> {
         start: usize,
         end: usize,
         stack: &[Frame],
-        consts: &BTreeMap<&str, Vec<usize>>,
+        consts: &BTreeMap<&str, Vec<ConstDef>>,
         findings: &mut Vec<Finding>,
     ) {
         if self.is_exempt(start) {
@@ -293,7 +297,7 @@ impl Scan<'_> {
         if COLOR_STRUCTS.contains(&name)
             && bytes.get(brace) == Some(&b'{')
             && !is_type_position(code, start)
-            && !is_struct_pattern(code, brace)
+            && !is_struct_pattern(code, start, brace)
         {
             let line = self.line(start);
             findings.push(Finding {
@@ -309,19 +313,25 @@ impl Scan<'_> {
         let Some(defs) = consts.get(name) else {
             return;
         };
-        if !is_local_reference(code, start) {
+        if !is_local_reference(code, start) || is_non_value_operand(bytes, start, end) {
             return;
         }
-        let (call, open) = match context(stack) {
-            Context::Design { call, open, .. } if !is_non_value_operand(bytes, start, end) => {
-                (call, open)
-            }
-            Context::Color { call, open } => (call, open),
+        let (call, open, is_color) = match context(stack) {
+            Context::Design { call, open, .. } => (call, open, false),
+            Context::Color { call, open } => (call, open, true),
             _ => return,
         };
+        let defs: Vec<&ConstDef> = defs.iter().filter(|def| is_color || def.nonzero).collect();
+        if defs.is_empty() {
+            return;
+        }
         let line = self.line(start);
         let mut trigger_lines = vec![line, self.line(open)];
-        trigger_lines.extend(defs.iter().map(|&def| self.line(def)));
+        trigger_lines.extend(
+            defs.iter()
+                .flat_map(|def| std::iter::once(def.keyword).chain(def.literals.iter().copied()))
+                .map(|offset| self.line(offset)),
+        );
         findings.push(Finding {
             line,
             trigger_lines,
@@ -332,9 +342,9 @@ impl Scan<'_> {
         });
     }
 
-    fn literal_initialized_consts<'c>(&self, code: &'c str) -> BTreeMap<&'c str, Vec<usize>> {
+    fn literal_initialized_consts<'c>(&self, code: &'c str) -> BTreeMap<&'c str, Vec<ConstDef>> {
         let bytes = code.as_bytes();
-        let mut consts: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        let mut consts: BTreeMap<&str, Vec<ConstDef>> = BTreeMap::new();
         let mut i = 0usize;
         while i < bytes.len() {
             if !(is_ident_start(bytes[i]) && is_word_start(bytes, i)) {
@@ -348,9 +358,15 @@ impl Scan<'_> {
                 && !self.is_exempt(i)
                 && let Some((name, init)) = const_name_and_initializer(code, end)
                 && name != UNNAMED_CONST
-                && contains_nonzero_literal(init)
             {
-                consts.entry(name).or_default().push(i);
+                let literals = initializer_literals(code, init);
+                if !literals.is_empty() {
+                    consts.entry(name).or_default().push(ConstDef {
+                        keyword: i,
+                        nonzero: literals.iter().any(|&(_, nonzero)| nonzero),
+                        literals: literals.into_iter().map(|(offset, _)| offset).collect(),
+                    });
+                }
             }
             i = end;
         }
@@ -405,7 +421,7 @@ fn classify_call(code: &str, open: usize) -> Frame {
         return Frame::Other;
     }
     let start = ident_start_before(bytes, end);
-    if !is_word_start(bytes, start) {
+    if !is_word_start(bytes, start) || is_preceded_by_keyword(code, start, "fn") {
         return Frame::Other;
     }
     let name = &code[start..end];
@@ -444,24 +460,67 @@ fn classify_bracket(code: &str, open: usize) -> Frame {
     if !is_ident_byte(bytes[p]) {
         return Frame::Array;
     }
-    let word = &code[ident_start_before(bytes, p + 1)..=p];
-    if ARRAY_EXPRESSION_KEYWORDS.contains(&word) {
+    let word_start = ident_start_before(bytes, p + 1);
+    let word = &code[word_start..=p];
+    let is_label = word_start > 0 && bytes[word_start - 1] == b'\'';
+    if is_label || ARRAY_EXPRESSION_KEYWORDS.contains(&word) {
         Frame::Array
     } else {
         Frame::Index
     }
 }
 
-fn is_struct_pattern(code: &str, brace: usize) -> bool {
+fn is_struct_pattern(code: &str, name: usize, brace: usize) -> bool {
     let bytes = code.as_bytes();
     let Some(close) = matching_brace(bytes, brace) else {
         return false;
     };
-    let next = &bytes[skip_whitespace(bytes, close + 1)..];
-    next.starts_with(b"=>")
-        || (next.starts_with(b"=") && !next.starts_with(b"=="))
-        || next.starts_with(b":")
-        || next.starts_with(b"|")
+    let mut enclosing = enclosing_opener(bytes, name);
+    let mut pos = skip_whitespace(bytes, close + 1);
+    loop {
+        let next = &bytes[pos..];
+        if next.starts_with(b"=>")
+            || (next.starts_with(b"=") && !next.starts_with(b"=="))
+            || next.starts_with(b":")
+            || next.starts_with(b"|")
+            || (next.starts_with(b"if") && next.get(2).is_none_or(|&b| !is_ident_byte(b)))
+        {
+            return true;
+        }
+        let Some(open) = enclosing else {
+            return false;
+        };
+        let closer = match bytes[open] {
+            b'(' => b')',
+            b'[' => b']',
+            _ => b'}',
+        };
+        if !matches!(next.first(), Some(b')' | b']' | b',')) {
+            return false;
+        }
+        let Some(group_close) = find_at_depth_zero(bytes, open + 1, closer, b"") else {
+            return false;
+        };
+        enclosing = enclosing_opener(bytes, open);
+        pos = skip_whitespace(bytes, group_close + 1);
+    }
+}
+
+fn enclosing_opener(bytes: &[u8], before: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for pos in (0..before).rev() {
+        match bytes[pos] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' => {
+                if depth == 0 {
+                    return Some(pos);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn is_array_length(bytes: &[u8], start: usize, stack: &[Frame]) -> bool {
@@ -559,7 +618,7 @@ fn is_item_keyword(bytes: &[u8], start: usize) -> bool {
     !is_lifetime && !in_generic_params
 }
 
-fn const_name_and_initializer(code: &str, after_keyword: usize) -> Option<(&str, &str)> {
+fn const_name_and_initializer(code: &str, after_keyword: usize) -> Option<(&str, Range<usize>)> {
     let bytes = code.as_bytes();
     let mut pos = skip_whitespace(bytes, after_keyword);
     let mut name_end = ident_end(bytes, pos);
@@ -584,7 +643,7 @@ fn const_name_and_initializer(code: &str, after_keyword: usize) -> Option<(&str,
     }
     let eq = find_at_depth_zero(bytes, colon + 1, b'=', b";{}")?;
     let semi = find_at_depth_zero(bytes, eq + 1, b';', b"}")?;
-    Some((name, &code[eq + 1..semi]))
+    Some((name, eq + 1..semi))
 }
 
 fn find_at_depth_zero(bytes: &[u8], from: usize, target: u8, stops: &[u8]) -> Option<usize> {
@@ -610,14 +669,15 @@ fn find_at_depth_zero(bytes: &[u8], from: usize, target: u8, stops: &[u8]) -> Op
     None
 }
 
-fn contains_nonzero_literal(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
+fn initializer_literals(code: &str, init: Range<usize>) -> Vec<(usize, bool)> {
+    let bytes = code.as_bytes();
+    let mut literals = Vec::new();
+    let mut i = init.start;
+    while i < init.end {
         if bytes[i].is_ascii_digit() && is_word_start(bytes, i) {
             let end = numeric_literal_end(bytes, i);
-            if !is_tuple_field(bytes, i) && !is_zero_literal(&text[i..end]) {
-                return true;
+            if !is_tuple_field(bytes, i) {
+                literals.push((i, !is_zero_literal(&code[i..end])));
             }
             i = end;
             continue;
@@ -628,7 +688,7 @@ fn contains_nonzero_literal(text: &str) -> bool {
         }
         i += 1;
     }
-    false
+    literals
 }
 
 fn module_body_range(code: &str, module: &str) -> Option<ByteRange> {
