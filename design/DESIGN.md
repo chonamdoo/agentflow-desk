@@ -668,7 +668,7 @@ M7에서도 바뀌지 않는 것: 상태를 바꾸는 것은 af 동사뿐이다.
 
 이 표가 모델의 공정성 가정 F1(고장은 멈춘다)·F2(후속 호출이 한 번 온다)와 같다. 모델은 F2가 성립하지 않는 설정을 따로 돌려 반례가 나오는 것을 보인다(밖이라는 것의 확인). 안의 결함은 설계의 결함이고 전부 고친다. 밖의 경우는 "보이고, 명령 한 번으로 끝난다"가 수락 기준이다(`SPEC/M0.md` M0-9, X28 (c)).
 
-`model/abort_model.py`. 표준 라이브러리만 쓰는 Python 전수 탐색이다. TLC는 이 환경에 없다. 실행은 `python3 -I abort_model.py`, 20분 안팎 걸린다(7판에서 상태가 늘었다). 출력은 `model/output.txt`다.
+`model/src/bin/abort_model.rs`. 외부 의존성 없는 Rust 전수 탐색이다(`ADR-0019`는 저장소의 추적 `.py`를 0건으로 둔다). TLC는 이 환경에 없다. 실행은 `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model`이고, 걸리는 시간은 Rust 판으로 다시 재지 않았다 [미확인]. 출력은 `model/output.txt`다.
 
 **7판에서 모델에 넣은 것.** 6.1판의 두 리뷰가 "모델이 단순화한 바로 그 지점에서 명세가 깨진다"고 짚었다. 그 지점을 전부 모델에 넣고 변이로 남겼다.
 
@@ -685,10 +685,10 @@ M7에서도 바뀌지 않는 것: 상태를 바꾸는 것은 af 동사뿐이다.
 | 보류의 해제와 진행 중인 시작 | 모델 6: `hold.drained` | `clear_needs_drain`(H4b) |
 | task와 `run-tasks`를 부르는 위치 | 모델 7 | `runtasks_outside`(T2, T3), `pause_cancels_tasks`(T4) |
 | 범위 안의 pin 입력 쓰기 동사·직접 쓰기 | 모델 11(설계 변경 #65: M0 `DC-1a` / M7 `DC-1b`) | `pin_verb_guard`(N1), `apply_human_only`(겹침 → N1, N1a), `error_fail_closed`(N1, N1a), (M7 전제) `pin_write_guard`(N1), `run_hole`(N2) |
-| 원격 표면(클라이언트 ↔ core 기계)의 단절·표지 효력/내구화·대상 고정 | 모델 12(설계 변경 #135, `abort_model.py`) | `remote_optimistic`·`remote_eof_accept`·`remote_code4_durable`·`remote_aborting_durable`(R1), `remote_code0_cancelled`(R2), `remote_no_vm_timer`(R3), `remote_no_deadline`(R4), `remote_no_reread`(R5), `remote_no_demote`(R6), `remote_retry_by_origin`(R8) |
-| 모바일 QA 임대·노드 저널·취소·재제출 | 모델 13(설계 변경 #135, `qa_lease_model.py`) | `qa_requeue_running`(Q3, Q1 미발생), `qa_requeue_no_journal`·`qa_rerun_on_restart`(Q1), `qa_no_start_ack`·`qa_cancel_optimistic`·`qa_no_reap`(Q3), `qa_overwrite`(Q2), `qa_no_late_report`(Q4), `qa_no_lease_expiry`(Q5) |
+| 원격 표면(클라이언트 ↔ core 기계)의 단절·표지 효력/내구화·대상 고정 | 모델 12(설계 변경 #135, `abort_model.rs`) | `remote_optimistic`·`remote_eof_accept`·`remote_code4_durable`·`remote_aborting_durable`(R1), `remote_code0_cancelled`(R2), `remote_no_vm_timer`(R3), `remote_no_deadline`(R4), `remote_no_reread`(R5), `remote_no_demote`(R6), `remote_retry_by_origin`(R8) |
+| 모바일 QA 임대·노드 저널·취소·재제출 | 모델 13(설계 변경 #135, `qa_lease_model.rs`) | `qa_requeue_running`(Q3, Q1 미발생), `qa_requeue_no_journal`·`qa_rerun_on_restart`(Q1), `qa_no_start_ack`·`qa_cancel_optimistic`·`qa_no_reap`(Q3), `qa_overwrite`(Q2), `qa_no_late_report`(Q4), `qa_no_lease_expiry`(Q5) |
 
-결과: `abort_model.py`는 모델 1이 1,326,540 상태·12,608,978 전이에서 반례 0, 변이 25/25, 겹침 다섯 다 반례 0. 모델 2는 3/3, 모델 3은 774 상태에서 8/8, 모델 4는 2/2, 모델 12(#135)는 4,588 상태·26,349 전이에서 반례 0, 변이 10/10(겹침 3). `gates_model.py`는 모델 5(606 상태, 5/5), 6(2,308 상태, 10/10), 7(208 상태, 7/7), 8(37 상태, 4/4), 9(18 상태, 2/2), 10(12 상태, 1/1과 겹침 둘), 11(15 상태, 5/5와 겹침 하나; `pin_write_guard`·`run_hole`은 M7 `DC-1b`/`G7` 전제). `qa_lease_model.py`는 모델 13(#135)이 202 상태·632 전이에서 반례 0, 변이 9/9(겹침 2). 셋 다 "기대대로". **모델을 넓히다 찾은 설계의 결함**: 묘비를 본 starter가 스스로 journal을 되돌리면, 같은 요청의 죽은 starter가 남긴 후손이 그 뒤에 워크트리를 다시 만든다(S5. 그래서 되돌리기는 범위 밖의 주체만 한다). 요청 id 절삭으로 cgroup을 공유하면 타 요청의 프로세스를 종료한다(설계 변경 #62: S6).
+결과: `abort_model.rs`는 모델 1이 1,326,540 상태·12,608,978 전이에서 반례 0, 변이 25/25, 겹침 다섯 다 반례 0. 모델 2는 3/3, 모델 3은 774 상태에서 8/8, 모델 4는 2/2, 모델 12(#135)는 4,588 상태·26,349 전이에서 반례 0, 변이 10/10(겹침 3). `gates_model.rs`는 모델 5(606 상태, 5/5), 6(2,308 상태, 10/10), 7(208 상태, 7/7), 8(37 상태, 4/4), 9(18 상태, 2/2), 10(12 상태, 1/1과 겹침 둘), 11(15 상태, 5/5와 겹침 하나; `pin_write_guard`·`run_hole`은 M7 `DC-1b`/`G7` 전제). `qa_lease_model.py`는 모델 13(#135)이 202 상태·632 전이에서 반례 0, 변이 9/9(겹침 2). 셋 다 "기대대로". **모델을 넓히다 찾은 설계의 결함**: 묘비를 본 starter가 스스로 journal을 되돌리면, 같은 요청의 죽은 starter가 남긴 후손이 그 뒤에 워크트리를 다시 만든다(S5. 그래서 되돌리기는 범위 밖의 주체만 한다). 요청 id 절삭으로 cgroup을 공유하면 타 요청의 프로세스를 종료한다(설계 변경 #62: S6).
 
 **모델 1(run 단위)의 행위자.** 사용자(취소·일시정지·재개), 워커(**잎 안에서 부르는 취소**, lock, attempt 회전, `run.done`의 커밋), 벗어난 자식, 감독자(표지 감시 포함), 호스트(낡은 것을 포함한 실행 요청을 아무 때나 낸다), 게이트(검사와 가입, 재확인과 승인의 두 단계), 범위 밖의 `af continue`, 범위 밖의 lock 보유자, 중단 명령, 감시자, 조정, **낡은 조정**(읽고 멈췄다가 나중에 움직인다), 커널(동결의 지연). 모든 단계 사이에 각 행위자의 죽음이 끼어든다.
 
@@ -1326,7 +1326,7 @@ PM과 Orchestrator는 LLM이고, 외부 글(이슈 본문, 워커의 보고)을 
 
 - 단위마다 "증거"가 하나씩 채워진다(§0.3).
 - 유료 측정 실험은 없다. 모델 호출이 드는 것은 M0 끝의 실제 작업 하나뿐이다.
-- GitHub CI는 쓰지 않는다(2026-12-02 전). PR을 열기 전에 그 저장소의 workflow가 전부 꺼져 있는지 확인한다. 포크 저장소는 첫 커밋에서 workflow를 지운다.
+- GitHub CI는 켜져 있다(2026-12-05 기준 `.github/workflows`의 워크플로 셋 모두 `active`). 유료 모델을 부르거나 비밀을 쓰는 워크플로는 계속 금지한다.
 - 구현은 이 설계의 대화를 모르는 다른 에이전트가 한다. 그들이 읽는 것은 `SPEC/`다. 패키지의 파일·함수·시험·수락 명령은 `SPEC/M<n>.md`에 있다.
 - 기준선은 agentFlow `4543c89`로 고정한다. 미병합 브랜치는 M0가 끝난 뒤 그 위에 다시 올린다. SPEC의 줄 번호가 이 커밋의 것이기 때문이다.
 - 기간과 크기는 전부 `[추정]`이다.

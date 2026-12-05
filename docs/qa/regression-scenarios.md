@@ -33,7 +33,15 @@ cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
   --test batch4_realtime_cutover \
   --test desk_ux_reliability_wave_b \
   --test bot_resume_reseed_e2e \
-  --test room_runner_e2e
+  --test room_runner_e2e \
+  --test mobile_auth_surface \
+  --test bots_fail_closed \
+  --test af_abort_target \
+  --test dark_factory_integration
+
+# 3-1) macOS 서명 신원 선택 (가짜 security 사용. 키체인을 읽지 않는다)
+bash experiments/desk-gpui/scripts/test-codesign-identity.sh
+swift test --package-path native/computer-use-macos --filter CodeSigningTests
 
 # 4) Mac GPUI 프로토콜 + 실측 레이아웃 감사 (5개 창 크기 × 다크/라이트)
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-protocol --tests
@@ -140,7 +148,7 @@ macOS 릴리스 직전과 직후에 순서대로 확인한다.
 
 | ID | 단계 | 실행 확인 명령 / 기준 | 합격 기준 |
 |---|---|---|---|
-| **RL-1** | `.app` 내부 서명 및 선(先) 공증·스테이플링 | 번들 바이너리 + `AgentFlowComputerUse.app` + `AgentFlow.app` hardened runtime 서명 → `codesign --verify --deep --strict --verbose=2 <AgentFlow.app>` → `xcrun notarytool submit` → `xcrun stapler staple <AgentFlow.app>` → `xcrun stapler validate <AgentFlow.app>` | `.dmg` 패키징 **이전에** `AgentFlow.app` 자체가 공증·스테이플링 통과(`The validate action worked!`). |
+| **RL-1** | `.app` 내부 서명 및 선(先) 공증·스테이플링 (사람만) | 서명 신원은 `experiments/desk-gpui/scripts/codesign-identity.sh`가 고른다: `CODESIGN_IDENTITY`가 있으면 그 값(`-`는 임시 서명), 없으면 키체인의 `Developer ID Application`이 정확히 하나일 때 그것, 0개나 여럿이면 임시 서명. **에이전트가 빌드나 서명을 돌릴 때는 `CODESIGN_IDENTITY=-`로 임시 서명을 강제하고, Developer ID 서명과 아래 공증은 사람이 릴리스할 때만 한다.** 번들 바이너리 + `AgentFlowComputerUse.app` + `AgentFlow.app` hardened runtime 서명 → `codesign --verify --deep --strict --verbose=2 <AgentFlow.app>` → `xcrun notarytool submit` → `xcrun stapler staple <AgentFlow.app>` → `xcrun stapler validate <AgentFlow.app>` | `.dmg` 패키징 **이전에** `AgentFlow.app` 자체가 공증·스테이플링 통과(`The validate action worked!`). |
 | **RL-2** | `.dmg` 패키징·공증·이중 스테이플링 | 스테이플링된 `AgentFlow.app`으로 `.dmg` 생성 → `.dmg` 서명 → `xcrun notarytool submit` → `xcrun stapler staple <AgentFlow.dmg>` → `xcrun stapler validate <AgentFlow.dmg>` | `.app`과 `.dmg` 양쪽 모두 공증 티켓이 스테이플링된다. |
 | **RL-3** | 라이브 GitHub 다운로드 사후 검증 | GitHub 릴리스에서 실제 `.dmg`를 임시 경로로 다운로드 → `shasum -a 256` 대조 → 마운트 후 `xcrun stapler validate`, `spctl --assess --type execute --verbose=4`, `codesign --verify --deep --strict` 실행 | README/릴리스 노트의 SHA-256과 일치하고 `.dmg` 및 내부 `AgentFlow.app`이 `stapler`·`spctl`·`codesign`을 모두 통과한다. |
 | **RL-4** | `/api/health` 버전 일치 | 배포된 앱 기동 후 `curl -fsS http://127.0.0.1:4317/api/health` 확인 | 응답 버전이 릴리스 태그, `Info.plist`, README 표기 버전과 일치한다. |
