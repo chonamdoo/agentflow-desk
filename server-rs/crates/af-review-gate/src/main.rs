@@ -366,19 +366,28 @@ fn cmd_judge(args: &[String]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        match serde_json::from_str::<RoundState>(&raw) {
+        let st = match serde_json::from_str::<RoundState>(&raw) {
             Ok(st) => st,
             Err(err) => {
                 eprintln!("af-review-gate judge: invalid round state JSON: {err}");
                 return ExitCode::from(2);
             }
+        };
+        let violations = st.check_invariants();
+        if !violations.is_empty() {
+            eprintln!(
+                "af-review-gate judge: --round-state violates invariants: {}",
+                violations.join("; ")
+            );
+            return ExitCode::from(2);
         }
+        st
     } else {
         RoundState::default()
     };
 
     if manifest.round >= 2
-        && (round_state.stage == RoundStage::Start
+        && (round_state.stage != RoundStage::Reviewing
             || round_state.round != manifest.round
             || round_state.manifest_head_sha.as_deref() != Some(manifest.head_sha.as_str()))
     {

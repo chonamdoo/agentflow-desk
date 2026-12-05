@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod disposition;
 pub mod git_io;
 pub mod judge;
 pub mod manifest;

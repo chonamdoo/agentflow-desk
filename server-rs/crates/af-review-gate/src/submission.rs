@@ -112,12 +112,22 @@ pub enum FindingOutcome {
     NotWorthFixing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingAge {
+    #[default]
+    NewSinceLastReview,
+    PresentAtFirstReview,
+    PreExisting,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FindingCloser {
     Diff { head: String },
     ReviewerAccepted { round: u8 },
     Human { record_ref: String },
+    Author,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,8 +144,14 @@ pub struct FindingRecord {
     pub path: Option<String>,
     pub severity: Severity,
     #[serde(default)]
+    pub kind: FindingKind,
+    #[serde(default)]
     pub lens: Lens,
     pub first_round: u8,
+    #[serde(default)]
+    pub age: FindingAge,
+    #[serde(default)]
+    pub corroborated_by: u8,
     pub state: FindingState,
     pub outcome: Option<FindingOutcome>,
     pub closed_by: Option<FindingCloser>,
@@ -144,10 +160,12 @@ pub struct FindingRecord {
 }
 
 impl FindingRecord {
+    pub fn requires_closer_approval(&self) -> bool {
+        matches!(self.severity, Severity::Blocking | Severity::Major) || self.lens == Lens::Security
+    }
+
     pub fn blocks_approval_when_open(&self) -> bool {
-        self.state == FindingState::Open
-            && (matches!(self.severity, Severity::Blocking | Severity::Major)
-                || self.lens == Lens::Security)
+        self.state == FindingState::Open && self.requires_closer_approval()
     }
 }
 

@@ -3,13 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use af_arch_lint::glob::normalize_posix_path;
 use serde::{Deserialize, Serialize};
 
+use crate::disposition::{
+    CurrentFindingDisposition, classify_current_finding, compute_finding_age,
+    evaluate_prior_findings, is_non_defect_blocking, violates_i9,
+};
 use crate::manifest::{DiffIntegrity, ItemDisposition, ReviewManifest};
 use crate::position::{PositionOutcome, verify_finding_position};
 use crate::rounds::{MAX_REJECTIONS_PER_ROUND, MAX_REVIEW_ROUNDS, RoundState};
-use crate::submission::{
-    ClaimState, FindingCloser, FindingOutcome, FindingRecord, FindingResponse, FindingState,
-    ReviewSubmission, Verdict, compute_finding_id,
-};
+use crate::submission::{ClaimState, FindingRecord, ReviewSubmission, Verdict, compute_finding_id};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateGuards {
@@ -24,6 +25,9 @@ pub struct GateGuards {
     pub check_unresolved_findings: bool,
     pub check_policy_paths: bool,
     pub check_round_cap: bool,
+    pub check_repeat_findings: bool,
+    pub check_non_defect_blocking: bool,
+    pub check_author_self_close: bool,
 }
 
 impl Default for GateGuards {
@@ -40,6 +44,9 @@ impl Default for GateGuards {
             check_unresolved_findings: true,
             check_policy_paths: true,
             check_round_cap: true,
+            check_repeat_findings: true,
+            check_non_defect_blocking: true,
+            check_author_self_close: true,
         }
     }
 }
@@ -112,6 +119,9 @@ pub enum GateReason {
         round: u8,
         max_rounds: u8,
     },
+    NonDefectBlocking {
+        indices: Vec<usize>,
+    },
     RejectionCapExceeded {
         rejections: u8,
         max_rejections: u8,
@@ -140,6 +150,12 @@ pub struct GateReport {
     pub out_of_range_findings: Vec<usize>,
     #[serde(default)]
     pub ungrounded_blocking_findings: Vec<usize>,
+    #[serde(default)]
+    pub repeat_findings: Vec<usize>,
+    #[serde(default)]
+    pub reopened_findings: Vec<String>,
+    #[serde(default)]
+    pub author_self_close_blocked: Vec<String>,
     pub findings: Vec<FindingRecord>,
     pub decision: GateDecision,
     pub reasons: Vec<GateReason>,
@@ -223,10 +239,22 @@ pub fn judge(
 
     let mut positions = Vec::with_capacity(submission.findings.len());
     let mut out_of_range_findings = Vec::new();
+    let mut repeat_findings = Vec::new();
+    let mut reopened_findings = Vec::new();
     let mut ungrounded_blocking_indices = Vec::new();
+    let mut non_defect_blocking_indices = Vec::new();
     let mut in_range_blocking_count = 0usize;
     let mut current_finding_ids = BTreeSet::new();
+    let mut open_current_ids = BTreeSet::new();
+    let mut repeat_increments: BTreeMap<String, u8> = BTreeMap::new();
     let mut current_records = Vec::new();
+
+    let prior_closed_map: BTreeMap<&str, &FindingRecord> = round_state
+        .closed_findings
+        .iter()
+        .filter(|rec| !guards.check_author_self_close || !violates_i9(rec))
+        .map(|rec| (rec.finding_id.as_str(), rec))
+        .collect();
 
     let is_rereview = manifest.round >= 2 && manifest.range_base_sha != manifest.base_sha;
 
@@ -257,43 +285,79 @@ pub fn judge(
             unknown_paths_set.insert(p.clone());
         }
 
-        if is_out_of_range {
-            out_of_range_findings.push(idx);
-        } else if finding.blocks_unresolved_approval() {
-            in_range_blocking_count += 1;
-            if !outcome.is_grounded() {
-                ungrounded_blocking_indices.push(idx);
-            }
-        }
-
         let finding_id = compute_finding_id(finding);
         current_finding_ids.insert(finding_id.clone());
-        if !is_out_of_range {
-            current_records.push(FindingRecord {
-                finding_id,
-                path: finding_path,
-                severity: finding.severity,
-                lens: finding.lens,
-                first_round: manifest.round,
-                state: FindingState::Open,
-                outcome: None,
-                closed_by: None,
-                reason_sha256: None,
-                repeats: 0,
-            });
+
+        if is_out_of_range {
+            out_of_range_findings.push(idx);
+        } else {
+            let age = compute_finding_age(manifest, finding, &outcome, round_state);
+            let disp = classify_current_finding(
+                finding,
+                &finding_id,
+                finding_path,
+                manifest.round,
+                age,
+                &prior_closed_map,
+                guards.check_repeat_findings,
+            );
+            match disp {
+                CurrentFindingDisposition::RepeatClosed {
+                    finding_id: rep_id,
+                    repeats,
+                } => {
+                    repeat_findings.push(idx);
+                    repeat_increments
+                        .entry(rep_id)
+                        .and_modify(|existing| *existing = (*existing).max(repeats))
+                        .or_insert(repeats);
+                }
+                CurrentFindingDisposition::ReopenFixed(rec) => {
+                    reopened_findings.push(rec.finding_id.clone());
+                    open_current_ids.insert(rec.finding_id.clone());
+                    current_records.push(rec);
+                    if is_non_defect_blocking(finding) {
+                        non_defect_blocking_indices.push(idx);
+                    }
+                    if finding.blocks_unresolved_approval() {
+                        in_range_blocking_count += 1;
+                        if !outcome.is_grounded() {
+                            ungrounded_blocking_indices.push(idx);
+                        }
+                    }
+                }
+                CurrentFindingDisposition::OpenNew(rec) => {
+                    open_current_ids.insert(rec.finding_id.clone());
+                    current_records.push(rec);
+                    if is_non_defect_blocking(finding) {
+                        non_defect_blocking_indices.push(idx);
+                    }
+                    if finding.blocks_unresolved_approval() {
+                        in_range_blocking_count += 1;
+                        if !outcome.is_grounded() {
+                            ungrounded_blocking_indices.push(idx);
+                        }
+                    }
+                }
+            }
         }
 
         positions.push(outcome);
     }
 
-    let (evaluated_prior_records, unresolved_ids) = evaluate_prior_open_findings(
+    let prior_audit = evaluate_prior_findings(
         manifest,
         &submission.responses,
         &current_finding_ids,
+        &open_current_ids,
+        &repeat_increments,
         round_state,
+        guards.check_author_self_close,
     );
+    let unresolved_ids = prior_audit.unresolved_ids;
+    let author_self_close_blocked = prior_audit.author_self_close_blocked_ids;
 
-    let mut all_findings = evaluated_prior_records;
+    let mut all_findings = prior_audit.records;
     for rec in current_records {
         if !all_findings.iter().any(|f| f.finding_id == rec.finding_id) {
             all_findings.push(rec);
@@ -445,6 +509,15 @@ pub fn judge(
         }
     }
 
+    if guards.check_non_defect_blocking && !non_defect_blocking_indices.is_empty() {
+        triggered.push((
+            GateDecision::Reject,
+            GateReason::NonDefectBlocking {
+                indices: non_defect_blocking_indices,
+            },
+        ));
+    }
+
     let has_hard_needs_human = triggered.iter().any(|(_, r)| r.forces_needs_human());
     let mut decision = if has_hard_needs_human {
         GateDecision::NeedsHuman
@@ -497,6 +570,9 @@ pub fn judge(
         positions,
         out_of_range_findings,
         ungrounded_blocking_findings,
+        repeat_findings,
+        reopened_findings,
+        author_self_close_blocked,
         findings: all_findings,
         decision,
         reasons,
@@ -536,77 +612,6 @@ fn is_finding_out_of_rereview_range(
         return round_state.is_line_in_prior_hunks(path, line);
     }
     false
-}
-
-fn evaluate_prior_open_findings(
-    manifest: &ReviewManifest,
-    responses: &[FindingResponse],
-    current_finding_ids: &BTreeSet<String>,
-    round_state: &RoundState,
-) -> (Vec<FindingRecord>, Vec<String>) {
-    let is_incremental_diff = manifest.range_base_sha != manifest.base_sha
-        && round_state
-            .reviewed_heads
-            .iter()
-            .any(|h| h == &manifest.range_base_sha);
-    let is_new_head = !round_state
-        .reviewed_heads
-        .iter()
-        .any(|h| h == &manifest.head_sha);
-
-    let mut touched_in_manifest: BTreeSet<String> = BTreeSet::new();
-    for item in &manifest.items {
-        touched_in_manifest.insert(normalize_posix_path(&item.path));
-        if let Some(old) = item.old_path.as_deref() {
-            touched_in_manifest.insert(normalize_posix_path(old));
-        }
-    }
-
-    let response_map: BTreeMap<&str, &FindingResponse> = responses
-        .iter()
-        .map(|r| (r.finding_id.as_str(), r))
-        .collect();
-
-    let mut evaluated = Vec::with_capacity(round_state.open_findings.len());
-    let mut unresolved_ids = Vec::new();
-
-    for prior in &round_state.open_findings {
-        let mut rec = prior.clone();
-        if rec.state == FindingState::Open {
-            let re_raised = current_finding_ids.contains(&rec.finding_id);
-            let file_touched = rec
-                .path
-                .as_deref()
-                .map(normalize_posix_path)
-                .is_some_and(|p| !p.is_empty() && touched_in_manifest.contains(&p));
-
-            if is_incremental_diff && is_new_head && file_touched && !re_raised {
-                rec.state = FindingState::Closed;
-                rec.outcome = Some(FindingOutcome::Fixed);
-                rec.closed_by = Some(FindingCloser::Diff {
-                    head: manifest.head_sha.clone(),
-                });
-            } else if !re_raised
-                && let Some(resp) = response_map.get(rec.finding_id.as_str())
-                && resp.accepted
-                && resp.outcome != Some(FindingOutcome::Fixed)
-            {
-                rec.state = FindingState::Closed;
-                rec.outcome = resp.outcome.or(Some(FindingOutcome::Intentional));
-                rec.closed_by = Some(FindingCloser::ReviewerAccepted {
-                    round: manifest.round,
-                });
-                rec.reason_sha256 = resp.reason_sha256.clone();
-            }
-        }
-
-        if rec.blocks_approval_when_open() {
-            unresolved_ids.push(rec.finding_id.clone());
-        }
-        evaluated.push(rec);
-    }
-
-    (evaluated, unresolved_ids)
 }
 
 fn compute_coverage_terminal(

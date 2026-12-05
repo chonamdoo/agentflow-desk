@@ -4,6 +4,7 @@ use std::fmt;
 use af_arch_lint::glob::normalize_posix_path;
 use serde::{Deserialize, Serialize};
 
+use crate::disposition::{requires_closer_approval, violates_i9};
 use crate::judge::{CoverageTerminal, GateDecision};
 use crate::manifest::HunkRange;
 use crate::submission::{
@@ -96,6 +97,10 @@ pub struct RoundState {
     #[serde(default)]
     pub known_pr_hunks: BTreeMap<String, Vec<HunkRange>>,
     #[serde(default)]
+    pub round1_paths: BTreeSet<String>,
+    #[serde(default)]
+    pub round1_added_lines: BTreeMap<String, BTreeSet<u32>>,
+    #[serde(default)]
     pub open_findings: Vec<FindingRecord>,
     #[serde(default)]
     pub closed_findings: Vec<FindingRecord>,
@@ -117,6 +122,8 @@ impl Default for RoundState {
             reviewed_heads: Vec::new(),
             known_pr_paths: BTreeSet::new(),
             known_pr_hunks: BTreeMap::new(),
+            round1_paths: BTreeSet::new(),
+            round1_added_lines: BTreeMap::new(),
             open_findings: Vec::new(),
             closed_findings: Vec::new(),
             last_coverage_terminal: None,
@@ -132,6 +139,13 @@ impl RoundState {
         self.known_pr_hunks
             .get(&norm)
             .is_some_and(|hunks| hunks.iter().any(|h| h.contains_new_line(line)))
+    }
+
+    pub fn is_line_in_round1_added(&self, path: &str, line: u32) -> bool {
+        let norm = normalize_posix_path(path);
+        self.round1_added_lines
+            .get(&norm)
+            .is_some_and(|lines| lines.contains(&line))
     }
 
     pub fn check_invariants(&self) -> Vec<&'static str> {
@@ -162,20 +176,24 @@ impl RoundState {
         {
             violations.push("I5: Accepted state reached without Complete coverage");
         }
-        let violates_i9 = self.closed_findings.iter().any(|rec| {
-            let requires_approval = matches!(rec.severity, Severity::Blocking | Severity::Major)
-                || rec.lens == Lens::Security;
-            let non_fixed = rec.outcome.is_some_and(|o| o != FindingOutcome::Fixed);
-            let valid_closer = matches!(
-                rec.closed_by,
-                Some(FindingCloser::ReviewerAccepted { .. } | FindingCloser::Human { .. })
-            );
-            rec.state == FindingState::Closed && requires_approval && non_fixed && !valid_closer
-        });
-        if violates_i9 {
+        if self
+            .open_findings
+            .iter()
+            .any(|rec| rec.state != FindingState::Open)
+        {
+            violations.push("I9: open_findings contains a non-Open finding record");
+        }
+        if self.closed_findings.iter().any(violates_i9) {
             violations.push(
                 "I9: blocking/major/security finding closed non-Fixed without reviewer acceptance or human decision",
             );
+        }
+        if self
+            .closed_findings
+            .iter()
+            .any(|rec| rec.state != FindingState::Closed)
+        {
+            violations.push("I9: closed_findings contains a non-Closed finding record");
         }
         violations
     }
@@ -253,7 +271,7 @@ pub fn apply_round_event(
                     });
                 }
                 next.manifest_head_sha = Some(head_sha.clone());
-                record_manifest_scope(&mut next, reviewable_paths, hunks_by_path);
+                record_manifest_scope(&mut next, *round, true, reviewable_paths, hunks_by_path);
                 return Ok(next);
             }
 
@@ -302,7 +320,13 @@ pub fn apply_round_event(
             next.manifest_head_sha = Some(head_sha.clone());
             next.accepted_head_sha = None;
             next.terminal = None;
-            record_manifest_scope(&mut next, reviewable_paths, hunks_by_path);
+            record_manifest_scope(
+                &mut next,
+                expected_round,
+                false,
+                reviewable_paths,
+                hunks_by_path,
+            );
         }
 
         GateEvent::HeadUpdated {
@@ -378,7 +402,21 @@ pub fn apply_round_event(
                             "I2: accepted submission head does not match manifest head",
                         ));
                     }
-                    apply_finding_updates(&mut next, findings, resolved_finding_ids, head_sha);
+                    apply_finding_updates(&mut next, findings, resolved_finding_ids, head_sha)?;
+                    if next
+                        .open_findings
+                        .iter()
+                        .any(|rec| rec.state != FindingState::Open)
+                        || next.closed_findings.iter().any(violates_i9)
+                        || next
+                            .closed_findings
+                            .iter()
+                            .any(|rec| rec.state != FindingState::Closed)
+                    {
+                        return Err(RoundFoldError::InvariantViolation(
+                            "I9: finding bucket state mismatch or closed blocking/major/security finding lacks valid outcome/closer",
+                        ));
+                    }
                     if !next.reviewed_heads.iter().any(|h| h == head_sha) {
                         next.reviewed_heads.push(head_sha.clone());
                     }
@@ -452,7 +490,7 @@ pub fn apply_round_event(
                     target_finding_id.as_deref(),
                     *outcome,
                     record_ref,
-                );
+                )?;
             }
         },
     }
@@ -462,13 +500,22 @@ pub fn apply_round_event(
 
 fn record_manifest_scope(
     state: &mut RoundState,
+    round: u8,
+    is_refresh: bool,
     reviewable_paths: &[String],
     hunks_by_path: &BTreeMap<String, Vec<HunkRange>>,
 ) {
+    if round == 1 && is_refresh {
+        state.round1_paths.clear();
+        state.round1_added_lines.clear();
+    }
     for path in reviewable_paths {
         let norm = normalize_posix_path(path);
         if !norm.is_empty() {
-            state.known_pr_paths.insert(norm);
+            state.known_pr_paths.insert(norm.clone());
+            if round == 1 {
+                state.round1_paths.insert(norm);
+            }
         }
     }
     for (path, hunks) in hunks_by_path {
@@ -479,9 +526,27 @@ fn record_manifest_scope(
         state.known_pr_paths.insert(norm.clone());
         state
             .known_pr_hunks
-            .entry(norm)
+            .entry(norm.clone())
             .or_default()
             .extend(hunks.iter().cloned());
+        if round == 1 {
+            state.round1_paths.insert(norm.clone());
+            let entry = state.round1_added_lines.entry(norm).or_default();
+            for hunk in hunks {
+                if !hunk.new_lines.is_empty() {
+                    for line in &hunk.new_lines {
+                        if line.is_added {
+                            entry.insert(line.line_no);
+                        }
+                    }
+                } else if hunk.new_count > 0 {
+                    let end = hunk.new_start.saturating_add(hunk.new_count);
+                    for line_no in hunk.new_start..end {
+                        entry.insert(line_no);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -515,7 +580,7 @@ fn apply_human_in_needs_human(
                 target_finding_id.as_deref(),
                 *outcome,
                 record_ref,
-            );
+            )?;
         }
     }
     Ok(next)
@@ -526,20 +591,16 @@ fn apply_finding_updates(
     findings: &[FindingRecord],
     resolved_finding_ids: &[String],
     head_sha: &str,
-) {
+) -> Result<(), RoundFoldError> {
     let resolved_set: BTreeSet<&str> = resolved_finding_ids.iter().map(String::as_str).collect();
     let mut still_open = Vec::new();
     for mut rec in std::mem::take(&mut state.open_findings) {
         if resolved_set.contains(rec.finding_id.as_str()) {
             rec.state = FindingState::Closed;
-            if rec.outcome.is_none() {
-                rec.outcome = Some(FindingOutcome::Fixed);
-            }
-            if rec.closed_by.is_none() {
-                rec.closed_by = Some(FindingCloser::Diff {
-                    head: head_sha.to_string(),
-                });
-            }
+            rec.outcome = Some(FindingOutcome::Fixed);
+            rec.closed_by = Some(FindingCloser::Diff {
+                head: head_sha.to_string(),
+            });
             state.closed_findings.push(rec);
         } else {
             still_open.push(rec);
@@ -550,32 +611,134 @@ fn apply_finding_updates(
     for incoming in findings {
         match incoming.state {
             FindingState::Open => {
+                state
+                    .closed_findings
+                    .retain(|f| f.finding_id != incoming.finding_id);
                 if let Some(existing) = state
                     .open_findings
                     .iter_mut()
                     .find(|f| f.finding_id == incoming.finding_id)
                 {
-                    if incoming.first_round > existing.first_round {
+                    if incoming.repeats > existing.repeats {
+                        existing.repeats = incoming.repeats;
+                    } else if incoming.first_round > existing.first_round {
                         existing.repeats = existing.repeats.saturating_add(1);
                     }
+                    existing.corroborated_by =
+                        existing.corroborated_by.max(incoming.corroborated_by);
                 } else {
                     state.open_findings.push(incoming.clone());
                 }
             }
             FindingState::Closed => {
+                if violates_i9(incoming) {
+                    return Err(RoundFoldError::InvariantViolation(
+                        "I9: blocking/major/security finding closed without authorized closer or valid outcome",
+                    ));
+                }
+                let existing_open = state
+                    .open_findings
+                    .iter()
+                    .find(|f| f.finding_id == incoming.finding_id)
+                    .cloned();
+
+                if existing_open.is_none()
+                    && let Some(existing) = state
+                        .closed_findings
+                        .iter_mut()
+                        .find(|f| f.finding_id == incoming.finding_id)
+                {
+                    if incoming.outcome != existing.outcome
+                        || incoming.closed_by != existing.closed_by
+                    {
+                        return Err(RoundFoldError::InvariantViolation(
+                            "I9: cannot alter outcome or closer of an already-closed finding via SubmissionJudged",
+                        ));
+                    }
+                    existing.repeats = existing.repeats.max(incoming.repeats);
+                    existing.corroborated_by =
+                        existing.corroborated_by.max(incoming.corroborated_by);
+                    continue;
+                }
+
+                let mut effective = incoming.clone();
+                if let Some(ref open_rec) = existing_open {
+                    let existing_requires =
+                        requires_closer_approval(open_rec.severity, open_rec.lens);
+                    let incoming_requires =
+                        requires_closer_approval(incoming.severity, incoming.lens);
+                    if existing_requires && !incoming_requires {
+                        return Err(RoundFoldError::InvariantViolation(
+                            "I9: cannot downgrade blocking/major/security finding severity or lens on close",
+                        ));
+                    }
+                    effective.severity = strictest_severity(open_rec.severity, incoming.severity);
+                    if open_rec.lens == Lens::Security || incoming.lens == Lens::Security {
+                        effective.lens = Lens::Security;
+                    }
+                    if violates_i9(&effective) {
+                        return Err(RoundFoldError::InvariantViolation(
+                            "I9: closing existing blocking/major/security finding requires authorized closer",
+                        ));
+                    }
+                }
+
+                if requires_closer_approval(effective.severity, effective.lens)
+                    && !is_valid_submission_judged_closer(
+                        effective.outcome,
+                        effective.closed_by.as_ref(),
+                        head_sha,
+                        state.round,
+                    )
+                {
+                    return Err(RoundFoldError::InvariantViolation(
+                        "I9: SubmissionJudged may close blocking/major/security findings only via current-head Diff or current-round ReviewerAccepted",
+                    ));
+                }
+
                 state
                     .open_findings
-                    .retain(|f| f.finding_id != incoming.finding_id);
-                if !state
+                    .retain(|f| f.finding_id != effective.finding_id);
+                state
                     .closed_findings
-                    .iter()
-                    .any(|f| f.finding_id == incoming.finding_id)
-                {
-                    state.closed_findings.push(incoming.clone());
-                }
+                    .retain(|f| f.finding_id != effective.finding_id);
+                state.closed_findings.push(effective);
             }
         }
     }
+    Ok(())
+}
+
+fn is_valid_submission_judged_closer(
+    outcome: Option<FindingOutcome>,
+    closer: Option<&FindingCloser>,
+    head_sha: &str,
+    current_round: u8,
+) -> bool {
+    match (outcome, closer) {
+        (Some(FindingOutcome::Fixed), Some(FindingCloser::Diff { head })) => {
+            !head.trim().is_empty() && head == head_sha
+        }
+        (
+            Some(
+                FindingOutcome::ReviewerWrong
+                | FindingOutcome::Intentional
+                | FindingOutcome::NotWorthFixing,
+            ),
+            Some(FindingCloser::ReviewerAccepted { round }),
+        ) => *round >= 1 && *round == current_round,
+        _ => false,
+    }
+}
+
+fn strictest_severity(a: Severity, b: Severity) -> Severity {
+    let rank = |s: Severity| match s {
+        Severity::Blocking => 3u8,
+        Severity::Major => 2u8,
+        Severity::Minor => 1u8,
+        Severity::PreExisting => 0u8,
+    };
+    if rank(a) >= rank(b) { a } else { b }
 }
 
 fn resolve_finding_by_human(
@@ -583,13 +746,24 @@ fn resolve_finding_by_human(
     target_id: Option<&str>,
     outcome: FindingOutcome,
     record_ref: &str,
-) {
-    let Some(id) = target_id else {
-        return;
+) -> Result<(), RoundFoldError> {
+    if record_ref.trim().is_empty() {
+        return Err(RoundFoldError::InvalidTransition {
+            stage: state.stage,
+            event: "human_resolve_finding_blank_record_ref",
+        });
+    }
+    let Some(id) = target_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(RoundFoldError::InvalidTransition {
+            stage: state.stage,
+            event: "human_resolve_finding_missing_target",
+        });
     };
+    let mut found = false;
     let mut remaining = Vec::new();
     for mut rec in std::mem::take(&mut state.open_findings) {
         if rec.finding_id == id {
+            found = true;
             rec.state = FindingState::Closed;
             rec.outcome = Some(outcome);
             rec.closed_by = Some(FindingCloser::Human {
@@ -601,4 +775,11 @@ fn resolve_finding_by_human(
         }
     }
     state.open_findings = remaining;
+    if !found {
+        return Err(RoundFoldError::InvalidTransition {
+            stage: state.stage,
+            event: "human_resolve_finding_unknown_target",
+        });
+    }
+    Ok(())
 }

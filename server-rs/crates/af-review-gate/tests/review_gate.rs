@@ -5,6 +5,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_adr_lint::diff::parse_unified_diff;
+use af_review_gate::disposition::{
+    LineSpan, apply_corroboration, corroborate_dual_submissions, corroborate_submissions,
+    finding_line_span, is_non_defect_blocking, violates_i9,
+};
 use af_review_gate::git_io::{
     load_git_diff_and_paths, load_policy_from_base_blob, resolve_commit_sha, validate_git_ref,
     validate_relative_policy_path,
@@ -23,9 +27,9 @@ use af_review_gate::rounds::{
     RoundStage, RoundState, RoundTerminal, apply_round_event, fold_rounds,
 };
 use af_review_gate::submission::{
-    ClaimState, CoverageClaim, Finding, FindingCloser, FindingKind, FindingOutcome, FindingRecord,
-    FindingResponse, FindingState, Lens, ReviewSubmission, ReviewerRef, Severity, Side,
-    SubmissionParseError, Verdict, compute_finding_id, parse_submission_json, text_fallback,
+    ClaimState, CoverageClaim, Finding, FindingAge, FindingCloser, FindingKind, FindingOutcome,
+    FindingRecord, FindingResponse, FindingState, Lens, ReviewSubmission, ReviewerRef, Severity,
+    Side, SubmissionParseError, Verdict, compute_finding_id, parse_submission_json, text_fallback,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -512,8 +516,11 @@ fn t10_unresolved_prior_finding_disable_to_fail() {
             finding_id: "finding-r1-a".to_string(),
             path: Some("src/a.rs".to_string()),
             severity: Severity::Blocking,
+            kind: FindingKind::Defect,
             lens: Lens::Bug,
             first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
             state: FindingState::Open,
             outcome: None,
             closed_by: None,
@@ -1020,8 +1027,11 @@ fn r9_incremental_diff_fix_reviewer_rules_and_cumulative_guard() {
                 finding_id: "f-fixed-by-diff".to_string(),
                 path: Some("./src/a.rs".to_string()),
                 severity: Severity::Blocking,
+                kind: FindingKind::Defect,
                 lens: Lens::Bug,
                 first_round: 1,
+                age: FindingAge::NewSinceLastReview,
+                corroborated_by: 0,
                 state: FindingState::Open,
                 outcome: None,
                 closed_by: None,
@@ -1032,8 +1042,11 @@ fn r9_incremental_diff_fix_reviewer_rules_and_cumulative_guard() {
                 finding_id: "f-accepted-by-reviewer".to_string(),
                 path: Some("src/other.rs".to_string()),
                 severity: Severity::Major,
+                kind: FindingKind::Defect,
                 lens: Lens::Bug,
                 first_round: 1,
+                age: FindingAge::NewSinceLastReview,
+                corroborated_by: 0,
                 state: FindingState::Open,
                 outcome: None,
                 closed_by: None,
@@ -1044,8 +1057,11 @@ fn r9_incremental_diff_fix_reviewer_rules_and_cumulative_guard() {
                 finding_id: "f-open-security-minor".to_string(),
                 path: Some("src/sec.rs".to_string()),
                 severity: Severity::Minor,
+                kind: FindingKind::Defect,
                 lens: Lens::Security,
                 first_round: 1,
+                age: FindingAge::NewSinceLastReview,
+                corroborated_by: 0,
                 state: FindingState::Open,
                 outcome: None,
                 closed_by: None,
@@ -1678,8 +1694,11 @@ fn rounds_fold_enforces_invariants_i1_through_i5_and_manifest_refresh() {
         finding_id: "r2-blocker".to_string(),
         path: Some("src/a.rs".to_string()),
         severity: Severity::Blocking,
+        kind: FindingKind::Defect,
         lens: Lens::Bug,
         first_round: 2,
+        age: FindingAge::NewSinceLastReview,
+        corroborated_by: 0,
         state: FindingState::Open,
         outcome: None,
         closed_by: None,
@@ -1763,8 +1782,11 @@ fn rounds_fold_enforces_invariants_i1_through_i5_and_manifest_refresh() {
             finding_id: "bad-i9".to_string(),
             path: Some("src/a.rs".to_string()),
             severity: Severity::Blocking,
+            kind: FindingKind::Defect,
             lens: Lens::Bug,
             first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
             state: FindingState::Closed,
             outcome: Some(FindingOutcome::NotWorthFixing),
             closed_by: None,
@@ -2065,6 +2087,35 @@ fn cli_manifest_and_judge_end_to_end_on_temp_git_repo() {
         .expect("run judge round 2 with mismatched head round-state");
     assert_eq!(wrong_head_rs_run.status.code(), Some(2));
 
+    let closed_r2_rs_path = work.path.join("closed_r2_round_state.json");
+    let closed_r2_rs = RoundState {
+        stage: RoundStage::Closed,
+        round: 2,
+        opened_rounds: 2,
+        current_head_sha: Some(head_sha.clone()),
+        manifest_head_sha: Some(head_sha.clone()),
+        terminal: Some(RoundTerminal::Closed),
+        ..RoundState::default()
+    };
+    fs::write(
+        &closed_r2_rs_path,
+        serde_json::to_string_pretty(&closed_r2_rs).expect("serialize closed r2 rs"),
+    )
+    .expect("write closed r2 rs");
+    let closed_r2_run = Command::new(bin)
+        .args([
+            "judge",
+            "--manifest",
+            r2_manifest_out.to_str().expect("r2 manifest str"),
+            "--submission",
+            good_sub_path.to_str().expect("good sub str"),
+            "--round-state",
+            closed_r2_rs_path.to_str().expect("closed r2 rs str"),
+        ])
+        .output()
+        .expect("run judge round 2 with terminal closed round-state");
+    assert_eq!(closed_r2_run.status.code(), Some(2));
+
     let valid_r2_rs_path = work.path.join("valid_r2_round_state.json");
     let valid_r2_rs = RoundState {
         stage: RoundStage::Reviewing,
@@ -2138,4 +2189,1836 @@ fn cli_manifest_and_judge_end_to_end_on_temp_git_repo() {
         .output()
         .expect("run judge needs human");
     assert_eq!(needs_human_run.status.code(), Some(3));
+}
+
+#[test]
+fn t12_repeat_finding_suppressed_and_fixed_reopened_disable_to_fail() {
+    let r2_diff = concat!(
+        "diff --git a/src/a.rs b/src/a.rs\n",
+        "index 2222222..3333333 100644\n",
+        "--- a/src/a.rs\n",
+        "+++ b/src/a.rs\n",
+        "@@ -1,2 +1,3 @@\n",
+        " pub fn alpha() -> i32 {\n",
+        "+    let checked = 1;\n",
+        "     1\n",
+    );
+    let r3_diff = concat!(
+        "diff --git a/src/b.rs b/src/b.rs\n",
+        "index 3333333..4444444 100644\n",
+        "--- a/src/b.rs\n",
+        "+++ b/src/b.rs\n",
+        "@@ -1,2 +1,3 @@\n",
+        " pub fn beta() -> i32 {\n",
+        "+    let value = 2;\n",
+        "     2\n",
+    );
+    let policy = GatePolicy::default();
+    let manifest_r2 = build_manifest(&ManifestBuildInput {
+        base_sha: "base000",
+        head_sha: "head222",
+        range_base_sha: "head111",
+        round: 2,
+        diff_text: r2_diff,
+        expected_paths: None,
+        diff_truncated: false,
+        policy: &policy,
+        policy_sha256: None,
+    });
+    let manifest_r3 = build_manifest(&ManifestBuildInput {
+        base_sha: "base000",
+        head_sha: "head333",
+        range_base_sha: "head222",
+        round: 3,
+        diff_text: r3_diff,
+        expected_paths: None,
+        diff_truncated: false,
+        policy: &policy,
+        policy_sha256: None,
+    });
+
+    let repeated_finding = Finding {
+        severity: Severity::Blocking,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(2),
+        side: Side::New,
+        snippet: Some("let checked = 1;".to_string()),
+        class: Some("design-choice".to_string()),
+        message: "re-raised intentional finding".to_string(),
+    };
+    let repeated_id = compute_finding_id(&repeated_finding);
+
+    let initial_r2_state = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("head222".to_string()),
+        manifest_head_sha: Some("head222".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        reviewed_heads: vec!["head111".to_string()],
+        closed_findings: vec![FindingRecord {
+            finding_id: repeated_id.clone(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Closed,
+            outcome: Some(FindingOutcome::Intentional),
+            closed_by: Some(FindingCloser::ReviewerAccepted { round: 1 }),
+            reason_sha256: Some("sha256-intentional".to_string()),
+            repeats: 0,
+        }],
+        ..RoundState::default()
+    };
+
+    let mut sub_r2 = reviewed_submission("head222", 2, &["src/a.rs"]);
+    sub_r2.verdict = Verdict::RequestChanges;
+    sub_r2.findings.push(repeated_finding.clone());
+    let sub_r3 = reviewed_submission("head333", 3, &["src/b.rs"]);
+
+    let r2_enabled = judge(
+        &manifest_r2,
+        &sub_r2,
+        &initial_r2_state,
+        &GateGuards::default(),
+    );
+    assert_eq!(r2_enabled.decision, GateDecision::Accept);
+    assert_eq!(r2_enabled.repeat_findings, vec![0usize]);
+    assert!(
+        r2_enabled
+            .findings
+            .iter()
+            .all(|f| f.state == FindingState::Closed)
+    );
+    let r2_closed_rec = r2_enabled
+        .findings
+        .iter()
+        .find(|f| f.finding_id == repeated_id)
+        .expect("closed finding with incremented repeat count");
+    assert_eq!(r2_closed_rec.repeats, 1);
+
+    let after_r2_enabled = apply_round_event(
+        &initial_r2_state,
+        &GateEvent::SubmissionJudged {
+            head_sha: "head222".to_string(),
+            verdict: Verdict::RequestChanges,
+            decision: r2_enabled.decision,
+            coverage_terminal: r2_enabled.coverage.terminal,
+            findings: r2_enabled.findings.clone(),
+            resolved_finding_ids: Vec::new(),
+        },
+    )
+    .expect("fold enabled r2");
+    assert!(after_r2_enabled.open_findings.is_empty());
+    assert_eq!(after_r2_enabled.closed_findings.len(), 1);
+    assert_eq!(after_r2_enabled.closed_findings[0].repeats, 1);
+
+    let after_r2_push = apply_round_event(
+        &after_r2_enabled,
+        &GateEvent::HeadUpdated {
+            new_head_sha: "head333".to_string(),
+            touched_paths: vec!["src/b.rs".to_string()],
+        },
+    )
+    .expect("head updated for r3");
+    let r3_state_enabled = apply_round_event(
+        &after_r2_push,
+        &GateEvent::ManifestBuilt {
+            head_sha: "head333".to_string(),
+            round: 3,
+            reviewable_paths: vec!["src/b.rs".to_string()],
+            hunks_by_path: BTreeMap::new(),
+            auto_rereview: false,
+        },
+    )
+    .expect("manifest built for r3");
+
+    let r3_enabled = judge(
+        &manifest_r3,
+        &sub_r3,
+        &r3_state_enabled,
+        &GateGuards::default(),
+    );
+    assert_eq!(r3_enabled.decision, GateDecision::Accept);
+    assert!(
+        r3_enabled
+            .findings
+            .iter()
+            .all(|f| f.state == FindingState::Closed)
+    );
+
+    let disabled_guards = GateGuards {
+        check_repeat_findings: false,
+        ..GateGuards::default()
+    };
+    let r2_disabled = judge(&manifest_r2, &sub_r2, &initial_r2_state, &disabled_guards);
+    assert_eq!(r2_disabled.decision, GateDecision::Accept);
+    assert!(r2_disabled.repeat_findings.is_empty());
+    assert_eq!(
+        r2_disabled
+            .findings
+            .iter()
+            .filter(|f| f.state == FindingState::Open)
+            .count(),
+        1
+    );
+
+    let after_r2_disabled = apply_round_event(
+        &initial_r2_state,
+        &GateEvent::SubmissionJudged {
+            head_sha: "head222".to_string(),
+            verdict: Verdict::RequestChanges,
+            decision: r2_disabled.decision,
+            coverage_terminal: r2_disabled.coverage.terminal,
+            findings: r2_disabled.findings.clone(),
+            resolved_finding_ids: Vec::new(),
+        },
+    )
+    .expect("fold disabled r2");
+    assert_eq!(after_r2_disabled.open_findings.len(), 1);
+
+    let after_r2_disabled_push = apply_round_event(
+        &after_r2_disabled,
+        &GateEvent::HeadUpdated {
+            new_head_sha: "head333".to_string(),
+            touched_paths: vec!["src/b.rs".to_string()],
+        },
+    )
+    .expect("disabled head updated for r3");
+    let r3_state_disabled = apply_round_event(
+        &after_r2_disabled_push,
+        &GateEvent::ManifestBuilt {
+            head_sha: "head333".to_string(),
+            round: 3,
+            reviewable_paths: vec!["src/b.rs".to_string()],
+            hunks_by_path: BTreeMap::new(),
+            auto_rereview: false,
+        },
+    )
+    .expect("disabled manifest built for r3");
+
+    let r3_disabled = judge(&manifest_r3, &sub_r3, &r3_state_disabled, &disabled_guards);
+    assert_eq!(r3_disabled.decision, GateDecision::Reject);
+    assert!(r3_disabled.reasons.iter().any(|r| {
+        matches!(
+            r,
+            GateReason::UnresolvedFinding { finding_ids } if finding_ids == &vec![repeated_id.clone()]
+        )
+    }));
+
+    let fixed_r2_state = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("head222".to_string()),
+        manifest_head_sha: Some("head222".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        reviewed_heads: vec!["head111".to_string()],
+        closed_findings: vec![FindingRecord {
+            finding_id: repeated_id.clone(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Closed,
+            outcome: Some(FindingOutcome::Fixed),
+            closed_by: Some(FindingCloser::Diff {
+                head: "head111".to_string(),
+            }),
+            reason_sha256: None,
+            repeats: 0,
+        }],
+        ..RoundState::default()
+    };
+    let reopen_report = judge(
+        &manifest_r2,
+        &sub_r2,
+        &fixed_r2_state,
+        &GateGuards::default(),
+    );
+    assert_eq!(reopen_report.decision, GateDecision::Accept);
+    assert!(reopen_report.repeat_findings.is_empty());
+    assert_eq!(reopen_report.reopened_findings, vec![repeated_id.clone()]);
+    let reopened = reopen_report
+        .findings
+        .iter()
+        .find(|f| f.finding_id == repeated_id)
+        .expect("reopened fixed finding");
+    assert_eq!(reopened.state, FindingState::Open);
+    assert_eq!(reopened.first_round, 1);
+    assert_eq!(reopened.outcome, None);
+    assert_eq!(reopened.closed_by, None);
+    assert_eq!(reopened.repeats, 1);
+}
+
+#[test]
+fn t13_non_defect_blocking_finding_disable_to_fail() {
+    let manifest = build_sample_manifest(sample_two_file_diff(), "head111", 1);
+    let mut sub = reviewed_submission("head111", 1, &["src/a.rs", "src/b.rs"]);
+    sub.verdict = Verdict::RequestChanges;
+    sub.findings.push(Finding {
+        severity: Severity::Blocking,
+        kind: FindingKind::Style,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(2),
+        side: Side::New,
+        snippet: Some("let checked = 1;".to_string()),
+        class: Some("naming".to_string()),
+        message: "prefer snake_case formatting".to_string(),
+    });
+    assert!(is_non_defect_blocking(&sub.findings[0]));
+
+    let r1_state = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("head111".to_string()),
+        manifest_head_sha: Some("head111".to_string()),
+        round: 1,
+        opened_rounds: 1,
+        ..RoundState::default()
+    };
+
+    let enabled = judge(&manifest, &sub, &r1_state, &GateGuards::default());
+    assert_eq!(enabled.decision, GateDecision::Reject);
+    assert!(enabled.reasons.iter().any(|r| {
+        matches!(r, GateReason::NonDefectBlocking { indices } if indices == &vec![0usize])
+    }));
+
+    let disabled_guards = GateGuards {
+        check_non_defect_blocking: false,
+        ..GateGuards::default()
+    };
+    let disabled = judge(&manifest, &sub, &r1_state, &disabled_guards);
+    assert_eq!(disabled.decision, GateDecision::Accept);
+
+    let after_disabled = apply_round_event(
+        &r1_state,
+        &GateEvent::SubmissionJudged {
+            head_sha: "head111".to_string(),
+            verdict: Verdict::RequestChanges,
+            decision: disabled.decision,
+            coverage_terminal: disabled.coverage.terminal,
+            findings: disabled.findings.clone(),
+            resolved_finding_ids: Vec::new(),
+        },
+    )
+    .expect("disabled R14 opens revising round");
+    assert_eq!(after_disabled.stage, RoundStage::Revising);
+
+    for (kind, severity, should_reject) in [
+        (FindingKind::Diagnostic, Severity::Major, true),
+        (FindingKind::Cleanup, Severity::Blocking, true),
+        (FindingKind::Style, Severity::Minor, false),
+        (FindingKind::Defect, Severity::Blocking, false),
+    ] {
+        let mut variant_sub = reviewed_submission("head111", 1, &["src/a.rs", "src/b.rs"]);
+        variant_sub.verdict = Verdict::RequestChanges;
+        variant_sub.findings.push(Finding {
+            severity,
+            kind,
+            lens: Lens::Bug,
+            path: Some("src/a.rs".to_string()),
+            line: Some(2),
+            side: Side::New,
+            snippet: Some("let checked = 1;".to_string()),
+            class: None,
+            message: "kind severity matrix check".to_string(),
+        });
+        let report = judge(&manifest, &variant_sub, &r1_state, &GateGuards::default());
+        if should_reject {
+            assert_eq!(report.decision, GateDecision::Reject);
+            assert!(
+                report
+                    .reasons
+                    .iter()
+                    .any(|r| matches!(r, GateReason::NonDefectBlocking { .. }))
+            );
+        } else {
+            assert_eq!(report.decision, GateDecision::Accept);
+        }
+    }
+}
+
+#[test]
+fn t14_author_self_close_non_fixed_blocking_disable_to_fail() {
+    let r2_diff = concat!(
+        "diff --git a/src/b.rs b/src/b.rs\n",
+        "index 3333333..5555555 100644\n",
+        "--- a/src/b.rs\n",
+        "+++ b/src/b.rs\n",
+        "@@ -1,2 +1,3 @@\n",
+        " pub fn beta() -> i32 {\n",
+        "+    let untouched_a = 9;\n",
+        "     2\n",
+    );
+    let policy = GatePolicy::default();
+    let manifest = build_manifest(&ManifestBuildInput {
+        base_sha: "base000",
+        head_sha: "head222",
+        range_base_sha: "head111",
+        round: 2,
+        diff_text: r2_diff,
+        expected_paths: None,
+        diff_truncated: false,
+        policy: &policy,
+        policy_sha256: None,
+    });
+
+    let state = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("head222".to_string()),
+        manifest_head_sha: Some("head222".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        reviewed_heads: vec!["head111".to_string()],
+        open_findings: vec![FindingRecord {
+            finding_id: "f-blocking-r1".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Open,
+            outcome: None,
+            closed_by: None,
+            reason_sha256: None,
+            repeats: 0,
+        }],
+        ..RoundState::default()
+    };
+
+    let mut sub = reviewed_submission("head222", 2, &["src/b.rs"]);
+    sub.verdict = Verdict::Approve;
+    sub.responses.push(FindingResponse {
+        finding_id: "f-blocking-r1".to_string(),
+        accepted: false,
+        outcome: Some(FindingOutcome::NotWorthFixing),
+        reason_sha256: Some("sha256-author-only".to_string()),
+    });
+
+    let enabled = judge(&manifest, &sub, &state, &GateGuards::default());
+    assert_eq!(enabled.decision, GateDecision::Reject);
+    assert_eq!(
+        enabled.author_self_close_blocked,
+        vec!["f-blocking-r1".to_string()]
+    );
+    let enabled_rec = enabled
+        .findings
+        .iter()
+        .find(|f| f.finding_id == "f-blocking-r1")
+        .expect("blocking finding record");
+    assert_eq!(enabled_rec.state, FindingState::Open);
+    assert_eq!(enabled_rec.closed_by, None);
+    assert!(enabled.reasons.iter().any(|r| {
+        matches!(
+            r,
+            GateReason::UnresolvedFinding { finding_ids }
+                if finding_ids == &vec!["f-blocking-r1".to_string()]
+        )
+    }));
+
+    let disabled_guards = GateGuards {
+        check_author_self_close: false,
+        ..GateGuards::default()
+    };
+    let disabled = judge(&manifest, &sub, &state, &disabled_guards);
+    assert_eq!(disabled.decision, GateDecision::Accept);
+    let disabled_rec = disabled
+        .findings
+        .iter()
+        .find(|f| f.finding_id == "f-blocking-r1")
+        .expect("closed blocking finding when R15 disabled");
+    assert_eq!(disabled_rec.state, FindingState::Closed);
+    assert_eq!(disabled_rec.outcome, Some(FindingOutcome::NotWorthFixing));
+    assert_eq!(disabled_rec.closed_by, Some(FindingCloser::Author));
+
+    let forged_closed_state = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("head222".to_string()),
+        manifest_head_sha: Some("head222".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        reviewed_heads: vec!["head111".to_string()],
+        closed_findings: vec![FindingRecord {
+            finding_id: "f-forged-closed".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Major,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Closed,
+            outcome: Some(FindingOutcome::NotWorthFixing),
+            closed_by: Some(FindingCloser::Author),
+            reason_sha256: Some("sha256-forged".to_string()),
+            repeats: 0,
+        }],
+        ..RoundState::default()
+    };
+    let clean_approve = reviewed_submission("head222", 2, &["src/b.rs"]);
+    let forged_enabled = judge(
+        &manifest,
+        &clean_approve,
+        &forged_closed_state,
+        &GateGuards::default(),
+    );
+    assert_eq!(forged_enabled.decision, GateDecision::Reject);
+    assert_eq!(forged_enabled.findings[0].state, FindingState::Open);
+    let forged_disabled = judge(
+        &manifest,
+        &clean_approve,
+        &forged_closed_state,
+        &disabled_guards,
+    );
+    assert_eq!(forged_disabled.decision, GateDecision::Accept);
+    assert_eq!(forged_disabled.findings[0].state, FindingState::Closed);
+
+    let minor_state = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("head222".to_string()),
+        manifest_head_sha: Some("head222".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        reviewed_heads: vec!["head111".to_string()],
+        open_findings: vec![
+            FindingRecord {
+                finding_id: "f-minor-bug".to_string(),
+                path: Some("src/a.rs".to_string()),
+                severity: Severity::Minor,
+                kind: FindingKind::Defect,
+                lens: Lens::Bug,
+                first_round: 1,
+                age: FindingAge::NewSinceLastReview,
+                corroborated_by: 0,
+                state: FindingState::Open,
+                outcome: None,
+                closed_by: None,
+                reason_sha256: None,
+                repeats: 0,
+            },
+            FindingRecord {
+                finding_id: "f-minor-sec".to_string(),
+                path: Some("src/a.rs".to_string()),
+                severity: Severity::Minor,
+                kind: FindingKind::Defect,
+                lens: Lens::Security,
+                first_round: 1,
+                age: FindingAge::NewSinceLastReview,
+                corroborated_by: 0,
+                state: FindingState::Open,
+                outcome: None,
+                closed_by: None,
+                reason_sha256: None,
+                repeats: 0,
+            },
+        ],
+        ..RoundState::default()
+    };
+    let mut minor_sub = reviewed_submission("head222", 2, &["src/b.rs"]);
+    minor_sub.responses.push(FindingResponse {
+        finding_id: "f-minor-bug".to_string(),
+        accepted: false,
+        outcome: Some(FindingOutcome::NotWorthFixing),
+        reason_sha256: Some("sha256-minor-ok".to_string()),
+    });
+    minor_sub.responses.push(FindingResponse {
+        finding_id: "f-minor-sec".to_string(),
+        accepted: false,
+        outcome: Some(FindingOutcome::NotWorthFixing),
+        reason_sha256: Some("sha256-sec-blocked".to_string()),
+    });
+    let minor_report = judge(&manifest, &minor_sub, &minor_state, &GateGuards::default());
+    assert_eq!(minor_report.decision, GateDecision::Reject);
+    let minor_bug = minor_report
+        .findings
+        .iter()
+        .find(|f| f.finding_id == "f-minor-bug")
+        .expect("minor bug record");
+    assert_eq!(minor_bug.state, FindingState::Closed);
+    assert_eq!(minor_bug.closed_by, Some(FindingCloser::Author));
+    let minor_sec = minor_report
+        .findings
+        .iter()
+        .find(|f| f.finding_id == "f-minor-sec")
+        .expect("minor security record");
+    assert_eq!(minor_sec.state, FindingState::Open);
+}
+
+#[test]
+fn position_rename_from_secret_path_rejected_in_file_diff() {
+    let rename_secret_diff = concat!(
+        "diff --git a/.env b/config/settings.txt\n",
+        "similarity index 80%\n",
+        "rename from .env\n",
+        "rename to config/settings.txt\n",
+        "--- a/.env\n",
+        "+++ b/config/settings.txt\n",
+        "@@ -1 +1,2 @@\n",
+        " APP_MODE=prod\n",
+        "+EXTRA_SETTING=1\n",
+    );
+    let parsed = parse_unified_diff(rename_secret_diff);
+    assert_eq!(parsed.len(), 1);
+    let file_diff = &parsed[0];
+    assert_eq!(file_diff.old_path.as_deref(), Some(".env"));
+    assert_eq!(file_diff.new_path.as_deref(), Some("config/settings.txt"));
+
+    let finding = Finding {
+        severity: Severity::Blocking,
+        kind: FindingKind::Defect,
+        lens: Lens::Security,
+        path: Some("config/settings.txt".to_string()),
+        line: Some(2),
+        side: Side::New,
+        snippet: Some("EXTRA_SETTING=1".to_string()),
+        class: Some("secret-rename".to_string()),
+        message: "finding targeting renamed secret file".to_string(),
+    };
+    assert_eq!(
+        verify_finding_in_file_diff(file_diff, &finding),
+        PositionOutcome::Ungrounded {
+            reason: "secret_path".to_string(),
+        }
+    );
+
+    let manifest = build_sample_manifest(rename_secret_diff, "head111", 1);
+    assert_eq!(
+        verify_finding_position(&manifest, &finding),
+        PositionOutcome::Ungrounded {
+            reason: "secret_path".to_string(),
+        }
+    );
+}
+
+#[test]
+fn corroborated_by_dual_reviewer_overlap_and_non_overlap() {
+    let reviewer_a = ReviewerRef {
+        provider: "provider-a".to_string(),
+        model: "model-a".to_string(),
+        session: "sess-a".to_string(),
+    };
+    let reviewer_b = ReviewerRef {
+        provider: "provider-b".to_string(),
+        model: "model-b".to_string(),
+        session: "sess-b".to_string(),
+    };
+
+    let f_a_overlap = Finding {
+        severity: Severity::Blocking,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("./src//a.rs".to_string()),
+        line: Some(10),
+        side: Side::New,
+        snippet: Some("let x = foo();\nlet y = bar(x);\nlet z = baz(y);".to_string()),
+        class: Some("null-check".to_string()),
+        message: "unchecked return in multiline block".to_string(),
+    };
+    assert_eq!(finding_line_span(&f_a_overlap), Some(LineSpan::new(10, 12)));
+
+    let f_a_solo = Finding {
+        severity: Severity::Major,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/b.rs".to_string()),
+        line: Some(40),
+        side: Side::New,
+        snippet: Some("let solo = 1;".to_string()),
+        class: Some("bounds".to_string()),
+        message: "single reviewer finding".to_string(),
+    };
+
+    let f_a_old_side = Finding {
+        severity: Severity::Major,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(10),
+        side: Side::Old,
+        snippet: Some("removed_guard();".to_string()),
+        class: Some("removed-guard".to_string()),
+        message: "old side finding must not match new side".to_string(),
+    };
+
+    let f_b_overlap = Finding {
+        severity: Severity::Blocking,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(12),
+        side: Side::New,
+        snippet: Some("let z = baz(y);".to_string()),
+        class: Some("null-check".to_string()),
+        message: "same bug spotted by reviewer B".to_string(),
+    };
+
+    let f_b_non_overlap = Finding {
+        severity: Severity::Major,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(14),
+        side: Side::New,
+        snippet: Some("let far = 2;".to_string()),
+        class: Some("other".to_string()),
+        message: "non-overlapping line on same file".to_string(),
+    };
+
+    let sub_a = ReviewSubmission {
+        reviewer: reviewer_a.clone(),
+        head_sha: "head111".to_string(),
+        round: 1,
+        verdict: Verdict::RequestChanges,
+        coverage: Vec::new(),
+        findings: vec![f_a_overlap.clone(), f_a_solo.clone(), f_a_old_side.clone()],
+        responses: Vec::new(),
+        requested_at: None,
+        submitted_at: None,
+        raw_sha256: "raw-a".to_string(),
+    };
+    let sub_b = ReviewSubmission {
+        reviewer: reviewer_b.clone(),
+        head_sha: "head111".to_string(),
+        round: 1,
+        verdict: Verdict::RequestChanges,
+        coverage: Vec::new(),
+        findings: vec![f_b_overlap.clone(), f_b_non_overlap.clone()],
+        responses: Vec::new(),
+        requested_at: None,
+        submitted_at: None,
+        raw_sha256: "raw-b".to_string(),
+    };
+
+    let strict = corroborate_dual_submissions(&sub_a, &sub_b, 0);
+    assert_eq!(
+        strict.per_submission_counts,
+        vec![vec![1, 0, 0], vec![1, 0]]
+    );
+    assert_eq!(strict.dual_agreed_findings, 2);
+    assert_eq!(strict.single_reviewer_findings, 3);
+
+    let tolerant = corroborate_dual_submissions(&sub_a, &sub_b, 2);
+    assert_eq!(
+        tolerant.per_submission_counts,
+        vec![vec![1, 0, 0], vec![1, 1]]
+    );
+
+    let mut records = vec![
+        FindingRecord {
+            finding_id: compute_finding_id(&f_a_overlap),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Open,
+            outcome: None,
+            closed_by: None,
+            reason_sha256: None,
+            repeats: 0,
+        },
+        FindingRecord {
+            finding_id: compute_finding_id(&f_a_solo),
+            path: Some("src/b.rs".to_string()),
+            severity: Severity::Major,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Open,
+            outcome: None,
+            closed_by: None,
+            reason_sha256: None,
+            repeats: 0,
+        },
+    ];
+    apply_corroboration(&mut records, &strict);
+    assert_eq!(records[0].corroborated_by, 1);
+    assert_eq!(records[1].corroborated_by, 0);
+
+    let same_reviewer_dup = corroborate_dual_submissions(&sub_a, &sub_a, 0);
+    assert_eq!(
+        same_reviewer_dup.per_submission_counts,
+        vec![vec![0, 0, 0], vec![0, 0, 0]]
+    );
+
+    let mut sub_b_other_round = sub_b.clone();
+    sub_b_other_round.round = 2;
+    let cross_round = corroborate_submissions(&[&sub_a, &sub_b_other_round], 0);
+    assert_eq!(
+        cross_round.per_submission_counts,
+        vec![vec![0, 0, 0], vec![0, 0]]
+    );
+}
+
+#[test]
+fn rounds_fold_enforces_i9_and_reopen_transitions() {
+    let base_reviewing = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("h2".to_string()),
+        manifest_head_sha: Some("h2".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        open_findings: vec![FindingRecord {
+            finding_id: "f-block".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Open,
+            outcome: None,
+            closed_by: None,
+            reason_sha256: None,
+            repeats: 0,
+        }],
+        ..RoundState::default()
+    };
+
+    for invalid_closed in [
+        FindingRecord {
+            finding_id: "f-block".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Closed,
+            outcome: Some(FindingOutcome::NotWorthFixing),
+            closed_by: Some(FindingCloser::Author),
+            reason_sha256: Some("sha-author".to_string()),
+            repeats: 0,
+        },
+        FindingRecord {
+            finding_id: "f-block".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Closed,
+            outcome: Some(FindingOutcome::Intentional),
+            closed_by: Some(FindingCloser::Diff {
+                head: "h2".to_string(),
+            }),
+            reason_sha256: None,
+            repeats: 0,
+        },
+        FindingRecord {
+            finding_id: "f-block".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Minor,
+            kind: FindingKind::Defect,
+            lens: Lens::Security,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Closed,
+            outcome: Some(FindingOutcome::ReviewerWrong),
+            closed_by: None,
+            reason_sha256: None,
+            repeats: 0,
+        },
+        FindingRecord {
+            finding_id: "f-block".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Closed,
+            outcome: Some(FindingOutcome::Fixed),
+            closed_by: Some(FindingCloser::ReviewerAccepted { round: 2 }),
+            reason_sha256: None,
+            repeats: 0,
+        },
+    ] {
+        assert!(violates_i9(&invalid_closed));
+        let err = apply_round_event(
+            &base_reviewing,
+            &GateEvent::SubmissionJudged {
+                head_sha: "h2".to_string(),
+                verdict: Verdict::Approve,
+                decision: GateDecision::Accept,
+                coverage_terminal: CoverageTerminal::Complete,
+                findings: vec![invalid_closed],
+                resolved_finding_ids: Vec::new(),
+            },
+        );
+        assert!(matches!(err, Err(RoundFoldError::InvariantViolation(_))));
+    }
+
+    let valid_closed = FindingRecord {
+        finding_id: "f-block".to_string(),
+        path: Some("src/a.rs".to_string()),
+        severity: Severity::Blocking,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        first_round: 1,
+        age: FindingAge::NewSinceLastReview,
+        corroborated_by: 0,
+        state: FindingState::Closed,
+        outcome: Some(FindingOutcome::Intentional),
+        closed_by: Some(FindingCloser::ReviewerAccepted { round: 2 }),
+        reason_sha256: Some("sha-ok".to_string()),
+        repeats: 0,
+    };
+    assert!(!violates_i9(&valid_closed));
+    let accepted = apply_round_event(
+        &base_reviewing,
+        &GateEvent::SubmissionJudged {
+            head_sha: "h2".to_string(),
+            verdict: Verdict::Approve,
+            decision: GateDecision::Accept,
+            coverage_terminal: CoverageTerminal::Complete,
+            findings: vec![valid_closed],
+            resolved_finding_ids: Vec::new(),
+        },
+    )
+    .expect("valid reviewer-accepted closure succeeds");
+    assert_eq!(accepted.stage, RoundStage::Accepted);
+    assert!(accepted.open_findings.is_empty());
+    assert_eq!(accepted.closed_findings.len(), 1);
+    assert!(accepted.check_invariants().is_empty());
+
+    let closed_fixed_state = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("h3".to_string()),
+        manifest_head_sha: Some("h3".to_string()),
+        round: 3,
+        opened_rounds: 3,
+        closed_findings: vec![FindingRecord {
+            finding_id: "f-fixed".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Closed,
+            outcome: Some(FindingOutcome::Fixed),
+            closed_by: Some(FindingCloser::Diff {
+                head: "h2".to_string(),
+            }),
+            reason_sha256: None,
+            repeats: 0,
+        }],
+        ..RoundState::default()
+    };
+    let reopened_state = apply_round_event(
+        &closed_fixed_state,
+        &GateEvent::SubmissionJudged {
+            head_sha: "h3".to_string(),
+            verdict: Verdict::RequestChanges,
+            decision: GateDecision::Accept,
+            coverage_terminal: CoverageTerminal::Complete,
+            findings: vec![FindingRecord {
+                finding_id: "f-fixed".to_string(),
+                path: Some("src/a.rs".to_string()),
+                severity: Severity::Blocking,
+                kind: FindingKind::Defect,
+                lens: Lens::Bug,
+                first_round: 1,
+                age: FindingAge::NewSinceLastReview,
+                corroborated_by: 0,
+                state: FindingState::Open,
+                outcome: None,
+                closed_by: None,
+                reason_sha256: None,
+                repeats: 1,
+            }],
+            resolved_finding_ids: Vec::new(),
+        },
+    )
+    .expect("reopening fixed finding moves it back to open_findings");
+    assert_eq!(reopened_state.open_findings.len(), 1);
+    assert!(reopened_state.closed_findings.is_empty());
+    assert_eq!(reopened_state.open_findings[0].repeats, 1);
+}
+
+#[test]
+fn finding_age_classification_across_rounds() {
+    let manifest_r1 = build_sample_manifest(sample_two_file_diff(), "head111", 1);
+    let r1_hunks: BTreeMap<String, Vec<HunkRange>> = manifest_r1
+        .items
+        .iter()
+        .map(|item| (item.path.clone(), item.hunks.clone()))
+        .collect();
+    let r1_state = apply_round_event(
+        &RoundState::default(),
+        &GateEvent::ManifestBuilt {
+            head_sha: "head111".to_string(),
+            round: 1,
+            reviewable_paths: manifest_r1
+                .reviewable_paths()
+                .into_iter()
+                .map(ToString::to_string)
+                .collect(),
+            hunks_by_path: r1_hunks,
+            auto_rereview: false,
+        },
+    )
+    .expect("fold round 1 manifest");
+
+    let mut sub_r1 = reviewed_submission("head111", 1, &["src/a.rs", "src/b.rs"]);
+    sub_r1.verdict = Verdict::RequestChanges;
+    sub_r1.findings.push(Finding {
+        severity: Severity::Blocking,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(2),
+        side: Side::New,
+        snippet: Some("let checked = 1;".to_string()),
+        class: Some("added-line".to_string()),
+        message: "bug on added line".to_string(),
+    });
+    sub_r1.findings.push(Finding {
+        severity: Severity::Minor,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(1),
+        side: Side::New,
+        snippet: Some("pub fn alpha() -> i32 {".to_string()),
+        class: Some("context-line".to_string()),
+        message: "note on unchanged context line".to_string(),
+    });
+    sub_r1.findings.push(Finding {
+        severity: Severity::Minor,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(2),
+        side: Side::New,
+        snippet: Some("nonexistent_snippet_text();".to_string()),
+        class: Some("ungrounded-r1".to_string()),
+        message: "ungrounded minor in round 1 must remain PreExisting".to_string(),
+    });
+
+    let report_r1 = judge(&manifest_r1, &sub_r1, &r1_state, &GateGuards::default());
+    assert_eq!(report_r1.decision, GateDecision::Accept);
+    assert_eq!(report_r1.findings.len(), 3);
+    assert_eq!(report_r1.findings[0].age, FindingAge::NewSinceLastReview);
+    assert_eq!(report_r1.findings[1].age, FindingAge::PreExisting);
+    assert_eq!(report_r1.findings[2].age, FindingAge::PreExisting);
+
+    let after_r1_judged = apply_round_event(
+        &r1_state,
+        &GateEvent::SubmissionJudged {
+            head_sha: "head111".to_string(),
+            verdict: Verdict::RequestChanges,
+            decision: report_r1.decision,
+            coverage_terminal: report_r1.coverage.terminal,
+            findings: report_r1.findings.clone(),
+            resolved_finding_ids: Vec::new(),
+        },
+    )
+    .expect("fold round 1 submission");
+    let after_r1_push = apply_round_event(
+        &after_r1_judged,
+        &GateEvent::HeadUpdated {
+            new_head_sha: "head222".to_string(),
+            touched_paths: vec!["src/a.rs".to_string(), "src/new_r2.rs".to_string()],
+        },
+    )
+    .expect("head updated for round 2");
+
+    let r2_diff = concat!(
+        "diff --git a/src/a.rs b/src/a.rs\n",
+        "index 2222222..3333333 100644\n",
+        "--- a/src/a.rs\n",
+        "+++ b/src/a.rs\n",
+        "@@ -1,3 +1,4 @@\n",
+        " pub fn alpha() -> i32 {\n",
+        "     let checked = 1;\n",
+        "+    let r2_added = checked + 1;\n",
+        "     1\n",
+        "diff --git a/src/new_r2.rs b/src/new_r2.rs\n",
+        "index 4444444..5555555 100644\n",
+        "--- a/src/new_r2.rs\n",
+        "+++ b/src/new_r2.rs\n",
+        "@@ -1,2 +1,3 @@\n",
+        " pub fn gamma() -> i32 {\n",
+        "+    let fresh_r2 = 3;\n",
+        "     3\n",
+    );
+    let policy = GatePolicy::default();
+    let manifest_r2 = build_manifest(&ManifestBuildInput {
+        base_sha: "base000",
+        head_sha: "head222",
+        range_base_sha: "head111",
+        round: 2,
+        diff_text: r2_diff,
+        expected_paths: None,
+        diff_truncated: false,
+        policy: &policy,
+        policy_sha256: None,
+    });
+    let r2_hunks: BTreeMap<String, Vec<HunkRange>> = manifest_r2
+        .items
+        .iter()
+        .map(|item| (item.path.clone(), item.hunks.clone()))
+        .collect();
+    let r2_state = apply_round_event(
+        &after_r1_push,
+        &GateEvent::ManifestBuilt {
+            head_sha: "head222".to_string(),
+            round: 2,
+            reviewable_paths: manifest_r2
+                .reviewable_paths()
+                .into_iter()
+                .map(ToString::to_string)
+                .collect(),
+            hunks_by_path: r2_hunks,
+            auto_rereview: false,
+        },
+    )
+    .expect("fold round 2 manifest");
+
+    let mut sub_r2 = reviewed_submission("head222", 2, &["src/a.rs", "src/new_r2.rs"]);
+    sub_r2.verdict = Verdict::RequestChanges;
+    sub_r2.findings.push(Finding {
+        severity: Severity::Minor,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(3),
+        side: Side::New,
+        snippet: Some("let r2_added = checked + 1;".to_string()),
+        class: Some("r2-new".to_string()),
+        message: "newly added in round 2".to_string(),
+    });
+    sub_r2.findings.push(Finding {
+        severity: Severity::Minor,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(2),
+        side: Side::New,
+        snippet: Some("let checked = 1;".to_string()),
+        class: Some("r1-present".to_string()),
+        message: "added in round 1 and unchanged in round 2".to_string(),
+    });
+    sub_r2.findings.push(Finding {
+        severity: Severity::Minor,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(1),
+        side: Side::New,
+        snippet: Some("pub fn alpha() -> i32 {".to_string()),
+        class: Some("r2-context-a".to_string()),
+        message: "unchanged pre-existing context in src/a.rs".to_string(),
+    });
+    sub_r2.findings.push(Finding {
+        severity: Severity::Minor,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/new_r2.rs".to_string()),
+        line: Some(1),
+        side: Side::New,
+        snippet: Some("pub fn gamma() -> i32 {".to_string()),
+        class: Some("r2-context-new".to_string()),
+        message: "unchanged context in file never touched in round 1".to_string(),
+    });
+
+    let report_r2 = judge(&manifest_r2, &sub_r2, &r2_state, &GateGuards::default());
+    assert_eq!(report_r2.decision, GateDecision::Accept);
+
+    let find_age = |finding: &Finding| {
+        let id = compute_finding_id(finding);
+        report_r2
+            .findings
+            .iter()
+            .find(|f| f.finding_id == id)
+            .expect("finding in r2 report")
+            .age
+    };
+    assert_eq!(
+        find_age(&sub_r2.findings[0]),
+        FindingAge::NewSinceLastReview
+    );
+    assert_eq!(
+        find_age(&sub_r2.findings[1]),
+        FindingAge::PresentAtFirstReview
+    );
+    assert_eq!(find_age(&sub_r2.findings[2]), FindingAge::PreExisting);
+    assert_eq!(find_age(&sub_r2.findings[3]), FindingAge::PreExisting);
+}
+
+#[test]
+fn round2_hardening_i9_downgrade_tampered_closed_dedup_and_fail_closed_responses() {
+    let base_reviewing = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("h2".to_string()),
+        manifest_head_sha: Some("h2".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        reviewed_heads: vec!["h1".to_string()],
+        open_findings: vec![FindingRecord {
+            finding_id: "f-block-sec".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Security,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Open,
+            outcome: None,
+            closed_by: None,
+            reason_sha256: None,
+            repeats: 0,
+        }],
+        ..RoundState::default()
+    };
+
+    let downgraded_close = FindingRecord {
+        finding_id: "f-block-sec".to_string(),
+        path: Some("src/a.rs".to_string()),
+        severity: Severity::Minor,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        first_round: 1,
+        age: FindingAge::NewSinceLastReview,
+        corroborated_by: 0,
+        state: FindingState::Closed,
+        outcome: Some(FindingOutcome::NotWorthFixing),
+        closed_by: Some(FindingCloser::Author),
+        reason_sha256: Some("sha-downgrade".to_string()),
+        repeats: 0,
+    };
+    let downgrade_err = apply_round_event(
+        &base_reviewing,
+        &GateEvent::SubmissionJudged {
+            head_sha: "h2".to_string(),
+            verdict: Verdict::Approve,
+            decision: GateDecision::Accept,
+            coverage_terminal: CoverageTerminal::Complete,
+            findings: vec![downgraded_close],
+            resolved_finding_ids: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        downgrade_err,
+        Err(RoundFoldError::InvariantViolation(_))
+    ));
+
+    for empty_meta_closer in [
+        FindingCloser::Diff {
+            head: "   ".to_string(),
+        },
+        FindingCloser::Human {
+            record_ref: "".to_string(),
+        },
+        FindingCloser::ReviewerAccepted { round: 0 },
+    ] {
+        let outcome = match empty_meta_closer {
+            FindingCloser::Diff { .. } => FindingOutcome::Fixed,
+            _ => FindingOutcome::Intentional,
+        };
+        let bad_meta = FindingRecord {
+            finding_id: "f-block-sec".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Closed,
+            outcome: Some(outcome),
+            closed_by: Some(empty_meta_closer),
+            reason_sha256: None,
+            repeats: 0,
+        };
+        assert!(violates_i9(&bad_meta));
+        let err = apply_round_event(
+            &base_reviewing,
+            &GateEvent::SubmissionJudged {
+                head_sha: "h2".to_string(),
+                verdict: Verdict::Approve,
+                decision: GateDecision::Accept,
+                coverage_terminal: CoverageTerminal::Complete,
+                findings: vec![bad_meta],
+                resolved_finding_ids: Vec::new(),
+            },
+        );
+        assert!(matches!(err, Err(RoundFoldError::InvariantViolation(_))));
+    }
+
+    let tampered_closed_bucket = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("h2".to_string()),
+        manifest_head_sha: Some("h2".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        reviewed_heads: vec!["h1".to_string()],
+        closed_findings: vec![FindingRecord {
+            finding_id: "f-tampered-open".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Open,
+            outcome: None,
+            closed_by: None,
+            reason_sha256: None,
+            repeats: 0,
+        }],
+        ..RoundState::default()
+    };
+    assert!(
+        tampered_closed_bucket
+            .check_invariants()
+            .iter()
+            .any(|v| v.contains("non-Closed"))
+    );
+
+    let policy = GatePolicy::default();
+    let r2_diff = concat!(
+        "diff --git a/src/b.rs b/src/b.rs\n",
+        "index 3333333..5555555 100644\n",
+        "--- a/src/b.rs\n",
+        "+++ b/src/b.rs\n",
+        "@@ -1,2 +1,3 @@\n",
+        " pub fn beta() -> i32 {\n",
+        "+    let untouched = 9;\n",
+        "     2\n",
+    );
+    let manifest_r2 = build_manifest(&ManifestBuildInput {
+        base_sha: "base000",
+        head_sha: "h2",
+        range_base_sha: "h1",
+        round: 2,
+        diff_text: r2_diff,
+        expected_paths: None,
+        diff_truncated: false,
+        policy: &policy,
+        policy_sha256: None,
+    });
+    let approve_sub = reviewed_submission("h2", 2, &["src/b.rs"]);
+    let tampered_report = judge(
+        &manifest_r2,
+        &approve_sub,
+        &tampered_closed_bucket,
+        &GateGuards::default(),
+    );
+    assert_eq!(tampered_report.decision, GateDecision::Reject);
+    assert!(tampered_report.reasons.iter().any(|r| {
+        matches!(
+            r,
+            GateReason::UnresolvedFinding { finding_ids }
+                if finding_ids == &vec!["f-tampered-open".to_string()]
+        )
+    }));
+
+    let mut dup_resp_sub = reviewed_submission("h2", 2, &["src/b.rs"]);
+    dup_resp_sub.responses.push(FindingResponse {
+        finding_id: "f-block-sec".to_string(),
+        accepted: false,
+        outcome: Some(FindingOutcome::NotWorthFixing),
+        reason_sha256: Some("sha-author".to_string()),
+    });
+    dup_resp_sub.responses.push(FindingResponse {
+        finding_id: "f-block-sec".to_string(),
+        accepted: true,
+        outcome: Some(FindingOutcome::Intentional),
+        reason_sha256: Some("sha-overwrite-attempt".to_string()),
+    });
+    let dup_resp_report = judge(
+        &manifest_r2,
+        &dup_resp_sub,
+        &base_reviewing,
+        &GateGuards::default(),
+    );
+    assert_eq!(dup_resp_report.decision, GateDecision::Reject);
+    assert_eq!(
+        dup_resp_report.author_self_close_blocked,
+        vec!["f-block-sec".to_string()]
+    );
+    assert_eq!(dup_resp_report.findings[0].state, FindingState::Open);
+
+    let repeated_fixed = Finding {
+        severity: Severity::Blocking,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/b.rs".to_string()),
+        line: Some(2),
+        side: Side::New,
+        snippet: Some("let untouched = 9;".to_string()),
+        class: Some("fixed-history".to_string()),
+        message: "reopened even when R13 repeat guard disabled".to_string(),
+    };
+    let repeated_fixed_id = compute_finding_id(&repeated_fixed);
+    let fixed_history_state = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("h2".to_string()),
+        manifest_head_sha: Some("h2".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        reviewed_heads: vec!["h1".to_string()],
+        closed_findings: vec![FindingRecord {
+            finding_id: repeated_fixed_id.clone(),
+            path: Some("src/b.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Closed,
+            outcome: Some(FindingOutcome::Fixed),
+            closed_by: Some(FindingCloser::Diff {
+                head: "h1".to_string(),
+            }),
+            reason_sha256: None,
+            repeats: 1,
+        }],
+        ..RoundState::default()
+    };
+    let mut fixed_sub = reviewed_submission("h2", 2, &["src/b.rs"]);
+    fixed_sub.verdict = Verdict::RequestChanges;
+    fixed_sub.findings.push(repeated_fixed);
+    let fixed_r13_off = judge(
+        &manifest_r2,
+        &fixed_sub,
+        &fixed_history_state,
+        &GateGuards {
+            check_repeat_findings: false,
+            ..GateGuards::default()
+        },
+    );
+    assert_eq!(
+        fixed_r13_off.reopened_findings,
+        vec![repeated_fixed_id.clone()]
+    );
+    assert_eq!(fixed_r13_off.findings[0].first_round, 1);
+    assert_eq!(fixed_r13_off.findings[0].repeats, 2);
+
+    let rev_a = ReviewerRef {
+        provider: "p-a".to_string(),
+        model: "m-a".to_string(),
+        session: "s-a".to_string(),
+    };
+    let rev_b = ReviewerRef {
+        provider: "p-b".to_string(),
+        model: "m-b".to_string(),
+        session: "s-b".to_string(),
+    };
+    let shared_finding = Finding {
+        severity: Severity::Blocking,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/a.rs".to_string()),
+        line: Some(10),
+        side: Side::New,
+        snippet: Some("let x = 1;".to_string()),
+        class: None,
+        message: "shared finding".to_string(),
+    };
+    let sub_a = ReviewSubmission {
+        reviewer: rev_a,
+        head_sha: "h2".to_string(),
+        round: 2,
+        verdict: Verdict::RequestChanges,
+        coverage: Vec::new(),
+        findings: vec![shared_finding.clone()],
+        responses: Vec::new(),
+        requested_at: None,
+        submitted_at: None,
+        raw_sha256: "raw-a".to_string(),
+    };
+    let sub_b_1 = ReviewSubmission {
+        reviewer: rev_b.clone(),
+        head_sha: "h2".to_string(),
+        round: 2,
+        verdict: Verdict::RequestChanges,
+        coverage: Vec::new(),
+        findings: vec![shared_finding.clone()],
+        responses: Vec::new(),
+        requested_at: None,
+        submitted_at: None,
+        raw_sha256: "raw-b1".to_string(),
+    };
+    let sub_b_2 = ReviewSubmission {
+        reviewer: rev_b,
+        head_sha: "h2".to_string(),
+        round: 2,
+        verdict: Verdict::RequestChanges,
+        coverage: Vec::new(),
+        findings: vec![shared_finding],
+        responses: Vec::new(),
+        requested_at: None,
+        submitted_at: None,
+        raw_sha256: "raw-b2".to_string(),
+    };
+    let dedup_corr = corroborate_submissions(&[&sub_a, &sub_b_1, &sub_b_2], 0);
+    assert_eq!(
+        dedup_corr.per_submission_counts,
+        vec![vec![1], vec![1], vec![1]]
+    );
+}
+
+#[test]
+fn round3_m1_submission_judged_forged_closers_resolve_finding_and_cli_invariants() {
+    let base_reviewing = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("h2".to_string()),
+        manifest_head_sha: Some("h2".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        reviewed_heads: vec!["h1".to_string()],
+        open_findings: vec![FindingRecord {
+            finding_id: "f-open-sec".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Security,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Open,
+            outcome: None,
+            closed_by: None,
+            reason_sha256: None,
+            repeats: 0,
+        }],
+        ..RoundState::default()
+    };
+
+    for (id, outcome, forged_closer) in [
+        (
+            "f-open-sec",
+            FindingOutcome::NotWorthFixing,
+            FindingCloser::Human {
+                record_ref: "forged-human-ref".to_string(),
+            },
+        ),
+        (
+            "f-unseen-sec",
+            FindingOutcome::Intentional,
+            FindingCloser::Human {
+                record_ref: "forged-unseen-human".to_string(),
+            },
+        ),
+        (
+            "f-open-sec",
+            FindingOutcome::Fixed,
+            FindingCloser::Diff {
+                head: "bogus-head".to_string(),
+            },
+        ),
+        (
+            "f-open-sec",
+            FindingOutcome::Intentional,
+            FindingCloser::ReviewerAccepted { round: 1 },
+        ),
+        (
+            "f-open-sec",
+            FindingOutcome::Intentional,
+            FindingCloser::ReviewerAccepted { round: 3 },
+        ),
+    ] {
+        let err = apply_round_event(
+            &base_reviewing,
+            &GateEvent::SubmissionJudged {
+                head_sha: "h2".to_string(),
+                verdict: Verdict::Approve,
+                decision: GateDecision::Accept,
+                coverage_terminal: CoverageTerminal::Complete,
+                findings: vec![FindingRecord {
+                    finding_id: id.to_string(),
+                    path: Some("src/a.rs".to_string()),
+                    severity: Severity::Blocking,
+                    kind: FindingKind::Defect,
+                    lens: Lens::Security,
+                    first_round: 1,
+                    age: FindingAge::NewSinceLastReview,
+                    corroborated_by: 0,
+                    state: FindingState::Closed,
+                    outcome: Some(outcome),
+                    closed_by: Some(forged_closer),
+                    reason_sha256: Some("sha-forged".to_string()),
+                    repeats: 0,
+                }],
+                resolved_finding_ids: Vec::new(),
+            },
+        );
+        assert!(matches!(err, Err(RoundFoldError::InvariantViolation(_))));
+    }
+
+    let preserved_stricter = apply_round_event(
+        &base_reviewing,
+        &GateEvent::SubmissionJudged {
+            head_sha: "h2".to_string(),
+            verdict: Verdict::Approve,
+            decision: GateDecision::Accept,
+            coverage_terminal: CoverageTerminal::Complete,
+            findings: vec![FindingRecord {
+                finding_id: "f-open-sec".to_string(),
+                path: Some("src/a.rs".to_string()),
+                severity: Severity::Major,
+                kind: FindingKind::Defect,
+                lens: Lens::Bug,
+                first_round: 1,
+                age: FindingAge::NewSinceLastReview,
+                corroborated_by: 0,
+                state: FindingState::Closed,
+                outcome: Some(FindingOutcome::Intentional),
+                closed_by: Some(FindingCloser::ReviewerAccepted { round: 2 }),
+                reason_sha256: Some("sha-ok".to_string()),
+                repeats: 0,
+            }],
+            resolved_finding_ids: Vec::new(),
+        },
+    )
+    .expect("valid current-round ReviewerAccepted succeeds");
+    assert_eq!(preserved_stricter.stage, RoundStage::Accepted);
+    assert_eq!(preserved_stricter.closed_findings.len(), 1);
+    assert_eq!(
+        preserved_stricter.closed_findings[0].severity,
+        Severity::Blocking
+    );
+    assert_eq!(preserved_stricter.closed_findings[0].lens, Lens::Security);
+
+    let valid_diff_close = apply_round_event(
+        &base_reviewing,
+        &GateEvent::SubmissionJudged {
+            head_sha: "h2".to_string(),
+            verdict: Verdict::Approve,
+            decision: GateDecision::Accept,
+            coverage_terminal: CoverageTerminal::Complete,
+            findings: vec![FindingRecord {
+                finding_id: "f-open-sec".to_string(),
+                path: Some("src/a.rs".to_string()),
+                severity: Severity::Blocking,
+                kind: FindingKind::Defect,
+                lens: Lens::Security,
+                first_round: 1,
+                age: FindingAge::NewSinceLastReview,
+                corroborated_by: 0,
+                state: FindingState::Closed,
+                outcome: Some(FindingOutcome::Fixed),
+                closed_by: Some(FindingCloser::Diff {
+                    head: "h2".to_string(),
+                }),
+                reason_sha256: None,
+                repeats: 0,
+            }],
+            resolved_finding_ids: Vec::new(),
+        },
+    )
+    .expect("valid current-head Diff closer succeeds");
+    assert_eq!(valid_diff_close.stage, RoundStage::Accepted);
+
+    let blank_ref_err = apply_round_event(
+        &base_reviewing,
+        &GateEvent::HumanDecision {
+            actor: "human".to_string(),
+            record_ref: "   ".to_string(),
+            action: HumanAction::ResolveFinding {
+                outcome: FindingOutcome::Intentional,
+            },
+            target_finding_id: Some("f-open-sec".to_string()),
+        },
+    );
+    assert!(matches!(
+        blank_ref_err,
+        Err(RoundFoldError::InvalidTransition {
+            event: "human_resolve_finding_blank_record_ref",
+            ..
+        })
+    ));
+
+    let missing_target_err = apply_round_event(
+        &base_reviewing,
+        &GateEvent::HumanDecision {
+            actor: "human".to_string(),
+            record_ref: "dec-1".to_string(),
+            action: HumanAction::ResolveFinding {
+                outcome: FindingOutcome::Intentional,
+            },
+            target_finding_id: None,
+        },
+    );
+    assert!(matches!(
+        missing_target_err,
+        Err(RoundFoldError::InvalidTransition {
+            event: "human_resolve_finding_missing_target",
+            ..
+        })
+    ));
+
+    let unknown_target_err = apply_round_event(
+        &base_reviewing,
+        &GateEvent::HumanDecision {
+            actor: "human".to_string(),
+            record_ref: "dec-1".to_string(),
+            action: HumanAction::ResolveFinding {
+                outcome: FindingOutcome::Intentional,
+            },
+            target_finding_id: Some("nonexistent-id".to_string()),
+        },
+    );
+    assert!(matches!(
+        unknown_target_err,
+        Err(RoundFoldError::InvalidTransition {
+            event: "human_resolve_finding_unknown_target",
+            ..
+        })
+    ));
+
+    let needs_human_state = RoundState {
+        stage: RoundStage::NeedsHuman,
+        terminal: Some(RoundTerminal::NeedsHuman),
+        ..base_reviewing.clone()
+    };
+    let nh_blank_ref = apply_round_event(
+        &needs_human_state,
+        &GateEvent::HumanDecision {
+            actor: "human".to_string(),
+            record_ref: "".to_string(),
+            action: HumanAction::ResolveFinding {
+                outcome: FindingOutcome::NotWorthFixing,
+            },
+            target_finding_id: Some("f-open-sec".to_string()),
+        },
+    );
+    assert!(matches!(
+        nh_blank_ref,
+        Err(RoundFoldError::InvalidTransition {
+            event: "human_resolve_finding_blank_record_ref",
+            ..
+        })
+    ));
+
+    let human_resolved = apply_round_event(
+        &base_reviewing,
+        &GateEvent::HumanDecision {
+            actor: "human".to_string(),
+            record_ref: "dec-valid-42".to_string(),
+            action: HumanAction::ResolveFinding {
+                outcome: FindingOutcome::NotWorthFixing,
+            },
+            target_finding_id: Some("f-open-sec".to_string()),
+        },
+    )
+    .expect("valid HumanDecision ResolveFinding succeeds");
+    assert!(human_resolved.open_findings.is_empty());
+    assert_eq!(human_resolved.closed_findings.len(), 1);
+    assert_eq!(
+        human_resolved.closed_findings[0].closed_by,
+        Some(FindingCloser::Human {
+            record_ref: "dec-valid-42".to_string()
+        })
+    );
+    assert!(human_resolved.check_invariants().is_empty());
+
+    let tampered_open_bucket = RoundState {
+        stage: RoundStage::Reviewing,
+        current_head_sha: Some("h2".to_string()),
+        manifest_head_sha: Some("h2".to_string()),
+        round: 2,
+        opened_rounds: 2,
+        open_findings: vec![FindingRecord {
+            finding_id: "f-tampered-closed-in-open".to_string(),
+            path: Some("src/a.rs".to_string()),
+            severity: Severity::Blocking,
+            kind: FindingKind::Defect,
+            lens: Lens::Bug,
+            first_round: 1,
+            age: FindingAge::NewSinceLastReview,
+            corroborated_by: 0,
+            state: FindingState::Closed,
+            outcome: Some(FindingOutcome::NotWorthFixing),
+            closed_by: Some(FindingCloser::Author),
+            reason_sha256: None,
+            repeats: 0,
+        }],
+        ..RoundState::default()
+    };
+    assert!(
+        tampered_open_bucket
+            .check_invariants()
+            .iter()
+            .any(|v| v.contains("non-Open"))
+    );
+    let tampered_fold_err = apply_round_event(
+        &tampered_open_bucket,
+        &GateEvent::SubmissionJudged {
+            head_sha: "h2".to_string(),
+            verdict: Verdict::Approve,
+            decision: GateDecision::Accept,
+            coverage_terminal: CoverageTerminal::Complete,
+            findings: Vec::new(),
+            resolved_finding_ids: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        tampered_fold_err,
+        Err(RoundFoldError::InvariantViolation(_))
+    ));
+
+    let work = TempRepo::new("r3-cli-invariants");
+    let bin = env!("CARGO_BIN_EXE_af-review-gate");
+    let manifest = build_sample_manifest(sample_two_file_diff(), "h2", 2);
+    let manifest_path = work.path.join("manifest.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+    let sub_path = work.path.join("sub.json");
+    let sub = reviewed_submission("h2", 2, &["src/a.rs", "src/b.rs"]);
+    fs::write(
+        &sub_path,
+        serde_json::to_string_pretty(&sub).expect("serialize sub"),
+    )
+    .expect("write sub");
+    let bad_rs_path = work.path.join("tampered_rs.json");
+    fs::write(
+        &bad_rs_path,
+        serde_json::to_string_pretty(&tampered_open_bucket).expect("serialize tampered rs"),
+    )
+    .expect("write tampered rs");
+
+    let cli_tampered = Command::new(bin)
+        .args([
+            "judge",
+            "--manifest",
+            manifest_path.to_str().expect("manifest str"),
+            "--submission",
+            sub_path.to_str().expect("sub str"),
+            "--round-state",
+            bad_rs_path.to_str().expect("bad rs str"),
+        ])
+        .output()
+        .expect("run judge with invariant-violating round-state");
+    assert_eq!(cli_tampered.status.code(), Some(2));
 }
