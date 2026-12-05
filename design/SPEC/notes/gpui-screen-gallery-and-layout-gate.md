@@ -449,3 +449,81 @@ FAIL L09 shared-inset  thread.composer/unsent-drafts@900x640/dark
 - **가짜 프로바이더·무작위 조작 시험**: 픽스처가 쓰는 상태 타입(`desk_protocol` 스냅숏, `SurfaceState`)이 그 시험이 내보내는 프레임과 같아야 한다. 무작위 조작 뒤의 화면 상태를 덤프해 갤러리 픽스처로 바로 올릴 수 있도록 픽스처는 직렬화되는 순수 자료로 둔다.
 - **조합 시나리오 생성**: `docs/qa/desk-feature-map.md`의 `gpui-id:`는 갤러리에서 전부 관측돼야 하고(§2.3), 시나리오는 항목 키의 `<screen>/<state>` 부분을 가리킨다. `StateClass`가 조합의 한 축이 된다.
 - **자기 개선 평가**: `--gallery selftest`의 변이 픽스처 묶음과 `violations.json` 형식이 "심은 결함을 잡는가"의 채점 자료가 된다. Unship 판단(§7.3)도 같은 묶음으로 잰다.
+
+## 10. S0 결과
+
+- 실행: 2026-12-05, macOS 27.2.1(26B131), 배율 2.0, cargo 1.94.1. 작업 트리 HEAD `1c2b7368e`. 명령은 `sh tools/gallery-spike.sh`(빌드 캐시가 있을 때 총 17초 안팎). 산출물은 `target/gallery-spike/run/`에 남고 저장소에는 넣지 않는다.
+- 저장소에 넣은 것: 관측 패치 `tools/gallery/gpui-observe.patch`, 적용 스크립트 `tools/gallery/apply-gpui-observe.sh`, 스파이크 바이너리 `tools/gallery/spike/`(별도 `[workspace]`, 제품 `src/`의 `icons.rs`·`project_header_bar.rs`·`theme.rs`를 `#[path]`로 읽기만 한다), 창 목록 도우미 `tools/gallery/window-id.swift`, 판정 스크립트 `tools/gallery-spike.sh`. 크레이트 `src/`와 `Cargo.lock`은 바뀌지 않았다.
+
+### 10.1 조건 8개
+
+| # | 조건 | 판정 | 근거 |
+|---|---|---|---|
+| D1 | 숨긴 창에서 `prepaint_as_root`만으로 트리가 나온다 | PASS | `show: false`, `focus: false` 창(`tools/gallery/spike/src/main.rs:498-506`)에서 프로젝트 헤더 10조합(5크기 × 2테마) 모두 노드 26개, 그중 글자 노드 10개, 스타일이 붙은 노드 16개 |
+| D2 | 지금 시험이 재는 좌표와 0.01px 안에서 같다 | PASS | 같은 실행 안에서 `ProjectHeaderLayoutProbe`의 사각형 110개(묶음 2, 왼쪽 탭 4, 오른쪽 항목 4, id로 찾은 삭제 버튼 1, × 10조합)를 트리 노드와 견줘 좌표 440개의 최대 차이 0.000000(`main.rs:199-209`). 패치하지 않은 gpui로 돈 `tests/project_header_layout.rs`가 찍는 `delete_btn=(x,y,w,h,r)` 10줄이 트리에서 만든 10줄과 바이트 단위로 같다 |
+| D3 | 두 번 돌려 JSON이 같다 | PASS | 별개 프로세스 두 번, 254,369바이트 JSON의 sha256 `69c466e02d71fc89…`가 같다 |
+| D4 | D1 방식이 제품 `Cargo.lock`을 바꾸지 않는다 | PASS(조건부, 아래 10.3) | 별도 매니페스트 + `--config 'patch.crates-io.gpui.path=…'` + 별도 `--target-dir`로 빌드한 뒤에도 제품 `Cargo.lock` sha256 `57965f06c06e72c3…`가 그대로이고 제품 `cargo build --locked`가 통과한다. 같은 패치를 제품 매니페스트에 직접 걸면 `--locked`가 rc=101로 거부한다 |
+| P1 | 같은 커밋을 두 번 찍어 99% 이상이 픽셀 0 차이 | PASS | P-b(Metal 읽기). 40장 전부 프로세스 두 번에서 FNV-64 해시가 같다(40/40). 40장의 해시는 서로 모두 다르고 가장 적게 칠한 장도 바탕과 다른 픽셀이 38,790개라 빈 화면이 아니다 |
+| P2 | 항목 10 × 2테마 × 2크기를 30초 안에 | PASS | 40장(900×640, 1440×900, 배율 2라 1800×1280, 2880×1800)을 디버그 빌드에서 6.1~7.9초(세 번 실행) |
+| P3 | 창이 나타나지 않고 포커스를 빼앗지 않는다 | PASS | 캡처 중 스파이크 프로세스의 `CGWindowList` 항목 1개, `onscreen=false`, 크기 0×0. 앞쪽 앱 이름이 실행 전·중·후 같다(`lsappinfo front`). Dock 아이콘이 잠깐 생기는지는 재지 않았다 `[미확인]` |
+| P4 | CI 후보 러너에서 돈다 | UNVERIFIED | 이 기계 밖에서 돌리지 않았다. R5와 같다 |
+
+### 10.2 gpui 최신판 확인 (§3.1 마지막 항목)
+
+| 출처 | 판·시점 | 글자 실측 시험 문맥 | 이미지 렌더 | 트리 조회 |
+|---|---|---|---|---|
+| crates.io `gpui` | 0.2.2(2025-10-22)가 최신. 0.2.1, 0.2.0 뒤로 새 판 없음 | 없음 | 없음 | 없음 |
+| Zed `main`(`c486b4eb`, 2026-12-05, 미배포. `crates/gpui/Cargo.toml`의 판 번호는 여전히 0.2.2) | git 의존으로만 쓸 수 있다 | `VisualTestAppContext`(`crates/gpui/src/app/visual_test_context.rs`): 실제 macOS 플랫폼과 실제 글자 시스템. 창은 `(-10000,-10000)`에 `show: true`로 연다 | `Window::render_to_image` → `gpui_apple/src/metal_renderer.rs`의 `render_to_image`/`render_offscreen`(자기 텍스처에 그려 읽음) | 선택자 기반 `debug_bounds`뿐. 전체 트리 공개 API는 찾지 못했다 |
+| `gpui-ce` 0.3.0(2026-10-20, 커뮤니티 포크) | `gpui_ce_macos` 등 플랫폼이 별도 크레이트, `rust-version = "1.95"` | `VisualTestAppContext`, `HeadlessAppContext`(`src/app/headless_app_context.rs`) | `Window::render_to_image`(`src/window.rs:3683`, `test-support` feature), macOS는 wgpu 렌더러(`gpui_ce_macos/src/wgpu_renderer.rs:128`) | `debug_bounds` 계열뿐 |
+
+- 판 올림은 지금 답이 아니다. crates.io에는 새 판이 없고, Zed `main`은 플랫폼을 별도 크레이트로 나눈 미배포 코드라 git 의존과 API 이전이 필요하다. `gpui-ce`는 macOS에서도 글자를 Parley로, 그리기를 wgpu로 한다(README "Platform backends", `gpui_ce_macos/src/wgpu_renderer.rs`). 지금 제품은 CoreText와 Metal이라 글자 치수가 바뀌고, 그것 자체가 화면 변경이다. 두 경로 모두 전체 요소 트리는 주지 않으므로 L01~L13을 돌리려면 관측 패치는 여전히 필요하다. 이전 비용은 재지 않았다 `[미확인]`.
+- §7.3의 첫 Unship 조건(공개 API로 이미지 렌더)은 Zed `main`에서 절반이 충족됐다. 그 코드가 crates.io에 배포되면 P-b 부분을 지우고 다시 잰다.
+
+### 10.3 D1의 `Cargo.lock` 동작 (R2)
+
+- 같은 판 번호(0.2.2)의 경로 패치를 제품 워크스페이스에 걸면 cargo가 잠금 파일의 `gpui` 항목에서 `source`와 `checksum` 두 줄을 지운다. 다른 패키지의 판은 하나도 바뀌지 않았다(`target/gallery-spike/product-copy`에 워크스페이스를 복사해 `cargo metadata --offline --config …`를 돌린 diff).
+- 그래서 `--locked`를 붙이면 제품 매니페스트에 직접 패치를 거는 빌드는 rc=101(`cannot update the lock file … because --locked was passed`)로 멈추고 잠금 파일은 그대로다. `--locked`를 빼면 제품 잠금 파일이 바뀐다.
+- 결론: §2.1처럼 갤러리를 제품 크레이트의 feature로 두고 제품 매니페스트에 `--config` 패치를 거는 방식은 제품 잠금 파일을 더럽힌다. 패치 빌드는 제품 매니페스트 밖에서 해야 한다.
+
+| 안 | 영향 범위 | 장점 | 단점 |
+|---|---|---|---|
+| D1-a 별도 매니페스트(스파이크 방식) | `tools/gallery/` 아래 별도 `[workspace]` 크레이트가 제품 `src/`를 `#[path]`로 읽는다. 제품 쪽 변경 0 | 측정한 방식이다. 제품 잠금 파일·빌드·바이너리에 닿지 않는다. 지우면 끝이다(Class B) | 지금 시험처럼 `#[path]`로 모듈을 끌어오고 `backend` 대역이 필요하다(§1). `main.rs`의 비공개 타입(`CenterMode`)에 닿지 못해 §2.3의 컴파일 층이 약해진다 |
+| D1-b 워크스페이스 복사 | 게이트가 `experiments/desk-gpui`를 `target/` 아래로 복사해 그 사본에 패치를 건다. 사본의 잠금 파일만 두 줄 바뀐다 | §2.1의 feature 설계를 그대로 쓴다. 비공개 타입에 닿는다 | 복사 비용(소스 10MB, 측정)과 별도 빌드 캐시. 갤러리 코드가 제품 크레이트 안에 `cfg(feature = "gallery")`로 들어간다 |
+| D2 워크스페이스 전체를 패치본으로 | 제품 잠금 파일이 경로 의존이 된다 | 빌드가 하나다 | 제품이 포크에 묶인다. `ADR-0002` §2.3의 Class B 격리에 어긋난다 |
+
+### 10.4 패치의 크기와 성질 (§3.1 D, §5.2 P-b, R1)
+
+- 트리 관측: `element.rs` +10(`Drawable::prepaint`에서 노드 진입·이탈), `elements/div.rs` +1(`Interactivity::prepaint`에서 계산된 스타일), `elements/text.rs` +1(`TextLayout::prepaint`에서 글자 정보), `gpui.rs` +2(`#[doc(hidden)] pub mod observe;`), 새 `observe.rs` 약 160줄. 합계 약 173줄로 §3.1의 추정(150줄 안팎)과 비슷하다. 기록기는 스레드 지역 변수이고 `Window::observe_begin`/`observe_take`로 켜고 꺼낸다. 배치 계산을 바꾸는 줄은 없고, D2의 "패치하지 않은 시험과 같은 좌표"가 그 확인이다.
+- 픽셀(P-b): `platform/mac/metal_renderer.rs` +42/−4, `platform/mac/window.rs` +10, `platform.rs` +7, `observe.rs` +10, 합계 약 69줄. `draw_primitives`와 `new_command_encoder`의 인자를 drawable에서 그 텍스처로 바꿨다(호출부는 `drawable.texture()`를 넘겨 동작이 같다). 자기 텍스처(`Managed`)에 마지막 프레임의 장면을 그리고 blit 동기화 뒤 `get_bytes`로 읽는다. `metal` 0.29의 `get_bytes`가 안전 함수라 패치에 `unsafe` 블록은 없다. 크레이트의 `unsafe_code = "forbid"`와 무관하다.
+- 패치 전체: 8개 파일, 추가 242줄. 패치를 빼고 스파이크를 빌드하면 `observe_*` 메서드가 없어 컴파일 오류 7건으로 실패한다(`cargo check`를 패치 없이 돌린 결과). 장치를 끄면 게이트가 실패한다.
+- `apply-gpui-observe.sh`는 제품 잠금 파일의 gpui 판이 0.2.2가 아니면 rc=2로 멈춘다(§3.1 "판이 다르면 게이트 실패").
+
+### 10.5 노드 모델에 대해 확인한 것 (§3.2, §3.3)
+
+- 소스 위치: 디버그 빌드에서 `Div`, `Stateful<Div>`, `Svg` 노드 16개는 `파일:줄:열`이 붙는다(예: 삭제 버튼 `project_header_bar.rs:295:27`). 글자 노드(`&str`, `SharedString`)는 gpui가 위치를 주지 않아 비어 있다(`gpui:src/elements/text.rs:27-29`). 글자의 위치는 부모 노드로 짚는다.
+- 계산된 값: 패딩·테두리·간격·모서리는 px로 나온다. 예: 헤더 바 패딩 8/14/8/14, 간격 10×6, 아래 테두리 1. 탭 버튼 패딩 4.5/10, 테두리 1이고 그 안 글자 노드의 왼쪽이 25.0 = 14 + 1 + 10이다. §4.2의 "안쪽 테두리 선" 기준 계산을 트리에서 바로 할 수 있다.
+- L11 기준선: 글자 노드마다 첫 줄의 `ascent`·`descent`를 기록한다. gpui는 줄 위쪽 + `(line_height − ascent − descent) / 2` + `ascent`에 기준선을 둔다(`gpui:src/text_system/line.rs:207-208`). 그래서 L11을 세로 중심이 아니라 기준선으로 정의할 수 있다. `[미확인]` 해소.
+- 클립: 노드마다 조상 클립(`content_mask`)과 자기 `overflow` 클립을 따로 기록한다. 예: 브랜치 배지 안 글자의 클립 `[15, 47, 138×21]`.
+- 크기: 예쁘게 찍은 JSON이 노드당 약 980바이트(260노드 254,369바이트). 1,600장 규모에서는 압축 형식과 캐시가 필요하다 `[추정]`.
+
+### 10.6 P-a, P-c
+
+- P-a: `show: false` 창은 `CGWindowList`에 크기 0×0, `onscreen=false` 항목 하나로만 보이고, 그 id로 `screencapture -x -o -l <id>`를 한 번 돌리자 `could not create image from window`(rc=1)로 실패했다. 권한 창은 뜨지 않았다. `show: true`로 화면 밖에 여는 방식(Zed의 `open_offscreen_window`)은 사용자 화면과 포커스에 닿을 수 있어 돌리지 않았다 `[미확인]`.
+- P-c(`screen-capture` feature)는 시험하지 않았다 `[미확인]`. P-b가 조건 ①~③을 통과해 필요가 줄었다.
+
+### 10.7 고른 안
+
+| 결정 | 고른 것 | 근거 |
+|---|---|---|
+| 트리 수집 | **D1**. 패치 빌드는 제품 매니페스트 밖에서 한다. G1에서 D1-a(별도 매니페스트)와 D1-b(워크스페이스 복사) 중 하나를 고른다 `[결정 필요]` | D1~D3 통과. D4는 제품 매니페스트에 직접 걸면 실패하고 밖에서 걸면 통과한다. C로 물러설 이유가 없다 |
+| 픽셀 | **P-b** | 숨긴 창, 권한 없음, 40/40 동일, 40장 8초 이내. P-a는 숨긴 창에서 실패했다. P-d는 P-b가 CI에서 안 될 때의 대안으로 남긴다 |
+
+- P-b를 고르면 패치가 렌더러까지 넓어진다(약 69줄). R1의 비용이 그만큼 늘지만, Zed `main`의 `render_to_image`가 배포되면 이 부분을 먼저 지울 수 있다(§7.3).
+
+### 10.8 남은 `[미확인]`
+
+- P4·R5: GitHub macOS 러너에서 숨긴 창과 Metal 읽기가 되는지, 요금.
+- §2.4: macOS 판마다 글꼴 치수가 달라지는지, 숨긴 창에서 호버 상태가 생기지 않는지(스타일에 배경 유무만 기록하고 색은 기록하지 않았다).
+- 창 단계(R3), 모달 닫힌 열거형(§2.3), 시계 75곳 중 화면에 드러나는 곳(§2.4)은 S0 범위 밖이다.
+- M6: 이번에 잰 것은 헤더 한 화면이다(트리 10조합 17ms, 프로세스 0.6초, 픽셀 40장 6.1~7.9초). 전체 갤러리 시간은 G1에서 잰다.
+- Zed `main` 또는 `gpui-ce`로 옮기는 비용.
