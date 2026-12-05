@@ -1,7 +1,7 @@
 {
   "schemaVersion": "skill-eval-benchmark/1",
   "skillId": "control-desk",
-  "targetPath": "skills/desk/control-desk/1.0.1/SKILL.md",
+  "targetPath": "skills/desk/control-desk/1.0.2/SKILL.md",
   "cases": [
     {
       "id": "control-desk.trigger.surfaces",
