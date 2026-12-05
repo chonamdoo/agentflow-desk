@@ -412,7 +412,7 @@ impl ComputerUseManager {
         let helper_available = helper_bin.is_some();
         let helper_path = helper_bin.as_ref().map(|p| p.to_string_lossy().to_string());
 
-        let (platform, accessibility_granted, screen_recording_granted, session_locked) =
+        let (platform, accessibility_granted, screen_recording_granted, session_locked, signing) =
             if let Some(ref bin) = helper_bin {
                 if let Some(probe) = probe_helper_permissions(bin).await {
                     (
@@ -420,12 +420,25 @@ impl ComputerUseManager {
                         probe.accessibility,
                         probe.screen_recording,
                         probe.session_locked,
+                        probe.signing,
                     )
                 } else {
-                    (current_platform_name().to_string(), false, false, false)
+                    (
+                        current_platform_name().to_string(),
+                        false,
+                        false,
+                        false,
+                        None,
+                    )
                 }
             } else {
-                (current_platform_name().to_string(), false, false, false)
+                (
+                    current_platform_name().to_string(),
+                    false,
+                    false,
+                    false,
+                    None,
+                )
             };
 
         let active_sessions = self
@@ -441,6 +454,7 @@ impl ComputerUseManager {
             accessibility_granted,
             screen_recording_granted,
             session_locked,
+            signing,
             active_sessions,
             estop_active,
         })
@@ -1447,7 +1461,7 @@ mod tests {
     }
 
     fn migrations_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+        af_desk_db::test_support::migrations_dir()
     }
 
     fn open_test_db(dir: &Path) -> Arc<DeskDb> {
@@ -1634,6 +1648,70 @@ if __name__ == "__main__":
                 .expect("chmod mock helper");
         }
         script_path
+    }
+
+    #[cfg(unix)]
+    fn write_status_only_helper(dir: &Path, label: &str, status_line: &str) -> PathBuf {
+        let script_path = dir.join(format!("status_helper_{label}.sh"));
+        fs::write(
+            &script_path,
+            format!("#!/bin/sh\nprintf '%s\\n' '{status_line}'\n"),
+        )
+        .expect("write status helper");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod status helper");
+        script_path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_passes_helper_signing_through_and_omits_it_when_absent() {
+        use crate::computer_use::protocol::HelperSigning;
+
+        let temp = unique_temp_dir("signing-passthrough");
+        let db = open_test_db(&temp);
+        let base = r#""accessibility":false,"screenRecording":true,"sessionLocked":false,"platform":"macos""#;
+        for (label, extra, expected, expected_wire) in [
+            (
+                "adhoc",
+                r#","signing":"adhoc""#,
+                Some(HelperSigning::Adhoc),
+                Some("adhoc"),
+            ),
+            (
+                "developer_id",
+                r#","signing":"developer_id""#,
+                Some(HelperSigning::DeveloperId),
+                Some("developer_id"),
+            ),
+            (
+                "unknown",
+                r#","signing":"unknown""#,
+                Some(HelperSigning::Unknown),
+                Some("unknown"),
+            ),
+            (
+                "future",
+                r#","signing":"notarized""#,
+                Some(HelperSigning::Unknown),
+                Some("unknown"),
+            ),
+            ("legacy", "", None, None),
+        ] {
+            let helper = write_status_only_helper(&temp, label, &format!("{{{base}{extra}}}"));
+            let mgr = ComputerUseManager::with_test_helper(helper, Duration::from_secs(3));
+            let status = mgr.status(&db).await.expect("status");
+            assert!(status.helper_available, "{label}");
+            assert!(status.screen_recording_granted, "{label}");
+            assert!(!status.accessibility_granted, "{label}");
+            assert_eq!(status.signing, expected, "{label}");
+            let wire = serde_json::to_value(&status).expect("encode status");
+            match expected_wire {
+                Some(value) => assert_eq!(wire["signing"], json!(value), "{label}"),
+                None => assert!(wire.get("signing").is_none(), "{label}: {wire}"),
+            }
+        }
+        let _ = fs::remove_dir_all(&temp);
     }
 
     async fn http_req(

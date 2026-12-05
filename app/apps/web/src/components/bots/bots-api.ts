@@ -15,7 +15,6 @@ import type {
   RoomActionKind,
   RoomReplyTarget,
   ScenarioPackV1,
-  WalkthroughGraph,
   WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
 import { serverOrigin } from "@/lib/api";
@@ -715,14 +714,12 @@ export async function fetchBotScopedData(
 ): Promise<{
   readonly detail: BotDetailPayload | null;
   readonly library: BotLibraryEntry[] | null;
-  readonly walkthrough: WalkthroughGraph | null;
   readonly worktreeSnapshot: WorktreeCockpitSnapshot | null;
 }> {
   const encodedId = encodeURIComponent(botId);
-  const [detail, libraryRes, walkthroughRes, worktreesRes] = await Promise.all([
+  const [detail, libraryRes, worktreesRes] = await Promise.all([
     fetchJsonOptional<BotDetailPayload>(`/api/bots/${encodedId}`, signal),
     fetchJsonOptional<{ entries?: BotLibraryEntry[] }>(`/api/bots/${encodedId}/library`, signal),
-    fetchJsonOptional<{ graph?: WalkthroughGraph }>(`/api/bots/${encodedId}/walkthrough`, signal),
     fetchJsonOptional<{ worktrees?: WorktreeSummaryRow[] }>(
       `/api/bots/${encodedId}/worktrees`,
       signal,
@@ -742,7 +739,6 @@ export async function fetchBotScopedData(
   return {
     detail: detail && typeof detail.bot?.botId === "string" ? detail : null,
     library: Array.isArray(libraryRes?.entries) ? libraryRes.entries : null,
-    walkthrough: walkthroughRes?.graph ?? null,
     worktreeSnapshot,
   };
 }

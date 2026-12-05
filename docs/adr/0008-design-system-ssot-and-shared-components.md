@@ -62,6 +62,42 @@ scope: agentflow-desk (web, desk-gpui)
   1. 새로 작성하는 모든 UI 컴포넌트·패널·모달은 예외 없이 기존 디자인 시스템 SSOT(`theme.rs`, `ui_components.rs`, `icons.rs`, `bot_avatars.rs` 및 Web `index.css`·`design-system.ts`)의 토큰과 프리미티브만 재사용해야 하며, 컴포넌트 파일 내부에 raw hex 색상값(`0x...`, `#...`)을 직접 하드코딩하는 것을 절대 금지한다.
   2. 모든 신규·수정 UI 컴포넌트는 완료 보고 전에 **다크(Dark) 및 라이트(Light) 테마 양쪽 전환 검증**과 **`ADR-0001`의 시각·레이아웃 실측 검증**(오버플로·클리핑·좁은 폭 줄바꿈·대칭 패딩 `|top_padding - bottom_padding| <= 1.5px`)을 반드시 통과해야 한다.
 
+### 3.2 GPUI 디자인 값 단일 출처와 CI 강제 (2026-12-05 개정)
+
+설계는 `design/SPEC/notes/gpui-screen-gallery-and-layout-gate.md` §4이고, 사용자 결정은 같은 문서 §10에 있다. 사용자는 GPUI의 여백·크기·글자 크기·줄 높이·모서리·색을 전부 토큰 하나의 출처에서 가져오고, 컴포넌트가 값을 직접 쓰면 CI가 막도록 지시했다.
+
+1. GPUI 컴포넌트(`experiments/desk-gpui/crates/desk-gpui/src/` 가운데 `theme.rs`와 `design_tokens.rs`를 뺀 전부)는 여백·크기·글자 크기·줄 높이·모서리·불투명도·색의 값을 직접 쓰지 않는다. 숫자 리터럴, 숫자를 담은 지역 상수, 원시 색 리터럴, 값이 이름에 든 gpui 헬퍼가 모두 해당한다.
+2. 값은 `theme.rs`의 원시 눈금과 `design_tokens.rs`의 의미 토큰에만 둔다. 같은 컨테이너의 형제 표면은 같은 `surface::*` 토큰을 참조한다.
+3. 여백 토큰은 컨테이너의 안쪽 테두리 선(padding box 가장자리)을 기준으로 정의하고, 실측 검증도 같은 기준으로 한다. 1px 테두리는 `border::HAIRLINE`으로 따로 센다.
+4. 이 규칙은 `af-adr-lint`의 `gpui-direct-design-value`가 강제한다. 예외는 그 규칙의 닫힌 목록뿐이고 자리별 예외는 없다. 옮기는 동안의 기준선 파일은 T3에서 삭제하며 다시 만들지 않는다.
+
+| 층 | 파일 | 내용 | 숫자 리터럴 |
+|---|---|---|---|
+| 원시 눈금 | `theme.rs` | `space`, `radius`, `type_scale`, `ThemePalette`, `motion`. T1-a에서 반 칸 `space::S0_5U`(2)·`S1_5U`(6)·`S2_5U`(10)·`S3_5U`(14)와 `border::HAIRLINE`(1)을 더한다 | 허용 |
+| 의미 토큰 | `design_tokens.rs`(T1-a에서 만든다) | `surface::*`, `control::*`, `text_role::*`, `stack::*`, `indent::*`, `dim::*`. 원시 눈금을 참조만 한다 | `dim` 모듈(컴포넌트 고유 너비·높이·상한)에서만 허용 |
+| 컴포넌트 | 그 밖의 `src` 전부 | 토큰만 참조한다 | 금지 |
+
+- **눈금 밖의 값.** 지금 코드에 있는 눈금 밖 글자 크기(11.5, 10.5 등)와 홀수 여백은 옮기는 동안만 `type_scale::legacy`, `space::legacy`에 이름을 준다. 값은 그대로 두고 이름만 주는 임시 장치다. 어느 눈금 단계로 당길지는 T2 착수 때 정하고, T2가 끝나면 `legacy` 모듈을 지운다. T3부터 린트가 `legacy::` 참조를 막는다.
+- **규칙의 대상.** `experiments/desk-gpui/crates/desk-gpui/src/**`의 `.rs` 파일 가운데 `theme.rs`, `design_tokens.rs`의 `dim` 모듈, `src/gallery/**`, 시험 코드(`#[cfg(test)]` 범위, 시험 경로)를 뺀 전부다. 색 규칙(`ADR-0008-DESIGN-SYSTEM-SSOT`)이 빼 주는 `ui_components.rs`와 `ui_components/`는 T3부터 대상에 넣는다.
+- **잡는 것.** 렉서 기준이라 문자열과 주석 안은 보지 않는다.
+  - **P1** `px(…)`, `rems(…)`, `Rems(…)`, `Pixels::from(…)`, `text_size(…)`, `line_height(…)`, `opacity(…)`, `size(…)`, `point(…)` 인자 안의 0이 아닌 숫자 리터럴. 여러 줄에 걸친 인자, 블록·`match`·`loop` 안의 값, 시프트 피연산자(`1 << 4`)도 본다. `px(space::S2U * 2.0)`, `text_size(px(h) * 2.0)`도 걸린다. `gpui`가 아닌 경로로 부른 같은 이름의 함수(`RenderImage::size`)는 대상이 아니다. 이 경로 예외는 P1에만 있다. `Pixels`의 필드는 `pub(crate)`라 `Pixels(…)` 생성자는 앱에서 쓸 수 없어 목록에 없다.
+  - **P2** 같은 파일의 `const`/`static`이 숫자 리터럴로 초기화되고, 그 이름(경로 없이, 또는 `Self::`·`self::`로)이 P1 또는 P3의 인자 자리에 쓰인 것. 이름이 `_`인 `const`는 세지 않는다. `design_tokens.rs`에서는 `dim` 모듈 밖의 0이 아닌 숫자 리터럴 전부(배열·`return` 값, 시프트 식 포함).
+  - **P3** 원시 색: `rgb(…)`, `rgba(…)`, `hsl(…)`, `hsla(…)` 인자 안의 숫자 리터럴(조건식·비교식·시프트와 여러 줄 인자 포함, 경로를 붙여 불러도 같다), `Rgba { … }`, `Hsla { … }` 구조체 리터럴. 메서드 `.rgb(…)`와 패턴 자리(`let Rgba { .. } =`, `if let`, `match` 갈래, 함수 인자 패턴)는 값을 만들지 않으므로 대상이 아니다. 여러 줄 색 호출은 호출 하나당 위반 하나로 세며, 바뀐 줄이 그 호출의 어느 리터럴 줄이어도 걸린다.
+  - **P4** 값이 이름에 든 gpui 헬퍼: 여백·크기·위치(`p*`, `m*`, `gap*`, `w`, `h`, `size`, `min_*`, `max_*`, `top`, `left`, `right`, `bottom`, `inset`)의 숫자 접미(`_2`, `_3p5`, `_px` 등), `text_xs`~`text_3xl`, `rounded_xs`~`rounded_3xl`(모서리별 변형 포함), 두께 2 이상의 `border*_<n>`.
+- **닫힌 예외.**
+  - **E1** 0: `px(0.0)`, `px(0.)`, 접미 `_0`.
+  - **E2** 비율·채움: `_full`, `_auto`, 분수 접미(`w_1_2` 등), `relative(…)`, `flex_1`, `rounded_none`.
+  - **E3** `border_1`, `border_{t,b,l,r,x,y}_1`. 1px 선 하나뿐인 닫힌 집합이라 `border::HAIRLINE`과 같은 뜻으로 보고 허용한다(사용자 결정 6).
+  - **E4** 변수에서 온 값(`px(width)`). 리터럴이 아니므로 대상이 아니다. 창 크기, 드래그 위치, 측정값이 여기 든다. 계산 결과가 눈금을 벗어나는지는 갤러리의 `L08 token-value`(설계 §3.3, G 슬라이스)가 본다.
+  - **E5** 값이 아닌 숫자: 인덱스(`widths[1]`), 배열 길이(`[f32; 4]`), 비교·범위·패턴 피연산자(`if n > 1`, `1 =>`, `0..3`, P1·P2 자리에서만), 이미지 프레임 번호(`image.size(0)`처럼 메서드 `.size`의 유일한 인자), 튜플 필드(`pair.1`).
+- **알려진 빈틈.** 리터럴에서 바로 바꾸는 `23.0.into()`, `let w: Pixels = 23.0.into()`는 대상 함수 이름이 없어 이 규칙이 보지 못한다. 갤러리의 `L08 token-value`가 렌더 결과로 잡는다.
+
+| 단계 | 검사 범위 | 강제 위치 |
+|---|---|---|
+| T0-a(이 개정) | 추가된 줄. 빚이 남은 파일에서도 새 줄과 고쳐 쓴 줄에는 직접 값을 쓸 수 없다 | 커밋 전 `sh tools/lint-diff.sh --staged`, CI 2단계의 diff 검사 |
+| T0-b | 파일 전체. 파일별·패턴별 건수가 `experiments/desk-gpui/design-token-baseline.json`을 넘거나 기준 커밋보다 늘면 실패하고, 기준선에 없는 파일은 0건이어야 한다 | `--check-design-tokens`, `tools/check-adr-ci.sh` 2단계 |
+| T3(엄격 전환) | 기준선 파일 삭제 뒤 전체 0건. 기준선 파일이 다시 생기면 `af-adr-lint` 자체 시험이 실패한다 | 같은 자리 |
+
 ---
 
 ## 4. 외부 레퍼런스 참고 및 코드단 흔적 금지 원칙
@@ -74,5 +110,5 @@ scope: agentflow-desk (web, desk-gpui)
 
 ## 5. 결과 및 검토 기준 (Consequences)
 
-- **검토 기준:** 코드 리뷰와 PR 점검 시 ① 새 교차 화면 UI가 Web(`design-system.ts` / `components/ui/*` / `index.css`) 또는 GPUI(`theme.rs` / `ui_components.rs` / `icons.rs` / `bot_avatars.rs`) SSOT에 배치·연결되었는지, ② 각 화면이 복붙 및 raw hex 색상 하드코딩(0건) 없이 기존 토큰과 드롭인 컴포넌트로 마운트하는지, ③ 다크/라이트 테마 양쪽 검증, `|Δ| <= 1.5px` 시각·레이아웃 실측 검증, `no-comments` 규칙을 통과했는지 확인한다.
+- **검토 기준:** 코드 리뷰와 PR 점검 시 ① 새 교차 화면 UI가 Web(`design-system.ts` / `components/ui/*` / `index.css`) 또는 GPUI(`theme.rs` / `ui_components.rs` / `icons.rs` / `bot_avatars.rs`) SSOT에 배치·연결되었는지, ② 각 화면이 복붙 및 raw hex 색상 하드코딩(0건) 없이 기존 토큰과 드롭인 컴포넌트로 마운트하는지, ③ 다크/라이트 테마 양쪽 검증, `|Δ| <= 1.5px` 시각·레이아웃 실측 검증, `no-comments` 규칙을 통과했는지, ④ GPUI 변경이 §3.2에 따라 값을 토큰으로만 참조하고 `gpui-direct-design-value` 위반이 0건인지 확인한다. ④는 리뷰어의 눈이 아니라 `af-adr-lint`의 출력으로 판정한다.
 - **예외 제한:** 특정 화면 한 곳에서만 쓰이는 일회성 배치는 해당 화면 내부에 둘 수 있으나, 2곳 이상에서 쓰이거나 본 ADR §3에 열거된 교차 화면 패턴에 해당하면 즉시 SSOT 모듈로 승격한다.

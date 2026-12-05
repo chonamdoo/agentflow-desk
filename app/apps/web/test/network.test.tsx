@@ -3,11 +3,10 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { qrPath } from "@/components/common/qr-code";
 import { deviceName, NetworkSettings } from "@/components/settings/sections-network";
-import { SignInScreen } from "@/components/shell/sign-in";
 import type { CodeDenClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import { SignInFailure } from "@/lib/api/network-api";
+import { httpAuthApi, mockAuthApi } from "@/lib/api/network-api";
 import { viewportFrom } from "@/lib/viewport";
 import { renderWithClient } from "./utils";
 
@@ -215,45 +214,10 @@ describe("QR codes", () => {
   });
 });
 
-describe("sign-in page", () => {
-  function clientWith(signIn: (password: string) => Promise<void>): CodeDenClient {
-    const client = createMockClient();
-    return { ...client, auth: { ...client.auth, signIn } };
-  }
-
-  it("signs in with the password", async () => {
-    const user = userEvent.setup();
-    const signIn = vi.fn(async () => {});
-    const onSignedIn = vi.fn();
-    renderWithClient(<SignInScreen onSignedIn={onSignedIn} />, clientWith(signIn));
-    expect(screen.getByRole("heading", { name: "Sign in to AgentFlow" })).toBeTruthy();
-    const field = screen.getByLabelText("Password");
-    expect(field.getAttribute("type")).toBe("password");
-    expect(field.getAttribute("autocomplete")).toBe("current-password");
-    await user.type(field, "maple-river-quiet-orbit-candle");
-    await user.click(screen.getByRole("button", { name: "Sign in" }));
-    expect(signIn).toHaveBeenCalledWith("maple-river-quiet-orbit-candle");
-    await waitFor(() => expect(onSignedIn).toHaveBeenCalled());
-  });
-
-  it("explains a wrong password and makes you wait when throttled", async () => {
-    const user = userEvent.setup();
-    const signIn = vi
-      .fn()
-      .mockRejectedValueOnce(
-        new SignInFailure("invalid_password", "That password is not right.", null),
-      )
-      .mockRejectedValueOnce(new SignInFailure("rate_limited", "Wait 4 s before trying again.", 4));
-    renderWithClient(<SignInScreen onSignedIn={() => {}} />, clientWith(signIn));
-    await user.type(screen.getByLabelText("Password"), "nope nope nope nope");
-    await user.click(screen.getByRole("button", { name: "Sign in" }));
-    expect((await screen.findByRole("alert")).textContent).toMatch("That password is not right.");
-    expect((screen.getByLabelText("Password") as HTMLInputElement).value).toBe("");
-
-    await user.type(screen.getByLabelText("Password"), "still wrong, sorry");
-    await user.click(screen.getByRole("button", { name: "Sign in" }));
-    expect((await screen.findByRole("alert")).textContent).toMatch("Wait 4 s");
-    expect(isDisabled(screen.getByRole("button", { name: /Try again in \d s/ }))).toBe(true);
+describe("remote auth api", () => {
+  it("offers no password sign-in", () => {
+    expect(Object.keys(httpAuthApi("http://127.0.0.1:4317")).sort()).toEqual(["signOut", "status"]);
+    expect(Object.keys(mockAuthApi()).sort()).toEqual(["signOut", "status"]);
   });
 });
 

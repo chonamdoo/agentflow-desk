@@ -8,7 +8,7 @@ import type {
 import { create } from "zustand";
 
 export type SocketState = "connecting" | "open" | "closed";
-export type AuthState = "unknown" | "ok" | "unauthorized" | "signin";
+export type AuthState = "unknown" | "ok" | "unauthorized";
 
 interface ConnectionState {
   socket: SocketState;

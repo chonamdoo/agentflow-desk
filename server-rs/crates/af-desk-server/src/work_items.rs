@@ -1357,7 +1357,7 @@ mod tests {
     }
 
     fn migrations_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+        af_desk_db::test_support::migrations_dir()
     }
 
     #[test]

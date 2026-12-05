@@ -4,7 +4,6 @@ import {
   type CompiledPageBundle,
   PAGE_COMPILER_VERSION,
   type ScenarioPackV1,
-  type WalkthroughGraph,
 } from "@codeden/contracts/bots";
 import { QueryClient } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
@@ -143,23 +142,6 @@ function makeSampleBundle(): CompiledPageBundle {
   };
 }
 
-function makeSampleWalkthrough(): WalkthroughGraph {
-  return {
-    nodes: [
-      {
-        nodeId: "entry_main",
-        label: "Bot Entry",
-        layer: 0,
-        kind: "entry",
-        filePaths: ["src/index.ts"],
-        summary: "Main entrypoint",
-      },
-    ],
-    edges: [],
-    totalNodeCount: 1,
-  };
-}
-
 function makeSampleCards(): BotCardItem[] {
   return [
     {
@@ -286,7 +268,6 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     const sampleCards = makeSampleCards();
     const samplePack = makeSamplePack();
     const sampleBundle = makeSampleBundle();
-    const sampleWalkthrough = makeSampleWalkthrough();
     const libraryEntries: BotLibraryEntry[] = [
       {
         id: "page-daily-1",
@@ -459,13 +440,6 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         (path === "/api/bots/library" || path === "/api/bots/bot-chief/library")
       ) {
         return jsonResponse({ entries: libraryEntries, total: libraryEntries.length });
-      }
-      if (method === "GET" && path === "/api/bots/bot-chief/walkthrough") {
-        return jsonResponse({
-          botId: "bot-chief",
-          worktreeId: null,
-          graph: sampleWalkthrough,
-        });
       }
       if (method === "GET" && path === "/api/bots/bot-chief/worktrees") {
         return jsonResponse({ worktrees: [] });
@@ -731,7 +705,8 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       ).toBe(true);
     });
 
-    expect(screen.getByTestId("walkthrough-svg")).toBeTruthy();
+    expect(screen.queryByTestId("walkthrough-svg")).toBeNull();
+    expect(calls.some((c) => c.path.endsWith("/walkthrough"))).toBe(false);
     fireEvent.click(screen.getByText("Daily Ops Report"));
     await waitFor(() => {
       expect(screen.getByTestId("bot-pages-viewer")).toBeTruthy();
@@ -877,13 +852,6 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
       }
       if (path === "/api/bots/library" || path === "/api/bots/bot-chief/library") {
         return jsonResponse({ entries: liveLibrary, total: liveLibrary.length });
-      }
-      if (path === "/api/bots/bot-chief/walkthrough") {
-        return jsonResponse({
-          botId: "bot-chief",
-          worktreeId: null,
-          graph: makeSampleWalkthrough(),
-        });
       }
       if (path === "/api/bots/bot-chief/worktrees") {
         return jsonResponse({ worktrees: [] });

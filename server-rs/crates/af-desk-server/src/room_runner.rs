@@ -3874,8 +3874,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("room-usage-p1-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("db"));
         db.create_bot(&json!({
             "botId": "bot-a",
@@ -4534,8 +4533,7 @@ mod tests {
 
     #[tokio::test]
     async fn chain_pass_guard_settle_now_falls_back_when_pass_unsettled() {
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
         let room = db
             .create_or_upsert_p4_room(&json!({

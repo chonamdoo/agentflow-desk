@@ -31,7 +31,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 fn migrations_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle")
+    af_desk_db::test_support::migrations_dir()
 }
 
 async fn http_req(
@@ -372,7 +372,10 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
     assert_eq!(st_refresh, StatusCode::OK);
     assert_eq!(refreshed["g7PromotionBlocked"], true);
     assert_eq!(refreshed["maxAllowedStage"], "proposed");
-    assert_eq!(refreshed["projection"]["schemaVersion"], "af-retro-proposals/1");
+    assert_eq!(
+        refreshed["projection"]["schemaVersion"],
+        "af-retro-proposals/1"
+    );
     assert_eq!(refreshed["projection"]["provenance"], "client");
     assert_eq!(refreshed["projection"]["modelObserved"], Value::Null);
     assert_eq!(refreshed["projection"]["llmCallsUsed"], 0);
@@ -380,7 +383,11 @@ async fn self_improvement_end_to_end_guards_export_and_lessons() {
     assert_eq!(proposals.len(), 3);
     assert!(proposals.iter().all(|p| p["kind"] != "subtract_lx_skill"));
     assert!(proposals.iter().all(|p| p["provenance"] == "client"));
-    assert!(proposals.iter().all(|p| p["reviewStatus"] == "inconclusive"));
+    assert!(
+        proposals
+            .iter()
+            .all(|p| p["reviewStatus"] == "inconclusive")
+    );
     assert!(proposals.iter().all(|p| p["modelObserved"].is_null()));
 
     let serialized_refreshed = serde_json::to_string(&refreshed["proposals"]).expect("serialize");
@@ -654,11 +661,19 @@ async fn arch_proposals_endpoint_is_readonly_deterministic_zero_llm_and_g7_gated
     run_git(&["init", "-b", "main"]);
     run_git(&["config", "user.name", "Test"]);
     run_git(&["config", "user.email", "test@example.com"]);
-    fs::write(repo_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").expect("write");
+    fs::write(
+        repo_dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write");
     fs::write(repo_dir.join("lib.rs"), "pub fn ok() -> i32 { 1 }\n").expect("write");
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "feat: initial"]);
-    fs::write(repo_dir.join("lib.rs"), "pub fn bad() -> i32 { LEGACY_HACK }\n").expect("write");
+    fs::write(
+        repo_dir.join("lib.rs"),
+        "pub fn bad() -> i32 { LEGACY_HACK }\n",
+    )
+    .expect("write");
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "feat: add hack"]);
     fs::write(repo_dir.join("lib.rs"), "pub fn ok() -> i32 { 2 }\n").expect("write");
@@ -697,7 +712,8 @@ async fn arch_proposals_endpoint_is_readonly_deterministic_zero_llm_and_g7_gated
 
     let endpoint = format!("/api/projects/{project_id}/self-improvement/arch-proposals");
 
-    let (st_disabled, err_disabled) = http_req(port, Method::POST, &endpoint, Some(json!({}))).await;
+    let (st_disabled, err_disabled) =
+        http_req(port, Method::POST, &endpoint, Some(json!({}))).await;
     assert_eq!(st_disabled, StatusCode::CONFLICT);
     assert_eq!(err_disabled["error"]["code"], "self_improvement_disabled");
 

@@ -2308,7 +2308,6 @@ mod tests {
     async fn scheduler_due_slots_dispatch_executes_deep_drill_bot_and_respects_estop() {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
-        use std::path::PathBuf;
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -2323,8 +2322,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("sched-dispatch-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
         let state = Arc::new(Batch3State::default());
         let realtime = Arc::new(Batch4State::default());
@@ -2451,7 +2449,6 @@ mod tests {
     async fn scheduled_routine_run_rejects_unexpected_permissions_without_blocking() {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
-        use std::path::PathBuf;
         use std::sync::Arc;
         use std::time::Duration;
 
@@ -2463,8 +2460,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("sched-perm-deny-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("temp dir");
-        let migrations =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"));
         let state = Arc::new(Batch3State::default());
         let realtime = Arc::new(Batch4State::default());

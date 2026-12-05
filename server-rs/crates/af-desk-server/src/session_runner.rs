@@ -7708,8 +7708,7 @@ done
     async fn agy_acp_cumulative_cost_tracks_deltas_and_skips_unknown_resume_baseline() {
         let dir = std::env::temp_dir().join(format!("af-acp-cost-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -7856,8 +7855,7 @@ done
     async fn agy_acp_cumulative_cost_stays_monotonic_across_late_cancelled_turn() {
         let dir = std::env::temp_dir().join(format!("af-acp-mono-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -7939,8 +7937,7 @@ done
     async fn agy_acp_stale_turn_resave_preserves_ledger_cost_and_totals_cleanly() {
         let dir = std::env::temp_dir().join(format!("af-acp-resave-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -8025,8 +8022,7 @@ done
     async fn resolve_role_prompt_preserves_pm_instructions_for_agy_resume_fallback() {
         let dir = std::env::temp_dir().join(format!("af-acp-role-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -8086,8 +8082,7 @@ done
         let day2 = chrono::NaiveDate::from_ymd_opt(2026, 11, 30).expect("valid date");
         let dir = std::env::temp_dir().join(format!("af-orch-prefix-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
 
@@ -8224,8 +8219,7 @@ done
 
     #[tokio::test]
     async fn persist_usage_snapshot_writes_prefix_sha256_peak_context_and_started_at() {
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
         let static_prefix = build_role_system_prompt(&RolePromptContext {
@@ -8688,8 +8682,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
     #[test]
     fn queued_turn_start_moves_user_message_after_prior_assistant_reply_for_handoff() {
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
         let (sess, _) = db
             .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
@@ -8794,8 +8787,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).expect("mkdir temp");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("agentflow.db"), Some(&migrations)).expect("db"),
         );
@@ -9138,8 +9130,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .expect("write cli");
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod cli");
 
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -9209,8 +9200,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         let dir = std::env::temp_dir().join(format!("af-unattended-perm-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -9384,8 +9374,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         let dir = std::env::temp_dir().join(format!("af-cancel-timeout-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -9489,8 +9478,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
      {
         let dir = std::env::temp_dir().join(format!("af-perm-matrix-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db");
 
         let (ro_sess, _) = db
@@ -9731,8 +9719,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .expect("write project instructions");
 
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations)).expect("db"),
         );
@@ -9840,8 +9827,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let project_dir = root.join("project");
         std::fs::create_dir_all(&data_dir).expect("mkdir data");
         std::fs::create_dir_all(&project_dir).expect("mkdir project");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations))
                 .expect("open db"),
@@ -10061,8 +10047,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let project_dir = root.join("project");
         std::fs::create_dir_all(&data_dir).expect("mkdir data");
         std::fs::create_dir_all(&project_dir).expect("mkdir project");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db = std::sync::Arc::new(
             af_desk_db::DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations))
                 .expect("open db"),
@@ -10457,8 +10442,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .expect("gradle");
         std::fs::write(workspace.join("app/src/main/Main.kt"), "fun main() {}\n").expect("kotlin");
 
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
         let (proj, _) = db
@@ -10776,8 +10760,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         std::fs::set_permissions(&claude_mock, std::fs::Permissions::from_mode(0o755))
             .expect("chmod v1");
 
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
         let state = std::sync::Arc::new(crate::routes_batch3::Batch3State::default());
@@ -11150,8 +11133,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         let dir = std::env::temp_dir().join(format!("af-anchor-evict-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let migrations = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../app/apps/server/drizzle");
+        let migrations = af_desk_db::test_support::migrations_dir();
         let db =
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db");
         let (sess, _) = db

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -15,8 +15,7 @@ use crate::agy_routing::{
     is_any_routing_tool_call,
 };
 use crate::chat_attachments::{
-    MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs,
-    encode_base64,
+    MAX_SINGLE_ATTACHMENT_BYTES, SavedChatAttachment, collect_attachment_parent_dirs, encode_base64,
 };
 use crate::providers::drivers::{ProcessGroupGuard, reap_child_process_group};
 use crate::providers::{
@@ -24,9 +23,9 @@ use crate::providers::{
     TurnExecutionEvidence, TurnExecutionEvidenceSink,
 };
 use crate::session_runner::{
-    CliInvocation, CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink,
-    MAX_CLI_STDERR_BYTES, MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput,
-    ProviderCliOutput, ToolProfile, TurnPermissionPolicy, UsageSnapshotSink, append_capped_chunk,
+    CliProgressSignal, CliTurnError, CliUsageSnapshot, FileEvidenceSink, MAX_CLI_STDERR_BYTES,
+    MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProviderCliOutput,
+    ToolProfile, TurnPermissionPolicy, UsageSnapshotSink, append_capped_chunk,
     finalize_capped_stream_bytes, format_auth_required_message, format_usage_limit_message,
     pgid_reap_grace_duration, push_activity_event, summarize_tool_input, text_indicates_auth_error,
     text_indicates_rate_limit, turn_timeout_duration,
@@ -67,7 +66,6 @@ const SESSION_CANCEL_GRACE: Duration = Duration::from_millis(250);
 const SESSION_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_COLLECT_GRACE: Duration = Duration::from_millis(500);
-const SANDBOX_ARG: &str = "--sandbox";
 const PLAN_MODE_ID: &str = "plan";
 const MODEL_CONFIG_ID: &str = "model";
 const MODE_CONFIG_ID: &str = "mode";
@@ -139,53 +137,6 @@ pub struct AcpTurnPlan {
     pub session_work_items_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
     pub attachments: Vec<SavedChatAttachment>,
     pub extra_readable_dirs: Vec<PathBuf>,
-}
-
-/// Builds the `agy acp --stdio --process-per-session` invocation carrying `plan`.
-pub fn build_agy_acp_invocation(
-    plan: AcpTurnPlan,
-    account_env: Option<&BTreeMap<String, String>>,
-) -> CliInvocation {
-    let mut env = account_env.cloned().unwrap_or_default();
-    for (key, value) in AGY_ACP_ENV_DEFAULTS {
-        env.insert(key.to_string(), value.to_string());
-    }
-    let mut args: Vec<String> = AGY_ACP_ARGS.iter().map(ToString::to_string).collect();
-    if matches!(
-        plan.tool_profile,
-        ToolProfile::NoTools | ToolProfile::ReadOnlyExplorer
-    ) || matches!(
-        plan.permission_policy,
-        TurnPermissionPolicy::ReadOnly
-            | TurnPermissionPolicy::Supervised
-            | TurnPermissionPolicy::UnattendedReject
-            | TurnPermissionPolicy::BotWorkspaceWrite
-    ) {
-        args.push(SANDBOX_ARG.to_string());
-    }
-    let mut readable_dirs = collect_attachment_parent_dirs(&plan.attachments);
-    for extra_dir in &plan.extra_readable_dirs {
-        if !extra_dir.as_os_str().is_empty()
-            && !readable_dirs.iter().any(|existing| existing == extra_dir)
-        {
-            readable_dirs.push(extra_dir.clone());
-        }
-    }
-    for dir in &readable_dirs {
-        args.push("--add-dir".to_string());
-        args.push(dir.display().to_string());
-    }
-    let env_remove = AGY_ACP_STRIP_ENV_KEYS
-        .iter()
-        .filter(|key| !env.contains_key(**key))
-        .map(ToString::to_string)
-        .collect();
-    CliInvocation {
-        args,
-        env,
-        env_remove,
-        acp_turn: Some(plan),
-    }
 }
 
 pub(crate) struct AcpTurnRequest<'a> {
@@ -3266,6 +3217,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    fn launch_agy(
+        profile: ToolProfile,
+        account_env: BTreeMap<String, String>,
+        attachments: &[SavedChatAttachment],
+    ) -> (crate::providers::ProcessSpec, AcpTurnPlan) {
+        let instructions = crate::providers::TurnInstructions::empty();
+        let account_env = crate::providers::AccountRuntimeEnv {
+            env: account_env,
+            env_remove: Vec::new(),
+        };
+        let transport = SupportedProvider::Agy.launch(&crate::providers::TurnRequest {
+            prompt: "hello",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: crate::providers::ResolvedPermission::from_parts(
+                profile,
+                default_policy_for_profile(profile),
+                false,
+            ),
+            isolation: crate::providers::IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            attachments,
+            extra_readable_dirs: &[],
+            cwd: None,
+        });
+        match transport {
+            crate::providers::TurnTransport::AcpSession { spawn, plan } => (spawn, *plan),
+            crate::providers::TurnTransport::OneShotCli { .. } => {
+                panic!("agy launch must build an ACP session")
+            }
+        }
+    }
 
     fn plan(profile: ToolProfile) -> AcpTurnPlan {
         AcpTurnPlan {
@@ -3290,11 +3281,10 @@ mod tests {
     }
 
     #[test]
-    fn invocation_uses_acp_stdio_args_sandbox_for_readonly_strips_env_and_preserves_agy_home() {
+    fn launch_uses_acp_stdio_args_sandbox_for_readonly_strips_env_and_preserves_agy_home() {
         let mut account_env = BTreeMap::new();
         account_env.insert("AGY_HOME".to_string(), "/tmp/agy-home".to_string());
-        let write_inv =
-            build_agy_acp_invocation(plan(ToolProfile::WriteWorker), Some(&account_env));
+        let (write_inv, write_plan) = launch_agy(ToolProfile::WriteWorker, account_env, &[]);
         assert_eq!(
             write_inv.args,
             strings(&["acp", "--stdio", "--process-per-session"])
@@ -3333,8 +3323,7 @@ mod tests {
             crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
             "1".to_string(),
         );
-        let isolated_inv =
-            build_agy_acp_invocation(plan(ToolProfile::WriteWorker), Some(&isolated_env));
+        let (isolated_inv, _) = launch_agy(ToolProfile::WriteWorker, isolated_env, &[]);
         assert_eq!(
             isolated_inv
                 .env
@@ -3354,10 +3343,10 @@ mod tests {
                 .iter()
                 .any(|removed| removed == "AGY_ACP_FORCE_FILE_STORAGE")
         );
-        assert_eq!(write_inv.acp_turn, Some(plan(ToolProfile::WriteWorker)));
+        assert_eq!(write_plan, plan(ToolProfile::WriteWorker));
 
         for ro_profile in [ToolProfile::NoTools, ToolProfile::ReadOnlyExplorer] {
-            let ro_inv = build_agy_acp_invocation(plan(ro_profile), None);
+            let (ro_inv, _) = launch_agy(ro_profile, BTreeMap::new(), &[]);
             assert_eq!(
                 ro_inv.args,
                 strings(&["acp", "--stdio", "--process-per-session", "--sandbox"])
@@ -6663,10 +6652,8 @@ done
 
     #[tokio::test]
     async fn drive_turn_sends_acp_image_blocks_when_supported_and_adds_dir() {
-        let root = std::env::temp_dir().join(format!(
-            "af-agy-acp-img-{}",
-            af_desk_db::write::new_uuid()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("af-agy-acp-img-{}", af_desk_db::write::new_uuid()));
         let att_dir = root.join("chat-attachments").join("sessions").join("s1");
         std::fs::create_dir_all(&att_dir).expect("att dir");
         let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 7, 8, 9, 10];
@@ -6682,12 +6669,12 @@ done
             is_image: true,
         };
 
-        let mut plan_with_img = plan(ToolProfile::ReadOnlyExplorer);
-        plan_with_img.prompt =
-            crate::chat_attachments::append_attachments_prompt_block("화면 확인해줘", None, std::slice::from_ref(&saved));
-        plan_with_img.attachments = vec![saved.clone()];
-
-        let inv = build_agy_acp_invocation(plan_with_img.clone(), None);
+        let (inv, plan_with_img) = launch_agy(
+            ToolProfile::ReadOnlyExplorer,
+            BTreeMap::new(),
+            std::slice::from_ref(&saved),
+        );
+        assert_eq!(plan_with_img.attachments, vec![saved.clone()]);
         assert!(
             inv.args
                 .windows(2)
