@@ -71,9 +71,7 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
         lock_home: lock_dir.to_path_buf(),
         data_dir: Some(data_dir.to_path_buf()),
         web_dir: None,
-        migrations_dir: Some(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../app/apps/server/drizzle"),
-        ),
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
     }
 }
 
