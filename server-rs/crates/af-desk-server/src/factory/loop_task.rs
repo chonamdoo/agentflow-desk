@@ -1165,7 +1165,8 @@ impl FactorySupervisor {
                     factory_enabled_at,
                 },
             );
-            let resumed_loop_state = loop_state.apply_resume();
+            let mut resumed_loop_state = loop_state.apply_resume();
+            normalize_sticky_pause(&mut resumed_loop_state, &limits);
             let mut resumed_next_loop = Map::new();
             write_common_loop_fields(
                 &mut resumed_next_loop,
@@ -1878,43 +1879,45 @@ impl FactorySupervisor {
                     let Some(run_id) = active_run_id else {
                         continue;
                     };
-                    let mut spent_opt = cost_snap
+                    let today_spent = cost_snap
                         .as_ref()
                         .and_then(|snap| snap.run_known_spend_usd(&run_id));
-                    if spent_opt.is_none() {
-                        if let Some(report) = self
-                            .check_mid_pass_or_stop(MidPassStopArgs {
-                                project_id,
-                                entry: &entry,
-                                worker: &worker,
-                                limits: &limits,
-                                now_rfc3339: &now_rfc3339,
-                                progress,
-                                loop_state: &mut loop_state,
-                                resume: &mut resume,
-                            })
-                            .await?
-                        {
-                            return Ok(report);
+                    let mut spent_opt = today_spent;
+                    if let Some(report) = self
+                        .check_mid_pass_or_stop(MidPassStopArgs {
+                            project_id,
+                            entry: &entry,
+                            worker: &worker,
+                            limits: &limits,
+                            now_rfc3339: &now_rfc3339,
+                            progress,
+                            loop_state: &mut loop_state,
+                            resume: &mut resume,
+                        })
+                        .await?
+                    {
+                        return Ok(report);
+                    }
+                    match self
+                        .await_cancellable(
+                            &entry,
+                            self.ports
+                                .af
+                                .cost_run(&project_ref, &RunId::new(run_id.clone())),
+                        )
+                        .await?
+                    {
+                        Ok(run_snap) => {
+                            let lifetime_spent = max_finite_opt(
+                                run_snap.run_known_spend_usd(&run_id),
+                                run_snap
+                                    .known_total_usd()
+                                    .or(run_snap.total_known_floor_usd),
+                            );
+                            spent_opt = max_finite_opt(today_spent, lifetime_spent);
                         }
-                        match self
-                            .await_cancellable(
-                                &entry,
-                                self.ports
-                                    .af
-                                    .cost_run(&project_ref, &RunId::new(run_id.clone())),
-                            )
-                            .await?
-                        {
-                            Ok(run_snap) => {
-                                spent_opt = run_snap
-                                    .run_known_spend_usd(&run_id)
-                                    .or_else(|| run_snap.known_total_usd())
-                                    .or(run_snap.total_known_floor_usd);
-                            }
-                            Err(err) => {
-                                record_error(&mut last_gh_error, err.to_string());
-                            }
+                        Err(err) => {
+                            record_error(&mut last_gh_error, err.to_string());
                         }
                     }
                     let Some(spent_usd) = spent_opt else {
@@ -3641,9 +3644,9 @@ impl FactorySupervisor {
             .and_then(|m| m.get("resumeSeq"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if cur_epoch != resume.epoch || db_seq > resume.seq {
+        resume.epoch = cur_epoch;
+        if db_seq > resume.seq {
             *loop_state = loop_state.apply_resume();
-            resume.epoch = cur_epoch;
             resume.seq = db_seq;
         }
         Ok(())
@@ -4245,6 +4248,16 @@ struct LoopSummaryPatch<'a> {
     last_intake_at: Option<Timestamp>,
     last_issue_sync_at: Option<Timestamp>,
     factory_enabled_at: Option<Timestamp>,
+}
+
+fn max_finite_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let a = a.filter(|v| v.is_finite());
+    let b = b.filter(|v| v.is_finite());
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
 
 fn normalize_sticky_pause(loop_state: &mut LoopState, limits: &FactoryLimits) {
@@ -7598,5 +7611,638 @@ mod tests {
         assert!(!can_reset_failure_streak(&at_limit, &limits));
         at_limit.consecutive_failures = 2;
         assert!(can_reset_failure_streak(&at_limit, &limits));
+    }
+
+    struct HookedAf {
+        inner: Arc<FakeAf>,
+        on_cost_since: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        on_abort: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl HookedAf {
+        fn new(inner: Arc<FakeAf>) -> Self {
+            Self {
+                inner,
+                on_cost_since: Mutex::new(None),
+                on_abort: Mutex::new(None),
+            }
+        }
+    }
+
+    impl AfPort for HookedAf {
+        fn board<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+        ) -> PortFuture<'a, Result<BoardSnapshot, PortError>> {
+            self.inner.board(project)
+        }
+
+        fn run_done_sha<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            run: &'a RunId,
+        ) -> PortFuture<'a, Result<DoneSha, PortError>> {
+            self.inner.run_done_sha(project, run)
+        }
+
+        fn cost_since<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            since: Timestamp,
+        ) -> PortFuture<'a, Result<crate::factory::ports::CostSnapshot, PortError>> {
+            let hook = self
+                .on_cost_since
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            let inner = Arc::clone(&self.inner);
+            let project_owned = project.clone();
+            Box::pin(async move {
+                let res = inner.cost_since(&project_owned, since).await;
+                if let Some(cb) = hook {
+                    cb();
+                }
+                res
+            })
+        }
+
+        fn cost_run<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            run: &'a RunId,
+        ) -> PortFuture<'a, Result<crate::factory::ports::CostSnapshot, PortError>> {
+            self.inner.cost_run(project, run)
+        }
+
+        fn start<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            req: StartRequest,
+        ) -> PortFuture<'a, Result<StartOutcome, PortError>> {
+            self.inner.start(project, req)
+        }
+
+        fn publish<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            run: &'a RunId,
+        ) -> PortFuture<'a, Result<crate::factory::ports::PublishOutcome, PortError>> {
+            self.inner.publish(project, run)
+        }
+
+        fn abort<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            run: &'a RunId,
+            cause: af_factory_core::AbortCause,
+        ) -> PortFuture<'a, Result<AbortOutcome, PortError>> {
+            let hook = self
+                .on_abort
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            let inner = Arc::clone(&self.inner);
+            let project_owned = project.clone();
+            let run_owned = run.clone();
+            Box::pin(async move {
+                let res = inner.abort(&project_owned, &run_owned, cause).await;
+                if let Some(cb) = hook {
+                    cb();
+                }
+                res
+            })
+        }
+
+        fn diff<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            base: &'a str,
+            head_sha: &'a str,
+        ) -> PortFuture<'a, Result<String, PortError>> {
+            self.inner.diff(project, base, head_sha)
+        }
+    }
+
+    #[tokio::test]
+    async fn safety_delayed_resume_notify_same_seq_preserves_post_resume_failure() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "safety-delayed-resume-same-seq",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        h.db.set_project_factory_mode_at(
+            &h.project_id,
+            "software_factory",
+            Some(&json!({
+                "dailyBudgetUsd": 50.0,
+                "itemBudgetUsd": 20.0,
+                "consecutiveFailureLimit": 1,
+                "maxConcurrentBuilds": 2
+            })),
+            base_ts,
+        )
+        .expect("limits");
+        h.db.upsert_factory_loop_state(
+            &h.project_id,
+            "paused",
+            &json!({
+                "pausedReason": "failures",
+                "consecutiveFailures": 1,
+                "currentDay": "2025-12-05",
+                "factoryEnabledAt": base_ts
+            }),
+        )
+        .expect("seed paused");
+        h.db.resume_project_factory(&h.project_id)
+            .expect("commit resume seq 1 before notify");
+
+        let sha = "b".repeat(40);
+        let fail_issue = sample_issue(930, "maintainer", "Post-resume failure", base_ts);
+        let fail_item = ItemState {
+            id: "fail-930".to_string(),
+            issue: fail_issue.to_issue_ref(&h.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-930".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            data: StageData::Building {
+                request_id: "req-930".to_string(),
+                run: Some("run-930".to_string()),
+            },
+        };
+        let ci_issue = sample_issue(931, "maintainer", "Pending CI triggers cost_since", base_ts);
+        let ci_item = ItemState {
+            id: "verify-931".to_string(),
+            issue: ci_issue.to_issue_ref(&h.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-931".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            data: StageData::Verifying {
+                substage: VerifySubstage::Ci,
+                run: "run-931".to_string(),
+                done_sha: sha.clone(),
+                pr: Some(PrRef {
+                    number: 931,
+                    url: "https://github.com/acme/demo/pull/931".to_string(),
+                    head_sha: sha.clone(),
+                }),
+                gates: None,
+                ci_wait_since: Some(base_ts),
+            },
+        };
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &fail_item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-930".to_string()),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .expect("insert 930");
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &ci_item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-931".to_string()),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .expect("insert 931");
+        h.gh.upsert_pr(
+            &h.repo_ref,
+            PrSnapshot {
+                number: 931,
+                url: "https://github.com/acme/demo/pull/931".to_string(),
+                state: PrState::Open,
+                head_sha: sha,
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+        h.af.set_board(
+            &h.project_id,
+            Ok(BoardSnapshot {
+                runs: vec![BoardRunEntry {
+                    run: RunId::new("run-930"),
+                    origin: Some(format!("issue:{}#930", h.repo_ref.slug())),
+                    request_id: Some("req-930".to_string()),
+                    desired: BoardRunDesired::Aborted,
+                    waiting: WaitingKind::None,
+                    card_state: "CANCELLED".to_string(),
+                    done_sha: DoneSha::Unknown,
+                }],
+                requests: Vec::new(),
+                prs: Vec::new(),
+                ..BoardSnapshot::default()
+            }),
+        );
+
+        let hooked_af = Arc::new(HookedAf::new(Arc::clone(&h.af)));
+        let (_tx, rx) = watch::channel(false);
+        let sup = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: hooked_af.clone(),
+                clock: h.clock.clone(),
+                inbox: h.inbox.clone(),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_secs(60),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            rx,
+        );
+        let sup_cb = Arc::clone(&sup);
+        let pid_cb = h.project_id.clone();
+        *hooked_af
+            .on_cost_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move || {
+            sup_cb.mark_project_resumed(&pid_cb);
+        }));
+
+        let report = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("pass with delayed resume notify");
+        assert_eq!(report.phase, LoopPhase::Paused);
+        let st =
+            h.db.get_factory_project_state(&h.project_id)
+                .expect("state");
+        assert_eq!(st["loop"]["state"], "paused");
+        assert_eq!(st["loop"]["loop"]["resumeSeq"], 1);
+        assert_eq!(st["loop"]["loop"]["consecutiveFailures"], 1);
+        assert_eq!(st["loop"]["loop"]["pausedReason"], "failures");
+
+        let entry = sup.get_or_create_project_handle(&h.project_id);
+        let mut cursor = ResumeCursor { epoch: 0, seq: 1 };
+        let mut direct_state = LoopState {
+            mode: AutonomyMode::SoftwareFactory,
+            enabled: true,
+            global_kill_switch: false,
+            project_kill_switch: false,
+            boot_hold: false,
+            estop: false,
+            paused_reason: Some(PauseReason::Failures),
+            current_day: LocalDay::new("2025-12-05"),
+            spend_today_usd: 0.0,
+            consecutive_failures: 1,
+            active_builds: 0,
+            open_prs: 0,
+        };
+        sup.sync_resume_from_db(&h.project_id, &entry, &mut direct_state, &mut cursor)
+            .await
+            .expect("direct sync");
+        assert_eq!(cursor.epoch, 1);
+        assert_eq!(cursor.seq, 1);
+        assert_eq!(direct_state.consecutive_failures, 1);
+        assert_eq!(direct_state.paused_reason, Some(PauseReason::Failures));
+    }
+
+    #[tokio::test]
+    async fn safety_newer_resume_seq_applies_once_and_preserves_subsequent_failure() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "safety-newer-resume-seq",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let limits_json = json!({
+            "dailyBudgetUsd": 50.0,
+            "itemBudgetUsd": 20.0,
+            "consecutiveFailureLimit": 1,
+            "maxConcurrentBuilds": 2
+        });
+        h.db.set_project_factory_mode_at(
+            &h.project_id,
+            "software_factory",
+            Some(&limits_json),
+            base_ts,
+        )
+        .expect("limits");
+        let limits = parse_factory_limits(Some(&limits_json));
+        h.db.upsert_factory_loop_state(
+            &h.project_id,
+            "paused",
+            &json!({
+                "pausedReason": "failures",
+                "consecutiveFailures": 1,
+                "resumeSeq": 1,
+                "currentDay": "2025-12-05",
+                "factoryEnabledAt": base_ts
+            }),
+        )
+        .expect("seed seq 1");
+
+        let entry = h.supervisor.get_or_create_project_handle(&h.project_id);
+        h.supervisor.mark_project_resumed(&h.project_id);
+        let mut cursor = ResumeCursor { epoch: 1, seq: 1 };
+        let mut loop_state = LoopState {
+            mode: AutonomyMode::SoftwareFactory,
+            enabled: true,
+            global_kill_switch: false,
+            project_kill_switch: false,
+            boot_hold: false,
+            estop: false,
+            paused_reason: Some(PauseReason::Failures),
+            current_day: LocalDay::new("2025-12-05"),
+            spend_today_usd: 0.0,
+            consecutive_failures: 1,
+            active_builds: 0,
+            open_prs: 0,
+        };
+
+        h.db.resume_project_factory(&h.project_id)
+            .expect("commit resume seq 2");
+        h.supervisor
+            .sync_resume_from_db(&h.project_id, &entry, &mut loop_state, &mut cursor)
+            .await
+            .expect("sync seq 2");
+        assert_eq!(cursor.seq, 2);
+        assert_eq!(cursor.epoch, 1);
+        assert_eq!(loop_state.consecutive_failures, 0);
+        assert_eq!(loop_state.paused_reason, None);
+
+        h.supervisor
+            .record_failure_with_resume_sync(
+                &h.project_id,
+                &entry,
+                &mut loop_state,
+                &limits,
+                true,
+                &mut cursor,
+            )
+            .await
+            .expect("post-resume failure after seq 2");
+        assert_eq!(loop_state.consecutive_failures, 1);
+        assert_eq!(loop_state.paused_reason, Some(PauseReason::Failures));
+
+        h.supervisor.mark_project_resumed(&h.project_id);
+        h.supervisor
+            .sync_resume_from_db(&h.project_id, &entry, &mut loop_state, &mut cursor)
+            .await
+            .expect("delayed epoch bump for seq 2");
+        assert_eq!(cursor.epoch, 2);
+        assert_eq!(cursor.seq, 2);
+        assert_eq!(loop_state.consecutive_failures, 1);
+        assert_eq!(loop_state.paused_reason, Some(PauseReason::Failures));
+
+        let limits_two = json!({
+            "dailyBudgetUsd": 50.0,
+            "itemBudgetUsd": 20.0,
+            "consecutiveFailureLimit": 2,
+            "maxConcurrentBuilds": 2
+        });
+        h.db.set_project_factory_mode_at(
+            &h.project_id,
+            "software_factory",
+            Some(&limits_two),
+            base_ts,
+        )
+        .expect("limits 2");
+        h.db.upsert_factory_loop_state(
+            &h.project_id,
+            "paused",
+            &json!({
+                "pausedReason": "failures",
+                "consecutiveFailures": 2,
+                "resumeSeq": 1,
+                "currentDay": "2025-12-05",
+                "factoryEnabledAt": base_ts
+            }),
+        )
+        .expect("reseed seq 1");
+        let fail_issue = sample_issue(940, "maintainer", "Post-seq2 single failure", base_ts);
+        let fail_item = ItemState {
+            id: "fail-940".to_string(),
+            issue: fail_issue.to_issue_ref(&h.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-940".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            data: StageData::Building {
+                request_id: "req-940".to_string(),
+                run: Some("run-940".to_string()),
+            },
+        };
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &fail_item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-940".to_string()),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .expect("insert 940");
+        h.af.set_board(
+            &h.project_id,
+            Ok(BoardSnapshot {
+                runs: vec![BoardRunEntry {
+                    run: RunId::new("run-940"),
+                    origin: Some(format!("issue:{}#940", h.repo_ref.slug())),
+                    request_id: Some("req-940".to_string()),
+                    desired: BoardRunDesired::Aborted,
+                    waiting: WaitingKind::None,
+                    card_state: "CANCELLED".to_string(),
+                    done_sha: DoneSha::Unknown,
+                }],
+                requests: Vec::new(),
+                prs: Vec::new(),
+                ..BoardSnapshot::default()
+            }),
+        );
+        let hooked_gh = Arc::new(HookedGithub {
+            inner: Arc::clone(&h.gh),
+            on_viewer_login: Mutex::new(None),
+            on_list_issues: Mutex::new(None),
+        });
+        let (_tx, rx) = watch::channel(false);
+        let sup = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: hooked_gh.clone(),
+                af: h.af.clone(),
+                clock: h.clock.clone(),
+                inbox: h.inbox.clone(),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_secs(60),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            rx,
+        );
+        let db_cb = Arc::clone(&h.db);
+        let sup_cb = Arc::clone(&sup);
+        let pid_cb = h.project_id.clone();
+        *hooked_gh
+            .on_viewer_login
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move || {
+            let _ = db_cb.resume_project_factory(&pid_cb);
+            sup_cb.mark_project_resumed(&pid_cb);
+        }));
+        let report = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("pass with seq 2 resume then single failure");
+        assert_eq!(report.phase, LoopPhase::Idle);
+        let st =
+            h.db.get_factory_project_state(&h.project_id)
+                .expect("state");
+        assert_eq!(st["loop"]["state"], "idle");
+        assert_eq!(st["loop"]["loop"]["resumeSeq"], 2);
+        assert_eq!(st["loop"]["loop"]["consecutiveFailures"], 1);
+        assert_eq!(st["loop"]["loop"]["pausedReason"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn safety_stopped_fallback_concurrent_resume_preserves_daily_budget_pause() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "safety-stopped-daily-budget",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        h.db.set_project_factory_mode_at(
+            &h.project_id,
+            "software_factory",
+            Some(&json!({
+                "dailyBudgetUsd": 25.0,
+                "consecutiveFailureLimit": 3,
+                "maxConcurrentBuilds": 2
+            })),
+            base_ts,
+        )
+        .expect("limits");
+        h.db.upsert_factory_loop_state(
+            &h.project_id,
+            "paused",
+            &json!({
+                "pausedReason": "failures",
+                "consecutiveFailures": 3,
+                "spendToday": 30.0,
+                "currentDay": "2025-12-05",
+                "factoryEnabledAt": base_ts
+            }),
+        )
+        .expect("seed failures + daily spend");
+        h.db.set_project_kill_switch(&h.project_id, true)
+            .expect("set project kill switch");
+
+        let build_issue = sample_issue(
+            950,
+            "maintainer",
+            "Stopped fallback sticky daily budget",
+            base_ts,
+        );
+        let build_item = ItemState {
+            id: "build-950".to_string(),
+            issue: build_issue.to_issue_ref(&h.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-950".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            data: StageData::Building {
+                request_id: "req-950".to_string(),
+                run: Some("run-950".to_string()),
+            },
+        };
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &build_item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-950".to_string()),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .expect("insert 950");
+        h.af.set_board(
+            &h.project_id,
+            Ok(BoardSnapshot {
+                runs: vec![BoardRunEntry {
+                    run: RunId::new("run-950"),
+                    origin: Some("issue:950".to_string()),
+                    request_id: Some("req-950".to_string()),
+                    desired: BoardRunDesired::Live,
+                    waiting: WaitingKind::None,
+                    card_state: "WORKING".to_string(),
+                    done_sha: DoneSha::Unknown,
+                }],
+                requests: vec![],
+                prs: vec![],
+                on_hold: false,
+                capacity: None,
+            }),
+        );
+
+        let hooked_af = Arc::new(HookedAf::new(Arc::clone(&h.af)));
+        let db_cb = Arc::clone(&h.db);
+        let pid_cb = h.project_id.clone();
+        *hooked_af.on_abort.lock().unwrap_or_else(|p| p.into_inner()) = Some(Box::new(move || {
+            let _ = db_cb.resume_project_factory(&pid_cb);
+        }));
+
+        let (_tx, rx) = watch::channel(false);
+        let sup = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: hooked_af,
+                clock: h.clock.clone(),
+                inbox: h.inbox.clone(),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_secs(60),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            rx,
+        );
+
+        let report = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("stopped fallback pass");
+        assert_eq!(report.phase, LoopPhase::Stopped);
+        assert_eq!(report.stop_reason, Some(StopReason::ProjectKillSwitch));
+        let st =
+            h.db.get_factory_project_state(&h.project_id)
+                .expect("state");
+        assert_eq!(st["loop"]["state"], "stopped");
+        assert_eq!(st["loop"]["loop"]["resumeSeq"], 1);
+        assert_eq!(st["loop"]["loop"]["consecutiveFailures"], 0);
+        assert_eq!(st["loop"]["loop"]["pausedReason"], "daily_budget");
     }
 }

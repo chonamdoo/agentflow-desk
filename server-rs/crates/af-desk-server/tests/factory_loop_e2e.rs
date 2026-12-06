@@ -4174,3 +4174,173 @@ async fn safety_t5_kill_switch_abort_pass_blocks_start_and_publish_until_resume(
     assert_eq!(p_resumed.builds_started, 3);
     env.finish().await;
 }
+
+#[tokio::test]
+async fn safety_cross_midnight_item_budget_uses_lifetime_without_double_counting_daily() {
+    let env = BuildEnv::new_with_db_inbox(
+        "safety-cross-midnight-lifetime",
+        json!({
+            "dailyBudgetUsd": 3.5,
+            "itemBudgetUsd": 4.0,
+            "maxConcurrentBuilds": 2,
+            "maxOpenPrs": 2
+        }),
+    )
+    .await;
+    env.seed(
+        841,
+        StageData::Building {
+            request_id: "req-841".to_string(),
+            run: Some("run-841".to_string()),
+        },
+        "req-841",
+    );
+    env.set_runs(vec![board_run("run-841", 841, BoardRunDesired::Live)]);
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(
+            1_764_892_800,
+            2.0,
+            [("run-841".to_string(), 2.0)].into_iter().collect(),
+        )),
+    );
+    env.af.set_run_cost(
+        &RunId::new("run-841"),
+        Ok(CostSnapshot::known(
+            0,
+            5.0,
+            [("run-841".to_string(), 5.0)].into_iter().collect(),
+        )),
+    );
+
+    let pass = env.pass().await;
+    assert_eq!(pass.aborted_runs, 0);
+    assert_eq!(pass.phase, LoopPhase::Idle);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Abort { .. })),
+        "H6 (ga) forbids af abort on cross-midnight item budget exceeded"
+    );
+    assert!(env.af.calls().iter().any(|c| matches!(
+        c,
+        AfCallRecord::CostRun { run, .. } if run.0 == "run-841"
+    )));
+    assert!(matches!(
+        env.item(841).state.data,
+        StageData::Held {
+            reason: HeldReason::ItemBudget,
+            ..
+        }
+    ));
+    let events = env
+        .db()
+        .list_factory_item_events(&env.pid, "item-841")
+        .expect("item 841 events");
+    let budget_event = events
+        .iter()
+        .rev()
+        .find(|(_, ev, _)| ev["type"] == "item_budget_exceeded")
+        .expect("item_budget_exceeded event");
+    assert_eq!(budget_event.1["spent_usd"], 5.0);
+
+    let st = env.db().get_factory_project_state(&env.pid).expect("state");
+    assert_eq!(st["loop"]["state"], "idle");
+    assert_eq!(st["loop"]["loop"]["spendToday"], 2.0);
+    assert_eq!(st["loop"]["loop"]["pausedReason"], Value::Null);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn safety_partial_or_error_cost_run_preserves_known_lower_bound_hold() {
+    let env = BuildEnv::new_with_db_inbox(
+        "safety-partial-error-cost-run",
+        json!({
+            "dailyBudgetUsd": 50.0,
+            "itemBudgetUsd": 4.0,
+            "maxConcurrentBuilds": 4,
+            "maxOpenPrs": 4
+        }),
+    )
+    .await;
+    for num in [851_u64, 852, 853] {
+        env.seed(
+            num,
+            StageData::Building {
+                request_id: format!("req-{num}"),
+                run: Some(format!("run-{num}")),
+            },
+            &format!("req-{num}"),
+        );
+    }
+    env.set_runs(vec![
+        board_run("run-851", 851, BoardRunDesired::Live),
+        board_run("run-852", 852, BoardRunDesired::Live),
+        board_run("run-853", 853, BoardRunDesired::Live),
+    ]);
+    let mut today_by_run = std::collections::BTreeMap::new();
+    today_by_run.insert("run-851".to_string(), 2.0);
+    today_by_run.insert("run-852".to_string(), 4.5);
+    today_by_run.insert("run-853".to_string(), 4.6);
+    env.af.set_cost(
+        &env.pid,
+        Ok(CostSnapshot::known(1_764_892_800, 11.1, today_by_run)),
+    );
+
+    let mut run851_floor = std::collections::BTreeMap::new();
+    run851_floor.insert("run-851".to_string(), 5.0);
+    env.af.set_run_cost(
+        &RunId::new("run-851"),
+        Ok(af_desk_server::factory::ports::CostSnapshot {
+            since: 0,
+            total: af_desk_server::factory::ports::CostAmount::Unknown {
+                reason: "usd_missing".to_string(),
+            },
+            total_known_floor_usd: Some(5.0),
+            by_run_usd: std::collections::BTreeMap::new(),
+            by_run_known_floor_usd: run851_floor,
+        }),
+    );
+    env.af.set_run_cost(
+        &RunId::new("run-852"),
+        Err(af_desk_server::factory::ports::PortError::CommandFailed {
+            code: Some(2),
+            message: "cost_run unavailable".to_string(),
+        }),
+    );
+    env.af.set_run_cost(
+        &RunId::new("run-853"),
+        Ok(CostSnapshot::unknown(0, "partial")),
+    );
+
+    let pass = env.pass().await;
+    assert_eq!(pass.aborted_runs, 0);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Abort { .. })),
+        "H6 (ga) forbids af abort when item budget hold uses lower bound"
+    );
+    for (num, expected_spent) in [(851_u64, 5.0_f64), (852, 4.5), (853, 4.6)] {
+        assert!(matches!(
+            env.item(num).state.data,
+            StageData::Held {
+                reason: HeldReason::ItemBudget,
+                ..
+            }
+        ));
+        let events = env
+            .db()
+            .list_factory_item_events(&env.pid, &format!("item-{num}"))
+            .expect("item events");
+        let budget_event = events
+            .iter()
+            .rev()
+            .find(|(_, ev, _)| ev["type"] == "item_budget_exceeded")
+            .expect("item_budget_exceeded event");
+        assert_eq!(budget_event.1["spent_usd"], expected_spent);
+    }
+    env.finish().await;
+}
