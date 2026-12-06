@@ -12,12 +12,16 @@ use crate::mobile_pairing_view::{MobilePairingCallbacks, MobilePairingView};
 
 const SOURCES: &[&str] = &["mobile_pairing_view.rs"];
 
+const LONG_DEVICE_LABEL: &str = "원격검토전용-모바일테스트단말-01";
+const LONG_STATUS_BANNER: &str =
+    "https://very-long-tailscale-host-name.tailnet-01.ts.net:4327 연결 준비됨";
+
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(MobilePairingView, SOURCES;
     "typical", Typical, typical, || sv(&["모바일 기기 연결", "기기 1대", "내 iPhone", "429103"]), None;
     "empty", Empty, empty, || sv(&["모바일 기기 연결", "기기 0대", "연결된 모바일 또는 원격 기기가 없습니다."]), None;
     "busy", Busy, busy, || sv(&["모바일 기기 연결", "불러오는 중…", "연결 중…"]), None;
     "error", Blocked, error, || sv(&["모바일 기기 연결", "모바일 페어링 QR 발급에 실패했습니다."]), None;
-    "long-text", LongText, long_text, || sv(&["모바일 기기 연결", "https://very-long-tailscale-host-name.tailnet-01.ts.net:4327 연결 준비됨"]), None;
+    "long-text", LongText, long_text, || sv(&["모바일 기기 연결", LONG_DEVICE_LABEL, LONG_STATUS_BANNER]), None;
 );
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -100,17 +104,12 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
         password_set: true,
         listening: NetworkListeningMode::Network,
         port: 4327,
-        devices: vec![device(
-            "dev-long",
-            "매우긴모바일기기이름-원격검토전용iPhone18ProMax-01",
-            "ios",
-        )],
+        devices: vec![device("dev-long", LONG_DEVICE_LABEL, "ios")],
         ..Default::default()
     };
     modal_view(fx, move |v, cx| {
         v.apply_network_state(network, Some(tailscale(true)), None, None, cx);
-        v.status_banner =
-            Some("https://very-long-tailscale-host-name.tailnet-01.ts.net:4327 연결 준비됨".into());
+        v.status_banner = Some(LONG_STATUS_BANNER.into());
     })
 }
 

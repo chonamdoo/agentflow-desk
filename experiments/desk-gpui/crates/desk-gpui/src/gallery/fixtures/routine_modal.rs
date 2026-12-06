@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use desk_protocol::{BotRoutineSummary, HostMode};
+use desk_protocol::{
+    BotRoutineSummary, HostMode, WorkflowDefinitionBody, WorkflowDefinitionRecord,
+};
 use gpui::{AppContext, IntoElement};
 
 use super::{gallery_entries, sv};
@@ -9,11 +11,16 @@ use crate::routine_modal::{RoutineModal, SchedulePresetMode};
 
 const SOURCES: &[&str] = &["routine_modal.rs"];
 
+const LONG_WORKFLOW_NAME: &str = "매우긴연결워크플로우이름-배포전회귀검증및보안감사파이프라인-01";
+const LONG_WORKFLOW_LABEL: &str =
+    "연결 흐름: 매우긴연결워크플로우이름-배포전회귀검증및보안감사파이프라인-01";
+const LONG_ERR_MSG: &str = "https://ci.internal.example.com/pipelines/nightly-regression/summary.json 실행 주기를 확인해 주세요.";
+
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(RoutineModal, SOURCES;
     "typical", Typical, typical, || sv(&["새 스케줄 만들기", "스케줄 저장", "취소"]), None;
     "edit-weekly", Dense, edit_weekly, || sv(&["스케줄 편집", "스케줄 수정", "스케줄 삭제"]), None;
     "blocked", Blocked, blocked, || sv(&["새 스케줄 만들기", "E-Stop 상태에서는 일정을 저장할 수 없습니다."]), None;
-    "long-text", LongText, long_text, || sv(&["새 스케줄 만들기", "야간 무음(22:00~07:00): 켜짐", "스케줄 저장"]), None;
+    "long-text", LongText, long_text, || sv(&["새 스케줄 만들기", LONG_WORKFLOW_LABEL, LONG_ERR_MSG]), None;
 );
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -78,18 +85,27 @@ fn blocked(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn long_text(fx: &mut FixtureCx) -> GalleryView {
-    modal_view(fx, |m| {
+    let wf = WorkflowDefinitionRecord {
+        workflow_id: "wf-long".into(),
+        bot_id: "bot-pm".into(),
+        version: 1,
+        name: LONG_WORKFLOW_NAME.into(),
+        enabled: true,
+        definition: WorkflowDefinitionBody {
+            workflow_id: "wf-long".into(),
+            version: 1,
+            bot_id: "bot-pm".into(),
+            name: Some(LONG_WORKFLOW_NAME.into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    modal_view(fx, move |m| {
         m.state
-            .reset_for_bot("bot-pm".into(), None, Vec::new(), HostMode::Normal, false);
-        m.state.title_composer.replace_text_in_range(
-            None,
-            "매우긴정기루틴제목-배포전전체회귀검증및보안감사체크리스트실행-01",
-        );
-        m.state.prompt_composer.replace_text_in_range(
-            None,
-            "https://ci.internal.example.com/pipelines/nightly-regression/summary.json 결과를 읽어 요약을 작성합니다.",
-        );
+            .reset_for_bot("bot-pm".into(), None, vec![wf], HostMode::Normal, false);
+        m.state.selected_workflow_id = Some("wf-long".into());
         m.state.quiet_hours_enabled = true;
+        m.state.error_message = Some(LONG_ERR_MSG.into());
     })
 }
 

@@ -11,11 +11,16 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 
 const SOURCES: &[&str] = &["connect_wizard_modal.rs"];
 
+const LONG_CRED_FILE: &str = "very-long-oauth-credentials-team-alpha-staging-config.json";
+const LONG_CRED_BANNER: &str =
+    "✓ very-long-oauth-credentials-team-alpha-staging-config.json 불러옴";
+const LONG_VERIFY_MSG: &str = "https://oauth.internal.example.com/v2/workspaces/team-alpha/credentials/callback 검증 대기 중입니다.";
+
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ConnectWizardModal, SOURCES;
     "typical", Typical, typical, || sv(&["외부 채널 연결", "1. 채널 · 인증", "2. 안전 정책", "3. 연결 확인"]), None;
     "oauth-browser", Busy, oauth_browser, || sv(&["외부 채널 연결", "Google로 연결", "인증 완료"]), None;
     "blocked", Blocked, blocked, || sv(&["외부 채널 연결", "긴급 정지(E-Stop) 중에는 새 연결을 저장할 수 없습니다."]), None;
-    "long-text", LongText, long_text, || sv(&["외부 채널 연결", "1. 채널 · 인증", "IMAP 호스트 (기본 imap.gmail.com:993)"]), None;
+    "long-text", LongText, long_text, || sv(&["외부 채널 연결", LONG_CRED_BANNER, LONG_VERIFY_MSG]), None;
 );
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -57,21 +62,11 @@ fn blocked(fx: &mut FixtureCx) -> GalleryView {
 
 fn long_text(fx: &mut FixtureCx) -> GalleryView {
     modal_view(fx, |m, cx| {
-        m.open_for_kind(ExternalConnectorKind::ImapSmtp, false, false, cx);
+        m.set_oauth_configured_providers(Vec::new(), cx);
+        m.open_for_kind(ExternalConnectorKind::Gmail, false, false, cx);
         m.state.show_advanced = true;
-        m.state.label_composer.clear();
-        m.state.label_composer.replace_text_in_range(
-            None,
-            "매우긴사내메일연결라벨-보안감사알림및자동보고전용워크스페이스-01",
-        );
-        m.state.account_composer.replace_text_in_range(
-            None,
-            "very-long-automation-alerts-mailbox@platform-engineering.internal.example.com",
-        );
-        m.state.allowlist_composer.replace_text_in_range(
-            None,
-            "security-ops@example.com, release-manager@example.com, oncall-primary@example.com",
-        );
+        m.state.loaded_credentials_filename = Some(LONG_CRED_FILE.into());
+        m.state.verify_message = Some(LONG_VERIFY_MSG.into());
     })
 }
 

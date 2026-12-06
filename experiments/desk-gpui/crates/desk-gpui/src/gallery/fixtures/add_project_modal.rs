@@ -9,12 +9,14 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 
 const SOURCES: &[&str] = &["add_project_modal.rs"];
 
+const LONG_STARTER_PROMPT: &str = "https://git.internal.example.com/organizations/platform-engineering/services/very-long-monorepo-project-name.git 초기 브랜치 점검";
+
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(AddProjectModal, SOURCES;
     "typical", Typical, typical, || sv(&["프로젝트 추가", "로컬 폴더", "Git 저장소 클론", "PM 방에서 전달된 새 저장소 작업"]), None;
     "empty", Empty, empty, || sv(&["프로젝트 추가", "폴더 경로", "취소"]), None;
     "submitting", Busy, submitting, || sv(&["프로젝트 추가", "클론 중…"]), None;
     "error", Blocked, error, || sv(&["프로젝트 추가", "저장소를 복제하지 못했습니다 (HTTP 502)."]), None;
-    "long-url", LongText, long_url, || sv(&["프로젝트 추가", "Git 저장소 클론", "매우긴PM방요약제목-다국어유니코드및대규모모노레포초기세팅검증요청-01"]), None;
+    "long-url", LongText, long_url, || sv(&["프로젝트 추가", "Git 저장소 클론", "매우긴PM방요약제목-다국어유니코드및대규모모노레포초기세팅검증요청-01", LONG_STARTER_PROMPT]), None;
 );
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -71,7 +73,7 @@ fn long_url(fx: &mut FixtureCx) -> GalleryView {
         );
         m.state.set_room_prefill(
             Some("매우긴PM방요약제목-다국어유니코드및대규모모노레포초기세팅검증요청-01".into()),
-            None,
+            Some(LONG_STARTER_PROMPT.into()),
         );
     })
 }
