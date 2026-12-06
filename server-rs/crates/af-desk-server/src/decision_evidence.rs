@@ -1007,22 +1007,46 @@ pub fn normalize_room_evidence_agent_input(
     })
 }
 
-fn is_optionless_genui_block(root: &Map<String, Value>) -> bool {
-    let raw_kind = root
-        .get("kind")
-        .or_else(|| root.get("componentType"))
+fn non_empty_str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            root.get("content")
-                .and_then(Value::as_object)
-                .and_then(|c| c.get("kind").or_else(|| c.get("componentType")))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+}
+
+fn is_optionless_genui_block(root: &Map<String, Value>) -> bool {
+    let content_obj = root.get("content").and_then(Value::as_object);
+    let raw_kind = non_empty_str_field(root, "kind")
+        .or_else(|| non_empty_str_field(root, "componentType"))
+        .or_else(|| content_obj.and_then(|c| non_empty_str_field(c, "kind")))
+        .or_else(|| content_obj.and_then(|c| non_empty_str_field(c, "componentType")));
     raw_kind.is_some_and(|k| k.eq_ignore_ascii_case("form"))
+}
+
+fn resolve_genui_options_key(
+    container: &Map<String, Value>,
+    allow_options: bool,
+) -> Option<&'static str> {
+    if !allow_options {
+        return None;
+    }
+    if container
+        .get("options")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .is_some()
+    {
+        Some("options")
+    } else if container
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .is_some()
+    {
+        Some("items")
+    } else {
+        None
+    }
 }
 
 fn container_has_any_evidence_field(container: &Map<String, Value>, allow_options: bool) -> bool {
@@ -1089,15 +1113,7 @@ fn try_normalize_genui_container_agent_input(
 ) -> Result<NormalizedDecisionEvidence, String> {
     reject_host_only_top_level_keys(container)?;
 
-    let options_key = if !allow_options {
-        None
-    } else if container.get("options").is_some_and(Value::is_array) {
-        Some("options")
-    } else if container.get("items").is_some_and(Value::is_array) {
-        Some("items")
-    } else {
-        None
-    };
+    let options_key = resolve_genui_options_key(container, allow_options);
 
     let mut summary = EvidenceNormalizationSummary::default();
     let mut claim_moved = Vec::new();
@@ -1255,15 +1271,7 @@ fn apply_normalized_to_genui_container(
     allow_options: bool,
 ) {
     strip_genui_container_evidence(container, allow_options, false);
-    let options_key = if !allow_options {
-        None
-    } else if container.get("options").is_some_and(Value::is_array) {
-        Some("options")
-    } else if container.get("items").is_some_and(Value::is_array) {
-        Some("items")
-    } else {
-        None
-    };
+    let options_key = resolve_genui_options_key(container, allow_options);
     if let Some(opt_key) = options_key
         && let Some(Value::Array(opts)) = container.get_mut(opt_key)
     {
@@ -2429,5 +2437,111 @@ mod tests {
         assert!(outer_smuggled.get("options").is_none());
         assert!(outer_smuggled["payload"].get("unverified").is_none());
         assert_eq!(outer_smuggled["payload"]["impact"][0]["text"], "실제 영향");
+    }
+
+    #[test]
+    fn optionless_form_kind_fallback_and_empty_options_items_parity() {
+        for mut case in [
+            json!({
+                "blockId": "blk-empty-kind-root",
+                "kind": "",
+                "componentType": "form",
+                "title": "빈 kind 폴백 폼",
+                "content": {
+                    "fields": [{ "id": "f1", "label": "항목" }],
+                    "options": [{ "id": "opt-1", "title": "밀수" }],
+                    "recommendation": {
+                        "optionId": "opt-1",
+                        "reason": "밀수 추천",
+                        "evidence": [{ "kind": "file_line", "path": "src/f.rs", "line": 5 }]
+                    }
+                }
+            }),
+            json!({
+                "blockId": "blk-null-kind-root",
+                "kind": Value::Null,
+                "componentType": "form",
+                "title": "null kind 폴백 폼",
+                "content": {
+                    "fields": [{ "id": "f1", "label": "항목" }],
+                    "options": [{ "id": "opt-1", "title": "밀수" }],
+                    "recommendation": {
+                        "optionId": "opt-1",
+                        "reason": "밀수 추천",
+                        "evidence": [{ "kind": "file_line", "path": "src/f.rs", "line": 5 }]
+                    }
+                }
+            }),
+            json!({
+                "blockId": "blk-empty-kind-content",
+                "kind": "",
+                "title": "content 폴백 폼",
+                "content": {
+                    "kind": "",
+                    "componentType": "form",
+                    "fields": [{ "id": "f1", "label": "항목" }],
+                    "options": [{ "id": "opt-1", "title": "밀수" }],
+                    "recommendation": {
+                        "optionId": "opt-1",
+                        "reason": "밀수 추천",
+                        "evidence": [{ "kind": "file_line", "path": "src/f.rs", "line": 5 }]
+                    }
+                }
+            }),
+            json!({
+                "blockId": "blk-null-kind-content",
+                "title": "content null kind 폴백 폼",
+                "content": {
+                    "kind": Value::Null,
+                    "componentType": "form",
+                    "fields": [{ "id": "f1", "label": "항목" }],
+                    "options": [{ "id": "opt-1", "title": "밀수" }],
+                    "recommendation": {
+                        "optionId": "opt-1",
+                        "reason": "밀수 추천",
+                        "evidence": [{ "kind": "file_line", "path": "src/f.rs", "line": 5 }]
+                    }
+                }
+            }),
+        ] {
+            normalize_genui_block_agent_input(&mut case, &redact_clean_text);
+            assert!(case["content"].get("options").is_none());
+            assert!(case["content"].get("recommendation").is_none());
+            assert_eq!(case["content"]["unverified"][0]["code"], "option_mismatch");
+        }
+
+        let mut empty_opts_items = json!({
+            "blockId": "blk-empty-options-items",
+            "kind": "choice_list",
+            "title": "빈 options 후 items 폴백",
+            "payload": {
+                "options": [],
+                "items": [{
+                    "id": "opt-a",
+                    "title": "항목 A",
+                    "pros": [{
+                        "text": "근거 있는 장점",
+                        "evidence": [{ "kind": "measured_value", "metric": "latency", "value": "10ms" }]
+                    }]
+                }],
+                "recommendation": {
+                    "optionId": "opt-a",
+                    "reason": "items 옵션 추천",
+                    "evidence": [{ "kind": "measured_value", "metric": "latency", "value": "10ms" }]
+                }
+            }
+        });
+        normalize_genui_block_agent_input(&mut empty_opts_items, &redact_clean_text);
+        assert_eq!(
+            empty_opts_items["payload"]["items"][0]["pros"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            empty_opts_items["payload"]["recommendation"]["optionId"],
+            "opt-a"
+        );
+        assert!(empty_opts_items["payload"].get("unverified").is_none());
     }
 }

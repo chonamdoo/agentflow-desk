@@ -1298,6 +1298,7 @@ impl GenUiBlock {
             let raw_opts = container
                 .get("options")
                 .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
                 .or_else(|| container.get("items").and_then(Value::as_array));
             raw_opts
                 .map(|items| {
@@ -2410,5 +2411,42 @@ mod tests {
             block.submitted_values,
             Some(serde_json::json!({ "rent": 42, "food": 18.5 }))
         );
+    }
+
+    #[test]
+    fn empty_options_falls_back_to_items_in_stored_decision_resolution() {
+        let block: GenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "gen_empty_opts_items",
+            "kind": "choice_list",
+            "title": "빈 options 폴백",
+            "payload": {
+                "options": [],
+                "items": [{
+                    "id": "opt-a",
+                    "title": "항목 A",
+                    "pros": [{
+                        "text": "근거 있는 장점",
+                        "evidence": [{ "kind": "measured_value", "metric": "latency", "value": "10ms" }]
+                    }]
+                }],
+                "recommendation": {
+                    "optionId": "opt-a",
+                    "reason": "items 옵션 추천",
+                    "evidence": [{ "kind": "measured_value", "metric": "latency", "value": "10ms" }]
+                }
+            }
+        }))
+        .expect("deserialize empty options with items fallback");
+
+        let opts = block.options();
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].id, "opt-a");
+        assert_eq!(opts[0].pros.len(), 1);
+        let ev = block.decision_evidence();
+        assert_eq!(
+            ev.recommendation.as_ref().map(|r| r.option_id.as_str()),
+            Some("opt-a")
+        );
+        assert!(ev.unverified.is_empty());
     }
 }

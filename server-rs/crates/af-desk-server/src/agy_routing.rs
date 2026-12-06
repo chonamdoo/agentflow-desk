@@ -1034,8 +1034,8 @@ pub(crate) fn validate_readonly_web_url(raw: &str) -> Result<Url, String> {
         return Err("Only http and https URLs are allowed".to_string());
     }
     let after_scheme = trimmed
-        .split_once("://")
-        .map(|(_, rest)| rest)
+        .split_once(':')
+        .map(|(_, rest)| rest.trim_start_matches(['/', '\\']))
         .unwrap_or("");
     let raw_authority = after_scheme
         .split(['/', '\\', '?', '#'])
@@ -2256,6 +2256,10 @@ mod tests {
             "https://user:pass@example.com/",
             "https://@example.com/secret",
             "https://:@example.com/secret",
+            "https:///@example.com/secret",
+            "https:/@example.com/secret",
+            "https:\\\\@example.com/secret",
+            "https:@example.com/secret",
         ] {
             assert!(
                 validate_readonly_web_url(forbidden).is_err(),
@@ -2264,6 +2268,7 @@ mod tests {
         }
         assert!(validate_readonly_web_url("https://example.com/docs").is_ok());
         assert!(validate_readonly_web_url("https://example.com/@handle").is_ok());
+        assert!(validate_readonly_web_url("https:example.com/path?next=foo://@bar").is_ok());
 
         for bad_gh in [
             json!({ "owner": "../etc", "repo": "demo" }),
