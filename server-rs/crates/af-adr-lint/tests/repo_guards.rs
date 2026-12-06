@@ -1355,8 +1355,93 @@ fn bot_walls_surface3_covers_web_manifests_lockfiles_imports_aliases_and_fingerp
             R::BotWallsWebStealthScript,
         ),
         (
+            "nav_bit_and_assign",
+            "navigator.webdriver &= 0;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_bit_or_assign",
+            "navigator.webdriver |= 0;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_bit_xor_assign",
+            "navigator.webdriver ^= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_add_assign",
+            "navigator.webdriver += 0;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_sub_assign",
+            "navigator.webdriver -= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_mul_assign",
+            "navigator.webdriver *= 0;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_div_assign",
+            "navigator.webdriver /= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_rem_assign",
+            "navigator.webdriver %= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_pow_assign",
+            "navigator.webdriver **= 0;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_shl_assign",
+            "navigator.webdriver <<= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_shr_assign",
+            "navigator.webdriver >>= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_ushr_assign",
+            "navigator.webdriver >>>= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
             "paren_lhs_assign",
             "(navigator.webdriver) = false;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "delete_direct",
+            "delete navigator.webdriver;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "delete_paren",
+            "delete (navigator.webdriver);\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "proxy_window_nav",
+            "new Proxy(window.navigator, {});\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "proxy_paren_window_nav",
+            "new Proxy((window.navigator), {});\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "alias_window_nav_assign",
+            "const n = window.navigator;\nn.webdriver = false;\n",
             R::BotWallsWebStealthScript,
         ),
         (
@@ -1597,5 +1682,112 @@ fn bot_walls_surface3_enforced_by_repo_guards_cli_and_rule_disabling() {
         staged_err.contains("bot-walls-web-stealth-script")
             && !staged_err.contains("bot-walls-web-deps"),
         "{staged_err}"
+    );
+}
+
+#[test]
+fn bot_walls_comparisons_and_opt_generic_calls_are_clean() {
+    let benign_cases = [
+        ("eq", "if (navigator.webdriver == false) {}\n"),
+        ("strict_eq", "if (navigator.webdriver === false) {}\n"),
+        ("neq", "if (navigator.webdriver != true) {}\n"),
+        ("strict_neq", "if (navigator.webdriver !== true) {}\n"),
+        ("lte", "if (navigator.webdriver <= 1) {}\n"),
+        ("gte", "if (navigator.webdriver >= 0) {}\n"),
+        (
+            "proxy_opt_chain_call",
+            "const p = new Proxy(serialize?.(window.navigator), {});\n",
+        ),
+        (
+            "proxy_generic_call",
+            "const p = new Proxy(wrap<Foo>(window.navigator), {});\n",
+        ),
+        (
+            "delete_opt_chain_call",
+            "delete fn?.(navigator.webdriver);\n",
+        ),
+        (
+            "delete_generic_call",
+            "delete fn<Foo>(navigator.webdriver);\n",
+        ),
+        ("delete_paren_call", "delete (fn)(navigator.webdriver);\n"),
+        (
+            "alias_opt_chain_call",
+            "const ua = readUserAgent?.(window.navigator);\nua.webdriver = false;\nnew Proxy(ua, {});\n",
+        ),
+        (
+            "alias_generic_call",
+            "const ua = readUserAgent<string>(window.navigator);\nua.webdriver = false;\nnew Proxy(ua, {});\n",
+        ),
+    ];
+    for (name, src) in benign_cases {
+        for ext in ["ts", "tsx", "js", "mjs", "cjs"] {
+            let path = format!("app/apps/web/src/{name}.{ext}");
+            let mut v = Vec::new();
+            scan_js_source_for_bot_walls(src, &path, &RepoGuardRules::all(), &mut v);
+            assert!(v.is_empty(), "{name} on {path} falsely flagged: {v:?}");
+        }
+    }
+}
+
+#[test]
+fn bot_walls_changed_mode_ignores_test_dir_web_manifests() {
+    let repo = TempRepo::new("bot-walls-test-manifests");
+    repo.git(&["init", "-b", "main"]);
+    repo.write("app/package.json", "{\"name\":\"web\"}\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+
+    repo.write(
+        "server-rs/crates/demo/tests/package.json",
+        "{\"dependencies\":{\"puppeteer-extra-plugin-stealth\":\"1.0.0\"}}\n",
+    );
+    repo.write(
+        "app/apps/web/e2e/package.json",
+        "{\"dependencies\":{\"puppeteer-extra-plugin-stealth\":\"1.0.0\"}}\n",
+    );
+    repo.write(
+        "app/apps/web/tests/pnpm-lock.yaml",
+        "packages:\n  puppeteer-extra-plugin-stealth@1.0.0:\n",
+    );
+    repo.write(
+        "app/apps/web/__tests__/package-lock.json",
+        "{\"packages\":{\"node_modules/puppeteer-extra-plugin-stealth\":{}}}\n",
+    );
+    repo.git(&["add", "."]);
+
+    let root = repo.path().to_str().expect("utf8");
+    for args in [
+        &["--repo-root", root, "--staged"][..],
+        &["--repo-root", root, "--base", "main"][..],
+        &[
+            "--repo-root",
+            root,
+            "--check-repo-guards",
+            "--repo-guards-base",
+            "main",
+        ][..],
+    ] {
+        let out = run_cli(args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    repo.write(
+        "app/package.json",
+        "{\"name\":\"web\",\"dependencies\":{\"puppeteer-extra-plugin-stealth\":\"1.0.0\"}}\n",
+    );
+    repo.git(&["add", "app/package.json"]);
+    let prod_out = run_cli(&["--repo-root", root, "--staged"]);
+    assert_eq!(prod_out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&prod_out.stderr);
+    assert!(err.contains("app/package.json"), "{err}");
+    assert!(
+        !err.contains("/tests/") && !err.contains("/e2e/") && !err.contains("/__tests__/"),
+        "{err}"
     );
 }
