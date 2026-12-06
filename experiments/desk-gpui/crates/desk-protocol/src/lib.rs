@@ -157,7 +157,9 @@ pub use decision_evidence::{
     MAX_EVIDENCE_URL_CHARS, MAX_EVIDENCE_VALUE_CHARS, MAX_OPTIONS_JSON_BYTES,
     MAX_RECOMMENDATION_EVIDENCE, MAX_RECOMMENDATION_REASON_CHARS, MAX_UNVERIFIED_ITEMS,
     NormalizedDecisionEvidence, OptionClaims, Recommendation, RecommendationOutcome,
-    TriangulationEvidenceCheck, TriangulationVote, UnverifiedItem, evidence_rejected_card,
+    TRIANGULATION_BUTTON_LABEL, TRIANGULATION_FORBIDDEN_WORDS, TriangulationEvidenceCheck,
+    TriangulationIndependence, TriangulationMode, TriangulationOutcome, TriangulationVote,
+    UnverifiedItem, contains_forbidden_triangulation_wording, evidence_rejected_card,
     is_valid_stored_evidence_item, normalize_genui_block_agent_input,
     normalize_genui_container_in_place, normalize_room_evidence_agent_input,
     normalize_stored_decision, parse_claims_lossy, validate_file_line_path,
@@ -173,14 +175,14 @@ pub use discovery::{
 };
 pub use error::DeskError;
 pub use genui::{
-    BotGenUiWsEvent, GENUI_ACTIVITY_TYPE, GENUI_ALLOWED_KINDS, GENUI_FORBIDDEN_KINDS,
-    GENUI_NOT_ASKED_MESSAGE, GENUI_NOT_DRAWN_MESSAGE, GenUiBlock, GenUiField, GenUiKind,
-    GenUiOption, GenUiPreview, GenUiProgressItem, GenUiStepCall, GenUiSubmitResponse, GenUiTable,
-    GenUiToggleItem, answered_too_early, drawn_too_early, drawn_too_early_answer,
-    is_block_left_out_of_transcript, is_decision_genui_tool, is_forbidden_genui_kind,
-    is_forbidden_submit_label, is_forbidden_title, is_genui_component_call, is_secret_field_hint,
-    is_settled_tool_result, is_unsettled_value, left_out_of_transcript, parse_bot_genui_ws_event,
-    safe_submit_label, settled_args,
+    BotGenUiTriangulateResult, BotGenUiWsEvent, GENUI_ACTIVITY_TYPE, GENUI_ALLOWED_KINDS,
+    GENUI_FORBIDDEN_KINDS, GENUI_NOT_ASKED_MESSAGE, GENUI_NOT_DRAWN_MESSAGE, GenUiBlock,
+    GenUiField, GenUiKind, GenUiOption, GenUiPreview, GenUiProgressItem, GenUiStepCall,
+    GenUiSubmitResponse, GenUiTable, GenUiToggleItem, answered_too_early, drawn_too_early,
+    drawn_too_early_answer, is_block_left_out_of_transcript, is_decision_genui_tool,
+    is_forbidden_genui_kind, is_forbidden_submit_label, is_forbidden_title,
+    is_genui_component_call, is_secret_field_hint, is_settled_tool_result, is_unsettled_value,
+    left_out_of_transcript, parse_bot_genui_ws_event, safe_submit_label, settled_args,
 };
 pub use health_studio::{
     BotHealthEntryDto, BotHealthStatusDto, BotSkillHealthSummaryDto, BotSkillHealthTotalsDto,
@@ -266,9 +268,9 @@ pub use resilience::{
 pub use rooms::{
     AdvanceRoomRequest, CommitRoomCardRequest, CreateRoomRequest, RoomActionKind,
     RoomActionProposalOption, RoomActionProposalOptionWithClaims, RoomCardCommitResult,
-    RoomCardEvidenceState, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage, RoomMode,
-    RoomOwnerCard, RoomOwnerCardStatus, RoomReplyTarget, RoomSendMode, RoomSummary,
-    SendRoomMessageRequest, UpdateRoomRequest, merge_room_messages_page,
+    RoomCardEvidenceState, RoomCardTriangulateResult, RoomDetail, RoomMemberRef, RoomMessage,
+    RoomMessagesPage, RoomMode, RoomOwnerCard, RoomOwnerCardStatus, RoomReplyTarget, RoomSendMode,
+    RoomSummary, SendRoomMessageRequest, UpdateRoomRequest, merge_room_messages_page,
 };
 pub use routine_framing::{
     ALLOWED_IMAGE_MIMES, FIRING_FRAME, MOST_PARTS, OpenPart, SanitizedAttachmentPart,

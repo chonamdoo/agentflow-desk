@@ -31,6 +31,9 @@ pub const EVIDENCE_OUTPUT_DISPLAY_LINES: usize = 6;
 
 pub const EVIDENCE_REJECTED_TEXT: &str = "제시된 근거의 구조가 규칙과 맞지 않아 제외했습니다";
 
+pub const TRIANGULATION_FORBIDDEN_WORDS: [&str; 2] = ["확신", "정답"];
+pub const TRIANGULATION_BUTTON_LABEL: &str = "교차 확인";
+
 const ALLOWED_CLAIM_KEYS: [&str; 2] = ["text", "evidence"];
 const ALLOWED_EVIDENCE_KEYS: [&str; 11] = [
     "kind", "path", "line", "lineEnd", "command", "output", "metric", "value", "url", "title",
@@ -138,6 +141,79 @@ pub struct TriangulationEvidenceCheck {
     pub failed: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriangulationMode {
+    Off,
+    Auto,
+    Manual,
+}
+
+impl TriangulationMode {
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "off" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
+            "manual" => Some(Self::Manual),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriangulationIndependence {
+    CrossProvider,
+    SameProvider,
+}
+
+impl TriangulationIndependence {
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "cross_provider" => Some(Self::CrossProvider),
+            "same_provider" => Some(Self::SameProvider),
+            _ => None,
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::CrossProvider => "다른 프로바이더 교차 확인",
+            Self::SameProvider => "같은 프로바이더 확인",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriangulationOutcome {
+    Agree,
+    Split,
+    Abstain,
+}
+
+impl TriangulationOutcome {
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "agree" => Some(Self::Agree),
+            "split" => Some(Self::Split),
+            "abstain" => Some(Self::Abstain),
+            _ => None,
+        }
+    }
+
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Agree => "합의",
+            Self::Split => "갈림",
+            Self::Abstain => "교차 확인 실패",
+        }
+    }
+}
+
+pub fn contains_forbidden_triangulation_wording(text: &str) -> bool {
+    TRIANGULATION_FORBIDDEN_WORDS
+        .iter()
+        .any(|w| text.contains(w))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CardTriangulation {
@@ -151,6 +227,63 @@ pub struct CardTriangulation {
     pub outcome: String,
     #[serde(default)]
     pub evidence_check: TriangulationEvidenceCheck,
+}
+
+impl CardTriangulation {
+    pub fn parsed_mode(&self) -> Option<TriangulationMode> {
+        TriangulationMode::from_wire(&self.mode)
+    }
+
+    pub fn parsed_independence(&self) -> Option<TriangulationIndependence> {
+        TriangulationIndependence::from_wire(&self.independence)
+    }
+
+    pub fn parsed_outcome(&self) -> Option<TriangulationOutcome> {
+        TriangulationOutcome::from_wire(&self.outcome)
+    }
+
+    pub fn is_agreement(&self) -> bool {
+        self.parsed_outcome() == Some(TriangulationOutcome::Agree)
+    }
+
+    pub fn outcome_label(&self) -> Option<&'static str> {
+        self.parsed_outcome()
+            .map(TriangulationOutcome::display_label)
+    }
+
+    pub fn independence_label(&self) -> Option<&'static str> {
+        self.parsed_independence()
+            .map(TriangulationIndependence::display_label)
+    }
+
+    pub fn split_option_ids(&self) -> Vec<&str> {
+        if self.parsed_outcome() != Some(TriangulationOutcome::Split) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for id in self.votes.iter().map(|v| v.option_id.trim()) {
+            if !id.is_empty() && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    pub fn split_diff_evidence_refs(&self) -> Vec<&str> {
+        if self.parsed_outcome() != Some(TriangulationOutcome::Split) || self.votes.len() < 2 {
+            return Vec::new();
+        }
+        let (a, b) = (&self.votes[0].evidence_refs, &self.votes[1].evidence_refs);
+        let la: HashSet<&str> = a.iter().map(String::as_str).collect();
+        let lb: HashSet<&str> = b.iter().map(String::as_str).collect();
+        let mut diff = Vec::new();
+        for k in a.iter().chain(b).map(String::as_str) {
+            if (la.contains(k) ^ lb.contains(k)) && !diff.contains(&k) {
+                diff.push(k);
+            }
+        }
+        diff
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2204,5 +2337,55 @@ mod tests {
         assert_eq!(ev.unverified.len(), 2);
         assert_eq!(ev.unverified[0].code.as_deref(), Some("invalid_evidence"));
         assert_eq!(ev.unverified[1].code.as_deref(), Some("invalid_evidence"));
+    }
+
+    #[test]
+    fn triangulation_wording_outcomes_and_split_diff_helpers() {
+        use TriangulationIndependence as I;
+        use TriangulationOutcome as O;
+        let labels = [
+            O::Agree.display_label(),
+            O::Split.display_label(),
+            O::Abstain.display_label(),
+            I::SameProvider.display_label(),
+            I::CrossProvider.display_label(),
+            TRIANGULATION_BUTTON_LABEL,
+        ];
+        assert!(
+            labels
+                .iter()
+                .all(|l| !contains_forbidden_triangulation_wording(l))
+        );
+        assert!(contains_forbidden_triangulation_wording("확신"));
+        assert!(contains_forbidden_triangulation_wording("정답"));
+        let ab = CardTriangulation {
+            mode: "auto".into(),
+            independence: "same_provider".into(),
+            outcome: "abstain".into(),
+            ..Default::default()
+        };
+        assert!(!ab.is_agreement() && ab.outcome_label() == Some("교차 확인 실패"));
+        assert_eq!(ab.independence_label(), Some("같은 프로바이더 확인"));
+        let sp: CardTriangulation = serde_json::from_value(json!({
+            "mode": "auto", "independence": "cross_provider", "outcome": "split", "future": 1,
+            "votes": [
+                { "source": "proposer", "optionId": "opt-1", "reason": "A", "evidenceRefs": ["file:a.rs:1", "file:b.rs:2"] },
+                { "source": "provider:codex", "optionId": "opt-2", "reason": "B", "evidenceRefs": ["file:a.rs:1", "file:c.rs:9"] }
+            ],
+            "evidenceCheck": { "verified": ["file:a.rs:1"], "failed": [] }
+        }))
+        .expect("split");
+        assert!(!sp.is_agreement() && sp.parsed_mode() == Some(TriangulationMode::Auto));
+        assert_eq!(sp.outcome_label(), Some("갈림"));
+        assert_eq!(sp.split_option_ids(), vec!["opt-1", "opt-2"]);
+        assert_eq!(
+            sp.split_diff_evidence_refs(),
+            vec!["file:b.rs:2", "file:c.rs:9"]
+        );
+        let ag = CardTriangulation {
+            outcome: "agree".into(),
+            ..Default::default()
+        };
+        assert!(ag.is_agreement() && ag.outcome_label() == Some("합의"));
     }
 }
