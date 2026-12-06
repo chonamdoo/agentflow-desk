@@ -10,6 +10,7 @@ use sha2::{Digest, Sha256};
 
 pub mod png;
 pub mod spans;
+pub mod unicode;
 
 pub use png::{
     INVALID_IMAGE_MARKER, MAX_PNG_BYTES, MAX_PNG_DIMENSION, PngImageBlock, PngRejection,
@@ -20,6 +21,7 @@ pub use spans::{
     MarkerStyle, SecretKind, SecretSpan, SpanScan, is_sensitive_key, is_sensitive_key_value,
     redact_spans, scan_secret_spans,
 };
+pub use unicode::{is_bidi_or_invisible_control, strip_untrusted_control_and_bidi_chars};
 
 pub(crate) const MAX_REDACT_DEPTH: usize = 8;
 const DEFAULT_PREVIEW_LIMIT: usize = 200;
