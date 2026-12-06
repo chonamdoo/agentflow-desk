@@ -23,7 +23,7 @@ use crate::features::qa::browser_panel::{BrowserRequestHandler, QaBrowserPanel};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
-    primary_action_style, radius, type_scale,
+    primary_action_style, radius, space, type_scale,
 };
 use crate::thread_pane::{MessageBlock, parse_message_blocks, render_inline_markdown};
 use crate::workbench_git_pane::{WorkbenchGitCallbacks, WorkbenchGitPane};
@@ -2127,7 +2127,7 @@ impl DiffPane {
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .px_1p5()
-                        .py(px(1.0))
+                        .py(px(space::legacy::PX1))
                         .rounded(px(radius::XS))
                         .bg(palette.tint_bg(tone))
                         .border_1()
@@ -2153,7 +2153,7 @@ impl DiffPane {
                         .child(
                             div()
                                 .px_1()
-                                .py(px(1.0))
+                                .py(px(space::legacy::PX1))
                                 .rounded(px(radius::XS))
                                 .bg(rgba(palette.diff_add_bg))
                                 .text_color(rgb(palette.diff_add))
@@ -2162,7 +2162,7 @@ impl DiffPane {
                         .child(
                             div()
                                 .px_1()
-                                .py(px(1.0))
+                                .py(px(space::legacy::PX1))
                                 .rounded(px(radius::XS))
                                 .bg(rgba(palette.diff_del_bg))
                                 .text_color(rgb(palette.diff_del))
@@ -2431,7 +2431,7 @@ impl DiffPane {
             .flex()
             .items_center()
             .gap_1()
-            .p(px(2.0))
+            .p(px(space::S0_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -2552,7 +2552,7 @@ impl DiffPane {
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .px_2()
-                    .py(px(3.0))
+                    .py(px(space::legacy::PX3))
                     .rounded(px(radius::PILL))
                     .cursor_pointer()
                     .text_size(px(type_scale::XS3))
@@ -2586,7 +2586,7 @@ impl DiffPane {
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .px_2()
-                    .py(px(3.0))
+                    .py(px(space::legacy::PX3))
                     .rounded(px(radius::PILL))
                     .cursor_pointer()
                     .text_size(px(type_scale::XS3))
@@ -2698,7 +2698,7 @@ impl DiffPane {
                     }),
                 )
                 .track_scroll(self.tree_scroll.clone())
-                .pb(px(24.0))
+                .pb(px(space::S6U))
                 .size_full(),
             ),
         )
@@ -2712,7 +2712,7 @@ impl DiffPane {
     ) -> gpui::Div {
         let total = changed_files.len();
         let extra = total.saturating_sub(4);
-        let mut list = div().flex().flex_col().gap(px(2.0));
+        let mut list = div().flex().flex_col().gap(px(space::S0_5U));
 
         for (ix, file) in changed_files.iter().take(4).enumerate() {
             let tone_hex = change_tone_hex(file.change, palette);
@@ -2826,7 +2826,7 @@ impl DiffPane {
                         div()
                             .flex_shrink_0()
                             .px_1p5()
-                            .py(px(1.0))
+                            .py(px(space::legacy::PX1))
                             .rounded_full()
                             .bg(palette.tint_bg(palette.needs))
                             .border_1()
@@ -2898,7 +2898,7 @@ impl DiffPane {
                             .id("file-viewer-back")
                             .flex_shrink_0()
                             .px_2()
-                            .py(px(3.0))
+                            .py(px(space::legacy::PX3))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
                             .border_1()
@@ -2931,8 +2931,8 @@ impl DiffPane {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(2.0))
-                    .p(px(2.0))
+                    .gap(px(space::S0_5U))
+                    .p(px(space::S0_5U))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.sunk))
                     .border_1()
@@ -2941,7 +2941,7 @@ impl DiffPane {
                         div()
                             .id("md-toggle-preview")
                             .px_2()
-                            .py(px(2.0))
+                            .py(px(space::S0_5U))
                             .rounded(px(radius::XS))
                             .cursor_pointer()
                             .text_size(px(type_scale::XS3))
@@ -2965,7 +2965,7 @@ impl DiffPane {
                         div()
                             .id("md-toggle-code")
                             .px_2()
-                            .py(px(2.0))
+                            .py(px(space::S0_5U))
                             .rounded(px(radius::XS))
                             .cursor_pointer()
                             .text_size(px(type_scale::XS3))
@@ -3293,8 +3293,8 @@ impl DiffPane {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(2.0))
-            .p(px(2.0))
+            .gap(px(space::S0_5U))
+            .p(px(space::S0_5U))
             .rounded(px(radius::SM))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -3324,8 +3324,8 @@ impl DiffPane {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(2.0))
-            .p(px(2.0))
+            .gap(px(space::S0_5U))
+            .p(px(space::S0_5U))
             .rounded(px(radius::SM))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -3401,7 +3401,7 @@ impl DiffPane {
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .px_1p5()
-                        .py(px(1.0))
+                        .py(px(space::legacy::PX1))
                         .rounded(px(radius::PILL))
                         .cursor_pointer()
                         .text_size(px(type_scale::XS3))
@@ -3815,7 +3815,7 @@ fn render_markdown_preview(
                         body = body.child(
                             div()
                                 .id(("md-h3", b_ix * 1000 + l_ix))
-                                .text_size(px(13.5))
+                                .text_size(px(type_scale::legacy::T13_5))
                                 .line_height(px(20.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
@@ -3867,7 +3867,7 @@ fn render_markdown_preview(
                                 .pl_2p5()
                                 .border_l_2()
                                 .border_color(rgba(palette.line2))
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::legacy::T13))
                                 .line_height(px(20.0))
                                 .text_color(rgb(palette.fg3))
                                 .child(render_inline_markdown(
@@ -3887,7 +3887,7 @@ fn render_markdown_preview(
                                 .items_start()
                                 .gap_1p5()
                                 .pl_1()
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::legacy::T13))
                                 .line_height(px(20.0))
                                 .text_color(rgb(palette.fg2))
                                 .child(div().text_color(rgb(palette.fg4)).child("•"))
@@ -3903,7 +3903,7 @@ fn render_markdown_preview(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::legacy::T13))
                                 .line_height(px(20.0))
                                 .text_color(rgb(palette.fg2))
                                 .child(render_inline_markdown(
@@ -3995,7 +3995,7 @@ fn render_markdown_preview(
                                 .p_2p5()
                                 .font_family(MONO_FONT_FAMILY)
                                 .text_xs()
-                                .line_height(px(18.0))
+                                .line_height(px(type_scale::LH_UI))
                                 .text_color(rgb(palette.fg2))
                                 .child(content),
                         ),
@@ -4113,8 +4113,8 @@ fn render_file_row(
     div()
         .h(px(26.0))
         .w_full()
-        .px(px(4.0))
-        .py(px(1.0))
+        .px(px(space::S1U))
+        .py(px(space::legacy::PX1))
         .border_b_1()
         .border_color(rgba(palette.line))
         .child(

@@ -14,7 +14,9 @@ use gpui::{
 use serde_json::Value;
 
 use crate::composer::{ComposerBuffer, CursorBlink};
-use crate::theme::{ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius};
+use crate::theme::{
+    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
+};
 
 actions!(desk_workflow_modal, [WorkflowModalPaste]);
 
@@ -1042,7 +1044,7 @@ impl Render for WorkflowModal {
                                                 .bg(palette.tint_bg(palette.needs))
                                                 .border_1()
                                                 .border_color(palette.tint_border(palette.needs))
-                                                .text_size(px(10.0))
+                                                .text_size(px(type_scale::XS3))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(palette.needs))
                                                 .whitespace_nowrap()
@@ -1144,7 +1146,7 @@ impl Render for WorkflowModal {
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(if kind.requires_approval() {
                         rgb(palette.needs)
                     } else {
@@ -1226,7 +1228,12 @@ impl Render for WorkflowModal {
                     ),
             );
 
-        let mut form_scroll = div().w_full().py(px(8.0)).flex().flex_col().gap_3();
+        let mut form_scroll = div()
+            .w_full()
+            .py(px(space::S2U))
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U));
 
         if self.state.host_mode != HostMode::Normal || self.state.estop_active {
             let reason = if self.state.estop_active {

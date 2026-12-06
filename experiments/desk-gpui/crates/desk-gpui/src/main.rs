@@ -184,8 +184,8 @@ use crate::task_pane::{
 };
 use crate::theme::{
     StatusTone, ThemeMode, ThemePalette, attach_blocked_tone, badge_for_card_state,
-    badge_for_session_status, danger_pill_colors, motion, primary_action_style, radius, space,
-    status_badge, status_pill, transparent, type_scale,
+    badge_for_session_status, border, danger_pill_colors, motion, primary_action_style, radius,
+    space, status_badge, status_pill, transparent, type_scale,
 };
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadCutSelection,
@@ -4326,7 +4326,7 @@ impl DeskApp {
                 .shadow(palette.lift_2())
                 .flex()
                 .flex_col()
-                .gap(px(14.0))
+                .gap(px(space::S3_5U))
                 .child(
                     div()
                         .text_size(px(16.0))
@@ -4336,7 +4336,7 @@ impl DeskApp {
                 )
                 .child(
                     div()
-                        .text_size(px(13.5))
+                        .text_size(px(type_scale::legacy::T13_5))
                         .line_height(px(21.0))
                         .text_color(rgb(palette.fg2))
                         .child(
@@ -4347,7 +4347,7 @@ impl DeskApp {
                 .when_some(copy.secondary_body, |d, extra| {
                     d.child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(type_scale::legacy::T13_5))
                             .line_height(px(20.0))
                             .text_color(rgb(palette.fg2))
                             .child(extra),
@@ -4355,21 +4355,21 @@ impl DeskApp {
                 })
                 .child(
                     div()
-                        .mt(px(6.0))
+                        .mt(px(space::S1_5U))
                         .flex()
                         .items_center()
                         .justify_end()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(
                             div()
                                 .id("delete-confirm-cancel")
-                                .px(px(16.0))
-                                .py(px(8.0))
-                                .rounded(px(9.0))
+                                .px(px(space::S4U))
+                                .py(px(space::S2U))
+                                .rounded(px(radius::MD))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line2))
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::legacy::T13))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.fg))
                                 .hover(|s| s.bg(rgb(palette.s3)))
@@ -4384,11 +4384,11 @@ impl DeskApp {
                         .child(
                             div()
                                 .id("delete-confirm-submit")
-                                .px(px(16.0))
-                                .py(px(8.0))
-                                .rounded(px(9.0))
+                                .px(px(space::S4U))
+                                .py(px(space::S2U))
+                                .rounded(px(radius::MD))
                                 .bg(danger_bg)
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::legacy::T13))
                                 .text_color(on_danger_fg)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .shadow(palette.lift_1())
@@ -11728,7 +11728,7 @@ impl DeskApp {
         let mut left = div()
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .min_w_0()
             .flex_1()
             .overflow_hidden()
@@ -11783,27 +11783,31 @@ impl DeskApp {
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_size(px(12.0))
+                    .text_size(px(type_scale::legacy::T12))
                     .text_color(rgb(palette.text_disabled))
                     .child("바로 말하기 · 필요한 프로젝트에 작업 맡기기"),
             );
         } else if in_project && let Some(branch) = project_branch {
             left = left.child(
                 div()
-                    .px(px(7.0))
-                    .py(px(2.0))
+                    .px(px(space::legacy::PX7))
+                    .py(px(space::S0_5U))
                     .rounded(px(radius::XS))
                     .bg(rgb(palette.surface_elevated))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.text_tertiary))
                     .child(branch),
             );
         }
 
-        let mut right = div().flex().items_center().gap(px(7.0)).flex_shrink_0();
+        let mut right = div()
+            .flex()
+            .items_center()
+            .gap(px(space::legacy::PX7))
+            .flex_shrink_0();
 
         if self.center_mode == CenterMode::Bots {
             let bots_qa_open = self.right_panel.diff_open
@@ -11815,15 +11819,15 @@ impl DeskApp {
                         .id("header-close-bots-browser-btn")
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .gap(px(space::legacy::PX5))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.surface_popover))
                         .hover(|s| s.bg(rgb(palette.s3)))
                         .border_1()
                         .border_color(palette.active_border())
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.text_primary))
                         .whitespace_nowrap()
@@ -11847,16 +11851,16 @@ impl DeskApp {
                         .id("header-open-bots-qa-btn")
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .gap(px(space::legacy::PX5))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.surface_elevated))
                         .hover(|s| s.bg(rgb(palette.surface_popover)))
                         .border_1()
                         .border_color(rgba(palette.border_strong))
                         .shadow(palette.lift_1())
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(qa_fg)
                         .whitespace_nowrap()
@@ -11889,9 +11893,9 @@ impl DeskApp {
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .px(px(10.0))
-                    .py(px(5.0))
+                    .gap(px(space::legacy::PX5))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::SM))
                     .bg(if diff_open {
                         rgb(palette.surface_popover)
@@ -11906,7 +11910,7 @@ impl DeskApp {
                         rgba(palette.border_strong)
                     })
                     .shadow(palette.lift_1())
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(if diff_open {
                         FontWeight::SEMIBOLD
                     } else {
@@ -11923,12 +11927,12 @@ impl DeskApp {
                     .when(diff_count > 0, |d| {
                         d.child(
                             div()
-                                .px(px(5.0))
+                                .px(px(space::legacy::PX5))
                                 .py(px(0.5))
                                 .rounded_full()
                                 .bg(palette.tint_bg(palette.running))
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                                .text_size(px(10.0))
+                                .text_size(px(type_scale::XS3))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.running))
                                 .child(format_badge_count(diff_count)),
@@ -11955,9 +11959,9 @@ impl DeskApp {
                             .id("home-open-studios-think-btn")
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .px(px(10.0))
-                            .py(px(5.0))
+                            .gap(px(space::legacy::PX5))
+                            .px(px(space::S2_5U))
+                            .py(px(space::legacy::PX5))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s1))
                             .hover(|s| s.bg(rgb(palette.s2)))
@@ -11965,7 +11969,7 @@ impl DeskApp {
                             .border_color(rgba(palette.line2))
                             .shadow(palette.lift_1())
                             .text_color(rgb(palette.fg))
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::MEDIUM)
                             .cursor_pointer()
                             .whitespace_nowrap()
@@ -11987,9 +11991,9 @@ impl DeskApp {
                             .id("home-start-fresh-btn")
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .px(px(10.0))
-                            .py(px(5.0))
+                            .gap(px(space::legacy::PX5))
+                            .px(px(space::S2_5U))
+                            .py(px(space::legacy::PX5))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s1))
                             .hover(|s| s.bg(rgb(palette.s2)))
@@ -11997,7 +12001,7 @@ impl DeskApp {
                             .border_color(rgba(palette.line2))
                             .shadow(palette.lift_1())
                             .text_color(fresh_fg)
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::MEDIUM)
                             .cursor_pointer()
                             .whitespace_nowrap()
@@ -12013,13 +12017,13 @@ impl DeskApp {
                             .id("home-new-task-btn")
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .px(px(10.0))
-                            .py(px(5.0))
+                            .gap(px(space::S1U))
+                            .px(px(space::S2_5U))
+                            .py(px(space::legacy::PX5))
                             .rounded(px(radius::SM))
                             .bg(action_bg)
                             .text_color(action_fg)
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .whitespace_nowrap()
@@ -12089,8 +12093,8 @@ impl DeskApp {
                             div()
                                 .id("header-confirm-bell-dot")
                                 .absolute()
-                                .top(px(5.0))
-                                .right(px(5.0))
+                                .top(px(space::legacy::PX5))
+                                .right(px(space::legacy::PX5))
                                 .size(px(6.5))
                                 .rounded_full()
                                 .bg(rgb(palette.needs)),
@@ -12103,9 +12107,9 @@ impl DeskApp {
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .px(px(9.0))
-                    .py(px(5.0))
+                    .gap(px(space::legacy::PX5))
+                    .px(px(space::legacy::PX9))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)).shadow(palette.lift_2()))
@@ -12132,7 +12136,7 @@ impl DeskApp {
                     .child(
                         div()
                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child(crate::theme::SHORTCUT_SEARCH_HINT),
@@ -12143,9 +12147,9 @@ impl DeskApp {
                     .id("header-global-stop-btn")
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .px(px(11.0))
-                    .py(px(5.0))
+                    .gap(px(space::S1_5U))
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::MD))
                     .bg(if estop_active {
                         rgb(palette.failed)
@@ -12161,7 +12165,7 @@ impl DeskApp {
                         danger_border
                     })
                     .shadow(palette.lift_1())
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(if estop_active {
                         rgb(palette.bg)
@@ -12194,9 +12198,9 @@ impl DeskApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .pl(px(header_pad_left))
-            .pr(px(16.0))
+            .pr(px(space::S4U))
             .bg(rgb(palette.surface_card))
             .border_b_1()
             .border_color(rgba(palette.border_subtle))
@@ -12219,9 +12223,9 @@ impl DeskApp {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
-            .px(px(14.0))
-            .py(px(7.0))
+            .gap(px(space::S2_5U))
+            .px(px(space::S3_5U))
+            .py(px(space::legacy::PX7))
             .bg(danger_bg)
             .border_b_1()
             .border_color(danger_border)
@@ -12230,7 +12234,7 @@ impl DeskApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(space::legacy::PX7))
                     .min_w_0()
                     .flex_1()
                     .overflow_hidden()
@@ -12248,8 +12252,8 @@ impl DeskApp {
             .child(
                 div()
                     .id("retry-server-btn")
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(action_bg)
                     .text_color(action_fg)
@@ -12299,7 +12303,7 @@ impl DeskApp {
                 .flex()
                 .items_center()
                 .flex_wrap()
-                .gap(px(8.0));
+                .gap(px(space::S2U));
 
             for (ix, project) in self.projects.iter().take(4).enumerate() {
                 let pid = project.id.clone();
@@ -12324,8 +12328,8 @@ impl DeskApp {
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .px(px(11.0))
+                    .gap(px(space::S2U))
+                    .px(px(space::legacy::PX11))
                     .py(px(6.5))
                     .rounded(px(11.0))
                     .bg(rgb(palette.s1))
@@ -12347,7 +12351,7 @@ impl DeskApp {
                     ))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg))
                             .whitespace_nowrap()
@@ -12364,7 +12368,7 @@ impl DeskApp {
                             .bg(bg)
                             .border_1()
                             .border_color(border)
-                            .text_size(px(10.0))
+                            .text_size(px(type_scale::XS3))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(fg)
                             .whitespace_nowrap()
@@ -12376,11 +12380,11 @@ impl DeskApp {
                             .flex()
                             .items_center()
                             .gap(px(4.5))
-                            .pl(px(2.0))
+                            .pl(px(space::S0_5U))
                             .child(div().size(px(5.5)).rounded_full().bg(dot_color))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg4))
                                     .whitespace_nowrap()
                                     .child(status_text),
@@ -12399,15 +12403,15 @@ impl DeskApp {
                         .relative()
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
-                        .px(px(11.0))
+                        .gap(px(space::legacy::PX5))
+                        .px(px(space::legacy::PX11))
                         .py(px(6.5))
                         .rounded(px(11.0))
                         .bg(bg)
                         .border_1()
                         .border_color(border)
                         .shadow(palette.lift_1())
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
                         .cursor_pointer()
@@ -12423,8 +12427,8 @@ impl DeskApp {
                     .w_full()
                     .flex_shrink_0()
                     .px_6()
-                    .pt(px(14.0))
-                    .pb(px(4.0))
+                    .pt(px(space::S3_5U))
+                    .pb(px(space::S1U))
                     .flex()
                     .justify_center()
                     .child(pills),
@@ -12449,26 +12453,26 @@ impl DeskApp {
         let subtitle = workspace_empty_subtitle(has_projects);
 
         let mut actions_row = div()
-            .mt(px(4.0))
+            .mt(px(space::S1U))
             .flex()
             .flex_wrap()
             .items_center()
             .justify_center()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .id("empty-workspace-add-project-btn")
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
-                    .px(px(14.0))
-                    .py(px(8.0))
+                    .gap(px(space::legacy::PX7))
+                    .px(px(space::S3_5U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s1))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .border_1()
                     .border_color(rgba(palette.line2))
-                    .text_size(px(12.5))
+                    .text_size(px(type_scale::UI))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
                     .whitespace_nowrap()
@@ -12490,15 +12494,15 @@ impl DeskApp {
                     .id("empty-workspace-new-task-btn")
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
-                    .px(px(14.0))
-                    .py(px(8.0))
+                    .gap(px(space::legacy::PX7))
+                    .px(px(space::S3_5U))
+                    .py(px(space::S2U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s1))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .border_1()
                     .border_color(rgba(palette.line2))
-                    .text_size(px(12.5))
+                    .text_size(px(type_scale::UI))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
                     .whitespace_nowrap()
@@ -12514,12 +12518,12 @@ impl DeskApp {
         let primary_mod = crate::theme::PRIMARY_MOD_GLYPH.trim_end_matches('+');
         let shift_mod = crate::theme::SHIFT_MOD_GLYPH.trim_end_matches('+');
         let shortcuts = div()
-            .mt(px(12.0))
+            .mt(px(space::S3U))
             .w_full()
             .max_w(px(270.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(render_shortcut_hint_row(
                 "새 작업 만들기",
                 &[primary_mod, "N"],
@@ -12544,7 +12548,7 @@ impl DeskApp {
             .flex()
             .items_center()
             .justify_center()
-            .px(px(24.0))
+            .px(px(space::S6U))
             .bg(rgb(palette.bg))
             .child(
                 div()
@@ -12553,7 +12557,7 @@ impl DeskApp {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(16.0))
+                    .gap(px(space::S4U))
                     .child(
                         div()
                             .size(px(56.0))
@@ -12576,7 +12580,7 @@ impl DeskApp {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .text_size(px(26.0))
@@ -12586,7 +12590,7 @@ impl DeskApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(type_scale::legacy::T13))
                                     .text_color(rgb(palette.fg3))
                                     .child(subtitle),
                             ),
@@ -12699,7 +12703,7 @@ impl DeskApp {
                     let mut strip = div()
                         .w_full()
                         .flex_shrink_0()
-                        .p(px(10.0))
+                        .p(px(space::S2_5U))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.s1))
                         .border_1()
@@ -12707,7 +12711,7 @@ impl DeskApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0));
+                        .gap(px(space::S2_5U));
 
                     let mut flow_list = div()
                         .flex_1()
@@ -12715,10 +12719,10 @@ impl DeskApp {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg2))
                                 .child("작업 흐름"),
@@ -12750,7 +12754,7 @@ impl DeskApp {
                         if list.customs.is_empty() {
                             flow_list = flow_list.child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg3))
                                     .child(format!(
                                         "내장 흐름 {}종 사용 가능",
@@ -12761,7 +12765,7 @@ impl DeskApp {
                     } else {
                         flow_list = flow_list.child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
                                 .child("기본 개발 흐름 외 저장소 흐름을 편집·실행할 수 있습니다."),
                         );
@@ -12774,18 +12778,18 @@ impl DeskApp {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .id("project-tasks-workflows-open")
-                                    .px(px(9.0))
+                                    .px(px(space::legacy::PX9))
                                     .py(px(4.5))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg))
                                     .cursor_pointer()
@@ -12805,13 +12809,13 @@ impl DeskApp {
                                     .id("project-tasks-start-run-btn")
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(10.0))
+                                    .gap(px(space::S1U))
+                                    .px(px(space::S2_5U))
                                     .py(px(4.5))
                                     .rounded(px(radius::SM))
                                     .bg(action_bg)
                                     .text_color(action_fg)
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -12841,18 +12845,18 @@ impl DeskApp {
                         .flex_col()
                         .items_center()
                         .justify_center()
-                        .gap(px(10.0))
-                        .p(px(24.0))
+                        .gap(px(space::S2_5U))
+                        .p(px(space::S6U))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::legacy::T13))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.text_primary))
                                 .child("진행 중인 작업이나 PR이 없습니다"),
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child(
                                     "작업 흐름을 선택해 새 작업을 시작하면 변경 사항과 검증 상태가 이곳에 표시됩니다.",
@@ -12860,22 +12864,22 @@ impl DeskApp {
                         )
                         .child(
                             div()
-                                .mt(px(4.0))
+                                .mt(px(space::S1U))
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
                                         .id("project-empty-new-task-btn")
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.0))
-                                        .px(px(14.0))
-                                        .py(px(7.0))
+                                        .gap(px(space::legacy::PX5))
+                                        .px(px(space::S3_5U))
+                                        .py(px(space::legacy::PX7))
                                         .rounded(px(radius::MD))
                                         .bg(action_bg)
                                         .text_color(action_fg)
-                                        .text_size(px(12.0))
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .shadow(palette.lift_1())
                                         .hover(|s| s.shadow(palette.lift_2()))
@@ -12901,15 +12905,15 @@ impl DeskApp {
                                     row.child(
                                         div()
                                             .id("project-empty-workflows-btn")
-                                            .px(px(12.0))
-                                            .py(px(7.0))
+                                            .px(px(space::S3U))
+                                            .py(px(space::legacy::PX7))
                                             .rounded(px(radius::MD))
                                             .bg(rgb(palette.s2))
                                             .hover(|s| s.bg(rgb(palette.s3)))
                                             .border_1()
                                             .border_color(rgba(palette.line2))
                                             .text_color(rgb(palette.fg))
-                                            .text_size(px(12.0))
+                                            .text_size(px(type_scale::legacy::T12))
                                             .font_weight(FontWeight::MEDIUM)
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -12931,7 +12935,7 @@ impl DeskApp {
                         .relative()
                         .w_full()
                         .flex_shrink_0()
-                        .p(px(5.0))
+                        .p(px(space::legacy::PX5))
                         .rounded(px(radius::XL))
                         .bg(rgb(palette.s1))
                         .border_1()
@@ -12939,7 +12943,7 @@ impl DeskApp {
                         .shadow(palette.lift_1())
                         .flex()
                         .flex_col()
-                        .gap(px(2.0));
+                        .gap(px(space::S0_5U));
 
                     for (ix, task) in tasks.into_iter().enumerate() {
                         let badge = if task.is_card_state {
@@ -12991,7 +12995,7 @@ impl DeskApp {
                         let mut trailing = div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .flex_shrink_0()
                             .child(status_badge(palette, badge));
 
@@ -12999,13 +13003,13 @@ impl DeskApp {
                             trailing = trailing.child(
                                 div()
                                     .id(("project-task-qa-btn", ix))
-                                    .px(px(8.0))
+                                    .px(px(space::S2U))
                                     .py(px(3.5))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s2))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
@@ -13024,13 +13028,13 @@ impl DeskApp {
                             trailing = trailing.child(
                                 div()
                                     .id(("project-task-abort-btn", ix))
-                                    .px(px(8.0))
+                                    .px(px(space::S2U))
                                     .py(px(3.5))
                                     .rounded(px(radius::SM))
                                     .bg(danger_bg)
                                     .border_1()
                                     .border_color(danger_border)
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(danger_fg)
                                     .cursor_pointer()
@@ -13053,7 +13057,7 @@ impl DeskApp {
 
                         trailing = trailing.child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child("Diff · PR →"),
                         );
@@ -13062,8 +13066,8 @@ impl DeskApp {
                             div()
                                 .id(("project-task-row", ix))
                                 .w_full()
-                                .px(px(12.0))
-                                .py(px(11.0))
+                                .px(px(space::S3U))
+                                .py(px(space::legacy::PX11))
                                 .rounded(px(radius::LG))
                                 .bg(if is_selected {
                                     rgb(palette.s2)
@@ -13076,7 +13080,7 @@ impl DeskApp {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(12.0))
+                                .gap(px(space::S3U))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_task_in_project_drawer(
                                         pid.clone(),
@@ -13091,10 +13095,10 @@ impl DeskApp {
                                         .flex_1()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(4.0))
+                                        .gap(px(space::S1U))
                                         .child(
                                             div()
-                                                .text_size(px(13.0))
+                                                .text_size(px(type_scale::legacy::T13))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(palette.text_primary))
                                                 .overflow_hidden()
@@ -13105,8 +13109,8 @@ impl DeskApp {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(6.0))
-                                                .text_size(px(11.0))
+                                                .gap(px(space::S1_5U))
+                                                .text_size(px(type_scale::XS2))
                                                 .text_color(rgb(palette.text_tertiary))
                                                 .child(task.origin)
                                                 .when_some(task.branch_or_worktree, |d, br| {
@@ -13148,10 +13152,12 @@ impl DeskApp {
                         );
                         if has_bottom_divider {
                             grouped = grouped.child(
-                                div()
-                                    .px(px(12.0))
-                                    .w_full()
-                                    .child(div().w_full().h(px(1.0)).bg(rgba(palette.line))),
+                                div().px(px(space::S3U)).w_full().child(
+                                    div()
+                                        .w_full()
+                                        .h(px(border::HAIRLINE))
+                                        .bg(rgba(palette.line)),
+                                ),
                             );
                         }
                     }
@@ -13162,7 +13168,7 @@ impl DeskApp {
                         .py(px(18.0))
                         .flex()
                         .flex_col()
-                        .gap(px(12.0))
+                        .gap(px(space::S3U))
                         .when_some(workflows_strip, |d, strip| d.child(strip))
                         .child(grouped);
 
@@ -13229,8 +13235,8 @@ impl DeskApp {
         let toggle_button = div()
             .id("settings-toggle-factory")
             .flex_shrink_0()
-            .px(px(12.0))
-            .py(px(6.0))
+            .px(px(space::S3U))
+            .py(px(space::S1_5U))
             .rounded(px(radius::MD))
             .bg(if enabled {
                 rgb(palette.surface_elevated)
@@ -13250,7 +13256,7 @@ impl DeskApp {
                 transparent()
             })
             .shadow(palette.lift_1())
-            .text_size(px(11.5))
+            .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if enabled {
                 rgb(palette.text_primary)
@@ -13278,7 +13284,7 @@ impl DeskApp {
             .w_full()
             .max_w(px(760.0))
             .flex_shrink_0()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.surface_card))
             .border_1()
@@ -13286,32 +13292,32 @@ impl DeskApp {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(px(space::S3U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(space::S1U))
                             .child(
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(space::S2U))
                                     .child(
                                         div()
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .text_size(px(13.0))
+                                            .text_size(px(type_scale::legacy::T13))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.text_primary))
                                             .child("다크 팩토리"),
@@ -13320,7 +13326,7 @@ impl DeskApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.text_tertiary))
                                     .child("프로젝트의 자율 작업(소프트웨어·다크 팩토리) 사용 여부를 설정합니다."),
                             ),
@@ -13332,13 +13338,13 @@ impl DeskApp {
             card = card.child(
                 div()
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(7.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX7))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(danger_fg)
                     .child(err.clone()),
             );
@@ -13542,7 +13548,7 @@ impl DeskApp {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(space::S1U))
                 .child(card)
                 .child(self.provider_account_search_input.clone())
         };
@@ -13556,7 +13562,7 @@ impl DeskApp {
                 .w_full()
                 .max_w(px(760.0))
                 .flex_shrink_0()
-                .p(px(16.0))
+                .p(px(space::S4U))
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.surface_card))
                 .border_1()
@@ -13564,25 +13570,25 @@ impl DeskApp {
                 .shadow(palette.lift_1())
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(12.0))
+                        .gap(px(space::S3U))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(3.0))
+                                .gap(px(space::legacy::PX3))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(7.0))
+                                        .gap(px(space::legacy::PX7))
                                         .child(icon_svg(
                                             IconName::Link,
                                             14.0,
@@ -13590,7 +13596,7 @@ impl DeskApp {
                                         ))
                                         .child(
                                             div()
-                                                .text_size(px(13.0))
+                                                .text_size(px(type_scale::legacy::T13))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(palette.text_primary))
                                                 .child("외부 채널 · 소셜 연결"),
@@ -13598,7 +13604,7 @@ impl DeskApp {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .text_color(rgb(palette.text_tertiary))
                                         .child("Slack · Discord · Telegram · Gmail · X · Threads · LinkedIn 연동 및 연결 상태 관리"),
                                 ),
@@ -13607,14 +13613,14 @@ impl DeskApp {
                             div()
                                 .id("settings-open-connections")
                                 .flex_shrink_0()
-                                .px(px(12.0))
+                                .px(px(space::S3U))
                                 .py(px(6.5))
                                 .rounded(px(radius::MD))
                                 .bg(conn_bg)
                                 .hover(|s| s.shadow(palette.lift_2()))
                                 .active(|s| s.shadow(palette.lift_1()))
                                 .shadow(palette.lift_1())
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(conn_fg)
                                 .cursor_pointer()
@@ -13658,13 +13664,13 @@ impl DeskApp {
                 ),
                 ("앱 종료", crate::theme::SHORTCUT_QUIT_HINT.to_string()),
             ];
-            let mut rows_col = div().w_full().flex().flex_col().gap(px(4.0));
+            let mut rows_col = div().w_full().flex().flex_col().gap(px(space::S1U));
             for (label, hint) in shortcut_rows {
                 rows_col = rows_col.child(
                     div()
                         .w_full()
-                        .px(px(8.0))
-                        .py(px(5.0))
+                        .px(px(space::S2U))
+                        .py(px(space::legacy::PX5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.surface_sunk))
                         .border_1()
@@ -13672,10 +13678,10 @@ impl DeskApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(12.0))
+                        .gap(px(space::S3U))
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.text_secondary))
                                 .child(label),
                         )
@@ -13687,7 +13693,7 @@ impl DeskApp {
                 .w_full()
                 .max_w(px(760.0))
                 .flex_shrink_0()
-                .p(px(16.0))
+                .p(px(space::S4U))
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.surface_card))
                 .border_1()
@@ -13695,28 +13701,28 @@ impl DeskApp {
                 .shadow(palette.lift_1())
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(12.0))
+                        .gap(px(space::S3U))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(3.0))
+                                .gap(px(space::legacy::PX3))
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(space::S2U))
                                         .child(
                                             div()
-                                                .text_size(px(13.0))
+                                                .text_size(px(type_scale::legacy::T13))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(rgb(palette.text_primary))
                                                 .child("키보드 단축키"),
@@ -13728,7 +13734,7 @@ impl DeskApp {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(type_scale::legacy::T11_5))
                                         .text_color(rgb(palette.text_tertiary))
                                         .child(format!(
                                             "현재 운영체제({}) 기준으로 자동 적용됩니다.",
@@ -13740,7 +13746,7 @@ impl DeskApp {
                             div()
                                 .id("settings-open-web-shortcuts")
                                 .flex_shrink_0()
-                                .px(px(10.0))
+                                .px(px(space::S2_5U))
                                 .py(px(5.5))
                                 .rounded(px(radius::MD))
                                 .bg(rgb(palette.surface_elevated))
@@ -13752,7 +13758,7 @@ impl DeskApp {
                                 })
                                 .border_1()
                                 .border_color(rgba(palette.border_strong))
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.text_primary))
                                 .cursor_pointer()
@@ -13787,7 +13793,7 @@ impl DeskApp {
                 .w_full()
                 .max_w(px(760.0))
                 .flex_shrink_0()
-                .p(px(16.0))
+                .p(px(space::S4U))
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.surface_card))
                 .border_1()
@@ -13796,24 +13802,24 @@ impl DeskApp {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(12.0))
+                .gap(px(space::S3U))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(space::legacy::PX3))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::legacy::T13))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.text_primary))
                                 .child("코딩 작업 흐름"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child(subtitle),
                         ),
@@ -13822,8 +13828,8 @@ impl DeskApp {
                     div()
                         .id("settings-open-af-workflow")
                         .flex_shrink_0()
-                        .px(px(12.0))
-                        .py(px(6.0))
+                        .px(px(space::S3U))
+                        .py(px(space::S1_5U))
                         .rounded(px(radius::MD))
                         .bg(if can_open {
                             rgb(palette.surface_elevated)
@@ -13836,7 +13842,7 @@ impl DeskApp {
                         } else {
                             rgba(palette.border_subtle)
                         })
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if can_open {
                             rgb(palette.text_primary)
@@ -13888,7 +13894,7 @@ impl DeskApp {
                 .w_full()
                 .max_w(px(760.0))
                 .flex_shrink_0()
-                .p(px(16.0))
+                .p(px(space::S4U))
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.surface_card))
                 .border_1()
@@ -13898,23 +13904,23 @@ impl DeskApp {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(12.0))
+                .gap(px(space::S3U))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(220.0))
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(space::legacy::PX3))
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(px(type_scale::legacy::T13))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.text_primary))
                                         .child("모바일 기기 연결"),
@@ -13923,7 +13929,7 @@ impl DeskApp {
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child("QR 코드 스캔, Tailscale HTTPS 원격 접속, 페어링된 모바일 기기 관리를 엽니다."),
                         ),
@@ -13932,14 +13938,14 @@ impl DeskApp {
                     div()
                         .id("settings-open-mobile-pairing")
                         .flex_shrink_0()
-                        .px(px(12.0))
+                        .px(px(space::S3U))
                         .py(px(6.5))
                         .rounded(px(radius::MD))
                         .bg(pair_bg)
                         .hover(|s| s.shadow(palette.lift_2()))
                         .active(|s| s.shadow(palette.lift_1()))
                         .shadow(palette.lift_1())
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pair_fg)
                         .whitespace_nowrap()
@@ -13958,7 +13964,7 @@ impl DeskApp {
                 .w_full()
                 .max_w(px(760.0))
                 .flex_shrink_0()
-                .p(px(16.0))
+                .p(px(space::S4U))
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.surface_card))
                 .border_1()
@@ -13968,24 +13974,24 @@ impl DeskApp {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(12.0))
+                .gap(px(space::S3U))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(space::legacy::PX3))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::legacy::T13))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.text_primary))
                                 .child("사용량 · 리포트"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child("기간별 토큰·비용 추이, 한도 창, 예산 알림 및 CSV 내보내기"),
                         ),
@@ -13994,14 +14000,14 @@ impl DeskApp {
                     div()
                         .id("settings-open-reports")
                         .flex_shrink_0()
-                        .px(px(12.0))
+                        .px(px(space::S3U))
                         .py(px(6.5))
                         .rounded(px(radius::MD))
                         .bg(rep_bg)
                         .hover(|s| s.shadow(palette.lift_2()))
                         .active(|s| s.shadow(palette.lift_1()))
                         .shadow(palette.lift_1())
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rep_fg)
                         .whitespace_nowrap()
@@ -14020,7 +14026,7 @@ impl DeskApp {
                 .w_full()
                 .max_w(px(760.0))
                 .flex_shrink_0()
-                .p(px(16.0))
+                .p(px(space::S4U))
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.surface_card))
                 .border_1()
@@ -14029,24 +14035,24 @@ impl DeskApp {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(12.0))
+                .gap(px(space::S3U))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(space::legacy::PX3))
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .text_size(px(type_scale::legacy::T13))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.text_primary))
                                 .child("에이전트 구성"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child("CLAUDE.md · AGENTS.md · MCP 서버 · 적용된 설정 · 훅 · 스킬 편집"),
                         ),
@@ -14055,12 +14061,12 @@ impl DeskApp {
                     div()
                         .id("settings-open-agent-config")
                         .flex_shrink_0()
-                        .px(px(12.0))
+                        .px(px(space::S3U))
                         .py(px(6.5))
                         .rounded(px(radius::MD))
                         .bg(btn_bg)
                         .shadow(palette.lift_1())
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(btn_fg)
                         .whitespace_nowrap()
@@ -14078,7 +14084,7 @@ impl DeskApp {
             .max_w(px(760.0))
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(space::S3_5U))
             .child(coding_workflow_card)
             .child(reports_card)
             .child(agent_config_card)
@@ -14092,7 +14098,7 @@ impl DeskApp {
                     .w_full()
                     .max_w(px(760.0))
                     .flex_shrink_0()
-                    .p(px(16.0))
+                    .p(px(space::S4U))
                     .rounded(px(radius::XL))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -14101,24 +14107,24 @@ impl DeskApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(px(space::S3U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(space::legacy::PX3))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(type_scale::legacy::T13))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.text_primary))
                                     .child("화면 테마"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.text_tertiary))
                                     .child(format!("현재 적용: {theme_label}")),
                             ),
@@ -14127,8 +14133,8 @@ impl DeskApp {
                         div()
                             .id("settings-toggle-theme")
                             .relative()
-                            .px(px(12.0))
-                            .py(px(6.0))
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.surface_elevated))
                             .hover(|s| s.bg(rgb(palette.surface_popover)).shadow(palette.lift_2()))
@@ -14138,7 +14144,7 @@ impl DeskApp {
                             .border_1()
                             .border_color(rgba(palette.border_strong))
                             .shadow(palette.lift_1())
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.text_primary))
                             .cursor_pointer()
@@ -14154,7 +14160,7 @@ impl DeskApp {
                     .w_full()
                     .max_w(px(760.0))
                     .flex_shrink_0()
-                    .p(px(16.0))
+                    .p(px(space::S4U))
                     .rounded(px(radius::XL))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -14163,22 +14169,22 @@ impl DeskApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(12.0))
+                    .gap(px(space::S3U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(space::S1U))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(space::S2U))
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
+                                            .text_size(px(type_scale::legacy::T13))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(palette.text_primary))
                                             .child("전체 정지"),
@@ -14187,7 +14193,7 @@ impl DeskApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(rgb(palette.text_tertiary))
                                     .child("모든 봇의 자동 실행을 즉시 멈추거나 다시 허용합니다."),
                             ),
@@ -14195,8 +14201,8 @@ impl DeskApp {
                     .child(
                         div()
                             .id("settings-toggle-estop")
-                            .px(px(12.0))
-                            .py(px(6.0))
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(if estop_active {
                                 rgb(palette.surface_elevated)
@@ -14212,7 +14218,7 @@ impl DeskApp {
                                 danger_border
                             })
                             .shadow(palette.lift_1())
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if estop_active {
                                 rgb(palette.text_primary)
@@ -14238,8 +14244,8 @@ impl DeskApp {
 
         let body_col = div()
             .w_full()
-            .px(px(24.0))
-            .py(px(24.0))
+            .px(px(space::S6U))
+            .py(px(space::S6U))
             .flex()
             .justify_center()
             .child(settings_column);
@@ -14694,7 +14700,7 @@ fn build_status_bar_element(
             meters_strip = meters_strip.child(
                 div()
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.text_disabled))
                     .flex_shrink_0()
                     .child("|"),
@@ -14706,10 +14712,10 @@ fn build_status_bar_element(
             .id(("status-quota-meter", idx))
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(space::legacy::PX5))
             .flex_shrink_0()
             .font_family(crate::theme::MONO_FONT_FAMILY)
-            .text_size(px(10.0))
+            .text_size(px(type_scale::XS3))
             .text_color(rgb(palette.text_secondary))
             .child(div().whitespace_nowrap().child(meter.label.clone()));
 
@@ -14765,8 +14771,8 @@ fn build_status_bar_element(
             if meter.is_warning {
                 item = item.child(
                     div()
-                        .px(px(5.0))
-                        .py(px(1.0))
+                        .px(px(space::legacy::PX5))
+                        .py(px(space::legacy::PX1))
                         .rounded(px(radius::SM))
                         .bg(palette.tint_bg(pct_color))
                         .border_1()
@@ -14817,8 +14823,8 @@ fn build_status_bar_element(
     };
     let active_usage_btn = div()
         .id("status-open-reports-btn")
-        .px(px(7.0))
-        .py(px(2.0))
+        .px(px(space::legacy::PX7))
+        .py(px(space::S0_5U))
         .rounded(px(radius::SM))
         .bg(rgb(palette.s2))
         .hover(|s| s.bg(rgb(palette.s3)))
@@ -14826,9 +14832,9 @@ fn build_status_bar_element(
         .border_color(rgba(palette.line))
         .flex()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(space::legacy::PX5))
         .font_family(crate::theme::MONO_FONT_FAMILY)
-        .text_size(px(10.0))
+        .text_size(px(type_scale::XS3))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(usage_pill_fg))
         .whitespace_nowrap()
@@ -14850,20 +14856,20 @@ fn build_status_bar_element(
         .h(px(STATUS_BAR_HEIGHT_PX))
         .w_full()
         .flex_shrink_0()
-        .px(px(14.0))
+        .px(px(space::S3_5U))
         .bg(rgb(palette.surface_card))
         .border_t_1()
         .border_color(rgba(palette.border_subtle))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
+        .gap(px(space::S2_5U))
         .overflow_hidden()
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .min_w_0()
                 .flex_1()
                 .overflow_hidden()
@@ -14871,12 +14877,12 @@ fn build_status_bar_element(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(px(space::legacy::PX7))
                         .flex_shrink_0()
                         .child(div().size(px(6.5)).rounded_full().bg(dot_color))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(palette.text_secondary))
                                 .whitespace_nowrap()
@@ -14891,20 +14897,20 @@ fn build_status_bar_element(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .flex_shrink_0()
                 .child(
                     div()
                         .id("status-confirm-indicator")
-                        .px(px(5.0))
-                        .py(px(2.0))
+                        .px(px(space::legacy::PX5))
+                        .py(px(space::S0_5U))
                         .rounded(px(radius::SM))
                         .hover(|s| s.bg(rgb(palette.s2)))
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(space::legacy::PX5))
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .font_weight(if has_unread_dot {
                             FontWeight::SEMIBOLD
                         } else {
@@ -14927,7 +14933,7 @@ fn build_status_bar_element(
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(rgb(palette.text_disabled))
                         .child("·"),
                 )
@@ -14935,9 +14941,9 @@ fn build_status_bar_element(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(space::legacy::PX5))
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if working_count > 0 {
                             rgb(palette.running)
@@ -15211,13 +15217,13 @@ fn render_shortcut_hint_row(
     keys: &[&'static str],
     palette: &'static ThemePalette,
 ) -> gpui::Div {
-    let mut caps = div().flex().items_center().gap(px(4.0));
+    let mut caps = div().flex().items_center().gap(px(space::S1U));
     for &key in keys {
         caps = caps.child(
             div()
                 .min_w(px(22.0))
                 .h(px(22.0))
-                .px(px(6.0))
+                .px(px(space::S1_5U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s1))
                 .border_1()
@@ -15226,7 +15232,7 @@ fn render_shortcut_hint_row(
                 .items_center()
                 .justify_center()
                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .text_color(rgb(palette.fg2))
                 .child(key),
         );
@@ -15237,10 +15243,10 @@ fn render_shortcut_hint_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(px(space::S3U))
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(type_scale::legacy::T12))
                 .text_color(rgb(palette.fg3))
                 .child(label),
         )
@@ -15442,20 +15448,20 @@ impl Render for DeskApp {
                     .id("action-notice-banner")
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(14.0))
-                    .py(px(7.0))
+                    .px(px(space::S3_5U))
+                    .py(px(space::legacy::PX7))
                     .bg(bg)
                     .border_b_1()
                     .border_color(border)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
+                            .gap(px(space::legacy::PX7))
                             .min_w_0()
                             .flex_1()
                             .child(icon_svg(IconName::Alert, 13.5, fg))
@@ -15463,7 +15469,7 @@ impl Render for DeskApp {
                                 div()
                                     .min_w_0()
                                     .flex_1()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .text_color(fg)
                                     .child(notice_text),
                             ),
@@ -15471,11 +15477,11 @@ impl Render for DeskApp {
                     .child(
                         div()
                             .id("action-notice-dismiss")
-                            .px(px(6.0))
-                            .py(px(2.0))
+                            .px(px(space::S1_5U))
+                            .py(px(space::S0_5U))
                             .rounded(px(4.0))
                             .hover(|s| s.bg(rgb(palette.s2)))
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(fg)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -15498,14 +15504,14 @@ impl Render for DeskApp {
             let mut strip = div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(14.0))
-                .py(px(8.0))
+                .px(px(space::S3_5U))
+                .py(px(space::S2U))
                 .bg(rgb(palette.sunk))
                 .border_b_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .flex_col()
-                .gap(px(6.0));
+                .gap(px(space::S1_5U));
             for entry in active_abort_banners {
                 let ui_tx = self.backend.ui_tx.clone();
                 if let Some(b) = render_abort_request_banner(
@@ -15527,8 +15533,8 @@ impl Render for DeskApp {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(14.0))
-                    .py(px(7.0))
+                    .px(px(space::S3_5U))
+                    .py(px(space::legacy::PX7))
                     .bg(rgb(palette.s2))
                     .border_b_1()
                     .border_color(rgba(palette.line))
@@ -15537,7 +15543,7 @@ impl Render for DeskApp {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
                             .child("네이티브 폴더 선택 · 로컬 키체인 · Mac 로컬 브라우저 연동이 비활성화되어 있습니다."),
                     )
@@ -15783,7 +15789,7 @@ impl Render for DeskApp {
                 div()
                     .absolute()
                     .bottom(px(STATUS_BAR_HEIGHT_PX + 12.0))
-                    .right(px(16.0))
+                    .right(px(space::S4U))
                     .child(render_failover_toast(
                         toast,
                         palette,
