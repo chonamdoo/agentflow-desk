@@ -278,6 +278,60 @@ screens! {
         frame: Modal,
         required: [Typical, Empty, Dense, Blocked, LongText],
     },
+    ComposerAttachments => {
+        key: "component.composer",
+        entries: fixtures::composer::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    DiffInspector => {
+        key: "inspector.diff",
+        entries: fixtures::diff_pane::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    StudiosThink => {
+        key: "studios.think",
+        entries: fixtures::studios_think_pane::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText],
+    },
+    SidebarTasks => {
+        key: "sidebar.tasks",
+        entries: fixtures::task_pane::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    WorkbenchGit => {
+        key: "workbench.git",
+        entries: fixtures::workbench_git_pane::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    QaBrowserField => {
+        key: "qa.browser-field",
+        entries: fixtures::qa_browser_field::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, LongText],
+    },
+    QaBrowserFrame => {
+        key: "qa.browser-frame",
+        entries: fixtures::qa_browser_frame::ENTRIES,
+        frame: Center,
+        required: [Typical, Dense, LongText],
+    },
+    QaBrowserPanel => {
+        key: "qa.browser-panel",
+        entries: fixtures::qa_browser_panel::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
+    QaPane => {
+        key: "qa.pane",
+        entries: fixtures::qa_pane::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, Dense, Blocked, LongText],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,7 +513,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
     Reports => [],
     Automations => [],
     FactoryIncidents => [FactoryAutonomy],
-    StudiosThink => [],
+    StudiosThink => [StudiosThink],
     Settings => [SettingsGeneral],
     AgentConfig => [AgentConfig],
 });
@@ -467,7 +521,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
 navigation_table!(ProjectTab, PROJECT_TABS, project_tab_screens, {
     Chat => [ThreadComposer, ThreadWorkingCard],
     TasksPr => [],
-    Qa => [],
+    Qa => [QaPane, QaBrowserPanel],
 });
 
 navigation_table!(SettingsTab, SETTINGS_TABS, settings_tab_screens, {

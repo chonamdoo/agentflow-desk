@@ -9,9 +9,11 @@ pub mod bot_avatars;
 pub mod bot_import_views;
 pub mod bots_chat;
 pub mod channels_ops;
+pub mod composer;
 pub mod connect_wizard_modal;
 pub mod connections_overview;
 pub mod decision_cards;
+pub mod diff_pane;
 pub mod factory_autonomy;
 pub mod factory_stop;
 pub mod failover_toast;
@@ -25,14 +27,21 @@ pub mod model_picker;
 pub mod new_session_modal;
 pub mod project_header;
 pub mod provider_accounts_view;
+pub mod qa_browser_field;
+pub mod qa_browser_frame;
+pub mod qa_browser_panel;
+pub mod qa_pane;
 pub mod routine_modal;
 pub mod selectable_text;
 pub mod self_improvement;
 pub mod settings_general;
 pub mod setup_view;
+pub mod studios_think_pane;
+pub mod task_pane;
 pub mod thread_composer;
 pub mod thread_working_card;
 pub mod turn_diff;
+pub mod workbench_git_pane;
 pub mod workflow_modal;
 pub mod workflow_progress;
 
@@ -46,6 +55,14 @@ use crate::ui_components::render_centered_block_scroll_viewport;
 
 pub(super) fn sv(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub(super) fn rt() -> std::sync::Arc<tokio::runtime::Runtime> {
+    std::sync::Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap(),
+    )
 }
 
 pub(super) fn card_panel(palette: &'static ThemePalette, title: &'static str) -> Div {

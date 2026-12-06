@@ -40,9 +40,15 @@ fn build_view(
             focus.clone(),
             theme,
         );
-        let chips = div().flex().items_center().gap(px(space::S2U)).children(
-            (0..6usize).map(|i| render_copy_chip(("copy-chip", i), i % 2 == 1, palette, |_, _| {})),
-        );
+        let chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(space::S2U))
+            .children(
+                (0..6usize)
+                    .map(|i| render_copy_chip(("copy-chip", i), i % 2 == 1, palette, |_, _| {})),
+            );
         let cards_col = div()
             .flex_1()
             .min_w_0()
