@@ -1881,4 +1881,185 @@ mod tests {
         assert!(msg.contains("/tmp/wt-99"));
         assert!(msg.contains("abcdef123456"));
     }
+
+    struct TempDelegationDb {
+        root: PathBuf,
+        db: Arc<DeskDb>,
+    }
+
+    impl Drop for TempDelegationDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl TempDelegationDb {
+        fn open(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("af-delegation-{label}-{}", new_uuid()));
+            std::fs::create_dir_all(&root).expect("create temp delegation db dir");
+            let db = Arc::new(
+                DeskDb::open(
+                    &root.join("agentflow.db"),
+                    Some(&af_desk_db::test_support::migrations_dir()),
+                )
+                .expect("open delegation test db"),
+            );
+            Self { root, db }
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_delegation_autonomy_preset_room_card_none_picks_member_and_guards_boundaries()
+    {
+        let fx = TempDelegationDb::open("room-card-none");
+        for (bot_id, slug, level) in [
+            ("bot-low", "room-low", 1),
+            ("bot-high", "room-high", 3),
+            ("bot-archived", "room-archived", 3),
+            ("bot-outsider", "room-outsider", 3),
+        ] {
+            fx.db
+                .create_bot(&json!({
+                    "botId": bot_id,
+                    "slug": slug,
+                    "displayName": slug,
+                    "role": "coding",
+                    "autonomyLevel": level
+                }))
+                .expect("create bot");
+        }
+        fx.db
+            .create_or_upsert_p4_room(&json!({
+                "roomId": "room-multi",
+                "name": "Multi Autonomy Room",
+                "mode": "coordinator",
+                "coordinatorBotId": "bot-low",
+                "members": ["bot-low", "bot-high", "bot-archived"],
+                "autoRun": false
+            }))
+            .expect("create room");
+        fx.db.archive_bot("bot-archived").expect("archive bot");
+
+        let card_low = fx
+            .db
+            .create_p4_room_action_proposal_card(
+                "room-multi",
+                None,
+                Some("bot-low"),
+                &af_desk_db::rooms::RoomActionProposalInsert {
+                    reason: "Low-autonomy proposal".to_string(),
+                    prompt: Some("Implement fix".to_string()),
+                    options_json: "[]".to_string(),
+                    expires_at: None,
+                },
+            )
+            .expect("create card_low");
+        let card_low_id = card_low["cardId"]
+            .as_str()
+            .expect("card_low id")
+            .to_string();
+
+        let card_no_author = fx
+            .db
+            .create_p4_room_action_proposal_card(
+                "room-multi",
+                None,
+                None,
+                &af_desk_db::rooms::RoomActionProposalInsert {
+                    reason: "Coordinator fallback proposal".to_string(),
+                    prompt: Some("Implement fix".to_string()),
+                    options_json: "[]".to_string(),
+                    expires_at: None,
+                },
+            )
+            .expect("create card_no_author");
+        let card_no_author_id = card_no_author["cardId"]
+            .as_str()
+            .expect("card_no_author id")
+            .to_string();
+
+        let low_member = resolve_delegation_autonomy_preset(
+            &fx.db,
+            &DelegationOrigin::Room {
+                room_id: "room-multi".to_string(),
+                card_id: None,
+                bot_id: "bot-low".to_string(),
+            },
+            false,
+        )
+        .await;
+        assert_eq!(low_member, WorkerAutonomyPreset::Interactive);
+
+        let high_member = resolve_delegation_autonomy_preset(
+            &fx.db,
+            &DelegationOrigin::Room {
+                room_id: "room-multi".to_string(),
+                card_id: None,
+                bot_id: "bot-high".to_string(),
+            },
+            false,
+        )
+        .await;
+        assert_eq!(high_member, WorkerAutonomyPreset::WorkspaceAuto);
+
+        let outsider = resolve_delegation_autonomy_preset(
+            &fx.db,
+            &DelegationOrigin::Room {
+                room_id: "room-multi".to_string(),
+                card_id: None,
+                bot_id: "bot-outsider".to_string(),
+            },
+            false,
+        )
+        .await;
+        assert_eq!(outsider, WorkerAutonomyPreset::Interactive);
+
+        let archived_member = resolve_delegation_autonomy_preset(
+            &fx.db,
+            &DelegationOrigin::Room {
+                room_id: "room-multi".to_string(),
+                card_id: None,
+                bot_id: "bot-archived".to_string(),
+            },
+            false,
+        )
+        .await;
+        assert_eq!(archived_member, WorkerAutonomyPreset::Interactive);
+
+        let tainted_high = resolve_delegation_autonomy_preset(
+            &fx.db,
+            &DelegationOrigin::Room {
+                room_id: "room-multi".to_string(),
+                card_id: None,
+                bot_id: "bot-high".to_string(),
+            },
+            true,
+        )
+        .await;
+        assert_eq!(tainted_high, WorkerAutonomyPreset::Interactive);
+
+        let card_low_with_high_req = resolve_delegation_autonomy_preset(
+            &fx.db,
+            &DelegationOrigin::Room {
+                room_id: "room-multi".to_string(),
+                card_id: Some(card_low_id),
+                bot_id: "bot-high".to_string(),
+            },
+            false,
+        )
+        .await;
+        assert_eq!(card_low_with_high_req, WorkerAutonomyPreset::Interactive);
+
+        let card_coord_fallback = resolve_delegation_autonomy_preset(
+            &fx.db,
+            &DelegationOrigin::Room {
+                room_id: "room-multi".to_string(),
+                card_id: Some(card_no_author_id),
+                bot_id: "bot-high".to_string(),
+            },
+            false,
+        )
+        .await;
+        assert_eq!(card_coord_fallback, WorkerAutonomyPreset::Interactive);
+    }
 }

@@ -4979,3 +4979,236 @@ async fn contract_s18_percent_encoded_af_ids_are_guarded_and_readable() {
     assert_eq!(item["id"], id.as_str());
     fx.shutdown_server().await;
 }
+
+#[tokio::test]
+async fn room_delegation_card_none_picks_higher_level_member_and_guards_boundaries() {
+    let mut fx = AttachFixture::start_with(
+        "room-member-pick",
+        HostMode::Normal,
+        Some(manual_attach_config()),
+        "exit 0",
+        "exit 0",
+    )
+    .await;
+    let repo = fx.create_git_repo("repo-room-member-pick");
+    let (st, proj) = fx
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "id": "proj-room-pick",
+                "name": "Room Member Pick Repo",
+                "path": repo.display().to_string(),
+                "defaultBranch": "main"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+
+    for (bot_id, slug, level) in [
+        ("bot-pick-low", "pick-low", 1u8),
+        ("bot-pick-high", "pick-high", 2u8),
+        ("bot-pick-outsider", "pick-outsider", 3u8),
+    ] {
+        let (st, created) = fx
+            .request(
+                Method::POST,
+                "/api/bots",
+                json!({
+                    "botId": bot_id,
+                    "slug": slug,
+                    "displayName": slug,
+                    "role": "coding",
+                    "autonomyLevel": level
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{created}");
+    }
+
+    let (st, room) = fx
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-member-pick",
+                "name": "Member Pick Room",
+                "mode": "coordinator",
+                "coordinatorBotId": "bot-pick-low",
+                "members": ["bot-pick-low", "bot-pick-high"],
+                "autoRun": false
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{room}");
+
+    let port = fx.server().port();
+    let socket = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect unauth");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+        .await
+        .expect("handshake unauth");
+    tokio::spawn(conn);
+    let unauth_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/bots/rooms/room-member-pick/delegate-af")
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(
+            json!({
+                "projectId": "proj-room-pick",
+                "task": "Unauthenticated room pick",
+                "provider": "claude",
+                "botId": "bot-pick-high"
+            })
+            .to_string(),
+        )))
+        .expect("build unauth request");
+    let unauth_resp = sender
+        .send_request(unauth_req)
+        .await
+        .expect("send unauth request");
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(fx.af.calls_of(("start", "")).is_empty());
+
+    let (st, default_low) = fx
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-member-pick/delegate-af",
+            json!({
+                "projectId": "proj-room-pick",
+                "task": "Default first member task",
+                "provider": "claude"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{default_low}");
+    assert_eq!(default_low["delegated"], true, "{default_low}");
+    let run_default = default_low["afRunId"]
+        .as_str()
+        .expect("default run id")
+        .to_string();
+
+    let (st, pick_high) = fx
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-member-pick/delegate-af",
+            json!({
+                "projectId": "proj-room-pick",
+                "task": "Higher-level member task",
+                "provider": "claude",
+                "botId": "bot-pick-high"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pick_high}");
+    assert_eq!(pick_high["delegated"], true, "{pick_high}");
+    let run_high = pick_high["afRunId"]
+        .as_str()
+        .expect("high run id")
+        .to_string();
+
+    let (st, pick_outsider) = fx
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-member-pick/delegate-af",
+            json!({
+                "projectId": "proj-room-pick",
+                "task": "Non-member outsider task",
+                "provider": "claude",
+                "botId": "bot-pick-outsider"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pick_outsider}");
+    assert_eq!(pick_outsider["delegated"], true, "{pick_outsider}");
+    let run_outsider = pick_outsider["afRunId"]
+        .as_str()
+        .expect("outsider run id")
+        .to_string();
+
+    let card_options = json!([{
+        "optionId": "opt-sibling",
+        "actionKind": "start_coding_new_branch",
+        "label": "Start coding",
+        "params": {
+            "projectId": "proj-room-pick",
+            "branchName": "feat/card-sibling",
+            "task": "Card authored by low member",
+            "provider": "claude",
+            "botId": "bot-pick-high"
+        }
+    }])
+    .to_string();
+    let card = fx
+        .open_db()
+        .create_p4_room_action_proposal_card(
+            "room-member-pick",
+            None,
+            Some("bot-pick-low"),
+            &RoomActionProposalInsert {
+                reason: "Low-autonomy member proposal".to_string(),
+                prompt: Some("Card authored by low member".to_string()),
+                options_json: card_options,
+                expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+            },
+        )
+        .expect("create low member card");
+    let card_id = card["cardId"].as_str().expect("card id").to_string();
+    let (st, card_commit) = fx
+        .request(
+            Method::POST,
+            &format!("/api/bots/rooms/room-member-pick/cards/{card_id}/commit"),
+            json!({
+                "actionKind": "start_coding_new_branch",
+                "optionId": "opt-sibling",
+                "params": {
+                    "botId": "bot-pick-high"
+                }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{card_commit}");
+    assert_eq!(card_commit["execution"]["delegated"], true, "{card_commit}");
+    let run_card = card_commit["execution"]["afRunId"]
+        .as_str()
+        .expect("card run id")
+        .to_string();
+
+    let starts = fx.af.calls_of(("start", ""));
+    assert_eq!(starts.len(), 4, "{starts:?}");
+    assert!(
+        !starts[0].argv.iter().any(|a| a == "--exec-arg"),
+        "default L1 member must pass no --exec-arg: {:?}",
+        starts[0].argv
+    );
+    assert!(
+        starts[1]
+            .argv
+            .windows(4)
+            .any(|w| w == ["--exec-arg", "--permission-mode", "--exec-arg", "auto"]),
+        "requested L2 room member must pass WorkspaceAuto exec_args: {:?}",
+        starts[1].argv
+    );
+    assert!(
+        !starts[2].argv.iter().any(|a| a == "--exec-arg"),
+        "non-member L3 outsider must pass no --exec-arg: {:?}",
+        starts[2].argv
+    );
+    assert!(
+        !starts[3].argv.iter().any(|a| a == "--exec-arg"),
+        "card commit authored by L1 member must ignore sibling L2 botId: {:?}",
+        starts[3].argv
+    );
+
+    assert_eq!(fx.af.board_run(&run_default)["exec_args"], json!([]));
+    assert_eq!(
+        fx.af.board_run(&run_high)["exec_args"],
+        json!(["--permission-mode", "auto"])
+    );
+    assert_eq!(fx.af.board_run(&run_outsider)["exec_args"], json!([]));
+    assert_eq!(fx.af.board_run(&run_card)["exec_args"], json!([]));
+
+    fx.shutdown_server().await;
+}
