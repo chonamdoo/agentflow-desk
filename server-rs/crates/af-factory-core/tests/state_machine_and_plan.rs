@@ -51,6 +51,8 @@ fn passing_gate_report(head_sha: &str) -> GateReport {
         protected_paths: Vec::new(),
         diff_integrity: DiffIntegrity::Complete,
         failure_reason: None,
+        comment_policy_violations: 0,
+        comment_policy_summary: Vec::new(),
     }
 }
 
@@ -553,6 +555,8 @@ fn invariant_i5_protected_and_admitted_never_auto_merge_eligible() {
                 protected_paths: vec![".github/workflows/ci.yml".to_string()],
                 diff_integrity: DiffIntegrity::Complete,
                 failure_reason: Some(HeldReason::ProtectedPath),
+                comment_policy_violations: 0,
+                comment_policy_summary: Vec::new(),
             },
             at: 2000,
         },
@@ -1418,6 +1422,8 @@ fn inbox_entry_resolved_or_replaced_when_leaving_raising_stage() {
                 protected_paths: vec![".github/workflows/ci.yml".to_string()],
                 diff_integrity: DiffIntegrity::Complete,
                 failure_reason: Some(HeldReason::ProtectedPath),
+                comment_policy_violations: 0,
+                comment_policy_summary: Vec::new(),
             },
             at: 2500,
         },
@@ -2147,5 +2153,201 @@ fn start_deferred_returns_unattached_building_to_queued_preserving_request_id() 
             },
         ),
         Err(Rejected::TerminalState { .. })
+    ));
+}
+
+#[test]
+fn held_comment_policy_and_gate_holds_recover_on_head_moved_without_failure_count_or_i5() {
+    use af_factory_core::counts_as_consecutive_failure;
+
+    let queued = admit_issue(
+        "item-cp",
+        sample_issue(88, "alice", 1000),
+        true,
+        WorkType::Feature,
+        Some("req-88".to_string()),
+    )
+    .expect("queued");
+    let building = next(
+        &queued,
+        ItemEvent::StartAccepted {
+            run: "run-88".to_string(),
+        },
+    )
+    .expect("building");
+    let verifying_pub = next(
+        &building,
+        ItemEvent::RunDone {
+            sha: "done-88".to_string(),
+        },
+    )
+    .expect("run done");
+    let verifying_gates = next(
+        &verifying_pub,
+        ItemEvent::Published {
+            pr: PrRef {
+                number: 88,
+                url: "https://example.invalid/pr/88".to_string(),
+                head_sha: "sha-bad".to_string(),
+            },
+        },
+    )
+    .expect("published");
+
+    let held_cp = next(
+        &verifying_gates,
+        ItemEvent::GatesEvaluated {
+            report: GateReport {
+                passed: false,
+                head_sha: "sha-bad".to_string(),
+                reviewable_lines: 4,
+                reviewable_files: 1,
+                protected_paths: Vec::new(),
+                diff_integrity: DiffIntegrity::Complete,
+                failure_reason: Some(HeldReason::CommentPolicy),
+                comment_policy_violations: 1,
+                comment_policy_summary: vec!["src/lib.rs:2 (explanatory_comment)".to_string()],
+            },
+            at: 2000,
+        },
+    )
+    .expect("held comment policy");
+    assert!(matches!(
+        held_cp.data,
+        StageData::Held {
+            reason: HeldReason::CommentPolicy,
+            ..
+        }
+    ));
+    assert!(!counts_as_consecutive_failure(&held_cp));
+    assert!(!held_cp.violates_auto_merge_exclusion());
+
+    let lp = active_loop();
+    let limits = limits_with_budget(20.0);
+    assert_eq!(
+        plan(&held_cp, &lp, &limits, &Observations::default()),
+        vec![Effect::RaiseInbox {
+            item_id: "item-cp".to_string(),
+            kind: InboxKind::Held {
+                reason: HeldReason::CommentPolicy,
+            },
+            priority: InboxPriority::Normal,
+        }]
+    );
+
+    assert!(matches!(
+        next(
+            &held_cp,
+            ItemEvent::HeadMoved {
+                sha: "sha-bad".to_string(),
+            },
+        ),
+        Err(Rejected::UnchangedHead { .. })
+    ));
+
+    let reverify = next(
+        &held_cp,
+        ItemEvent::HeadMoved {
+            sha: "sha-clean".to_string(),
+        },
+    )
+    .expect("head moved from held comment policy");
+    assert!(matches!(
+        &reverify.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            pr: Some(pr),
+            gates: None,
+            ..
+        } if pr.head_sha == "sha-clean"
+    ));
+
+    let passed = next(
+        &reverify,
+        ItemEvent::GatesEvaluated {
+            report: passing_gate_report("sha-clean"),
+            at: 2500,
+        },
+    )
+    .expect("passed after fix");
+    let ready = next(
+        &passed,
+        ItemEvent::CiObserved {
+            status: CiStatus::Green,
+        },
+    )
+    .expect("ready");
+    assert_eq!(ready.stage(), ItemStage::Ready);
+
+    for reason in [HeldReason::TooLarge, HeldReason::DiffIncomplete] {
+        let held_gate = next(
+            &verifying_gates,
+            ItemEvent::GatesEvaluated {
+                report: GateReport {
+                    passed: false,
+                    head_sha: "sha-bad".to_string(),
+                    reviewable_lines: 2000,
+                    reviewable_files: 1,
+                    protected_paths: Vec::new(),
+                    diff_integrity: if reason == HeldReason::DiffIncomplete {
+                        DiffIntegrity::Truncated
+                    } else {
+                        DiffIntegrity::Complete
+                    },
+                    failure_reason: Some(reason),
+                    comment_policy_violations: 1,
+                    comment_policy_summary: vec!["src/lib.rs:2 (explanatory_comment)".to_string()],
+                },
+                at: 2000,
+            },
+        )
+        .expect("held gate");
+        assert!(matches!(
+            held_gate.data,
+            StageData::Held { reason: actual, .. } if actual == reason
+        ));
+        let recovered = next(
+            &held_gate,
+            ItemEvent::HeadMoved {
+                sha: "sha-clean".to_string(),
+            },
+        )
+        .expect("recoverable gate hold");
+        assert_eq!(recovered.stage(), ItemStage::Verifying);
+    }
+
+    let held_protected = next(
+        &verifying_gates,
+        ItemEvent::GatesEvaluated {
+            report: GateReport {
+                passed: false,
+                head_sha: "sha-bad".to_string(),
+                reviewable_lines: 2,
+                reviewable_files: 1,
+                protected_paths: vec![".github/workflows/ci.yml".to_string()],
+                diff_integrity: DiffIntegrity::Complete,
+                failure_reason: Some(HeldReason::ProtectedPath),
+                comment_policy_violations: 1,
+                comment_policy_summary: vec!["src/lib.rs:2 (explanatory_comment)".to_string()],
+            },
+            at: 2000,
+        },
+    )
+    .expect("held protected");
+    assert!(matches!(
+        held_protected.data,
+        StageData::Held {
+            reason: HeldReason::ProtectedPath,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next(
+            &held_protected,
+            ItemEvent::HeadMoved {
+                sha: "sha-clean".to_string(),
+            },
+        ),
+        Err(Rejected::InvalidTransition { .. })
     ));
 }

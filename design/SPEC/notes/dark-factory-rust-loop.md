@@ -184,7 +184,7 @@ pub trait FactoryClock { fn now(&self) -> Timestamp; fn local_day(&self) -> Loca
 | `GatesEvaluated{report}` | 순수 검사 | 통과 → `verifying(ci)`. 실패 시 고정 우선순위 **`protected_path` > `diff_incomplete` > `too_large` > `comment_policy`**로 첫 위반 사유의 `held(...)`로 전이한다. `comment_policy`(2차 Phase 2)는 프로젝트 `noCommentPolicy == true`일 때 `CONTRACTS.md` §7.7이 이미 허용한 읽기 전용 `git diff`(`AfPort::diff`)를 `af-adr-lint` 주석 검사기로 평가해 새 주석 위반이 1건 이상이면 `held(comment_policy)`와 보통 우선순위 INBOX를 낸다(`noCommentPolicy == false` 기존 프로젝트 미적용, `af` 호출·`run.done` 차단 0건) |
 | `CiObserved{green\|none_after_grace}` | `GithubPort` | `verifying(ci)` → `ready` |
 | `CiObserved{red}` | `GithubPort` | → `held(ci_red)`. 실패 1건으로 센다 |
-| `HeadMoved{sha}` | `GithubPort` | `ready`·`verifying(gates\|ci)` → `verifying(gates)`(`done_sha` 유지). 검사는 head 커밋 하나에만 유효하다 |
+| `HeadMoved{sha}` | `GithubPort` | `ready`·`verifying(gates\|ci)`·`held(too_large\|diff_incomplete\|comment_policy)` → `verifying(gates)`(`done_sha` 유지). 검사는 head 커밋 하나에만 유효하다 |
 | `MergedObserved{sha}` | board의 `prs[].merged` | `ready`·`held` → `merged`(2차부터 `watching`) |
 | `WatchingCompleted` (2차) | 기본 브랜치 CI 감시 | `watching` → `merged`. 2차 기본 브랜치 CI 감시 기간이 회귀 없이 끝나면 종결 상태로 닫기 위함 |
 | `RevertedObserved{revert_pr}` (2차) | board의 revert PR 병합 | `watching` → `reverted`. 2차에서 revert PR 병합이 관측되면 종결 `reverted`로 닫기 위함 |
@@ -328,10 +328,10 @@ pass 한 번의 순서:
 | T8 | 같은 이슈를 두 번 봄(접수 중복, 제목 수정) | 2 | 항목 1개 | 유일 색인을 빼면 항목 2개로 실패 |
 | T8b | (3차) 같은 제목의 후속 이슈 | 2 | 열린 이슈에 잇고 새로 만들지 않음 | — |
 | T9 | 크기 초과 / 보호 경로 / 잘린 diff | 0, 2 | 각각 `held(too_large)`, `held(protected_path)`, `held(diff_incomplete)`. `ready`가 되지 않음 | 각 검사를 끄면 `ready`가 돼 실패 |
-| T9b | (2차 Phase 2) `noCommentPolicy == true` 프로젝트 PR diff에 금지 주석 1건 이상 추가 | 0, 2 | `held(comment_policy)`, 보통 우선순위 INBOX 1건, `ready` 미전이, 추가 `af` 쓰기 호출 0건, 연속 실패 카운터 0 증가 | `comment_policy` 게이트를 끄면 `verifying(ci)`·`ready`로 통과해 실패; 연속 실패 제외를 끄면 카운터가 올라 실패 |
+| T9b | (2차 Phase 2) `noCommentPolicy == true` 프로젝트 PR diff에 금지 주석 1건 이상 추가 → 이후 `HeadMoved`로 주석 제거 커밋 반영 | 0, 2 | `held(comment_policy)`, 보통 우선순위 `"conflict"` INBOX(typed `pr`, `"주석 금지 위반"`) 1건, `ready` 미전이, 추가 `af` 쓰기 호출 0건, 연속 실패 카운터 0 증가 → `HeadMoved` 뒤 재검증 통과 시 `ready`·`pr_review` 복구 | `comment_policy` 게이트를 끄면 `verifying(ci)`·`ready`로 통과해 실패; 연속 실패 제외를 끄면 카운터가 올라 실패; `HeadMoved` 복구를 빼면 `held`에 고착돼 실패 |
 | T9c | (2차 Phase 2) `noCommentPolicy == false` 프로젝트 PR diff에 금지 주석 추가, 또는 `noCommentPolicy == true`이지만 기존 주석만 존재·허용 예외만 추가 | 0, 2 | `comment_policy` 미발동, `verifying(ci)` 통과(`noCommentPolicy == false` 기존 프로젝트 동작 무변경) | `noCommentPolicy` 가드 또는 diff-only·허용 예외 판정을 끄면 오보류 `held(comment_policy)`가 되어 실패 |
 | T9d | (2차 Phase 2) `comment_policy` 위반과 `protected_path`·`diff_incomplete`·`too_large`가 동시 발생 | 0, 2 | 고정 우선순위 `protected_path` > `diff_incomplete` > `too_large` > `comment_policy`에 따라 상위 사유로 `held` | 우선순위 순서를 바꾸면 하위 `comment_policy`가 상위 사유를 가려 실패 |
-| T10 | `ready` 뒤 PR의 head가 움직임 | 2 | `verifying(gates)`로 돌아감 | head 비교를 빼면 `ready`에 남아 실패 |
+| T10 | `ready` 또는 `held(too_large\|diff_incomplete\|comment_policy)` 뒤 PR의 head가 움직임 | 2 | `verifying(gates)`로 돌아감 | head 비교를 빼면 `ready` 또는 `held`에 남아 실패 |
 | T11 | boot-hold, E-STOP | 3 | pass가 문지기에서 끝남. `af`·`gh` 호출 0건 | 문지기를 빼면 호출이 기록돼 실패 |
 | T12 | `af start`가 `at_capacity` | 2 | `queued`에 남음. 실패로 세지 않음 | 일시적 거절 구분을 빼면 `failed`가 돼 실패 |
 | T13 | 사람이 터미널에서 그 run을 중단 | 2 | `failed`. Retry 전에는 다시 시작하지 않음 | I4를 빼면 `af start`가 기록돼 실패 |

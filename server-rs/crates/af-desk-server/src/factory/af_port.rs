@@ -81,21 +81,31 @@ impl AfInvokerPort {
         .map_err(map_invoke_error)
     }
 
+    pub(crate) fn build_local_git_ro_command(
+        &self,
+        project: &ProjectRef,
+        args: &[&str],
+    ) -> Command {
+        let mut cmd = Command::new("git");
+        strip_publish_credential_env_with_isolation(&mut cmd, self.publish_credential.is_some());
+        cmd.arg("-C")
+            .arg(&project.repo_path)
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        cmd
+    }
+
     async fn run_local_git_ro(
         &self,
         project: &ProjectRef,
         args: &[&str],
         op_label: &str,
     ) -> Result<std::process::Output, PortError> {
-        let mut cmd = Command::new("git");
-        strip_publish_credential_env_with_isolation(&mut cmd, self.publish_credential.is_some());
-        cmd.arg("-C")
-            .arg(&project.repo_path)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+        let mut cmd = self.build_local_git_ro_command(project, args);
 
         let child = cmd
             .spawn()
@@ -941,9 +951,27 @@ impl AfPort for AfInvokerPort {
                 .run_local_git_ro(project, &["cat-file", "-e", &head_commit], "git cat-file")
                 .await?;
             if !cat_out.status.success() {
-                return Err(PortError::NotFound(format!(
-                    "local commit missing for diff head {clean_head}"
-                )));
+                let cat_stdout = String::from_utf8_lossy(&cat_out.stdout);
+                let cat_stderr = String::from_utf8_lossy(&cat_out.stderr);
+                if is_missing_git_revision(&cat_stderr, &cat_stdout)
+                    || (cat_out.status.code() == Some(1)
+                        && cat_stderr.trim().is_empty()
+                        && cat_stdout.trim().is_empty())
+                {
+                    return Err(PortError::NotFound(format!(
+                        "local commit missing for diff head {clean_head}"
+                    )));
+                }
+                let message = summarize_error_output(
+                    &cat_stderr,
+                    &cat_stdout,
+                    "git cat-file failed",
+                    self.publish_credential.as_deref(),
+                );
+                return Err(PortError::CommandFailed {
+                    code: cat_out.status.code(),
+                    message,
+                });
             }
             let range = format!("{clean_base}...{clean_head}");
             let output = self

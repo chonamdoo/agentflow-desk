@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use af_adr_lint::lint_comments_in_diff_with_files;
 use af_desk_db::factory::{
     FactoryInboxNoticeInput, FactoryItemStateRow, FactoryReviewGateReportInput,
 };
@@ -51,6 +52,7 @@ pub const DEFAULT_PASS_INTERVAL: Duration = Duration::from_secs(30);
 pub const MIN_PASS_INTERVAL: Duration = Duration::from_millis(20);
 pub const DEFAULT_INTAKE_INTERVAL_SECS: i64 = 300;
 pub const DEFAULT_VIEWER_LOGIN_TTL_SECS: i64 = 300;
+const MAX_GATE_COMMENT_POLICY_SUMMARY: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2000,6 +2002,31 @@ impl FactorySupervisor {
                 recompute_loop_counts(ctx.loop_state, items);
             }
         }
+        for idx in 0..items.len() {
+            if !stepped.contains(&items[idx].id)
+                && matches!(
+                    &items[idx].state.data,
+                    StageData::Held {
+                        reason: HeldReason::TooLarge
+                            | HeldReason::DiffIncomplete
+                            | HeldReason::CommentPolicy,
+                        previous,
+                    } if matches!(
+                        previous.as_ref(),
+                        HeldPreviousStage::Verifying { pr: Some(_), .. }
+                    )
+                )
+            {
+                if let Some(report) = self
+                    .process_held_recoverable_gate_item(ctx, &mut items[idx])
+                    .await?
+                {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                stepped.insert(items[idx].id.clone());
+                recompute_loop_counts(ctx.loop_state, items);
+            }
+        }
         let Some(board) = board else {
             return Ok(StartCallResult::Continued);
         };
@@ -2143,6 +2170,12 @@ impl FactorySupervisor {
                         if let Some(report) = self.mid_pass_stop(ctx).await? {
                             return Ok(Some(report));
                         }
+                        let (comment_policy_violations, comment_policy_summary) =
+                            if ctx.project.no_comment_policy {
+                                evaluate_diff_comment_policy(diff_text.clone()).await?
+                            } else {
+                                (0, Vec::new())
+                            };
                         match evaluate_project_diff_gates_with_manifest(&ProjectDiffGateInput {
                             project_root,
                             configured_vision_path: &ctx.project.vision_path,
@@ -2152,6 +2185,8 @@ impl FactorySupervisor {
                             diff_text: &diff_text,
                             expected_paths: None,
                             diff_truncated: false,
+                            comment_policy_violations,
+                            comment_policy_summary: &comment_policy_summary,
                         }) {
                             Ok((report, manifest)) => (report, Some(manifest)),
                             Err(err) => {
@@ -2167,6 +2202,9 @@ impl FactorySupervisor {
                         }
                     }
                     Err(PortError::NotFound(msg)) => {
+                        if let Some(report) = self.mid_pass_stop(ctx).await? {
+                            return Ok(Some(report));
+                        }
                         record_error(ctx.last_error, msg);
                         (fail_closed_missing_diff_gate_report(head_sha), None)
                     }
@@ -2299,6 +2337,38 @@ impl FactorySupervisor {
         };
         let pr_number = pr.number;
         let current_head = head_sha.clone();
+        if let Some(report) = self.mid_pass_stop(ctx).await? {
+            return Ok(Some(report));
+        }
+
+        if let Some(next_sha) =
+            detect_open_pr_head_drift(ctx.observed_prs, pr_number, &current_head)
+            && self
+                .apply_row_event(ctx, row, ItemEvent::HeadMoved { sha: next_sha })
+                .await?
+        {
+            ctx.progress.head_moves = ctx.progress.head_moves.saturating_add(1);
+        }
+        Ok(None)
+    }
+
+    async fn process_held_recoverable_gate_item(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        row: &mut FactoryItemStateRow,
+    ) -> Result<Option<PassReport>, String> {
+        let StageData::Held {
+            reason: HeldReason::TooLarge | HeldReason::DiffIncomplete | HeldReason::CommentPolicy,
+            previous,
+        } = &row.state.data
+        else {
+            return Ok(None);
+        };
+        let HeldPreviousStage::Verifying { pr: Some(pr), .. } = previous.as_ref() else {
+            return Ok(None);
+        };
+        let pr_number = pr.number;
+        let current_head = pr.head_sha.clone();
         if let Some(report) = self.mid_pass_stop(ctx).await? {
             return Ok(Some(report));
         }
@@ -3042,6 +3112,7 @@ fn build_inbox_notice(
                 HeldReason::ProtectedPath => "보호 경로 수정",
                 HeldReason::TooLarge => "변경량 초과",
                 HeldReason::DiffIncomplete => "diff 검증 불가",
+                HeldReason::CommentPolicy => "주석 금지 위반",
                 HeldReason::CiRed => "CI 실패",
                 HeldReason::ItemBudget => "예산 한도",
                 HeldReason::NeedsHuman => "사람 응답 대기",
@@ -3065,6 +3136,32 @@ fn build_inbox_notice(
                 HeldReason::DiffIncomplete => Some(
                     "로컬 저장소에서 PR head 커밋 또는 diff를 검증할 수 없습니다 (로컬 커밋 누락 또는 diff 잘림). 로컬 원격(fetch) 및 PR 상태를 확인한 뒤 재시도하세요."
                         .to_string(),
+                ),
+                HeldReason::CommentPolicy => Some(
+                    held_gates
+                        .map(|g| {
+                            let summary = if g.comment_policy_summary.is_empty() {
+                                String::new()
+                            } else {
+                                let shown = g.comment_policy_summary.join(", ");
+                                let extra = g
+                                    .comment_policy_violations
+                                    .saturating_sub(g.comment_policy_summary.len() as u32);
+                                if extra > 0 {
+                                    format!(" ({shown} 외 {extra}건)")
+                                } else {
+                                    format!(" ({shown})")
+                                }
+                            };
+                            format!(
+                                "주석 금지 위반 {}건{}: PR diff에서 금지된 주석을 제거하고 커밋을 갱신하세요.",
+                                g.comment_policy_violations, summary
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            "주석 금지 위반이 감지되었습니다. PR diff에서 금지된 주석을 제거하고 커밋을 갱신하세요."
+                                .to_string()
+                        }),
                 ),
                 HeldReason::CiRed => Some("PR CI 체크가 실패했습니다".to_string()),
                 HeldReason::ItemBudget => Some("이슈 단위 예산 상한에 도달했습니다".to_string()),
@@ -3098,6 +3195,29 @@ fn build_inbox_notice(
     }
 }
 
+async fn evaluate_diff_comment_policy(diff_text: String) -> Result<(u32, Vec<String>), String> {
+    tokio::task::spawn_blocking(move || {
+        let outcome = lint_comments_in_diff_with_files(&diff_text, &BTreeMap::new());
+        let count = u32::try_from(outcome.findings.len()).unwrap_or(u32::MAX);
+        let summary = outcome
+            .findings
+            .into_iter()
+            .take(MAX_GATE_COMMENT_POLICY_SUMMARY)
+            .map(|finding| {
+                format!(
+                    "{}:{} ({})",
+                    finding.path,
+                    finding.line,
+                    finding.kind.as_str()
+                )
+            })
+            .collect();
+        (count, summary)
+    })
+    .await
+    .map_err(|err| format!("comment policy lint failed: {err}"))
+}
+
 fn fail_closed_missing_diff_gate_report(head_sha: String) -> GateReport {
     GateReport {
         passed: false,
@@ -3107,6 +3227,8 @@ fn fail_closed_missing_diff_gate_report(head_sha: String) -> GateReport {
         protected_paths: Vec::new(),
         diff_integrity: DiffIntegrity::Truncated,
         failure_reason: Some(HeldReason::DiffIncomplete),
+        comment_policy_violations: 0,
+        comment_policy_summary: Vec::new(),
     }
 }
 
@@ -3125,6 +3247,8 @@ fn fail_closed_vision_gate_report(configured_vision_path: &str, head_sha: String
         protected_paths: vec![vision_marker],
         diff_integrity: DiffIntegrity::Complete,
         failure_reason: Some(HeldReason::ProtectedPath),
+        comment_policy_violations: 0,
+        comment_policy_summary: Vec::new(),
     }
 }
 
@@ -5769,6 +5893,8 @@ mod tests {
                 protected_paths: vec![],
                 diff_integrity: DiffIntegrity::Complete,
                 failure_reason: None,
+                comment_policy_violations: 0,
+                comment_policy_summary: Vec::new(),
             };
             let item = ItemState {
                 id: format!("s7-{num}"),
@@ -5922,6 +6048,198 @@ mod tests {
                 .iter()
                 .any(|(_, ev, _)| ev.get("type").and_then(Value::as_str)
                     == Some("issue_closed_observed"))
+        );
+    }
+
+    struct StopOnMissingDiffAf {
+        inner: FakeAf,
+        db: Arc<DeskDb>,
+        project_id: String,
+        diff_called: Arc<AtomicBool>,
+    }
+
+    impl AfPort for StopOnMissingDiffAf {
+        fn board<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+        ) -> PortFuture<'a, Result<BoardSnapshot, PortError>> {
+            self.inner.board(project)
+        }
+
+        fn cost_since<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            since: Timestamp,
+        ) -> PortFuture<'a, Result<crate::factory::ports::CostSnapshot, PortError>> {
+            self.inner.cost_since(project, since)
+        }
+
+        fn start<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            req: StartRequest,
+        ) -> PortFuture<'a, Result<StartOutcome, PortError>> {
+            self.inner.start(project, req)
+        }
+
+        fn run_done_sha<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            run: &'a RunId,
+        ) -> PortFuture<'a, Result<DoneSha, PortError>> {
+            self.inner.run_done_sha(project, run)
+        }
+
+        fn publish<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            run: &'a RunId,
+        ) -> PortFuture<'a, Result<crate::factory::ports::PublishOutcome, PortError>> {
+            self.inner.publish(project, run)
+        }
+
+        fn abort<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            run: &'a RunId,
+            cause: af_factory_core::AbortCause,
+        ) -> PortFuture<'a, Result<AbortOutcome, PortError>> {
+            self.inner.abort(project, run, cause)
+        }
+
+        fn diff<'a>(
+            &'a self,
+            _project: &'a ProjectRef,
+            _base: &'a str,
+            head_sha: &'a str,
+        ) -> PortFuture<'a, Result<String, PortError>> {
+            let db = Arc::clone(&self.db);
+            let project_id = self.project_id.clone();
+            let diff_called = Arc::clone(&self.diff_called);
+            let head = head_sha.to_string();
+            Box::pin(async move {
+                diff_called.store(true, Ordering::SeqCst);
+                let _ = db.set_project_kill_switch(&project_id, true);
+                Err(PortError::NotFound(format!(
+                    "local commit missing for diff head {head}"
+                )))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn s7b_mid_pass_stop_aborts_before_persisting_missing_diff_hold() {
+        use af_factory_core::TrustKind;
+
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "s7b-mid-pass-not-found",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let vision_dir = h.root.join("repo").join(".agent-flow");
+        fs::create_dir_all(&vision_dir).expect("mkdir .agent-flow");
+        fs::write(vision_dir.join("VISION.md"), "# Goals\n- Safe gates\n")
+            .expect("write VISION.md");
+        let sha = "a".repeat(40);
+        let issue_snap = sample_issue(701, "maintainer", "Missing diff stop test", base_ts);
+        let item = ItemState {
+            id: "s7b-701".to_string(),
+            issue: issue_snap.to_issue_ref(&h.repo_ref),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some("req-701".to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            data: StageData::Verifying {
+                substage: VerifySubstage::Gates,
+                run: "run-701".to_string(),
+                done_sha: sha.clone(),
+                pr: Some(PrRef {
+                    number: 701,
+                    url: "https://github.com/acme/demo/pull/701".to_string(),
+                    head_sha: sha.clone(),
+                }),
+                gates: None,
+                ci_wait_since: None,
+            },
+        };
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &item,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-701".to_string()),
+            },
+            "2026-12-06T00:00:00Z",
+        )
+        .expect("insert 701");
+        h.gh.upsert_pr(
+            &h.repo_ref,
+            PrSnapshot {
+                number: 701,
+                url: "https://github.com/acme/demo/pull/701".to_string(),
+                state: PrState::Open,
+                head_sha: sha,
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let diff_called = Arc::new(AtomicBool::new(false));
+        let af_wrapper: Arc<dyn AfPort> = Arc::new(StopOnMissingDiffAf {
+            inner: FakeAf::new(),
+            db: Arc::clone(&h.db),
+            project_id: h.project_id.clone(),
+            diff_called: Arc::clone(&diff_called),
+        });
+        let sup = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: af_wrapper,
+                clock: h.clock.clone(),
+                inbox: Arc::new(DbInboxPort::new(Arc::clone(&h.db))),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_millis(50),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            shutdown_rx,
+        );
+
+        let r = sup
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("pass");
+        assert!(diff_called.load(Ordering::SeqCst), "af.diff must be called");
+        assert_eq!(r.stop_reason, Some(StopReason::ProjectKillSwitch));
+        assert_eq!(r.gates_evaluated, 0);
+        let row =
+            h.db.get_factory_item_state(&h.project_id, "s7b-701")
+                .expect("get 701")
+                .expect("exists");
+        assert!(matches!(
+            row.state.data,
+            StageData::Verifying {
+                substage: VerifySubstage::Gates,
+                ..
+            }
+        ));
+        let reports =
+            h.db.list_factory_review_gate_reports(&h.project_id, "s7b-701")
+                .expect("reports");
+        assert!(
+            reports.is_empty(),
+            "mid-pass stop on NotFound must abort before persisting fail-closed GateReport"
         );
     }
 }

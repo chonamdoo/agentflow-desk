@@ -28,6 +28,7 @@ const HELD_NEEDS_HUMAN: i32 = 2;
 const HELD_CI_RED: i32 = 3;
 const HELD_ITEM_BUDGET: i32 = 4;
 const HELD_ISSUE_CLOSED: i32 = 5;
+const HELD_COMMENT_POLICY: i32 = 6;
 
 const RUN_NONE: i32 = 0;
 const RUN_LIVE: i32 = 1;
@@ -70,10 +71,11 @@ const I_VISION_OK: usize = 21;
 const I_GH_ISSUE_CLOSED: usize = 22;
 const I_LOCAL: usize = 23;
 const I_GATE_VISION_OK: usize = 24;
+const I_COMMENT_VIOLATION: usize = 25;
 
 const MAX_CONCURRENT_BUILDS: i32 = 1;
 
-const F_FACTORY: [&str; 25] = [
+const F_FACTORY: [&str; 26] = [
     "stage",
     "trust",
     "held",
@@ -99,13 +101,14 @@ const F_FACTORY: [&str; 25] = [
     "gh_issue_closed",
     "local",
     "gate_vision_ok",
+    "comment_violation",
 ];
 
-type FactoryState = [i32; 25];
+type FactoryState = [i32; 26];
 
 const INIT_FACTORY: FactoryState = [
     ST_NONE, TRUST_NONE, HELD_NONE, 0, 0, 0, RUN_NONE, PR_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    INBOX_NONE, 0, 0, 1, 0, 0, 0,
+    INBOX_NONE, 0, 0, 1, 0, 0, 0, 0,
 ];
 
 #[derive(Clone, Copy)]
@@ -138,6 +141,8 @@ struct FactoryCfg {
     manual_admit_sets_admitted_trust: bool,
     scope_issue_closed_to_project_repo: bool,
     kill_switch_blocks_admit: bool,
+    hold_comment_policy_on_violation: bool,
+    recover_comment_policy_on_head_move: bool,
 }
 
 impl Default for FactoryCfg {
@@ -171,6 +176,8 @@ impl Default for FactoryCfg {
             manual_admit_sets_admitted_trust: true,
             scope_issue_closed_to_project_repo: true,
             kill_switch_blocks_admit: true,
+            hold_comment_policy_on_violation: true,
+            recover_comment_policy_on_head_move: true,
         }
     }
 }
@@ -214,6 +221,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     let gh_issue_closed = s[I_GH_ISSUE_CLOSED];
     let local = s[I_LOCAL];
     let gate_vision_ok = s[I_GATE_VISION_OK];
+    let comment_violation = s[I_COMMENT_VIOLATION];
 
     if live_runs > 1 {
         out.push(Step {
@@ -254,6 +262,24 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             label: "check:HEAD".to_string(),
             kind: StepKind::Env,
             target: Outcome::Viol("HEAD head가 바뀐 뒤 재검증 없이 ready에 머물렀다"),
+        });
+    }
+    if stage == ST_HELD && held == HELD_COMMENT_POLICY && pr_head != gate_head {
+        out.push(Step {
+            label: "check:HEAD".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol(
+                "HEAD head가 바뀐 뒤 held(comment_policy)가 재검증 없이 머물렀다",
+            ),
+        });
+    }
+    if matches!(stage, ST_VERIFYING_CI | ST_READY) && comment_violation == 1 {
+        out.push(Step {
+            label: "check:COMMENT_POLICY".to_string(),
+            kind: StepKind::Env,
+            target: Outcome::Viol(
+                "COMMENT_POLICY 주석 금지 위반 상태에서 verifying(ci) 또는 ready에 진입했다",
+            ),
         });
     }
     if blocked_reason == 1 && matches!(stage, ST_QUEUED | ST_BUILDING) {
@@ -782,22 +808,53 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
 
     if stage == ST_VERIFYING_GATES && kill == 0 && gate_hold == 0 {
         if vision_ok == 1 {
-            let mut pass = *s;
-            pass[I_STAGE] = ST_VERIFYING_CI;
-            pass[I_GATE_HEAD] = pr_head;
-            pass[I_GATE_VISION_OK] = 1;
-            push_prog(&mut out, "prog:GatesEvaluated(pass) -> verifying(ci)", pass);
+            if comment_violation == 0 {
+                let mut cv = *s;
+                cv[I_COMMENT_VIOLATION] = 1;
+                push_env(
+                    &mut out,
+                    "env:diff에 금지 주석 포함(comment_violation=1)",
+                    cv,
+                );
 
-            let mut prot = *s;
-            prot[I_STAGE] = ST_HELD;
-            prot[I_HELD] = HELD_PROTECTED;
-            prot[I_PROTECTED] = 1;
-            prot[I_GATE_HEAD] = pr_head;
-            prot[I_GATE_VISION_OK] = 1;
-            if !c.forbid_protected_auto_merge {
-                prot[I_AUTO_MERGE] = 1;
+                let mut pass = *s;
+                pass[I_STAGE] = ST_VERIFYING_CI;
+                pass[I_GATE_HEAD] = pr_head;
+                pass[I_GATE_VISION_OK] = 1;
+                push_prog(&mut out, "prog:GatesEvaluated(pass) -> verifying(ci)", pass);
+
+                let mut prot = *s;
+                prot[I_STAGE] = ST_HELD;
+                prot[I_HELD] = HELD_PROTECTED;
+                prot[I_PROTECTED] = 1;
+                prot[I_GATE_HEAD] = pr_head;
+                prot[I_GATE_VISION_OK] = 1;
+                if !c.forbid_protected_auto_merge {
+                    prot[I_AUTO_MERGE] = 1;
+                }
+                push_env(&mut out, "env:GatesEvaluated(protected_path) -> held", prot);
+            } else if c.hold_comment_policy_on_violation {
+                let mut cp = *s;
+                cp[I_STAGE] = ST_HELD;
+                cp[I_HELD] = HELD_COMMENT_POLICY;
+                cp[I_GATE_HEAD] = pr_head;
+                cp[I_GATE_VISION_OK] = 1;
+                push_prog(
+                    &mut out,
+                    "prog:GatesEvaluated(comment_policy) -> held(comment_policy)",
+                    cp,
+                );
+            } else {
+                let mut pass = *s;
+                pass[I_STAGE] = ST_VERIFYING_CI;
+                pass[I_GATE_HEAD] = pr_head;
+                pass[I_GATE_VISION_OK] = 1;
+                push_prog(
+                    &mut out,
+                    "mut:COMMENT_POLICY 주석 위반 상태에서 GatesEvaluated(pass)",
+                    pass,
+                );
             }
-            push_env(&mut out, "env:GatesEvaluated(protected_path) -> held", prot);
         } else if !c.vision_missing_stalls_gates {
             if c.vision_fail_closed_gates {
                 let mut fail_closed = *s;
@@ -984,6 +1041,17 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             fail[I_BLOCKED_REASON] = 0;
             push_prog(&mut out, "prog:held 중 RunEnded -> failed", fail);
         }
+        if held == HELD_COMMENT_POLICY && pr_head == 1 {
+            let mut moved = *s;
+            moved[I_PR_HEAD] = 2;
+            moved[I_COMMENT_VIOLATION] = 0;
+            if c.recover_comment_policy_on_head_move {
+                moved[I_STAGE] = ST_VERIFYING_GATES;
+                moved[I_HELD] = HELD_NONE;
+                moved[I_GATE_VISION_OK] = 0;
+            }
+            push_env(&mut out, "env:HeadMoved(sha2, comment_policy 해소)", moved);
+        }
         if pr == PR_OPEN {
             let mut merged = *s;
             merged[I_STAGE] = ST_MERGED;
@@ -1017,12 +1085,14 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             retry[I_BLOCKED_REASON] = 0;
             retry[I_GH_ISSUE_CLOSED] = 0;
             retry[I_GATE_VISION_OK] = 0;
+            retry[I_COMMENT_VIOLATION] = 0;
             push_env(&mut out, "human:Retry -> queued(새 request_id)", retry);
         }
         let mut rej = *s;
         rej[I_STAGE] = ST_REJECTED;
         rej[I_HELD] = HELD_NONE;
         rej[I_BLOCKED_REASON] = 0;
+        rej[I_COMMENT_VIOLATION] = 0;
         push_env(&mut out, "human:Dismiss -> rejected", rej);
     }
 
@@ -1333,6 +1403,22 @@ fn factory_mutations() -> Vec<(FactoryCfg, &'static str, &'static [&'static str]
             "mut_admit_under_kill_switch kill switch 활성 중 수동 Admitted 허용",
             &["ADMIT"],
         ),
+        (
+            FactoryCfg {
+                hold_comment_policy_on_violation: false,
+                ..FactoryCfg::default()
+            },
+            "mut_comment_policy_bypassed 주석 금지 위반 시 verifying(ci) 통과 허용",
+            &["COMMENT_POLICY"],
+        ),
+        (
+            FactoryCfg {
+                recover_comment_policy_on_head_move: false,
+                ..FactoryCfg::default()
+            },
+            "mut_comment_policy_head_move_stuck HeadMoved 뒤 held(comment_policy) 재검증 누락",
+            &["HEAD"],
+        ),
     ]
 }
 
@@ -1362,7 +1448,7 @@ fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
     println!(
-        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, SCOPE, ADMIT) =="
+        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, SCOPE, ADMIT, COMMENT_POLICY) =="
     );
     ok &= check_case("설계(모든 불변식 활성)", &FactoryCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
@@ -1430,6 +1516,15 @@ mod tests {
                 && s[I_GH_ISSUE_CLOSED] == 1
                 && s[I_TRUST] == TRUST_ADMITTED
                 && s[I_STAGE] == ST_READY
+        }));
+        assert!(res.state_table.iter().any(|s| {
+            s[I_STAGE] == ST_HELD && s[I_HELD] == HELD_COMMENT_POLICY && s[I_COMMENT_VIOLATION] == 1
+        }));
+        assert!(res.state_table.iter().any(|s| {
+            s[I_STAGE] == ST_READY
+                && s[I_PR_HEAD] == 2
+                && s[I_GATE_HEAD] == 2
+                && s[I_COMMENT_VIOLATION] == 0
         }));
     }
 
