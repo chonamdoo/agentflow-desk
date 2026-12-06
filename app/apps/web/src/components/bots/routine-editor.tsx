@@ -1,5 +1,5 @@
 import type { RoutineSafeDryRunResult } from "@codeden/contracts";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { localTimezone, nextRuns } from "@/lib/cron";
 import {
   AF_BTN_ACTION,
@@ -114,6 +114,46 @@ function computePreviewCron(opts: {
   return `${minute} ${hour} * * ${dows.length > 0 ? dows.join(",") : "1-5"}`;
 }
 
+const DRY_RUN_CODE_LABELS: Record<string, string> = {
+  estop_active: "긴급 정지 활성",
+  bot_archived: "보관된 봇",
+  routine_paused: "스케줄 일시정지 상태",
+  routine_run_active: "진행 중인 실행 있음",
+  missing_days_of_week: "실행 요일 미지정(평일 기준)",
+  unrecognized_timezone: "인식할 수 없는 시간대",
+  manual_schedule_only: "수동 실행 전용 스케줄",
+  next_slot_in_quiet_hours: "다음 예정 시각이 방해 금지 시간대",
+  invalid_schedule_mode: "잘못된 반복 방식",
+  invalid_time_of_day: "잘못된 실행 시각",
+  invalid_day_of_month: "잘못된 매월 일자",
+  invalid_cron: "잘못된 Cron 표현식",
+  missing_cron: "Cron 표현식 누락",
+  invalid_interval: "잘못된 반복 간격",
+  invalid_days_of_week: "잘못된 실행 요일",
+  invalid_missed_policy: "잘못된 누락 실행 정책",
+  invalid_overlap_policy: "잘못된 중복 실행 정책",
+  invalid_max_catch_up: "잘못된 최대 따라잡기 횟수",
+  invalid_quiet_hours: "잘못된 방해 금지 시간",
+  invalid_schedule_dates: "잘못된 스케줄 날짜 범위",
+  no_upcoming_occurrence: "예정된 실행 시각 없음",
+};
+
+function formatDryRunCodeLabel(code: string): string {
+  return DRY_RUN_CODE_LABELS[code] ?? "확인 필요 항목";
+}
+
+function dryRunHeading(state: RoutineSafeDryRunResult["state"]): string {
+  switch (state) {
+    case "DONE":
+    case "NEEDS_YOU":
+      return "안전 테스트 완료";
+    case "FAILED":
+      return "안전 테스트 실패";
+    case "ESTOPPED":
+      return "실행 차단됨";
+  }
+}
+
 function dryRunTone(
   state: RoutineSafeDryRunResult["state"],
 ): "done" | "needs" | "failed" | "refusal" {
@@ -161,11 +201,34 @@ export function RoutineEditor({
   const [quietStart, setQuietStart] = useState("22:00");
   const [quietEnd, setQuietEnd] = useState("07:00");
   const [workflowId, setWorkflowId] = useState("");
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const dryRunSeqRef = useRef<Record<string, number>>({});
   const [dryRunResultById, setDryRunResultById] = useState<Record<string, RoutineSafeDryRunResult>>(
     {},
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const beginBusyKey = (key: string): boolean => {
+    if (inFlightKeysRef.current.has(key)) return false;
+    inFlightKeysRef.current.add(key);
+    setBusyKeys((prev) => {
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+    return true;
+  };
+
+  const endBusyKey = (key: string) => {
+    inFlightKeysRef.current.delete(key);
+    setBusyKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  };
 
   const blockedByGuard = estopActive || bootHold;
 
@@ -272,7 +335,8 @@ export function RoutineEditor({
       setErrorMsg("스케줄 이름을 입력해 주세요.");
       return;
     }
-    setBusyId("__create__");
+    const busyKey = "__create__";
+    if (!beginBusyKey(busyKey)) return;
     setErrorMsg(null);
     try {
       await createBotRoutine(botId, {
@@ -285,12 +349,13 @@ export function RoutineEditor({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "스케줄 생성에 실패했습니다.");
     } finally {
-      setBusyId(null);
+      endBusyKey(busyKey);
     }
   };
 
   const handleSave = async (routineId: string) => {
-    setBusyId(routineId);
+    const busyKey = `save:${routineId}`;
+    if (!beginBusyKey(busyKey)) return;
     setErrorMsg(null);
     try {
       await patchBotRoutineMetadata(botId, routineId, buildPayload());
@@ -299,12 +364,13 @@ export function RoutineEditor({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "루틴 저장에 실패했습니다.");
     } finally {
-      setBusyId(null);
+      endBusyKey(busyKey);
     }
   };
 
   const handleDelete = async (routineId: string) => {
-    setBusyId(routineId);
+    const busyKey = `delete:${routineId}`;
+    if (!beginBusyKey(busyKey)) return;
     setErrorMsg(null);
     try {
       await deleteBotRoutine(botId, routineId);
@@ -314,18 +380,23 @@ export function RoutineEditor({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "스케줄 삭제에 실패했습니다.");
     } finally {
-      setBusyId(null);
+      endBusyKey(busyKey);
     }
   };
 
   const handleSafeDryRun = async (routineId: string) => {
-    setBusyId(routineId);
+    const busyKey = `dry:${routineId}`;
+    if (!beginBusyKey(busyKey)) return;
+    const seq = (dryRunSeqRef.current[routineId] ?? 0) + 1;
+    dryRunSeqRef.current[routineId] = seq;
     setErrorMsg(null);
     try {
       const result = await runBotRoutineSafeDryRun(botId, routineId);
+      if (dryRunSeqRef.current[routineId] !== seq) return;
       setDryRunResultById((prev) => ({ ...prev, [routineId]: result }));
       onDryRunComplete?.(result);
     } catch (err) {
+      if (dryRunSeqRef.current[routineId] !== seq) return;
       setDryRunResultById((prev) => {
         if (!(routineId in prev)) return prev;
         const next = { ...prev };
@@ -334,7 +405,7 @@ export function RoutineEditor({
       });
       setErrorMsg(err instanceof Error ? err.message : "안전 테스트 실행에 실패했습니다.");
     } finally {
-      setBusyId(null);
+      endBusyKey(busyKey);
     }
   };
 
@@ -614,7 +685,7 @@ export function RoutineEditor({
         <button
           type="button"
           data-testid="routine-save-btn"
-          disabled={busyId === busyKey}
+          disabled={busyKeys.has(busyKey)}
           onClick={onSubmit}
           className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
         >
@@ -688,6 +759,8 @@ export function RoutineEditor({
         const isPaused = routine.precheckStatus === "paused";
         const isEditing = editingId === routine.routineId;
         const dryRun = dryRunResultById[routine.routineId];
+        const isDryRunning = busyKeys.has(`dry:${routine.routineId}`);
+        const isDeleting = busyKeys.has(`delete:${routine.routineId}`);
         return (
           <div
             key={routine.routineId}
@@ -714,13 +787,13 @@ export function RoutineEditor({
                 <button
                   type="button"
                   data-testid={`routine-test-run-${routine.routineId}`}
-                  disabled={busyId === routine.routineId || blockedByGuard}
+                  disabled={isDryRunning || blockedByGuard}
                   onClick={() => {
                     void handleSafeDryRun(routine.routineId);
                   }}
                   className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
                 >
-                  {busyId === routine.routineId ? "테스트 중..." : "안전 테스트 실행"}
+                  {isDryRunning ? "테스트 중..." : "안전 테스트 실행"}
                 </button>
                 <button
                   type="button"
@@ -771,7 +844,7 @@ export function RoutineEditor({
                   <button
                     type="button"
                     data-testid={`routine-confirm-delete-${routine.routineId}`}
-                    disabled={busyId === routine.routineId}
+                    disabled={isDeleting}
                     onClick={() => void handleDelete(routine.routineId)}
                     className={`${AF_BTN_DANGER} px-2 py-0.5 text-[11px]`}
                   >
@@ -788,7 +861,8 @@ export function RoutineEditor({
                 className="rounded-[9px] px-2.5 py-2 text-[11px]"
               >
                 <div className="font-semibold text-foreground">
-                  안전 테스트 완료 · 외부 쓰기 {dryRun.externalWritesAttempted}건 · 스케줄 유지(
+                  {dryRunHeading(dryRun.state)} · 외부 쓰기 {dryRun.externalWritesAttempted}건 ·
+                  스케줄 유지(
                   {dryRun.routineRemainedPaused ? "멈춤 유지" : "활성 유지"})
                 </div>
                 <p className="mt-0.5 text-muted-foreground">{dryRun.summary}</p>
@@ -798,13 +872,19 @@ export function RoutineEditor({
                   </div>
                 ) : null}
                 {dryRun.dryRun.warnings.length > 0 ? (
-                  <div className="mt-1 text-[10.5px] text-muted-foreground">
-                    경고: {dryRun.dryRun.warnings.join(", ")}
+                  <div
+                    className="mt-1 text-[10.5px] text-muted-foreground"
+                    title={dryRun.dryRun.warnings.join(", ")}
+                  >
+                    경고: {dryRun.dryRun.warnings.map(formatDryRunCodeLabel).join(", ")}
                   </div>
                 ) : null}
                 {dryRun.dryRun.errors.length > 0 ? (
-                  <div className="mt-1 text-[10.5px] text-[var(--failed,var(--status-failed))]">
-                    오류: {dryRun.dryRun.errors.join(", ")}
+                  <div
+                    className="mt-1 text-[10.5px] text-[var(--failed,var(--status-failed))]"
+                    title={dryRun.dryRun.errors.join(", ")}
+                  >
+                    오류: {dryRun.dryRun.errors.map(formatDryRunCodeLabel).join(", ")}
                   </div>
                 ) : null}
               </div>
@@ -814,7 +894,7 @@ export function RoutineEditor({
               ? renderScheduleForm(
                   () => void handleSave(routine.routineId),
                   "저장",
-                  routine.routineId,
+                  `save:${routine.routineId}`,
                 )
               : null}
           </div>

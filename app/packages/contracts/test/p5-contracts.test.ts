@@ -100,6 +100,34 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
       }).dryRun.quietHours,
     ).toBeNull();
 
+    const quietNoTz = RoutineSafeDryRunResultSchema.parse({
+      ...dryRunSample,
+      routineRemainedPaused: false,
+      state: "DONE",
+      dryRun: {
+        ...dryRunSample.dryRun,
+        wouldExecute: true,
+        paused: false,
+        nextRunAtMs: 1_796_601_600_000,
+        quietHours: { start: "22:00", end: "07:00" },
+        warnings: [],
+      },
+    });
+    expect(quietNoTz.dryRun.quietHours).toEqual({ start: "22:00", end: "07:00" });
+    expect(quietNoTz.dryRun.nextRunAtMs).toBe(1_796_601_600_000);
+
+    expect(
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        state: "ESTOPPED",
+        dryRun: {
+          ...dryRunSample.dryRun,
+          estopActive: true,
+          warnings: ["estop_active", "routine_paused"],
+        },
+      }).state,
+    ).toBe("ESTOPPED");
+
     expect(() =>
       RoutineSafeDryRunResultSchema.parse({
         ok: true,
@@ -115,13 +143,46 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
     expect(() =>
       RoutineSafeDryRunResultSchema.parse({
         ...dryRunSample,
+        externalWritesAttempted: 1,
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        dryRun: { ...dryRunSample.dryRun, sideEffects: true },
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
         dryRun: { ...dryRunSample.dryRun, botRunCreated: true },
       }),
     ).toThrow();
     expect(() =>
       RoutineSafeDryRunResultSchema.parse({
         ...dryRunSample,
+        dryRun: { ...dryRunSample.dryRun, providerInvoked: true },
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
         extraField: "unexpected",
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        dryRun: { ...dryRunSample.dryRun, extraNested: "unexpected" },
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        dryRun: {
+          ...dryRunSample.dryRun,
+          quietHours: { start: "22:00", end: "07:00", extraQh: true },
+        },
       }),
     ).toThrow();
   });
