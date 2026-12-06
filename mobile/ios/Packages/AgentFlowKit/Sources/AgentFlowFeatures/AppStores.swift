@@ -873,35 +873,10 @@ public final class AppStores {
             }
         }
 
-        self.accountFailover = AccountFailoverStore(
-            initialState: AccountFailoverState(),
-            reducer: AccountFailoverReducer()
-        ) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchAll:
-                    do {
-                        let snapshot = try await accountFailoverRepo.load()
-                        dispatch(.loaded(snapshot))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.loadFailed(Self.errorMessage(error)))
-                    }
-                case .patchPolicy(let provider, let autoSwitchOnLimit, let backupAccountIds):
-                    do {
-                        let policies = try await accountFailoverRepo.patchPolicy(
-                            provider: provider,
-                            autoSwitchOnLimit: autoSwitchOnLimit,
-                            backupAccountIds: backupAccountIds
-                        )
-                        dispatch(.patchSucceeded(provider: provider, policies: policies))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.patchFailed(provider: provider, message: Self.errorMessage(error)))
-                    }
-                }
-            }
-        }
+        self.accountFailover = Self.makeAccountFailoverStore(
+            accountFailoverRepo: accountFailoverRepo,
+            notifyIfUnauthorized: notifyIfUnauthorized
+        )
 
         #if canImport(UserNotifications)
         let delegate = ForegroundAlertDelegate { [weak self] payload in
@@ -1227,6 +1202,43 @@ public final class AppStores {
         }
         connectionRef.store = connection
         return connection
+    }
+
+    public static func makeAccountFailoverStore(
+        accountFailoverRepo: any AccountFailoverRepository,
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in }
+    ) -> AccountFailoverStore {
+        @MainActor final class FetchBox { var activeFetch: Task<Void, Never>? }
+        let fetchBox = FetchBox()
+        return AccountFailoverStore(initialState: AccountFailoverState(), reducer: AccountFailoverReducer()) { effect, dispatch in
+            switch effect {
+            case .fetchAll(let generation, let startEpoch):
+                fetchBox.activeFetch?.cancel()
+                fetchBox.activeFetch = Task {
+                    do {
+                        let snapshot = try await accountFailoverRepo.load()
+                        guard !Task.isCancelled else { return }
+                        dispatch(.loaded(snapshot, generation: generation, startEpoch: startEpoch))
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
+                    }
+                }
+            case .patchPolicy(let provider, let autoSwitchOnLimit, let backupAccountIds, let generation, let fromLimitNotice):
+                Task {
+                    do {
+                        let policies = try await accountFailoverRepo.patchPolicy(provider: provider, autoSwitchOnLimit: autoSwitchOnLimit, backupAccountIds: backupAccountIds)
+                        dispatch(.patchSucceeded(provider: provider, policies: policies, generation: generation))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.patchFailed(provider: provider, message: Self.errorMessage(error), generation: generation, fromLimitNotice: fromLimitNotice))
+                    }
+                }
+            }
+        }
     }
 
     /// Hands the APNs token to the connected Desk. Without a connection the token stays held and

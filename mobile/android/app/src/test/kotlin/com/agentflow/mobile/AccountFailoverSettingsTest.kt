@@ -168,9 +168,9 @@ class AccountFailoverSettingsTest {
     }
 
     private fun makeViewModel(
-        repo: FakeFailoverRepo = FakeFailoverRepo(),
+        repo: AccountFailoverRepository = FakeFailoverRepo(),
         realtimeFlow: Flow<DeskRealtimeEvent> = MutableSharedFlow(),
-    ): Pair<SettingsViewModel, FakeFailoverRepo> {
+    ): Pair<SettingsViewModel, AccountFailoverRepository> {
         val ctx = RuntimeEnvironment.getApplication()
         val rt = object : DeskRealtimeRepository {
             override fun observeEvents(): Flow<DeskRealtimeEvent> = realtimeFlow
@@ -187,7 +187,8 @@ class AccountFailoverSettingsTest {
 
     @Test
     fun togglePersistenceAndBackupReorderRoundTripThroughServerApiWithoutClientValidation() = runTest {
-        val (vm, repo) = makeViewModel()
+        val (vm, repoAny) = makeViewModel()
+        val repo = repoAny as FakeFailoverRepo
 
         vm.loadAccountFailover()
         advanceUntilIdle()
@@ -432,5 +433,59 @@ class AccountFailoverSettingsTest {
         }
         assertNotNull(failover.toAccountLabel)
         assertNull(limit.recommendedBackupAccountId)
+    }
+
+    @Test
+    fun concurrentPatchesMergePerProviderAndResetAndLimitRecommendationWork() = runTest {
+        val claudeGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val codexGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val patchLogs = mutableListOf<Triple<AccountFailoverProvider, Boolean?, List<String>?>>()
+        val gatedRepo = object : AccountFailoverRepository {
+            private val state = linkedMapOf(
+                AccountFailoverProvider.CLAUDE to ProviderFailoverPolicyData(false, persistentListOf("acc-c1")),
+                AccountFailoverProvider.CODEX to ProviderFailoverPolicyData(false, persistentListOf("acc-x1")),
+                AccountFailoverProvider.AGY to ProviderFailoverPolicyData(false, persistentListOf()),
+            )
+            override suspend fun load(): Result<AccountFailoverSnapshot> = Result.success(AccountFailoverSnapshot(state.toImmutableMap(), persistentListOf()))
+            override suspend fun patchPolicy(provider: AccountFailoverProvider, autoSwitchOnLimit: Boolean?, backupAccountIds: List<String>?): Result<ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData>> {
+                patchLogs += Triple(provider, autoSwitchOnLimit, backupAccountIds)
+                if (provider == AccountFailoverProvider.CLAUDE) claudeGate.await()
+                if (provider == AccountFailoverProvider.CODEX) codexGate.await()
+                val snapshotBefore = state.toMutableMap()
+                val prev = state[provider] ?: ProviderFailoverPolicyData()
+                val updated = ProviderFailoverPolicyData(autoSwitchOnLimit ?: prev.autoSwitchOnLimit, backupAccountIds?.toImmutableList() ?: prev.backupAccountIds)
+                state[provider] = updated
+                snapshotBefore[provider] = updated
+                return Result.success(snapshotBefore.toImmutableMap())
+            }
+        }
+        val (vm, _) = makeViewModel(repo = gatedRepo)
+        vm.loadAccountFailover()
+        advanceUntilIdle()
+
+        vm.setAutoSwitchOnLimit(AccountFailoverProvider.CLAUDE, true)
+        vm.setAutoSwitchOnLimit(AccountFailoverProvider.CODEX, true)
+        codexGate.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(vm.accountFailover.value.slices.first { it.provider == AccountFailoverProvider.CODEX }.autoSwitchOnLimit)
+
+        claudeGate.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(vm.accountFailover.value.slices.first { it.provider == AccountFailoverProvider.CLAUDE }.autoSwitchOnLimit)
+        assertTrue(vm.accountFailover.value.slices.first { it.provider == AccountFailoverProvider.CODEX }.autoSwitchOnLimit)
+
+        val noticeWithRec = DeskRealtimeEvent.ProviderLimitReached(
+            sessionId = "s2", projectId = null, provider = "agy", model = null, accountId = "acc-a0", accountLabel = null,
+            resetsAt = null, allBackupsLimited = false, recommendedBackupAccountId = "acc-a1", recommendedBackupAccountLabel = "Agy 1",
+            message = "limit", lastPrompt = null, timestampEpochMs = 200L,
+        )
+        vm.enableAutoSwitchFromLimitNotice(noticeWithRec)
+        advanceUntilIdle()
+        assertEquals(Triple(AccountFailoverProvider.AGY, true, listOf("acc-a1")), patchLogs.last())
+
+        vm.resetAccountFailoverForConnectionChange()
+        assertTrue(vm.accountFailover.value.slices.all { !it.autoSwitchOnLimit && it.backupAccounts.isEmpty() })
+        assertNull(vm.activeFailoverToast.value)
+        assertNull(vm.activeLimitNotice.value)
     }
 }

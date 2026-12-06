@@ -55,6 +55,8 @@ class AccountFailoverRepositoryImplTest {
                         windows = listOf(
                             RateLimitWindowDto(provider = "codex", accountId = "acc-x1", windowId = "5h", status = "limited", usedPercent = 100.0),
                             RateLimitWindowDto(provider = "codex", accountId = "acc-x2", windowId = "5h", status = "ok", usedPercent = 28.0),
+                            RateLimitWindowDto(provider = "claude", accountId = "acc-c1", windowId = "5h", status = "expired", usedPercent = 100.0, stale = false),
+                            RateLimitWindowDto(provider = "claude", accountId = "acc-c1", windowId = "7d", status = "limited", usedPercent = 100.0, stale = true),
                         ),
                     ),
                 )
@@ -88,8 +90,11 @@ class AccountFailoverRepositoryImplTest {
         assertEquals(listOf("acc-x1", "acc-x2"), loaded.policies[AccountFailoverProvider.CODEX]?.backupAccountIds)
         val x1 = loaded.accounts.first { it.id == "acc-x1" }
         val x2 = loaded.accounts.first { it.id == "acc-x2" }
+        val c1 = loaded.accounts.first { it.id == "acc-c1" }
         assertTrue(x1.isLimited)
         assertEquals(72, x2.remainingPercent)
+        assertFalse(c1.isLimited)
+        assertEquals(null, c1.remainingPercent)
 
         val toggled = repo.patchPolicy(AccountFailoverProvider.CODEX, autoSwitchOnLimit = true, backupAccountIds = null).getOrThrow()
         assertTrue(toggled[AccountFailoverProvider.CODEX]?.autoSwitchOnLimit == true)

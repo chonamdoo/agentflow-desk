@@ -19,47 +19,22 @@ enum class AccountFailoverProvider(val wire: String, val displayName: String) {
     }
 }
 
-@Immutable
-data class ProviderAccountItem(
-    val id: String,
-    val provider: AccountFailoverProvider,
-    val label: String,
-    val authMode: String,
-    val enabled: Boolean,
-    val priority: Int,
-    val remainingPercent: Int? = null,
-    val isLimited: Boolean = false,
-    val resetsAt: String? = null,
+@Immutable data class ProviderAccountItem(
+    val id: String, val provider: AccountFailoverProvider, val label: String, val authMode: String, val enabled: Boolean,
+    val priority: Int, val remainingPercent: Int? = null, val isLimited: Boolean = false, val resetsAt: String? = null,
 ) {
     val isSubscriptionCli: Boolean get() = authMode == "subscription_cli"
     val displayLabel: String get() = label.ifBlank { id }
 }
 
-@Immutable
-data class ProviderFailoverPolicyData(val autoSwitchOnLimit: Boolean = false, val backupAccountIds: ImmutableList<String> = persistentListOf())
-
-@Immutable
-data class AccountFailoverSnapshot(
-    val policies: ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData> = persistentMapOf(),
-    val accounts: ImmutableList<ProviderAccountItem> = persistentListOf(),
+@Immutable data class ProviderFailoverPolicyData(val autoSwitchOnLimit: Boolean = false, val backupAccountIds: ImmutableList<String> = persistentListOf())
+@Immutable data class AccountFailoverSnapshot(val policies: ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData> = persistentMapOf(), val accounts: ImmutableList<ProviderAccountItem> = persistentListOf())
+@Immutable data class ProviderFailoverSlice(
+    val provider: AccountFailoverProvider, val autoSwitchOnLimit: Boolean = false,
+    val backupAccounts: ImmutableList<ProviderAccountItem> = persistentListOf(), val availableAccounts: ImmutableList<ProviderAccountItem> = persistentListOf(),
+    val isSaving: Boolean = false, val errorMessage: String? = null,
 )
-
-@Immutable
-data class ProviderFailoverSlice(
-    val provider: AccountFailoverProvider,
-    val autoSwitchOnLimit: Boolean = false,
-    val backupAccounts: ImmutableList<ProviderAccountItem> = persistentListOf(),
-    val availableAccounts: ImmutableList<ProviderAccountItem> = persistentListOf(),
-    val isSaving: Boolean = false,
-    val errorMessage: String? = null,
-)
-
-@Immutable
-data class AccountFailoverUiState(
-    val isLoading: Boolean = false,
-    val errorMessage: String? = null,
-    val slices: ImmutableList<ProviderFailoverSlice> = AccountFailoverProjection.defaultSlices(),
-)
+@Immutable data class AccountFailoverUiState(val isLoading: Boolean = false, val errorMessage: String? = null, val slices: ImmutableList<ProviderFailoverSlice> = AccountFailoverProjection.defaultSlices())
 
 object FailoverNoticeCopy {
     const val SECTION_TITLE = "프로바이더 계정 자동 전환"

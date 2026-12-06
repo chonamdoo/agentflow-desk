@@ -30,8 +30,7 @@ fun AccountFailoverSectionPanel(
     onRemoveBackup: (AccountFailoverProvider, String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val state = stateProvider()
-    val tokens = AgentFlowTokens.colors
+    val state = stateProvider(); val tokens = AgentFlowTokens.colors
     Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         AccountFailoverHeader()
         if (state.isLoading && state.slices.all { it.backupAccounts.isEmpty() && it.availableAccounts.isEmpty() }) {
@@ -65,12 +64,8 @@ fun AccountFailoverHeader(modifier: Modifier = Modifier) {
 
 @Composable
 fun ProviderFailoverCard(
-    slice: ProviderFailoverSlice,
-    onToggleAutoSwitch: (Boolean) -> Unit,
-    onMoveBackup: (String, Int) -> Unit,
-    onAddBackup: (String) -> Unit,
-    onRemoveBackup: (String) -> Unit,
-    modifier: Modifier = Modifier,
+    slice: ProviderFailoverSlice, onToggleAutoSwitch: (Boolean) -> Unit, onMoveBackup: (String, Int) -> Unit,
+    onAddBackup: (String) -> Unit, onRemoveBackup: (String) -> Unit, modifier: Modifier = Modifier,
 ) {
     val observer = LocalAccountFailoverComposeObserver.current
     if (observer != null) SideEffect { observer("provider:${slice.provider.wire}") }
@@ -81,9 +76,7 @@ fun ProviderFailoverCard(
             subtitle = if (slice.autoSwitchOnLimit) "자동 전환 켜짐 · 백업 ${slice.backupAccounts.size}개" else "자동 전환 꺼짐 (기본값) · 한도 도달 시 확인",
             trailing = {
                 DsSwitch(
-                    checked = slice.autoSwitchOnLimit,
-                    onCheckedChange = onToggleAutoSwitch,
-                    enabled = !slice.isSaving,
+                    checked = slice.autoSwitchOnLimit, onCheckedChange = onToggleAutoSwitch, enabled = !slice.isSaving,
                     modifier = Modifier.testTag("failover-toggle-${slice.provider.wire}").semantics { stateDescription = if (slice.autoSwitchOnLimit) "켜짐" else "꺼짐" },
                 )
             },
@@ -136,7 +129,7 @@ private fun BackupAccountRow(
 
 @Composable
 private fun BackupIconButton(icon: ImageVector, contentDescription: String, tag: String, enabled: Boolean, tint: Color, onClick: () -> Unit) {
-    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(40.dp).testTag(tag)) { Icon(icon, contentDescription = contentDescription, tint = tint) }
+    IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(44.dp).testTag(tag)) { Icon(icon, contentDescription = contentDescription, tint = tint) }
 }
 
 @Composable
@@ -175,15 +168,14 @@ fun FailoverToastBanner(event: DeskRealtimeEvent.ProviderFailover, onOpenSetting
 fun LimitNoticeDialog(notice: DeskRealtimeEvent.ProviderLimitReached, onEnableAutoSwitch: () -> Unit, onOpenSettings: () -> Unit, onDismiss: () -> Unit) {
     val tokens = AgentFlowTokens.colors
     val providerDisplay = AccountFailoverProvider.fromWire(notice.provider)?.displayName ?: notice.provider
-    var doNotAskAgain by remember(notice.sessionId, notice.provider) { mutableStateOf(false) }
+    var doNotAskAgain by remember(notice.sessionId, notice.provider, notice.accountId, notice.timestampEpochMs) { mutableStateOf(false) }
     val title = if (notice.allBackupsLimited) FailoverNoticeCopy.allBackupsLimitedTitle(providerDisplay) else "$providerDisplay 사용 한도에 도달했습니다"
     val body = if (notice.allBackupsLimited) FailoverNoticeCopy.allBackupsLimitedBody(providerDisplay, notice.resetsAt) else buildString {
         append(notice.message.ifBlank { "사용 한도에 도달했습니다." })
         notice.resetsAt?.takeIf { it.isNotBlank() }?.let { append("\n초기화 예정: ").append(it) }
     }
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
+        onDismissRequest = onDismiss, title = { Text(title) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(body, style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)

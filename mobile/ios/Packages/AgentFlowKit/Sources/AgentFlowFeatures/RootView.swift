@@ -128,8 +128,8 @@ public struct RootView: View {
         }
         .screenBackground(palette)
         .safeAreaInset(edge: .top, spacing: 0) {
-            if hasTopShellBanner {
-                VStack(spacing: 0) {
+            VStack(spacing: 0) {
+                if hasTopShellBanner {
                     if stores.connection.state.requiresRepair {
                         HStack(spacing: AgentFlowSpace.u2) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -154,20 +154,9 @@ public struct RootView: View {
                         onResume: { stores.hostMode.send(.resume) },
                         onOpenDetail: { router.push(.hostModeResume) }
                     )
-                    if let toast = stores.accountFailover.state.activeFailoverToast {
-                        FailoverToastBannerView(
-                            event: toast,
-                            onOpenSettings: {
-                                stores.accountFailover.send(.dismissFailoverToast)
-                                router.push(.settings)
-                            },
-                            onDismiss: {
-                                stores.accountFailover.send(.dismissFailoverToast)
-                            }
-                        )
-                        .padding(.horizontal, AgentFlowSpace.u4)
-                        .padding(.vertical, AgentFlowSpace.u2)
-                    }
+                }
+                AccountFailoverToastHost(store: stores.accountFailover) {
+                    router.push(.settings)
                 }
             }
         }
@@ -213,6 +202,7 @@ public struct RootView: View {
         .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
             stores.orchestrator.send(.resetForConnectionChange)
             stores.healthStudio.send(.resetForConnectionChange)
+            stores.accountFailover.send(.resetForConnectionChange)
             if nextProfileId != nil {
                 stores.orchestrator.send(.load)
             }
@@ -223,32 +213,11 @@ public struct RootView: View {
                 stores.accountFailover.send(.receivedRealtime(event))
             }
         }
-        .sheet(
-            isPresented: Binding(
-                get: { stores.accountFailover.state.activeLimitNotice != nil },
-                set: { presented in
-                    if !presented {
-                        stores.accountFailover.send(.dismissLimitNotice)
-                    }
-                }
-            )
-        ) {
-            if let notice = stores.accountFailover.state.activeLimitNotice {
-                LimitReachedNoticeSheet(
-                    notice: notice,
-                    onEnableAutoSwitch: {
-                        stores.accountFailover.send(.enableAutoSwitchFromLimitNotice(rawProvider: notice.provider))
-                    },
-                    onOpenSettings: {
-                        stores.accountFailover.send(.dismissLimitNotice)
-                        router.push(.settings)
-                    },
-                    onDismiss: {
-                        stores.accountFailover.send(.dismissLimitNotice)
-                    }
-                )
+        .background(
+            AccountFailoverLimitSheetHost(store: stores.accountFailover) {
+                router.push(.settings)
             }
-        }
+        )
         .task(id: scenePhase == .active && stores.shouldPoll) {
             guard scenePhase == .active, stores.shouldPoll else { return }
             while !Task.isCancelled {
@@ -283,7 +252,6 @@ public struct RootView: View {
             || stores.hostMode.state.showsBootHoldBanner
             || stores.hostMode.state.showsQuarantineNotice
             || stores.hostMode.state.showsRemoteAlive
-            || stores.accountFailover.state.activeFailoverToast != nil
     }
 
     private func open(_ card: BoardCard) {

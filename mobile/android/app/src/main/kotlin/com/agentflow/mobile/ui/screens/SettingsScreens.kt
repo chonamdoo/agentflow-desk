@@ -196,7 +196,7 @@ fun SettingsScreen(
             }
         }
         if (host != null) {
-            item(key = "account-failover-panel") {
+            item(key = "account-failover-panel", contentType = "account-failover-panel") {
                 AccountFailoverSectionPanel(
                     stateProvider = accountFailoverState,
                     onRetryLoad = onLoadAccountFailover,

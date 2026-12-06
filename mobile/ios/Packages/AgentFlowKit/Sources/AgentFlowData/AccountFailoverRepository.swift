@@ -62,7 +62,12 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
     }
 
     private func summarizeQuota(windows: [UsageLimitsDTO.Window], provider: AccountFailoverProvider, accountId: String) -> (remainingPercent: Int?, isLimited: Bool, resetsAt: String?) {
-        let matching = windows.filter { AccountFailoverProvider(wire: $0.provider) == provider && ($0.accountId?.trimmingCharacters(in: .whitespacesAndNewlines) == accountId) }
+        let matching = windows.filter {
+            AccountFailoverProvider(wire: $0.provider) == provider && !($0.stale ?? false)
+                && $0.status.caseInsensitiveCompare("expired") != .orderedSame
+                && $0.status.caseInsensitiveCompare("stale") != .orderedSame
+                && ($0.accountId?.trimmingCharacters(in: .whitespacesAndNewlines) == accountId)
+        }
         guard !matching.isEmpty else { return (nil, false, nil) }
         let isLimited = matching.contains { $0.status.caseInsensitiveCompare("limited") == .orderedSame }
         let minRemaining = matching.compactMap { AccountFailoverProjection.remainingPercent(fromUsed: $0.usedPercent) }.min()

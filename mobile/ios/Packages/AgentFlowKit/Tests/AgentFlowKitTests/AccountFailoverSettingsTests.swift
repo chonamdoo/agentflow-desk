@@ -60,8 +60,14 @@ private actor FailoverServerStub {
     var patchedBodies: [[String: Any]] = []
     var rejectNextError: String?
 
+    var customUsageWindows: [[String: Any]]?
+
     func setRejectNext(_ message: String?) {
         rejectNextError = message
+    }
+
+    func setUsageWindows(_ windows: [[String: Any]]) {
+        customUsageWindows = windows
     }
 
     func handle(method: String, path: String, bodyData: Data?) throws -> (Int, Data) {
@@ -85,13 +91,11 @@ private actor FailoverServerStub {
             return (200, try JSONSerialization.data(withJSONObject: payload))
         }
         if path == "/api/usage/limits" && method == "GET" {
-            let payload: [String: Any] = [
-                "windows": [
-                    ["provider": "codex", "accountId": "acc-x1", "windowId": "5h", "label": "5h", "status": "limited", "usedPercent": 100.0],
-                    ["provider": "codex", "accountId": "acc-x2", "windowId": "5h", "label": "5h", "status": "ok", "usedPercent": 28.0],
-                ],
+            let windows = customUsageWindows ?? [
+                ["provider": "codex", "accountId": "acc-x1", "windowId": "5h", "label": "5h", "status": "limited", "usedPercent": 100.0],
+                ["provider": "codex", "accountId": "acc-x2", "windowId": "5h", "label": "5h", "status": "ok", "usedPercent": 28.0],
             ]
-            return (200, try JSONSerialization.data(withJSONObject: payload))
+            return (200, try JSONSerialization.data(withJSONObject: ["windows": windows]))
         }
         if path == "/api/settings" && method == "PATCH" {
             let json = (try? JSONSerialization.jsonObject(with: bodyData ?? Data())) as? [String: Any] ?? [:]
@@ -240,32 +244,7 @@ final class AccountFailoverSettingsTests: XCTestCase {
     func testTogglePersistenceAndBackupReorderThroughServerSettingsApi() async throws {
         let server = FailoverServerStub()
         let repo = try await makeRepo(server: server)
-        let store = AccountFailoverStore(
-            initialState: AccountFailoverState(),
-            reducer: AccountFailoverReducer()
-        ) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchAll:
-                    do {
-                        dispatch(.loaded(try await repo.load()))
-                    } catch {
-                        dispatch(.loadFailed(error.localizedDescription))
-                    }
-                case .patchPolicy(let provider, let autoSwitchOnLimit, let backupAccountIds):
-                    do {
-                        let policies = try await repo.patchPolicy(
-                            provider: provider,
-                            autoSwitchOnLimit: autoSwitchOnLimit,
-                            backupAccountIds: backupAccountIds
-                        )
-                        dispatch(.patchSucceeded(provider: provider, policies: policies))
-                    } catch {
-                        dispatch(.patchFailed(provider: provider, message: error.localizedDescription))
-                    }
-                }
-            }
-        }
+        let store = AppStores.makeAccountFailoverStore(accountFailoverRepo: repo)
 
         store.send(.load)
         for _ in 0..<40 {
@@ -476,5 +455,104 @@ final class AccountFailoverSettingsTests: XCTestCase {
             rootView: LimitReachedNoticeSheet(notice: limit, onEnableAutoSwitch: {}, onOpenSettings: {}, onDismiss: {}).frame(width: 375, height: 480)
         ).sizeThatFits(in: CGSize(width: 375, height: 480))
         XCTAssertGreaterThan(sheetSize.height, 100)
+    }
+
+    @MainActor
+    func testStaleAndExpiredUsageWindowsAreExcludedFromQuotaSummary() async throws {
+        let server = FailoverServerStub()
+        await server.setUsageWindows([
+            ["provider": "codex", "accountId": "acc-x1", "windowId": "5h", "label": "5h", "status": "expired", "usedPercent": 100.0, "stale": false],
+            ["provider": "codex", "accountId": "acc-x2", "windowId": "7d", "label": "7d", "status": "limited", "usedPercent": 100.0, "stale": true],
+        ])
+        let repo = try await makeRepo(server: server)
+        let snapshot = try await repo.load()
+        let x1 = try XCTUnwrap(snapshot.accounts.first { $0.id == "acc-x1" })
+        let x2 = try XCTUnwrap(snapshot.accounts.first { $0.id == "acc-x2" })
+        XCTAssertFalse(x1.isLimited)
+        XCTAssertNil(x1.remainingPercent)
+        XCTAssertFalse(x2.isLimited)
+        XCTAssertNil(x2.remainingPercent)
+        XCTAssertEqual(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: x1.remainingPercent, isLimited: x1.isLimited), "잔여량 미확인")
+    }
+
+    @MainActor
+    func testConcurrentPatchesStaleLoadResetAndRootIsolationParity() throws {
+        let reducer = AccountFailoverReducer()
+        let initialSnapshot = AccountFailoverSnapshot(
+            policies: [
+                .claude: ProviderFailoverPolicyData(autoSwitchOnLimit: false, backupAccountIds: ["acc-c1"]),
+                .codex: ProviderFailoverPolicyData(autoSwitchOnLimit: false, backupAccountIds: ["acc-x1"]),
+            ],
+            accounts: [
+                ProviderAccountItem(id: "acc-c1", provider: .claude, label: "Claude 1", authMode: "subscription_cli", enabled: true, priority: 0),
+                ProviderAccountItem(id: "acc-x1", provider: .codex, label: "Codex 1", authMode: "subscription_cli", enabled: true, priority: 0),
+                ProviderAccountItem(id: "acc-a1", provider: .agy, label: "Agy 1", authMode: "subscription_cli", enabled: true, priority: 0),
+            ]
+        )
+        var state = reducer.reduce(state: AccountFailoverState(), intent: .load).state
+        state = reducer.reduce(state: state, intent: .loaded(initialSnapshot, generation: state.loadGeneration, startEpoch: 0)).state
+
+        let claudePatch = reducer.reduce(state: state, intent: .setAutoSwitch(provider: .claude, enabled: true))
+        state = claudePatch.state
+        let codexPatch = reducer.reduce(state: state, intent: .setAutoSwitch(provider: .codex, enabled: true))
+        state = codexPatch.state
+        guard case .patchPolicy(.claude, _, _, let claudeGen, _) = claudePatch.effects.first,
+              case .patchPolicy(.codex, _, _, let codexGen, _) = codexPatch.effects.first else {
+            return XCTFail("Expected patch effects")
+        }
+        state = reducer.reduce(state: state, intent: .patchSucceeded(provider: .codex, policies: [.claude: ProviderFailoverPolicyData(autoSwitchOnLimit: false, backupAccountIds: ["acc-c1"]), .codex: ProviderFailoverPolicyData(autoSwitchOnLimit: true, backupAccountIds: ["acc-x1"])], generation: codexGen)).state
+        state = reducer.reduce(state: state, intent: .patchSucceeded(provider: .claude, policies: [.claude: ProviderFailoverPolicyData(autoSwitchOnLimit: true, backupAccountIds: ["acc-c1"]), .codex: ProviderFailoverPolicyData(autoSwitchOnLimit: false, backupAccountIds: ["acc-x1"])], generation: claudeGen)).state
+        XCTAssertEqual(state.snapshot.policies[.claude]?.autoSwitchOnLimit, true)
+        XCTAssertEqual(state.snapshot.policies[.codex]?.autoSwitchOnLimit, true)
+
+        let limitNotice = ProviderLimitReachedNotice(sessionId: "s1", projectId: nil, provider: "agy", model: nil, accountId: "acc-a0", accountLabel: nil, resetsAt: nil, allBackupsLimited: false, recommendedBackupAccountId: "acc-a1", recommendedBackupAccountLabel: "Agy 1", message: "limit", lastPrompt: nil)
+        let enableRes = reducer.reduce(state: state, intent: .enableAutoSwitchFromLimitNotice(limitNotice))
+        guard case .patchPolicy(.agy, true, ["acc-a1"], let agyGen, true) = enableRes.effects.first else {
+            return XCTFail("Expected recommendedBackupAccountId when backups empty")
+        }
+        let failedShell = reducer.reduce(state: enableRes.state, intent: .patchFailed(provider: .agy, message: "403 readonly", generation: agyGen, fromLimitNotice: true)).state
+        XCTAssertEqual(failedShell.shellErrorMessage, "403 readonly")
+        let resetState = reducer.reduce(state: failedShell, intent: .resetForConnectionChange).state
+        XCTAssertTrue(resetState.snapshot.policies.isEmpty)
+        XCTAssertNil(resetState.shellErrorMessage)
+        XCTAssertNotEqual(limitNotice.id, ProviderLimitReachedNotice(sessionId: "s1", projectId: nil, provider: "codex", model: nil, accountId: "acc-x1", accountLabel: nil, resetsAt: nil, allBackupsLimited: false, recommendedBackupAccountId: nil, recommendedBackupAccountLabel: nil, message: "limit", lastPrompt: nil).id)
+
+        #if os(macOS)
+        final class EmptyRepo: AccountFailoverRepository, @unchecked Sendable {
+            func load() async throws -> AccountFailoverSnapshot { AccountFailoverSnapshot() }
+            func patchPolicy(provider: AccountFailoverProvider, autoSwitchOnLimit: Bool?, backupAccountIds: [String]?) async throws -> [AccountFailoverProvider: ProviderFailoverPolicyData] { [:] }
+        }
+        let store = AppStores.makeAccountFailoverStore(accountFailoverRepo: EmptyRepo())
+        let outerCounter = BodyEvaluationCounter()
+        struct OuterShellStub: View {
+            let store: AccountFailoverStore
+            let counter: BodyEvaluationCounter
+            var body: some View {
+                let _ = counter.record("outerShell")
+                VStack {
+                    AccountFailoverToastHost(store: store, onOpenSettings: {})
+                    AccountFailoverSettingsContainer(store: store)
+                }
+                .background(AccountFailoverLimitSheetHost(store: store, onOpenSettings: {}))
+            }
+        }
+        let host = NSHostingController(rootView: OuterShellStub(store: store, counter: outerCounter).frame(width: 375, height: 600))
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 375, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        win.contentViewController = host
+        win.makeKeyAndOrderFront(nil)
+        win.layoutIfNeeded()
+        win.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let baseline = outerCounter.value(for: "outerShell")
+        store.send(.loaded(initialSnapshot, generation: store.state.loadGeneration, startEpoch: 0))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        host.view.layoutSubtreeIfNeeded()
+        store.send(.setAutoSwitch(provider: .codex, enabled: true))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        host.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(outerCounter.value(for: "outerShell"), baseline)
+        win.close()
+        #endif
     }
 }

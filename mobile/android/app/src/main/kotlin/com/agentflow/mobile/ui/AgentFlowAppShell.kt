@@ -358,9 +358,12 @@ fun AgentFlowAppShell(
     val currentTab = TopLevelTab.entries.firstOrNull { it.destination == currentKey }
     val unread = NotificationProjection.project(snapshot?.notifications.orEmpty(), NotificationFilter.ALL, lastRead).unreadCount
     val pendingConfirmCount = BoardProjection.project(snapshot?.boardCards.orEmpty(), BoardFilter.ALL).titleCount
-    val connected = homeState.activeHost != null
-    LaunchedEffect(connected) {
-        settingsViewModel.syncRealtime(connected)
+    val activeHost = homeState.activeHost
+    val connected = activeHost != null
+    val realtimeConnected = connected && !homeState.authExpired
+    LaunchedEffect(activeHost?.id, activeHost?.baseUrl, homeState.authExpired) {
+        settingsViewModel.resetAccountFailoverForConnectionChange()
+        settingsViewModel.syncRealtime(realtimeConnected)
     }
     val effectiveHostStatus = qaState.hostStatus ?: snapshot?.hostMode
         ?.takeIf { it != com.agentflow.mobile.core.model.HostMode.NORMAL }
@@ -1127,7 +1130,7 @@ fun AgentFlowAppShell(
     activeLimitNotice?.let { limitNotice ->
         LimitNoticeDialog(
             notice = limitNotice,
-            onEnableAutoSwitch = { settingsViewModel.enableAutoSwitchFromLimitNotice(limitNotice.provider) },
+            onEnableAutoSwitch = { settingsViewModel.enableAutoSwitchFromLimitNotice(limitNotice) },
             onOpenSettings = {
                 settingsViewModel.dismissLimitNotice()
                 push(AppDestination.Settings)

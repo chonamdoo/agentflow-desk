@@ -44,16 +44,10 @@ class AccountFailoverRepositoryImpl @Inject constructor(
 
     override suspend fun patchPolicy(provider: AccountFailoverProvider, autoSwitchOnLimit: Boolean?, backupAccountIds: List<String>?): Result<ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData>> = runCatching {
         if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
-        val patch = buildJsonObject {
-            putJsonObject("providers") {
-                putJsonObject("accountFailover") {
-                    putJsonObject(provider.wire) {
-                        autoSwitchOnLimit?.let { put("autoSwitchOnLimit", it) }
-                        backupAccountIds?.let { ids -> putJsonArray("backupAccountIds") { ids.forEach(::add) } }
-                    }
-                }
-            }
-        }
+        val patch = buildJsonObject { putJsonObject("providers") { putJsonObject("accountFailover") { putJsonObject(provider.wire) {
+            autoSwitchOnLimit?.let { put("autoSwitchOnLimit", it) }
+            backupAccountIds?.let { ids -> putJsonArray("backupAccountIds") { ids.forEach(::add) } }
+        } } } }
         val res = api.patchSettings(patch)
         if (res.code() == 401) throw UnauthorizedSessionException()
         val body = res.body()
@@ -73,7 +67,13 @@ class AccountFailoverRepositoryImpl @Inject constructor(
     private data class AccountQuotaSummary(val remainingPercent: Int?, val isLimited: Boolean, val resetsAt: String?)
 
     private fun summarizeQuota(windows: List<RateLimitWindowDto>, provider: AccountFailoverProvider, accountId: String): AccountQuotaSummary {
-        val matching = windows.filter { AccountFailoverProvider.fromWire(it.provider) == provider && !it.stale && it.accountId?.trim() == accountId }
+        val matching = windows.filter {
+            AccountFailoverProvider.fromWire(it.provider) == provider &&
+                !it.stale &&
+                !it.status.equals("expired", ignoreCase = true) &&
+                !it.status.equals("stale", ignoreCase = true) &&
+                it.accountId?.trim() == accountId
+        }
         if (matching.isEmpty()) return AccountQuotaSummary(null, false, null)
         return AccountQuotaSummary(
             remainingPercent = matching.mapNotNull { AccountFailoverProjection.remainingPercentFromUsed(it.usedPercent) }.minOrNull(),
