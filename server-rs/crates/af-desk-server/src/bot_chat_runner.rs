@@ -3328,10 +3328,15 @@ struct ResolvedSubagentSlot {
     profile_dir: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct SubagentPoolResolution {
     slots: Vec<ResolvedSubagentSlot>,
     failover_candidates: Vec<ResolvedSubagentSlot>,
+    same_provider_backups: BTreeMap<String, Vec<ResolvedSubagentSlot>>,
+    account_failover: af_desk_db::AccountFailoverSettingsData,
+    class_b_disabled: bool,
+    account_auth_modes: BTreeMap<String, String>,
+    account_labels: BTreeMap<String, String>,
     max_concurrency: u8,
     failover_on_limit: bool,
     primary_limited: bool,
@@ -3339,7 +3344,23 @@ struct SubagentPoolResolution {
     default_account_by_provider: BTreeMap<String, String>,
 }
 
+struct FailoverCursor<'a> {
+    from_provider: &'a str,
+    from_account_id: Option<&'a str>,
+    effective_from: Option<&'a str>,
+    attempted: Vec<String>,
+    attempted_providers: Vec<String>,
+}
+
 impl SubagentPoolResolution {
+    fn empty() -> Self {
+        Self {
+            class_b_disabled: crate::account_failover::is_class_b_account_failover_disabled(),
+            max_concurrency: 1,
+            ..Self::default()
+        }
+    }
+
     fn effective_account_id<'a>(
         &'a self,
         provider: &str,
@@ -3350,6 +3371,115 @@ impl SubagentPoolResolution {
                 .get(provider)
                 .map(String::as_str)
         })
+    }
+
+    fn account_label(&self, account_id: Option<&str>) -> Option<String> {
+        account_id
+            .and_then(|id| self.account_labels.get(id))
+            .cloned()
+    }
+
+    fn begin_failover<'a>(
+        &'a self,
+        from_provider: &'a str,
+        from_account_id: Option<&'a str>,
+        effective_from: Option<&'a str>,
+    ) -> FailoverCursor<'a> {
+        FailoverCursor {
+            from_provider,
+            from_account_id,
+            effective_from,
+            attempted: effective_from
+                .map(|id| vec![id.to_string()])
+                .unwrap_or_default(),
+            attempted_providers: vec![
+                normalize_provider_id(&from_provider.to_ascii_lowercase()).to_string(),
+            ],
+        }
+    }
+
+    fn auth_mode(&self, candidate: &ResolvedSubagentSlot) -> Option<&str> {
+        candidate
+            .account_id
+            .as_deref()
+            .and_then(|id| self.account_auth_modes.get(id))
+            .map(String::as_str)
+    }
+
+    fn candidate_allowed(
+        &self,
+        cursor: &FailoverCursor<'_>,
+        candidate: &ResolvedSubagentSlot,
+    ) -> bool {
+        crate::account_failover::is_bot_failover_candidate_allowed(
+            &crate::account_failover::BotFailoverGateQuery {
+                settings: &self.account_failover,
+                from_provider: cursor.from_provider,
+                from_account_id: cursor.from_account_id,
+                effective_from_account_id: cursor.effective_from,
+                candidate_provider: &candidate.harness,
+                candidate_account_id: candidate.account_id.as_deref(),
+                candidate_auth_mode: self.auth_mode(candidate),
+                attempted_account_ids: &cursor.attempted,
+                attempted_subscription_providers: &cursor.attempted_providers,
+                class_b_disabled: self.class_b_disabled,
+            },
+        )
+    }
+
+    fn claim_candidate(
+        &self,
+        cursor: &mut FailoverCursor<'_>,
+        candidate: &ResolvedSubagentSlot,
+    ) -> bool {
+        if !self.candidate_allowed(cursor, candidate) {
+            return false;
+        }
+        if let Some(ref cid) = candidate.account_id {
+            cursor.attempted.push(cid.clone());
+        }
+        if self.auth_mode(candidate) != Some("api_key") {
+            let p = normalize_provider_id(&candidate.harness.to_ascii_lowercase()).to_string();
+            if !cursor.attempted_providers.iter().any(|ex| ex == &p) {
+                cursor.attempted_providers.push(p);
+            }
+        }
+        true
+    }
+
+    fn endpoint_meta(
+        &self,
+        provider: &str,
+        account_id: Option<&str>,
+        model: Option<&str>,
+    ) -> crate::account_failover::FailoverEndpointMeta {
+        crate::account_failover::FailoverEndpointMeta {
+            provider: provider.to_string(),
+            account_id: account_id.map(str::to_string),
+            account_label: self.account_label(account_id),
+            model: model.map(str::to_string),
+        }
+    }
+
+    fn eligible_candidates(&self, cursor: &FailoverCursor<'_>) -> Vec<ResolvedSubagentSlot> {
+        let norm_from =
+            normalize_provider_id(&cursor.from_provider.to_ascii_lowercase()).to_string();
+        let same = self
+            .same_provider_backups
+            .get(&norm_from)
+            .into_iter()
+            .flatten();
+        let mut out: Vec<ResolvedSubagentSlot> = Vec::new();
+        for cand in same.chain(self.failover_candidates.iter()) {
+            if self.candidate_allowed(cursor, cand)
+                && !out
+                    .iter()
+                    .any(|ex| ex.harness == cand.harness && ex.account_id == cand.account_id)
+            {
+                out.push(cand.clone());
+            }
+        }
+        out
     }
 }
 
@@ -3377,34 +3507,13 @@ fn normalize_valid_effort(raw: Option<&str>) -> Option<String> {
     matches!(norm.as_str(), "low" | "medium" | "high" | "xhigh").then_some(norm)
 }
 
-fn is_window_unexpired_limited(window: &RateLimitWindowRecord, now_ms: i64) -> bool {
-    if !window.status.eq_ignore_ascii_case("limited") {
-        return false;
-    }
-    window
-        .resets_at
-        .as_deref()
-        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw.trim()).ok())
-        .is_some_and(|dt| dt.timestamp_millis() > now_ms)
-}
-
 fn is_account_rate_limited(
     windows: &[RateLimitWindowRecord],
     harness: &str,
     account_id: Option<&str>,
     now_ms: i64,
 ) -> bool {
-    let norm_h = normalize_provider_id(&harness.to_ascii_lowercase()).to_string();
-    let target_account = account_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("default:{norm_h}"));
-    windows.iter().any(|w| {
-        normalize_provider_id(&w.provider.to_ascii_lowercase()) == norm_h
-            && w.account_id == target_account
-            && is_window_unexpired_limited(w, now_ms)
-    })
+    crate::account_failover::is_account_rate_limited(windows, harness, account_id, now_ms)
 }
 
 fn account_is_auth_ready(acc: &Value, secret_keys: &BTreeMap<String, Value>) -> bool {
@@ -3569,6 +3678,7 @@ fn resolve_explicit_subagent_slots(
     resolved
 }
 
+#[cfg(test)]
 fn is_same_subscription(
     slot: &ResolvedSubagentSlot,
     provider: &str,
@@ -3640,36 +3750,24 @@ fn resolve_subagent_pool_on_db(
     depth: u8,
 ) -> Result<SubagentPoolResolution, DbError> {
     if depth > 0 {
-        return Ok(SubagentPoolResolution {
-            slots: Vec::new(),
-            failover_candidates: Vec::new(),
-            max_concurrency: 1,
-            failover_on_limit: false,
-            primary_limited: false,
-            effective_primary_account_id: None,
-            default_account_by_provider: BTreeMap::new(),
-        });
+        return Ok(SubagentPoolResolution::empty());
     }
     let config = db.get_bot_subagent_config(bot_id)?.unwrap_or_default();
     if config.mode == SUBAGENT_MODE_OFF {
-        return Ok(SubagentPoolResolution {
-            slots: Vec::new(),
-            failover_candidates: Vec::new(),
-            max_concurrency: 1,
-            failover_on_limit: false,
-            primary_limited: false,
-            effective_primary_account_id: None,
-            default_account_by_provider: BTreeMap::new(),
-        });
+        return Ok(SubagentPoolResolution::empty());
     }
 
     let disabled = read_disabled_providers(data_dir);
+    let account_failover = af_desk_db::read_account_failover_settings_from_dir(data_dir);
+    let class_b_disabled = crate::account_failover::is_class_b_account_failover_disabled();
     let accounts = db.list_provider_accounts().unwrap_or_default();
     let windows = db.usage_limits().map(|r| r.windows).unwrap_or_default();
     let secret_keys = read_vault_secret_keys(data_dir);
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     let mut default_account_by_provider: BTreeMap<String, String> = BTreeMap::new();
+    let mut account_auth_modes: BTreeMap<String, String> = BTreeMap::new();
+    let mut account_labels: BTreeMap<String, String> = BTreeMap::new();
     for acc in &accounts {
         if acc.get("enabled").and_then(Value::as_bool) != Some(true)
             || acc.get("archivedAt").is_some_and(|v| !v.is_null())
@@ -3684,6 +3782,17 @@ fn resolve_subagent_pool_on_db(
         else {
             continue;
         };
+        if let Some(mode) = acc.get("authMode").and_then(Value::as_str) {
+            account_auth_modes.insert(id.to_string(), mode.to_string());
+        }
+        if let Some(label) = acc
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            account_labels.insert(id.to_string(), label.to_string());
+        }
         let Some(kind) = acc.get("providerKind").and_then(Value::as_str) else {
             continue;
         };
@@ -3697,6 +3806,42 @@ fn resolve_subagent_pool_on_db(
 
     let eligible_accounts =
         collect_eligible_accounts(&accounts, &disabled, &windows, &secret_keys, now_ms);
+    let mut same_provider_backups: BTreeMap<String, Vec<ResolvedSubagentSlot>> = BTreeMap::new();
+    if !class_b_disabled {
+        for &prov in af_desk_db::ACCOUNT_FAILOVER_PROVIDERS {
+            let Some(policy) = account_failover
+                .policy_for(prov)
+                .filter(|p| p.auto_switch_on_limit)
+            else {
+                continue;
+            };
+            let ordered: Vec<ResolvedSubagentSlot> = policy
+                .backup_account_ids
+                .iter()
+                .filter(|id| {
+                    account_auth_modes.get(*id).map(String::as_str) == Some("subscription_cli")
+                })
+                .filter_map(|id| {
+                    eligible_accounts
+                        .iter()
+                        .find(|a| a.id == *id && a.harness == prov)
+                })
+                .enumerate()
+                .map(|(slot, elig)| ResolvedSubagentSlot {
+                    slot,
+                    harness: elig.harness.clone(),
+                    model: elig.default_model.clone(),
+                    account_id: Some(elig.id.clone()),
+                    role: elig.label.clone(),
+                    effort: elig.default_effort.clone(),
+                    profile_dir: elig.profile_dir.clone(),
+                })
+                .collect();
+            if !ordered.is_empty() {
+                same_provider_backups.insert(prov.to_string(), ordered);
+            }
+        }
+    }
     let explicit_slots = resolve_explicit_subagent_slots(
         &config.sub_agents,
         &accounts,
@@ -3771,6 +3916,11 @@ fn resolve_subagent_pool_on_db(
     Ok(SubagentPoolResolution {
         slots,
         failover_candidates,
+        same_provider_backups,
+        account_failover,
+        class_b_disabled,
+        account_auth_modes,
+        account_labels,
         max_concurrency: config.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8),
         failover_on_limit: config.failover_on_limit,
         primary_limited,
@@ -3793,6 +3943,18 @@ fn contains_standalone_429(lower: &str) -> bool {
 }
 
 fn is_rate_limit_turn_error(err: &CliTurnError) -> bool {
+    if matches!(
+        err.code,
+        "auth_required"
+            | "invalid_api_key"
+            | "login_required"
+            | "unauthorized"
+            | "turn_cancelled"
+            | "estop_active"
+            | "bot_not_active"
+    ) {
+        return false;
+    }
     if err.code == "usage_limit_reached" {
         return true;
     }
@@ -4140,8 +4302,24 @@ fn build_failover_tool_event(
     to_provider: &str,
     to_model: Option<&str>,
     to_account_id: Option<&str>,
+    pool: Option<&SubagentPoolResolution>,
 ) -> Value {
-    let summary = format!("{from_provider} 한도 도달로 {to_provider} 전환");
+    let summary = if normalize_provider_id(&from_provider.to_ascii_lowercase())
+        == normalize_provider_id(&to_provider.to_ascii_lowercase())
+    {
+        let label_of = |acc: Option<&str>, prov: &str| {
+            pool.and_then(|p| p.account_label(acc))
+                .or_else(|| acc.map(str::to_string))
+                .unwrap_or_else(|| prov.to_string())
+        };
+        crate::account_failover::format_bot_same_provider_failover_summary(
+            from_provider,
+            &label_of(from_account_id, from_provider),
+            &label_of(to_account_id, to_provider),
+        )
+    } else {
+        format!("{from_provider} 한도 도달로 {to_provider} 전환")
+    };
     let detail = format!(
         "{from_provider} → {}",
         provider_model_detail(to_provider, to_model)
@@ -4163,6 +4341,71 @@ fn build_failover_tool_event(
         "detail": detail,
         "summary": summary,
     })
+}
+
+async fn set_bot_account_rate_limit(
+    db: &Arc<DeskDb>,
+    provider: &str,
+    account_id: Option<&str>,
+    resets_at: Option<&str>,
+    limited: bool,
+) {
+    let (p, a, r) = (
+        provider.to_string(),
+        account_id.map(str::to_string),
+        resets_at.map(str::to_string),
+    );
+    let _ = run_db(db, move |d| {
+        crate::account_failover::set_account_rate_limit(
+            d,
+            &p,
+            a.as_deref(),
+            r.as_deref(),
+            limited,
+            None,
+        );
+        Ok(())
+    })
+    .await;
+}
+
+async fn emit_bot_failover_realtime_event(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    pool: &SubagentPoolResolution,
+    from: (&str, Option<&str>, Option<&str>),
+    to: Option<(&str, Option<&str>, Option<&str>)>,
+    reason: &str,
+    resets_at: Option<&str>,
+) {
+    let from_meta = pool.endpoint_meta(from.0, from.1, from.2);
+    let to_meta = to.map(|(p, a, m)| pool.endpoint_meta(p, a, m));
+    let project_id = turn
+        .bot
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let payload = crate::account_failover::build_failover_event_payload(
+        &crate::account_failover::FailoverEventInput {
+            scope: "bot",
+            reason,
+            from: &from_meta,
+            to: to_meta.as_ref(),
+            resets_at,
+            target_id: turn.bot_id(),
+            project_id,
+        },
+    );
+    let appended = run_db(&runtime.db, move |db| {
+        db.append_event(None, "provider.failover", &payload)?;
+        Ok(())
+    })
+    .await
+    .is_ok();
+    if appended {
+        sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
+    }
 }
 
 fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec<PathBuf> {
@@ -4482,13 +4725,34 @@ async fn run_pass_with_failover_and_evidence(
 
     let effective_failed_account =
         pool.effective_account_id(&primary_cli.provider, primary_cli.account_id.as_deref());
-    for candidate in &pool.failover_candidates {
-        if is_same_subscription(
-            candidate,
-            &primary_cli.provider,
-            primary_cli.account_id.as_deref(),
-            effective_failed_account,
-        ) {
+    let mut cursor = pool.begin_failover(
+        &primary_cli.provider,
+        primary_cli.account_id.as_deref(),
+        effective_failed_account,
+    );
+    let primary_resets_at = crate::account_failover::extract_reset_hint(
+        first_err.resets_at.as_deref(),
+        &first_err.message,
+    );
+    set_bot_account_rate_limit(
+        &runtime.db,
+        &primary_cli.provider,
+        effective_failed_account,
+        primary_resets_at.as_deref(),
+        true,
+    )
+    .await;
+    let from_ep = (
+        primary_cli.provider.as_str(),
+        effective_failed_account,
+        primary_cli.model.as_deref(),
+    );
+    let candidates = pool.eligible_candidates(&cursor);
+    let mut earliest_resets_at = primary_resets_at.clone();
+    let mut last_err = (first_err, first_evidence);
+    let mut tried_same_provider = false;
+    for candidate in &candidates {
+        if !pool.claim_candidate(&mut cursor, candidate) {
             continue;
         }
         let Ok(backup_cli) = resolve_cli_for_slot(
@@ -4507,10 +4771,13 @@ async fn run_pass_with_failover_and_evidence(
         else {
             continue;
         };
+        if backup_cli.provider == primary_cli.provider {
+            tried_same_provider = true;
+        }
         let failover_turn_id = format!("{}:failover", req.turn_id);
         let backup_attempt = backup_cli
             .run_pass_output_with_evidence(
-                BotPassCancel::for_turn(runtime, turn, cancel),
+                BotPassCancel::for_turn(runtime, turn, cancel.as_deref_mut()),
                 BotPassParams {
                     thread_id: req.thread_id,
                     turn_id: &failover_turn_id,
@@ -4529,14 +4796,37 @@ async fn run_pass_with_failover_and_evidence(
             .await;
         match backup_attempt {
             Ok(output) => {
+                set_bot_account_rate_limit(
+                    &runtime.db,
+                    &backup_cli.provider,
+                    backup_cli.account_id.as_deref(),
+                    None,
+                    false,
+                )
+                .await;
                 let failover_event = build_failover_tool_event(
                     &primary_cli.provider,
                     primary_cli.model.as_deref(),
-                    primary_cli.account_id.as_deref(),
+                    effective_failed_account,
                     &backup_cli.provider,
                     backup_cli.model.as_deref(),
                     backup_cli.account_id.as_deref(),
+                    Some(pool),
                 );
+                emit_bot_failover_realtime_event(
+                    runtime,
+                    turn,
+                    pool,
+                    from_ep,
+                    Some((
+                        &backup_cli.provider,
+                        backup_cli.account_id.as_deref(),
+                        backup_cli.model.as_deref(),
+                    )),
+                    "usage_limit_reached",
+                    primary_resets_at.as_deref(),
+                )
+                .await;
                 return Ok(PassOutputWithFailover {
                     text: output.text,
                     resume_token: output.resume_token,
@@ -4550,11 +4840,49 @@ async fn run_pass_with_failover_and_evidence(
                 });
             }
             Err((backup_err, backup_evidence)) => {
+                if is_rate_limit_turn_error(&backup_err) {
+                    let b_reset = crate::account_failover::extract_reset_hint(
+                        backup_err.resets_at.as_deref(),
+                        &backup_err.message,
+                    );
+                    set_bot_account_rate_limit(
+                        &runtime.db,
+                        &backup_cli.provider,
+                        backup_cli.account_id.as_deref(),
+                        b_reset.as_deref(),
+                        true,
+                    )
+                    .await;
+                    earliest_resets_at = crate::account_failover::earliest_rfc3339(
+                        earliest_resets_at.as_deref(),
+                        b_reset.as_deref(),
+                    );
+                    last_err = (backup_err, backup_evidence);
+                    continue;
+                }
                 return Err((backup_err, backup_evidence));
             }
         }
     }
-    Err((first_err, first_evidence))
+    if tried_same_provider
+        || (!pool.class_b_disabled
+            && pool
+                .account_failover
+                .policy_for(&primary_cli.provider)
+                .is_some_and(|p| p.auto_switch_on_limit && !p.backup_account_ids.is_empty()))
+    {
+        emit_bot_failover_realtime_event(
+            runtime,
+            turn,
+            pool,
+            from_ep,
+            None,
+            "all_exhausted",
+            earliest_resets_at.as_deref(),
+        )
+        .await;
+    }
+    Err(last_err)
 }
 
 struct SubagentTaskOutcome {
@@ -4692,22 +5020,30 @@ async fn run_single_subagent_task(
                 return Err(err);
             }
             if pool.failover_on_limit && is_rate_limit_turn_error(&err) {
+                let first_reset = crate::account_failover::extract_reset_hint(
+                    err.resets_at.as_deref(),
+                    &err.message,
+                );
                 let mut retried = Err(err);
-                let effective_failed_account =
-                    pool.effective_account_id(&used_provider, used_account.as_deref());
-                for candidate in &pool.failover_candidates {
-                    if is_same_subscription(
-                        candidate,
-                        &used_provider,
-                        used_account.as_deref(),
-                        effective_failed_account,
-                    ) {
+                let eff = pool.effective_account_id(&used_provider, used_account.as_deref());
+                set_bot_account_rate_limit(
+                    &runtime.db,
+                    &used_provider,
+                    eff,
+                    first_reset.as_deref(),
+                    true,
+                )
+                .await;
+                let from_ep = (used_provider.as_str(), eff, used_model.as_deref());
+                let mut cursor = pool.begin_failover(&used_provider, used_account.as_deref(), eff);
+                for candidate in pool.eligible_candidates(&cursor) {
+                    if !pool.claim_candidate(&mut cursor, &candidate) {
                         continue;
                     }
                     let Ok(mut backup_cli) = resolve_cli_for_slot(
                         runtime,
                         turn,
-                        candidate,
+                        &candidate,
                         SlotCliContext {
                             context: None,
                             instructions: base_instructions.clone(),
@@ -4746,16 +5082,61 @@ async fn run_single_subagent_task(
                             },
                         )
                         .await;
-                    failover_from = Some((
-                        used_provider.clone(),
-                        used_model.clone(),
-                        used_account.clone(),
-                    ));
-                    used_provider = backup_cli.provider.clone();
-                    used_model = backup_cli.model.clone();
-                    used_account = backup_cli.account_id.clone();
+                    if backup_res.is_ok() {
+                        set_bot_account_rate_limit(
+                            &runtime.db,
+                            &backup_cli.provider,
+                            backup_cli.account_id.as_deref(),
+                            None,
+                            false,
+                        )
+                        .await;
+                        emit_bot_failover_realtime_event(
+                            runtime,
+                            turn,
+                            pool,
+                            from_ep,
+                            Some((
+                                &backup_cli.provider,
+                                backup_cli.account_id.as_deref(),
+                                backup_cli.model.as_deref(),
+                            )),
+                            "usage_limit_reached",
+                            first_reset.as_deref(),
+                        )
+                        .await;
+                        failover_from = Some((
+                            used_provider.clone(),
+                            used_model.clone(),
+                            used_account.clone(),
+                        ));
+                        used_provider = backup_cli.provider.clone();
+                        used_model = backup_cli.model.clone();
+                        used_account = backup_cli.account_id.clone();
+                        retried = backup_res;
+                        break;
+                    }
+                    let is_lim = backup_res.as_ref().is_err_and(is_rate_limit_turn_error);
+                    if let Err(ref be) = backup_res
+                        && is_lim
+                    {
+                        let b_reset = crate::account_failover::extract_reset_hint(
+                            be.resets_at.as_deref(),
+                            &be.message,
+                        );
+                        set_bot_account_rate_limit(
+                            &runtime.db,
+                            &backup_cli.provider,
+                            backup_cli.account_id.as_deref(),
+                            b_reset.as_deref(),
+                            true,
+                        )
+                        .await;
+                    }
                     retried = backup_res;
-                    break;
+                    if !is_lim {
+                        break;
+                    }
                 }
                 retried
             } else {
@@ -5128,19 +5509,13 @@ async fn run_bot_passes(
             .effective_primary_account_id
             .as_deref()
             .or(cli.account_id.as_deref());
-        for candidate in &pool.failover_candidates {
-            if is_same_subscription(
-                candidate,
-                &cli.provider,
-                cli.account_id.as_deref(),
-                effective_primary,
-            ) {
-                continue;
-            }
+        let cursor =
+            pool.begin_failover(&cli.provider, cli.account_id.as_deref(), effective_primary);
+        for candidate in pool.eligible_candidates(&cursor) {
             let Ok(backup_cli) = resolve_cli_for_slot(
                 runtime,
                 turn,
-                candidate,
+                &candidate,
                 SlotCliContext {
                     context: None,
                     instructions: cli.instructions.clone(),
@@ -5156,11 +5531,26 @@ async fn run_bot_passes(
             tool_events.push(build_failover_tool_event(
                 &cli.provider,
                 cli.model.as_deref(),
-                cli.account_id.as_deref(),
+                effective_primary,
                 &backup_cli.provider,
                 backup_cli.model.as_deref(),
                 backup_cli.account_id.as_deref(),
+                Some(&pool),
             ));
+            emit_bot_failover_realtime_event(
+                runtime,
+                turn,
+                &pool,
+                (&cli.provider, effective_primary, cli.model.as_deref()),
+                Some((
+                    &backup_cli.provider,
+                    backup_cli.account_id.as_deref(),
+                    backup_cli.model.as_deref(),
+                )),
+                "usage_limit_reached",
+                None,
+            )
+            .await;
             cli = backup_cli;
             break;
         }

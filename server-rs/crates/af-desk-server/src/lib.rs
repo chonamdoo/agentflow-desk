@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod account_failover;
 pub mod agent_instructions;
 pub mod agy_account;
 pub mod agy_acp;

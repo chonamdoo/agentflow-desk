@@ -7,6 +7,167 @@ use serde_json::{Map, Value, json};
 use crate::migrate::DbError;
 
 pub const KNOWN_PROVIDER_IDS: &[&str] = &["claude", "codex", "agy", "cursor", "gemini"];
+pub const ACCOUNT_FAILOVER_PROVIDERS: &[&str] = &["claude", "codex", "agy"];
+pub const ACCOUNT_FAILOVER_MAX_BACKUPS: usize = 16;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountFailoverPolicy {
+    pub auto_switch_on_limit: bool,
+    pub backup_account_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountFailoverSettingsData {
+    pub claude: ProviderAccountFailoverPolicy,
+    pub codex: ProviderAccountFailoverPolicy,
+    pub agy: ProviderAccountFailoverPolicy,
+}
+
+impl AccountFailoverSettingsData {
+    pub fn policy_for(&self, provider: &str) -> Option<&ProviderAccountFailoverPolicy> {
+        match normalize_provider_id(&provider.to_ascii_lowercase()) {
+            "claude" => Some(&self.claude),
+            "codex" => Some(&self.codex),
+            "agy" => Some(&self.agy),
+            _ => None,
+        }
+    }
+
+    pub fn is_auto_switch_enabled(&self, provider: &str) -> bool {
+        self.policy_for(provider)
+            .is_some_and(|policy| policy.auto_switch_on_limit)
+    }
+}
+
+fn dedup_trimmed_backup_ids(values: &[Value]) -> Vec<String> {
+    let mut out = Vec::with_capacity(values.len().min(ACCOUNT_FAILOVER_MAX_BACKUPS));
+    for id in values
+        .iter()
+        .filter_map(|v| v.as_str().map(str::trim))
+        .filter(|s| !s.is_empty())
+    {
+        if !out.iter().any(|existing| existing == id) {
+            out.push(id.to_string());
+            if out.len() >= ACCOUNT_FAILOVER_MAX_BACKUPS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn read_single_provider_account_failover(
+    section: Option<&Map<String, Value>>,
+    provider: &str,
+) -> ProviderAccountFailoverPolicy {
+    let entry = section
+        .and_then(|map| map.get(provider))
+        .and_then(Value::as_object);
+    ProviderAccountFailoverPolicy {
+        auto_switch_on_limit: entry
+            .and_then(|obj| obj.get("autoSwitchOnLimit"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        backup_account_ids: entry
+            .and_then(|obj| obj.get("backupAccountIds"))
+            .and_then(Value::as_array)
+            .map(|arr| dedup_trimmed_backup_ids(arr))
+            .unwrap_or_default(),
+    }
+}
+
+pub fn read_account_failover_settings(settings: &Value) -> AccountFailoverSettingsData {
+    let section = settings
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get("accountFailover"))
+        .and_then(Value::as_object);
+    AccountFailoverSettingsData {
+        claude: read_single_provider_account_failover(section, "claude"),
+        codex: read_single_provider_account_failover(section, "codex"),
+        agy: read_single_provider_account_failover(section, "agy"),
+    }
+}
+
+pub fn read_account_failover_settings_from_dir(data_dir: &Path) -> AccountFailoverSettingsData {
+    read_account_failover_settings(&read_settings_json(data_dir))
+}
+
+pub(crate) fn normalize_account_failover_in_place(settings: &mut Value) {
+    let normalized = read_account_failover_settings(settings);
+    let Some(root) = settings.as_object_mut() else {
+        return;
+    };
+    if !root.get("providers").is_some_and(Value::is_object) {
+        root.insert("providers".to_string(), json!({}));
+    }
+    if let Some(providers) = root.get_mut("providers").and_then(Value::as_object_mut)
+        && let Ok(val) = serde_json::to_value(&normalized)
+    {
+        providers.insert("accountFailover".to_string(), val);
+    }
+}
+
+fn invalid_account_failover(message: impl Into<String>) -> DbError {
+    DbError::InvalidInput {
+        code: "invalid_settings_patch",
+        message: message.into(),
+    }
+}
+
+pub(crate) fn validate_account_failover_patch(patch: &Value) -> Result<(), DbError> {
+    let Some(section) = patch
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|providers| providers.get("accountFailover"))
+    else {
+        return Ok(());
+    };
+    let map = section
+        .as_object()
+        .ok_or_else(|| invalid_account_failover("providers.accountFailover must be an object"))?;
+    for (p, val) in map {
+        if !ACCOUNT_FAILOVER_PROVIDERS.contains(&p.as_str()) {
+            return Err(invalid_account_failover(format!(
+                "Unsupported provider '{p}'"
+            )));
+        }
+        let obj = val.as_object().ok_or_else(|| {
+            invalid_account_failover(format!("accountFailover.{p} must be object"))
+        })?;
+        if let Some(k) = obj
+            .keys()
+            .find(|k| !matches!(k.as_str(), "autoSwitchOnLimit" | "backupAccountIds"))
+        {
+            return Err(invalid_account_failover(format!("Unknown field '{k}'")));
+        }
+        if obj
+            .get("autoSwitchOnLimit")
+            .is_some_and(|v| !v.is_boolean())
+        {
+            return Err(invalid_account_failover(format!(
+                "{p}.autoSwitchOnLimit must be bool"
+            )));
+        }
+        if let Some(backups) = obj.get("backupAccountIds") {
+            let arr = backups.as_array().ok_or_else(|| {
+                invalid_account_failover(format!("{p}.backupAccountIds must be array"))
+            })?;
+            if arr.len() > ACCOUNT_FAILOVER_MAX_BACKUPS
+                || arr
+                    .iter()
+                    .any(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
+            {
+                return Err(invalid_account_failover(format!(
+                    "{p}.backupAccountIds must have <= {ACCOUNT_FAILOVER_MAX_BACKUPS} non-empty strings"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
 pub const SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY: &str = "draft_only";
 pub const RESPONSE_STYLE_PRESETS: &[&str] = &["default", "concise", "friendly", "custom", "none"];
 pub const RESPONSE_STYLE_DEFAULT_PRESET: &str = "default";
@@ -414,6 +575,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     validate_self_improvement_patch(patch)?;
     validate_response_style_patch(patch)?;
     validate_af_attach_patch(patch)?;
+    validate_account_failover_patch(patch)?;
     let Some(providers) = patch.get("providers") else {
         return Ok(());
     };
@@ -755,7 +917,8 @@ pub fn default_settings_json() -> Value {
         "providers": {
             "disabled": [],
             "default": "claude",
-            "roles": {}
+            "roles": {},
+            "accountFailover": serde_json::to_value(AccountFailoverSettingsData::default()).unwrap_or_else(|_| json!({}))
         },
         "autonomy": {
             "default": "auto"
@@ -881,6 +1044,7 @@ pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
     deep_merge_in_place(&mut base, parsed);
     normalize_response_style_in_place(&mut base);
     normalize_af_attach_in_place(&mut base);
+    normalize_account_failover_in_place(&mut base);
     sync_setup_completion_fields(&mut base, None, false);
     Ok(base)
 }
@@ -2116,6 +2280,65 @@ mod tests {
             }
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_failover_settings_default_off_isolated_from_legacy_and_validated() {
+        let dir = temp_dir("account-failover-settings");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        assert_eq!(
+            read_account_failover_settings(&read_settings_json(&dir)),
+            AccountFailoverSettingsData::default()
+        );
+        db.patch_settings_json(&dir, &json!({"providers":{"autoSwitchOnLimit":true}}))
+            .expect("legacy patch");
+        let after = read_account_failover_settings_from_dir(&dir);
+        assert!(
+            ACCOUNT_FAILOVER_PROVIDERS
+                .iter()
+                .all(|p| !after.is_auto_switch_enabled(p))
+        );
+        for (id, kind) in [
+            ("acc-c1", "claude"),
+            ("acc-c2", "claude"),
+            ("acc-x1", "codex"),
+            ("acc-arch", "claude"),
+        ] {
+            db.create_provider_account(
+                &json!({"id":id,"providerKind":kind,"label":id,"authMode":"subscription_cli"}),
+            )
+            .expect("create");
+        }
+        db.delete_provider_account("acc-arch").expect("archive");
+        let updated = db
+            .patch_settings_json(
+                &dir,
+                &json!({"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":true,"backupAccountIds":["acc-c2"," acc-c1 ","acc-c2"]}}}}),
+            )
+            .expect("valid patch");
+        let cfg = read_account_failover_settings(&updated);
+        assert!(
+            cfg.is_auto_switch_enabled("claude")
+                && !cfg.is_auto_switch_enabled("codex")
+                && !cfg.is_auto_switch_enabled("agy")
+        );
+        assert_eq!(cfg.claude.backup_account_ids, vec!["acc-c2", "acc-c1"]);
+        for raw in [
+            r#"{"providers":{"accountFailover":{"gemini":{"autoSwitchOnLimit":true}}}}"#,
+            r#"{"providers":{"accountFailover":{"claude":{"backupAccountIds":["acc-x1"]}}}}"#,
+            r#"{"providers":{"accountFailover":{"claude":{"backupAccountIds":["acc-arch"]}}}}"#,
+            r#"{"providers":{"accountFailover":{"claude":{"unknownField":true}}}}"#,
+        ] {
+            let v: Value = serde_json::from_str(raw).unwrap();
+            assert!(matches!(
+                db.patch_settings_json(&dir, &v),
+                Err(DbError::InvalidInput {
+                    code: "invalid_settings_patch",
+                    ..
+                })
+            ));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

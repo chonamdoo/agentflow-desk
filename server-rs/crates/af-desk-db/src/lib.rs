@@ -62,11 +62,13 @@ pub use projection::ProjectionReader;
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use rusqlite;
 pub use settings::{
-    KNOWN_PROVIDER_IDS, SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY, SelfImprovementSettingsData,
-    SettingsData, is_known_provider_id, is_provider_disabled, is_setup_completed,
-    normalize_autonomy_level, normalize_provider_id, read_disabled_providers,
-    read_self_improvement_settings, read_settings_json, resolve_enabled_provider,
-    resolve_session_body_with_enabled_provider,
+    ACCOUNT_FAILOVER_MAX_BACKUPS, ACCOUNT_FAILOVER_PROVIDERS, AccountFailoverSettingsData,
+    KNOWN_PROVIDER_IDS, ProviderAccountFailoverPolicy, SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY,
+    SelfImprovementSettingsData, SettingsData, is_known_provider_id, is_provider_disabled,
+    is_setup_completed, normalize_autonomy_level, normalize_provider_id,
+    read_account_failover_settings, read_account_failover_settings_from_dir,
+    read_disabled_providers, read_self_improvement_settings, read_settings_json,
+    resolve_enabled_provider, resolve_session_body_with_enabled_provider,
 };
 pub use types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 pub use validation::{
