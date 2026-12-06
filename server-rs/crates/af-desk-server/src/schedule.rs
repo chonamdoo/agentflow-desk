@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::bot_chat_runner::{
-    BotChatOrigin, BotChatRuntime, execute_bot_turn, prepare_bot_chat_turn,
+    BotChatOrigin, BotChatRuntime, bot_agy_read_only_violation, execute_bot_turn,
+    prepare_bot_chat_turn,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
@@ -2533,6 +2534,17 @@ async fn execute_dispatched_routine_run(
         "deepDrill": deep_drill,
     });
     let prepared = run_db(&runtime.db, move |db| {
+        if bot_agy_read_only_violation(
+            db,
+            &prep_bot_id,
+            None,
+            crate::providers::BotTurnContext::Routine,
+        )? {
+            return Err(DbError::Conflict {
+                code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+            });
+        }
         prepare_bot_chat_turn(db, &prep_bot_id, &prep_body, BotChatOrigin::Routine)
     })
     .await;
@@ -3132,37 +3144,27 @@ mod tests {
         let run_id = run["runId"].as_str().expect("runId").to_string();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
+        let failed_run = loop {
             let runs = db.list_bot_runs(&bot_id).expect("list runs");
             if let Some(found) = runs.iter().find(|r| r["runId"] == run_id) {
-                if found["state"] == "DONE" {
-                    break;
-                }
                 if found["state"] == "FAILED" {
-                    panic!("scheduled routine run failed unexpectedly: {found}");
+                    break found.clone();
+                }
+                if found["state"] == "DONE" {
+                    panic!("unattended agy routine run must fail closed: {found}");
                 }
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "scheduled routine run hung on unexpected permission request: {:?}",
+                "scheduled routine run hung: {:?}",
                 runs
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-
-        let transcript = fs::read_to_string(&log).expect("read transcript");
-        assert!(transcript.contains(r#""optionId":"deny""#), "{transcript}");
+        };
+        assert_eq!(failed_run["state"], "FAILED");
         assert!(
-            transcript.contains(r#""outcome":"cancelled""#),
-            "{transcript}"
-        );
-        assert!(
-            !transcript.contains(r#""optionId":"allow""#),
-            "{transcript}"
-        );
-        assert!(
-            !transcript.contains(r#""optionId":"always""#),
-            "{transcript}"
+            !log.exists(),
+            "unattended agy routine must never spawn ACP CLI"
         );
 
         drop(db);

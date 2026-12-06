@@ -74,11 +74,19 @@ fn extract_prompt_text(body: &Value) -> Option<String> {
 enum SessionTurnDispatchError {
     Db(DbError),
     Attachment(AttachmentError),
+    CapabilityUnavailable,
 }
 
 impl From<DbError> for SessionTurnDispatchError {
     fn from(value: DbError) -> Self {
-        Self::Db(value)
+        match &value {
+            DbError::Conflict { code, .. }
+                if *code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+            {
+                Self::CapabilityUnavailable
+            }
+            _ => Self::Db(value),
+        }
     }
 }
 
@@ -92,7 +100,44 @@ fn session_turn_error_response(
         SessionTurnDispatchError::Attachment(att_err) => {
             ctx.err(att_err.status, att_err.code, &att_err.message)
         }
+        SessionTurnDispatchError::CapabilityUnavailable => {
+            crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
+        }
     }
+}
+
+fn agy_ro_conflict_err() -> DbError {
+    DbError::Conflict {
+        code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+    }
+}
+
+fn session_violates_agy_read_only(
+    db: &DeskDb,
+    data_dir: &Path,
+    session: &SessionRecord,
+    provider_override: Option<&str>,
+) -> bool {
+    let effective_autonomy =
+        crate::session_runner::effective_session_autonomy_on_db(db, data_dir, session);
+    let effective_provider = provider_override.unwrap_or(&session.provider);
+    let permission = crate::providers::ResolvedPermission::for_session_with_effective(
+        session,
+        &effective_autonomy,
+    );
+    crate::providers::SupportedProvider::from_id(effective_provider).ok()
+        == Some(crate::providers::SupportedProvider::Agy)
+        && (crate::providers::is_read_only_or_unattended_permission(
+            permission.profile(),
+            permission.policy(),
+        ) || crate::providers::is_agy_read_only_session_input(
+            effective_provider,
+            &session.role,
+            Some(&effective_autonomy),
+            session.plan_mode,
+            crate::session_runner::is_unattended_session(session),
+        ))
 }
 
 async fn dispatch_session_turn_action(
@@ -107,6 +152,24 @@ async fn dispatch_session_turn_action(
     } else {
         None
     };
+    if !is_control {
+        let sid_check = sid.clone();
+        let sel_provider = selection.as_ref().map(|s| s.provider.clone());
+        let data_dir_check = ctx.data_dir.to_path_buf();
+        let blocked = run_db(ctx.db, move |db| {
+            let session = db.get_session(&sid_check)?;
+            Ok(session_violates_agy_read_only(
+                db,
+                &data_dir_check,
+                &session,
+                sel_provider.as_deref(),
+            ))
+        })
+        .await?;
+        if blocked {
+            return Err(SessionTurnDispatchError::CapabilityUnavailable);
+        }
+    }
     let effort_patch = if !is_control && selection.is_none() {
         let has_effort = raw_body.get("effort").is_some()
             || raw_body
@@ -178,6 +241,17 @@ async fn dispatch_session_turn_action_locked(
     let sid_c = sid.clone();
     let data_dir_for_db = ctx.data_dir.to_path_buf();
     let (val, spawn_info) = run_db(ctx.db, move |db| {
+        if !is_control {
+            let current = db.get_session(&sid_c)?;
+            if session_violates_agy_read_only(
+                db,
+                &data_dir_for_db,
+                &current,
+                selection.as_ref().map(|s| s.provider.as_str()),
+            ) {
+                return Err(agy_ro_conflict_err());
+            }
+        }
         let val = db.append_session_turn_with_model(
             &sid_c,
             &act,
@@ -304,12 +378,24 @@ fn ensure_role_session_with_enabled_provider(
     project_id: Option<&str>,
     force_new: bool,
     body: &Value,
+    is_write_request: bool,
 ) -> Result<(SessionRecord, i64, Option<String>), DbError> {
     if !force_new && db.active_role_session_id(role, project_id)?.is_some() {
-        return db.ensure_role_session_with_archived(role, project_id, false, body);
+        let (session, seq, archived) =
+            db.ensure_role_session_with_archived(role, project_id, false, body)?;
+        if is_write_request
+            && crate::providers::SupportedProvider::from_id(&session.provider).ok()
+                == Some(crate::providers::SupportedProvider::Agy)
+        {
+            return Err(agy_ro_conflict_err());
+        }
+        return Ok((session, seq, archived));
     }
     let resolved =
         resolve_session_body_with_enabled_provider(db, data_dir, role, project_id, None, body)?;
+    if crate::providers::is_agy_read_only_resolved_session_body_with_default_role(&resolved, role) {
+        return Err(agy_ro_conflict_err());
+    }
     db.ensure_role_session_with_archived(role, project_id, force_new, &resolved)
 }
 
@@ -342,18 +428,32 @@ pub async fn handle(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_role);
-            resolve_session_body_with_enabled_provider(
+            let resolved = resolve_session_body_with_enabled_provider(
                 db,
                 &data_dir,
                 role,
                 project_id,
                 None,
                 &body_create,
-            )
+            )?;
+            if crate::providers::is_agy_read_only_resolved_session_body_with_default_role(
+                &resolved, role,
+            ) {
+                return Err(agy_ro_conflict_err());
+            }
+            Ok(resolved)
         })
         .await;
         let mut resolved = match resolved_res {
             Ok(v) => v,
+            Err(DbError::Conflict { code, .. })
+                if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+            {
+                return Some(crate::providers::agy_read_only_unavailable_response(
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let normalized_effort = match ctx.validate_session_create_effort(&resolved) {
@@ -583,11 +683,12 @@ pub async fn handle(
                 }
             }
             let disabled = read_disabled_providers(ctx.data_dir);
+            let data_dir_patch = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
+                let current = db.get_session(&sid)?;
                 if let Some(Value::String(raw_provider)) = body.get("provider")
                     && let Some(norm) = normalize_session_provider_id(raw_provider)
                 {
-                    let current = db.get_session(&sid)?;
                     let current_norm = normalize_session_provider_id(&current.provider)
                         .unwrap_or_else(|| current.provider.clone());
                     if norm != current_norm && is_provider_disabled(&norm, &disabled) {
@@ -599,6 +700,40 @@ pub async fn handle(
                         });
                     }
                 }
+                let next_provider = body
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&current.provider);
+                let next_role = body
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&current.role);
+                let next_plan_mode = body
+                    .get("planMode")
+                    .or_else(|| body.get("plan_mode"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(current.plan_mode);
+                let next_autonomy = match body.get("autonomy") {
+                    Some(Value::String(a)) => a.clone(),
+                    _ => crate::session_runner::effective_session_autonomy_on_db(
+                        db,
+                        &data_dir_patch,
+                        &current,
+                    ),
+                };
+                if crate::providers::is_agy_read_only_session_input(
+                    next_provider,
+                    next_role,
+                    Some(&next_autonomy),
+                    next_plan_mode,
+                    crate::session_runner::is_unattended_session(&current),
+                ) {
+                    return Err(agy_ro_conflict_err());
+                }
                 db.update_session(&sid, &body)
             })
             .await;
@@ -608,6 +743,11 @@ pub async fn handle(
             return Some(match res {
                 Ok((session, _seq)) => {
                     json_response_opts(StatusCode::OK, &session, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(DbError::Conflict { code, .. })
+                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+                {
+                    crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),
             });
@@ -635,6 +775,10 @@ pub async fn handle(
                 let sid_c = sid.clone();
                 let data_dir_for_rec = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
+                    let current = db.get_session(&sid_c)?;
+                    if session_violates_agy_read_only(db, &data_dir_for_rec, &current, None) {
+                        return Err(agy_ro_conflict_err());
+                    }
                     let val = db.resume_session_recovery(&sid_c)?;
                     if has_live_runner {
                         return Ok((val, None));
@@ -696,6 +840,14 @@ pub async fn handle(
                         }
                         json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
                     }
+                    Err(DbError::Conflict { code, .. })
+                        if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+                    {
+                        crate::providers::agy_read_only_unavailable_response(
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }
@@ -736,6 +888,40 @@ pub async fn handle(
                         Some(&source.provider),
                         &body,
                     )?;
+                    let next_provider = resolved
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&source.provider);
+                    let next_role = resolved
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&source.role);
+                    let next_autonomy = match body.get("autonomy").and_then(Value::as_str) {
+                        Some(explicit) => explicit.to_string(),
+                        None => crate::session_runner::effective_session_autonomy_on_db(
+                            db, &data_dir, &source,
+                        ),
+                    };
+                    let next_plan_mode = resolved
+                        .get("planMode")
+                        .or_else(|| resolved.get("plan_mode"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(source.plan_mode);
+                    let unattended = crate::session_runner::is_unattended_session(&source)
+                        || crate::providers::is_unattended_session_body(&resolved);
+                    if crate::providers::is_agy_read_only_session_input(
+                        next_provider,
+                        next_role,
+                        Some(&next_autonomy),
+                        next_plan_mode,
+                        unattended,
+                    ) {
+                        return Err(agy_ro_conflict_err());
+                    }
                     db.fork_session(&sid, &resolved)
                 })
                 .await;
@@ -746,6 +932,14 @@ pub async fn handle(
                         ctx.csp_host,
                         ctx.skip_csp,
                     ),
+                    Err(DbError::Conflict { code, .. })
+                        if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+                    {
+                        crate::providers::agy_read_only_unavailable_response(
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }
@@ -1200,12 +1394,25 @@ async fn handle_queue(
         let _guard = lock.lock().await;
         let mid_peek = mid.to_string();
         let sid_peek = sid.clone();
+        let data_dir_peek = ctx.data_dir.to_path_buf();
         let peeked = match run_db(ctx.db, move |db| {
+            let current = db.get_session(&sid_peek)?;
+            if session_violates_agy_read_only(db, &data_dir_peek, &current, None) {
+                return Err(agy_ro_conflict_err());
+            }
             db.peek_queued_message(&sid_peek, &mid_peek)
         })
         .await
         {
             Ok(msg) => msg,
+            Err(DbError::Conflict { code, .. })
+                if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+            {
+                return Some(crate::providers::agy_read_only_unavailable_response(
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let steer_body = json!({ "input": peeked.input });
@@ -1389,6 +1596,7 @@ async fn handle_orchestration(
             cancel_active_turn(ctx.state, &active_id);
         }
         let data_dir = ctx.data_dir.to_path_buf();
+        let is_post = *method == Method::POST;
         let res = run_db(ctx.db, move |db| {
             ensure_role_session_with_enabled_provider(
                 db,
@@ -1397,6 +1605,7 @@ async fn handle_orchestration(
                 None,
                 force_new,
                 &body,
+                is_post,
             )
         })
         .await;
@@ -1412,6 +1621,11 @@ async fn handle_orchestration(
                     payload["archivedSessionId"] = Value::String(archived_id);
                 }
                 json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(DbError::Conflict { code, .. })
+                if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+            {
+                crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),
         });
@@ -1431,11 +1645,20 @@ async fn handle_orchestration(
                 None,
                 false,
                 &json!({}),
+                true,
             )
         })
         .await;
         let session = match ensured {
             Ok((session, _, _)) => session,
+            Err(DbError::Conflict { code, .. })
+                if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+            {
+                return Some(crate::providers::agy_read_only_unavailable_response(
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         return Some(
@@ -1484,6 +1707,7 @@ async fn handle_orchestration(
                 }
             }
             let data_dir = ctx.data_dir.to_path_buf();
+            let is_post = *method == Method::POST;
             let res = run_db(ctx.db, move |db| {
                 let _ = db.get_project(&project_id)?;
                 ensure_role_session_with_enabled_provider(
@@ -1493,6 +1717,7 @@ async fn handle_orchestration(
                     Some(&project_id),
                     force_new,
                     &body,
+                    is_post,
                 )
             })
             .await;
@@ -1508,6 +1733,11 @@ async fn handle_orchestration(
                         payload["archivedSessionId"] = Value::String(archived_id);
                     }
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(DbError::Conflict { code, .. })
+                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+                {
+                    crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),
             });
@@ -1526,11 +1756,20 @@ async fn handle_orchestration(
                     Some(&project_id),
                     false,
                     &json!({}),
+                    true,
                 )
             })
             .await;
             let session = match ensured {
                 Ok((session, _, _)) => session,
+                Err(DbError::Conflict { code, .. })
+                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+                {
+                    return Some(crate::providers::agy_read_only_unavailable_response(
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 Err(err) => return Some(db_error_response(err, &b1)),
             };
             return Some(

@@ -1020,7 +1020,8 @@ async fn agy_thinking_tokens_are_recorded_and_priced_end_to_end() {
             Some(json!({
                 "provider": "agy",
                 "model": "gemini-4-neon",
-                "role": "explorer",
+                "role": "worker",
+                "autonomy": "supervised",
                 "input": { "text": "agy-thinking-turn" },
                 "cwd": repo_dir.display().to_string()
             })),

@@ -741,14 +741,21 @@ async fn handle_triage_route(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let resolved_body = if allow_start || body.get("provider").is_some() {
-                af_desk_db::resolve_session_body_with_enabled_provider(
+                let resolved = af_desk_db::resolve_session_body_with_enabled_provider(
                     db,
                     &data_dir,
                     "task",
                     Some(&project_id),
                     None,
                     &body,
-                )?
+                )?;
+                if crate::providers::is_agy_read_only_resolved_session_body(&resolved) {
+                    return Err(af_desk_db::DbError::Conflict {
+                        code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                    });
+                }
+                resolved
             } else {
                 body
             };
@@ -761,6 +768,11 @@ async fn handle_triage_route(
                     obj.entry("seq").or_insert_with(|| json!(seq));
                 }
                 json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
+            }
+            Err(af_desk_db::DbError::Conflict { code, .. })
+                if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+            {
+                crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),
         });
@@ -798,6 +810,12 @@ async fn handle_triage_route(
                     None,
                     &body,
                 )?;
+                if crate::providers::is_agy_read_only_resolved_session_body(&resolved) {
+                    return Err(af_desk_db::DbError::Conflict {
+                        code: crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                        message: crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+                    });
+                }
                 db.accept_triage_inbox_item(&id, &resolved)
             })
             .await;
@@ -807,6 +825,11 @@ async fn handle_triage_route(
                         obj.entry("seq").or_insert_with(|| json!(seq));
                     }
                     json_response_opts(StatusCode::OK, &val, ctx.csp_host, ctx.skip_csp)
+                }
+                Err(af_desk_db::DbError::Conflict { code, .. })
+                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+                {
+                    crate::providers::agy_read_only_unavailable_response(ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => db_error_response(err, &b1),
             });

@@ -3145,6 +3145,15 @@ pub(crate) async fn run_agy_acp_turn<F>(
 where
     F: FnMut(CliProgressSignal),
 {
+    if crate::providers::is_read_only_or_unattended_permission(
+        request.plan.tool_profile,
+        request.plan.permission_policy,
+    ) {
+        return Err(CliTurnError::new(
+            crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+            crate::providers::AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
+        ));
+    }
     let routing_server = match request.plan.routing.clone() {
         Some(toolset) => Some(RoutingMcpServer::start(toolset).await.map_err(|err| {
             CliTurnError::new(

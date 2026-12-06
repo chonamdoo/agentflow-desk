@@ -622,7 +622,15 @@ done
     assert_eq!(tool_events[1]["provider"], "agy");
     assert_eq!(tool_events[1]["model"], "gemini-4-neon");
     assert_eq!(tool_events[1]["detail"], "agy · gemini-4-neon");
-    assert_eq!(tool_events[1]["status"], "done");
+    assert_eq!(tool_events[1]["status"], "error");
+    assert!(
+        tool_events[1]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Antigravity (agy) does not enforce read-only or unattended ACP"),
+        "{:?}",
+        tool_events[1]
+    );
 
     assert_eq!(tool_events[2]["kind"], "subagent");
     assert_eq!(tool_events[2]["provider"], "codex");
@@ -646,7 +654,11 @@ done
         .lines()
         .filter_map(|l| l.trim().parse::<usize>().ok())
         .collect();
-    assert_eq!(peaks.len(), 3, "3 subagents ran: {peaks:?}");
+    assert_eq!(
+        peaks.len(),
+        2,
+        "only claude and codex subagents ran: {peaks:?}"
+    );
     let max_peak = peaks.into_iter().max().unwrap_or(0);
     assert_eq!(max_peak, 2, "expected parallel concurrency bounded to 2");
 
@@ -666,39 +678,12 @@ done
         "{argv_all}"
     );
     assert!(
-        argv_all.contains("agy:acp --stdio --process-per-session --sandbox"),
-        "{argv_all}"
+        !argv_all.contains("agy:"),
+        "read-only agy subagent must never spawn ACP: {argv_all}"
     );
     assert!(
-        !argv_all.contains("agy:-p") && !argv_all.contains("agy:--print"),
-        "{argv_all}"
-    );
-    let agy_rpc = fs::read_to_string(&agy_rpc_log).expect("agy rpc log");
-    let agy_rpcs: Vec<Value> = agy_rpc
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("valid agy rpc json"))
-        .collect();
-    assert!(
-        agy_rpcs.iter().any(|rpc| {
-            rpc["method"] == "session/set_config_option"
-                && rpc["params"]["configId"] == "model"
-                && rpc["params"]["value"] == "gemini-4-neon"
-        }),
-        "expected model config RPC: {agy_rpcs:?}"
-    );
-    assert!(
-        agy_rpcs.iter().any(|rpc| {
-            rpc["method"] == "session/set_config_option"
-                && rpc["params"]["configId"] == "thought_level"
-                && rpc["params"]["value"] == "medium"
-        }),
-        "expected thought_level config RPC: {agy_rpcs:?}"
-    );
-    assert!(
-        agy_rpcs.iter().any(|rpc| {
-            rpc["method"] == "session/set_mode" && rpc["params"]["modeId"] == "plan"
-        }),
-        "expected plan mode RPC on NoTools subagent: {agy_rpcs:?}"
+        !agy_rpc_log.exists(),
+        "read-only agy subagent must produce zero ACP RPC traffic"
     );
     assert!(
         argv_all.contains("codex:")
@@ -718,19 +703,15 @@ done
         .collect();
     assert_eq!(
         subagent_rows.len(),
-        3,
-        "expected 3 subagent ledger rows under parent session {session_id}: {csv_body}"
+        2,
+        "expected 2 subagent ledger rows under parent session {session_id}: {csv_body}"
     );
     assert!(
         subagent_rows
             .iter()
             .any(|r| r.contains(&project_id) && r.contains(",claude,claude-sonnet-5-5,"))
     );
-    assert!(
-        subagent_rows
-            .iter()
-            .any(|r| r.contains(&project_id) && r.contains(",agy,gemini-4-neon,"))
-    );
+    assert!(!subagent_rows.iter().any(|r| r.contains(",agy,")));
     assert!(
         subagent_rows
             .iter()
@@ -746,8 +727,8 @@ done
         .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
-        sess_usage["turns"], 5,
-        "plan + 3 subagents + synthesis: {sess_usage}"
+        sess_usage["turns"], 4,
+        "plan + 2 subagents + synthesis: {sess_usage}"
     );
 
     fx.finish();
@@ -1515,14 +1496,6 @@ while IFS= read -r line; do
 done
 "#;
 
-fn read_rpc_log(path: &Path) -> Vec<Value> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect()
-}
-
 #[tokio::test]
 async fn agy_primary_delegates_through_desk_mcp_tool_and_ignores_plan_tags() {
     let fx = ChildServerFixture::start("agy-mcp-routing").await;
@@ -1582,111 +1555,14 @@ async fn agy_primary_delegates_through_desk_mcp_tool_and_ignores_plan_tags() {
             Some(json!({ "content": "AGY_DELEGATE 로그와 지표를 나눠 분석해 줘" })),
         )
         .await;
-    assert_eq!(st, StatusCode::CREATED, "{sent}");
-    let chat = fx
-        .wait_bot_messages_terminal("agy-orch", Some("AGY_SYNTHESIS_DONE"))
-        .await;
-    let reply = &chat["messages"][1];
-    assert_eq!(reply["content"], "AGY_SYNTHESIS_DONE", "{chat}");
-    let events = reply["toolEvents"].as_array().expect("toolEvents");
-    let providers: Vec<&str> = events
-        .iter()
-        .filter(|ev| ev["kind"] == "subagent")
-        .filter_map(|ev| ev["provider"].as_str())
-        .collect();
-    assert_eq!(providers, vec!["claude", "codex"], "{events:?}");
-    let names: Vec<&str> = events.iter().filter_map(|ev| ev["name"].as_str()).collect();
-    assert!(names.contains(&"Read notes.md"), "{events:?}");
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{sent}");
+    assert_eq!(sent["error"]["code"], "capability_unavailable");
+    assert_eq!(sent["error"]["capability"], "providers.agy_read_only");
     assert!(
-        !names.contains(&"Delegate sub-agents"),
-        "routing tool call must not surface as activity: {events:?}"
+        !sub_log.exists(),
+        "fail-closed agy bot must not spawn subagents"
     );
-
-    let sub_calls = fs::read_to_string(&sub_log).expect("sub-agent calls");
-    assert!(sub_calls.contains("LOG_SCAN_TASK"), "{sub_calls}");
-    assert!(sub_calls.contains("METRIC_CHECK_TASK"), "{sub_calls}");
-    let tool_result = fs::read_to_string(fx.root.join("agy-tool-result.log")).expect("tool result");
-    let tool_result: Value = serde_json::from_str(tool_result.trim()).expect("tool result json");
-    assert_eq!(tool_result["result"]["isError"], false, "{tool_result}");
-
-    let planner_rpcs = read_rpc_log(&fx.root.join("agy-rpc-1.log"));
-    let session_new = planner_rpcs
-        .iter()
-        .find(|rpc| rpc["method"] == "session/new")
-        .expect("planner session/new");
-    let servers = session_new["params"]["mcpServers"]
-        .as_array()
-        .expect("mcpServers");
-    assert_eq!(servers.len(), 1, "{session_new}");
-    assert_eq!(servers[0]["type"], "http");
-    assert_eq!(servers[0]["name"], "afdesk");
-    assert!(
-        servers[0]["url"]
-            .as_str()
-            .is_some_and(|url| url.starts_with("http://127.0.0.1:")),
-        "{session_new}"
-    );
-    assert_eq!(
-        session_new["params"]["_meta"]["antigravity"]["eagerMcpServers"],
-        json!(["afdesk"]),
-        "{session_new}"
-    );
-    let planner_prompt = planner_rpcs
-        .iter()
-        .find(|rpc| rpc["method"] == "session/prompt")
-        .and_then(|rpc| rpc["params"]["prompt"][0]["text"].as_str())
-        .expect("planner prompt");
-    assert!(
-        planner_prompt.contains("delegate_subagents"),
-        "{planner_prompt}"
-    );
-    assert!(
-        !planner_prompt.contains("<subagent_plan>"),
-        "{planner_prompt}"
-    );
-    assert!(
-        planner_rpcs
-            .iter()
-            .any(|rpc| rpc["id"] == 7001 && rpc["result"]["outcome"]["optionId"] == "allow-once"),
-        "routing permission must be allowed once: {planner_rpcs:?}"
-    );
-    let synthesis_rpcs = read_rpc_log(&fx.root.join("agy-rpc-2.log"));
-    let synthesis_new = synthesis_rpcs
-        .iter()
-        .find(|rpc| rpc["method"] == "session/new")
-        .expect("synthesis session/new");
-    assert_eq!(synthesis_new["params"]["mcpServers"], json!([]));
-    assert!(
-        synthesis_new["params"].get("_meta").is_none(),
-        "{synthesis_new}"
-    );
-
-    let (st, sent) = fx
-        .api(
-            Method::POST,
-            "/api/bots/agy-orch/messages",
-            Some(json!({ "content": "AGY_TAG_ONLY 태그만 내보내는 경우" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::CREATED, "{sent}");
-    let chat = fx
-        .wait_bot_messages_terminal("agy-orch", Some("AGY_DIRECT_ANSWER"))
-        .await;
-    let last = chat["messages"]
-        .as_array()
-        .and_then(|msgs| msgs.iter().rev().find(|m| m["role"] == "assistant"))
-        .expect("tag-only reply");
-    assert_eq!(
-        last["content"],
-        "<subagent_plan>{\"tasks\":[{\"slot\":0,\"task\":\"tag delegation\"}]}</subagent_plan>AGY_DIRECT_ANSWER",
-        "agy text is shown verbatim: {chat}"
-    );
-    let sub_calls_after = fs::read_to_string(&sub_log).expect("sub-agent calls");
-    assert_eq!(
-        sub_calls_after.lines().count(),
-        sub_calls.lines().count(),
-        "an agy <subagent_plan> tag must not start sub-agents: {sub_calls_after}"
-    );
+    assert!(!fx.root.join("agy-rpc-1.log").exists());
 
     fx.finish();
 }

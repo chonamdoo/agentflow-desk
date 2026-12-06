@@ -193,9 +193,15 @@ impl ChildFixture {
     }
 
     async fn create_bot(&self, bot_id: &str, harness: &str, account_id: &str) {
+        let write_mode = if harness == "agy" {
+            "workspace_write"
+        } else {
+            "read_only"
+        };
         let body = json!({
             "botId": bot_id, "slug": bot_id, "displayName": bot_id,
             "agentHarness": harness, "accountId": account_id,
+            "writeMode": write_mode,
             "subagentConfig": {"mode":"auto","maxConcurrency":2,"failoverOnLimit":true,"subAgents":[]}
         });
         let (st, bot) = self.api(Method::POST, "/api/bots", Some(body)).await;
@@ -891,5 +897,60 @@ async fn proactive_cross_provider_then_same_provider_api_key_exhaustion_emits_al
             && ev.payload["from"]["provider"] == "claude"
             && ev.payload["from"]["accountId"] == "acc-c1"
             && ev.payload["to"].is_null()
+    }));
+}
+
+#[tokio::test]
+async fn deep_drill_workspace_write_failover_skips_agy_and_succeeds_on_backup() {
+    let fx = ChildFixture::start("dd-skip-agy", &[]).await;
+    let none_lim = fx.sub("none-lim");
+    let none_auth = fx.sub("none-auth");
+    fx.install_fake_clis(&none_lim, &none_auth);
+    fx.create_account("acc-c1", "claude", "claude-1", false)
+        .await;
+    fx.create_account("acc-a1", "agy", "agy-1", false).await;
+    fx.create_account("acc-x2", "codex", "codex-2", false).await;
+
+    let (st, bot) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-dd-ww",
+                "slug": "bot-dd-ww",
+                "displayName": "DeepDrill WW Skip Agy",
+                "role": "engineer",
+                "agentHarness": "claude",
+                "accountId": "acc-c1",
+                "writeMode": "workspace_write",
+                "executionMode": "rewrite_and_execute",
+                "subagentConfig": {
+                    "mode": "auto",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": true,
+                    "subAgents": [
+                        { "harness": "agy", "accountId": "acc-a1", "role": "backup-agy" },
+                        { "harness": "codex", "accountId": "acc-x2", "role": "backup-codex" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+
+    let chat = fx.send_bot("bot-dd-ww", "run deep drill task", 2).await;
+    assert!(
+        last_content(&chat).contains("### 2단계 · 자동 실행 결과\ncodex-acc-x2-ok"),
+        "{chat}"
+    );
+    assert_eq!(fx.log_hits("agy-acc-a1.log"), 0);
+    assert!(fx.log_hits("codex-acc-x2.log") >= 1);
+    assert!(fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover"
+            && ev.payload["targetId"] == "bot-dd-ww"
+            && ev.payload["reason"] == "usage_limit_reached"
+            && ev.payload["from"]["provider"] == "claude"
+            && ev.payload["to"]["provider"] == "codex"
+            && ev.payload["to"]["accountId"] == "acc-x2"
     }));
 }

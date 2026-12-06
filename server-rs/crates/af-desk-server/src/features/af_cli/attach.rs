@@ -368,7 +368,7 @@ pub fn build_headless_worker_argv_with_policy(
         extra_readable_dirs: &[],
         cwd: Some(worktree),
     };
-    let transport = provider.launch(&request);
+    let transport = provider.try_launch(&request).map_err(|_| "unsupported")?;
     let mut provider_args = match transport {
         TurnTransport::OneShotCli { spawn, .. } => spawn.args,
         TurnTransport::AcpSession { .. } => return Err("unsupported"),

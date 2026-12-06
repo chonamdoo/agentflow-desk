@@ -61,6 +61,11 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub fn try_launch(self, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+                ensure_provider_supports_permission(self, request.permission)?;
+                Ok(self.launch(request))
+            }
+
             /// Probes installation and authentication status for this provider.
             pub async fn probe_setup(self, env: &SetupProbeEnv) -> SetupCheck {
                 match self {
@@ -104,6 +109,200 @@ supported_providers! {
     Agy => AgyAdapter,
 }
 
+pub const CAPABILITY_UNAVAILABLE_CODE: &str = "capability_unavailable";
+
+pub const AGY_READ_ONLY_UNAVAILABLE_MESSAGE: &str = "Antigravity (agy) does not enforce read-only or unattended ACP permission locks yet (providers.agy_read_only). Select Claude or Codex instead.";
+
+pub const fn is_read_only_or_unattended_permission(
+    profile: ToolProfile,
+    policy: TurnPermissionPolicy,
+) -> bool {
+    matches!(
+        profile,
+        ToolProfile::ReadOnlyExplorer | ToolProfile::NoTools
+    ) || matches!(
+        policy,
+        TurnPermissionPolicy::ReadOnly | TurnPermissionPolicy::UnattendedReject
+    )
+}
+
+pub fn agy_read_only_capability_error() -> ProviderError {
+    ProviderError::CapabilityUnavailable {
+        capability: af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly,
+        reason: af_protocol::capabilities::CapabilityUnavailableReason::Disabled,
+        message: AGY_READ_ONLY_UNAVAILABLE_MESSAGE.to_string(),
+    }
+}
+
+pub fn ensure_provider_supports_permission(
+    provider: SupportedProvider,
+    permission: ResolvedPermission,
+) -> Result<(), ProviderError> {
+    if provider == SupportedProvider::Agy
+        && is_read_only_or_unattended_permission(permission.profile(), permission.policy())
+    {
+        return Err(agy_read_only_capability_error());
+    }
+    Ok(())
+}
+
+fn is_agy_provider_str(raw: &str) -> bool {
+    SupportedProvider::from_id(raw).ok() == Some(SupportedProvider::Agy)
+}
+
+pub fn is_read_only_or_pm_session_role(role: &str) -> bool {
+    let key = role.trim();
+    key.eq_ignore_ascii_case("pm")
+        || matches!(
+            crate::session_runner::tool_profile_for_session_role(key),
+            ToolProfile::ReadOnlyExplorer | ToolProfile::NoTools
+        )
+}
+
+pub fn is_agy_read_only_session_input(
+    provider: &str,
+    role: &str,
+    autonomy: Option<&str>,
+    plan_mode: bool,
+    unattended: bool,
+) -> bool {
+    if !is_agy_provider_str(provider) {
+        return false;
+    }
+    if is_read_only_or_pm_session_role(role) || plan_mode {
+        return true;
+    }
+    let norm_autonomy = af_desk_db::normalize_autonomy_level(autonomy);
+    norm_autonomy == Some("read_only") || (unattended && norm_autonomy != Some("full"))
+}
+
+pub fn is_agy_read_only_session_record(session: &SessionRecord, effective_autonomy: &str) -> bool {
+    is_agy_read_only_session_input(
+        &session.provider,
+        &session.role,
+        Some(effective_autonomy),
+        session.plan_mode,
+        is_unattended_session(session),
+    )
+}
+
+pub fn is_unattended_session_body(input: &Value) -> bool {
+    let has_automation_run = input
+        .get("automationRunId")
+        .or_else(|| input.get("automation_run_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if has_automation_run {
+        return true;
+    }
+    input.get("startedBy").is_some_and(|started_by| {
+        let kind = match started_by {
+            Value::String(s) => s.trim(),
+            Value::Object(obj) => obj
+                .get("kind")
+                .or_else(|| obj.get("type"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default(),
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::Array(_) => "",
+        };
+        !kind.is_empty()
+            && !kind.eq_ignore_ascii_case("human")
+            && !kind.eq_ignore_ascii_case("user")
+    })
+}
+
+pub fn is_agy_read_only_resolved_session_body_with_default_role(
+    resolved: &Value,
+    default_role: &str,
+) -> bool {
+    let provider = resolved
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let role = resolved
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_role);
+    let autonomy = resolved.get("autonomy").and_then(Value::as_str);
+    let plan_mode = resolved
+        .get("planMode")
+        .or_else(|| resolved.get("plan_mode"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    is_agy_read_only_session_input(
+        provider,
+        role,
+        autonomy,
+        plan_mode,
+        is_unattended_session_body(resolved),
+    )
+}
+
+pub fn is_agy_read_only_resolved_session_body(resolved: &Value) -> bool {
+    is_agy_read_only_resolved_session_body_with_default_role(resolved, "worker")
+}
+
+pub fn is_agy_read_only_patch_settings(data_dir: &Path, body: &Value) -> bool {
+    if let Some(providers) = body.get("providers").and_then(Value::as_object) {
+        let entry_is_ro_agy = |(role, entry): (&String, &Value)| {
+            is_read_only_or_pm_session_role(role)
+                && entry
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_agy_provider_str)
+        };
+        if providers
+            .get("roles")
+            .and_then(Value::as_object)
+            .is_some_and(|roles| roles.iter().any(entry_is_ro_agy))
+            || providers.iter().any(entry_is_ro_agy)
+        {
+            return true;
+        }
+    }
+    let current = af_desk_db::read_settings_json(data_dir);
+    let eff_default = body
+        .get("providers")
+        .and_then(|p| p.get("default"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            current
+                .get("providers")
+                .and_then(|p| p.get("default"))
+                .and_then(Value::as_str)
+        });
+    let eff_autonomy = body
+        .get("autonomy")
+        .and_then(|a| a.get("default"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            current
+                .get("autonomy")
+                .and_then(|a| a.get("default"))
+                .and_then(Value::as_str)
+        });
+    eff_default.is_some_and(is_agy_provider_str)
+        && af_desk_db::normalize_autonomy_level(eff_autonomy) == Some("read_only")
+}
+
+pub fn agy_read_only_unavailable_response(
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> hyper::Response<http_body_util::Full<bytes::Bytes>> {
+    crate::capability::unavailable_response_with_message(
+        crate::capability::Capability::ProvidersAgyReadOnly,
+        crate::capability::Reason::Disabled,
+        AGY_READ_ONLY_UNAVAILABLE_MESSAGE,
+        csp_host,
+        skip_csp,
+    )
+}
+
 /// Fail-fast error returned when a provider identifier is not in `SupportedProvider`.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProviderError {
@@ -114,6 +313,29 @@ pub enum ProviderError {
         provider: &'static str,
         detail: String,
     },
+    #[error("기능을 사용할 수 없습니다 ({}): {message}", .capability.id())]
+    CapabilityUnavailable {
+        capability: af_protocol::capabilities::CapabilityId,
+        reason: af_protocol::capabilities::CapabilityUnavailableReason,
+        message: String,
+    },
+}
+
+impl ProviderError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Unsupported { .. } => "unsupported_provider",
+            Self::SessionNotFound { .. } => "session_not_found",
+            Self::CapabilityUnavailable { .. } => CAPABILITY_UNAVAILABLE_CODE,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::CapabilityUnavailable { message, .. } => message.clone(),
+            Self::Unsupported { .. } | Self::SessionNotFound { .. } => self.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

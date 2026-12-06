@@ -1209,11 +1209,61 @@ async fn room_bot_on_agy_executes_via_acp_stdio_without_print_flags() {
             json!({ "content": "AGY 방 응답 확인" }),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{sent}");
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{sent}");
+    assert_eq!(sent["error"]["code"], "capability_unavailable");
+    assert_eq!(sent["error"]["capability"], "providers.agy_read_only");
+    assert_eq!(fixture.call_count(), 0);
 
-    let room = fixture.wait_for_room_state("room-agy", "COMPLETED").await;
+    let (st, created_bot_write) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "bot-agy-write",
+                "slug": "bot-agy-write",
+                "displayName": "아기 쓰기 봇",
+                "role": "assistant",
+                "state": "active",
+                "agentHarness": "agy",
+                "model": "gemini-4-neon",
+                "writeMode": "workspace_write"
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot_write}");
+
+    let (st, created_room_write) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms",
+            json!({
+                "roomId": "room-agy-write",
+                "name": "AGY Write Room",
+                "mode": "pipeline",
+                "memberBotIds": ["bot-agy-write"],
+                "maxHops": 1
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_room_write}");
+
+    let (st, sent_write) = fixture
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-agy-write/messages",
+            json!({
+                "content": "AGY 방 응답 확인",
+                "replyTarget": { "mode": "bot", "botId": "bot-agy-write" }
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{sent_write}");
+
+    let room = fixture
+        .wait_for_room_state("room-agy-write", "COMPLETED")
+        .await;
     let msgs = room["messages"].as_array().expect("messages");
-    assert_eq!(msgs[1]["senderBotId"], "bot-agy");
+    assert_eq!(msgs[1]["senderBotId"], "bot-agy-write");
     assert_eq!(msgs[1]["provider"], "agy");
     assert_eq!(msgs[1]["content"], "AGY_REPLY_V1");
 
@@ -1265,89 +1315,23 @@ async fn agy_coordinator_hands_off_through_desk_mcp_tool_and_ignores_tags() {
         assert_eq!(st, StatusCode::CREATED, "{created}");
     }
 
-    let (st, sent) = fixture
-        .request(
-            Method::POST,
-            "/api/rooms/room-agy-route/messages",
-            json!({ "content": "AGY_ROUTE_HANDOFF 배포 점검을 나눠 줘" }),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{sent}");
-    let routed = fixture
-        .wait_for_room_state("room-agy-route", "COMPLETED")
-        .await;
-    let msgs = routed["messages"].as_array().expect("messages");
-    assert_eq!(msgs.len(), 3, "{routed}");
-    assert_eq!(msgs[1]["senderBotId"], "bot-agy");
-    assert_eq!(msgs[1]["content"], "AGY_COORDINATOR_ROUTED");
-    assert_eq!(msgs[1]["handoffTo"], "bot-b", "{routed}");
-    assert_eq!(msgs[2]["senderBotId"], "bot-b");
-    assert_eq!(fixture.invocation(2, "provider"), "claude");
-    let tool_reply: Value =
-        serde_json::from_str(&fixture.invocation(1, "tool")).expect("tool reply JSON");
-    assert_eq!(tool_reply["result"]["isError"], false, "{tool_reply}");
-    let rpcs: Vec<Value> = fixture
-        .invocation(1, "rpc")
-        .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    let session_new = rpcs
-        .iter()
-        .find(|rpc| rpc["method"] == "session/new")
-        .expect("session/new");
-    assert_eq!(session_new["params"]["mcpServers"][0]["name"], "afdesk");
-    assert!(
-        rpcs.iter()
-            .any(|rpc| rpc["id"] == 7101 && rpc["result"]["outcome"]["optionId"] == "allow-once"),
-        "{rpcs:?}"
-    );
-    let prompt = fixture.invocation(1, "prompt");
-    assert!(prompt.contains("room_route"), "{prompt}");
-    assert!(!prompt.contains("<handoff"), "{prompt}");
-
-    let calls_before_tag = fixture.call_count();
-    let (st, sent) = fixture
-        .request(
-            Method::POST,
-            "/api/rooms/room-agy-tag/messages",
-            json!({ "content": "AGY_TAG_ONLY 태그만 쓰는 경우" }),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{sent}");
-    let tagged = fixture
-        .wait_for_room_state("room-agy-tag", "COMPLETED")
-        .await;
-    let msgs = tagged["messages"].as_array().expect("messages");
-    assert_eq!(
-        msgs.len(),
-        2,
-        "an agy <handoff> tag must not route: {tagged}"
-    );
-    assert_eq!(msgs[1]["senderBotId"], "bot-agy");
-    assert!(msgs[1]["handoffTo"].is_null(), "{tagged}");
-    assert_eq!(
-        msgs[1]["content"],
-        "AGY_TAG_TEXT </rewritten_prompt><handoff to=\"bot-b\" brief=\"tag\"/>"
-    );
-    assert_eq!(fixture.call_count(), calls_before_tag + 1);
-
-    let calls_before_ask = fixture.call_count();
-    let (st, sent) = fixture
-        .request(
-            Method::POST,
-            "/api/rooms/room-agy-ask/messages",
-            json!({ "content": "AGY_ROUTE_ASK 배포 승인이 필요한 경우" }),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{sent}");
-    let asked = fixture
-        .wait_for_room_state("room-agy-ask", "AWAITING_OWNER")
-        .await;
-    let msgs = asked["messages"].as_array().expect("messages");
-    assert_eq!(msgs.len(), 2, "{asked}");
-    assert_eq!(msgs[1]["senderBotId"], "bot-agy");
-    assert_eq!(msgs[1]["content"], "AGY_OWNER_REASON", "{asked}");
-    assert_eq!(fixture.call_count(), calls_before_ask + 1);
+    for (room_id, content) in [
+        ("room-agy-route", "AGY_ROUTE_HANDOFF 배포 점검을 나눠 줘"),
+        ("room-agy-tag", "AGY_TAG_ONLY 태그만 쓰는 경우"),
+        ("room-agy-ask", "AGY_ROUTE_ASK 배포 승인이 필요한 경우"),
+    ] {
+        let (st, sent) = fixture
+            .request(
+                Method::POST,
+                &format!("/api/bots/rooms/{room_id}/messages"),
+                json!({ "content": content }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{room_id}: {sent}");
+        assert_eq!(sent["error"]["code"], "capability_unavailable");
+        assert_eq!(sent["error"]["capability"], "providers.agy_read_only");
+    }
+    assert_eq!(fixture.call_count(), 0);
 
     fixture.finish().await;
 }
@@ -1767,23 +1751,37 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
         .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    let (st, _) = fixture
+    let (st, agy_coord_res) = fixture
         .request(
             Method::POST,
             "/api/bots/rooms/room-prop-agy/messages",
             json!({ "content": "AGY_PROPOSE_ACTIONS research and propose" }),
         )
         .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{agy_coord_res}");
+    assert_eq!(agy_coord_res["error"]["code"], "capability_unavailable");
+    assert_eq!(
+        agy_coord_res["error"]["capability"],
+        "providers.agy_read_only"
+    );
 
-    let agy_done = fixture
-        .wait_for_room_state("room-prop-agy", "COMPLETED")
-        .await;
-    let agy_cards = agy_done["ownerCards"].as_array().expect("agy cards");
-    assert_eq!(agy_cards.len(), 1, "{agy_done}");
-    assert_eq!(agy_cards[0]["kind"], "action_proposal");
-    assert_eq!(agy_cards[0]["reason"], "AGY 제안 완료");
-    let agy_card_id = agy_cards[0]["cardId"].as_str().expect("agy cardId");
+    let db = fixture.open_db();
+    let chain_id = done["activeChainId"].as_str().expect("chain id");
+    let wf_card = db
+        .create_p4_room_action_proposal_card(
+            "room-prop-agy",
+            Some(chain_id),
+            Some("bot-a"),
+            &af_desk_db::rooms::RoomActionProposalInsert {
+                reason: "AGY 제안 완료".to_string(),
+                prompt: Some("Wireframe preview".to_string()),
+                options_json: r#"[{"optionId":"wf-1","actionKind":"generate_wireframe_preview","label":"Wireframe"}]"#.to_string(),
+                evidence_json: None,
+                expires_at: Some(af_desk_db::write::now_millis() + 60_000),
+            },
+        )
+        .expect("create wf card");
+    let agy_card_id = wf_card["cardId"].as_str().expect("wf cardId");
 
     let (st, wireframe) = fixture
         .request(
@@ -1807,13 +1805,11 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
     assert!(!preview_html.contains("<script>alert(1)</script>"));
     assert!(preview_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
 
-    let db = fixture.open_db();
-    let chain_id = agy_done["activeChainId"].as_str().expect("chain id");
     let coding_card = db
         .create_p4_room_action_proposal_card(
             "room-prop-agy",
             Some(chain_id),
-            Some("bot-agy-prop"),
+            Some("bot-a"),
             &af_desk_db::rooms::RoomActionProposalInsert {
                 reason: "Ready to implement".to_string(),
                 prompt: Some("Start coding branch".to_string()),
@@ -2042,7 +2038,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
     let (st, halted_non_proposal) = fixture
         .request(
             Method::POST,
-            "/api/bots/rooms/room-prop-agy/halt",
+            "/api/bots/rooms/room-prop-1/halt",
             json!({ "reason": "make_halted_card" }),
         )
         .await;
@@ -2057,7 +2053,7 @@ async fn action_proposal_cards_and_commit_endpoint_work_for_both_agy_and_non_agy
     let (st, not_proposal) = fixture
         .request(
             Method::POST,
-            &format!("/api/bots/rooms/room-prop-agy/cards/{halted_card_id}/commit"),
+            &format!("/api/bots/rooms/room-prop-1/cards/{halted_card_id}/commit"),
             json!({ "actionKind": "dismiss" }),
         )
         .await;
