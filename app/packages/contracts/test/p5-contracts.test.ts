@@ -40,7 +40,95 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
       }).ok,
     ).toBe(false);
 
+    const dryRunSample = {
+      ok: true,
+      botId: "bot-1",
+      routineId: "bot-1:rt-1",
+      routineRemainedPaused: true,
+      externalWritesAttempted: 0,
+      state: "NEEDS_YOU",
+      summary:
+        "정상(일시정지 유지 · 매일 09:00 · 재개 시 다음 예정 2026-12-07 09:00 Asia/Seoul) · 외부 쓰기 0건 · 실행 없음",
+      dryRun: {
+        result:
+          "정상(일시정지 유지 · 매일 09:00 · 재개 시 다음 예정 2026-12-07 09:00 Asia/Seoul) · 외부 쓰기 0건 · 실행 없음",
+        valid: true,
+        wouldExecute: false,
+        sideEffects: false,
+        botRunCreated: false,
+        providerInvoked: false,
+        estopActive: false,
+        botArchived: false,
+        paused: true,
+        activeRunExists: false,
+        scheduleMode: "daily",
+        scheduleSummary: "매일 09:00",
+        cron: "0 9 * * *",
+        timezone: "Asia/Seoul",
+        nextRunAtMs: null,
+        nextScheduledSlotMs: 1_796_601_600_000,
+        nextRunLabel: "2026-12-07 09:00 Asia/Seoul",
+        missedPolicy: "run_once_on_wake",
+        overlapPolicy: "skip",
+        quietHours: { start: "22:00", end: "07:00", timezone: "Asia/Seoul" },
+        deepDrill: false,
+        promptPreview: "매일 PR 요약을 작성해 주세요.",
+        warnings: ["routine_paused"],
+        errors: [],
+      },
+    };
+    const parsedDryRun = RoutineSafeDryRunResultSchema.parse(dryRunSample);
+    expect(parsedDryRun.externalWritesAttempted).toBe(0);
+    expect(parsedDryRun.dryRun.botRunCreated).toBe(false);
+    expect(parsedDryRun.dryRun.providerInvoked).toBe(false);
+
     expect(
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        ok: false,
+        state: "FAILED",
+        dryRun: {
+          ...dryRunSample.dryRun,
+          valid: false,
+          cron: null,
+          nextScheduledSlotMs: null,
+          nextRunLabel: null,
+          quietHours: null,
+          warnings: [],
+          errors: ["invalid_cron"],
+        },
+      }).dryRun.quietHours,
+    ).toBeNull();
+
+    const quietNoTz = RoutineSafeDryRunResultSchema.parse({
+      ...dryRunSample,
+      routineRemainedPaused: false,
+      state: "DONE",
+      dryRun: {
+        ...dryRunSample.dryRun,
+        wouldExecute: true,
+        paused: false,
+        nextRunAtMs: 1_796_601_600_000,
+        quietHours: { start: "22:00", end: "07:00" },
+        warnings: [],
+      },
+    });
+    expect(quietNoTz.dryRun.quietHours).toEqual({ start: "22:00", end: "07:00" });
+    expect(quietNoTz.dryRun.nextRunAtMs).toBe(1_796_601_600_000);
+
+    expect(
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        state: "ESTOPPED",
+        dryRun: {
+          ...dryRunSample.dryRun,
+          estopActive: true,
+          warnings: ["estop_active", "routine_paused"],
+        },
+      }).state,
+    ).toBe("ESTOPPED");
+
+    expect(() =>
       RoutineSafeDryRunResultSchema.parse({
         ok: true,
         botId: "bot-1",
@@ -49,9 +137,54 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
         routineRemainedPaused: true,
         externalWritesAttempted: 0,
         state: "DONE",
-        summary: "Dry run summary",
-      }).externalWritesAttempted,
-    ).toBe(0);
+        summary: "Legacy shape",
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        externalWritesAttempted: 1,
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        dryRun: { ...dryRunSample.dryRun, sideEffects: true },
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        dryRun: { ...dryRunSample.dryRun, botRunCreated: true },
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        dryRun: { ...dryRunSample.dryRun, providerInvoked: true },
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        extraField: "unexpected",
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        dryRun: { ...dryRunSample.dryRun, extraNested: "unexpected" },
+      }),
+    ).toThrow();
+    expect(() =>
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        dryRun: {
+          ...dryRunSample.dryRun,
+          quietHours: { start: "22:00", end: "07:00", extraQh: true },
+        },
+      }),
+    ).toThrow();
   });
 
   it("enforces discriminated truth union on WorkBoardRow without shared done boolean and validates Review Alpha receipt", () => {
