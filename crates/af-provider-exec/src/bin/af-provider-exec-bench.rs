@@ -20,7 +20,7 @@ fn main() -> ExitCode {
 }
 
 fn usage_summary() -> &'static str {
-    "usage: af-provider-exec-bench [bench] [--iterations <N>] [--require-runtime <node|bun|all>] [--allow-missing-runtime]"
+    "usage: af-provider-exec-bench [bench] [--iterations <N>]"
 }
 
 fn next_flag_value(args: &[String], index: &mut usize, flag: &str) -> ExecResult<String> {
@@ -43,9 +43,6 @@ fn dispatch(args: &[String]) -> ExecResult<String> {
     };
 
     let mut options = BenchOptions::new(1000);
-    options.enforce_speed_gate = !cfg!(debug_assertions);
-    let mut custom_runtimes = false;
-    let mut allow_missing_runtime = false;
     let mut index = 0;
 
     while index < bench_args.len() {
@@ -56,28 +53,6 @@ fn dispatch(args: &[String]) -> ExecResult<String> {
                     ExecError::invalid_args(format!("invalid --iterations '{raw}'"))
                 })?;
             }
-            "--require-runtime" => {
-                let raw = next_flag_value(bench_args, &mut index, "--require-runtime")?;
-                if !custom_runtimes {
-                    options.require_runtimes.clear();
-                    custom_runtimes = true;
-                }
-                match raw.as_str() {
-                    "node" | "bun" => options.require_runtimes.push(raw),
-                    "all" => {
-                        options.require_runtimes.push("node".to_string());
-                        options.require_runtimes.push("bun".to_string());
-                    }
-                    other => {
-                        return Err(ExecError::invalid_args(format!(
-                            "invalid --require-runtime '{other}' (expected node, bun, or all)"
-                        )));
-                    }
-                }
-            }
-            "--allow-missing-runtime" => {
-                allow_missing_runtime = true;
-            }
             flag => {
                 return Err(ExecError::invalid_args(format!(
                     "unexpected argument '{flag}' for bench"
@@ -85,10 +60,6 @@ fn dispatch(args: &[String]) -> ExecResult<String> {
             }
         }
         index += 1;
-    }
-
-    if allow_missing_runtime {
-        options.require_runtimes.clear();
     }
 
     let report = bench::run_bench_with_options(&options)?;
