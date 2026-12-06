@@ -26,7 +26,7 @@ use gpui::{
 use serde::de::DeserializeOwned;
 
 use crate::evidence_decision_card::*;
-use crate::theme::{ThemeMode, ThemePalette, space, type_scale};
+use crate::theme::{ThemeMode, ThemePalette, neutral_chip, space, type_scale};
 
 const CRUSH_W: f32 = 28.0;
 const CRUSH_H: f32 = 44.0;
@@ -183,6 +183,18 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
         }
         let u_cjk = render_unverified_section(&ev, &spaceless_labels, p).expect("u_cjk");
         chk.run_k(&format!("{theme:?}@360/unv-spaceless-cjk"), 360.0, u_cjk, 5);
+        let chip = format_unverified_row(&ev.unverified[0], &spaceless_labels)
+            .and_then(|r| r.source_chip)
+            .expect("chip");
+        chk.run(
+            &format!("{theme:?}@360/unv-chip-spaceless-cjk"),
+            360.0,
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .child(neutral_chip(p, chip)),
+        );
         for w in [360.0_f32, 600.0, 900.0] {
             let tag = format!("{theme:?}@{w:.0}");
             let m = hdr(S::MissingEvidence, &ee).expect("m");
