@@ -1,5 +1,28 @@
 CODESIGN_TIMESTAMP_UNAVAILABLE_PATTERN="timestamp service is not available"
 FORBIDDEN_ENTITLEMENTS_REGEX='com\.apple\.security\.(get-task-allow|cs\.disable-library-validation|cs\.allow-unsigned-executable-memory|cs\.allow-dyld-environment-variables|cs\.allow-jit)'
+AF_SIGN_TMP_DIR=""
+AF_SIGN_TMP_OWNED=0
+
+cleanup_signing_tmp_dir() {
+  if [ "$AF_SIGN_TMP_OWNED" -eq 1 ] && [ -n "${AF_SIGN_TMP_DIR:-}" ]; then
+    rm -rf "$AF_SIGN_TMP_DIR"
+    AF_SIGN_TMP_DIR=""
+    AF_SIGN_TMP_OWNED=0
+  fi
+}
+
+ensure_signing_tmp_dir() {
+  if [ -n "${AF_SIGN_TMP_DIR:-}" ] && [ -d "$AF_SIGN_TMP_DIR" ]; then
+    return 0
+  fi
+  AF_SIGN_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-sign-cap.XXXXXX")" || return 1
+  chmod 700 "$AF_SIGN_TMP_DIR" 2>/dev/null || true
+  AF_SIGN_TMP_OWNED=1
+  trap 'cleanup_signing_tmp_dir' EXIT
+  trap 'cleanup_signing_tmp_dir; exit 130' INT
+  trap 'cleanup_signing_tmp_dir; exit 143' TERM
+  return 0
+}
 
 find_awk_bin() {
   if command -v awk >/dev/null 2>&1; then
@@ -31,16 +54,93 @@ is_sensitive_cli_kv() {
   return 1
 }
 
-is_forbidden_credential_cli_flag() {
+is_sensitive_env_kv() {
   case "$1" in
-    --password|-p|--apple-id|--team-id|--key|--key-id|--issuer|--api-key|--api-issuer|--keychain-password|--p12|--p12-path|--p12-password|--token|--secret|--auth-token|--credential|--credentials|--bearer|--csc-link|--csc-key-password)
-      return 0
-      ;;
-    --password=*|-p=*|--apple-id=*|--team-id=*|--key=*|--key-id=*|--issuer=*|--api-key=*|--api-issuer=*|--keychain-password=*|--p12=*|--p12-path=*|--p12-password=*|--token=*|--secret=*|--auth-token=*|--credential=*|--credentials=*|--bearer=*|--csc-link=*|--csc-key-password=*)
+    APPLE_ID=*|APPLE_PASSWORD=*|APPLE_APP_SPECIFIC_PASSWORD=*|APPLE_TEAM_ID=*|APPLE_API_KEY=*|APPLE_API_KEY_ID=*|APPLE_API_ISSUER=*|NOTARY_PASSWORD=*|NOTARY_APPLE_ID=*|NOTARY_TEAM_ID=*|NOTARY_KEY=*|NOTARY_KEY_ID=*|NOTARY_ISSUER=*|NOTARY_KEYCHAIN_PROFILE=*|KEYCHAIN_PASSWORD=*|CSC_KEY_PASSWORD=*|CSC_LINK=*|P12_PASSWORD=*|APPLE_CERT_P12=*|APPLE_CERTIFICATE_P12=*|CODESIGN_P12=*|SIGNING_P12=*|SIGNING_CERT_P12=*|P12_PATH=*|MAC_CERTS=*|GH_TOKEN=*|GITHUB_TOKEN=*)
       return 0
       ;;
   esac
   return 1
+}
+
+is_forbidden_credential_cli_flag() {
+  case "$1" in
+    --password|-p|--apple-id|--team-id|--key|-k|--key-id|-d|--issuer|-i|--api-key|--api-issuer|--keychain-password|--p12|--p12-path|--p12-password|--token|--secret|--auth-token|--credential|--credentials|--bearer|--csc-link|--csc-key-password)
+      return 0
+      ;;
+    --password=*|-p=*|-p?*|--apple-id=*|--team-id=*|--key=*|-k=*|-k?*|--key-id=*|-d=*|-d?*|--issuer=*|-i=*|-i?*|--api-key=*|--api-issuer=*|--keychain-password=*|--p12=*|--p12-path=*|--p12-password=*|--token=*|--secret=*|--auth-token=*|--credential=*|--credentials=*|--bearer=*|--csc-link=*|--csc-key-password=*)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+sanitize_forbidden_cli_flag_label() {
+  case "${1:-}" in
+    --*)
+      flag_name="${1%%=*}"
+      case "$flag_name" in
+        --[A-Za-z0-9]*)
+          case "$flag_name" in
+            *[!A-Za-z0-9_-]*) printf '%s\n' "<redacted-flag>" ;;
+            *) printf '%s\n' "$flag_name" ;;
+          esac
+          ;;
+        *)
+          printf '%s\n' "<redacted-flag>"
+          ;;
+      esac
+      ;;
+    -p*)
+      printf '%s\n' "-p"
+      ;;
+    -k*)
+      printf '%s\n' "-k"
+      ;;
+    -d*)
+      printf '%s\n' "-d"
+      ;;
+    -i*)
+      printf '%s\n' "-i"
+      ;;
+    *)
+      printf '%s\n' "<redacted-flag>"
+      ;;
+  esac
+}
+
+reject_forbidden_credential_cli_args() {
+  for cli_arg in "$@"; do
+    if is_forbidden_credential_cli_flag "$cli_arg"; then
+      flag_label="$(sanitize_forbidden_cli_flag_label "$cli_arg")"
+      if [ -n "${AF_FORBIDDEN_CLI_HINT:-}" ]; then
+        printf 'Error: forbidden credential argument %s; %s\n' "$flag_label" "$AF_FORBIDDEN_CLI_HINT" >&2
+      else
+        printf 'Error: forbidden credential argument %s\n' "$flag_label" >&2
+      fi
+      return 1
+    fi
+  done
+  return 0
+}
+
+print_unknown_cli_arg_error() {
+  case "${1:-}" in
+    --[A-Za-z0-9]*)
+      flag_name="${1%%=*}"
+      case "$flag_name" in
+        *[!A-Za-z0-9_-]*)
+          printf '%s\n' "Error: unknown argument" >&2
+          ;;
+        *)
+          printf 'Error: unknown argument %s\n' "$flag_name" >&2
+          ;;
+      esac
+      ;;
+    *)
+      printf '%s\n' "Error: unknown argument" >&2
+      ;;
+  esac
 }
 
 mask_sensitive_text() {
@@ -61,25 +161,20 @@ mask_sensitive_text() {
       }
       return out str
     }
-    function scrub_flag_values(line,    out, mstart, mlen, matched, lead, eqpos, sstart, slen) {
+    function scrub_flag_values(line,    out, mstart, mlen, matched, lead) {
       out = ""
-      while (match(line, /(^|[ \t])(--keychain-password|--keychain-profile|--csc-key-password|--csc-link|--p12-password|--p12-path|--p12|--credentials|--credential|--auth-token|--api-issuer|--api-key|--apple-id|--team-id|--password|--key-id|--issuer|--secret|--bearer|--token|--key|-p)(=|[ \t]+)[^ \t\r\n]+/)) {
+      while (match(line, /(^|[ \t('\''"[{,;])(--keychain-password|--keychain-profile|--csc-key-password|--csc-link|--p12-password|--p12-path|--p12|--credentials|--credential|--auth-token|--api-issuer|--api-key|--apple-id|--team-id|--password|--key-id|--issuer|--secret|--bearer|--token|--key|-p)(=|[ \t]+)('\''[^'\'']*'\''|"[^"]*"|[^ \t\r\n'\''"][^ \t\r\n]*|['\''"][^ \t\r\n'\''"]*)/)) {
         mstart = RSTART
         mlen = RLENGTH
         out = out substr(line, 1, mstart - 1)
         matched = substr(line, mstart, mlen)
         lead = ""
-        if (substr(matched, 1, 1) ~ /[ \t]/) {
+        if (substr(matched, 1, 1) ~ /[ \t('\''"[{,;]/) {
           lead = substr(matched, 1, 1)
           matched = substr(matched, 2)
         }
-        eqpos = index(matched, "=")
-        if (eqpos > 0) {
-          out = out lead substr(matched, 1, eqpos) "[REDACTED]"
-        } else if (match(matched, /[ \t]+/)) {
-          sstart = RSTART
-          slen = RLENGTH
-          out = out lead substr(matched, 1, sstart + slen - 1) "[REDACTED]"
+        if (match(matched, /^-[A-Za-z0-9-]+(=|[ \t]+)/)) {
+          out = out lead substr(matched, 1, RLENGTH) "[REDACTED]"
         } else {
           out = out lead "[REDACTED]"
         }
@@ -87,22 +182,27 @@ mask_sensitive_text() {
       }
       return out line
     }
-    function scrub_env_assignments(line,    out, mstart, mlen, matched, eqpos) {
+    function scrub_env_assignments(line,    out, mstart, mlen, matched, lead, eqpos) {
       out = ""
-      while (match(line, /(^|[ \t])(APPLE_ID|APPLE_PASSWORD|APPLE_APP_SPECIFIC_PASSWORD|APPLE_TEAM_ID|APPLE_API_KEY|APPLE_API_KEY_ID|APPLE_API_ISSUER|NOTARY_PASSWORD|NOTARY_APPLE_ID|NOTARY_TEAM_ID|NOTARY_KEY|NOTARY_KEY_ID|NOTARY_ISSUER|NOTARY_KEYCHAIN_PROFILE|KEYCHAIN_PASSWORD|CSC_KEY_PASSWORD|CSC_LINK|P12_PASSWORD|APPLE_CERT_P12|APPLE_CERTIFICATE_P12|CODESIGN_P12|SIGNING_P12|SIGNING_CERT_P12|P12_PATH|MAC_CERTS|GH_TOKEN|GITHUB_TOKEN)=[^ \t\r\n]+/)) {
+      while (match(line, /(^|[ \t('\''"[{,;])(APPLE_ID|APPLE_PASSWORD|APPLE_APP_SPECIFIC_PASSWORD|APPLE_TEAM_ID|APPLE_API_KEY|APPLE_API_KEY_ID|APPLE_API_ISSUER|NOTARY_PASSWORD|NOTARY_APPLE_ID|NOTARY_TEAM_ID|NOTARY_KEY|NOTARY_KEY_ID|NOTARY_ISSUER|NOTARY_KEYCHAIN_PROFILE|KEYCHAIN_PASSWORD|CSC_KEY_PASSWORD|CSC_LINK|P12_PASSWORD|APPLE_CERT_P12|APPLE_CERTIFICATE_P12|CODESIGN_P12|SIGNING_P12|SIGNING_CERT_P12|P12_PATH|MAC_CERTS|GH_TOKEN|GITHUB_TOKEN)=('\''[^'\'']*'\''|"[^"]*"|[^ \t\r\n'\''"][^ \t\r\n]*|['\''"][^ \t\r\n'\''"]*)/)) {
         mstart = RSTART
         mlen = RLENGTH
         out = out substr(line, 1, mstart - 1)
         matched = substr(line, mstart, mlen)
+        lead = ""
+        if (substr(matched, 1, 1) ~ /[ \t('\''"[{,;]/) {
+          lead = substr(matched, 1, 1)
+          matched = substr(matched, 2)
+        }
         eqpos = index(matched, "=")
-        out = out substr(matched, 1, eqpos) "[REDACTED]"
+        out = out lead substr(matched, 1, eqpos) "[REDACTED]"
         line = substr(line, mstart + mlen)
       }
       return out line
     }
     function scrub_bearer(line,    out, mstart, mlen) {
       out = ""
-      while (match(line, /Bearer[ \t]+[^ \t\r\n]+/)) {
+      while (match(line, /Bearer[ \t]+('\''[^'\'']*'\''|"[^"]*"|[^ \t\r\n'\''"][^ \t\r\n]*|['\''"][^ \t\r\n'\''"]*)/)) {
         mstart = RSTART
         mlen = RLENGTH
         out = out substr(line, 1, mstart - 1) "Bearer [REDACTED]"
@@ -116,9 +216,18 @@ mask_sensitive_text() {
       for (i = 1; i <= nkeys; i++) {
         k = keys[i]
         v = ENVIRON[k]
-        if (length(v) >= 3) {
-          nvals++
-          vals[nvals] = v
+        if (length(v) == 0) {
+          continue
+        }
+        nlines = split(v, vlines, "\n")
+        for (l = 1; l <= nlines; l++) {
+          seg = vlines[l]
+          gsub(/\r/, "", seg)
+          if (length(seg) >= 3 && seg !~ /^[ \t]*$/ && !(seg in seen_vals)) {
+            seen_vals[seg] = 1
+            nvals++
+            vals[nvals] = seg
+          }
         }
       }
       for (i = 1; i <= nvals; i++) {
@@ -154,10 +263,13 @@ format_masked_command() {
     elif is_sensitive_cli_flag "$arg"; then
       display="$arg"
       redact_next=1
-    elif is_sensitive_cli_kv "$arg"; then
+    elif is_sensitive_cli_kv "$arg" || is_sensitive_env_kv "$arg"; then
       display="${arg%%=*}=[REDACTED]"
     else
       case "$arg" in
+        -p?*)
+          display="-p[REDACTED]"
+          ;;
         *[!A-Za-z0-9_./:@=-]*|"")
           escaped="$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")"
           display="'$escaped'"
@@ -177,8 +289,12 @@ format_masked_command() {
 }
 
 run_masked() {
-  rm_out="$(mktemp)"
-  rm_err="$(mktemp)"
+  ensure_signing_tmp_dir || return 1
+  rm_out="$(mktemp "$AF_SIGN_TMP_DIR/run-out.XXXXXX")" || return 1
+  rm_err="$(mktemp "$AF_SIGN_TMP_DIR/run-err.XXXXXX")" || {
+    rm -f "$rm_out"
+    return 1
+  }
   if "$@" >"$rm_out" 2>"$rm_err"; then
     rm_rc=0
   else
@@ -201,9 +317,18 @@ run_masked() {
 }
 
 is_forbidden_cert_path_value() {
-  lower_val="$(printf '%s' "$1" | sed 'y/ABCDEFGHIJKLMNOPQRSTUVWXYZ/abcdefghijklmnopqrstuvwxyz/')"
+  raw_val="$1"
+  nl_char='
+'
+  cr_char="$(printf '\r')"
+  case "$raw_val" in
+    *"$nl_char"*|*"$cr_char"*)
+      return 0
+      ;;
+  esac
+  lower_val="$(printf '%s' "$raw_val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;y/ABCDEFGHIJKLMNOPQRSTUVWXYZ/abcdefghijklmnopqrstuvwxyz/')"
   case "$lower_val" in
-    *.p12*|*.pfx*|*.pem|*.p8|*.key|*.cer|*.crt|*.der|*.keystore|*.jks|/*|./*|../*|~/*|file://*|base64:*)
+    *-----begin*|*.p12*|*.pfx*|*.pem|*.p8|*.key|*.cer|*.crt|*.der|*.keystore|*.jks|/*|./*|../*|~/*|file://*|base64:*)
       return 0
       ;;
   esac
@@ -239,8 +364,9 @@ reject_forbidden_p12_inputs() {
       printf '%s\n' "Error: CODESIGN_IDENTITY must not be whitespace-only" >&2
       return 1
     fi
+    trimmed_id="$(printf '%s' "$CODESIGN_IDENTITY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
     if [ "$CODESIGN_IDENTITY" != "-" ]; then
-      case "$CODESIGN_IDENTITY" in
+      case "$trimmed_id" in
         -*)
           printf '%s\n' "Error: CODESIGN_IDENTITY must not start with '-' except literal '-'" >&2
           return 1
@@ -257,7 +383,8 @@ reject_forbidden_p12_inputs() {
       printf '%s\n' "Error: CSC_NAME must not be whitespace-only" >&2
       return 1
     fi
-    case "$CSC_NAME" in
+    trimmed_csc="$(printf '%s' "$CSC_NAME" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    case "$trimmed_csc" in
       -*)
         printf '%s\n' "Error: CSC_NAME must be a macOS keychain Developer ID identity; use CODESIGN_IDENTITY=- for ad-hoc signing" >&2
         return 1
@@ -271,8 +398,44 @@ reject_forbidden_p12_inputs() {
   return 0
 }
 
+extract_plist_keys() {
+  plist_file="$1"
+  awk_bin="$(find_awk_bin)" || return 1
+  "$awk_bin" '
+    {
+      line = $0
+      while (match(line, /<key>[^<]*<\/key>/)) {
+        key = substr(line, RSTART + 5, RLENGTH - 11)
+        gsub(/^[ \t\r\n]+|[ \t\r\n]+$/, "", key)
+        if (length(key) > 0) {
+          print key
+        }
+        line = substr(line, RSTART + RLENGTH)
+      }
+    }
+  ' "$plist_file" | sort -u
+}
+
+is_approved_s31_entitlement_key() {
+  role="$1"
+  ent_key="$2"
+  case "$role" in
+    app)
+      case "$ent_key" in
+        com.apple.security.automation.apple-events) return 0 ;;
+      esac
+      return 1
+      ;;
+    helper|binary)
+      return 1
+      ;;
+  esac
+  return 1
+}
+
 validate_entitlements_plist() {
   plist_path="${1:-}"
+  ent_role="${2:-}"
   if [ -z "$plist_path" ]; then
     printf '%s\n' "Error: entitlements path is empty" >&2
     return 1
@@ -298,6 +461,20 @@ validate_entitlements_plist() {
   if grep -Eq "$FORBIDDEN_ENTITLEMENTS_REGEX" "$plist_path"; then
     printf 'Error: entitlements file contains forbidden release entitlement key: %s\n' "$plist_path" >&2
     return 1
+  fi
+  if [ -n "$ent_role" ]; then
+    extracted_keys="$(extract_plist_keys "$plist_path")" || return 1
+    if [ -n "$extracted_keys" ]; then
+      while IFS= read -r ent_key; do
+        [ -z "$ent_key" ] && continue
+        if ! is_approved_s31_entitlement_key "$ent_role" "$ent_key"; then
+          printf 'Error: entitlements file contains unapproved entitlement key %s for role %s: %s\n' "$ent_key" "$ent_role" "$plist_path" >&2
+          return 1
+        fi
+      done <<EOF
+$extracted_keys
+EOF
+    fi
   fi
   return 0
 }
@@ -379,6 +556,7 @@ resolve_release_codesign_identity() {
 codesign_target() {
   target_path="${1:-}"
   entitlements_path="${2:-}"
+  ent_role="${3:-}"
   if [ -z "$target_path" ]; then
     printf '%s\n' "Error: codesign_target requires a target path" >&2
     return 1
@@ -388,7 +566,7 @@ codesign_target() {
     return 1
   fi
   if [ -n "$entitlements_path" ]; then
-    validate_entitlements_plist "$entitlements_path" || return 1
+    validate_entitlements_plist "$entitlements_path" "$ent_role" || return 1
   fi
   if [ "$CODESIGN_IDENTITY" = "-" ]; then
     if [ -n "$entitlements_path" ]; then
@@ -402,42 +580,47 @@ codesign_target() {
     printf 'Error: non-adhoc signing requires an entitlements plist for %s\n' "$target_path" >&2
     return 1
   fi
-  sign_stderr="$(mktemp)"
+  ensure_signing_tmp_dir || return 1
+  sign_stdout="$(mktemp "$AF_SIGN_TMP_DIR/codesign-out.XXXXXX")" || return 1
+  sign_stderr="$(mktemp "$AF_SIGN_TMP_DIR/codesign-err.XXXXXX")" || {
+    rm -f "$sign_stdout"
+    return 1
+  }
   if [ -n "$entitlements_path" ]; then
-    if codesign --force --options runtime --timestamp --entitlements "$entitlements_path" --sign "$CODESIGN_IDENTITY" "$target_path" 2>"$sign_stderr"; then
-      if [ -s "$sign_stderr" ]; then
-        mask_sensitive_text < "$sign_stderr" >&2 || {
-          rm -f "$sign_stderr"
-          return 1
-        }
-      fi
-      rm -f "$sign_stderr"
-      return 0
+    if codesign --force --options runtime --timestamp --entitlements "$entitlements_path" --sign "$CODESIGN_IDENTITY" "$target_path" >"$sign_stdout" 2>"$sign_stderr"; then
+      sign_rc=0
+    else
+      sign_rc=$?
     fi
   else
-    if codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$target_path" 2>"$sign_stderr"; then
-      if [ -s "$sign_stderr" ]; then
-        mask_sensitive_text < "$sign_stderr" >&2 || {
-          rm -f "$sign_stderr"
-          return 1
-        }
-      fi
-      rm -f "$sign_stderr"
-      return 0
+    if codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$target_path" >"$sign_stdout" 2>"$sign_stderr"; then
+      sign_rc=0
+    else
+      sign_rc=$?
     fi
   fi
-  if [ -s "$sign_stderr" ]; then
-    mask_sensitive_text < "$sign_stderr" >&2 || {
-      rm -f "$sign_stderr"
+  if [ -s "$sign_stdout" ]; then
+    mask_sensitive_text < "$sign_stdout" || {
+      rm -f "$sign_stdout" "$sign_stderr"
       return 1
     }
   fi
+  if [ -s "$sign_stderr" ]; then
+    mask_sensitive_text < "$sign_stderr" >&2 || {
+      rm -f "$sign_stdout" "$sign_stderr"
+      return 1
+    }
+  fi
+  if [ "$sign_rc" -eq 0 ]; then
+    rm -f "$sign_stdout" "$sign_stderr"
+    return 0
+  fi
   if [ "${CODESIGN_IDENTITY_SOURCE:-explicit}" != "keychain" ] \
     || ! grep -qi "$CODESIGN_TIMESTAMP_UNAVAILABLE_PATTERN" "$sign_stderr"; then
-    rm -f "$sign_stderr"
+    rm -f "$sign_stdout" "$sign_stderr"
     return 1
   fi
-  rm -f "$sign_stderr"
+  rm -f "$sign_stdout" "$sign_stderr"
   printf 'Warning: secure timestamp service unavailable; signing %s without a timestamp (cannot be notarized)\n' "$target_path" >&2
   if [ -n "$entitlements_path" ]; then
     run_masked codesign --force --options runtime --timestamp=none --entitlements "$entitlements_path" --sign "$CODESIGN_IDENTITY" "$target_path" || return 1

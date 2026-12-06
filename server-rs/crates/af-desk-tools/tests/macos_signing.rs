@@ -10,13 +10,48 @@ fn repo_root() -> PathBuf {
         .expect("resolve repository root")
 }
 
+const ISOLATED_ENV_VARS: &[&str] = &[
+    "SIGN_REQUIRE_DEVELOPER_ID",
+    "CODESIGN_REQUIRE_ENTITLEMENTS",
+    "CSC_NAME",
+    "CSC_LINK",
+    "CSC_KEY_PASSWORD",
+    "APPLE_CERT_P12",
+    "APPLE_CERTIFICATE_P12",
+    "CODESIGN_P12",
+    "SIGNING_P12",
+    "SIGNING_CERT_P12",
+    "P12_PATH",
+    "P12_PASSWORD",
+    "MAC_CERTS",
+    "APP_ENTITLEMENTS",
+    "HELPER_ENTITLEMENTS",
+    "APPLE_ID",
+    "APPLE_PASSWORD",
+    "APPLE_APP_SPECIFIC_PASSWORD",
+    "APPLE_TEAM_ID",
+    "APPLE_API_KEY",
+    "APPLE_API_KEY_ID",
+    "APPLE_API_ISSUER",
+    "NOTARY_PASSWORD",
+    "NOTARY_APPLE_ID",
+    "NOTARY_TEAM_ID",
+    "NOTARY_KEY",
+    "NOTARY_KEY_ID",
+    "NOTARY_ISSUER",
+    "NOTARY_KEYCHAIN_PROFILE",
+    "KEYCHAIN_PASSWORD",
+];
+
 fn run_bash_script(script_rel_path: &str) -> Output {
     let root = repo_root();
     let script = root.join(script_rel_path);
-    Command::new("bash")
-        .arg(&script)
-        .current_dir(&root)
-        .env("CODESIGN_IDENTITY", "-")
+    let mut cmd = Command::new("bash");
+    cmd.arg(&script).current_dir(&root);
+    for var in ISOLATED_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env("CODESIGN_IDENTITY", "-")
         .output()
         .expect("execute signing test script")
 }

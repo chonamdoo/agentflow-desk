@@ -20,12 +20,10 @@ usage() {
   printf '%s\n' "Usage: CSC_NAME=\"Developer ID Application: <Name> (<TeamID>)\" sh release-mac.sh --app <AgentFlow.app> --keychain-profile <profile> [--dmg <output.dmg>] [--app-entitlements <plist>] [--helper-entitlements <plist>] [--dry-run]"
 }
 
+AF_FORBIDDEN_CLI_HINT="store credentials with xcrun notarytool store-credentials and pass --keychain-profile only"
+reject_forbidden_credential_cli_args "$@" || exit 1
+
 while [ "$#" -gt 0 ]; do
-  if is_forbidden_credential_cli_flag "$1"; then
-    flag_name="${1%%=*}"
-    printf 'Error: forbidden credential argument %s; store credentials with xcrun notarytool store-credentials and pass --keychain-profile only\n' "$flag_name" >&2
-    exit 1
-  fi
   case "$1" in
     --app)
       if [ "$#" -lt 2 ] || [ -z "$2" ]; then
@@ -76,7 +74,7 @@ while [ "$#" -gt 0 ]; do
       exit 0
       ;;
     *)
-      printf 'Error: unknown argument %s\n' "${1%%=*}" >&2
+      print_unknown_cli_arg_error "$1"
       exit 2
       ;;
   esac
@@ -113,9 +111,16 @@ if [ ! -d "$APP_PATH" ] || [ ! -f "$APP_PATH/Contents/Info.plist" ] || [ ! -d "$
   exit 1
 fi
 
-validate_entitlements_plist "$APP_ENTITLEMENTS" || exit 1
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-release-mac.XXXXXX")"
+chmod 700 "$WORK_DIR" 2>/dev/null || true
+AF_SIGN_TMP_DIR="$WORK_DIR"
+trap 'rm -rf "$WORK_DIR"' EXIT
+trap 'rm -rf "$WORK_DIR"; exit 130' INT
+trap 'rm -rf "$WORK_DIR"; exit 143' TERM
+
+validate_entitlements_plist "$APP_ENTITLEMENTS" app || exit 1
 if [ -d "$APP_PATH/Contents/Helpers/AgentFlowComputerUse.app" ]; then
-  validate_entitlements_plist "$HELPER_ENTITLEMENTS" || exit 1
+  validate_entitlements_plist "$HELPER_ENTITLEMENTS" helper || exit 1
 fi
 
 read_bundle_version() {
@@ -131,6 +136,79 @@ read_bundle_version() {
       exit
     }
   ' "$plist_file"
+}
+
+run_check_signature() {
+  set -- "$SCRIPT_DIR/check-mac-signature.sh" "$@" --app-entitlements "$APP_ENTITLEMENTS"
+  if [ -d "$APP_PATH/Contents/Helpers/AgentFlowComputerUse.app" ]; then
+    set -- "$@" --helper-entitlements "$HELPER_ENTITLEMENTS"
+  fi
+  set -- "$@" "$APP_PATH"
+  sh "$@"
+}
+
+format_check_signature() {
+  set -- sh "$SCRIPT_DIR/check-mac-signature.sh" "$@" --app-entitlements "$APP_ENTITLEMENTS"
+  if [ -d "$APP_PATH/Contents/Helpers/AgentFlowComputerUse.app" ]; then
+    set -- "$@" --helper-entitlements "$HELPER_ENTITLEMENTS"
+  fi
+  set -- "$@" "$APP_PATH"
+  format_masked_command "$@"
+}
+
+submit_and_wait_notarization() {
+  artifact_path="$1"
+  notary_out="$WORK_DIR/notary-submit.out"
+  notary_err="$WORK_DIR/notary-submit.err"
+  : > "$notary_out"
+  : > "$notary_err"
+  if xcrun notarytool submit "$artifact_path" --keychain-profile "$KEYCHAIN_PROFILE" --wait >"$notary_out" 2>"$notary_err"; then
+    notary_rc=0
+  else
+    notary_rc=$?
+  fi
+  if [ -s "$notary_out" ]; then
+    mask_sensitive_text < "$notary_out" || return 1
+  fi
+  if [ -s "$notary_err" ]; then
+    mask_sensitive_text < "$notary_err" >&2 || return 1
+  fi
+  if [ "$notary_rc" -ne 0 ]; then
+    return "$notary_rc"
+  fi
+  notary_awk="$(find_awk_bin)" || return 1
+  notary_check="$("$notary_awk" '
+    {
+      line = $0
+      gsub(/\r/, "", line)
+      if (sub(/^[ \t]*id:[ \t]*/, "", line)) {
+        sub(/[ \t]*$/, "", line)
+        if (id == "" && line ~ /^[A-Za-z0-9_-]+$/) {
+          id = line
+        }
+        next
+      }
+      line = $0
+      gsub(/\r/, "", line)
+      if (line ~ /^[ \t]*status:[ \t]*Accepted[ \t]*$/) {
+        accepted = 1
+      }
+    }
+    END {
+      if (accepted) {
+        print "ACCEPTED"
+      } else {
+        print (id != "" ? id : "<id>")
+      }
+    }
+  ' "$notary_out")"
+  if [ "$notary_check" != "ACCEPTED" ]; then
+    safe_artifact="$(printf '%s' "$artifact_path" | mask_sensitive_text)"
+    safe_sub_id="$(printf '%s' "$notary_check" | mask_sensitive_text)"
+    printf 'Error: notarytool did not report status: Accepted for %s; inspect logs with: xcrun notarytool log %s --keychain-profile <profile>\n' "$safe_artifact" "$safe_sub_id" >&2
+    return 1
+  fi
+  return 0
 }
 
 if [ -z "$DMG_PATH" ]; then
@@ -158,14 +236,19 @@ printf 'Release target app: %s\n' "$APP_PATH" | mask_sensitive_text
 printf 'Release output dmg: %s\n' "$DMG_PATH" | mask_sensitive_text
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode adhoc "$APP_PATH" || exit 1
+  if [ "$CODESIGN_IDENTITY" = "-" ]; then
+    DRY_RUN_VERIFY_MODE="adhoc"
+  else
+    DRY_RUN_VERIFY_MODE="developer-id"
+  fi
+  run_check_signature --mode "$DRY_RUN_VERIFY_MODE" || exit 1
   APP_BASENAME="$(basename -- "$APP_PATH")"
-  printf '[dry-run] RL-1 verify: %s\n' "$(format_masked_command sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$APP_PATH")"
+  printf '[dry-run] RL-1 verify: %s\n' "$(format_check_signature --mode developer-id)"
   printf '[dry-run] RL-1 archive: %s\n' "$(format_masked_command ditto -c -k --keepParent "$APP_PATH" "<tmp>/AgentFlow-notarize.zip")"
   printf '[dry-run] RL-1 notarize: %s\n' "$(format_masked_command xcrun notarytool submit "<tmp>/AgentFlow-notarize.zip" --keychain-profile "$KEYCHAIN_PROFILE" --wait)"
   printf '[dry-run] RL-1 staple: %s\n' "$(format_masked_command xcrun stapler staple "$APP_PATH")"
   printf '[dry-run] RL-1 validate: %s\n' "$(format_masked_command xcrun stapler validate "$APP_PATH")"
-  printf '[dry-run] RL-1 notarized-check: %s\n' "$(format_masked_command sh "$SCRIPT_DIR/check-mac-signature.sh" --mode notarized "$APP_PATH")"
+  printf '[dry-run] RL-1 notarized-check: %s\n' "$(format_check_signature --mode notarized)"
   printf '[dry-run] RL-2 stage: %s\n' "$(format_masked_command ditto "$APP_PATH" "<tmp>/dmg-stage/$APP_BASENAME")"
   printf '[dry-run] RL-2 dmg-create: %s\n' "$(format_masked_command hdiutil create -volname AgentFlow -srcfolder "<tmp>/dmg-stage" -ov -format UDZO "$DMG_PATH")"
   printf '[dry-run] RL-2 dmg-sign: %s\n' "$(format_masked_command codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH")"
@@ -185,22 +268,19 @@ for required_cmd in codesign ditto hdiutil xcrun shasum spctl mktemp; do
   fi
 done
 
-WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/af-release-mac.XXXXXX")"
-trap 'rm -rf "$WORK_DIR"' EXIT
-
-sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$APP_PATH" || exit 1
+run_check_signature --mode developer-id || exit 1
 
 APP_ZIP="$WORK_DIR/AgentFlow-notarize.zip"
 printf 'RL-1 archiving: %s\n' "$(format_masked_command ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP")"
 run_masked ditto -c -k --keepParent "$APP_PATH" "$APP_ZIP" || exit 1
 
 printf 'RL-1 submitting app: %s\n' "$(format_masked_command xcrun notarytool submit "$APP_ZIP" --keychain-profile "$KEYCHAIN_PROFILE" --wait)"
-run_masked xcrun notarytool submit "$APP_ZIP" --keychain-profile "$KEYCHAIN_PROFILE" --wait || exit 1
+submit_and_wait_notarization "$APP_ZIP" || exit 1
 
 printf 'RL-1 stapling app: %s\n' "$(format_masked_command xcrun stapler staple "$APP_PATH")"
 run_masked xcrun stapler staple "$APP_PATH" || exit 1
 run_masked xcrun stapler validate "$APP_PATH" || exit 1
-sh "$SCRIPT_DIR/check-mac-signature.sh" --mode notarized "$APP_PATH" || exit 1
+run_check_signature --mode notarized || exit 1
 
 DMG_STAGE_DIR="$WORK_DIR/dmg-stage"
 mkdir -p "$DMG_STAGE_DIR"
@@ -221,7 +301,7 @@ run_masked codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH" 
 run_masked codesign --verify --verbose=2 "$DMG_PATH" || exit 1
 
 printf 'RL-2 submitting dmg: %s\n' "$(format_masked_command xcrun notarytool submit "$DMG_PATH" --keychain-profile "$KEYCHAIN_PROFILE" --wait)"
-run_masked xcrun notarytool submit "$DMG_PATH" --keychain-profile "$KEYCHAIN_PROFILE" --wait || exit 1
+submit_and_wait_notarization "$DMG_PATH" || exit 1
 
 printf 'RL-2 stapling dmg: %s\n' "$(format_masked_command xcrun stapler staple "$DMG_PATH")"
 run_masked xcrun stapler staple "$DMG_PATH" || exit 1

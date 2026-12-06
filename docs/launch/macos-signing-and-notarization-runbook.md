@@ -156,11 +156,16 @@ sh experiments/desk-gpui/scripts/check-mac-signature.sh \
 
 ### 5.3 S31 (`af` Hardened Runtime 동작 확인)
 
-Hardened Runtime이 켜진 `af`가 macOS에서 Seatbelt 격리와 프로세스 조회를 정상 수행하는지 확인합니다. 추가 권한이 필요한 오류가 나오면 목록을 기록해 결정 문서로 공유합니다.
+Hardened Runtime이 켜진 `af`가 macOS에서 Seatbelt 격리와 프로세스 조회를 정상 수행하는지 확인합니다(`M5.md` §4 S31). 추가 권한이 필요한 오류가 나오면 목록을 기록해 결정 문서로 공유합니다.
+
+> `[미확인]` 실제 번들 `af` 바이너리에 Hardened Runtime(`--options runtime`)을 적용한 뒤 macOS에서 `af doctor`와 격리 `verify` 실행이 추가 권한 없이 통과하는지는 사람이 서명된 `.app`에서 직접 확인해야 합니다.
 
 ```sh
+codesign --verify --strict "$APP/Contents/Resources/bin/af"
 "$APP/Contents/Resources/bin/af" doctor
 ```
+
+등록된 임시 테스트 저장소에서 `af`의 격리 `verify` 경로(`verify` 실행 1회)까지 함께 수행해 Seatbelt·프로세스 조회 거부가 없는지 확인합니다.
 
 ### 5.4 RL-3 (SHA-256 대조 및 Finder·Dock 실행 확인)
 
@@ -173,7 +178,7 @@ Hardened Runtime이 켜진 `af`가 macOS에서 Seatbelt 격리와 프로세스 �
 ## 6. 작업 후 정리 (RL-5)
 
 ```sh
-unset CSC_NAME SIGN_REQUIRE_DEVELOPER_ID
+unset CSC_NAME CODESIGN_IDENTITY SIGN_REQUIRE_DEVELOPER_ID
 ```
 
 ## 7. 자주 발생하는 오류와 조치
@@ -183,5 +188,5 @@ unset CSC_NAME SIGN_REQUIRE_DEVELOPER_ID
 | `CSC_LINK is forbidden` 등 `.p12` 오류 | 셸에 `.p12` 관련 환경 변수가 남아 있음 | `unset CSC_LINK CSC_KEY_PASSWORD ...`로 해제하고 `CSC_NAME`만 설정합니다. |
 | `ad-hoc CODESIGN_IDENTITY=-` 거부 | `CODESIGN_IDENTITY=-`가 환경에 남아 있음 | `unset CODESIGN_IDENTITY` 후 `CSC_NAME`으로 다시 실행합니다. |
 | `timestamp service is not available` | 오프라인이거나 Apple 타임스탬프 서버 연결 불가 | 네트워크 연결을 확인한 뒤 다시 실행합니다. `CSC_NAME` 모드에서는 공증 불가 빌드를 막기 위해 타임스탬프를 생략하지 않습니다. |
-| `2 valid Developer ID Application identities` | 갱신 등으로 같은 이름 인증서가 2개 이상 존재 | `security find-identity -v -p codesigning`에서 사용할 40자리 SHA-1 해시를 골라 `export CODESIGN_IDENTITY="<40자리 해시>"`로 지정합니다. |
+| `codesign`의 모호한 신원 오류(`ambiguous (matches ...)`, `CSC_NAME` 설정 시) 또는 자동 탐색 시 `2 valid Developer ID Application identities` | 갱신 등으로 같은 이름의 인증서가 키체인에 2개 이상 존재 | `security find-identity -v -p codesigning`에서 사용할 40자리 SHA-1 해시를 골라 `export CODESIGN_IDENTITY="<40자리 해시>"`로 지정합니다. |
 | `Mach-O signature verification failed` | 번들 내부에 서명되지 않은 바이너리나 동적 라이브러리가 포함됨 | `sign-macos-app.sh`로 안쪽 바이너리부터 다시 서명하고 `check-mac-signature.sh`를 재실행합니다. |

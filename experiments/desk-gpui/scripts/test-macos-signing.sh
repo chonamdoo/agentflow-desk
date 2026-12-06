@@ -1,6 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+unset \
+  SIGN_REQUIRE_DEVELOPER_ID \
+  CODESIGN_IDENTITY \
+  CODESIGN_REQUIRE_ENTITLEMENTS \
+  CSC_NAME \
+  CSC_LINK \
+  CSC_KEY_PASSWORD \
+  APPLE_CERT_P12 \
+  APPLE_CERTIFICATE_P12 \
+  CODESIGN_P12 \
+  SIGNING_P12 \
+  SIGNING_CERT_P12 \
+  P12_PATH \
+  P12_PASSWORD \
+  MAC_CERTS \
+  APP_ENTITLEMENTS \
+  HELPER_ENTITLEMENTS \
+  APPLE_ID \
+  APPLE_PASSWORD \
+  APPLE_APP_SPECIFIC_PASSWORD \
+  APPLE_TEAM_ID \
+  APPLE_API_KEY \
+  APPLE_API_KEY_ID \
+  APPLE_API_ISSUER \
+  NOTARY_PASSWORD \
+  NOTARY_APPLE_ID \
+  NOTARY_TEAM_ID \
+  NOTARY_KEY \
+  NOTARY_KEY_ID \
+  NOTARY_ISSUER \
+  NOTARY_KEYCHAIN_PROFILE \
+  KEYCHAIN_PASSWORD
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 APP_ENT="$ROOT_DIR/signing/AgentFlow.entitlements"
@@ -127,7 +160,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   TEST_APP="$TMP_ROOT/AgentFlow.app"
   build_synthetic_bundle "$TEST_APP" "$TMP_ROOT/stub-bin"
 
-  run_capture env CODESIGN_IDENTITY=- sh "$SCRIPT_DIR/sign-macos-app.sh" --app "$TEST_APP"
+  run_capture env SIGN_REQUIRE_DEVELOPER_ID=0 CODESIGN_IDENTITY=- sh "$SCRIPT_DIR/sign-macos-app.sh" --app "$TEST_APP"
   assert_eq "$RUN_STATUS" "0" "ad-hoc sign-macos-app.sh succeeds on synthetic bundle"
   assert_contains "$RUN_OUT" "explicit CODESIGN_IDENTITY=-" "ad-hoc sign logs explicit identity"
   assert_contains "$RUN_OUT" "PASS: verified 4 Mach-O binaries" "check-mac-signature verifies all 4 Mach-O binaries"
@@ -184,13 +217,36 @@ if [ "$(uname -s)" = "Darwin" ]; then
 EOF
   BAD_ENT_APP="$TMP_ROOT/BadEnt.app"
   ditto "$TEST_APP" "$BAD_ENT_APP"
-  run_capture env CODESIGN_IDENTITY=- sh "$SCRIPT_DIR/sign-macos-app.sh" --app "$BAD_ENT_APP" --app-entitlements "$BAD_ENT_FILE"
+  run_capture env SIGN_REQUIRE_DEVELOPER_ID=0 CODESIGN_IDENTITY=- sh "$SCRIPT_DIR/sign-macos-app.sh" --app "$BAD_ENT_APP" --app-entitlements "$BAD_ENT_FILE"
   assert_eq "$RUN_STATUS" "1" "sign-macos-app.sh rejects forbidden get-task-allow entitlement"
+  assert_contains "$RUN_ERR" "forbidden release entitlement" "sign-macos-app.sh reports forbidden release entitlement"
 
   CODESIGN_IDENTITY=- codesign --force --sign - --entitlements "$BAD_ENT_FILE" "$BAD_ENT_APP" >/dev/null 2>&1
   run_capture sh "$SCRIPT_DIR/check-mac-signature.sh" --mode adhoc "$BAD_ENT_APP"
   assert_eq "$RUN_STATUS" "1" "check-mac-signature.sh rejects embedded get-task-allow entitlement"
   assert_contains "$RUN_ERR" "forbidden entitlement detected" "check-mac-signature reports forbidden entitlement"
+
+  UNAPPROVED_ENT_FILE="$TMP_ROOT/unapproved-ent.entitlements"
+  cat > "$UNAPPROVED_ENT_FILE" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.device.camera</key>
+  <true/>
+</dict>
+</plist>
+EOF
+  UNAPPROVED_ENT_APP="$TMP_ROOT/UnapprovedEnt.app"
+  ditto "$TEST_APP" "$UNAPPROVED_ENT_APP"
+  run_capture env SIGN_REQUIRE_DEVELOPER_ID=0 CODESIGN_IDENTITY=- sh "$SCRIPT_DIR/sign-macos-app.sh" --app "$UNAPPROVED_ENT_APP" --app-entitlements "$UNAPPROVED_ENT_FILE"
+  assert_eq "$RUN_STATUS" "1" "sign-macos-app.sh rejects unapproved camera entitlement"
+  assert_contains "$RUN_ERR" "unapproved entitlement key" "sign-macos-app.sh reports unapproved entitlement key"
+
+  CODESIGN_IDENTITY=- codesign --force --sign - --entitlements "$UNAPPROVED_ENT_FILE" "$UNAPPROVED_ENT_APP" >/dev/null 2>&1
+  run_capture sh "$SCRIPT_DIR/check-mac-signature.sh" --mode adhoc "$UNAPPROVED_ENT_APP"
+  assert_eq "$RUN_STATUS" "1" "check-mac-signature.sh rejects embedded unapproved camera entitlement"
+  assert_contains "$RUN_ERR" "unapproved entitlement key" "check-mac-signature reports unapproved entitlement key"
 
   DRYRUN_TOOLS="$TMP_ROOT/dryrun-tools"
   mkdir -p "$DRYRUN_TOOLS"
@@ -217,11 +273,10 @@ EOF
     KEYCHAIN_PASSWORD="$SECRET_KC" \
     GH_TOKEN="$SECRET_GH" \
     sh "$SCRIPT_DIR/release-mac.sh" --app "$TEST_APP" --keychain-profile "$PROFILE_SENTINEL" --dry-run
-  assert_eq "$RUN_STATUS" "0" "release-mac.sh --dry-run passes on ad-hoc signed bundle with synthetic CSC_NAME"
-  assert_contains "$RUN_OUT" "DRY-RUN PASS" "dry-run reaches preflight completion"
-  assert_contains "$RUN_OUT" "--keychain-profile [REDACTED]" "dry-run masks keychain profile in planned commands"
+  assert_eq "$RUN_STATUS" "1" "release-mac.sh --dry-run rejects ad-hoc signed bundle when Developer ID CSC_NAME is set"
+  assert_contains "$RUN_ERR" "ad-hoc signature is not allowed" "dry-run enforces developer-id signature check"
   for leaked in "$PROFILE_SENTINEL" "$SECRET_PW" "$SECRET_NOTARY" "$SECRET_APPLE" "$SECRET_API" "$SECRET_KC" "$SECRET_GH"; do
-    assert_not_contains "$RUN_ALL" "$leaked" "dry-run output never leaks $leaked"
+    assert_not_contains "$RUN_ALL" "$leaked" "dry-run failure output never leaks $leaked"
   done
 else
   TEST_APP="$TMP_ROOT/AgentFlow.app"
@@ -252,8 +307,10 @@ FAKE
 cat > "$FAKE_BIN/codesign" <<'FAKE'
 #!/bin/sh
 printf 'codesign' >> "$FAKE_LOG"
+last_arg=""
 for arg in "$@"; do
   printf ' <%s>' "$arg" >> "$FAKE_LOG"
+  last_arg="$arg"
 done
 printf '\n' >> "$FAKE_LOG"
 case "${1:-}" in
@@ -262,23 +319,70 @@ case "${1:-}" in
       echo "fake codesign verify failure" >&2
       exit 1
     fi
+    if [ "${FAKE_CODESIGN_VERIFY_FAIL:-0}" = "macho" ] && [ "${2:-}" != "--deep" ]; then
+      echo "fake macho codesign verify failure" >&2
+      exit 1
+    fi
     exit 0
     ;;
   -dvv)
-    if [ "${FAKE_CODESIGN_DVV_MODE:-devid}" = "adhoc" ]; then
-      printf 'Executable=%s\nCodeDirectory v=20400 size=100 flags=0x2(adhoc) hashes=1+2 location=embedded\nSignature=adhoc\n' "$2" >&2
-      exit 0
-    fi
-    printf 'Executable=%s\nCodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1+2 location=embedded\nAuthority=Developer ID Application: Mock Release (TESTTEAM01)\nTimestamp=2026-12-06 00:00:00 +0000\n' "$2" >&2
-    exit 0
+    case "${FAKE_CODESIGN_DVV_MODE:-devid}" in
+      adhoc)
+        printf 'Executable=%s\nCodeDirectory v=20400 size=100 flags=0x2(adhoc) hashes=1+2 location=embedded\nSignature=adhoc\n' "$2" >&2
+        exit 0
+        ;;
+      no-runtime)
+        printf 'Executable=%s\nCodeDirectory v=20500 size=100 flags=0x0(none) hashes=1+2 location=embedded\nAuthority=Developer ID Application: Mock Release (TESTTEAM01)\nTimestamp=2026-12-06 00:00:00 +0000\n' "$2" >&2
+        exit 0
+        ;;
+      no-authority)
+        printf 'Executable=%s\nCodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1+2 location=embedded\nAuthority=Apple Development: Mock Dev (TESTTEAM01)\nTimestamp=2026-12-06 00:00:00 +0000\n' "$2" >&2
+        exit 0
+        ;;
+      no-timestamp)
+        printf 'Executable=%s\nCodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1+2 location=embedded\nAuthority=Developer ID Application: Mock Release (TESTTEAM01)\n' "$2" >&2
+        exit 0
+        ;;
+      *)
+        printf 'Executable=%s\nCodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1+2 location=embedded\nAuthority=Developer ID Application: Mock Release (TESTTEAM01)\nTimestamp=2026-12-06 00:00:00 +0000\n' "$2" >&2
+        exit 0
+        ;;
+    esac
     ;;
   -d)
     if [ "${FAKE_CODESIGN_BAD_ENT:-0}" = "1" ]; then
-      printf '<plist><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>\n'
+      printf '<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>\n'
+      exit 0
     fi
+    if [ "${FAKE_CODESIGN_UNAPPROVED_ENT:-0}" = "1" ]; then
+      printf '<plist version="1.0"><dict><key>com.apple.security.device.camera</key><true/></dict></plist>\n'
+      exit 0
+    fi
+    if [ "${FAKE_CODESIGN_HELPER_APP_EVENTS:-0}" = "1" ]; then
+      case "$last_arg" in
+        *AgentFlowComputerUse*)
+          printf '<plist version="1.0"><dict><key>com.apple.security.automation.apple-events</key><true/></dict></plist>\n'
+          exit 0
+          ;;
+      esac
+    fi
+    if [ "${FAKE_CODESIGN_EMPTY_APP_ENT:-0}" = "1" ]; then
+      exit 0
+    fi
+    case "$last_arg" in
+      */Contents/MacOS/desk-gpui)
+        printf '<plist version="1.0"><dict><key>com.apple.security.automation.apple-events</key><true/></dict></plist>\n'
+        ;;
+      *AgentFlowComputerUse*)
+        printf '<plist version="1.0"><dict></dict></plist>\n'
+        ;;
+    esac
     exit 0
     ;;
   --force)
+    if [ -n "${FAKE_CODESIGN_LEAK_STDOUT:-}" ]; then
+      printf '%s\n' "$FAKE_CODESIGN_LEAK_STDOUT"
+    fi
     if [ -n "${FAKE_CODESIGN_LEAK_STDERR:-}" ]; then
       printf '%s\n' "$FAKE_CODESIGN_LEAK_STDERR" >&2
     fi
@@ -334,10 +438,22 @@ if [ "${1:-}" = "notarytool" ]; then
   if [ -n "${FAKE_XCRUN_LEAK_STDERR:-}" ]; then
     printf '%s\n' "$FAKE_XCRUN_LEAK_STDERR" >&2
   fi
-  printf 'status: Accepted\n'
+  status_val="${FAKE_NOTARY_STATUS:-Accepted}"
+  case "${3:-}" in
+    *.dmg)
+      if [ -n "${FAKE_NOTARY_DMG_STATUS:-}" ]; then
+        status_val="$FAKE_NOTARY_DMG_STATUS"
+      fi
+      ;;
+  esac
+  printf '  id: mock-notary-id-777\n  status: %s\n' "$status_val"
   exit 0
 fi
 if [ "${1:-}" = "stapler" ] && [ "${2:-}" = "validate" ]; then
+  if [ "${FAKE_STAPLER_VALIDATE_FAIL:-0}" = "1" ]; then
+    echo "fake stapler validate failure" >&2
+    exit 1
+  fi
   printf 'The validate action worked!\n'
   exit 0
 fi
@@ -351,6 +467,10 @@ for arg in "$@"; do
   printf ' <%s>' "$arg" >> "$FAKE_LOG"
 done
 printf '\n' >> "$FAKE_LOG"
+if [ "${FAKE_SPCTL_FAIL:-0}" = "1" ]; then
+  echo "rejected" >&2
+  exit 1
+fi
 printf 'accepted\nsource=Notarized Developer ID\n'
 exit 0
 FAKE
@@ -404,6 +524,7 @@ assert_not_contains "$RUN_ALL" "/tmp/forbidden-cert.p12" "sign-macos-app.sh neve
 run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
   CSC_NAME="$MOCK_CSC" \
   APPLE_APP_SPECIFIC_PASSWORD="LEAK_TEST_SECRET_8821" \
+  FAKE_CODESIGN_LEAK_STDOUT="diag out LEAK_TEST_SECRET_8821 --token out_tok_551" \
   FAKE_CODESIGN_LEAK_STDERR="diag info LEAK_TEST_SECRET_8821 --password cli_secret_551" \
   sh "$SCRIPT_DIR/sign-macos-app.sh" --app "$TEST_APP" --require-developer-id
 assert_eq "$RUN_STATUS" "0" "mocked sign-macos-app.sh succeeds with keychain CSC_NAME and entitlements"
@@ -411,8 +532,181 @@ SIGN_CMD_LOG="$(cat "$FAKE_LOG")"
 assert_contains "$SIGN_CMD_LOG" "codesign <--force> <--options> <runtime> <--timestamp> <--sign> <$MOCK_CSC> <$TEST_APP/Contents/Resources/bin/af>" "bundled af signed with runtime and timestamp"
 assert_contains "$SIGN_CMD_LOG" "codesign <--force> <--options> <runtime> <--timestamp> <--entitlements> <$HELPER_ENT> <--sign> <$MOCK_CSC> <$TEST_APP/Contents/Helpers/AgentFlowComputerUse.app>" "helper app signed with helper entitlements"
 assert_contains "$SIGN_CMD_LOG" "codesign <--force> <--options> <runtime> <--timestamp> <--entitlements> <$APP_ENT> <--sign> <$MOCK_CSC> <$TEST_APP>" "main app signed with app entitlements"
-assert_not_contains "$RUN_ALL" "LEAK_TEST_SECRET_8821" "codesign stderr env secret is masked"
+LINE_AF="$(grep -n "codesign <--force> .* <$TEST_APP/Contents/Resources/bin/af>" "$FAKE_LOG" | head -n 1 | cut -d: -f1)"
+LINE_SERVER="$(grep -n "codesign <--force> .* <$TEST_APP/Contents/Resources/bin/af-desk-server>" "$FAKE_LOG" | head -n 1 | cut -d: -f1)"
+LINE_HELPER="$(grep -n "codesign <--force> .* <$TEST_APP/Contents/Helpers/AgentFlowComputerUse.app>" "$FAKE_LOG" | head -n 1 | cut -d: -f1)"
+LINE_APP="$(grep -n "codesign <--force> .* <$TEST_APP>" "$FAKE_LOG" | head -n 1 | cut -d: -f1)"
+if [ -z "$LINE_AF" ] || [ -z "$LINE_SERVER" ] || [ -z "$LINE_HELPER" ] || [ -z "$LINE_APP" ]; then
+  printf 'FAIL: missing inside-out signing step\n%s\n' "$SIGN_CMD_LOG" >&2
+  exit 1
+fi
+if ! [ "$LINE_AF" -lt "$LINE_HELPER" ] || ! [ "$LINE_SERVER" -lt "$LINE_HELPER" ] || ! [ "$LINE_HELPER" -lt "$LINE_APP" ]; then
+  printf 'FAIL: inside-out signing order violated (af=%s server=%s helper=%s app=%s)\n' "$LINE_AF" "$LINE_SERVER" "$LINE_HELPER" "$LINE_APP" >&2
+  exit 1
+fi
+assert_not_contains "$RUN_ALL" "LEAK_TEST_SECRET_8821" "codesign stdout/stderr env secret is masked"
+assert_not_contains "$RUN_ALL" "out_tok_551" "codesign stdout --token value is masked"
 assert_not_contains "$RUN_ALL" "cli_secret_551" "codesign stderr --password value is masked"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id --app-entitlements "$APP_ENT" --helper-entitlements "$HELPER_ENT" "$TEST_APP"
+assert_eq "$RUN_STATUS" "0" "cross-platform check-mac-signature.sh passes on valid mocked Developer ID bundle"
+assert_contains "$RUN_OUT" "PASS: verified 4 Mach-O binaries" "cross-platform check-mac-signature verifies all 4 Mach-O binaries"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_VERIFY_FAIL=1 \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh fails on deep verify failure"
+assert_contains "$RUN_ERR" "bundle deep signature verification failed" "deep verify failure diagnostic matches"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_VERIFY_FAIL=macho \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh fails on per-Mach-O verify failure"
+assert_contains "$RUN_ERR" "Mach-O signature verification failed" "per-Mach-O verify failure diagnostic matches"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_DVV_MODE=adhoc \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh rejects ad-hoc in developer-id mode"
+assert_contains "$RUN_ERR" "ad-hoc signature is not allowed" "ad-hoc rejection diagnostic matches"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_DVV_MODE=no-runtime \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh rejects missing hardened runtime"
+assert_contains "$RUN_ERR" "hardened runtime flag missing" "missing runtime diagnostic matches"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_DVV_MODE=no-authority \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh rejects non-Developer-ID authority"
+assert_contains "$RUN_ERR" "Developer ID Application authority missing" "missing authority diagnostic matches"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_DVV_MODE=no-timestamp \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh rejects missing secure timestamp"
+assert_contains "$RUN_ERR" "secure timestamp missing" "missing timestamp diagnostic matches"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_DVV_MODE=no-timestamp \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id --allow-no-timestamp "$TEST_APP"
+assert_eq "$RUN_STATUS" "0" "cross-platform check-mac-signature.sh allows missing timestamp with --allow-no-timestamp in developer-id mode"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode notarized --allow-no-timestamp "$TEST_APP"
+assert_eq "$RUN_STATUS" "2" "check-mac-signature.sh forbids --allow-no-timestamp in notarized mode"
+assert_contains "$RUN_ERR" "--allow-no-timestamp is forbidden in notarized mode" "notarized no-timestamp error diagnostic matches"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_BAD_ENT=1 \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh rejects forbidden denylisted entitlement"
+assert_contains "$RUN_ERR" "forbidden entitlement detected" "forbidden entitlement diagnostic matches"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_UNAPPROVED_ENT=1 \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh rejects unapproved S31 entitlement"
+assert_contains "$RUN_ERR" "unapproved entitlement key com.apple.security.device.camera" "unapproved entitlement diagnostic names key"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_HELPER_APP_EVENTS=1 \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh rejects apple-events on helper"
+assert_contains "$RUN_ERR" "unapproved entitlement key com.apple.security.automation.apple-events" "helper unapproved entitlement diagnostic matches"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_EMPTY_APP_ENT=1 \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id --app-entitlements "$APP_ENT" "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh fails when main app is missing expected entitlements"
+assert_contains "$RUN_ERR" "main app entitlements mismatch" "entitlements mismatch diagnostic matches"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_SPCTL_FAIL=1 \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode notarized "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh fails when spctl rejects app"
+assert_contains "$RUN_ERR" "spctl Gatekeeper assessment failed" "spctl rejection diagnostic matches"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  FAKE_STAPLER_VALIDATE_FAIL=1 \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode notarized "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "cross-platform check-mac-signature.sh fails when stapler validate fails"
+assert_contains "$RUN_ERR" "stapler ticket validation failed" "stapler rejection diagnostic matches"
+
+for forbidden_arg in "-pSECRET_ATTACHED_101" "-k/tmp/key_102.p8" "-dKEYID_103" "-iISSUER_104"; do
+  run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+    CSC_NAME="$MOCK_CSC" \
+    sh "$SCRIPT_DIR/release-mac.sh" --app "$TEST_APP" --keychain-profile "prof-1" "$forbidden_arg" --dry-run
+  assert_eq "$RUN_STATUS" "1" "release-mac.sh rejects attached/short forbidden flag $forbidden_arg"
+  assert_not_contains "$RUN_ALL" "SECRET_ATTACHED_101" "release-mac.sh never echoes -p attached payload"
+  assert_not_contains "$RUN_ALL" "/tmp/key_102.p8" "release-mac.sh never echoes -k attached payload"
+  assert_not_contains "$RUN_ALL" "KEYID_103" "release-mac.sh never echoes -d attached payload"
+  assert_not_contains "$RUN_ALL" "ISSUER_104" "release-mac.sh never echoes -i attached payload"
+
+  run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+    CSC_NAME="$MOCK_CSC" \
+    sh "$SCRIPT_DIR/sign-macos-app.sh" --app "$TEST_APP" "$forbidden_arg"
+  assert_eq "$RUN_STATUS" "1" "sign-macos-app.sh rejects attached/short forbidden flag $forbidden_arg"
+  assert_not_contains "$RUN_ALL" "SECRET_ATTACHED_101" "sign-macos-app.sh never echoes -p attached payload"
+  assert_not_contains "$RUN_ALL" "/tmp/key_102.p8" "sign-macos-app.sh never echoes -k attached payload"
+  assert_not_contains "$RUN_ALL" "KEYID_103" "sign-macos-app.sh never echoes -d attached payload"
+  assert_not_contains "$RUN_ALL" "ISSUER_104" "sign-macos-app.sh never echoes -i attached payload"
+
+  run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+    sh "$SCRIPT_DIR/check-mac-signature.sh" --mode developer-id "$forbidden_arg" "$TEST_APP"
+  assert_eq "$RUN_STATUS" "1" "check-mac-signature.sh rejects attached/short forbidden flag $forbidden_arg"
+  assert_not_contains "$RUN_ALL" "SECRET_ATTACHED_101" "check-mac-signature.sh never echoes -p attached payload"
+  assert_not_contains "$RUN_ALL" "/tmp/key_102.p8" "check-mac-signature.sh never echoes -k attached payload"
+  assert_not_contains "$RUN_ALL" "KEYID_103" "check-mac-signature.sh never echoes -d attached payload"
+  assert_not_contains "$RUN_ALL" "ISSUER_104" "check-mac-signature.sh never echoes -i attached payload"
+done
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  CSC_NAME="$MOCK_CSC" \
+  sh "$SCRIPT_DIR/release-mac.sh" --app "$TEST_APP" --keychain-profile --password "SECRET_AFTER_PROF_105" --dry-run
+assert_eq "$RUN_STATUS" "1" "release-mac.sh pre-scan rejects --keychain-profile --password SECRET"
+assert_contains "$RUN_ERR" "forbidden credential argument --password" "release-mac.sh pre-scan identifies --password"
+assert_not_contains "$RUN_ALL" "SECRET_AFTER_PROF_105" "release-mac.sh never echoes secret after --keychain-profile --password"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  CSC_NAME="$MOCK_CSC" \
+  sh "$SCRIPT_DIR/sign-macos-app.sh" --app --password "SECRET_AFTER_APP_106"
+assert_eq "$RUN_STATUS" "1" "sign-macos-app.sh pre-scan rejects --app --password SECRET"
+assert_not_contains "$RUN_ALL" "SECRET_AFTER_APP_106" "sign-macos-app.sh never echoes secret after --app --password"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  sh "$SCRIPT_DIR/check-mac-signature.sh" --mode --password "SECRET_AFTER_MODE_107" "$TEST_APP"
+assert_eq "$RUN_STATUS" "1" "check-mac-signature.sh pre-scan rejects --mode --password SECRET"
+assert_not_contains "$RUN_ALL" "SECRET_AFTER_MODE_107" "check-mac-signature.sh never echoes secret after --mode --password"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  CSC_NAME="$MOCK_CSC" \
+  sh "$SCRIPT_DIR/release-mac.sh" --app "$TEST_APP" --keychain-profile "prof-1" "STRAY_POS_SECRET_108" --dry-run
+assert_eq "$RUN_STATUS" "2" "release-mac.sh rejects stray positional argument"
+assert_not_contains "$RUN_ALL" "STRAY_POS_SECRET_108" "release-mac.sh never echoes stray positional value"
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  CSC_NAME="$MOCK_CSC" \
+  sh "$SCRIPT_DIR/sign-macos-app.sh" --app "$TEST_APP" "STRAY_POS_SECRET_108"
+assert_eq "$RUN_STATUS" "2" "sign-macos-app.sh rejects stray positional argument"
+assert_not_contains "$RUN_ALL" "STRAY_POS_SECRET_108" "sign-macos-app.sh never echoes stray positional value"
+
+for script_name in release-mac.sh sign-macos-app.sh check-mac-signature.sh; do
+  run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+    CSC_NAME="$MOCK_CSC" \
+    sh "$SCRIPT_DIR/$script_name" "-xSHORT_SECRET_109"
+  assert_eq "$RUN_STATUS" "2" "$script_name rejects unknown short flag"
+  assert_not_contains "$RUN_ALL" "SHORT_SECRET_109" "$script_name never echoes unknown short flag payload"
+done
+
+run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
+  CSC_NAME="$MOCK_CSC" \
+  sh "$SCRIPT_DIR/release-mac.sh" --bogus=LONG_SECRET_110
+assert_eq "$RUN_STATUS" "2" "release-mac.sh rejects unknown long flag with equals"
+assert_contains "$RUN_ERR" "Error: unknown argument --bogus" "release-mac.sh prints sanitized unknown long flag"
+assert_not_contains "$RUN_ALL" "LONG_SECRET_110" "release-mac.sh never echoes value after equals on unknown long flag"
 
 run_capture env -i PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" FAKE_LOG="$FAKE_LOG" \
   sh "$SCRIPT_DIR/release-mac.sh" --app "$TEST_APP" --keychain-profile "prof-1" --dry-run
@@ -481,9 +775,53 @@ if grep -q '^xcrun ' "$FAKE_LOG" || grep -q '^hdiutil ' "$FAKE_LOG"; then
 fi
 
 : > "$FAKE_LOG"
+run_capture env -i \
+  PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" \
+  FAKE_LOG="$FAKE_LOG" \
+  FAKE_CODESIGN_DVV_MODE=adhoc \
+  CSC_NAME="$MOCK_CSC" \
+  sh "$SCRIPT_DIR/release-mac.sh" --app "$TEST_APP" --keychain-profile "$MOCK_DRY_PROFILE" --dry-run
+assert_eq "$RUN_STATUS" "1" "mocked release-mac.sh --dry-run rejects ad-hoc bundle when Developer ID CSC_NAME is set"
+assert_contains "$RUN_ERR" "ad-hoc signature is not allowed" "mocked dry-run reports ad-hoc rejection"
+assert_not_contains "$RUN_ALL" "$MOCK_DRY_PROFILE" "mocked dry-run failure never leaks profile sentinel"
+
+: > "$FAKE_LOG"
 MOCK_DMG="$TMP_ROOT/dist/AgentFlow-0.7.14-apple-silicon.dmg"
 MOCK_PROFILE="notary-prof-sentinel-904"
 MOCK_ENV_SECRET="NOTARY_SECRET_TOKEN_904"
+run_capture env -i \
+  PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" \
+  FAKE_LOG="$FAKE_LOG" \
+  FAKE_NOTARY_STATUS="Invalid" \
+  CSC_NAME="$MOCK_CSC" \
+  NOTARY_PASSWORD="$MOCK_ENV_SECRET" \
+  sh "$SCRIPT_DIR/release-mac.sh" --app "$TEST_APP" --keychain-profile "$MOCK_PROFILE" --dmg "$MOCK_DMG"
+assert_eq "$RUN_STATUS" "1" "release-mac.sh fails closed when app notarytool returns status: Invalid with exit 0"
+assert_contains "$RUN_ERR" "status: Accepted" "notarization rejection explains missing Accepted status"
+assert_contains "$RUN_ERR" "xcrun notarytool log mock-notary-id-777 --keychain-profile <profile>" "notarization rejection prints notarytool log guidance"
+assert_not_contains "$RUN_ALL" "$MOCK_PROFILE" "notarization rejection never leaks keychain profile"
+if grep -q '^xcrun <stapler>' "$FAKE_LOG"; then
+  printf 'FAIL: stapler must never run after notarytool status: Invalid\n%s\n' "$(cat "$FAKE_LOG")" >&2
+  exit 1
+fi
+
+: > "$FAKE_LOG"
+run_capture env -i \
+  PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" \
+  FAKE_LOG="$FAKE_LOG" \
+  FAKE_NOTARY_DMG_STATUS="Invalid" \
+  CSC_NAME="$MOCK_CSC" \
+  NOTARY_PASSWORD="$MOCK_ENV_SECRET" \
+  sh "$SCRIPT_DIR/release-mac.sh" --app "$TEST_APP" --keychain-profile "$MOCK_PROFILE" --dmg "$MOCK_DMG"
+assert_eq "$RUN_STATUS" "1" "release-mac.sh fails closed when dmg notarytool returns status: Invalid with exit 0"
+assert_contains "$RUN_ERR" "xcrun notarytool log mock-notary-id-777 --keychain-profile <profile>" "dmg notarization rejection prints notarytool log guidance"
+assert_not_contains "$RUN_ALL" "$MOCK_PROFILE" "dmg notarization rejection never leaks keychain profile"
+if grep -q "xcrun <stapler> <staple> <$MOCK_DMG>" "$FAKE_LOG"; then
+  printf 'FAIL: dmg stapler must never run after dmg notarytool status: Invalid\n%s\n' "$(cat "$FAKE_LOG")" >&2
+  exit 1
+fi
+
+: > "$FAKE_LOG"
 run_capture env -i \
   PATH="$FAKE_BIN:$SAFE_TOOLS:/bin" \
   FAKE_LOG="$FAKE_LOG" \
