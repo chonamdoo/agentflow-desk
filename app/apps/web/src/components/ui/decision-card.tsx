@@ -3,10 +3,25 @@ import type * as React from "react";
 import { Badge, Chip } from "@/components/ui/badge";
 import { DsIcon } from "@/components/ui/ds-icon";
 
+type Rec = Record<string, unknown>;
 type Dict = Readonly<Record<string, string>>;
+type Labels = ReadonlyMap<string, string>;
+
+const MAX_UNVERIFIED_ITEMS = 24;
+const MAX_EVIDENCE_LINE = 1_000_000;
+const MAX_EVIDENCE_PATH_CHARS = 256;
+const FORBIDDEN_TITLE_PHRASES = ["agentflow 검증 요약", "actiondescriptor"] as const;
 const KNOWN_TOP_KEYS = new Set(
   "impact pros cons recommendation unverified unverifiedOverflow triangulation".split(" "),
 );
+const ROOM_ACTION_LABELS: Dict = {
+  save_research_artifact: "시장조사 문서 저장",
+  generate_wireframe_preview: "와이어프레임 프리뷰 생성",
+  start_coding_new_branch: "기존 프로젝트 새 브랜치로 코딩 시작",
+  create_new_project: "새 프로젝트 만들기",
+  continue_with_bot: "담당 봇 1:1로 이어가기",
+  dismiss: "닫기",
+};
 const FIELD_LABELS: Dict = {
   impact: "영향 범위",
   pros: "장점",
@@ -14,6 +29,7 @@ const FIELD_LABELS: Dict = {
   recommendation: "추천",
 };
 const CODE_SUFFIXES: Dict = {
+  no_evidence: "(근거 없음)",
   invalid_evidence: "(근거 형식 오류)",
   option_mismatch: "(추천 대상 옵션 없음)",
   evidence_rejected: "(근거 구조 오류로 전체 제외)",
@@ -45,9 +61,6 @@ const EMBER_PILL =
 const MONO_FG2 = "mono min-w-0 break-all t-2xs text-fg2";
 const ROW = "flex flex-wrap items-center gap-1.5";
 const LIST = "m-0 flex list-none flex-col gap-1.5 p-0";
-
-type Rec = Record<string, unknown>;
-type Labels = ReadonlyMap<string, string>;
 
 export interface EvidenceItem {
   readonly kind: string;
@@ -159,6 +172,7 @@ const isHidden = (c: number) =>
   (c >= 0x2066 && c <= 0x2069) ||
   c === 0xfeff ||
   (c >= 0xe0000 && c <= 0xe007f);
+const hasHidden = (raw: string) => Array.from(raw).some((ch) => isHidden(ch.codePointAt(0) ?? 0));
 const cleanText = (raw: string | undefined, keepNl = false) =>
   typeof raw !== "string"
     ? ""
@@ -169,16 +183,99 @@ const cleanText = (raw: string | undefined, keepNl = false) =>
         })
         .join("")
         .trim();
+const containsForbiddenTitlePhrase = (text: string) => {
+  const lower = text.trim().toLowerCase();
+  return FORBIDDEN_TITLE_PHRASES.some((p) => lower.includes(p));
+};
 
-const PRIVATE_HOST_RE =
-  /^(?:localhost|0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|\[(?:0*:)*0*(?:1)?\]|\[(?:fc|fd|fe[89ab]|ff|::ffff:(?:7f|0?a|a9fe|c0a8)))/i;
+function parseIPv4Octets(host: string): readonly [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const nums = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] as const;
+  return nums.every((n) => n >= 0 && n <= 255) ? nums : null;
+}
+
+function isForbiddenIPv4([a, b, c]: readonly [number, number, number, number]): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    a >= 224 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && (b & 0xc0) === 64) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113)
+  );
+}
+
+function parseIPv6Hextets(raw: string): number[] | null {
+  if (!raw || raw.includes("%")) return null;
+  const parts = raw.split("::");
+  if (parts.length > 2) return null;
+  const parseSide = (side: string, allowV4: boolean): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i] ?? "";
+      if (allowV4 && i === tokens.length - 1 && tok.includes(".")) {
+        const v4 = parseIPv4Octets(tok);
+        if (!v4) return null;
+        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+  const left = parseSide(parts[0] ?? "", parts.length === 1);
+  if (!left) return null;
+  if (parts.length === 1) return left.length === 8 ? left : null;
+  const right = parseSide(parts[1] ?? "", true);
+  if (!right || left.length + right.length >= 8) return null;
+  return [...left, ...new Array<number>(8 - left.length - right.length).fill(0), ...right];
+}
+
+function isForbiddenIPv6(s: readonly number[]): boolean {
+  const zero0to4 = s[0] === 0 && s[1] === 0 && s[2] === 0 && s[3] === 0 && s[4] === 0;
+  if (zero0to4 && s[5] === 0xffff) {
+    return isForbiddenIPv4([
+      (s[6] ?? 0) >> 8,
+      (s[6] ?? 0) & 0xff,
+      (s[7] ?? 0) >> 8,
+      (s[7] ?? 0) & 0xff,
+    ]);
+  }
+  const s0 = s[0] ?? 0;
+  const s1 = s[1] ?? 0;
+  const s2 = s[2] ?? 0;
+  return (
+    (zero0to4 && s[5] === 0) ||
+    (s0 & 0xff00) === 0xff00 ||
+    (s0 === 0x0064 && s1 === 0xff9b && s2 === 0 && s[3] === 0 && s[4] === 0 && s[5] === 0) ||
+    (s0 === 0x0064 && s1 === 0xff9b && s2 === 0x0001) ||
+    s0 === 0x2002 ||
+    (s0 === 0x2001 && s1 === 0x0000) ||
+    (s0 & 0xfe00) === 0xfc00 ||
+    (s0 & 0xffc0) === 0xfe80 ||
+    (s0 & 0xffc0) === 0xfec0 ||
+    (s0 === 0x2001 && s1 === 0x0db8)
+  );
+}
 
 export function isSafeReadonlyWebUrl(raw: string | undefined): string | null {
-  if (typeof raw !== "string" || Array.from(raw).some((ch) => isHidden(ch.codePointAt(0) ?? 0))) {
-    return null;
-  }
+  if (typeof raw !== "string" || hasHidden(raw)) return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 2048) return null;
+  const schemeSep = trimmed.indexOf("://");
+  if (schemeSep < 0) return null;
+  const rawAuth = trimmed.slice(schemeSep + 3).split(/[/?#\\]/, 1)[0] ?? "";
+  if (rawAuth.includes("@")) return null;
   let u: URL;
   try {
     u = new URL(trimmed);
@@ -187,9 +284,63 @@ export function isSafeReadonlyWebUrl(raw: string | undefined): string | null {
   }
   const ok = u.protocol === "http:" || u.protocol === "https:";
   if (!ok || u.href.length > 2048 || u.username || u.password || !u.hostname) return null;
+  if (u.hostname.startsWith("[") && u.hostname.endsWith("]")) {
+    const segs = parseIPv6Hextets(u.hostname.slice(1, -1));
+    return segs && !isForbiddenIPv6(segs) ? u.href : null;
+  }
   const host = u.hostname.replace(/\.+$/, "").toLowerCase();
-  const suffix = [".localhost", ".local", ".internal", ".ts.net"].some((s) => host.endsWith(s));
-  return !host || PRIVATE_HOST_RE.test(host) || suffix ? null : u.href;
+  if (!host || host.includes("%")) return null;
+  const v4 = parseIPv4Octets(host);
+  if (v4) return isForbiddenIPv4(v4) ? null : u.href;
+  const blockedSuffix = [".localhost", ".local", ".internal", ".ts.net"].some((s) =>
+    host.endsWith(s),
+  );
+  return host === "localhost" || !host.includes(".") || blockedSuffix ? null : u.href;
+}
+
+export function validateFileLinePath(raw: string | undefined): string | null {
+  if (typeof raw !== "string" || hasHidden(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || Array.from(trimmed).length > MAX_EVIDENCE_PATH_CHARS) return null;
+  if (
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("~") ||
+    trimmed.startsWith("\\") ||
+    trimmed.includes("://") ||
+    /^[A-Za-z]:/.test(trimmed) ||
+    trimmed.split(/[/\\]/).some((seg) => seg === "..")
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function isValidStoredEvidenceItem(item: EvidenceItem): boolean {
+  if (typeof item.kind !== "string" || hasHidden(item.kind)) return false;
+  const kind = item.kind.trim();
+  if (!kind) return false;
+  if (kind === "file_line") {
+    const validLine =
+      item.line !== undefined &&
+      Number.isInteger(item.line) &&
+      item.line >= 1 &&
+      item.line <= MAX_EVIDENCE_LINE;
+    const validEnd =
+      item.lineEnd === undefined ||
+      (validLine &&
+        Number.isInteger(item.lineEnd) &&
+        item.lineEnd >= (item.line ?? 0) &&
+        item.lineEnd <= MAX_EVIDENCE_LINE);
+    return validateFileLinePath(item.path) !== null && validLine && validEnd;
+  }
+  if (kind === "command_output") {
+    return cleanText(item.command).length > 0 && cleanText(item.output, true).length > 0;
+  }
+  if (kind === "measured_value") {
+    return cleanText(item.metric).length > 0 && cleanText(item.value).length > 0;
+  }
+  if (kind === "link") return isSafeReadonlyWebUrl(item.url) !== null;
+  return true;
 }
 
 const parseStrings = (raw: unknown): string[] =>
@@ -199,10 +350,10 @@ const parseStrings = (raw: unknown): string[] =>
 
 const parseEvidence = (raw: unknown): EvidenceItem[] =>
   mapObj(raw, (e) => {
-    const kind = cleanText(str(e, "kind"));
-    if (!kind) return null;
+    const rawKind = str(e, "kind");
+    if (!rawKind?.trim()) return null;
     return {
-      kind,
+      kind: rawKind,
       path: str(e, "path"),
       line: int(e, "line"),
       lineEnd: int(e, "lineEnd"),
@@ -224,12 +375,13 @@ const parseClaims = (raw: unknown): EvidenceClaim[] =>
 
 function parseTriangulation(raw: unknown): CardTriangulation | undefined {
   if (!isRec(raw)) return undefined;
-  const mode = cleanText(str(raw, "mode")).toLowerCase();
-  const out = cleanText(str(raw, "outcome")).toLowerCase();
-  if (mode === "off" || (out !== "agree" && out !== "split" && out !== "abstain")) return undefined;
-  const ind = cleanText(str(raw, "independence")).toLowerCase();
+  const mode = str(raw, "mode");
+  if (mode === "off" || (mode !== "auto" && mode !== "manual")) return undefined;
+  const out = str(raw, "outcome");
+  if (out !== "agree" && out !== "split" && out !== "abstain") return undefined;
+  const rawInd = str(raw, "independence");
   const independence: TriangulationIndependence | undefined =
-    ind === "cross_provider" || ind === "same_provider" ? ind : undefined;
+    rawInd === "cross_provider" || rawInd === "same_provider" ? rawInd : undefined;
   const votes = mapObj(raw.votes, (e) => {
     const v: TriangulationVote = {
       source: cleanText(str(e, "source")),
@@ -241,7 +393,7 @@ function parseTriangulation(raw: unknown): CardTriangulation | undefined {
   });
   const chk = isRec(raw.evidenceCheck) ? raw.evidenceCheck : null;
   return {
-    mode: mode || "manual",
+    mode,
     ...(independence ? { independence } : {}),
     votes,
     outcome: out,
@@ -252,32 +404,29 @@ function parseTriangulation(raw: unknown): CardTriangulation | undefined {
   };
 }
 
-export const parseOptionClaims = (c: Rec): OptionClaims => ({
+const parseOptionClaims = (c: Rec): OptionClaims => ({
   impact: parseClaims(c.impact),
   pros: parseClaims(c.pros),
   cons: parseClaims(c.cons),
 });
 
-export function parseCardEvidence(c: Rec, validIds?: ReadonlySet<string>): CardEvidence {
+function parseRawCardEvidence(c: Rec): CardEvidence {
   const r = isRec(c.recommendation) ? c.recommendation : null;
-  const opt = r ? cleanText(str(r, "optionId")) : "";
-  const reason = r ? cleanText(str(r, "reason")) : "";
-  const ev = r ? parseEvidence(r.evidence) : [];
-  const recommendation: DecisionRecommendation | undefined =
-    opt && reason && ev.length && (!validIds || validIds.has(opt))
-      ? { optionId: opt, reason, evidence: ev }
-      : undefined;
+  const recommendation: DecisionRecommendation | undefined = r
+    ? {
+        optionId: cleanText(str(r, "optionId")),
+        reason: cleanText(str(r, "reason")),
+        evidence: parseEvidence(r.evidence),
+      }
+    : undefined;
   const unverified = mapObj(c.unverified, (e) => {
     const text = cleanText(str(e, "text"));
-    return text
-      ? {
-          text,
-          optionId: str(e, "optionId"),
-          field: str(e, "field"),
-          origin: str(e, "origin"),
-          code: str(e, "code"),
-        }
-      : null;
+    if (!text) return null;
+    const optionId = cleanText(str(e, "optionId")) || undefined;
+    const field = cleanText(str(e, "field")) || undefined;
+    const origin = cleanText(str(e, "origin")) || undefined;
+    const code = cleanText(str(e, "code")) || undefined;
+    return { text, optionId, field, origin, code };
   });
   const overflow = int(c, "unverifiedOverflow");
   const triangulation = parseTriangulation(c.triangulation);
@@ -289,15 +438,159 @@ export function parseCardEvidence(c: Rec, validIds?: ReadonlySet<string>): CardE
   };
 }
 
+function filterStoredClaims(
+  claims: readonly EvidenceClaim[],
+  optionId: string | undefined,
+  field: string,
+  moved: UnverifiedItem[],
+): EvidenceClaim[] {
+  const kept: EvidenceClaim[] = [];
+  for (const claim of claims) {
+    const text = cleanText(claim.text);
+    if (!text || containsForbiddenTitlePhrase(text)) continue;
+    const hadRaw = claim.evidence.length > 0;
+    const validEv = claim.evidence.filter(isValidStoredEvidenceItem);
+    if (!validEv.length) {
+      moved.push({
+        text,
+        ...(optionId ? { optionId } : {}),
+        field,
+        origin: "host",
+        code: hadRaw ? "invalid_evidence" : "no_evidence",
+      });
+    } else {
+      kept.push({ text, evidence: validEv });
+    }
+  }
+  return kept;
+}
+
+function normalizeStoredDecision(
+  optionEntries: readonly (readonly [string, OptionClaims])[],
+  blockClaims: OptionClaims,
+  rawEvidence: CardEvidence,
+): {
+  readonly optionClaims: readonly OptionClaims[];
+  readonly blockClaims: OptionClaims;
+  readonly evidence: CardEvidence;
+} {
+  const validIds = new Set(optionEntries.map(([id]) => cleanText(id)).filter(Boolean));
+  const moved: UnverifiedItem[] = [];
+  const optionClaims = optionEntries.map(([rawId, c]) => {
+    const optId = cleanText(rawId) || undefined;
+    return {
+      impact: filterStoredClaims(c.impact, optId, "impact", moved),
+      pros: filterStoredClaims(c.pros, optId, "pros", moved),
+      cons: filterStoredClaims(c.cons, optId, "cons", moved),
+    };
+  });
+  const guardedBlock: OptionClaims = {
+    impact: filterStoredClaims(blockClaims.impact, undefined, "impact", moved),
+    pros: filterStoredClaims(blockClaims.pros, undefined, "pros", moved),
+    cons: filterStoredClaims(blockClaims.cons, undefined, "cons", moved),
+  };
+
+  let recommendation: DecisionRecommendation | undefined;
+  if (rawEvidence.recommendation) {
+    const r = rawEvidence.recommendation;
+    const reason = cleanText(r.reason);
+    const optId = cleanText(r.optionId);
+    const hadRaw = r.evidence.length > 0;
+    const validEv = r.evidence.filter(isValidStoredEvidenceItem);
+    if (reason && !containsForbiddenTitlePhrase(reason)) {
+      if (!optId || !validIds.has(optId)) {
+        moved.push({
+          text: reason,
+          field: "recommendation",
+          origin: "host",
+          code: "option_mismatch",
+        });
+      } else if (!validEv.length) {
+        moved.push({
+          text: reason,
+          optionId: optId,
+          field: "recommendation",
+          origin: "host",
+          code: hadRaw ? "invalid_evidence" : "no_evidence",
+        });
+      } else {
+        recommendation = { optionId: optId, reason, evidence: validEv };
+      }
+    }
+  }
+
+  const unverified: UnverifiedItem[] = [];
+  for (const item of rawEvidence.unverified) {
+    const text = cleanText(item.text);
+    if (!text || containsForbiddenTitlePhrase(text)) continue;
+    const origin = cleanText(item.origin) || "agent";
+    unverified.push({
+      text,
+      optionId: cleanText(item.optionId) || undefined,
+      field: cleanText(item.field) || undefined,
+      origin,
+      code: cleanText(item.code) || undefined,
+    });
+  }
+  unverified.push(...moved);
+
+  let overflow = Math.max(0, rawEvidence.unverifiedOverflow);
+  if (unverified.length > MAX_UNVERIFIED_ITEMS) {
+    overflow = Math.min(
+      Number.MAX_SAFE_INTEGER,
+      overflow + (unverified.length - MAX_UNVERIFIED_ITEMS),
+    );
+    unverified.length = MAX_UNVERIFIED_ITEMS;
+  }
+
+  return {
+    optionClaims,
+    blockClaims: guardedBlock,
+    evidence: {
+      ...(recommendation ? { recommendation } : {}),
+      unverified,
+      unverifiedOverflow: overflow,
+      ...(rawEvidence.triangulation ? { triangulation: rawEvidence.triangulation } : {}),
+    },
+  };
+}
+
 export const isOptionClaimsEmpty = (c: OptionClaims | undefined) =>
   !c || (!c.impact.length && !c.pros.length && !c.cons.length);
 export const isCardEvidenceEmpty = (e: CardEvidence | undefined) =>
   !e || (!e.recommendation && !e.unverified.length && !e.unverifiedOverflow && !e.triangulation);
 
+function genUiContainerOrder(record: Rec): Rec[] {
+  const content = isRec(record.content) ? record.content : null;
+  const contentPayload = content && isRec(content.payload) ? content.payload : null;
+  const payload = isRec(record.payload) ? record.payload : null;
+  return [contentPayload, content, payload, record].filter(isRec);
+}
+
+export function firstGenUiArray(record: Rec, keys: readonly string[]): unknown[] {
+  const containers = genUiContainerOrder(record);
+  for (const nonEmpty of [true, false]) {
+    for (const c of containers) {
+      for (const k of keys) {
+        const v = c[k];
+        if (Array.isArray(v) && (!nonEmpty || v.length > 0)) return v;
+      }
+    }
+  }
+  return [];
+}
+
 export function findGenUiDecisionContainer(record: Rec): Rec | null {
-  const list = [record.content, record, record.payload].filter(isRec);
+  const list = genUiContainerOrder(record);
   return (
-    list.find((c) => Array.isArray(c.options) || Array.isArray(c.items)) ??
+    list.find(
+      (c) =>
+        (Array.isArray(c.options) && c.options.length > 0) ||
+        (Array.isArray(c.items) && c.items.length > 0),
+    ) ??
+    list.find(
+      (c) => Array.isArray(c.options) || Array.isArray(c.items) || Array.isArray(c.fields),
+    ) ??
     list.find((c) => Object.keys(c).some((k) => KNOWN_TOP_KEYS.has(k))) ??
     null
   );
@@ -307,25 +600,35 @@ export function resolveGenUiChoiceDecision<
   T extends Partial<OptionClaims> & { readonly id: string },
 >(items: readonly T[], container: Rec | null, preEv?: CardEvidence) {
   const rawOpts = container
-    ? Array.isArray(container.items)
-      ? container.items
-      : Array.isArray(container.options)
-        ? container.options
+    ? Array.isArray(container.options)
+      ? container.options.filter(isRec)
+      : Array.isArray(container.items)
+        ? container.items.filter(isRec)
         : null
     : null;
-  const claimsByItemIndex: OptionClaims[] = items.map((item, idx) => {
-    const raw = rawOpts && isRec(rawOpts[idx]) ? rawOpts[idx] : null;
-    return {
+  const entries = items.map((item, idx) => {
+    const raw = rawOpts ? (rawOpts[idx] ?? null) : null;
+    const claims: OptionClaims = {
       impact: parseClaims(item.impact ?? raw?.impact),
       pros: parseClaims(item.pros ?? raw?.pros),
       cons: parseClaims(item.cons ?? raw?.cons),
     };
+    return [cleanText(item.id), claims] as const;
   });
-  const ids = new Set(items.map((i) => i.id));
-  return {
-    claimsByItemIndex,
-    evidence: preEv ?? (container ? parseCardEvidence(container, ids) : EMPTY_CARD),
-  };
+  const rawEv = preEv ?? (container ? parseRawCardEvidence(container) : EMPTY_CARD);
+  const normalized = normalizeStoredDecision(entries, EMPTY_OPTION_CLAIMS, rawEv);
+  return { claimsByItemIndex: normalized.optionClaims, evidence: normalized.evidence };
+}
+
+export function resolveGenUiFormDecision(
+  container: Rec | null,
+  preClaims?: OptionClaims,
+  preEv?: CardEvidence,
+) {
+  const rawClaims = preClaims ?? (container ? parseOptionClaims(container) : EMPTY_OPTION_CLAIMS);
+  const rawEv = preEv ?? (container ? parseRawCardEvidence(container) : EMPTY_CARD);
+  const normalized = normalizeStoredDecision([], rawClaims, rawEv);
+  return { blockClaims: normalized.blockClaims, evidence: normalized.evidence };
 }
 
 function tryJson(raw: unknown): unknown {
@@ -350,19 +653,17 @@ export function parseRoomOwnerCardDecision(
     : isRec(dec) && Array.isArray(dec.options)
       ? dec.options
       : [];
-  const labelById = new Map((knownOptions ?? []).map((o) => [o.optionId, o.label]));
-  const options = mapObj(rawItems, (e, idx) => {
+  const labelById = new Map(
+    (knownOptions ?? []).map((o) => [cleanText(o.optionId), cleanText(o.label)]),
+  );
+  const parsedOpts = mapObj(rawItems, (e, idx) => {
     const kind = pickStr(e, ["actionKind", "action_kind", "action", "kind"]).trim().toLowerCase();
-    const id =
-      pickStr(e, ["optionId", "option_id", "id"]).trim() ||
-      knownOptions?.[idx]?.optionId ||
-      (kind ? `opt-${kind}-${idx}` : "");
-    if (!id) return null;
-    return {
-      optionId: id,
-      label: pickStr(e, ["label", "title"]).trim() || labelById.get(id) || id,
-      claims: parseOptionClaims(e),
-    };
+    const fallbackLabel = ROOM_ACTION_LABELS[kind];
+    if (!fallbackLabel) return null;
+    const optionId = cleanText(pickStr(e, ["optionId", "option_id", "id"])) || `opt-${kind}-${idx}`;
+    const label =
+      cleanText(pickStr(e, ["label", "title"])) || labelById.get(optionId) || fallbackLabel;
+    return { optionId, label, claims: parseOptionClaims(e) };
   });
   const val = card.evidenceJson == null ? null : tryJson(card.evidenceJson);
   const rec = isRec(val) ? val : null;
@@ -371,15 +672,24 @@ export function parseRoomOwnerCardDecision(
     ks &&
       (!ks.length || (ks.every((k) => KNOWN_TOP_KEYS.has(k)) && rec?.triangulation === undefined)),
   );
-  const evidence = rec
-    ? parseCardEvidence(rec, new Set(options.map((o) => o.optionId)))
-    : EMPTY_CARD;
+  const rawEv = rec ? parseRawCardEvidence(rec) : EMPTY_CARD;
+  const normalized = normalizeStoredDecision(
+    parsedOpts.map((o) => [o.optionId, o.claims] as const),
+    EMPTY_OPTION_CLAIMS,
+    rawEv,
+  );
+  const options = parsedOpts.map((o, i) => ({
+    optionId: o.optionId,
+    label: o.label,
+    claims: normalized.optionClaims[i] ?? EMPTY_OPTION_CLAIMS,
+  }));
   const hasAny =
-    options.some((o) => !isOptionClaimsEmpty(o.claims)) || !isCardEvidenceEmpty(evidence);
+    options.some((o) => !isOptionClaimsEmpty(o.claims)) ||
+    !isCardEvidenceEmpty(normalized.evidence);
   return {
     evidenceState: hasAny ? "present" : hasEmpty ? "missing_evidence" : "legacy",
     options,
-    evidence,
+    evidence: normalized.evidence,
   };
 }
 
@@ -404,16 +714,18 @@ export function parseCommentPolicyReport(raw: unknown): CommentPolicyReport | un
   };
 }
 
-const formatSource = (s: string) =>
-  s === "proposer"
+const formatSource = (s: string) => {
+  const cleaned = cleanText(s);
+  return cleaned === "proposer"
     ? "제안자"
-    : s === "paraphrase"
+    : cleaned === "paraphrase"
       ? "재표현 확인"
-      : s.startsWith("provider:")
-        ? `2차 확인 (${s.slice(9).trim() || "외부"})`
-        : s || "확인";
+      : cleaned.startsWith("provider:")
+        ? `2차 확인 (${cleaned.slice(9).trim() || "외부"})`
+        : cleaned || "확인";
+};
 
-function uniqKeys(values: readonly string[]): string[] {
+export function uniqKeys(values: readonly string[]): string[] {
   const seen = new Map<string, number>();
   return values.map((v) => {
     const n = (seen.get(v) ?? 0) + 1;
@@ -423,17 +735,21 @@ function uniqKeys(values: readonly string[]): string[] {
 }
 
 function diffRefsOf(votes: readonly TriangulationVote[]): ReadonlySet<string> {
-  if (votes.length < 2) return new Set(votes.flatMap((v) => v.evidenceRefs));
+  if (votes.length < 2)
+    return new Set(votes.flatMap((v) => v.evidenceRefs.map((r) => cleanText(r))));
   const counts = new Map<string, number>();
   for (const v of votes) {
-    for (const r of new Set(v.evidenceRefs)) counts.set(r, (counts.get(r) ?? 0) + 1);
+    for (const r of new Set(v.evidenceRefs.map((x) => cleanText(x)).filter(Boolean))) {
+      counts.set(r, (counts.get(r) ?? 0) + 1);
+    }
   }
   return new Set([...counts.entries()].filter(([, n]) => n < votes.length).map(([r]) => r));
 }
 
 export function DecisionEvidenceItemView({ item }: { readonly item: EvidenceItem }) {
+  const kind = cleanText(item.kind);
   const note = cleanText(item.note);
-  if (item.kind === "command_output") {
+  if (kind === "command_output") {
     const cmd = cleanText(item.command);
     const lines = cleanText(item.output, true).split("\n");
     const out = lines.length <= 6 ? lines.join("\n") : `${lines.slice(0, 6).join("\n")}\n…`;
@@ -450,23 +766,24 @@ export function DecisionEvidenceItemView({ item }: { readonly item: EvidenceItem
       </div>
     );
   }
-  const safeUrl = item.kind === "link" ? isSafeReadonlyWebUrl(item.url) : null;
-  const title = item.kind === "link" ? cleanText(item.title) : "";
-  const urlText = item.kind === "link" ? cleanText(item.url) : "";
+  const safeUrl = kind === "link" ? isSafeReadonlyWebUrl(item.url) : null;
+  const title = kind === "link" ? cleanText(item.title) : "";
+  const urlText = kind === "link" ? cleanText(item.url) : "";
+  const cleanPath = cleanText(item.path);
   const mono =
-    item.kind === "file_line"
+    kind === "file_line"
       ? item.line === undefined
-        ? (item.path ?? "")
-        : `${item.path ?? ""}:${item.line}${item.lineEnd && item.lineEnd > item.line ? `-${item.lineEnd}` : ""}`
-      : item.kind === "measured_value"
+        ? cleanPath
+        : `${cleanPath}:${item.line}${item.lineEnd && item.lineEnd > item.line ? `-${item.lineEnd}` : ""}`
+      : kind === "measured_value"
         ? [cleanText(item.metric), cleanText(item.value)].filter(Boolean).join(" = ")
         : "";
   return (
     <div className={WELL_ROW}>
-      <Chip>{KIND_CHIPS[item.kind] ?? item.kind}</Chip>
+      <Chip>{KIND_CHIPS[kind] ?? kind}</Chip>
       {mono && <span className={MONO_FG2}>{mono}</span>}
       {title && <span className="t-2xs text-fg2">{title}</span>}
-      {item.kind === "link" &&
+      {kind === "link" &&
         (safeUrl ? (
           <a
             href={safeUrl}
@@ -512,7 +829,7 @@ export function DecisionOptionClaimsSection(p: {
     <div className={cn("flex flex-col gap-1.5 pl-3", p.className)}>
       {groups.map(([key, label, glyph, cls, entries]) => {
         if (!entries.length) return null;
-        const keys = uniqKeys(entries.map((e) => e.text));
+        const keys = uniqKeys(entries.map((e) => cleanText(e.text)));
         return (
           <div key={key} className="flex flex-col gap-1">
             <span className="t-2xs font-medium text-fg3">{label}</span>
@@ -523,7 +840,9 @@ export function DecisionOptionClaimsSection(p: {
                     <span aria-hidden="true" className={cn("shrink-0 t-ui font-semibold", cls)}>
                       {glyph}
                     </span>
-                    <span className="min-w-0 flex-1 break-words t-ui text-fg2">{c.text}</span>
+                    <span className="min-w-0 flex-1 break-words t-ui text-fg2">
+                      {cleanText(c.text)}
+                    </span>
                   </div>
                   <EvidenceList items={c.evidence} className="pl-3" />
                 </li>
@@ -546,8 +865,18 @@ export function DecisionTriangulationSummary(p: {
   const voteKeys = uniqKeys(tri.votes.map((v) => `${v.source}:${v.optionId}:${v.reason}`));
   const checks = (
     [
-      ["ok", "human", "파일 위치 일치", tri.evidenceCheck.verified],
-      ["ng", "needs", "파일 위치 불일치", tri.evidenceCheck.failed],
+      [
+        "ok",
+        "human",
+        "파일 위치 일치",
+        tri.evidenceCheck.verified.map((r) => cleanText(r)).filter(Boolean),
+      ],
+      [
+        "ng",
+        "needs",
+        "파일 위치 불일치",
+        tri.evidenceCheck.failed.map((r) => cleanText(r)).filter(Boolean),
+      ],
     ] as const
   ).filter(([, , , refs]) => refs.length > 0);
   return (
@@ -579,8 +908,11 @@ export function DecisionTriangulationSummary(p: {
       {isSplit && tri.votes.length > 0 && (
         <ul className={LIST}>
           {tri.votes.map((v, idx) => {
-            const refKeys = uniqKeys(v.evidenceRefs);
-            const chosen = labels.get(v.optionId) ?? v.optionId;
+            const cleanRefs = v.evidenceRefs.map((r) => cleanText(r)).filter(Boolean);
+            const refKeys = uniqKeys(cleanRefs);
+            const optId = cleanText(v.optionId);
+            const chosen = cleanText(labels.get(optId) ?? optId);
+            const reason = cleanText(v.reason);
             return (
               <li key={voteKeys[idx]} className={SUB_BOX}>
                 <div className={ROW}>
@@ -591,10 +923,10 @@ export function DecisionTriangulationSummary(p: {
                     </Badge>
                   )}
                 </div>
-                {v.reason && <p className="m-0 break-words t-2xs text-fg2">{v.reason}</p>}
-                {v.evidenceRefs.length > 0 && (
+                {reason && <p className="m-0 break-words t-2xs text-fg2">{reason}</p>}
+                {cleanRefs.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1">
-                    {v.evidenceRefs.map((ref, rIdx) => {
+                    {cleanRefs.map((ref, rIdx) => {
                       const diff = diffRefs.has(ref);
                       return (
                         <Chip
@@ -655,15 +987,16 @@ export function DecisionUnverifiedSection(p: {
       {items.length > 0 && (
         <ul className={LIST}>
           {items.map((item, idx) => {
+            const optId = cleanText(item.optionId);
             const src = [
-              item.optionId ? (labels.get(item.optionId) ?? item.optionId) : null,
-              item.field ? (FIELD_LABELS[item.field] ?? null) : null,
+              optId ? cleanText(labels.get(optId) ?? optId) : null,
+              item.field ? (FIELD_LABELS[cleanText(item.field)] ?? null) : null,
             ].filter(Boolean);
-            const suffix = item.code ? (CODE_SUFFIXES[item.code] ?? null) : null;
+            const suffix = item.code ? (CODE_SUFFIXES[cleanText(item.code)] ?? null) : null;
             return (
               <li key={keys[idx]} className="flex flex-wrap items-baseline gap-1.5 t-ui text-fg3">
                 {src.length > 0 && <Chip>{src.join(" · ")}</Chip>}
-                <span className="min-w-0 break-words">{item.text}</span>
+                <span className="min-w-0 break-words">{cleanText(item.text)}</span>
                 {suffix && <span className="t-2xs text-fg4">{suffix}</span>}
               </li>
             );
@@ -676,7 +1009,7 @@ export function DecisionUnverifiedSection(p: {
 }
 
 export const DecisionRecommendationBadge = () => (
-  <span style={EMBER_TINT} className={EMBER_PILL}>
+  <span data-slot="decision-recommended-badge" style={EMBER_TINT} className={EMBER_PILL}>
     추천
   </span>
 );
@@ -689,6 +1022,7 @@ export function DecisionCardHeader(p: {
   const { evidence, optionLabelsById: labels, showProvenance } = p;
   if (!showProvenance && !evidence.recommendation && !evidence.triangulation) return null;
   const rec = evidence.recommendation;
+  const recId = rec ? cleanText(rec.optionId) : "";
   return (
     <>
       {showProvenance && (
@@ -703,10 +1037,10 @@ export function DecisionCardHeader(p: {
           <div className={ROW}>
             <DecisionRecommendationBadge />
             <span className="min-w-0 break-words t-ui font-semibold text-fg">
-              {labels.get(rec.optionId) ?? rec.optionId}
+              {cleanText(labels.get(recId) ?? recId)}
             </span>
           </div>
-          <p className="m-0 break-words t-ui text-fg">{rec.reason}</p>
+          <p className="m-0 break-words t-ui text-fg">{cleanText(rec.reason)}</p>
           <EvidenceList items={rec.evidence} />
         </div>
       )}
@@ -738,24 +1072,24 @@ export function DecisionRoomCardEvidence({
       </p>
     );
   }
-  const labels = new Map(decision.options.map((o) => [o.optionId, o.label]));
+  const labels = new Map(decision.options.map((o) => [cleanText(o.optionId), cleanText(o.label)]));
   const { evidence } = decision;
+  const claimed = decision.options.filter((o) => !isOptionClaimsEmpty(o.claims));
+  const claimedKeys = uniqKeys(claimed.map((o) => cleanText(o.optionId)));
   return (
     <div data-testid={`room-owner-card-evidence-${cardId}`} className="mt-2 flex flex-col gap-2">
       <DecisionCardHeader evidence={evidence} optionLabelsById={labels} showProvenance />
-      {decision.options
-        .filter((o) => !isOptionClaimsEmpty(o.claims))
-        .map((opt) => (
-          <div key={opt.optionId} className={SUB_BOX}>
-            <div className={ROW}>
-              <span className="min-w-0 break-words t-2xs font-semibold text-fg">{opt.label}</span>
-              {evidence.recommendation?.optionId === opt.optionId && (
-                <DecisionRecommendationBadge />
-              )}
-            </div>
-            <DecisionOptionClaimsSection claims={opt.claims} className="pl-0" />
+      {claimed.map((opt, idx) => (
+        <div key={claimedKeys[idx]} className={SUB_BOX}>
+          <div className={ROW}>
+            <span className="min-w-0 break-words t-2xs font-semibold text-fg">
+              {cleanText(opt.label)}
+            </span>
+            {evidence.recommendation?.optionId === opt.optionId && <DecisionRecommendationBadge />}
           </div>
-        ))}
+          <DecisionOptionClaimsSection claims={opt.claims} className="pl-0" />
+        </div>
+      ))}
       <DecisionUnverifiedSection
         items={evidence.unverified}
         overflow={evidence.unverifiedOverflow}
@@ -773,7 +1107,11 @@ export function CommentPolicyCard({
   readonly className?: string;
 }) {
   const total = Math.max(report.totalCount, report.violations.length);
-  const keys = uniqKeys(report.violations.map((v) => `${v.file}:${v.line}:${v.kind}:${v.rule}`));
+  const keys = uniqKeys(
+    report.violations.map(
+      (v) => `${cleanText(v.file)}:${v.line}:${cleanText(v.kind)}:${cleanText(v.rule)}`,
+    ),
+  );
   const truncMsg =
     report.violations.length < total
       ? `상위 ${report.violations.length}건만 표시했습니다 (전체 ${total}건)`
@@ -802,9 +1140,9 @@ export function CommentPolicyCard({
         <ul className="m-0 flex list-none flex-col gap-1 p-0">
           {report.violations.map((v, idx) => (
             <li key={keys[idx]} className={WELL_ROW}>
-              <span className={MONO_FG2}>{`${v.file}:${v.line}`}</span>
+              <span className={MONO_FG2}>{`${cleanText(v.file)}:${v.line}`}</span>
               <Chip tone="needs">
-                {COMMENT_KIND_LABELS[v.kind.trim().toLowerCase()] ?? "기타 주석 위반"}
+                {COMMENT_KIND_LABELS[cleanText(v.kind).toLowerCase()] ?? "기타 주석 위반"}
               </Chip>
             </li>
           ))}

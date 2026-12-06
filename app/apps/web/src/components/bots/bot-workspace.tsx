@@ -32,6 +32,7 @@ import {
   BotCallCardList,
   type BotMentionCandidate,
   BotMentionPopup,
+  DecisionRecommendationBadge,
   DecisionRoomCardEvidence,
   extractAtMentionQuery,
   filterMentionCandidates,
@@ -3695,13 +3696,13 @@ export function BotWorkspace({
                           const settledSummary = formatOwnerCardSettledSummaryKo(card);
                           const isActionProposalPending =
                             card.kind === "action_proposal" && !statusMeta.settled;
+                          const allCardOptions =
+                            card.kind === "action_proposal" ? parseRoomOwnerCardOptions(card) : [];
                           const roomDecision =
                             card.kind === "action_proposal"
-                              ? parseRoomOwnerCardDecision(card, parseRoomOwnerCardOptions(card))
+                              ? parseRoomOwnerCardDecision(card, allCardOptions)
                               : null;
-                          const parsedOptions = isActionProposalPending
-                            ? parseRoomOwnerCardOptions(card)
-                            : [];
+                          const parsedOptions = isActionProposalPending ? allCardOptions : [];
                           const actionOptions = parsedOptions.filter(
                             (opt) => opt.actionKind !== "dismiss",
                           );
@@ -3754,6 +3755,9 @@ export function BotWorkspace({
                                 >
                                   {actionOptions.map((option) => {
                                     const isOptionBusy = activeCommitKey === option.optionId;
+                                    const isRecommendedOption =
+                                      roomDecision?.evidence.recommendation?.optionId ===
+                                      option.optionId;
                                     return (
                                       <button
                                         key={option.optionId}
@@ -3768,9 +3772,12 @@ export function BotWorkspace({
                                             ...(option.params ? { params: option.params } : {}),
                                           });
                                         }}
-                                        className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
+                                        className={`${AF_BTN_ACTION} inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px]`}
                                       >
-                                        {isOptionBusy ? "처리 중..." : option.label}
+                                        <span>{isOptionBusy ? "처리 중..." : option.label}</span>
+                                        {isRecommendedOption ? (
+                                          <DecisionRecommendationBadge />
+                                        ) : null}
                                       </button>
                                     );
                                   })}

@@ -342,7 +342,7 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
           <EmptyState
             icon={<FileDiff />}
             title={comparing ? `Same code as ${sessionName(compareWith)}` : "No changes yet"}
-            className={anchors.outdated.length > 0 ? undefined : "h-full"}
+            className={anchors.outdated.length > 0 || commentPolicy ? undefined : "h-full"}
           >
             {comparing
               ? "This session's files match its latest checkpoint."

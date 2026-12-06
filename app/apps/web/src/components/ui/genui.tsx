@@ -18,12 +18,13 @@ import {
   DecisionUnverifiedSection,
   EMPTY_OPTION_CLAIMS,
   findGenUiDecisionContainer,
+  firstGenUiArray,
   isCardEvidenceEmpty,
   isOptionClaimsEmpty,
   type OptionClaims,
-  parseCardEvidence,
-  parseOptionClaims,
   resolveGenUiChoiceDecision,
+  resolveGenUiFormDecision,
+  uniqKeys,
 } from "@/components/ui/decision-card";
 import { DsIcon } from "@/components/ui/ds-icon";
 
@@ -330,8 +331,7 @@ function attachCompiledBlockDecisionMetadata(
     };
   }
   if (block.kind === "form") {
-    const blockClaims = parseOptionClaims(container);
-    const evidence = parseCardEvidence(container);
+    const { blockClaims, evidence } = resolveGenUiFormDecision(container);
     const hasClaims = !isOptionClaimsEmpty(blockClaims);
     const hasEv = !isCardEvidenceEmpty(evidence);
     return hasClaims || hasEv
@@ -420,23 +420,13 @@ export function normalizeServerGenUiBlock(
         : "unknown";
   const title = typeof record.title === "string" ? record.title : undefined;
   const subtitle = typeof record.subtitle === "string" ? record.subtitle : undefined;
-  const content =
-    record.content && typeof record.content === "object"
-      ? (record.content as Record<string, unknown>)
-      : null;
   const payload =
     record.payload && typeof record.payload === "object"
       ? (record.payload as Record<string, unknown>)
       : null;
 
   if (kind === "form") {
-    const rawFields = Array.isArray(record.fields)
-      ? record.fields
-      : Array.isArray(content?.fields)
-        ? content.fields
-        : Array.isArray(payload?.fields)
-          ? payload.fields
-          : [];
+    const rawFields = firstGenUiArray(record, ["fields"]);
     const block: GenUiFormBlock = {
       kind: "form",
       id,
@@ -448,22 +438,15 @@ export function normalizeServerGenUiBlock(
     return attachCompiledBlockDecisionMetadata(block, record);
   }
   if (kind === "choice_list") {
-    const rawItems = Array.isArray(content?.items)
-      ? content.items
-      : Array.isArray(content?.options)
-        ? content.options
-        : Array.isArray(record.items)
-          ? record.items
-          : Array.isArray(record.options)
-            ? record.options
-            : Array.isArray(payload?.options)
-              ? payload.options
-              : [];
+    const rawItems = firstGenUiArray(record, ["options", "items"]).filter(
+      (entry): entry is Record<string, unknown> =>
+        typeof entry === "object" && entry !== null && !Array.isArray(entry),
+    );
     const block: GenUiChoiceListBlock = {
       kind: "choice_list",
       id,
       title,
-      items: (rawItems as Array<Record<string, unknown>>).map((entry, index) => ({
+      items: rawItems.map((entry, index) => ({
         id: typeof entry.id === "string" ? entry.id : `choice_${index}`,
         label:
           typeof entry.label === "string"
@@ -705,8 +688,11 @@ function GenUiFormRenderer({
 }) {
   const resolvedBlockId = block.id ?? block.blockId;
   const blockRecord = block as unknown as Record<string, unknown>;
-  const blockClaims = block.blockClaims ?? parseOptionClaims(blockRecord);
-  const evidence = block.decisionEvidence ?? parseCardEvidence(blockRecord);
+  const { blockClaims, evidence } = resolveGenUiFormDecision(
+    blockRecord,
+    block.blockClaims,
+    block.decisionEvidence,
+  );
   const hasDecisionData = !isOptionClaimsEmpty(blockClaims) || !isCardEvidenceEmpty(evidence);
   const emptyOptionLabels = new Map<string, string>();
   const [values, setValues] = React.useState<Record<string, string>>(() =>
@@ -818,6 +804,7 @@ function GenUiChoiceListRenderer({
   const hasDecisionData =
     claimsByItemIndex.some((claims) => !isOptionClaimsEmpty(claims)) ||
     !isCardEvidenceEmpty(evidence);
+  const itemKeys = uniqKeys(items.map((item) => item.id));
   const [selectedId, setSelectedId] = React.useState<string | undefined>(
     () => items.find((item) => item.selected)?.id,
   );
@@ -842,7 +829,7 @@ function GenUiChoiceListRenderer({
         const isRecommended = evidence.recommendation?.optionId === item.id;
         const choiceButton = (
           <button
-            key={hasItemClaims ? undefined : item.id}
+            key={hasItemClaims ? undefined : itemKeys[idx]}
             type="button"
             aria-pressed={active}
             onClick={() => {
@@ -890,7 +877,7 @@ function GenUiChoiceListRenderer({
         }
         return (
           <div
-            key={item.id}
+            key={itemKeys[idx]}
             data-slot="genui-choice-option-wrapper"
             data-option-id={item.id}
             className="flex flex-col gap-1.5"

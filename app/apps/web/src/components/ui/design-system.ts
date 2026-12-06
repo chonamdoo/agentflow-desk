@@ -114,6 +114,7 @@ export {
   DecisionCardHeader,
   DecisionEvidenceItemView,
   DecisionOptionClaimsSection,
+  DecisionRecommendationBadge,
   DecisionRoomCardEvidence,
   DecisionTriangulationSummary,
   DecisionUnverifiedSection,
@@ -122,6 +123,7 @@ export {
   type ParsedRoomCardDecision,
   parseCommentPolicyReport,
   parseRoomOwnerCardDecision,
+  validateFileLinePath,
 } from "@/components/ui/decision-card";
 export { DsIcon, type DsIconName, type DsIconProps } from "@/components/ui/ds-icon";
 export {

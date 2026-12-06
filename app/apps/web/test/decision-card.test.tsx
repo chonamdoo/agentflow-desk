@@ -7,9 +7,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotWorkspace } from "@/components/bots/bot-workspace";
 import {
   type CardTriangulation,
+  CommentPolicyCard,
+  DecisionCardHeader,
   DecisionEvidenceItemView,
+  DecisionOptionClaimsSection,
+  DecisionTriangulationSummary,
   isSafeReadonlyWebUrl,
   parseRoomOwnerCardDecision,
+  validateFileLinePath,
 } from "@/components/ui/design-system";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 import { DiffPanel } from "@/components/workbench/diff-panel";
@@ -40,6 +45,7 @@ const renderRoomCard = (
   cardId: string,
   options: readonly Record<string, unknown>[],
   evidenceJson: string | null,
+  status: "pending" | "committed" = "pending",
 ) =>
   renderWithClient(
     <BotWorkspace
@@ -58,7 +64,7 @@ const renderRoomCard = (
               roomId: "room-dc",
               chainId: "c1",
               reason: "결정 필요",
-              status: "pending",
+              status,
               optionsJson: JSON.stringify(options),
               evidenceJson,
               createdAt: 1_700_000_000_000,
@@ -415,6 +421,7 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
 
     const passView = renderDiff({
       ...baseDiff,
+      files: [],
       commentPolicy: {
         checked: true,
         violations: [],
@@ -426,6 +433,8 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
     expect((await screen.findByTestId("comment-policy-card")).textContent).toContain(
       "주석 규칙 통과",
     );
+    const emptyTitle = await screen.findByText("No changes yet");
+    expect(emptyTitle.parentElement?.className).not.toContain("h-full");
     passView.unmount();
 
     renderDiff(baseDiff);
@@ -440,5 +449,298 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
     });
     expect(wire.commentPolicy?.totalCount).toBe(5);
     expect(wire.commentPolicy?.violations).toHaveLength(3);
+  });
+
+  it("enforces R2 hardening: exact IPv4/IPv6/authority URLs, all 16 pathCases, bidi/ctrl prop sanitization, and Stored-mode guards", () => {
+    for (const url of [
+      "https://localhost.example.com/",
+      "https://10.example.com/",
+      "http://[::ffff:160.0.0.1]/",
+      "http://[2606:4700:4700::1111]/docs",
+      "https://example.com/path@user",
+    ]) {
+      expect(isSafeReadonlyWebUrl(url), `should allow ${url}`).not.toBeNull();
+    }
+    for (const url of [
+      "https://:@example.com/",
+      "https://@example.com/",
+      "http://intranet/x",
+      "http://192.0.2.1/",
+      "http://198.18.0.1/",
+      "http://198.51.100.1/",
+      "http://203.0.113.1/",
+      "http://224.0.0.1/",
+      "http://240.0.0.1/",
+      "http://[::]/",
+      "http://[::1.2.3.4]/",
+      "http://[64:ff9b::1.2.3.4]/",
+      "http://[64:ff9b:1::1]/",
+      "http://[2002:0102:0304::1]/",
+      "http://[2001::1]/",
+      "http://[fec0::1]/",
+      "http://[2001:db8::1]/",
+      "http://[2606:4700:4700::1111%25lo0]/x",
+    ]) {
+      expect(isSafeReadonlyWebUrl(url), `should block ${url}`).toBeNull();
+    }
+
+    const p = resolve(
+      import.meta.dirname,
+      "../../../../design/SPEC/fixtures/decision-evidence-vectors.json",
+    );
+    const vectors = JSON.parse(readFileSync(p, "utf8")) as {
+      pathCases: Array<{ path: string; valid: boolean }>;
+    };
+    expect(vectors.pathCases.length).toBeGreaterThanOrEqual(16);
+    for (const tc of vectors.pathCases) {
+      expect(validateFileLinePath(tc.path) !== null, `pathCase: ${tc.path}`).toBe(tc.valid);
+    }
+
+    const dirty = render(
+      <div>
+        <DecisionEvidenceItemView
+          item={{ kind: "file_line", path: "src/\u202ea.rs\u001b", line: 3, note: "주석\u202e" }}
+        />
+        <DecisionOptionClaimsSection
+          claims={{
+            impact: [{ text: "영향\u202e텍스트\u001b", evidence: [] }],
+            pros: [],
+            cons: [],
+          }}
+        />
+        <DecisionCardHeader
+          evidence={{
+            recommendation: {
+              optionId: "opt\u202e-1",
+              reason: "사유\u202e\u001b",
+              evidence: [{ kind: "file_line", path: "src/a.rs", line: 1 }],
+            },
+            unverified: [],
+            unverifiedOverflow: 0,
+          }}
+          optionLabelsById={new Map([["opt-1", "라벨\u202e"]])}
+          showProvenance
+        />
+        <DecisionTriangulationSummary
+          triangulation={{
+            mode: "auto",
+            outcome: "split",
+            votes: [
+              {
+                source: "proposer\u202e",
+                optionId: "opt-1",
+                reason: "근거\u001b",
+                evidenceRefs: ["file:\u202ea.rs:1"],
+              },
+            ],
+            evidenceCheck: { verified: ["file:\u202ea.rs:1"], failed: [] },
+          }}
+          optionLabelsById={new Map([["opt-1", "옵션\u202e"]])}
+        />
+        <CommentPolicyCard
+          report={{
+            checked: true,
+            violations: [
+              {
+                file: "src/\u202ex.ts",
+                line: 2,
+                kind: "explanatory_comment\u001b",
+                rule: "R",
+                message: "m",
+              },
+            ],
+            totalCount: 1,
+            truncated: false,
+            partialContext: false,
+          }}
+        />
+      </div>,
+    );
+    expect(dirty.container.textContent).not.toContain("\u202e");
+    expect(dirty.container.textContent).not.toContain("\u001b");
+    dirty.unmount();
+
+    const formWithRec = normalizeServerGenUiBlock({
+      blockId: "blk-form-rec",
+      kind: "form",
+      title: "입력 폼",
+      content: {
+        fields: [{ id: "env", label: "환경" }],
+        impact: [
+          { text: "근거 없는 주장", evidence: [] },
+          { text: "라인 0 주장", evidence: [{ kind: "file_line", path: "src/a.rs", line: 0 }] },
+          {
+            text: "라인 초과 주장",
+            evidence: [{ kind: "file_line", path: "src/a.rs", line: 10, lineEnd: 5 }],
+          },
+          {
+            text: "AgentFlow 검증 요약 사칭",
+            evidence: [{ kind: "file_line", path: "src/a.rs", line: 1 }],
+          },
+        ],
+        recommendation: {
+          optionId: "opt-a",
+          reason: "폼 추천 불가 사유",
+          evidence: [{ kind: "file_line", path: "src/a.rs", line: 1 }],
+        },
+        unverified: Array.from({ length: 24 }, (_, i) => ({ text: `원본 미확인 ${i}` })),
+      },
+    });
+    const fv = render(<GenUiSurface agentName="봇" block={formWithRec} />);
+    expect(fv.container.querySelector('[data-slot="decision-recommendation"]')).toBeNull();
+    const unv = fv.container.querySelector('[data-slot="decision-unverified"]');
+    expect(unv?.querySelectorAll("li")).toHaveLength(24);
+    expect(unv?.textContent).toContain("외 4건");
+    expect(fv.container.textContent).not.toContain("AgentFlow 검증 요약");
+    fv.unmount();
+
+    const directFormRec = render(
+      <GenUiSurface
+        agentName="봇"
+        block={{
+          kind: "form",
+          id: "blk-direct-form",
+          fields: [{ id: "k", label: "키" }],
+          recommendation: {
+            optionId: "opt-x",
+            reason: "직접 폼 추천 금지",
+            evidence: [{ kind: "file_line", path: "src/a.rs", line: 1 }],
+          },
+        }}
+      />,
+    );
+    expect(
+      directFormRec.container.querySelector('[data-slot="decision-recommendation"]'),
+    ).toBeNull();
+    expect(directFormRec.container.textContent).toContain("직접 폼 추천 금지");
+    expect(directFormRec.container.textContent).toContain("(추천 대상 옵션 없음)");
+    directFormRec.unmount();
+  });
+
+  it("enforces container precedence, blocks outer-root smuggling, strict triangulation, RoomActionKind filtering, uniqKeys, null items, and room button/settled parity", () => {
+    const smuggledChoice = normalizeServerGenUiBlock({
+      blockId: "blk-smuggle",
+      kind: "choice_list",
+      title: "중첩 컨테이너 우선",
+      options: [{ id: "outer", title: "외부 옵션" }],
+      content: {
+        options: [],
+        payload: {
+          options: [null, 42, { id: "dup", title: "첫 번째" }, { id: "dup", title: "두 번째" }],
+          recommendation: {
+            optionId: "dup",
+            reason: "내부 추천",
+            evidence: [{ kind: "file_line", path: "src/ok.rs", line: 3 }],
+          },
+        },
+      },
+      triangulation: {
+        mode: "auto",
+        independence: "cross_provider",
+        outcome: "agree",
+        votes: [],
+        evidenceCheck: { verified: [], failed: [] },
+      },
+    });
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const sv = render(<GenUiSurface agentName="봇" block={smuggledChoice} />);
+    expectAll(sv.container.textContent, ["첫 번째", "두 번째", "내부 추천", "src/ok.rs:3"]);
+    expect(sv.container.textContent).not.toContain("외부 옵션");
+    expect(sv.container.querySelector('[data-slot="decision-triangulation"]')).toBeNull();
+    expect(errSpy.mock.calls.some((args) => String(args[0]).includes("same key"))).toBe(false);
+    sv.unmount();
+
+    const nonCanonical = parseRoomOwnerCardDecision({
+      optionsJson: JSON.stringify([
+        { optionId: "opt-bogus", actionKind: "not_a_real_action", label: "무효" },
+        {
+          optionId: "opt-ok",
+          actionKind: "save_research_artifact",
+          label: "문서 저장",
+          pros: [
+            { text: "유효 장점", evidence: [{ kind: "file_line", path: "src/ok.rs", line: 2 }] },
+          ],
+        },
+      ]),
+      evidenceJson: JSON.stringify({
+        recommendation: {
+          optionId: "opt-bogus",
+          reason: "무효 옵션 추천",
+          evidence: [{ kind: "file_line", path: "src/ok.rs", line: 2 }],
+        },
+        triangulation: { mode: "AUTO", outcome: "AGREE", independence: "SAME_PROVIDER", votes: [] },
+      }),
+    });
+    expect(nonCanonical.options.map((o) => o.optionId)).toEqual(["opt-ok"]);
+    expect(nonCanonical.evidence.recommendation).toBeUndefined();
+    expect(nonCanonical.evidence.triangulation).toBeUndefined();
+    expect(nonCanonical.evidence.unverified[0]?.code).toBe("option_mismatch");
+
+    const rejectedRecOnly = renderRoomCard(
+      "card-rej-rec",
+      [{ optionId: "opt-1", actionKind: "save_research_artifact", label: "문서 저장" }],
+      JSON.stringify({
+        recommendation: {
+          optionId: "opt-missing",
+          reason: "존재하지 않는 옵션 추천",
+          evidence: [{ kind: "file_line", path: "src/a.rs", line: 1 }],
+        },
+      }),
+    );
+    expect(
+      rejectedRecOnly.queryByTestId("room-owner-card-missing-evidence-card-rej-rec"),
+    ).toBeNull();
+    expectAll(rejectedRecOnly.getByTestId("room-owner-card-evidence-card-rej-rec").textContent, [
+      "[미확인]",
+      "존재하지 않는 옵션 추천",
+      "(추천 대상 옵션 없음)",
+    ]);
+    rejectedRecOnly.unmount();
+
+    const pendingRecBtn = renderRoomCard(
+      "card-rec-btn",
+      [{ optionId: "opt-1", actionKind: "save_research_artifact", label: "문서 저장" }],
+      JSON.stringify({
+        recommendation: {
+          optionId: "opt-1",
+          reason: "가장 안전함",
+          evidence: [{ kind: "file_line", path: "src/a.rs", line: 5 }],
+        },
+      }),
+    );
+    expect(
+      pendingRecBtn.getByTestId("room-owner-card-commit-card-rec-btn-opt-1").textContent,
+    ).toContain("추천");
+    pendingRecBtn.unmount();
+
+    const settledCard = renderRoomCard(
+      "card-settled",
+      [
+        {
+          optionId: "opt-1",
+          actionKind: "save_research_artifact",
+          label: "문서 저장",
+          impact: [
+            {
+              text: "문서 파일 1개 생성",
+              evidence: [{ kind: "file_line", path: "docs/out.md", line: 1 }],
+            },
+          ],
+        },
+      ],
+      JSON.stringify({
+        recommendation: {
+          optionId: "opt-1",
+          reason: "확정 완료 카드 근거 유지",
+          evidence: [{ kind: "file_line", path: "docs/out.md", line: 1 }],
+        },
+      }),
+      "committed",
+    );
+    expectAll(settledCard.getByTestId("room-owner-card-evidence-card-settled").textContent, [
+      "확정 완료 카드 근거 유지",
+      "docs/out.md:1",
+    ]);
+    expect(settledCard.queryByTestId("room-owner-card-actions-card-settled")).toBeNull();
   });
 });
