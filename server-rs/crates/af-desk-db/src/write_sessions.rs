@@ -19,7 +19,7 @@ impl WhenBusyMode {
     pub const ALL: [Self; 4] = [Self::Queue, Self::Reject, Self::Steer, Self::Interrupt];
 
     pub fn from_wire_str(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        match raw {
             "queue" => Some(Self::Queue),
             "reject" => Some(Self::Reject),
             "steer" => Some(Self::Steer),
@@ -3717,10 +3717,19 @@ mod tests {
         for mode in WhenBusyMode::ALL {
             assert_eq!(WhenBusyMode::from_wire_str(mode.as_wire_str()), Some(mode));
             assert_eq!(
+                WhenBusyMode::from_wire_str(&format!(" {} ", mode.as_wire_str())),
+                None
+            );
+            assert_eq!(
+                WhenBusyMode::from_wire_str(&mode.as_wire_str().to_uppercase()),
+                None
+            );
+            assert_eq!(
                 WhenBusyMode::from_wire_str(&format!(" {} ", mode.as_wire_str().to_uppercase())),
-                Some(mode)
+                None
             );
         }
+        assert_eq!(WhenBusyMode::from_wire_str("Queue"), None);
         assert_eq!(WhenBusyMode::from_wire_str(""), None);
         assert_eq!(WhenBusyMode::from_wire_str("unknown"), None);
     }
