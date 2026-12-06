@@ -3021,6 +3021,7 @@ struct SessionProjectMetadata {
     project_name: Option<String>,
     instructions_dir: Option<PathBuf>,
     skill_scan_dir: Option<PathBuf>,
+    no_comment_policy: bool,
 }
 
 fn is_macos_root_alias(path: &Path) -> bool {
@@ -3151,6 +3152,7 @@ async fn resolve_session_project_metadata(
             project_name: None,
             instructions_dir: cwd_fallback,
             skill_scan_dir: explicit_cwd_dir,
+            no_comment_policy: false,
         };
     };
     let Ok(project) = run_db(db, move |d| d.get_project(&pid)).await else {
@@ -3158,6 +3160,7 @@ async fn resolve_session_project_metadata(
             project_name: None,
             instructions_dir: cwd_fallback,
             skill_scan_dir: explicit_cwd_dir,
+            no_comment_policy: false,
         };
     };
     let proj_path = PathBuf::from(&project.path);
@@ -3187,6 +3190,7 @@ async fn resolve_session_project_metadata(
         project_name: Some(project.name),
         instructions_dir,
         skill_scan_dir,
+        no_comment_policy: project.no_comment_policy,
     }
 }
 
@@ -3804,14 +3808,18 @@ async fn prepare_session_turn_context_inner(
     };
 
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
-        let (role_prompt, project_dir) = match role_lower.as_str() {
+        let (role_prompt, project_dir, inject_no_comment_policy) = match role_lower.as_str() {
             "pm" => {
                 let role = build_role_system_prompt(&RolePromptContext {
                     role: "pm",
                     project_name: project_meta.project_name.as_deref(),
                     cwd,
                 });
-                (role, project_meta.instructions_dir.clone())
+                (
+                    role,
+                    project_meta.instructions_dir.clone(),
+                    project_meta.no_comment_policy,
+                )
             }
             "orchestrator" => {
                 let role = build_role_system_prompt(&RolePromptContext {
@@ -3819,11 +3827,19 @@ async fn prepare_session_turn_context_inner(
                     project_name: None,
                     cwd,
                 });
-                (role, None)
+                (role, None, false)
             }
-            _ => (None, project_meta.instructions_dir.clone()),
+            _ => (
+                None,
+                project_meta.instructions_dir.clone(),
+                project_meta.no_comment_policy,
+            ),
         };
-        let shared_instructions = EffectiveInstructions::load(data_dir, project_dir.as_deref());
+        let shared_instructions = EffectiveInstructions::load_for_project(
+            data_dir,
+            project_dir.as_deref(),
+            inject_no_comment_policy,
+        );
         TurnInstructions::compose(role_prompt, shared_instructions)
     } else {
         TurnInstructions::empty()

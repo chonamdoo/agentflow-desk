@@ -11,6 +11,7 @@ workspace = true
 test-support = []
 
 [dependencies]
+af-adr-lint = { path = "../af-adr-lint" }
 af-arch-lint = { path = "../af-arch-lint" }
 af-desk-db = { path = "../af-desk-db" }
 af-factory-core = { path = "../af-factory-core" }

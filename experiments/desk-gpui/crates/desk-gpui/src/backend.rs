@@ -876,8 +876,6 @@ struct SettingsTurn {
     _done: tokio::sync::oneshot::Sender<()>,
 }
 
-// Reserve in the order the UI issues requests, not the order spawned tasks run.
-// A replacement connection never waits for the previous server's network.
 impl SettingsOrder {
     fn reserve(&mut self, connection: u64) -> SettingsTurn {
         let (done, next) = tokio::sync::oneshot::channel();

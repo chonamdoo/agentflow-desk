@@ -45,7 +45,7 @@ Take a point-in-time encrypted snapshot of the `/data` volume, record the snapsh
    - `cat /run/afdesk/mode` == `quarantine`
    - `/run/afdesk/start-ok` does NOT exist
    - `findmnt -n -o OPTIONS /data` contains `ro`
-   - `afdesk-server.service`, `afdesk-runner.service`, `afdesk-reconcile-all.timer` are inactive
+   - `afdesk-server.service`, `afdesk-reconcile-all.timer` are inactive
    - `tailscale serve status` is empty (reset)
    - `ps -u afdesk` shows 0 workers
 4. Read-only integrity verification (before any write):
@@ -75,7 +75,7 @@ Take a point-in-time encrypted snapshot of the `/data` volume, record the snapsh
    ```bash
    af-desk-host host adopt --original-retired <original-instance-id>
    ```
-   Confirm `/run/afdesk/mode` == `adopting`, `/run/afdesk/start-ok` is absent, `/data` is `rw`, and server/runner/timer remain stopped.
+   Confirm `/run/afdesk/mode` == `adopting`, `/run/afdesk/start-ok` is absent, `/data` is `rw`, and server/timer remain stopped.
 3. **Place global hold** (human-only verb):
    ```bash
    af hold --global --pause

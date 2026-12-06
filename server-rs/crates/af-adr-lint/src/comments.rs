@@ -4,6 +4,44 @@ use crate::Violation;
 use crate::lexer::{CommentKind, CommentSpan, ContainerKind, Language, LexedFile};
 use crate::text::{first_added_in_span, is_word_end, is_word_start};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CommentViolationKind {
+    LintSuppression,
+    ExplanatoryComment,
+    DocInBody,
+    InnerDocInPrivateMod,
+    DanglingDoc,
+    NonPublicDoc,
+}
+
+impl CommentViolationKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LintSuppression => "lint_suppression",
+            Self::ExplanatoryComment => "explanatory_comment",
+            Self::DocInBody => "doc_in_body",
+            Self::InnerDocInPrivateMod => "inner_doc_in_private_mod",
+            Self::DanglingDoc => "dangling_doc",
+            Self::NonPublicDoc => "non_public_doc",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CommentFinding {
+    pub path: String,
+    pub line: usize,
+    pub kind: CommentViolationKind,
+    pub rule: &'static str,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentLintOutcome {
+    pub findings: Vec<CommentFinding>,
+    pub used_hunk_fallback: bool,
+}
+
 struct DocCheckContext<'a> {
     path: &'a str,
     lexed: &'a LexedFile,
@@ -18,6 +56,22 @@ pub fn check_comments_and_doc_attrs(
     lexed: &LexedFile,
     added_lines: &BTreeSet<usize>,
     violations: &mut Vec<Violation>,
+) {
+    let mut findings = Vec::new();
+    collect_comment_findings(path, lexed, added_lines, &mut findings);
+    violations.extend(findings.into_iter().map(|finding| Violation {
+        path: finding.path,
+        line: finding.line,
+        rule: finding.rule,
+        message: finding.message,
+    }));
+}
+
+pub fn collect_comment_findings(
+    path: &str,
+    lexed: &LexedFile,
+    added_lines: &BTreeSet<usize>,
+    findings: &mut Vec<CommentFinding>,
 ) {
     let mut i = 0usize;
     while i < lexed.comments.len() {
@@ -59,7 +113,7 @@ pub fn check_comments_and_doc_attrs(
                         is_inner: false,
                         line_no,
                     },
-                    violations,
+                    findings,
                 );
             }
 
@@ -71,8 +125,9 @@ pub fn check_comments_and_doc_attrs(
             first_added_in_span(comment.start_line, comment.end_line, added_lines)
         {
             if is_comment_lint_suppression(lexed.language, &comment.content) {
-                violations.push(Violation {
+                findings.push(CommentFinding {
                     rule: "ADR-0001-LINT-SUPPRESSION",
+                    kind: CommentViolationKind::LintSuppression,
                     path: path.to_string(),
                     line: line_no,
                     message: "lint suppression directive in comment is forbidden".to_string(),
@@ -87,10 +142,10 @@ pub fn check_comments_and_doc_attrs(
                         is_inner: comment.kind.is_inner_doc(),
                         line_no,
                     },
-                    violations,
+                    findings,
                 );
             } else {
-                check_inline_or_block_comment(path, lexed.language, comment, line_no, violations);
+                check_inline_or_block_comment(path, lexed.language, comment, line_no, findings);
             }
         }
 
@@ -98,7 +153,7 @@ pub fn check_comments_and_doc_attrs(
     }
 
     if matches!(lexed.language, Language::Rust) {
-        check_rust_doc_attributes(path, lexed, added_lines, violations);
+        check_rust_doc_attributes(path, lexed, added_lines, findings);
     }
 }
 
@@ -107,23 +162,25 @@ fn check_inline_or_block_comment(
     language: Language,
     comment: &CommentSpan,
     line_no: usize,
-    violations: &mut Vec<Violation>,
+    findings: &mut Vec<CommentFinding>,
 ) {
     if is_allowed_non_doc_comment(language, comment) {
         return;
     }
-    violations.push(Violation {
+    findings.push(CommentFinding {
         rule: "ADR-0001-NO-COMMENTS",
+        kind: CommentViolationKind::ExplanatoryComment,
         path: path.to_string(),
         line: line_no,
         message: "explanatory comment is forbidden (only license headers, formatter directives, standalone URLs/spec pointers, or cited VENDOR/OS/KERNEL/PROTOCOL tags are allowed)".to_string(),
     });
 }
 
-fn check_doc_comment(ctx: &DocCheckContext<'_>, violations: &mut Vec<Violation>) {
+fn check_doc_comment(ctx: &DocCheckContext<'_>, findings: &mut Vec<CommentFinding>) {
     if ctx.lexed.is_in_body(ctx.start_byte) {
-        violations.push(Violation {
+        findings.push(CommentFinding {
             rule: "ADR-0001-NO-COMMENTS",
+            kind: CommentViolationKind::DocInBody,
             path: ctx.path.to_string(),
             line: ctx.line_no,
             message: "doc comment is forbidden inside function/init/getter/closure body"
@@ -134,8 +191,9 @@ fn check_doc_comment(ctx: &DocCheckContext<'_>, violations: &mut Vec<Violation>)
 
     if ctx.is_inner {
         if ctx.lexed.innermost_container(ctx.start_byte) == Some(ContainerKind::PrivateMod) {
-            violations.push(Violation {
+            findings.push(CommentFinding {
                 rule: "ADR-0001-NO-COMMENTS",
+                kind: CommentViolationKind::InnerDocInPrivateMod,
                 path: ctx.path.to_string(),
                 line: ctx.line_no,
                 message: "inner doc comment is forbidden inside non-pub module".to_string(),
@@ -145,8 +203,9 @@ fn check_doc_comment(ctx: &DocCheckContext<'_>, violations: &mut Vec<Violation>)
     }
 
     let Some(decl) = find_following_declaration(ctx.lexed, ctx.end_byte) else {
-        violations.push(Violation {
+        findings.push(CommentFinding {
             rule: "ADR-0001-NO-COMMENTS",
+            kind: CommentViolationKind::DanglingDoc,
             path: ctx.path.to_string(),
             line: ctx.line_no,
             message: "dangling doc comment without a following declaration is forbidden"
@@ -160,8 +219,9 @@ fn check_doc_comment(ctx: &DocCheckContext<'_>, violations: &mut Vec<Violation>)
             if is_allowed_rust_doc_target(ctx.lexed, &decl) {
                 return;
             }
-            violations.push(Violation {
+            findings.push(CommentFinding {
                 rule: "ADR-0001-NO-COMMENTS",
+                kind: CommentViolationKind::NonPublicDoc,
                 path: ctx.path.to_string(),
                 line: ctx.line_no,
                 message: "doc comment in Rust is only allowed on pub items, pub enum variants, pub trait items, impl Trait for items, or #[macro_export] macros".to_string(),
@@ -169,8 +229,9 @@ fn check_doc_comment(ctx: &DocCheckContext<'_>, violations: &mut Vec<Violation>)
         }
         Language::TsJs { .. } | Language::Kotlin | Language::Swift => {
             if has_explicit_non_public_visibility(ctx.lexed.language, decl.remainder) {
-                violations.push(Violation {
+                findings.push(CommentFinding {
                     rule: "ADR-0001-NO-COMMENTS",
+                    kind: CommentViolationKind::NonPublicDoc,
                     path: ctx.path.to_string(),
                     line: ctx.line_no,
                     message: "doc comment is forbidden on private/fileprivate/internal declaration"
@@ -497,7 +558,7 @@ fn check_rust_doc_attributes(
     path: &str,
     lexed: &LexedFile,
     added_lines: &BTreeSet<usize>,
-    violations: &mut Vec<Violation>,
+    findings: &mut Vec<CommentFinding>,
 ) {
     let code = &lexed.code_no_strings;
     let bytes = code.as_bytes();
@@ -565,7 +626,7 @@ fn check_rust_doc_attributes(
                     is_inner,
                     line_no,
                 },
-                violations,
+                findings,
             );
         }
 

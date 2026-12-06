@@ -4,11 +4,11 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Bounds, ClickEvent, Div, FontWeight, Hsla, InteractiveElement, ParentElement, Pixels,
-    StatefulInteractiveElement, Styled, Window, div, px, rgb, rgba,
+    StatefulInteractiveElement, Styled, StyledText, Window, div, px, rgb, rgba,
 };
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemePalette, primary_action_style, radius};
+use crate::theme::{ThemePalette, primary_action_style, radius, space, type_scale};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectHeaderTab {
@@ -17,11 +17,20 @@ pub enum ProjectHeaderTab {
     Qa,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct BranchTextMetrics {
+    pub shown: String,
+    pub bounds: Bounds<Pixels>,
+    pub shaped_width: Pixels,
+    pub wrapped_lines: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProjectHeaderLayoutProbe {
     pub groups: Vec<Bounds<Pixels>>,
     pub left_tabs: Vec<Bounds<Pixels>>,
     pub right_items: Vec<Bounds<Pixels>>,
+    pub branch_text: Option<BranchTextMetrics>,
 }
 
 pub struct ProjectHeaderBarProps<'a> {
@@ -62,14 +71,14 @@ pub fn render_project_header_tab_bar(
         .flex()
         .flex_wrap()
         .items_center()
-        .gap_x(px(6.0))
-        .gap_y(px(6.0))
+        .gap_x(px(space::S1_5U))
+        .gap_y(px(space::S1_5U))
         .child(
             div()
                 .id("project-tab-chat")
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .px(px(10.0))
+                .px(px(space::S2_5U))
                 .py(px(4.5))
                 .rounded(px(radius::SM))
                 .cursor_pointer()
@@ -85,7 +94,7 @@ pub fn render_project_header_tab_bar(
                 } else {
                     rgba(palette.border_subtle)
                 })
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(if chat_active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -106,8 +115,8 @@ pub fn render_project_header_tab_bar(
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .items_center()
-                .gap(px(5.0))
-                .px(px(10.0))
+                .gap(px(space::legacy::PX5))
+                .px(px(space::S2_5U))
                 .py(px(4.5))
                 .rounded(px(radius::SM))
                 .cursor_pointer()
@@ -123,7 +132,7 @@ pub fn render_project_header_tab_bar(
                 } else {
                     rgba(palette.border_subtle)
                 })
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(if tasks_active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -141,12 +150,12 @@ pub fn render_project_header_tab_bar(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(5.0))
+                            .px(px(space::legacy::PX5))
                             .py(px(0.5))
                             .rounded_full()
                             .bg(rgb(palette.surface_sunk))
                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(9.5))
+                            .text_size(px(type_scale::legacy::T9_5))
                             .text_color(rgb(palette.text_secondary))
                             .child(props.task_count.to_string()),
                     )
@@ -157,7 +166,7 @@ pub fn render_project_header_tab_bar(
                 .id("project-tab-qa")
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .px(px(10.0))
+                .px(px(space::S2_5U))
                 .py(px(4.5))
                 .rounded(px(radius::SM))
                 .cursor_pointer()
@@ -173,7 +182,7 @@ pub fn render_project_header_tab_bar(
                 } else {
                     rgba(palette.border_subtle)
                 })
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(if qa_active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -192,7 +201,7 @@ pub fn render_project_header_tab_bar(
                 .id("project-tab-factory-incidents")
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .px(px(10.0))
+                .px(px(space::S2_5U))
                 .py(px(4.5))
                 .rounded(px(radius::SM))
                 .cursor_pointer()
@@ -200,7 +209,7 @@ pub fn render_project_header_tab_bar(
                 .hover(|s| s.bg(rgb(palette.surface_popover)))
                 .border_1()
                 .border_color(rgba(palette.border_subtle))
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(palette.text_secondary))
                 .on_click(actions.on_factory)
@@ -210,25 +219,44 @@ pub fn render_project_header_tab_bar(
     let mut right_group = div()
         .flex()
         .flex_wrap()
+        .max_w_full()
         .items_center()
-        .gap_x(px(8.0))
-        .gap_y(px(6.0))
+        .gap_x(px(space::S2U))
+        .gap_y(px(space::S1_5U))
         .when_some(props.branch, |d, branch| {
+            let branch_text = StyledText::new(branch.to_string());
+            let branch_probe = probe.clone();
             d.child(
                 div()
                     .max_w(px(140.0))
                     .overflow_hidden()
-                    .whitespace_nowrap()
-                    .px(px(7.0))
+                    .line_clamp(1)
+                    .text_ellipsis()
+                    .px(px(space::legacy::PX7))
                     .py(px(2.5))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.surface_sunk))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                    .text_size(px(10.0))
+                    .text_size(px(type_scale::XS3))
                     .text_color(rgb(palette.text_tertiary))
-                    .child(branch.to_string()),
+                    .when_some(branch_probe, |badge, probe| {
+                        let branch_layout = branch_text.layout().clone();
+                        badge.on_children_prepainted(move |_, _, _| {
+                            let shaped_width = branch_layout
+                                .line_layout_for_index(0)
+                                .map_or(Pixels::ZERO, |line| line.unwrapped_layout.width);
+                            let wrapped_lines = branch_layout.wrapped_text().split('\n').count();
+                            probe.borrow_mut().branch_text = Some(BranchTextMetrics {
+                                shown: branch_layout.text(),
+                                bounds: branch_layout.bounds(),
+                                shaped_width,
+                                wrapped_lines,
+                            });
+                        })
+                    })
+                    .child(branch_text),
             )
         })
         .when(props.has_project, |d| {
@@ -238,16 +266,16 @@ pub fn render_project_header_tab_bar(
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .items_center()
-                .gap(px(5.0))
-                .px(px(9.0))
-                .py(px(4.0))
+                .gap(px(space::legacy::PX5))
+                .px(px(space::legacy::PX9))
+                .py(px(space::S1U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.surface_elevated))
                 .hover(|s| s.bg(rgb(palette.surface_popover)))
                 .border_1()
                 .border_color(rgba(palette.border_subtle))
                 .text_color(rgb(palette.text_primary))
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .child("작업 흐름")
@@ -256,12 +284,12 @@ pub fn render_project_header_tab_bar(
                         div()
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(5.0))
+                            .px(px(space::legacy::PX5))
                             .py(px(0.5))
                             .rounded_full()
                             .bg(rgb(palette.surface_sunk))
                             .font_family(crate::theme::MONO_FONT_FAMILY)
-                            .text_size(px(9.5))
+                            .text_size(px(type_scale::legacy::T9_5))
                             .text_color(rgb(palette.text_secondary))
                             .child(props.custom_workflow_count.to_string()),
                     )
@@ -278,13 +306,13 @@ pub fn render_project_header_tab_bar(
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .items_center()
-                .gap(px(4.0))
-                .px(px(9.0))
-                .py(px(4.0))
+                .gap(px(space::S1U))
+                .px(px(space::legacy::PX9))
+                .py(px(space::S1U))
                 .rounded(px(radius::SM))
                 .bg(action_bg)
                 .text_color(action_fg)
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::SEMIBOLD)
                 .cursor_pointer()
                 .on_click(actions.on_new_task)
@@ -298,16 +326,16 @@ pub fn render_project_header_tab_bar(
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .items_center()
-                .gap(px(4.0))
-                .px(px(8.0))
-                .py(px(4.0))
+                .gap(px(space::S1U))
+                .px(px(space::S2U))
+                .py(px(space::S1U))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.surface_elevated))
                 .hover(|s| s.bg(danger_bg))
                 .border_1()
                 .border_color(rgba(palette.border_subtle))
                 .text_color(rgb(palette.text_secondary))
-                .text_size(px(11.0))
+                .text_size(px(type_scale::XS2))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .child(icon_svg(
@@ -325,8 +353,8 @@ pub fn render_project_header_tab_bar(
     let mut bar = div()
         .w_full()
         .flex_shrink_0()
-        .px(px(14.0))
-        .py(px(8.0))
+        .px(px(space::S3_5U))
+        .py(px(space::S2U))
         .bg(rgb(palette.surface_card))
         .border_b_1()
         .border_color(rgba(palette.border_subtle))
@@ -334,8 +362,8 @@ pub fn render_project_header_tab_bar(
         .flex_wrap()
         .items_center()
         .justify_between()
-        .gap_x(px(10.0))
-        .gap_y(px(6.0));
+        .gap_x(px(space::S2_5U))
+        .gap_y(px(space::S1_5U));
 
     if let Some(probe) = probe {
         let left_probe = probe.clone();

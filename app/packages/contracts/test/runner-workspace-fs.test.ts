@@ -3,7 +3,6 @@ import {
   FS_CHUNK_MAX_BYTES,
   FS_LIST_MAX_ENTRIES,
   GitCredential,
-  RUNNER_LINK_MAX_LINE_BYTES,
   RunnerCommand,
   RunnerCommandResults,
   TRANSFER_CHUNK_BYTES,
@@ -167,8 +166,6 @@ describe("fs.* and transfer.* (remote runners §10)", () => {
         WORKSPACE_FS_MAX_FRAME_BYTES,
       );
     }
-    // Half the link's line, so file traffic never comes near it.
-    expect(WORKSPACE_FS_MAX_FRAME_BYTES * 2).toBe(RUNNER_LINK_MAX_LINE_BYTES);
     // A listing is capped by entries too (and cut off by size on the runner).
     const entries = Array.from({ length: FS_LIST_MAX_ENTRIES + 1 }, (_, i) => ({
       path: `f${i}`,

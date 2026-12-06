@@ -2534,7 +2534,7 @@ impl FactoryIncidentsPane {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .flex_shrink_0()
@@ -2559,7 +2559,7 @@ impl FactoryIncidentsPane {
                 .w_full()
                 .flex_shrink_0()
                 .px(px(18.0))
-                .py(px(11.0))
+                .py(px(space::legacy::PX11))
                 .bg(rgb(palette.surface_card))
                 .border_b_1()
                 .border_color(rgba(palette.border_subtle))
@@ -2567,7 +2567,7 @@ impl FactoryIncidentsPane {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(self.render_top_bar_title_group(palette, cx))
                 .child(
                     self.probe_children(
@@ -2576,7 +2576,7 @@ impl FactoryIncidentsPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(self.factory_stop.clone())
                             .child(
                                 render_secondary_button_frame("fi-refresh-btn", palette)
@@ -2607,7 +2607,7 @@ impl FactoryIncidentsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0));
+            .gap(px(space::S1_5U));
         let saved_budget = self.saved_daily_budget_usd();
         for (ix, mode) in FactoryAutonomyMode::ALL.into_iter().enumerate() {
             let active = current_mode == Some(mode);
@@ -2764,21 +2764,21 @@ impl FactoryIncidentsPane {
                     .unwrap_or_else(|| "$0.00".to_string()),
             ),
         ];
-        let mut scorecard_row = div().w_full().flex().flex_wrap().gap(px(8.0));
+        let mut scorecard_row = div().w_full().flex().flex_wrap().gap(px(space::S2U));
         for (label, val) in metrics {
             scorecard_row = scorecard_row.child(
                 div()
                     .min_w(px(124.0))
                     .flex_1()
-                    .px(px(12.0))
-                    .py(px(11.0))
+                    .px(px(space::S3U))
+                    .py(px(space::legacy::PX11))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
                             .whitespace_nowrap()
@@ -2815,7 +2815,7 @@ impl FactoryIncidentsPane {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
                     .flex_shrink_0()
@@ -2846,14 +2846,14 @@ impl FactoryIncidentsPane {
             ("품질 기준", "# 품질 기준", summary.has_quality_bar),
         ];
 
-        let mut checklist_grid = div().w_full().flex().flex_wrap().gap(px(8.0));
+        let mut checklist_grid = div().w_full().flex().flex_wrap().gap(px(space::S2U));
         for (title, heading_hint, ok) in checks {
             checklist_grid = checklist_grid.child(
                 div()
                     .min_w(px(156.0))
                     .flex_1()
-                    .px(px(11.0))
-                    .py(px(9.0))
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::legacy::PX9))
                     .rounded(px(radius::MD))
                     .bg(if ok {
                         palette.tint_bg(palette.done)
@@ -2868,7 +2868,7 @@ impl FactoryIncidentsPane {
                     })
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(Self::render_vision_checklist_card_header(
                         title, ok, palette,
                     ))
@@ -2894,7 +2894,7 @@ impl FactoryIncidentsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .flex_shrink_0()
@@ -2934,14 +2934,14 @@ impl FactoryIncidentsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
                     .id("fi-ctrl-tick")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(12.0))
-                    .py(px(6.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S1_5U))
                     .rounded(px(radius::MD))
                     .bg(cta_bg)
                     .text_color(cta_fg)
@@ -2955,8 +2955,8 @@ impl FactoryIncidentsPane {
             )
             .child(
                 render_secondary_button("fi-ctrl-scout", "할 일 찾기", palette)
-                    .px(px(11.0))
-                    .py(px(6.0))
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::S1_5U))
                     .text_color(rgb(palette.fg))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.run_factory_control("factory/scout", cx);
@@ -2964,8 +2964,8 @@ impl FactoryIncidentsPane {
             )
             .child(
                 render_secondary_button("fi-ctrl-resume", "다시 시작", palette)
-                    .px(px(11.0))
-                    .py(px(6.0))
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::S1_5U))
                     .text_color(rgb(palette.fg))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.run_factory_control("factory/resume", cx);
@@ -2973,8 +2973,8 @@ impl FactoryIncidentsPane {
             )
             .child(
                 render_secondary_button("fi-ctrl-digest", "진행 요약 만들기", palette)
-                    .px(px(11.0))
-                    .py(px(6.0))
+                    .px(px(space::legacy::PX11))
+                    .py(px(space::S1_5U))
                     .text_color(rgb(palette.fg))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.generate_digest(cx);
@@ -2993,7 +2993,7 @@ impl FactoryIncidentsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(status_pill(palette, "•", stage_label, tone).flex_shrink_0())
             .child(
                 div()
@@ -3018,7 +3018,7 @@ impl FactoryIncidentsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(status_pill(palette, "•", action_label, tone).flex_shrink_0())
             .child(
                 div()
@@ -3043,7 +3043,7 @@ impl FactoryIncidentsPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(space::S3_5U))
             .child(self.render_tab_intro(palette));
         let loop_record = self.factory_state.as_ref().and_then(|s| {
             s.loop_state
@@ -3082,14 +3082,14 @@ impl FactoryIncidentsPane {
         col = col.child(
             div()
                 .w_full()
-                .p(px(16.0))
+                .p(px(space::S4U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.surface_card))
                 .border_1()
                 .border_color(rgba(palette.border_subtle))
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(space::S3U))
                 .child(
                     div()
                         .w_full()
@@ -3097,7 +3097,7 @@ impl FactoryIncidentsPane {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(Self::render_factory_title_pill_group(
                             loop_label,
                             loop_tone,
@@ -3123,7 +3123,7 @@ impl FactoryIncidentsPane {
                         .w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
                                 .text_size(px(type_scale::XS2))
@@ -3152,8 +3152,8 @@ impl FactoryIncidentsPane {
                         .child(
                             div()
                                 .w_full()
-                                .px(px(11.0))
-                                .py(px(8.0))
+                                .px(px(space::legacy::PX11))
+                                .py(px(space::S2U))
                                 .rounded(px(radius::MD))
                                 .bg(rgb(palette.s2))
                                 .border_1()
@@ -3169,8 +3169,8 @@ impl FactoryIncidentsPane {
                     d.child(
                         div()
                             .w_full()
-                            .px(px(11.0))
-                            .py(px(8.0))
+                            .px(px(space::legacy::PX11))
+                            .py(px(space::S2U))
                             .rounded(px(radius::MD))
                             .bg(palette.tint_bg(palette.needs))
                             .border_1()
@@ -3179,7 +3179,7 @@ impl FactoryIncidentsPane {
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .min_w(px(200.0))
@@ -3194,7 +3194,7 @@ impl FactoryIncidentsPane {
                                     .id("fi-vision-hint-jump")
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .px(px(10.0))
+                                    .px(px(space::S2_5U))
                                     .py(px(4.5))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.surface_card))
@@ -3215,12 +3215,12 @@ impl FactoryIncidentsPane {
                 .child(
                     div()
                         .w_full()
-                        .pt(px(4.0))
+                        .pt(px(space::S1U))
                         .border_t_1()
                         .border_color(rgba(palette.border_subtle))
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .w_full()
@@ -3228,15 +3228,15 @@ impl FactoryIncidentsPane {
                                 .flex_wrap()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(self.render_factory_everyday_buttons(palette, cx))
                                 .child(
                                     div()
                                         .id("fi-ctrl-kill")
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px(px(11.0))
-                                        .py(px(6.0))
+                                        .px(px(space::legacy::PX11))
+                                        .py(px(space::S1_5U))
                                         .rounded(px(radius::MD))
                                         .bg(danger_bg)
                                         .border_1()
@@ -3267,19 +3267,19 @@ impl FactoryIncidentsPane {
         col = col.child(
             div()
                 .w_full()
-                .p(px(14.0))
+                .p(px(space::S3_5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.surface_card))
                 .border_1()
                 .border_color(rgba(palette.border_subtle))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(space::S0_5U))
                         .child(
                             div()
                                 .text_size(px(type_scale::UI))
@@ -3300,7 +3300,7 @@ impl FactoryIncidentsPane {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(div().min_w(px(180.0)).flex_1().child(self.render_input_box(
                             "fi-admit-key",
                             FiField::AdmitWorkKey,
@@ -3320,8 +3320,8 @@ impl FactoryIncidentsPane {
                         .child(
                             div()
                                 .id("fi-admit-btn")
-                                .px(px(14.0))
-                                .py(px(8.0))
+                                .px(px(space::S3_5U))
+                                .py(px(space::S2U))
                                 .rounded(px(radius::MD))
                                 .bg(cta_bg)
                                 .text_color(cta_fg)
@@ -3352,8 +3352,8 @@ impl FactoryIncidentsPane {
             col = col.child(
                 div()
                     .w_full()
-                    .px(px(20.0))
-                    .py(px(24.0))
+                    .px(px(space::S5U))
+                    .py(px(space::S6U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -3361,7 +3361,7 @@ impl FactoryIncidentsPane {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -3404,7 +3404,7 @@ impl FactoryIncidentsPane {
                     div()
                         .id(("fi-item", ix))
                         .w_full()
-                        .p(px(13.0))
+                        .p(px(space::legacy::PX13))
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.surface_card))
                         .border_1()
@@ -3413,14 +3413,14 @@ impl FactoryIncidentsPane {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(
                             div()
                                 .min_w(px(220.0))
                                 .flex_1()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(space::S1U))
                                 .child(Self::render_factory_item_title_row(
                                     stage_label,
                                     tone,
@@ -3441,7 +3441,7 @@ impl FactoryIncidentsPane {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(space::legacy::PX5))
                                 .flex_shrink_0()
                                 .when(spec_pending, |d| {
                                     d.child(
@@ -3449,7 +3449,7 @@ impl FactoryIncidentsPane {
                                             .id(("fi-spec-approve", ix))
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .px(px(8.0))
+                                            .px(px(space::S2U))
                                             .py(px(4.5))
                                             .rounded(px(radius::SM))
                                             .bg(palette.tint_bg(palette.done))
@@ -3559,7 +3559,7 @@ impl FactoryIncidentsPane {
                                         .id(("fi-dismiss", ix))
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .px(px(8.0))
+                                        .px(px(space::S2U))
                                         .py(px(4.5))
                                         .rounded(px(radius::SM))
                                         .bg(danger_bg)
@@ -3609,19 +3609,19 @@ impl FactoryIncidentsPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(space::S3_5U))
             .child(self.render_tab_intro(palette))
             .child(
                 div()
                     .w_full()
-                    .p(px(16.0))
+                    .p(px(space::S4U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(space::S3U))
                     .child(
                         div()
                             .w_full()
@@ -3629,14 +3629,14 @@ impl FactoryIncidentsPane {
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
+                            .gap(px(space::S2_5U))
                             .child(
                                 div()
                                     .min_w(px(200.0))
                                     .flex_1()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
+                                    .gap(px(space::legacy::PX3))
                                     .child(
                                         div()
                                             .text_size(px(type_scale::BODY))
@@ -3659,7 +3659,7 @@ impl FactoryIncidentsPane {
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(space::S1_5U))
                                     .flex_shrink_0()
                                     .child(
                                         render_secondary_button(
@@ -3667,8 +3667,8 @@ impl FactoryIncidentsPane {
                                             "기본 템플릿 채우기",
                                             palette,
                                         )
-                                        .px(px(11.0))
-                                        .py(px(6.0))
+                                        .px(px(space::legacy::PX11))
+                                        .py(px(space::S1_5U))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -3680,8 +3680,8 @@ impl FactoryIncidentsPane {
                                             .id("fi-vision-save")
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .px(px(13.0))
-                                            .py(px(6.0))
+                                            .px(px(space::legacy::PX13))
+                                            .py(px(space::S1_5U))
                                             .rounded(px(radius::MD))
                                             .bg(cta_bg)
                                             .text_color(cta_fg)
@@ -3707,8 +3707,8 @@ impl FactoryIncidentsPane {
                         d.child(
                             div()
                                 .w_full()
-                                .px(px(10.0))
-                                .py(px(6.0))
+                                .px(px(space::S2_5U))
+                                .py(px(space::S1_5U))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s2))
                                 .border_1()
@@ -3725,14 +3725,14 @@ impl FactoryIncidentsPane {
             .child(
                 div()
                     .w_full()
-                    .p(px(16.0))
+                    .p(px(space::S4U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .w_full()
@@ -3740,7 +3740,7 @@ impl FactoryIncidentsPane {
                             .flex_wrap()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -3793,13 +3793,13 @@ impl FactoryIncidentsPane {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(space::S3_5U))
             .child(self.render_tab_intro(palette))
             .child(
                 div()
                     .w_full()
-                    .px(px(14.0))
-                    .py(px(11.0))
+                    .px(px(space::S3_5U))
+                    .py(px(space::legacy::PX11))
                     .rounded(px(radius::LG))
                     .bg(palette.tint_bg(palette.needs))
                     .border_1()
@@ -3819,12 +3819,12 @@ impl FactoryIncidentsPane {
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(9.0))
+                    .gap(px(space::legacy::PX9))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(space::S0_5U))
                             .child(
                                 div()
                                     .text_size(px(type_scale::UI))
@@ -3845,7 +3845,7 @@ impl FactoryIncidentsPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(div().min_w(px(220.0)).flex_1().child(self.render_input_box(
                                 "fi-inc-summary",
                                 FiField::IncidentSummary,
@@ -3857,8 +3857,8 @@ impl FactoryIncidentsPane {
                             .child(
                                 div()
                                     .id("fi-inc-report-btn")
-                                    .px(px(14.0))
-                                    .py(px(8.0))
+                                    .px(px(space::S3_5U))
+                                    .py(px(space::S2U))
                                     .rounded(px(radius::MD))
                                     .bg(cta_bg)
                                     .text_color(cta_fg)
@@ -3890,20 +3890,20 @@ impl FactoryIncidentsPane {
                     "검토를 마친 뒤 사용자가 직접 승인하고 게시합니다.",
                 ),
             ];
-            let mut step_row = div().w_full().flex().flex_wrap().gap(px(8.0));
+            let mut step_row = div().w_full().flex().flex_wrap().gap(px(space::S2U));
             for (title, body) in steps {
                 step_row = step_row.child(
                     div()
                         .min_w(px(180.0))
                         .flex_1()
-                        .p(px(12.0))
+                        .p(px(space::S3U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(space::S1U))
                         .child(
                             div()
                                 .text_size(px(type_scale::XS2))
@@ -3924,19 +3924,19 @@ impl FactoryIncidentsPane {
             return col.child(
                 div()
                     .w_full()
-                    .p(px(20.0))
+                    .p(px(space::S5U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.surface_card))
                     .border_1()
                     .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
-                    .gap(px(14.0))
+                    .gap(px(space::S3_5U))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(space::S1U))
                             .child(
                                 div()
                                     .text_size(px(type_scale::UI))
@@ -3971,7 +3971,7 @@ impl FactoryIncidentsPane {
                 div()
                     .id(("fi-inc-row", ix))
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(if is_selected {
                         rgb(palette.s2)
@@ -3988,7 +3988,7 @@ impl FactoryIncidentsPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected_incident_id = Some(entry_id.clone());
@@ -4000,7 +4000,7 @@ impl FactoryIncidentsPane {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(space::legacy::PX3))
                             .child(Self::render_incident_row_header(
                                 action_label,
                                 tone,
@@ -4020,7 +4020,11 @@ impl FactoryIncidentsPane {
 
         if let Some(sel) = selected {
             let sel_id = sel.id.clone();
-            let mut action_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+            let mut action_row = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U));
             for (ix, (act, label)) in INCIDENT_TRIAGE_ACTIONS.into_iter().enumerate() {
                 let target_id = sel_id.clone();
                 action_row = action_row.child(
@@ -4043,7 +4047,7 @@ impl FactoryIncidentsPane {
                     .border_color(palette.active_border())
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -4078,7 +4082,7 @@ impl FactoryIncidentsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .flex_shrink_0()
             .when(show_vision_cta, |d| {
                 d.child(
@@ -4086,7 +4090,7 @@ impl FactoryIncidentsPane {
                         .id("fi-error-open-vision")
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .px(px(10.0))
+                        .px(px(space::S2_5U))
                         .py(px(4.5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.surface_card))
@@ -4108,7 +4112,7 @@ impl FactoryIncidentsPane {
                     .id("fi-error-dismiss")
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(9.0))
+                    .px(px(space::legacy::PX9))
                     .py(px(4.5))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.surface_card))
@@ -4136,7 +4140,7 @@ impl FactoryIncidentsPane {
             .w_full()
             .flex_shrink_0()
             .px(px(18.0))
-            .py(px(10.0))
+            .py(px(space::S2_5U))
             .bg(danger_bg)
             .border_b_1()
             .border_color(danger_border)
@@ -4144,7 +4148,7 @@ impl FactoryIncidentsPane {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .min_w(px(200.0))
@@ -4335,7 +4339,7 @@ impl Render for FactoryIncidentsPane {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(space::S3_5U))
             .child(body_content);
 
         let mut root = div()
@@ -4361,7 +4365,7 @@ impl Render for FactoryIncidentsPane {
                     .w_full()
                     .flex_shrink_0()
                     .px(px(18.0))
-                    .py(px(9.0))
+                    .py(px(space::legacy::PX9))
                     .bg(palette.tint_bg(palette.done))
                     .border_b_1()
                     .border_color(palette.tint_border(palette.done))
@@ -4369,7 +4373,7 @@ impl Render for FactoryIncidentsPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(
                         div()
                             .min_w(px(200.0))
@@ -4384,8 +4388,8 @@ impl Render for FactoryIncidentsPane {
                             .id("fi-status-dismiss")
                             .flex_shrink_0()
                             .whitespace_nowrap()
-                            .px(px(9.0))
-                            .py(px(4.0))
+                            .px(px(space::legacy::PX9))
+                            .py(px(space::S1U))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.surface_card))
                             .hover(|s| s.bg(rgb(palette.s3)))

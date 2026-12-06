@@ -25,8 +25,7 @@ use af_provider_exec::sha256;
 use af_provider_exec::shim_report;
 use af_provider_exec::skill_manifest;
 
-const PARITY_FIXTURE_JSON: &str =
-    include_str!("../../../app/packages/providers/test/parity/provider-exec-parity.json");
+const PARITY_FIXTURE_JSON: &str = include_str!("fixtures/provider-exec-parity.json");
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_af-provider-exec")
@@ -1160,37 +1159,38 @@ fn cli_p5_subcommands_end_to_end() {
         Some("invalid_args")
     );
 
-    let missing_rt = Command::new(bench_bin_path())
+    let pure_rust_bench = Command::new(bench_bin_path())
         .args(["bench", "--iterations", "5"])
         .env("PATH", "/nonexistent-bin-dir")
         .output()
-        .expect("run bench without node/bun");
-    assert_eq!(missing_rt.status.code(), Some(2));
-    let missing_rt_json =
-        json::parse(String::from_utf8_lossy(&missing_rt.stderr).trim()).expect("err json");
-    assert_eq!(
-        missing_rt_json
-            .as_object()
-            .and_then(|m| m.get("code"))
-            .and_then(JsonValue::as_str),
-        Some("runtime_unavailable")
-    );
-
-    let opt_out_rt = Command::new(bench_bin_path())
-        .args(["--iterations", "5", "--allow-missing-runtime"])
-        .env("PATH", "/nonexistent-bin-dir")
-        .output()
-        .expect("run bench with --allow-missing-runtime");
-    assert!(opt_out_rt.status.success());
-    let opt_out_json =
-        json::parse(String::from_utf8_lossy(&opt_out_rt.stdout).trim()).expect("bench json");
-    let rust_section = opt_out_json
-        .as_object()
-        .and_then(|m| m.get("rust"))
+        .expect("run pure-rust bench without external JS runtimes");
+    assert!(pure_rust_bench.status.success());
+    let bench_json =
+        json::parse(String::from_utf8_lossy(&pure_rust_bench.stdout).trim()).expect("bench json");
+    let bench_obj = bench_json.as_object().expect("bench object");
+    assert_eq!(bench_obj.get("ok"), Some(&JsonValue::Bool(true)));
+    let rust_section = bench_obj
+        .get("rust")
         .and_then(JsonValue::as_object)
         .expect("rust section");
     assert!(rust_section.contains_key("startup_ms"));
     assert!(rust_section.contains_key("sha256_cli_wall_ms"));
+    assert!(rust_section.contains_key("total_ms"));
+
+    let retired_flag = Command::new(bench_bin_path())
+        .args(["--iterations", "5", "--require-runtime", "node"])
+        .output()
+        .expect("run bench with retired --require-runtime flag");
+    assert_eq!(retired_flag.status.code(), Some(2));
+    let retired_flag_json =
+        json::parse(String::from_utf8_lossy(&retired_flag.stderr).trim()).expect("err json");
+    assert_eq!(
+        retired_flag_json
+            .as_object()
+            .and_then(|m| m.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("invalid_args")
+    );
 
     let egress_ok = Command::new(bin_path())
         .args(["check-egress-ip", "--ip", "93.184.216.34"])

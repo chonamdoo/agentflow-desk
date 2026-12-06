@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  BrowserDialog,
+  BrowserDialogClosed,
+  BrowserFrameMetadata,
   BrowserInput,
   MAX_SELECT_VALUES,
   MAX_UPLOAD_FILES,
   RunnerCommand,
   RunnerCommandResults,
-  RunnerStream,
 } from "../src";
 
 function roundTrip<T>(schema: { parse: (v: unknown) => T }, value: unknown): T {
@@ -208,7 +210,7 @@ describe("browser protocol", () => {
     expect(() => BrowserInput.parse({ type: "mouse.move", x: 1, y: 1 })).toThrow();
   });
 
-  it("round-trips results and stream data", () => {
+  it("round-trips results and frame metadata", () => {
     const tab = { tabId: "t1", url: "about:blank", title: "", active: true };
     roundTrip(RunnerCommandResults["browser.open"], { cdpUrl: "ws://127.0.0.1:1/x", tabs: [tab] });
     roundTrip(RunnerCommandResults["browser.open"], { cdpUrl: null });
@@ -228,38 +230,18 @@ describe("browser protocol", () => {
         },
       ],
     });
-    roundTrip(RunnerStream, {
-      kind: "browser.frame",
-      sessionId: "s1",
-      tabId: "t1",
-      mediaType: "image/jpeg",
-      data: "AAAA",
-      width: 640,
-      height: 400,
-      metadata: {
-        timestamp: 1,
-        deviceWidth: 1280,
-        deviceHeight: 800,
-        pageScaleFactor: 1,
-        offsetTop: 0,
-        scrollOffsetX: 0,
-        scrollOffsetY: 0,
-      },
+    roundTrip(BrowserFrameMetadata, {
+      timestamp: 1,
+      deviceWidth: 1280,
+      deviceHeight: 800,
+      pageScaleFactor: 1,
+      offsetTop: 0,
+      scrollOffsetX: 0,
+      scrollOffsetY: 0,
     });
-    // Frames without the new optional fields stay valid.
-    roundTrip(RunnerStream, {
-      kind: "browser.frame",
-      sessionId: "s1",
-      mediaType: "image/png",
-      data: "AAAA",
-      width: 1,
-      height: 1,
-    });
-    roundTrip(RunnerStream, { kind: "browser.tabs", sessionId: "s1", tabs: [tab] });
-    roundTrip(RunnerStream, { kind: "browser.tabs", sessionId: "s1", tabs: [], engine: "native" });
   });
 
-  it("round-trips page dialogs: answers, action results, snapshots and stream data", () => {
+  it("round-trips page dialogs: answers, action results and snapshots", () => {
     const dialog = { dialogId: "d0f", tabId: "t1", type: "confirm", message: "Delete this item?" };
     const prompt = {
       dialogId: "d1e",
@@ -297,20 +279,9 @@ describe("browser protocol", () => {
       dialog,
     });
     roundTrip(RunnerCommandResults["browser.tabs.list"], { tabs: [], dialogs: [dialog, prompt] });
-    roundTrip(RunnerStream, { kind: "browser.dialogs", sessionId: "s1", dialogs: [dialog] });
-    roundTrip(RunnerStream, {
-      kind: "browser.dialogs",
-      sessionId: "s1",
-      dialogs: [],
-      closed: { ...dialog, by: "timeout", accepted: false },
-    });
-    expect(() =>
-      RunnerStream.parse({
-        kind: "browser.dialogs",
-        sessionId: "s1",
-        dialogs: [{ ...dialog, type: "print" }],
-      }),
-    ).toThrow();
+    roundTrip(BrowserDialog, dialog);
+    roundTrip(BrowserDialogClosed, { ...dialog, by: "timeout", accepted: false });
+    expect(() => BrowserDialog.parse({ ...dialog, type: "print" })).toThrow();
   });
 
   it("round-trips the native engine: relay opens, hand-off and fixed viewports", () => {

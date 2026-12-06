@@ -28,6 +28,17 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if let Some(val) = body.get("noCommentPolicy")
+            && !val.is_boolean()
+        {
+            return Some(json_error_opts(
+                StatusCode::BAD_REQUEST,
+                "invalid_no_comment_policy",
+                "Field 'noCommentPolicy' must be a boolean",
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         let res = run_db(ctx.db, move |db| db.create_project(&body)).await;
         return Some(match res {
             Ok((project, created)) => json_response_opts(
@@ -220,6 +231,17 @@ pub async fn handle(
                                 ctx.skip_csp,
                             ));
                         }
+                    }
+                    if let Some(val) = body.get("noCommentPolicy")
+                        && !val.is_boolean()
+                    {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_no_comment_policy",
+                            "Field 'noCommentPolicy' must be a boolean",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
                     }
                     let res = run_db(ctx.db, move |db| db.update_project(&id, &body)).await;
                     return Some(match res {

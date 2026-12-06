@@ -41,6 +41,7 @@ dependencies = [
 name = "af-desk-server"
 version = "0.1.0"
 dependencies = [
+ "af-adr-lint",
  "af-arch-lint",
  "af-desk-db",
  "af-desk-server",

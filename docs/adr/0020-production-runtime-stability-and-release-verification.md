@@ -145,7 +145,7 @@ related:
 | D1·D2·D3 런타임 안전성·안정 최적화·오프라인 경계 시험 규율 | Class A 지속 기준 | 없음(품질 불변식) | 삭제 대상이 아닌 영속 기준; 모든 Rust·GPUI·Web·Mobile 프로덕션 코드에 상시 적용 |
 | 검증 셸 하네스 (`tools/check-adr-ci.sh`, `tools/check-skills-ci.sh`, `tools/lint-diff.sh`, `tools/test-skills-ci-smoke.sh`) | Class B / Lane 2 검증 하네스 | 없음(오프라인 게이트) | 단일 스크립트 및 CI 호출 제거로 분리 가능. 순수 Rust 통합 검증기(`ADR-0019` 동반)나 컴파일러·Clippy 기본 규칙이 동일 불변식을 상위 계층에서 완전 대체하면 사람 승인 하에 Unship |
 | 읽기 전용 진단·실기동 가드 (`server-rs/crates/af-desk-server/src/bin/desk-doctor.rs`, `experiments/desk-gpui/scripts/test-launch-real-desk-guard.sh`, `.agent-flow/checks/rust-module-graph.sh` + `.agent-flow/arch-rules.toml`) | Class B / Lane 2 진단·가드 하네스 | 없음(읽기 전용·정적 검사) | 바이너리·어댑터 파일·단일 CI 단계 제거만으로 서버 런타임·원장 무영향 분리 가능. 1단계 컴파일 타임 경계 또는 네이티브 플랫폼 헬스 체크가 완전 흡수 시 사람 승인 하에 Unship |
-| 벤치마크·평가 하네스 (`app/scripts/bench-desk-memory.mjs`, `app/scripts/bench-bots-memory-scenarios.mjs`, `tools/skill-eval-loop/` 및 향후 분리되는 별도 `[[bin]]` 벤치마크 타깃) | Class B / Lane 2 측정 하네스 | 없음(프로덕션 경로 분리) | 스크립트·하네스 디렉터리 또는 `[[bin]]` 타깃 삭제만으로 프로덕션 바이너리·계약 무영향 제거. 성능·평가 게이트가 불필요해지거나 상위 통합 도구로 대체 시 사람 승인 하에 Unship |
+| 벤치마크·평가 하네스 (`app/scripts/bench-desk-memory.mjs`, `app/scripts/bench-bots-memory-scenarios.mjs`, `tools/skill-eval-loop/` 및 향후 분리되는 별도 `[[bin]]` 벤치마크 타깃) | Class B / Lane 2 측정 하네스 | 없음(프로덕션 경로 분리) | 스크립트·하네스 디렉터리 또는 `[[bin]]` 타깃 삭제만으로 프로덕션 바이너리·계약 무영향 제거. 성능·평가 게이트가 불필요해지거나 상위 통합 도구로 대체 시 사람 승인 하에 Unship *(Unship 이력: `app/scripts/bench-bots-memory-scenarios.mjs`는 `tsr-unused-scripts`에서 제거)* |
 
 - 어떤 검증·진단 하네스도 `af` 코어 원장 스키마·중단 의미론·`run.done` 완료 계약을 변경하거나 대체하지 않는다.
 - 하네스 삭제(Unship)는 단순 호출 부재만으로 자동 수행하지 않고, 대체 1~2단계 강제 수단(타입·컴파일러·CI 규칙)이 동일 불변식을 보존함을 확인한 뒤 **사람 승인 하에** 수행한다.

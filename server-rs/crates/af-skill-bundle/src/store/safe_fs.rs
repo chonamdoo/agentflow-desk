@@ -42,7 +42,6 @@ impl FileStamp {
         Some(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos))
     }
 
-    /// Returns true when the file has been unchanged for longer than the timestamp granularity, so a later equal stamp proves no edit.
     #[cfg(unix)]
     pub(crate) fn is_settled(&self, now: SystemTime) -> bool {
         let newest = match (self.modified, self.changed_at()) {
@@ -53,7 +52,7 @@ impl FileStamp {
             .is_ok_and(|age| age >= RACY_WINDOW)
     }
 
-    /// Always false off Unix: modification and creation times can be set by the file's owner, so they never prove a file is unchanged.
+    // OS(Windows): SetFileTime lets the file's owner set creation and last-write times, so off-Unix timestamps never prove a file is unchanged: https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-setfiletime
     #[cfg(not(unix))]
     pub(crate) fn is_settled(&self, _now: SystemTime) -> bool {
         false
