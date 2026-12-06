@@ -4,6 +4,10 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::af_ops::AfAttachRetryRequest;
+
+pub const AF_INBOX_READ_ONLY_CODE: &str = "af_inbox_read_only";
+
 /// Classification of an [`InboxItem`] (`@codeden/contracts` `InboxItemKind`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboxItemKind {
@@ -20,6 +24,7 @@ pub enum InboxItemKind {
     SpotCheck,
     SetupChange,
     AttachFailed,
+    AttachStalled,
     Other(String),
 }
 
@@ -40,6 +45,7 @@ impl InboxItemKind {
             Self::SpotCheck => "spot_check",
             Self::SetupChange => "setup_change",
             Self::AttachFailed => "attach_failed",
+            Self::AttachStalled => "attach_stalled",
             Self::Other(raw) => raw.as_str(),
         }
     }
@@ -74,6 +80,7 @@ impl<'de> Deserialize<'de> for InboxItemKind {
             "spot_check" => Self::SpotCheck,
             "setup_change" => Self::SetupChange,
             "attach_failed" => Self::AttachFailed,
+            "attach_stalled" => Self::AttachStalled,
             _ => Self::Other(raw),
         })
     }
@@ -161,6 +168,33 @@ impl InboxItem {
     /// Returns `true` for server-computed `af:` items governed by `af` verbs (read-only in Desk).
     pub fn is_af_managed(&self) -> bool {
         self.id.starts_with("af:")
+    }
+
+    pub fn attach_retry_target(&self) -> Option<AfAttachRetryRequest> {
+        if !self.is_af_managed() {
+            return None;
+        }
+        if !matches!(
+            self.kind,
+            InboxItemKind::AttachStalled | InboxItemKind::AttachFailed
+        ) {
+            return None;
+        }
+        let af_obj = self.resolution.as_ref()?.get("af")?.as_object()?;
+        let project = af_obj
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let card = af_obj
+            .get("cardKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(AfAttachRetryRequest {
+            project: project.to_string(),
+            card: card.to_string(),
+        })
     }
 }
 

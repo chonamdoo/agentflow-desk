@@ -1,10 +1,11 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use desk_protocol::BotApprovalCard;
+use desk_protocol::{AfAttachRetryRequest, BotApprovalCard};
 use gpui::{
     Animation, AnimationExt, App, Context, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, ScrollHandle, Styled, Window, div,
-    prelude::*, px, rgb, rgba,
+    InteractiveElement, IntoElement, ParentElement, ScrollHandle, Styled, Window, div, prelude::*,
+    px, rgb, rgba,
 };
 
 use crate::bots_pane::format_bot_approval_prompt;
@@ -12,8 +13,8 @@ use crate::connections_pane::connector_kind_label;
 use crate::icons::{IconName, bot_character_avatar, icon_svg};
 use crate::theme::{
     MONO_FONT_FAMILY, StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, amber_rimmed_card,
-    badge_for_inbox_kind, danger_pill_colors, motion, primary_action_style, radius, status_badge,
-    status_pill,
+    badge_for_inbox_kind, danger_pill_colors, motion, primary_action_style, radius, space,
+    status_badge, status_pill, type_scale,
 };
 use crate::thread_pane::humanize_approval_reason_ko;
 use crate::ui_components::{
@@ -50,7 +51,13 @@ impl InboxFilter {
             Self::Review => matches!(kind.as_str(), "pr_review" | "ready_to_merge"),
             Self::Blocked => matches!(
                 kind.as_str(),
-                "error" | "incident" | "run_failed" | "conflict" | "cleanup_failed"
+                "error"
+                    | "incident"
+                    | "run_failed"
+                    | "conflict"
+                    | "cleanup_failed"
+                    | "attach_failed"
+                    | "attach_stalled"
             ),
         }
     }
@@ -99,6 +106,14 @@ impl InboxItemView {
         !self.is_af_managed()
     }
 
+    pub fn is_attach_retryable_af(&self) -> bool {
+        self.is_af_managed()
+            && matches!(
+                self.kind.trim().to_ascii_lowercase().as_str(),
+                "attach_stalled" | "attach_failed"
+            )
+    }
+
     pub fn is_actionable(&self) -> bool {
         self.is_open()
             && !matches!(
@@ -120,15 +135,60 @@ pub type ApproveHandler = Arc<dyn Fn(InboxItemView, bool) + Send + Sync>;
 pub type DismissHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type JumpSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
 pub type BotApprovalDecideHandler = Arc<dyn Fn(BotApprovalCard, bool) + Send + Sync>;
+pub type AttachRetryHandler = Arc<dyn Fn(String, AfAttachRetryRequest) + Send + Sync>;
+
+#[derive(Debug, Default)]
+pub struct AttachRetryState {
+    pub targets: HashMap<String, AfAttachRetryRequest>,
+    pub in_flight_ids: HashSet<String>,
+}
+
+impl AttachRetryState {
+    pub fn target_for(&self, item: &InboxItemView) -> Option<AfAttachRetryRequest> {
+        if !item.is_attach_retryable_af() {
+            return None;
+        }
+        self.targets.get(&item.id).cloned()
+    }
+
+    pub fn is_in_flight(&self, item_id: &str) -> bool {
+        self.in_flight_ids.contains(item_id)
+    }
+
+    pub fn begin(
+        &mut self,
+        item: &InboxItemView,
+        gate_blocked: bool,
+        other_busy: bool,
+    ) -> Option<AfAttachRetryRequest> {
+        if gate_blocked || other_busy || self.is_in_flight(&item.id) {
+            return None;
+        }
+        let target = self.target_for(item)?;
+        self.in_flight_ids.insert(item.id.clone());
+        Some(target)
+    }
+
+    pub fn finish(&mut self, item_id: &str) {
+        self.in_flight_ids.remove(item_id);
+    }
+
+    pub fn retain_open(&mut self, open_items: &[InboxItemView]) {
+        self.in_flight_ids
+            .retain(|id| open_items.iter().any(|it| &it.id == id));
+    }
+}
 
 pub struct InboxPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub open_items: Vec<InboxItemView>,
     pub bot_approvals: Vec<BotApprovalCard>,
+    pub attach_retry: AttachRetryState,
     pub active_filter: InboxFilter,
     pub selected_item_id: Option<String>,
     pub error_message: Option<String>,
+    pub status_notice: Option<String>,
     pub bot_action_error: Option<String>,
     pub bot_action_busy: bool,
     pub busy_item_id: Option<String>,
@@ -139,6 +199,7 @@ pub struct InboxPane {
     on_dismiss: DismissHandler,
     on_jump_session: JumpSessionHandler,
     on_decide_bot_approval: BotApprovalDecideHandler,
+    on_attach_retry: AttachRetryHandler,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
 }
 
@@ -155,9 +216,11 @@ impl InboxPane {
             theme_mode: ThemeMode::Dark,
             open_items: Vec::new(),
             bot_approvals: Vec::new(),
+            attach_retry: AttachRetryState::default(),
             active_filter: InboxFilter::All,
             selected_item_id: None,
             error_message: None,
+            status_notice: None,
             bot_action_error: None,
             bot_action_busy: false,
             busy_item_id: None,
@@ -168,7 +231,53 @@ impl InboxPane {
             on_dismiss,
             on_jump_session,
             on_decide_bot_approval,
+            on_attach_retry: Arc::new(|_, _| {}),
             layout_probe: None,
+        }
+    }
+
+    pub fn with_attach_retry_handler(mut self, handler: AttachRetryHandler) -> Self {
+        self.on_attach_retry = handler;
+        self
+    }
+
+    pub fn set_attach_retry_targets(&mut self, targets: HashMap<String, AfAttachRetryRequest>) {
+        self.attach_retry.targets = targets;
+    }
+
+    pub fn attach_retry_target_for(&self, item: &InboxItemView) -> Option<AfAttachRetryRequest> {
+        self.attach_retry.target_for(item)
+    }
+
+    pub fn is_item_busy(&self, item_id: &str) -> bool {
+        self.busy_item_id.as_deref() == Some(item_id) || self.attach_retry.is_in_flight(item_id)
+    }
+
+    pub fn trigger_attach_retry(&mut self, item: &InboxItemView) -> bool {
+        let other_busy = self.busy_item_id.as_deref() == Some(item.id.as_str());
+        let Some(target) = self.attach_retry.begin(item, self.gate_blocked, other_busy) else {
+            return false;
+        };
+        self.error_message = None;
+        self.status_notice = None;
+        (self.on_attach_retry)(item.id.clone(), target);
+        true
+    }
+
+    pub fn finish_attach_retry(&mut self, item_id: &str, result: Result<String, String>) {
+        self.attach_retry.finish(item_id);
+        if self.busy_item_id.as_deref() == Some(item_id) {
+            self.busy_item_id = None;
+        }
+        match result {
+            Ok(msg) => {
+                self.error_message = None;
+                self.status_notice = Some(msg);
+            }
+            Err(err) => {
+                self.status_notice = None;
+                self.error_message = Some(err);
+            }
         }
     }
 
@@ -195,6 +304,7 @@ impl InboxPane {
             self.selected_item_id = None;
         }
         self.busy_item_id = None;
+        self.attach_retry.retain_open(&self.open_items);
     }
 
     pub fn set_bot_approvals(&mut self, cards: Vec<BotApprovalCard>) {
@@ -446,7 +556,11 @@ impl Render for InboxPane {
             .overflow_hidden()
             .bg(rgb(palette.bg));
 
-        if let Some(err) = self.error_message.as_ref().or(self.bot_action_error.as_ref()) {
+        if let Some(err) = self
+            .error_message
+            .as_ref()
+            .or(self.bot_action_error.as_ref())
+        {
             root = root.child(
                 div()
                     .flex_shrink_0()
@@ -458,6 +572,20 @@ impl Render for InboxPane {
                     .text_xs()
                     .text_color(danger_fg)
                     .child(err.clone()),
+            );
+        } else if let Some(notice) = self.status_notice.as_ref() {
+            let (done_fg, done_bg, done_border) = palette.badge_colors(StatusTone::Done);
+            root = root.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(space::S6U))
+                    .py(px(space::S2U))
+                    .bg(done_bg)
+                    .border_b_1()
+                    .border_color(done_border)
+                    .text_size(px(type_scale::XS2))
+                    .text_color(done_fg)
+                    .child(notice.clone()),
             );
         }
 
@@ -497,7 +625,7 @@ impl Render for InboxPane {
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .pb(px(36.0));
+                .pb(px(space::S7U));
             for (ix, card) in visible_bot_cards.into_iter().enumerate() {
                 queue_col = queue_col.child(
                     div()
@@ -511,13 +639,17 @@ impl Render for InboxPane {
                 queue_col = queue_col.child(render_inbox_row(ix, item.clone(), self, palette, cx));
             }
             list_col = list_col.child(
-                div().flex_1().min_h_0().w_full().px(px(24.0)).pb(px(24.0)).child(
-                    crate::ui_components::render_block_scroll_viewport(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(space::S6U))
+                    .pb(px(space::S6U))
+                    .child(crate::ui_components::render_block_scroll_viewport(
                         "inbox-items-list",
                         &self.scroll_handle,
                         queue_col,
-                    ),
-                ),
+                    )),
             );
         }
 
@@ -629,19 +761,34 @@ fn build_inbox_context_rows(item: &InboxItemView) -> Vec<(&'static str, String)>
             },
         ),
     ];
-    if let Some(req_id) = item.request_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(req_id) = item
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         rows.push((
             "요청",
             crate::ui_components::truncate_utf8_preview(req_id, 28, "…"),
         ));
     }
-    if let Some(proj_id) = item.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(proj_id) = item
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         rows.push((
             "프로젝트",
             crate::ui_components::truncate_utf8_preview(proj_id, 28, "…"),
         ));
     }
-    if let Some(sess_id) = item.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(sess_id) = item
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         rows.push((
             "대화",
             crate::ui_components::truncate_utf8_preview(sess_id, 28, "…"),
@@ -687,17 +834,11 @@ fn render_inbox_body_or_diff_preview(body: &str, palette: &'static ThemePalette)
 
     for line in normalized.lines().take(60) {
         let (line_bg, line_fg) = if line.starts_with("@@") {
-            (
-                Some(palette.tint_bg(palette.needs)),
-                rgb(palette.needs),
-            )
+            (Some(palette.tint_bg(palette.needs)), rgb(palette.needs))
         } else if line.starts_with('+') && !line.starts_with("+++") {
             (Some(palette.tint_bg(palette.done)), rgb(palette.done))
         } else if line.starts_with('-') && !line.starts_with("---") {
-            (
-                Some(palette.tint_bg(palette.failed)),
-                rgb(palette.failed),
-            )
+            (Some(palette.tint_bg(palette.failed)), rgb(palette.failed))
         } else {
             (None, rgb(palette.fg2))
         };
@@ -724,15 +865,20 @@ fn render_inbox_detail(
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
 ) -> impl IntoElement {
-    let is_busy = pane.busy_item_id.as_deref() == Some(item.id.as_str());
+    let is_busy = pane.is_item_busy(&item.id);
     let af_managed = item.is_af_managed();
+    let attach_retry_target = pane.attach_retry_target_for(&item);
+    let can_attach_retry = attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
     let can_decide = item.can_approve_deny() && !is_busy && !pane.gate_blocked;
     let can_dismiss = item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let kind_spec = inbox_kind_spec(&item.kind);
+    let is_attach_stalled = item.kind.trim().eq_ignore_ascii_case("attach_stalled");
     let (action_bg, action_fg) = primary_action_style(palette, true);
+    let (retry_bg, retry_fg) = primary_action_style(palette, can_attach_retry);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
     let item_for_approve = item.clone();
     let item_for_deny = item.clone();
+    let item_for_retry = item.clone();
     let id_for_dismiss = item.id.clone();
     let session_id = item.session_id.clone();
     let avatar_idx = inbox_avatar_index(&item);
@@ -796,7 +942,7 @@ fn render_inbox_detail(
         )
         .child(render_inbox_body_or_diff_preview(&item.body, palette));
 
-    let base_card = if af_managed {
+    let base_card = if af_managed && !is_attach_stalled {
         div()
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
@@ -913,6 +1059,44 @@ fn render_inbox_detail(
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
+                .when(attach_retry_target.is_some(), |d| {
+                    d.child(
+                        div()
+                            .id("inbox-detail-attach-retry")
+                            .w_full()
+                            .py(px(space::S2U))
+                            .rounded(px(radius::MD))
+                            .bg(retry_bg)
+                            .when(can_attach_retry, |s| {
+                                s.hover(|h| h.shadow(palette.lift_2()))
+                                    .active(|a| a.shadow(palette.lift_1()))
+                                    .cursor_pointer()
+                            })
+                            .shadow(palette.lift_1())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(space::S1_5U))
+                            .text_size(px(type_scale::UI))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(retry_fg)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.trigger_attach_retry(&item_for_retry) {
+                                    cx.notify();
+                                }
+                            }))
+                            .child(icon_svg(
+                                IconName::Refresh,
+                                space::S3U,
+                                Hsla::from(retry_fg),
+                            ))
+                            .child(if is_busy {
+                                "다시 붙이는 중…"
+                            } else {
+                                "다시 붙이기"
+                            }),
+                    )
+                })
                 .when(can_decide, |d| {
                     d.child(
                         div()
@@ -1020,11 +1204,13 @@ fn render_inbox_detail(
                             )
                         }),
                 )
-                .child(div().text_size(px(11.0)).text_color(rgb(palette.fg4)).child(
-                    if af_managed {
-                        "자동 검증으로 기록된 항목입니다. 작업 화면에서 상태를 확인할 수 있습니다."
-                    } else if is_busy {
+                .child(div().text_size(px(type_scale::XS2)).text_color(rgb(palette.fg4)).child(
+                    if is_busy {
                         "요청을 처리하고 있습니다…"
+                    } else if attach_retry_target.is_some() {
+                        "자동 검증으로 기록된 항목입니다. 다시 붙이기로 워커 연결 제한을 해제할 수 있습니다."
+                    } else if af_managed {
+                        "자동 검증으로 기록된 항목입니다. 작업 화면에서 상태를 확인할 수 있습니다."
                     } else {
                         "질문 내용과 맥락 요약을 확인한 뒤 승인 또는 거절을 선택하세요."
                     },
@@ -1100,32 +1286,37 @@ fn render_inbox_row(
     palette: &'static ThemePalette,
     cx: &mut Context<InboxPane>,
 ) -> gpui::Stateful<gpui::Div> {
-    let is_busy = pane.busy_item_id.as_deref() == Some(item.id.as_str());
+    let is_busy = pane.is_item_busy(&item.id);
     let is_selected = pane.selected_item_id.as_deref() == Some(item.id.as_str());
     let af_managed = item.is_af_managed();
+    let attach_retry_target = pane.attach_retry_target_for(&item);
+    let can_attach_retry = attach_retry_target.is_some() && !is_busy && !pane.gate_blocked;
     let can_decide = item.can_approve_deny() && !is_busy && !pane.gate_blocked;
     let can_dismiss = item.can_dismiss() && !is_busy && !pane.gate_blocked;
     let session_id = item.session_id.clone();
 
     let kind_spec = inbox_kind_spec(&item.kind);
+    let is_attach_stalled = item.kind.trim().eq_ignore_ascii_case("attach_stalled");
     let prio_spec = priority_badge_spec(&item.priority);
     let tone_hex = palette.tone_hex(kind_spec.tone);
     let avatar_idx = inbox_avatar_index(&item);
     let avatar_hue = palette.agent_color(avatar_idx);
     let card_border = if is_selected {
         palette.active_border()
-    } else if !af_managed && item.is_approval() {
+    } else if (!af_managed && item.is_approval()) || is_attach_stalled {
         palette.needs_rim_border()
     } else {
         rgba(palette.line)
     };
     let card_bg = if is_selected { palette.s2 } else { palette.s1 };
     let (action_bg, action_fg) = primary_action_style(palette, true);
+    let (retry_bg, retry_fg) = primary_action_style(palette, can_attach_retry);
     let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
     let item_for_select = item.id.clone();
     let item_for_approve = item.clone();
     let item_for_deny = item.clone();
+    let item_for_retry = item.clone();
     let id_for_dismiss = item.id.clone();
     let body_preview = if item.body.trim().is_empty() {
         "세부 내용을 확인하려면 카드를 클릭하세요.".to_string()
@@ -1235,7 +1426,7 @@ fn render_inbox_row(
                                         .flex_wrap()
                                         .items_center()
                                         .gap_1p5()
-                                        .when(is_busy, |d| {
+                                        .when(is_busy && attach_retry_target.is_none(), |d| {
                                             d.child(
                                                 div()
                                                     .flex_shrink_0()
@@ -1246,6 +1437,43 @@ fn render_inbox_row(
                                                     .bg(rgb(palette.s2))
                                                     .text_color(rgb(palette.fg3))
                                                     .child("처리 중…"),
+                                            )
+                                        })
+                                        .when(attach_retry_target.is_some(), |d| {
+                                            d.child(
+                                                div()
+                                                    .id(("inbox-attach-retry", ix))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .px(px(space::S2_5U))
+                                                    .py(px(space::S0_5U))
+                                                    .rounded(px(radius::SM))
+                                                    .bg(retry_bg)
+                                                    .text_color(retry_fg)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .shadow(palette.lift_1())
+                                                    .when(can_attach_retry, |s| s.cursor_pointer())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(space::S1U))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if this
+                                                            .trigger_attach_retry(&item_for_retry)
+                                                        {
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(icon_svg(
+                                                        IconName::Refresh,
+                                                        space::S3U,
+                                                        Hsla::from(retry_fg),
+                                                    ))
+                                                    .child(if is_busy {
+                                                        "다시 붙이는 중…"
+                                                    } else {
+                                                        "다시 붙이기"
+                                                    }),
                                             )
                                         })
                                         .when_some(session_id, |d, sid| {
@@ -1410,7 +1638,12 @@ fn collect_bot_approval_context_rows(card: &BotApprovalCard) -> Vec<(&'static st
         if !targets.trim().is_empty() {
             rows.push(("대상", targets));
         }
-        if let Some(subj) = preview.subject.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(subj) = preview
+            .subject
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             rows.push(("제목", subj.to_string()));
         }
     }
@@ -1629,7 +1862,13 @@ fn render_bot_approval_inbox_card(
                             .px(px(12.0))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
-                            .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
+                            .hover(|s| {
+                                if gate_blocked {
+                                    s
+                                } else {
+                                    s.shadow(palette.lift_2())
+                                }
+                            })
                             .shadow(palette.lift_1())
                             .flex()
                             .items_center()
@@ -1644,7 +1883,11 @@ fn render_bot_approval_inbox_card(
                                     (on_decide_approve)(approve_card.clone(), true);
                                 }
                             })
-                            .child(if pane.bot_action_busy { "처리 중…" } else { "승인" }),
+                            .child(if pane.bot_action_busy {
+                                "처리 중…"
+                            } else {
+                                "승인"
+                            }),
                     )
                     .child(
                         div()
@@ -1654,7 +1897,13 @@ fn render_bot_approval_inbox_card(
                             .px(px(12.0))
                             .rounded(px(radius::MD))
                             .bg(danger_bg)
-                            .hover(|s| if gate_blocked { s } else { s.shadow(palette.lift_2()) })
+                            .hover(|s| {
+                                if gate_blocked {
+                                    s
+                                } else {
+                                    s.shadow(palette.lift_2())
+                                }
+                            })
                             .border_1()
                             .border_color(danger_border)
                             .shadow(palette.lift_1())
@@ -1790,9 +2039,17 @@ mod tests {
         assert!(!looks_like_diff_preview("단순한 안내 문구입니다."));
 
         let ctx_rows = build_inbox_context_rows(&diff_item);
-        assert!(ctx_rows.iter().any(|(k, v)| *k == "유형" && v == "확인 필요"));
+        assert!(
+            ctx_rows
+                .iter()
+                .any(|(k, v)| *k == "유형" && v == "확인 필요")
+        );
         assert!(ctx_rows.iter().any(|(k, v)| *k == "요청" && v == "req-1"));
-        assert!(ctx_rows.iter().any(|(k, v)| *k == "프로젝트" && v == "proj-1"));
+        assert!(
+            ctx_rows
+                .iter()
+                .any(|(k, v)| *k == "프로젝트" && v == "proj-1")
+        );
         assert!(ctx_rows.iter().any(|(k, v)| *k == "대화" && v == "sess-1"));
         let _dark_body = render_inbox_body_or_diff_preview(&diff_item.body, &DARK_PALETTE);
         let _light_body = render_inbox_body_or_diff_preview(&diff_item.body, &LIGHT_PALETTE);
@@ -1820,9 +2077,120 @@ mod tests {
         assert_eq!(glyph, "?");
         assert_eq!(badge, "질문 응답");
         let bot_ctx = collect_bot_approval_context_rows(&card);
-        assert!(bot_ctx.iter().any(|(k, v)| *k == "도구" && v == "write_file"));
-        assert!(bot_ctx.iter().any(|(k, v)| *k == "대상" && v == "src/main.rs"));
-        assert!(bot_ctx.iter().any(|(k, v)| *k == "첨부" && v == "patch.diff"));
+        assert!(
+            bot_ctx
+                .iter()
+                .any(|(k, v)| *k == "도구" && v == "write_file")
+        );
+        assert!(
+            bot_ctx
+                .iter()
+                .any(|(k, v)| *k == "대상" && v == "src/main.rs")
+        );
+        assert!(
+            bot_ctx
+                .iter()
+                .any(|(k, v)| *k == "첨부" && v == "patch.diff")
+        );
         assert!(bot_ctx.iter().any(|(k, v)| *k == "작업" && v == "run_1"));
+    }
+
+    #[test]
+    fn attach_stalled_and_failed_inbox_spec_filter_and_retry_guard() {
+        let stalled_spec = inbox_kind_spec("attach_stalled");
+        assert_eq!(stalled_spec.label, "워커 연결 멈춤");
+        assert_eq!(stalled_spec.tone, StatusTone::Needs);
+
+        let failed_spec = inbox_kind_spec("attach_failed");
+        assert_eq!(failed_spec.label, "세션 연결 실패");
+        assert_eq!(failed_spec.tone, StatusTone::Failed);
+
+        let stalled = sample_item("af:proj-1:card:42:attach_stalled", "attach_stalled", "open");
+        let failed = sample_item("af:proj-1:card:43:attach_failed", "attach_failed", "open");
+        let other_af = sample_item("af:proj-1:card:44:approval", "approval", "open");
+        let non_af_stalled = sample_item("inb-99", "attach_stalled", "open");
+
+        assert!(InboxFilter::Blocked.matches(&stalled));
+        assert!(InboxFilter::Blocked.matches(&failed));
+        assert!(stalled.is_actionable());
+        assert!(failed.is_actionable());
+
+        assert!(stalled.is_attach_retryable_af());
+        assert!(failed.is_attach_retryable_af());
+        assert!(!other_af.is_attach_retryable_af());
+        assert!(!non_af_stalled.is_attach_retryable_af());
+
+        assert!(!stalled.can_approve_deny());
+        assert!(!stalled.can_dismiss());
+        assert!(!failed.can_approve_deny());
+        assert!(!failed.can_dismiss());
+    }
+
+    #[test]
+    fn attach_retry_state_disables_while_in_flight_and_blocks_non_attach_items() {
+        let stalled = sample_item("af:proj-1:card:42:attach_stalled", "attach_stalled", "open");
+        let failed = sample_item("af:proj-1:card:43:attach_failed", "attach_failed", "open");
+        let other_af = sample_item("af:proj-1:card:44:conflict", "conflict", "open");
+        let non_af = sample_item("inb-44", "attach_stalled", "open");
+
+        let mut state = AttachRetryState::default();
+        state.targets.insert(
+            stalled.id.clone(),
+            AfAttachRetryRequest {
+                project: "proj-1".to_string(),
+                card: "card:42".to_string(),
+            },
+        );
+        state.targets.insert(
+            failed.id.clone(),
+            AfAttachRetryRequest {
+                project: "proj-1".to_string(),
+                card: "card:43".to_string(),
+            },
+        );
+        state.targets.insert(
+            other_af.id.clone(),
+            AfAttachRetryRequest {
+                project: "proj-1".to_string(),
+                card: "card:44".to_string(),
+            },
+        );
+        state.targets.insert(
+            non_af.id.clone(),
+            AfAttachRetryRequest {
+                project: "proj-1".to_string(),
+                card: "card:44".to_string(),
+            },
+        );
+
+        assert!(state.target_for(&stalled).is_some());
+        assert!(state.target_for(&failed).is_some());
+        assert!(state.target_for(&other_af).is_none());
+        assert!(state.target_for(&non_af).is_none());
+
+        assert_eq!(
+            state.begin(&stalled, false, false),
+            Some(AfAttachRetryRequest {
+                project: "proj-1".to_string(),
+                card: "card:42".to_string(),
+            })
+        );
+        assert!(state.is_in_flight(&stalled.id));
+        assert_eq!(state.begin(&stalled, false, false), None);
+
+        state.retain_open(&[stalled.clone(), failed.clone()]);
+        assert!(state.is_in_flight(&stalled.id));
+
+        assert_eq!(state.begin(&other_af, false, false), None);
+        assert_eq!(state.begin(&non_af, false, false), None);
+        assert_eq!(state.begin(&failed, true, false), None);
+        assert_eq!(state.begin(&failed, false, true), None);
+
+        state.finish(&stalled.id);
+        assert!(!state.is_in_flight(&stalled.id));
+        assert!(state.begin(&failed, false, false).is_some());
+
+        state.retain_open(&[stalled]);
+        assert!(!state.is_in_flight(&failed.id));
     }
 }

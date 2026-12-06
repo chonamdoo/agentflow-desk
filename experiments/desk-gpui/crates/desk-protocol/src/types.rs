@@ -206,7 +206,9 @@ impl ProviderRegistry {
         }
         self.0.iter().find(|d| {
             d.id.eq_ignore_ascii_case(key)
-                || d.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(key))
+                || d.aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(key))
         })
     }
 
@@ -248,7 +250,10 @@ impl ProviderRegistry {
         if let Some(desc) = self.resolve(provider_kind) {
             return desc.manual_refresh_only;
         }
-        if let Some(suffix) = account_id.trim().to_ascii_lowercase().strip_prefix("default:")
+        if let Some(suffix) = account_id
+            .trim()
+            .to_ascii_lowercase()
+            .strip_prefix("default:")
             && let Some(desc) = self.resolve(suffix)
         {
             return desc.manual_refresh_only;
@@ -698,6 +703,43 @@ impl AfProjectState {
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfAttachBlocked {
+    pub project: String,
+    pub card: String,
+    #[serde(default)]
+    pub run: Option<String>,
+    pub code: String,
+    #[serde(default)]
+    pub until: Option<String>,
+    #[serde(default)]
+    pub count: Option<u64>,
+    #[serde(default)]
+    pub inbox_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AfAttachState {
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub active_runs: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub blocked: Vec<AfAttachBlocked>,
+}
+
 /// Server-projected AgentFlow state (`Snapshot.af`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AfState {
@@ -727,6 +769,8 @@ pub struct AfState {
     pub runs: Vec<AfRun>,
     #[serde(default)]
     pub requests: Vec<AfRequestRow>,
+    #[serde(default)]
+    pub attach: Option<AfAttachState>,
 }
 
 impl AfState {

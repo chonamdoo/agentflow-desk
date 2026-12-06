@@ -183,9 +183,9 @@ use crate::task_pane::{
     normalize_session_title, project_live_status_badge,
 };
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, badge_for_card_state, badge_for_session_status,
-    danger_pill_colors, motion, primary_action_style, radius, space, status_badge, status_pill,
-    transparent, type_scale,
+    StatusTone, ThemeMode, ThemePalette, attach_blocked_tone, badge_for_card_state,
+    badge_for_session_status, danger_pill_colors, motion, primary_action_style, radius, space,
+    status_badge, status_pill, transparent, type_scale,
 };
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadCutSelection,
@@ -1839,6 +1839,7 @@ struct DeskApp {
     remote_attach_progress: Option<RemoteAttachProgress>,
     qa_verdicts_by_run: HashMap<String, OverallQaVerdict>,
     pr_sha_by_run: HashMap<String, String>,
+    af_attach_blocked_by_task: HashMap<(String, String), desk_protocol::AfAttachBlocked>,
     active_qa_run: Option<String>,
     show_new_session_modal: bool,
     pending_modal_focus: bool,
@@ -2406,6 +2407,7 @@ impl DeskApp {
         let backend_for_decide = backend.clone();
         let backend_for_dismiss = backend.clone();
         let backend_for_bot_decide = backend.clone();
+        let backend_for_attach_retry = backend.clone();
         let jump_ui_tx = backend.ui_tx.clone();
         let inbox_decide_tx = backend.ui_tx.clone();
         let inbox_dismiss_tx = backend.ui_tx.clone();
@@ -2437,6 +2439,9 @@ impl DeskApp {
                     backend_for_bot_decide.decide_bot_approval_card(card, approve);
                 }),
             )
+            .with_attach_retry_handler(Arc::new(move |item_id, target| {
+                backend_for_attach_retry.retry_af_attach(item_id, target);
+            }))
         });
 
         let backend_for_bot_run = backend.clone();
@@ -3632,6 +3637,7 @@ impl DeskApp {
             remote_attach_progress: initial_remote_attach_progress,
             qa_verdicts_by_run: HashMap::new(),
             pr_sha_by_run: HashMap::new(),
+            af_attach_blocked_by_task: HashMap::new(),
             active_qa_run: None,
             show_new_session_modal: false,
             pending_modal_focus: false,
@@ -6780,6 +6786,16 @@ impl DeskApp {
                     self.optimistically_remove_inbox_item(&item_id, cx);
                 }
             }
+            BackendMsg::AttachRetryResult { item_id, result } => {
+                let is_ok = result.is_ok();
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.finish_attach_retry(&item_id, result);
+                    cx.notify();
+                });
+                if is_ok {
+                    self.backend.refresh_af_state();
+                }
+            }
             BackendMsg::OpenNewSessionModal => {
                 let explicit_pid = self
                     .pending_new_task_project_slot
@@ -9870,6 +9886,23 @@ impl DeskApp {
                 }
             }
             BackendMsg::AfStateLoaded(res) => {
+                if let Ok(af) = &res {
+                    let desk_projects: Vec<(String, String)> = self
+                        .projects
+                        .iter()
+                        .map(|p| {
+                            let path = self
+                                .project_paths
+                                .get(&p.id)
+                                .map(|pb| pb.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            (p.id.clone(), path)
+                        })
+                        .collect();
+                    self.af_attach_blocked_by_task =
+                        build_af_attach_blocked_by_task(af, &desk_projects);
+                    cx.notify();
+                }
                 self.settings_pane.update(cx, |p, cx| {
                     match res {
                         Ok(state) => p.af_state = Some(state),
@@ -10325,6 +10358,15 @@ impl DeskApp {
                 .collect();
             active_projects.sort_by_key(|p| (!p.pinned, p.sort_order, p.name.clone()));
 
+            let desk_projects: Vec<(String, String)> = active_projects
+                .iter()
+                .map(|p| (p.id.clone(), p.path.trim().to_string()))
+                .collect();
+            self.af_attach_blocked_by_task = snap
+                .af
+                .as_ref()
+                .map(|af| build_af_attach_blocked_by_task(af, &desk_projects))
+                .unwrap_or_default();
             for p in active_projects {
                 if !p.path.trim().is_empty() {
                     project_paths.insert(p.id.clone(), std::path::PathBuf::from(p.path.trim()));
@@ -10538,8 +10580,44 @@ impl DeskApp {
             })
             .collect();
 
+        let attach_state_for_inbox = state
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.af.as_ref())
+            .filter(|af| af.state_root_mismatch != Some(true))
+            .and_then(|af| af.attach.as_ref());
+        let attach_retry_targets: HashMap<String, desk_protocol::AfAttachRetryRequest> = state
+            .inbox
+            .iter()
+            .filter_map(|item| {
+                let target = item.attach_retry_target().or_else(|| {
+                    if !item.is_af_managed()
+                        || !matches!(
+                            item.kind,
+                            desk_protocol::InboxItemKind::AttachStalled
+                                | desk_protocol::InboxItemKind::AttachFailed
+                        )
+                    {
+                        return None;
+                    }
+                    let blocked = attach_state_for_inbox?
+                        .blocked
+                        .iter()
+                        .find(|entry| entry.inbox_id.as_deref() == Some(item.id.as_str()))?;
+                    if blocked.project.trim().is_empty() || blocked.card.trim().is_empty() {
+                        return None;
+                    }
+                    Some(desk_protocol::AfAttachRetryRequest {
+                        project: blocked.project.clone(),
+                        card: blocked.card.clone(),
+                    })
+                })?;
+                Some((item.id.clone(), target))
+            })
+            .collect();
         let actionable_confirm_count = self.inbox_pane.update(cx, |pane, cx| {
             pane.set_items(inbox_views);
+            pane.set_attach_retry_targets(attach_retry_targets);
             cx.notify();
             pane.actionable_count()
         });
@@ -12874,6 +12952,13 @@ impl DeskApp {
                             .active_session_id
                             .as_deref()
                             .is_some_and(|active| sid.as_deref() == Some(active));
+                        let attach_blocked = if task.is_card_state {
+                            self.af_attach_blocked_by_task
+                                .get(&(task.project_id.clone(), task.id.clone()))
+                                .cloned()
+                        } else {
+                            None
+                        };
                         let has_bottom_divider = ix + 1 < task_len;
 
                         let mut trailing = div()
@@ -13006,7 +13091,31 @@ impl DeskApp {
                                                             .child(br),
                                                     )
                                                 }),
-                                        ),
+                                        )
+                                        .when_some(attach_blocked, |d, blocked| {
+                                            let tone = attach_blocked_tone(&blocked.code);
+                                            let (fg, bg, border) = palette.badge_colors(tone);
+                                            let reason =
+                                                desk_protocol::format_attach_blocked_reason(
+                                                    &blocked,
+                                                );
+                                            d.child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .mt(px(space::S0_5U))
+                                                    .px(px(space::S2U))
+                                                    .py(px(space::S1U))
+                                                    .rounded(px(radius::SM))
+                                                    .bg(bg)
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .text_size(px(type_scale::XS2))
+                                                    .line_height(px(type_scale::LH_XS2))
+                                                    .text_color(fg)
+                                                    .child(reason),
+                                            )
+                                        }),
                                 )
                                 .child(trailing),
                         );
@@ -14935,6 +15044,60 @@ fn resolve_new_task_target_project(
                 .map(str::to_string)
         })
         .or_else(|| projects.first().map(|p| p.id.clone()))
+}
+
+fn build_af_attach_blocked_by_task(
+    af: &desk_protocol::AfState,
+    desk_projects: &[(String, String)],
+) -> HashMap<(String, String), desk_protocol::AfAttachBlocked> {
+    let mut out = HashMap::new();
+    if af.state_root_mismatch == Some(true) {
+        return out;
+    }
+    let Some(attach) = af.attach.as_ref() else {
+        return out;
+    };
+    for (desk_id, desk_path) in desk_projects {
+        let Some(ap) = af
+            .projects
+            .iter()
+            .find(|ap| ap.id == *desk_id || (!desk_path.is_empty() && ap.path == *desk_path))
+        else {
+            continue;
+        };
+        if ap.state_root_mismatch == Some(true) {
+            continue;
+        }
+        for card in &ap.cards {
+            if let Some(blocked) = desk_protocol::find_card_attach_blocked(
+                Some(attach),
+                desk_id,
+                &card.key,
+                card.origin.as_deref(),
+            )
+            .or_else(|| {
+                desk_protocol::find_card_attach_blocked(
+                    Some(attach),
+                    &ap.id,
+                    &card.key,
+                    card.origin.as_deref(),
+                )
+            }) {
+                out.insert((desk_id.clone(), card.key.clone()), blocked.clone());
+            }
+        }
+        for run in &ap.runs {
+            if let Some(blocked) =
+                desk_protocol::find_run_attach_blocked(Some(attach), desk_id, &run.run).or_else(
+                    || desk_protocol::find_run_attach_blocked(Some(attach), &ap.id, &run.run),
+                )
+            {
+                out.entry((desk_id.clone(), run.run.clone()))
+                    .or_insert_with(|| blocked.clone());
+            }
+        }
+    }
+    out
 }
 
 fn resolve_delegated_af_run_project(
@@ -19107,5 +19270,73 @@ mod tests {
             resolve_delegated_af_run_project(None, None, &projects),
             None
         );
+    }
+
+    #[test]
+    fn attach_blocked_map_uses_desk_project_id_and_respects_state_root_mismatch() {
+        let af: desk_protocol::AfState = serde_json::from_value(serde_json::json!({
+            "projects": [{
+                "id": "af-proj-hash",
+                "path": "/repo/alpha",
+                "cards": [{
+                    "key": "card:42",
+                    "origin": "card:42",
+                    "run": "run-42",
+                    "card_state": "IDLE"
+                }],
+                "runs": [
+                    { "run": "run-42", "card_state": "IDLE" },
+                    { "run": "run-orphan", "card_state": "IDLE" }
+                ]
+            }],
+            "attach": {
+                "running": true,
+                "host_id": "h1",
+                "reason": null,
+                "active_runs": [],
+                "blocked": [
+                    {
+                        "project": "af-proj-hash",
+                        "card": "card:42",
+                        "run": "run-42",
+                        "code": "stalled",
+                        "until": null,
+                        "count": 5,
+                        "inbox_id": "af:af-proj-hash:card:42:attach_stalled"
+                    },
+                    {
+                        "project": "af-proj-hash",
+                        "card": "card:99",
+                        "run": "run-orphan",
+                        "code": "no_scope",
+                        "until": null,
+                        "count": null,
+                        "inbox_id": null
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let desk_projects = vec![("desk-proj-1".to_string(), "/repo/alpha".to_string())];
+        let map = build_af_attach_blocked_by_task(&af, &desk_projects);
+        assert_eq!(
+            map.get(&("desk-proj-1".to_string(), "card:42".to_string()))
+                .map(|b| b.code.as_str()),
+            Some("stalled")
+        );
+        assert_eq!(
+            map.get(&("desk-proj-1".to_string(), "run-orphan".to_string()))
+                .map(|b| b.code.as_str()),
+            Some("no_scope")
+        );
+        assert!(
+            !map.contains_key(&("af-proj-hash".to_string(), "card:42".to_string())),
+            "map must key by desk project id, not af project hash"
+        );
+
+        let mut mismatched = af;
+        mismatched.state_root_mismatch = Some(true);
+        assert!(build_af_attach_blocked_by_task(&mismatched, &desk_projects).is_empty());
     }
 }

@@ -1124,6 +1124,16 @@ pub fn badge_for_inbox_kind(kind: &str, managed_readonly: bool) -> StatusBadgeSp
             label: "질문",
             tone: StatusTone::Needs,
         },
+        "attach_stalled" => StatusBadgeSpec {
+            glyph: "◉",
+            label: "워커 연결 멈춤",
+            tone: StatusTone::Needs,
+        },
+        "attach_failed" => StatusBadgeSpec {
+            glyph: "⊘",
+            label: "세션 연결 실패",
+            tone: StatusTone::Failed,
+        },
         "error" | "incident" => StatusBadgeSpec {
             glyph: "⊘",
             label: "장애",
@@ -1134,6 +1144,14 @@ pub fn badge_for_inbox_kind(kind: &str, managed_readonly: bool) -> StatusBadgeSp
             label: "알림",
             tone: StatusTone::Human,
         },
+    }
+}
+
+pub fn attach_blocked_tone(code: &str) -> StatusTone {
+    match code {
+        "stalled" => StatusTone::Needs,
+        "backed_off" => StatusTone::Failed,
+        _ => StatusTone::Refusal,
     }
 }
 

@@ -3,13 +3,13 @@ use std::path::PathBuf;
 use desk_protocol::{
     AppliedEvent, ApprovalDecider, ApprovalDecision, ArchiveSessionRequest, ArchiveSessionResponse,
     DeskConfig, DiffChange, DiffFile, DiffLineKind, DiffResult, DiffScope, InboxItem,
-    InboxItemKind, InboxItemStatus, Item, ItemStatus, Project, PtyBinding,
-    PtyBindingStore, PtyControlFrame, ParsedPtyFrame, RawEventEnvelope, RunnerConnectionStatus,
-    RunnerState, RuntimeResponse, ScrollbackTracker, Session, SessionSnapshot, SessionStatus,
-    Snapshot, StartSessionOutcome, StartSessionRequest, ToolKind, TranscriptSearchQuery,
+    InboxItemKind, InboxItemStatus, Item, ItemStatus, ParsedPtyFrame, Project, PtyBinding,
+    PtyBindingStore, PtyControlFrame, RawEventEnvelope, RunnerConnectionStatus, RunnerState,
+    RuntimeResponse, ScrollbackTracker, Session, SessionSnapshot, SessionStatus, Snapshot,
+    StartSessionOutcome, StartSessionRequest, ToolKind, TranscriptSearchQuery,
     TranscriptSearchResponse, TranscriptSearchRole, TurnStatus, VirtualDiffRow,
-    WorktreeCleanupStatus, WsServerMessage, apply_domain_event, flatten_diff,
-    parse_pty_text_frame, parse_unified_patch, resolve_desk_home_with,
+    WorktreeCleanupStatus, WsServerMessage, apply_domain_event, flatten_diff, parse_pty_text_frame,
+    parse_unified_patch, resolve_desk_home_with,
 };
 use serde_json::json;
 
@@ -86,9 +86,20 @@ fn config_enforces_loopback_and_bearer_redaction() {
         "ws://127.0.0.1:4317/ws/pty?ptyId=pty-1"
     );
 
-    assert!(cfg.clone().with_pty_bindings_path("/tmp/desk/bindings.json").is_ok());
-    assert!(cfg.clone().with_pty_bindings_path("/tmp/.git/agent-flow/runs/r1/ledger.jsonl").is_err());
-    assert!(cfg.with_pty_bindings_path("/tmp/state/control.jsonl").is_err());
+    assert!(
+        cfg.clone()
+            .with_pty_bindings_path("/tmp/desk/bindings.json")
+            .is_ok()
+    );
+    assert!(
+        cfg.clone()
+            .with_pty_bindings_path("/tmp/.git/agent-flow/runs/r1/ledger.jsonl")
+            .is_err()
+    );
+    assert!(
+        cfg.with_pty_bindings_path("/tmp/state/control.jsonl")
+            .is_err()
+    );
 }
 
 #[test]
@@ -150,7 +161,10 @@ fn snapshot_parses_real_contract_shape_and_skips_unknown_events() {
         payload: json!({}),
         ts: "2026-11-26T09:10:01.000Z".to_string(),
     };
-    assert_eq!(apply_domain_event(&mut snap, &stale), AppliedEvent::StaleSkipped);
+    assert_eq!(
+        apply_domain_event(&mut snap, &stale),
+        AppliedEvent::StaleSkipped
+    );
 
     let unknown = RawEventEnvelope {
         seq: 43,
@@ -159,7 +173,10 @@ fn snapshot_parses_real_contract_shape_and_skips_unknown_events() {
         payload: json!({ "newField": [1, 2, 3] }),
         ts: "2026-11-26T09:10:02.000Z".to_string(),
     };
-    assert_eq!(apply_domain_event(&mut snap, &unknown), AppliedEvent::UnknownSkipped);
+    assert_eq!(
+        apply_domain_event(&mut snap, &unknown),
+        AppliedEvent::UnknownSkipped
+    );
     assert_eq!(snap.seq, 43);
 
     let unknown_ws: WsServerMessage =
@@ -207,7 +224,10 @@ fn domain_reducer_applies_session_and_project_mutations() {
         payload: json!({ "session": session }),
         ts: "2026-11-26T09:01:00.000Z".to_string(),
     };
-    assert_eq!(apply_domain_event(&mut snap, &created), AppliedEvent::Applied);
+    assert_eq!(
+        apply_domain_event(&mut snap, &created),
+        AppliedEvent::Applied
+    );
     assert_eq!(snap.sessions.len(), 1);
     assert_eq!(snap.sessions[0].status, SessionStatus::Running);
 
@@ -221,13 +241,19 @@ fn domain_reducer_applies_session_and_project_mutations() {
         payload: json!({ "session": archived_session }),
         ts: "2026-11-26T09:05:00.000Z".to_string(),
     };
-    assert_eq!(apply_domain_event(&mut snap, &updated), AppliedEvent::Applied);
+    assert_eq!(
+        apply_domain_event(&mut snap, &updated),
+        AppliedEvent::Applied
+    );
     assert_eq!(snap.archived_session_counts.get("proj-1"), Some(&1));
 }
 
 #[test]
 fn pty_framing_and_scrollback_boundary_tracking() {
-    let opened = parse_pty_text_frame("\u{0000}{\"type\":\"opened\",\"ptyId\":\"pty-1\",\"pid\":777,\"attached\":true}").unwrap();
+    let opened = parse_pty_text_frame(
+        "\u{0000}{\"type\":\"opened\",\"ptyId\":\"pty-1\",\"pid\":777,\"attached\":true}",
+    )
+    .unwrap();
     assert_eq!(
         opened,
         ParsedPtyFrame::Control(PtyControlFrame::Opened {
@@ -237,7 +263,9 @@ fn pty_framing_and_scrollback_boundary_tracking() {
         })
     );
 
-    let exited = parse_pty_text_frame("\u{0000}{\"type\":\"exited\",\"ptyId\":\"pty-1\",\"exitCode\":0}").unwrap();
+    let exited =
+        parse_pty_text_frame("\u{0000}{\"type\":\"exited\",\"ptyId\":\"pty-1\",\"exitCode\":0}")
+            .unwrap();
     assert_eq!(
         exited,
         ParsedPtyFrame::Control(PtyControlFrame::Exited {
@@ -246,7 +274,8 @@ fn pty_framing_and_scrollback_boundary_tracking() {
         })
     );
 
-    let err = parse_pty_text_frame("\u{0000}{\"type\":\"error\",\"message\":\"unknown_pty\"}").unwrap();
+    let err =
+        parse_pty_text_frame("\u{0000}{\"type\":\"error\",\"message\":\"unknown_pty\"}").unwrap();
     assert_eq!(
         err,
         ParsedPtyFrame::Control(PtyControlFrame::Error {
@@ -264,9 +293,15 @@ fn pty_framing_and_scrollback_boundary_tracking() {
 
     let mut tracker = ScrollbackTracker::new(true);
     assert!(!tracker.is_live());
-    assert_eq!(tracker.record_output("scrollback\n"), (desk_protocol::OutputOrigin::Scrollback, Some(11)));
+    assert_eq!(
+        tracker.record_output("scrollback\n"),
+        (desk_protocol::OutputOrigin::Scrollback, Some(11))
+    );
     assert!(tracker.is_live());
-    assert_eq!(tracker.record_output("live\n"), (desk_protocol::OutputOrigin::Live, None));
+    assert_eq!(
+        tracker.record_output("live\n"),
+        (desk_protocol::OutputOrigin::Live, None)
+    );
     assert_eq!(tracker.scrollback_bytes(), 11);
     assert_eq!(tracker.live_bytes(), 5);
 }
@@ -331,7 +366,9 @@ index 1111111..2222222 100644
 
     let mut files = Vec::new();
     for f in 0..20 {
-        let mut patch = format!("diff --git a/file_{f}.rs b/file_{f}.rs\n--- a/file_{f}.rs\n+++ b/file_{f}.rs\n@@ -1,250 +1,250 @@\n");
+        let mut patch = format!(
+            "diff --git a/file_{f}.rs b/file_{f}.rs\n--- a/file_{f}.rs\n+++ b/file_{f}.rs\n@@ -1,250 +1,250 @@\n"
+        );
         for l in 0..250 {
             patch.push_str(&format!("-let old_{l} = {l};\n+let new_{l} = {};\n", l + 1));
         }
@@ -368,7 +405,11 @@ index 1111111..2222222 100644
         .filter(|row| matches!(row, VirtualDiffRow::Line { .. }))
         .count();
     assert_eq!(line_rows, 20 * 500);
-    assert!(rows.iter().any(|row| matches!(row, VirtualDiffRow::BinaryNotice { path, .. } if path == "logo.png")));
+    assert!(
+        rows.iter().any(
+            |row| matches!(row, VirtualDiffRow::BinaryNotice { path, .. } if path == "logo.png")
+        )
+    );
 }
 
 #[test]
@@ -580,7 +621,10 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
         }),
         ts: "2026-11-26T09:00:00.000Z".to_string(),
     };
-    assert_eq!(apply_domain_event(&mut snap, &created), AppliedEvent::Applied);
+    assert_eq!(
+        apply_domain_event(&mut snap, &created),
+        AppliedEvent::Applied
+    );
     assert_eq!(snap.inbox.len(), 1);
     assert_eq!(snap.inbox[0].kind, InboxItemKind::Approval);
     assert_eq!(snap.inbox[0].status, InboxItemStatus::Open);
@@ -674,7 +718,11 @@ fn inbox_item_and_start_session_contracts_serialize_and_parse_resiliently() {
 #[test]
 fn search_query_validation_and_archive_serde() {
     assert!(TranscriptSearchQuery::new("   ").validate().is_err());
-    assert!(TranscriptSearchQuery::new("x".repeat(201)).validate().is_err());
+    assert!(
+        TranscriptSearchQuery::new("x".repeat(201))
+            .validate()
+            .is_err()
+    );
 
     let mut bad_limit = TranscriptSearchQuery::new("panic");
     bad_limit.limit = Some(0);
@@ -780,4 +828,279 @@ fn golden_server_snapshot_providers_deserializes_into_registry() {
     assert!(agy.capabilities.routing_tools);
     assert_eq!(agy.cli_sync_path.as_deref(), Some(".gemini/GEMINI.md"));
     assert_eq!(agy.config_root, None);
+}
+
+#[test]
+fn attach_af_state_handles_omitted_null_and_object() {
+    let omitted: desk_protocol::AfState = serde_json::from_value(json!({
+        "projects": [],
+        "cards": [],
+        "runs": []
+    }))
+    .unwrap();
+    assert_eq!(omitted.attach, None);
+
+    let explicit_null: desk_protocol::AfState = serde_json::from_value(json!({
+        "projects": [],
+        "cards": [],
+        "runs": [],
+        "attach": null
+    }))
+    .unwrap();
+    assert_eq!(explicit_null.attach, None);
+
+    let with_blocked: desk_protocol::AfState = serde_json::from_value(json!({
+        "projects": [],
+        "cards": [],
+        "runs": [],
+        "attach": {
+            "running": true,
+            "host_id": "host-1",
+            "reason": null,
+            "active_runs": ["run-active"],
+            "blocked": [
+                {
+                    "project": "proj-1",
+                    "card": "card:42",
+                    "run": "run-42",
+                    "code": "stalled",
+                    "until": null,
+                    "count": 5,
+                    "inbox_id": "af:proj-1:card:42:attach_stalled"
+                },
+                {
+                    "project": "proj-1",
+                    "card": "card:43",
+                    "run": null,
+                    "code": "no_scope",
+                    "until": null,
+                    "count": null,
+                    "inbox_id": null
+                }
+            ]
+        }
+    }))
+    .unwrap();
+    let attach = with_blocked.attach.expect("attach present");
+    assert!(attach.running);
+    assert_eq!(attach.host_id.as_deref(), Some("host-1"));
+    assert_eq!(attach.reason, None);
+    assert_eq!(attach.active_runs, vec!["run-active".to_string()]);
+    assert_eq!(attach.blocked.len(), 2);
+    assert_eq!(attach.blocked[0].code, "stalled");
+    assert_eq!(attach.blocked[0].count, Some(5));
+    assert_eq!(
+        attach.blocked[0].inbox_id.as_deref(),
+        Some("af:proj-1:card:42:attach_stalled")
+    );
+    assert_eq!(attach.blocked[1].code, "no_scope");
+    assert_eq!(attach.blocked[1].run, None);
+
+    let null_arrays: desk_protocol::AfState = serde_json::from_value(json!({
+        "attach": {
+            "running": false,
+            "host_id": null,
+            "reason": "not_started",
+            "active_runs": null,
+            "blocked": null
+        }
+    }))
+    .unwrap();
+    let attach_null_arrays = null_arrays.attach.expect("attach with null arrays");
+    assert!(!attach_null_arrays.running);
+    assert_eq!(attach_null_arrays.reason.as_deref(), Some("not_started"));
+    assert!(attach_null_arrays.active_runs.is_empty());
+    assert!(attach_null_arrays.blocked.is_empty());
+}
+
+#[test]
+fn attach_stalled_inbox_kind_and_retry_target_extraction() {
+    let stalled: InboxItem = serde_json::from_value(json!({
+        "id": "af:proj-1:card:42:attach_stalled",
+        "kind": "attach_stalled",
+        "status": "open",
+        "priority": "high",
+        "notify": "needs_you",
+        "title": "워커 붙이기 멈춤: card:42",
+        "resolution": {
+            "af": {
+                "project": "proj-1",
+                "cardKey": "card:42",
+                "run": "run-42",
+                "turns": 5
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(stalled.kind, InboxItemKind::AttachStalled);
+    assert_eq!(stalled.kind.as_str(), "attach_stalled");
+    assert_eq!(
+        serde_json::to_value(&stalled.kind).unwrap(),
+        json!("attach_stalled")
+    );
+    assert_eq!(
+        stalled.attach_retry_target(),
+        Some(desk_protocol::AfAttachRetryRequest {
+            project: "proj-1".to_string(),
+            card: "card:42".to_string(),
+        })
+    );
+
+    let failed: InboxItem = serde_json::from_value(json!({
+        "id": "af:proj-1:card:43:attach_failed",
+        "kind": "attach_failed",
+        "status": "open",
+        "title": "워커 붙이기 실패: card:43",
+        "resolution": {
+            "af": {
+                "project": "proj-1",
+                "cardKey": "card:43"
+            }
+        }
+    }))
+    .unwrap();
+    assert_eq!(failed.kind, InboxItemKind::AttachFailed);
+    assert_eq!(
+        failed.attach_retry_target(),
+        Some(desk_protocol::AfAttachRetryRequest {
+            project: "proj-1".to_string(),
+            card: "card:43".to_string(),
+        })
+    );
+
+    let other_af: InboxItem = serde_json::from_value(json!({
+        "id": "af:proj-1:card:44:approval",
+        "kind": "approval",
+        "status": "open",
+        "title": "승인",
+        "resolution": { "af": { "project": "proj-1", "cardKey": "card:44" } }
+    }))
+    .unwrap();
+    assert_eq!(other_af.attach_retry_target(), None);
+
+    let non_af: InboxItem = serde_json::from_value(json!({
+        "id": "inb-1",
+        "kind": "attach_stalled",
+        "status": "open",
+        "title": "non-af",
+        "resolution": { "af": { "project": "proj-1", "cardKey": "card:44" } }
+    }))
+    .unwrap();
+    assert_eq!(non_af.attach_retry_target(), None);
+
+    let missing_payload: InboxItem = serde_json::from_value(json!({
+        "id": "af:proj-1:card:45:attach_stalled",
+        "kind": "attach_stalled",
+        "status": "open",
+        "title": "missing payload"
+    }))
+    .unwrap();
+    assert_eq!(missing_payload.attach_retry_target(), None);
+}
+
+#[test]
+fn attach_retry_response_and_read_only_error_helpers() {
+    let resp: desk_protocol::AfAttachRetryResponse = serde_json::from_value(json!({
+        "ok": true,
+        "cleared": ["stalled", "backoff", "future_kind"]
+    }))
+    .unwrap();
+    assert!(resp.ok);
+    assert_eq!(
+        resp.cleared,
+        vec![
+            desk_protocol::AfAttachRetryCleared::Stalled,
+            desk_protocol::AfAttachRetryCleared::Backoff,
+            desk_protocol::AfAttachRetryCleared::Unknown,
+        ]
+    );
+
+    let null_cleared: desk_protocol::AfAttachRetryResponse = serde_json::from_value(json!({
+        "ok": true,
+        "cleared": null
+    }))
+    .unwrap();
+    assert!(null_cleared.ok);
+    assert!(null_cleared.cleared.is_empty());
+
+    assert_eq!(desk_protocol::AF_INBOX_READ_ONLY_CODE, "af_inbox_read_only");
+    let ro_err = desk_protocol::DeskError::HttpStatus {
+        status: 409,
+        message: r#"{"error":{"code":"af_inbox_read_only"}}"#.to_string(),
+    };
+    assert!(ro_err.is_af_inbox_read_only());
+    assert!(!ro_err.is_host_boot_hold());
+    assert!(!ro_err.is_attach_loop_not_running());
+
+    let not_running = desk_protocol::DeskError::HttpStatus {
+        status: 409,
+        message: r#"{"error":{"code":"attach_loop_not_running"}}"#.to_string(),
+    };
+    assert!(not_running.is_attach_loop_not_running());
+    assert!(!not_running.is_af_inbox_read_only());
+
+    assert!(desk_protocol::format_attach_retry_error(&ro_err).contains("읽기 전용"));
+    assert!(desk_protocol::format_attach_retry_error(&not_running).contains("실행 중이 아닙니다"));
+    assert_eq!(
+        desk_protocol::format_attach_retry_cleared(&[]),
+        "다시 붙이기를 요청했습니다. 해제할 제한이 없었습니다."
+    );
+    assert_eq!(
+        desk_protocol::format_attach_retry_cleared(&[
+            desk_protocol::AfAttachRetryCleared::Stalled,
+            desk_protocol::AfAttachRetryCleared::Backoff,
+        ]),
+        "다시 붙이기를 요청했습니다. 해제됨: 정체 멈춤, 재시도 대기"
+    );
+
+    let state = desk_protocol::AfAttachState {
+        running: true,
+        host_id: Some("h1".to_string()),
+        reason: None,
+        active_runs: Vec::new(),
+        blocked: vec![
+            desk_protocol::AfAttachBlocked {
+                project: "proj-1".to_string(),
+                card: "card:42".to_string(),
+                run: Some("run-42".to_string()),
+                code: "stalled".to_string(),
+                until: None,
+                count: Some(5),
+                inbox_id: Some("af:proj-1:card:42:attach_stalled".to_string()),
+            },
+            desk_protocol::AfAttachBlocked {
+                project: "proj-1".to_string(),
+                card: "77".to_string(),
+                run: Some("run-77".to_string()),
+                code: "no_scope".to_string(),
+                until: None,
+                count: None,
+                inbox_id: None,
+            },
+        ],
+    };
+    let found =
+        desk_protocol::find_card_attach_blocked(Some(&state), "proj-1", "card:42", Some("card:42"))
+            .expect("matched exact card key");
+    assert_eq!(
+        desk_protocol::format_attach_blocked_reason(found),
+        "진전 없는 턴이 이어져 연결이 멈췄습니다 · 5턴"
+    );
+    let found_stripped =
+        desk_protocol::find_card_attach_blocked(Some(&state), "proj-1", "card:77", None)
+            .expect("matched via card: prefix strip on card_key without origin");
+    assert_eq!(found_stripped.code, "no_scope");
+    let unknown_blocked = desk_protocol::AfAttachBlocked {
+        project: "proj-1".to_string(),
+        card: "99".to_string(),
+        run: None,
+        code: "future_code".to_string(),
+        until: None,
+        count: None,
+        inbox_id: None,
+    };
+    assert_eq!(
+        desk_protocol::format_attach_blocked_reason(&unknown_blocked),
+        "붙이지 못함"
+    );
 }

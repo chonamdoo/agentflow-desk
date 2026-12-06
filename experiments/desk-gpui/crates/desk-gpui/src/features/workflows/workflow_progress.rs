@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use desk_protocol::{
-    AfCard, AfProjectState, AfRun, FactoryAutonomyMode, FactoryProjectState, FactorySettings,
-    Project, SelfImprovementSettings, Session, Snapshot,
+    AfAttachBlocked, AfAttachState, AfCard, AfProjectState, AfRun, FactoryAutonomyMode,
+    FactoryProjectState, FactorySettings, Project, SelfImprovementSettings, Session, Snapshot,
+    find_card_attach_blocked, find_run_attach_blocked, format_attach_blocked_reason,
 };
 use gpui::{App, ClickEvent, Div, FontWeight, Window, div, prelude::*, px, relative, rgb, rgba};
 
@@ -16,6 +17,7 @@ pub(crate) struct WorkflowRecords {
     sessions: Vec<Session>,
     projects: Vec<Project>,
     boards: Vec<AfProjectState>,
+    attach: Option<AfAttachState>,
 }
 
 impl From<Snapshot> for WorkflowRecords {
@@ -23,14 +25,16 @@ impl From<Snapshot> for WorkflowRecords {
         snap.sessions.retain(|s| {
             s.archived_at.is_none() && s.af_run.as_deref().is_some_and(|r| !r.trim().is_empty())
         });
+        let valid_af = snap.af.filter(|af| af.state_root_mismatch != Some(true));
+        let (boards, attach) = match valid_af {
+            Some(af) => (af.projects, af.attach),
+            None => (Vec::new(), None),
+        };
         Self {
             sessions: snap.sessions,
             projects: snap.projects,
-            boards: snap
-                .af
-                .filter(|af| af.state_root_mismatch != Some(true))
-                .map(|af| af.projects)
-                .unwrap_or_default(),
+            boards,
+            attach,
         }
     }
 }
@@ -135,6 +139,7 @@ pub(crate) struct WorkflowProgress<'a> {
     run_id: &'a str,
     run: Option<&'a AfRun>,
     card: Option<&'a AfCard>,
+    attach_blocked: Option<&'a AfAttachBlocked>,
 }
 
 impl WorkflowRecords {
@@ -185,12 +190,23 @@ impl WorkflowRecords {
             .cards
             .iter()
             .find(|c| c.run.as_deref() == Some(run_id) && in_board(c.project.as_deref()));
+        let attach_blocked = card
+            .and_then(|c| {
+                find_card_attach_blocked(
+                    self.attach.as_ref(),
+                    &board.id,
+                    &c.key,
+                    c.origin.as_deref(),
+                )
+            })
+            .or_else(|| find_run_attach_blocked(self.attach.as_ref(), &board.id, run_id));
         (run.is_some() || card.is_some()).then_some(WorkflowProgress {
             session,
             project,
             run_id,
             run,
             card,
+            attach_blocked,
         })
     }
 }
@@ -370,6 +386,12 @@ pub(crate) fn detail(
         .filter(|r| !r.is_empty())
     {
         facts = facts.child(row("거절 사유", refused.to_owned()));
+    }
+    if let Some(blocked) = progress.attach_blocked {
+        facts = facts.child(row(
+            "붙이기 차단 사유",
+            format_attach_blocked_reason(blocked),
+        ));
     }
     if let Some(verb) = progress
         .run
@@ -612,5 +634,47 @@ mod tests {
         assert_eq!(factory_mode_label("software_factory"), "소프트웨어 팩토리");
         assert_eq!(factory_mode_label("dark_factory"), "다크 팩토리");
         assert_eq!(factory_mode_label("supervised"), "설정 미확인");
+    }
+
+    #[test]
+    fn attach_workflow_records_surfaces_card_blocked_reason() {
+        let snap: Snapshot = serde_json::from_value(json!({
+            "seq": 4,
+            "runner": { "state": "connected" },
+            "projects": [{ "id": "p", "path": "/p", "name": "프로젝트" }],
+            "sessions": [{ "id": "s", "projectId": "p", "af_run": "r", "status": "running" }],
+            "af": {
+                "projects": [{
+                    "id": "p",
+                    "path": "/p",
+                    "cards": [{ "key": "card:42", "origin": "card:42", "run": "r", "card_state": "IDLE" }],
+                    "runs": [{ "run": "r", "card_state": "IDLE" }]
+                }],
+                "attach": {
+                    "running": true,
+                    "host_id": "h1",
+                    "reason": null,
+                    "active_runs": [],
+                    "blocked": [{
+                        "project": "p",
+                        "card": "card:42",
+                        "run": "r",
+                        "code": "stalled",
+                        "until": null,
+                        "count": 5,
+                        "inbox_id": "af:p:card:42:attach_stalled"
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+        let records: WorkflowRecords = snap.into();
+        let progress = records.for_conversation("s", Some("p")).unwrap();
+        let blocked = progress.attach_blocked.expect("attach blocked present");
+        assert_eq!(blocked.code, "stalled");
+        assert_eq!(
+            format_attach_blocked_reason(blocked),
+            "진전 없는 턴이 이어져 연결이 멈췄습니다 · 5턴"
+        );
     }
 }

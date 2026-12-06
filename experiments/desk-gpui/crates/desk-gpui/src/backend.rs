@@ -11,16 +11,16 @@ use desk_protocol::bots::BotSubagentConfig;
 use desk_protocol::realtime::{BotChatProgress, ProviderLimitReachedNotice};
 use desk_protocol::{
     AbortTarget, AccountLoginCommandResponse, ActiveComputerSessionDto, AdvanceRoomRequest,
-    AfAbortOutcome, AfCheckCompositionResponse, AfCompositionListResponse, AfProjectRemoveOutcome,
-    AfSaveCompositionOutcome, AfSaveCompositionRequest, AfStartRunOutcome, AfStartRunRequest,
-    AfState, AgentConfigSyncCliResponse, ApprovalDecider, ApprovalDecision, AutomationItemRecord,
-    BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent, BotBrowserWallEvent,
-    BotBundlePreviewRequest, BotCapability, BotCapabilityInput, BotChannelBinding,
-    BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse, BotIntegrationRecord,
-    BotLinkPreviewRequest, BotMessagesPage, BotPatchRequest, BotProviderBinding,
-    BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSummary, BotTemplatePreviewRequest,
-    BotTemplatesResponse, CommitRoomCardRequest, ComputerStatusDto, ConnectionState,
-    CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
+    AfAbortOutcome, AfAttachRetryRequest, AfCheckCompositionResponse, AfCompositionListResponse,
+    AfProjectRemoveOutcome, AfSaveCompositionOutcome, AfSaveCompositionRequest, AfStartRunOutcome,
+    AfStartRunRequest, AfState, AgentConfigSyncCliResponse, ApprovalDecider, ApprovalDecision,
+    AutomationItemRecord, BotApprovalCard, BotBrowserScreenshotEvent, BotBrowserStepEvent,
+    BotBrowserWallEvent, BotBundlePreviewRequest, BotCapability, BotCapabilityInput,
+    BotChannelBinding, BotChannelBindingMode, BotChatMessage, BotImportPreviewResponse,
+    BotIntegrationRecord, BotLinkPreviewRequest, BotMessagesPage, BotPatchRequest,
+    BotProviderBinding, BotProviderPreference, BotRoutineSummary, BotRunSummary, BotSummary,
+    BotTemplatePreviewRequest, BotTemplatesResponse, CommitRoomCardRequest, ComputerStatusDto,
+    ConnectionState, CreateBotRequest, CreateBotRoutineRequest, CreateBotWorkflowRequest,
     CreateProviderAccountRequest, CreateQaRequestBody, CreateRoomRequest, DeskClient, DeskConfig,
     DeskError, DeskState, DiffResult, DiffScope, DiscoveredDesk, ExternalConnectorKind,
     ExternalConnectorStatus, FactorySettings, GenUiBlock, GitHubConnectionResponse, HostMode,
@@ -50,8 +50,8 @@ use desk_protocol::{
     UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
     UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
     WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
-    classify_project_remove_blocker, classify_project_remove_op, parse_af_abort_outcome,
-    parse_project_remove_http_blocker,
+    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
+    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -262,6 +262,10 @@ pub enum BackendMsg {
     InboxActionResult {
         item_id: String,
         result: Result<(), String>,
+    },
+    AttachRetryResult {
+        item_id: String,
+        result: Result<String, String>,
     },
     OptimisticRemoveInboxItem(String),
     OptimisticRemoveBotApproval(String),
@@ -1751,6 +1755,42 @@ impl BackendController {
             let _ = tx
                 .send(BackendMsg::InboxActionResult {
                     item_id: id,
+                    result: res,
+                })
+                .await;
+        });
+    }
+
+    pub fn retry_af_attach(&self, item_id: String, target: AfAttachRetryRequest) {
+        if !item_id.starts_with("af:")
+            || target.project.trim().is_empty()
+            || target.card.trim().is_empty()
+        {
+            let _ = self.ui_tx.try_send(BackendMsg::AttachRetryResult {
+                item_id,
+                result: Err("다시 붙이기 대상 정보가 올바르지 않습니다.".to_string()),
+            });
+            return;
+        }
+        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+            let _ = self.ui_tx.try_send(BackendMsg::AttachRetryResult {
+                item_id,
+                result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+            });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        self.runtime.spawn(async move {
+            let res = match client.retry_af_attach(&target).await {
+                Ok(resp) if resp.ok => Ok(format_attach_retry_cleared(&resp.cleared)),
+                Ok(_) => Err("다시 붙이기 요청이 완료되지 않았습니다.".to_string()),
+                Err(err) => Err(format_attach_retry_error(&err)),
+            };
+            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            let _ = tx
+                .send(BackendMsg::AttachRetryResult {
+                    item_id,
                     result: res,
                 })
                 .await;
@@ -11492,5 +11532,194 @@ Idle: 2
                 "raw english error leaked: {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn attach_retry_backend_calls_only_attach_retry_and_never_resolves_af_items() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let requests: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let req_log = Arc::clone(&requests);
+
+        let base_url = runtime.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let req_log = Arc::clone(&req_log);
+                    tokio::spawn(async move {
+                        let mut raw_bytes = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end: Option<usize> = None;
+                        let mut content_length: usize = 0;
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            raw_bytes.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) =
+                                    raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&raw_bytes[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((name, value)) = line.split_once(':')
+                                        && name.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_length = value.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && raw_bytes.len() >= end + content_length
+                            {
+                                break;
+                            }
+                        }
+                        let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
+                        let first_line = raw.lines().next().unwrap_or("").to_string();
+                        let body = header_end
+                            .map(|end| {
+                                let slice_end = (end + content_length).min(raw_bytes.len());
+                                String::from_utf8_lossy(&raw_bytes[end..slice_end]).into_owned()
+                            })
+                            .unwrap_or_default();
+                        req_log.lock().expect("log").push((first_line.clone(), body));
+                        let (status, payload) = if first_line.starts_with("POST /api/af/attach/retry ")
+                        {
+                            ("200 OK", r#"{"ok":true,"cleared":["stalled"]}"#)
+                        } else if first_line.starts_with("GET /api/snapshot ") {
+                            (
+                                "200 OK",
+                                r#"{"seq":1,"serverVersion":"1","generatedAt":"2026-12-06T00:00:00Z","settings":{},"projects":[],"sessions":[],"inbox":[],"runner":{"state":"connected"}}"#,
+                            )
+                        } else {
+                            (
+                                "500 Internal Server Error",
+                                r#"{"error":{"code":"unexpected_endpoint","message":"forbidden"}}"#,
+                            )
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+            format!("http://127.0.0.1:{}", addr.port())
+        });
+
+        let (tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), tx);
+        let client = DeskClient::new(DeskConfig::new(&base_url, "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+
+        let af_item = InboxItemView {
+            id: "af:proj-1:card:42:attach_stalled".to_string(),
+            kind: "attach_stalled".to_string(),
+            status: "open".to_string(),
+            priority: "high".to_string(),
+            title: "워커 연결 멈춤".to_string(),
+            body: String::new(),
+            project_id: Some("proj-1".to_string()),
+            session_id: None,
+            request_id: None,
+        };
+        backend.decide_inbox(af_item.clone(), true);
+        backend.dismiss_inbox(af_item.id.clone());
+        backend.retry_af_attach(
+            "non-af-1".to_string(),
+            AfAttachRetryRequest {
+                project: "proj-1".to_string(),
+                card: "card:42".to_string(),
+            },
+        );
+        backend.retry_af_attach(
+            af_item.id.clone(),
+            AfAttachRetryRequest {
+                project: "proj-1".to_string(),
+                card: "card:42".to_string(),
+            },
+        );
+
+        let mut saw_decide_err = false;
+        let mut saw_dismiss_err = false;
+        let mut saw_non_af_retry_err = false;
+        let mut saw_attach_ok = false;
+        runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while tokio::time::Instant::now() < deadline
+                && !(saw_decide_err && saw_dismiss_err && saw_non_af_retry_err && saw_attach_ok)
+            {
+                if let Ok(Ok(msg)) =
+                    tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+                {
+                    match msg {
+                        BackendMsg::InboxActionResult { item_id, result }
+                            if item_id == af_item.id =>
+                        {
+                            let err = result.expect_err("af item must be rejected");
+                            if err.contains("읽기 전용") {
+                                saw_decide_err = true;
+                            } else if err.contains("숨길 수 없습니다") {
+                                saw_dismiss_err = true;
+                            }
+                        }
+                        BackendMsg::AttachRetryResult { item_id, result }
+                            if item_id == "non-af-1" =>
+                        {
+                            assert!(result.is_err());
+                            saw_non_af_retry_err = true;
+                        }
+                        BackendMsg::AttachRetryResult { item_id, result }
+                            if item_id == af_item.id =>
+                        {
+                            let ok = result.expect("attach retry succeeds");
+                            assert!(ok.contains("정체 멈춤"), "unexpected summary: {ok}");
+                            saw_attach_ok = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        assert!(saw_decide_err, "decide_inbox must reject af: item locally");
+        assert!(
+            saw_dismiss_err,
+            "dismiss_inbox must reject af: item locally"
+        );
+        assert!(
+            saw_non_af_retry_err,
+            "retry_af_attach must reject non-af item locally"
+        );
+        assert!(
+            saw_attach_ok,
+            "retry_af_attach must succeed via /api/af/attach/retry"
+        );
+
+        let logged = requests.lock().expect("log");
+        assert!(
+            logged.iter().all(|(line, _)| !line.contains("/api/inbox/")),
+            "must never call /api/inbox/* for af: items: {logged:?}"
+        );
+        let retry_calls: Vec<&(String, String)> = logged
+            .iter()
+            .filter(|(line, _)| line.starts_with("POST /api/af/attach/retry "))
+            .collect();
+        assert_eq!(retry_calls.len(), 1);
+        let sent_json: serde_json::Value = serde_json::from_str(&retry_calls[0].1).unwrap();
+        assert_eq!(
+            sent_json,
+            serde_json::json!({ "project": "proj-1", "card": "card:42" })
+        );
     }
 }
