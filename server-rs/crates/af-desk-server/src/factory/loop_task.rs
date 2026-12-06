@@ -202,6 +202,13 @@ struct PassProgress {
     gh_calls_attempted: bool,
 }
 
+#[derive(Clone, Copy)]
+enum GhRepoState<'a> {
+    Unconfigured,
+    Unavailable,
+    Ready(&'a RepoRef),
+}
+
 struct PassWorkCtx<'a> {
     project_id: &'a str,
     project: &'a ProjectRecord,
@@ -211,7 +218,7 @@ struct PassWorkCtx<'a> {
     limits: &'a FactoryLimits,
     now: Timestamp,
     now_rfc3339: &'a str,
-    gh_repo: Option<&'a RepoRef>,
+    gh_repo: GhRepoState<'a>,
     observed_issues: &'a BTreeMap<u64, IssueSnapshot>,
     loop_state: &'a mut LoopState,
     progress: &'a mut PassProgress,
@@ -227,7 +234,7 @@ enum StartCallResult {
 
 enum IssueBodyResolution {
     Ready(Option<String>),
-    SkipItem,
+    Closed,
     StopStartingMore,
     Stopped(PassReport),
 }
@@ -983,7 +990,7 @@ impl FactorySupervisor {
                     limits: &limits,
                     now,
                     now_rfc3339: &now_rfc3339,
-                    gh_repo: None,
+                    gh_repo: GhRepoState::Unconfigured,
                     observed_issues: &empty_issues,
                     loop_state: &mut loop_state,
                     progress: &mut progress,
@@ -1428,7 +1435,11 @@ impl FactorySupervisor {
         let mut board_dirty = false;
         let mut start_throttled = false;
 
-        let gh_repo = repo.as_ref().filter(|_| viewer_login.is_some());
+        let gh_repo = match (repo.as_ref(), viewer_login.as_ref()) {
+            (None, _) => GhRepoState::Unconfigured,
+            (Some(_), None) => GhRepoState::Unavailable,
+            (Some(repo_ref), Some(_)) => GhRepoState::Ready(repo_ref),
+        };
 
         if let Some(board) = board_snapshot.as_ref() {
             let mut work_ctx = PassWorkCtx {
@@ -2119,7 +2130,19 @@ impl FactorySupervisor {
             .await?
         {
             IssueBodyResolution::Ready(body) => body,
-            IssueBodyResolution::SkipItem => return Ok(StartCallResult::Continued),
+            IssueBodyResolution::Closed => {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                if self
+                    .apply_row_event(ctx, row, ItemEvent::IssueClosedObserved)
+                    .await?
+                {
+                    ctx.entry.clear_publish_failures(&row.id);
+                    ctx.progress.cleanup_events = ctx.progress.cleanup_events.saturating_add(1);
+                }
+                return Ok(StartCallResult::Continued);
+            }
             IssueBodyResolution::StopStartingMore => return Ok(StartCallResult::StopStartingMore),
             IssueBodyResolution::Stopped(report) => return Ok(StartCallResult::Stopped(report)),
         };
@@ -2152,12 +2175,14 @@ impl FactorySupervisor {
     ) -> Result<IssueBodyResolution, String> {
         if let Some(snap) = ctx.observed_issues.get(&issue_number) {
             if snap.state == IssueState::Closed {
-                return Ok(IssueBodyResolution::SkipItem);
+                return Ok(IssueBodyResolution::Closed);
             }
             return Ok(IssueBodyResolution::Ready(Some(snap.body.clone())));
         }
-        let Some(repo_ref) = ctx.gh_repo else {
-            return Ok(IssueBodyResolution::Ready(None));
+        let repo_ref = match ctx.gh_repo {
+            GhRepoState::Unconfigured => return Ok(IssueBodyResolution::Ready(None)),
+            GhRepoState::Unavailable => return Ok(IssueBodyResolution::StopStartingMore),
+            GhRepoState::Ready(repo_ref) => repo_ref,
         };
         if let Some(report) = self.mid_pass_stop(ctx).await? {
             return Ok(IssueBodyResolution::Stopped(report));
@@ -2167,7 +2192,7 @@ impl FactorySupervisor {
             .await_cancellable(ctx.entry, self.ports.github.issue(repo_ref, issue_number))
             .await?
         {
-            Ok(snap) if snap.state == IssueState::Closed => Ok(IssueBodyResolution::SkipItem),
+            Ok(snap) if snap.state == IssueState::Closed => Ok(IssueBodyResolution::Closed),
             Ok(snap) => Ok(IssueBodyResolution::Ready(Some(snap.body))),
             Err(err @ (PortError::GhUnauthenticated(_) | PortError::GhNotFound)) => {
                 self.clear_viewer_login_cache();
@@ -4849,6 +4874,7 @@ mod tests {
             .await
             .expect("pass with closed fallback");
         assert_eq!(r2.builds_started, 0);
+        assert_eq!(r2.cleanup_events, 1);
         assert!(
             h2.gh
                 .calls()
@@ -4866,8 +4892,31 @@ mod tests {
             .get_factory_item_state(&h2.project_id, "q-402")
             .expect("get 402")
             .expect("402 exists");
-        assert_eq!(row402.state.stage(), ItemStage::Queued);
+        assert_eq!(row402.state.stage(), ItemStage::Rejected);
 
+        let mut open403 = sample_issue(403, "maintainer", "Open for unauth test", base_ts - 500);
+        open403.updated_at = base_ts - 500;
+        h2.gh.upsert_issue(&h2.repo_ref, open403.clone());
+        let q403 = admit_issue(
+            "q-403",
+            open403.to_issue_ref(&h2.repo_ref),
+            true,
+            WorkType::Bug,
+            Some("req-403".to_string()),
+        )
+        .expect("admit 403");
+        h2.db
+            .insert_factory_item_from_issue(
+                &h2.project_id,
+                &q403,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-403".to_string()),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .expect("insert 403");
         h2.gh.set_issue_error(Some(PortError::GhUnauthenticated(
             "token expired".to_string(),
         )));
@@ -4887,6 +4936,55 @@ mod tests {
                 .any(|c| matches!(c, AfCallRecord::Start { .. }))
         );
         assert!(h2.supervisor.cached_viewer_login(h2.clock.now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn r3_transient_viewer_login_error_blocks_start_instead_of_none_issue_body() {
+        let base_ts = 1_764_892_800;
+        let gh = FakeGithub::new("maintainer");
+        gh.set_viewer_login(Err(PortError::CommandFailed {
+            code: Some(1),
+            message: "transient network error".to_string(),
+        }));
+        let h = setup_harness("r3-viewer-transient", HostMode::Normal, gh, base_ts);
+        let snap = sample_issue(404, "maintainer", "Queued during transient gh", base_ts);
+        let q404 = admit_issue(
+            "q-404",
+            snap.to_issue_ref(&h.repo_ref),
+            true,
+            WorkType::Bug,
+            Some("req-404".to_string()),
+        )
+        .expect("admit 404");
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &q404,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-404".to_string()),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .expect("insert 404");
+
+        let r = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("pass with transient viewer_login failure");
+        assert_eq!(r.builds_started, 0);
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+        let row404 =
+            h.db.get_factory_item_state(&h.project_id, "q-404")
+                .expect("get 404")
+                .expect("404 exists");
+        assert_eq!(row404.state.stage(), ItemStage::Queued);
     }
 
     #[tokio::test]
