@@ -8,6 +8,7 @@ pub const INSET_SYMMETRY_TOLERANCE: f32 = 1.5;
 const TOKEN_MATCH_TOLERANCE: f32 = 0.01;
 const MAX_DIVIDER_THICKNESS: f32 = 2.0;
 const FULL_BLEED_VIEWPORT_MIN_HEIGHT: f32 = 120.0;
+const MAX_TRAFFIC_LIGHT_HEADER_HEIGHT: f32 = 72.0;
 pub const CRUSH_MAX_WIDTH: f32 = 28.0;
 pub const CRUSH_MIN_HEIGHT: f32 = 44.0;
 pub const CRUSH_MIN_CHARS: usize = 2;
@@ -347,12 +348,32 @@ fn is_traffic_light_header(node: &LayoutNode, frame: &Rect) -> bool {
     TRAFFIC_LIGHT_INSET_PX > 0.0
         && node.bounds.y <= frame.y + TOLERANCE
         && node.bounds.x <= frame.x + TOLERANCE
+        && node.bounds.h <= MAX_TRAFFIC_LIGHT_HEADER_HEIGHT + TOLERANCE
         && node.padding.left >= TRAFFIC_LIGHT_INSET_PX
+        && node.padding.left > node.padding.right + TOLERANCE
 }
 
-fn is_split_pane_row(nodes: &[LayoutNode], children: &[Vec<usize>], idx: usize) -> bool {
+fn is_split_pane_row(
+    nodes: &[LayoutNode],
+    children: &[Vec<usize>],
+    container: &LayoutNode,
+    idx: usize,
+) -> bool {
+    let container_unpadded =
+        container.padding.left <= TOLERANCE && container.padding.right <= TOLERANCE;
+    if !container_unpadded {
+        return false;
+    }
+    let c_left = container.bounds.x + container.border.left;
+    let c_right = container.bounds.right() - container.border.right;
     let node = &nodes[idx];
-    if node.kind != NodeKind::Div || node.padding.left > TOLERANCE || node.border.left > TOLERANCE {
+    if node.kind != NodeKind::Div
+        || node.padding.left > TOLERANCE
+        || node.border.left > TOLERANCE
+        || node.bounds.x > c_left + TOLERANCE
+        || node.bounds.right() < c_right - TOLERANCE
+        || node.bounds.h < FULL_BLEED_VIEWPORT_MIN_HEIGHT
+    {
         return false;
     }
     let cols: Vec<usize> = children[idx]
@@ -366,10 +387,10 @@ fn is_split_pane_row(nodes: &[LayoutNode], children: &[Vec<usize>], idx: usize) 
     if cols.len() < 2 {
         return false;
     }
-    let horizontal = cols
+    let abutting = cols
         .windows(2)
-        .all(|pair| nodes[pair[1]].bounds.x >= nodes[pair[0]].bounds.right() - TOLERANCE);
-    if !horizontal {
+        .all(|pair| (nodes[pair[1]].bounds.x - nodes[pair[0]].bounds.right()).abs() <= TOLERANCE);
+    if !abutting {
         return false;
     }
     let full_height_panes = cols
@@ -382,10 +403,14 @@ fn is_split_pane_row(nodes: &[LayoutNode], children: &[Vec<usize>], idx: usize) 
                 && (children[c].len() >= 2 || n.scroll.is_some())
         })
         .count();
-    full_height_panes >= 2
-        && cols.iter().any(|&c| {
-            nodes[c].border.right > 0.0 || nodes[c].border.left > 0.0 || nodes[c].scroll.is_some()
-        })
+    let has_pane_divider_or_scroll = cols.iter().any(|&c| {
+        let n = &nodes[c];
+        let b = n.border;
+        let vertical_edge_only =
+            ((b.right > 0.0) ^ (b.left > 0.0)) && b.top <= TOLERANCE && b.bottom <= TOLERANCE;
+        vertical_edge_only || n.scroll.is_some()
+    });
+    full_height_panes >= 2 && has_pane_divider_or_scroll
 }
 
 fn is_full_bleed_bordered_pane(
@@ -411,7 +436,8 @@ fn is_full_bleed_bordered_pane(
             return false;
         }
         if node.border.left > 0.0 && node.padding.left <= TOLERANCE {
-            return children[cur].len() >= 2;
+            return children[cur].len() >= 2
+                && children[cur].iter().any(|&k| nodes[k].scroll.is_some());
         }
         if node.padding.left > TOLERANCE || node.kind != NodeKind::Div {
             return false;
@@ -685,7 +711,7 @@ fn shared_inset(scene: &Scene) -> Vec<Violation> {
             let child = &nodes[child_idx];
             if is_decorative_divider(nodes, &children, child_idx)
                 || is_traffic_light_header(child, &scene.frame)
-                || is_split_pane_row(nodes, &children, child_idx)
+                || is_split_pane_row(nodes, &children, container, child_idx)
                 || is_full_bleed_bordered_pane(nodes, &children, container, child_idx)
             {
                 continue;
@@ -767,7 +793,7 @@ fn shared_inset(scene: &Scene) -> Vec<Violation> {
 mod tests {
     use super::{
         CRUSH_MAX_WIDTH, CRUSH_MIN_HEIGHT, MODAL_INSET, RULES, Rule, Scene, TOLERANCE, evaluate,
-        is_decorative_divider,
+        is_decorative_divider, is_traffic_light_header,
     };
     use crate::gallery::tree::{Edges, Flow, LayoutNode, NodeKind, Rect, ScrollInfo, TextInfo};
     use crate::theme::space;
@@ -1618,5 +1644,126 @@ mod tests {
             ed_hook,
         ];
         assert!(found(&editor_nodes, None).is_empty());
+    }
+
+    #[test]
+    fn shared_inset_does_not_exempt_gapped_card_grids_non_scrollable_cards_or_unbounded_headers() {
+        let unpadded = div(Some(0), rect(0.0, 0.0, 600.0, 400.0));
+        let mut lead = div(Some(1), rect(0.0, 0.0, 600.0, 32.0));
+        lead.padding.left = 16.0;
+        lead.padding.right = 16.0;
+        let lead_txt = text(2, rect(16.0, 6.0, 100.0, 20.0), "제목", false);
+        let mut lead2 = div(Some(1), rect(0.0, 32.0, 600.0, 32.0));
+        lead2.padding.left = 16.0;
+        lead2.padding.right = 16.0;
+        let lead2_txt = text(4, rect(16.0, 38.0, 100.0, 20.0), "부제", false);
+
+        let card_grid_row = div(Some(1), rect(0.0, 72.0, 600.0, 160.0));
+        let mut card_left = div(Some(6), rect(0.0, 72.0, 294.0, 160.0));
+        card_left.border = Edges {
+            top: 1.0,
+            right: 1.0,
+            bottom: 1.0,
+            left: 1.0,
+        };
+        let card_left_a = text(7, rect(12.0, 84.0, 120.0, 20.0), "카드 A", false);
+        let card_left_b = text(7, rect(12.0, 110.0, 120.0, 20.0), "값 A", false);
+        let mut card_right = div(Some(6), rect(306.0, 72.0, 294.0, 160.0));
+        card_right.border = Edges {
+            top: 1.0,
+            right: 1.0,
+            bottom: 1.0,
+            left: 1.0,
+        };
+        let card_right_a = text(10, rect(318.0, 84.0, 120.0, 20.0), "카드 B", false);
+        let card_right_b = text(10, rect(318.0, 110.0, 120.0, 20.0), "값 B", false);
+
+        let grid_nodes = [
+            div(None, FRAME),
+            unpadded.clone(),
+            lead.clone(),
+            lead_txt.clone(),
+            lead2.clone(),
+            lead2_txt.clone(),
+            card_grid_row,
+            card_left,
+            card_left_a,
+            card_left_b,
+            card_right,
+            card_right_a,
+            card_right_b,
+        ];
+        assert_eq!(found(&grid_nodes, None), vec![(Rule::SharedInset, 6)]);
+
+        let mut static_bordered = div(Some(1), rect(0.0, 72.0, 600.0, 160.0));
+        static_bordered.border = Edges {
+            top: 1.0,
+            right: 1.0,
+            bottom: 1.0,
+            left: 1.0,
+        };
+        let static_hd = div(Some(6), rect(1.0, 73.0, 598.0, 36.0));
+        let static_body = div(Some(6), rect(1.0, 109.0, 598.0, 122.0));
+        let static_card_nodes = [
+            div(None, FRAME),
+            unpadded.clone(),
+            lead.clone(),
+            lead_txt.clone(),
+            lead2.clone(),
+            lead2_txt.clone(),
+            static_bordered,
+            static_hd,
+            static_body,
+        ];
+        assert_eq!(
+            found(&static_card_nodes, None),
+            vec![(Rule::SharedInset, 6)]
+        );
+
+        let mut drawer_bordered = div(Some(1), rect(0.0, 72.0, 600.0, 160.0));
+        drawer_bordered.border = Edges {
+            top: 1.0,
+            right: 1.0,
+            bottom: 1.0,
+            left: 1.0,
+        };
+        let mut drawer_hd = div(Some(6), rect(1.0, 73.0, 598.0, 36.0));
+        drawer_hd.padding.left = 12.0;
+        let drawer_hd_txt = text(7, rect(13.0, 81.0, 80.0, 20.0), "진단", false);
+        let mut drawer_scroll =
+            scrolling(div(Some(6), rect(1.0, 109.0, 598.0, 122.0)), false, true);
+        drawer_scroll.padding.left = 12.0;
+        let drawer_body_txt = text(9, rect(13.0, 117.0, 80.0, 20.0), "내용", false);
+        let drawer_nodes = [
+            div(None, FRAME),
+            unpadded,
+            lead,
+            lead_txt,
+            lead2,
+            lead2_txt,
+            drawer_bordered,
+            drawer_hd,
+            drawer_hd_txt,
+            drawer_scroll,
+            drawer_body_txt,
+        ];
+        assert!(found(&drawer_nodes, None).is_empty());
+
+        let mut valid_tl = div(Some(0), rect(0.0, 0.0, 260.0, 52.0));
+        valid_tl.padding = Edges {
+            left: 80.0,
+            right: 14.0,
+            ..Edges::default()
+        };
+        let mut tall_tl = valid_tl.clone();
+        tall_tl.bounds.h = 96.0;
+        let mut symmetric_tl = valid_tl.clone();
+        symmetric_tl.padding.right = 80.0;
+        assert_eq!(
+            is_traffic_light_header(&valid_tl, &FRAME),
+            crate::theme::TRAFFIC_LIGHT_INSET_PX > 0.0
+        );
+        assert!(!is_traffic_light_header(&tall_tl, &FRAME));
+        assert!(!is_traffic_light_header(&symmetric_tl, &FRAME));
     }
 }

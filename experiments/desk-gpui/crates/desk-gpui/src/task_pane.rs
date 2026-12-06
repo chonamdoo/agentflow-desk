@@ -1397,7 +1397,7 @@ impl Render for TaskListPane {
         let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > 0.0 {
             crate::theme::TRAFFIC_LIGHT_INSET_PX + 4.0
         } else {
-            14.0
+            space::S2U
         };
         let brand_header = div()
             .id("sidebar-brand-header")

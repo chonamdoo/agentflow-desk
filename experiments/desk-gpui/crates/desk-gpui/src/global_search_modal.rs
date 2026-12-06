@@ -18,8 +18,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, is_primary_shortcut_modifier,
-    kbd_chip, neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, is_primary_shortcut_modifier, kbd_chip,
+    neutral_chip, primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{
     format_provider_display_name, render_block_scroll_viewport, render_provider_label,
