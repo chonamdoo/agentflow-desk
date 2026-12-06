@@ -981,9 +981,6 @@ S15의 시크릿 픽스처는 `af_redact` 기존 시험 문자열을 재사용�
 - 매트릭스: `DEFAULT_VIEWPORTS` 5종(`900x640`, `1024x700`, `1120x720`, `1280x800`, `1440x900`) × `DEFAULT_THEMES` 2종(`Dark`, `Light`).
 - 판정: `L01 window-overflow`, `L02 text-crush`, `L03 text-clipped` 위반 0건(`gallery/rules.rs:13-28`, `TOLERANCE = 0.5`).
 - 픽스처는 `sources: &["genui_view.rs", "evidence_decision_card.rs"]`를 등록하고 `gallery/unregistered-sources.txt:23`의 `genui_view.rs` 줄을 제거한다(`gallery_pending.rs:67-76` shrink-only 규칙 준수; 신규 파일 `evidence_decision_card.rs`는 `unregistered-sources.txt`에 절대 추가하지 않는다).
-- **구현 착수 전 결정 게이트 (`AGENTS.md` §3, 멈추고 묻기):**
-  - 순서 1(`dc1-server-protocol`)은 §9.4의 미승인 세부 항목인 **Q1(S2 `evidence_json`/`evidenceJson` 저장·와이어 필드)**, **Q3(근거 미제시 룸 카드 표시)**, **Q5(§5 수치 상한)**, **Q7(`impact` 강제 이동 여부)** 확정에 게이트된다. 구현자는 착수 전 해당 결정을 `/tmp/af-handover/decisions/`로 확인받아 확정하고(필요 시 §9 `CONTRACTS.md` §26.8 diff에 반영한 뒤) 코딩을 시작한다.
-  - 순서 4(`dc2-server-protocol`)는 §13.2.1의 **`agy` 2차 확인자 경로**(안 (a) `submit_triangulation_vote` MCP 도구 추가 및 `ADR-0011` 도구 표 개정 vs 안 (b) `agy` 확인자 제외) 확정에 게이트된다.
 - 수락 명령: `cargo test --manifest-path experiments/desk-gpui/Cargo.toml --locked -p desk-protocol -p desk-gpui`, `--features gallery`, `sh tools/gallery-gate.sh --only '*'`.
 
 | ID | 점검 | 끄면 실패하는 장치 |
@@ -1146,7 +1143,7 @@ D1이 세부 값을 정하지 않아 본 문서가 제안한 항목이다. §9 `
 ### 13.2 4-꼭짓점 흐름 (Flow)
 
 1. **제안자 카드 (꼭짓점 1):** 에이전트가 `dc1` 형태로 카드를 생성한다. 제안자의 유효한 `recommendation`이 첫 번째 투표(`source: "proposer"`)가 된다.
-   - **제안자 추천 부재 시 처리 (P-B 제거 또는 누락):** 카드에 유효한 `recommendation`이 없어 꼭짓점 1이 비어 있으면 **`auto` 트리거는 발동하지 않는다**(비교할 제안자 투표가 없으므로 `mode`는 구독 수에 따라 `manual` 또는 `off`). 사용자가 수동 `"교차 확인"` 버튼을 누르면 2차 판정기가 독립 의견 1건(`votes.len() == 1`, `proposer` 투표 없음)을 남기되, 비교 대상이 없으므로 `outcome`은 절대 `"agree"`가 될 수 없고 성공 시 `"split"`(단독 참고 의견, 사람 결정 필요), 실패 시 `"abstain"`으로 기록한다.
+   - **제안자 추천 부재 시 처리 (P-B 제거 또는 누락):** 카드에 유효한 `recommendation`이 없어 꼭짓점 1이 비어 있으면 비교할 제안자 투표가 없으므로 삼각검증을 적용하지 않는다(`mode: "off"`, 자동 실행 0회, 수동 `"교차 확인"` 버튼 비활성화/숨김, 수동 트리거 API 호출 시 거절). 단독 투표에 `outcome: "split"`(`"갈림"`)이나 `outcome: "agree"`(`"합의"`) 같은 오표기를 남기지 않는다.
 2. **독립 확인 (꼭짓점 2):**
    - 호스트가 새 컨텍스트(fresh context)로 같은 질문, 옵션 목록, 근거 묶음(`impact`·`pros`·`cons`·`evidence`)을 보낸다.
    - **앵커링 차단 필수 제거 목록:** 호스트는 2차 판정기 입력에서 **① 카드 수준 `recommendation`**과 **② `unverified[]` 중 `field == "recommendation"`인 항목 전부**를 반드시 제거한다(§4.5 P-B가 옮긴 제안자 `reason` 문구를 통한 앵커링 유출 방지; Panickssery 2024, `[미확인: 리포트 인용]`).
@@ -1205,8 +1202,8 @@ D1이 세부 값을 정하지 않아 본 문서가 제안한 항목이다. §9 `
 
 트리거는 프롬프트가 아니라 호스트 Rust 코드가 결정적으로 평가한다.
 
-- **사용 가능한 구독 프로바이더 목록 (`usable_subscription_providers`):** `db.list_provider_accounts()`(`af-desk-db/src/write.rs:634-651`: `archived_at IS NULL`, `ORDER BY priority ASC, created_at ASC`)에서 `enabled == true`이고 `auth_mode == "host_cli_login"`이며 대응 `SupportedProvider`가 호스트에 설치·실행 가능하고 §13.2.1 실행 규약을 지원하는 항목을 추출한 뒤, 고유 `provider_kind`로 중복 제거한다(같은 프로바이더의 계정 2개는 `CONTRACTS.md` §15.2·§26.7과 동일하게 **1개 프로바이더**로 센다).
-- **3개 이상 구독 시 확인자(checker) 결정 규칙:** `usable_subscription_providers`에서 제안자 프로바이더를 제외한 뒤, `list_provider_accounts()` 정렬 순서(`priority ASC, created_at ASC, id ASC`)상 첫 번째 활성 계정의 프로바이더를 결정적으로 선택한다.
+- **사용 가능한 구독 프로바이더 목록 (`usable_subscription_providers`):** `db.list_provider_accounts()`(`af-desk-db/src/write.rs:634-651`: `archived_at IS NULL`, SQL `ORDER BY priority ASC, created_at ASC`)에서 `enabled == true`이고 `auth_mode == "host_cli_login"`이며 대응 `SupportedProvider`가 호스트에 설치·실행 가능하고 §13.2.1 실행 규약을 지원하는 항목을 추출한 뒤, 호스트가 명시적으로 `(priority ASC, created_at ASC, id ASC)`로 정렬하고(SQL에 없는 `id ASC` 동률 타이브레이크를 호스트가 적용) 고유 `provider_kind` 첫 항목만 남겨 중복 제거한다(같은 프로바이더의 계정 2개는 `CONTRACTS.md` §15.2·§26.7과 동일하게 **1개 프로바이더**로 센다).
+- **3개 이상 구독 시 확인자(checker) 결정 규칙:** `usable_subscription_providers`에서 제안자 프로바이더를 제외한 뒤, 위 호스트 `(priority ASC, created_at ASC, id ASC)` 정렬 순서상 첫 번째 프로바이더를 결정적으로 선택한다.
 - **90% 쿼터 가드 평가 창 및 결측 시 fail-closed:** `db.usage_limits()`(`af-desk-db/src/read.rs:2071-2148`)의 `windows`에서 `w.provider == checker_provider && !w.stale`인 활성 창들의 `used_percent` 중 **최댓값(`max`)**을 계산한다.
   - `max >= 90.0`이면 `auto`를 실행하지 않고 `manual` 버튼으로 폴백한다(90%는 승인된 기준값).
   - 해당 확인 프로바이더의 **활성 창이 0개이거나 모든 활성 창의 `used_percent`가 `None`이면 fail-closed로 `auto`를 실행하지 않고 `manual` 버튼으로 폴백**한다(사용량 미관측 상태의 자동 쿼터 소진 방지).
@@ -1214,7 +1211,7 @@ D1이 세부 값을 정하지 않아 본 문서가 제안한 항목이다. §9 `
 | 조건 | `mode` | 동작 |
 |---|---|---|
 | `AFDESK_B_OFF=1` | `off` | 삼각검증 비활성화 |
-| 카드에 유효한 제안자 `recommendation`(꼭짓점 1) 없음 | `manual`(구독 ≥ 2) 또는 `off`(구독 1) | `auto` 미발동(비교 대상 없음) |
+| 카드에 유효한 제안자 `recommendation`(꼭짓점 1) 없음 | `off` | 삼각검증 미적용(자동 실행 0회, 수동 `"교차 확인"` 버튼 비활성화/숨김) |
 | `usable_subscription_providers.len() >= 2` + 카드 옵션 중 `actionKind` ∈ `{start_coding_new_branch, create_new_project}`(`agy_routing.rs:37-44`) + 유효 `recommendation` 있음 + 확인자 활성 창 `max(used_percent) < 90.0` | `auto` | 호스트가 자동으로 2차 확인 실행 |
 | 위 자동 조건이지만 확인자 활성 창 `max(used_percent) >= 90.0` 또는 활성 창 데이터 결측/전부 `stale` | `manual` | fail-closed로 자동 실행 건너뛰고 `"교차 확인"` 버튼으로 폴백 |
 | `usable_subscription_providers.len() >= 2` + 위 두 `actionKind` 외의 모든 카드 | `manual` | `"교차 확인"` 버튼 제공 |
@@ -1248,9 +1245,9 @@ Kim et al. (ICML 2025, arXiv `2506.07962`) 및 Ding 2026 (arXiv `2607.08065`)에
 | ID | 검증 대상 | 기대 | 끄면 실패하는 장치 |
 |---|---|---|---|
 | T01 | 2차 판정기 입력 프롬프트/컨텍스트 (제안자 `recommendation` + P-B 이동 `unverified[{ field: "recommendation" }]` 포함 카드) | 제안자의 `recommendation`과 `field == "recommendation"` 미확인 항목(사유 텍스트 포함)이 2차 투표 입력에 절대 포함되지 않음 | 추천 및 `field: "recommendation"` 제거 필터 |
-| T02 | `proposer` ≠ 2차 투표 (`split`), 및 제안자 추천 부재 수동 확인 | `outcome == "split"`, 총 투표 수 최대 2, 3차 호출 0회, 사람 결정으로 전달(제안자 추천 부재 시 `auto` 미발동·단독 투표 `agree` 불가) | 적응 중단(2회 상한) 및 꼭짓점 1 존재 검사 |
+| T02 | `proposer` ≠ 2차 투표 (`split`), 및 제안자 추천 부재 카드 | `proposer` ≠ 2차 투표 시 `outcome == "split"`, 총 투표 수 2, 3차 호출 0회, 사람 결정으로 전달; 유효 `recommendation` 부재 카드는 `mode == "off"`, 자동·수동 호출 0회(단독 투표 `split`/`agree` 생성 불가) | 적응 중단(2회 상한) 및 꼭짓점 1 존재 검사 |
 | T03 | 2차 투표 오류/타임아웃 (`abstain`) | `outcome == "abstain"`, 합의 집계 0, UI 표기 `"교차 확인 실패"`(합의 문구 미노출) | `abstain` 분리 처리 |
-| T04 | 자동 트리거 `actionKind`·구독 수(1·2·3개)·동일 프로바이더 다중 계정 매트릭스 | 고유 구독 프로바이더 ≥ 2이고 `{start_coding_new_branch, create_new_project}` 포함 시에만 `auto`(3개 이상은 `priority ASC` 결정적 선택); 그 외 `actionKind`는 `manual` | 결정적 트리거 목록 및 고유 프로바이더 집계 |
+| T04 | 자동 트리거 `actionKind`·구독 수(1·2·3개)·동일 프로바이더 다중 계정·동일 `(priority, created_at)` 동률 매트릭스 | 고유 구독 프로바이더 ≥ 2이고 `{start_coding_new_branch, create_new_project}` 포함 시에만 `auto`(3개 이상 및 동률 시 호스트 `(priority ASC, created_at ASC, id ASC)` 결정적 선택); 그 외 `actionKind`는 `manual` | 결정적 트리거 목록, 고유 프로바이더 집계, 호스트 `id ASC` 타이브레이크 |
 | T05 | 확인 프로바이더 활성 창 `max(used_percent)` 89% vs 90% vs 95% vs 창 없음/전부 `stale`·`None` | `89%`만 `auto`; `>= 90%` 및 사용량 결측/`stale`은 전부 `manual` 버튼으로 fail-closed 폴백 | 90% 쿼터 가드 및 결측 fail-closed 분기 |
 | T06 | 단일 구독 설정 + `agy` §26.7 경계 | 단일 구독 기본 `mode == "off"`, 자동 호출 0회, 수동 호출 시 `independence == "same_provider"`; `agy`는 `execute_text_only_one_shot`·텍스트 태그 미사용, `file_line` 탈출(`../`·심볼릭 링크·`.git`) 거부 및 `command_output` 비실행 확인 | 단일 구독 기본 `off`, §26.7 경계, `evidenceCheck` 보안 가드 |
 | T07 | GPUI 렌더 출력(`agree`/`split`/`abstain` × `cross_provider`/`same_provider`) | 출력 텍스트에 `"확신"`·`"정답"` 0건; `same_provider`에 `"같은 프로바이더 확인"` 포함; 정산 완료(`committed`) 카드에 `room.card_updated` 미적용 | UI 문구 규칙 및 `pending`-only 갱신 가드 |
