@@ -1,10 +1,96 @@
+pub mod add_account_modal;
 pub mod add_bot_modal;
+pub mod banners_showcase;
+pub mod bot_avatars;
 pub mod bots_chat;
+pub mod channels_ops;
+pub mod connections_overview;
 pub mod decision_cards;
 pub mod factory_autonomy;
+pub mod factory_stop;
+pub mod failover_toast;
 pub mod health_studio;
+pub mod icons;
 pub mod new_session_modal;
 pub mod project_header;
+pub mod self_improvement;
 pub mod settings_general;
 pub mod thread_composer;
 pub mod thread_working_card;
+
+use gpui::{
+    AnyElement, Div, FontWeight, IntoElement, ParentElement, ScrollHandle, Styled, div, px, rgb,
+    rgba,
+};
+
+use crate::theme::{ThemeMode, ThemePalette, radius, space, type_scale};
+use crate::ui_components::render_centered_block_scroll_viewport;
+
+pub(super) fn sv(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub(super) fn card_panel(palette: &'static ThemePalette, title: &'static str) -> Div {
+    div()
+        .w_full()
+        .p(px(space::S4U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.surface_card))
+        .border_1()
+        .border_color(rgba(palette.border_subtle))
+        .flex()
+        .flex_col()
+        .gap(px(space::S4U))
+        .child(
+            div()
+                .text_size(px(type_scale::BODY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.text_primary))
+                .child(title),
+        )
+}
+
+pub(super) fn centered_scroll(
+    id: &'static str,
+    scroll: &ScrollHandle,
+    theme: ThemeMode,
+    inner: impl IntoElement,
+) -> AnyElement {
+    let palette = ThemePalette::for_mode(theme);
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(palette.bg))
+        .child(render_centered_block_scroll_viewport(
+            id,
+            scroll,
+            space::S6U,
+            space::S5U,
+            space::S6U,
+            inner,
+        ))
+        .into_any_element()
+}
+
+macro_rules! gallery_entries {
+    ($scr:ident, $sources:expr; $($st:literal, $cls:ident, $b:expr, $e:expr, $min:expr;)*) => {
+        &[$(crate::gallery::registry::GalleryEntry {
+            screen: crate::gallery::registry::ScreenId::$scr,
+            state: $st,
+            class: crate::gallery::registry::StateClass::$cls,
+            build: $b,
+            viewports: crate::gallery::registry::ViewportSet::DEFAULT,
+            themes: crate::gallery::registry::ThemeSet::DEFAULT,
+            sources: $sources,
+            expect: Some($e),
+            min_nodes: $min,
+        }),*]
+    };
+}
+
+pub(super) use gallery_entries;
