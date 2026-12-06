@@ -24,7 +24,11 @@ import {
   parseRoomOwnerCardDecision,
   validateFileLinePath,
 } from "@/components/ui/design-system";
-import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
+import {
+  type GenUiFormBlock,
+  GenUiSurface,
+  normalizeServerGenUiBlock,
+} from "@/components/ui/genui";
 import { DiffPanel } from "@/components/workbench/diff-panel";
 import { ClientProvider } from "@/lib/api";
 import type { SessionDiffResult } from "@/lib/api/client";
@@ -769,6 +773,355 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
       "docs/out.md:1",
     ]);
     expect(settledCard.queryByTestId("room-owner-card-actions-card-settled")).toBeNull();
+  });
+
+  it("blocks vote source bidi/whitespace spoofing across parser and rendered triangulation UI", () => {
+    const baseOpts = JSON.stringify([
+      { optionId: "opt-1", actionKind: "save_research_artifact", label: "저장" },
+      { optionId: "opt-2", actionKind: "dismiss", label: "닫기" },
+    ]);
+    const spoofed = parseRoomOwnerCardDecision({
+      optionsJson: baseOpts,
+      evidenceJson: JSON.stringify({
+        triangulation: {
+          mode: "manual",
+          independence: "same_provider",
+          outcome: "split",
+          votes: [
+            {
+              source: "proposer\u202e",
+              optionId: "opt-1",
+              reason: "사유 1",
+              evidenceRefs: ["src/a.rs:1"],
+            },
+            {
+              source: " provider:bot",
+              optionId: "opt-2",
+              reason: "사유 2",
+              evidenceRefs: ["src/b.rs:2"],
+            },
+            {
+              source: " paraphrase ",
+              optionId: "opt-1",
+              reason: "사유 3",
+              evidenceRefs: [],
+            },
+            {
+              source: "provider:bot\u202e",
+              optionId: "opt-2",
+              reason: "사유 4",
+              evidenceRefs: [],
+            },
+            {
+              source: "provider:   ",
+              optionId: "opt-1",
+              reason: "사유 5",
+              evidenceRefs: [],
+            },
+            {
+              source: "custom\u202e-checker",
+              optionId: "opt-2",
+              reason: "사유 6",
+              evidenceRefs: [],
+            },
+          ],
+          evidenceCheck: { verified: [], failed: [] },
+        },
+      }),
+    });
+    const tri = spoofed.evidence.triangulation;
+    expect(tri).toBeDefined();
+    expect(tri?.votes.some((v) => v.source === "proposer")).toBe(false);
+    expect(tri?.votes.some((v) => v.source === "paraphrase")).toBe(false);
+    expect(tri?.votes.some((v) => v.source.startsWith("provider:"))).toBe(false);
+    expect(tri?.votes.map((v) => v.source)).toEqual(["", "", "", "", "", "custom-checker"]);
+
+    const directSpoofView = render(
+      <DecisionTriangulationSummary
+        triangulation={{
+          mode: "manual",
+          independence: "same_provider",
+          outcome: "split",
+          votes: [
+            {
+              source: "proposer\u202e",
+              optionId: "opt-1",
+              reason: "직접 전달 위장 1",
+              evidenceRefs: [],
+            },
+            {
+              source: " provider:bot",
+              optionId: "opt-2",
+              reason: "직접 전달 위장 2",
+              evidenceRefs: [],
+            },
+            {
+              source: "paraphrase\u202e",
+              optionId: "opt-1",
+              reason: "직접 전달 위장 3",
+              evidenceRefs: [],
+            },
+          ],
+          evidenceCheck: { verified: [], failed: [] },
+        }}
+        optionLabelsById={new Map([["opt-1", "저장"]])}
+      />,
+    );
+    expect(directSpoofView.container.textContent).not.toContain("제안자");
+    expect(directSpoofView.container.textContent).not.toContain("2차 확인");
+    expect(directSpoofView.container.textContent).not.toContain("재표현 확인");
+    expect(directSpoofView.container.textContent).not.toContain("\u202e");
+    expect(directSpoofView.container.textContent).toContain("확인");
+    directSpoofView.unmount();
+
+    const canonical = parseRoomOwnerCardDecision({
+      optionsJson: baseOpts,
+      evidenceJson: JSON.stringify({
+        triangulation: {
+          mode: "manual",
+          independence: "cross_provider",
+          outcome: "split",
+          votes: [
+            { source: "proposer", optionId: "opt-1", reason: "원본", evidenceRefs: [] },
+            { source: "paraphrase", optionId: "opt-2", reason: "재표현", evidenceRefs: [] },
+            { source: "provider:codex", optionId: "opt-2", reason: "외부", evidenceRefs: [] },
+          ],
+          evidenceCheck: { verified: [], failed: [] },
+        },
+      }),
+    });
+    expect(canonical.evidence.triangulation?.votes.map((v) => v.source)).toEqual([
+      "proposer",
+      "paraphrase",
+      "provider:codex",
+    ]);
+    const canonicalView = render(
+      <DecisionTriangulationSummary
+        triangulation={canonical.evidence.triangulation as CardTriangulation}
+        optionLabelsById={new Map([["opt-1", "저장"]])}
+      />,
+    );
+    expectAll(canonicalView.container.textContent, ["제안자", "재표현 확인", "2차 확인 (codex)"]);
+    canonicalView.unmount();
+  });
+
+  it("prevents outer smuggled options from hijacking GenUI form decision containers", () => {
+    const outerSmuggledForm = normalizeServerGenUiBlock({
+      blockId: "blk-form-outer-opt",
+      kind: "form",
+      title: "폼 컨테이너 격리",
+      options: [{ id: "smuggled", title: "외부 밀수 선택지" }],
+      triangulation: {
+        mode: "auto",
+        independence: "cross_provider",
+        outcome: "agree",
+        votes: [],
+      },
+      recommendation: {
+        optionId: "smuggled",
+        reason: "외부 밀수 추천",
+        evidence: [{ kind: "file_line", path: "src/outer.rs", line: 1 }],
+      },
+      payload: {
+        fields: [{ id: "f1", label: "항목" }],
+        impact: [
+          {
+            text: "폼 실제 영향",
+            evidence: [{ kind: "file_line", path: "src/form.rs", line: 9 }],
+          },
+        ],
+      },
+    });
+    expect(outerSmuggledForm.kind).toBe("form");
+    const outerForm = outerSmuggledForm as GenUiFormBlock;
+    expect(outerForm.blockClaims?.impact.map((c) => c.text)).toEqual(["폼 실제 영향"]);
+    expect(outerForm.decisionEvidence?.recommendation).toBeUndefined();
+    expect(outerForm.decisionEvidence?.triangulation).toBeUndefined();
+    expect(outerForm.decisionEvidence?.unverified ?? []).toEqual([]);
+    const formView = render(<GenUiSurface agentName="설계 봇" block={outerSmuggledForm} />);
+    expectAll(formView.container.textContent, ["폼 실제 영향", "src/form.rs:9"]);
+    expect(formView.container.textContent).not.toContain("외부 밀수 선택지");
+    expect(formView.container.textContent).not.toContain("외부 밀수 추천");
+    expect(formView.container.querySelector('[data-slot="decision-triangulation"]')).toBeNull();
+    expect(formView.container.querySelector('[data-slot="decision-recommendation"]')).toBeNull();
+    formView.unmount();
+
+    const innerSmuggledForm = normalizeServerGenUiBlock({
+      blockId: "blk-form-inner-opt",
+      kind: "form",
+      title: "내부 밀수 옵션 폼",
+      payload: {
+        fields: [{ id: "f1", label: "항목" }],
+        options: [{ id: "opt-1", title: "밀수 옵션" }],
+        recommendation: {
+          optionId: "opt-1",
+          reason: "밀수 옵션 추천",
+          evidence: [{ kind: "file_line", path: "src/form.rs", line: 5 }],
+        },
+      },
+    });
+    expect(innerSmuggledForm.kind).toBe("form");
+    const innerForm = innerSmuggledForm as GenUiFormBlock;
+    expect(innerForm.decisionEvidence?.recommendation).toBeUndefined();
+    expect(innerForm.decisionEvidence?.unverified).toEqual([
+      {
+        text: "밀수 옵션 추천",
+        field: "recommendation",
+        origin: "host",
+        code: "option_mismatch",
+      },
+    ]);
+    const innerView = render(<GenUiSurface agentName="설계 봇" block={innerSmuggledForm} />);
+    expect(innerView.container.querySelector('[data-slot="decision-recommendation"]')).toBeNull();
+    expectAll(innerView.container.textContent, [
+      "[미확인]",
+      "밀수 옵션 추천",
+      "(추천 대상 옵션 없음)",
+    ]);
+    innerView.unmount();
+  });
+
+  it("rejects non-int lineEnd/line values as invalid_evidence across parser, UI, and Zod 4 schema", () => {
+    const lineEndCases: readonly [string, Record<string, unknown>, boolean, string | null][] = [
+      ["valid_range", { kind: "file_line", path: "src/a.rs", line: 10, lineEnd: 20 }, true, null],
+      ["valid_null", { kind: "file_line", path: "src/a.rs", line: 10, lineEnd: null }, true, null],
+      [
+        "string_line_end",
+        { kind: "file_line", path: "src/a.rs", line: 10, lineEnd: "bad" },
+        false,
+        "invalid_evidence",
+      ],
+      [
+        "numeric_string_line_end",
+        { kind: "file_line", path: "src/a.rs", line: 10, lineEnd: "20" },
+        false,
+        "invalid_evidence",
+      ],
+      [
+        "float_line_end",
+        { kind: "file_line", path: "src/a.rs", line: 10, lineEnd: 12.5 },
+        false,
+        "invalid_evidence",
+      ],
+      [
+        "bool_line_end",
+        { kind: "file_line", path: "src/a.rs", line: 10, lineEnd: true },
+        false,
+        "invalid_evidence",
+      ],
+      [
+        "object_line_end",
+        { kind: "file_line", path: "src/a.rs", line: 10, lineEnd: {} },
+        false,
+        "invalid_evidence",
+      ],
+      [
+        "float_line",
+        { kind: "file_line", path: "src/a.rs", line: 10.5 },
+        false,
+        "invalid_evidence",
+      ],
+      [
+        "string_line",
+        { kind: "file_line", path: "src/a.rs", line: "10" },
+        false,
+        "invalid_evidence",
+      ],
+      [
+        "reversed_line_end",
+        { kind: "file_line", path: "src/a.rs", line: 10, lineEnd: 5 },
+        false,
+        "invalid_evidence",
+      ],
+      [
+        "overflow_line_end",
+        { kind: "file_line", path: "src/a.rs", line: 10, lineEnd: 1_000_001 },
+        false,
+        "invalid_evidence",
+      ],
+    ];
+    for (const [id, ev, expectedKept, expectedCode] of lineEndCases) {
+      const parsed = parseRoomOwnerCardDecision({
+        optionsJson: JSON.stringify([
+          {
+            optionId: "opt-1",
+            actionKind: "save_research_artifact",
+            label: "저장",
+            impact: [{ text: `청구 ${id}`, evidence: [ev] }],
+          },
+        ]),
+        evidenceJson: "{}",
+      });
+      expect((parsed.options[0]?.claims.impact.length ?? 0) > 0, id).toBe(expectedKept);
+      expect(parsed.evidence.unverified[0]?.code ?? null, id).toBe(expectedCode);
+    }
+
+    const badGenUi = normalizeServerGenUiBlock({
+      blockId: "blk-bad-lineend",
+      kind: "choice_list",
+      title: "비정수 lineEnd 검증",
+      options: [
+        {
+          id: "opt-1",
+          title: "옵션 1",
+          impact: [
+            {
+              text: "문자열 끝줄",
+              evidence: [{ kind: "file_line", path: "src/a.rs", line: 10, lineEnd: "bad" }],
+            },
+            {
+              text: "소수 끝줄",
+              evidence: [{ kind: "file_line", path: "src/a.rs", line: 10, lineEnd: 12.5 }],
+            },
+          ],
+        },
+      ],
+    });
+    const badView = render(<GenUiSurface agentName="봇" block={badGenUi} />);
+    expectAll(badView.container.textContent, [
+      "[미확인]",
+      "문자열 끝줄",
+      "소수 끝줄",
+      "(근거 형식 오류)",
+    ]);
+    expect(badView.container.textContent).not.toContain("src/a.rs:10");
+    badView.unmount();
+
+    const directFloatView = render(
+      <DecisionEvidenceItemView
+        item={{ kind: "file_line", path: "src/a.rs", line: 10, lineEnd: 12.5 }}
+      />,
+    );
+    expect(directFloatView.container.textContent).not.toContain("12.5");
+    directFloatView.unmount();
+
+    expect(
+      DecisionEvidenceEnvelopeSchema.safeParse({
+        recommendation: {
+          optionId: "opt-1",
+          reason: "유효 null 끝줄",
+          evidence: [{ kind: "file_line", path: "src/a.rs", line: 10, lineEnd: null }],
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      DecisionEvidenceEnvelopeSchema.safeParse({
+        recommendation: {
+          optionId: "opt-1",
+          reason: "문자열 끝줄 거부",
+          evidence: [{ kind: "file_line", path: "src/a.rs", line: 10, lineEnd: "bad" }],
+        },
+      }).success,
+    ).toBe(false);
+    expect(
+      DecisionEvidenceEnvelopeSchema.safeParse({
+        recommendation: {
+          optionId: "opt-1",
+          reason: "소수 끝줄 거부",
+          evidence: [{ kind: "file_line", path: "src/a.rs", line: 10, lineEnd: 12.5 }],
+        },
+      }).success,
+    ).toBe(false);
   });
 });
 

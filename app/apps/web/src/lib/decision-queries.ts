@@ -76,16 +76,16 @@ export const RoomOwnerCardWireSchema = z
 const DecisionEvidenceItemWireSchema = z
   .object({
     kind: z.string().min(1),
-    path: z.string().optional(),
-    line: z.int().optional(),
-    lineEnd: z.int().optional(),
-    command: z.string().optional(),
-    output: z.string().optional(),
-    metric: z.string().optional(),
-    value: z.string().optional(),
-    url: z.string().optional(),
-    title: z.string().optional(),
-    note: z.string().optional(),
+    path: z.string().nullable().optional(),
+    line: z.int().nullable().optional(),
+    lineEnd: z.int().nullable().optional(),
+    command: z.string().nullable().optional(),
+    output: z.string().nullable().optional(),
+    metric: z.string().nullable().optional(),
+    value: z.string().nullable().optional(),
+    url: z.string().nullable().optional(),
+    title: z.string().nullable().optional(),
+    note: z.string().nullable().optional(),
   })
   .passthrough();
 
@@ -102,10 +102,10 @@ export const DecisionEvidenceEnvelopeSchema = z
       .array(
         z.object({
           text: z.string(),
-          optionId: z.string().optional(),
-          field: z.string().optional(),
-          origin: z.string().optional(),
-          code: z.string().optional(),
+          optionId: z.string().nullable().optional(),
+          field: z.string().nullable().optional(),
+          origin: z.string().nullable().optional(),
+          code: z.string().nullable().optional(),
         }),
       )
       .optional(),
@@ -113,7 +113,7 @@ export const DecisionEvidenceEnvelopeSchema = z
     triangulation: z
       .object({
         mode: z.string(),
-        independence: z.string().optional(),
+        independence: z.string().nullable().optional(),
         votes: z
           .array(
             z.object({

@@ -313,9 +313,10 @@ function attachCompiledBlockDecisionMetadata(
   block: GenUiBlock,
   rawRecord: Record<string, unknown>,
 ): GenUiBlock {
-  const container = findGenUiDecisionContainer(rawRecord);
-  if (!container || !isAllowedBlock(block)) return block;
+  if (!isAllowedBlock(block)) return block;
   if (block.kind === "choice_list") {
+    const container = findGenUiDecisionContainer(rawRecord, true);
+    if (!container) return block;
     const items = resolveChoiceItems(block);
     const { claimsByItemIndex, evidence } = resolveGenUiChoiceDecision(items, container);
     const hasClaims = claimsByItemIndex.some((c) => !isOptionClaimsEmpty(c));
@@ -331,6 +332,8 @@ function attachCompiledBlockDecisionMetadata(
     };
   }
   if (block.kind === "form") {
+    const container = findGenUiDecisionContainer(rawRecord, false);
+    if (!container) return block;
     const { blockClaims, evidence } = resolveGenUiFormDecision(container);
     const hasClaims = !isOptionClaimsEmpty(blockClaims);
     const hasEv = !isCardEvidenceEmpty(evidence);
@@ -689,7 +692,7 @@ function GenUiFormRenderer({
   const resolvedBlockId = block.id ?? block.blockId;
   const blockRecord = block as unknown as Record<string, unknown>;
   const { blockClaims, evidence } = resolveGenUiFormDecision(
-    blockRecord,
+    findGenUiDecisionContainer(blockRecord, false),
     block.blockClaims,
     block.decisionEvidence,
   );
