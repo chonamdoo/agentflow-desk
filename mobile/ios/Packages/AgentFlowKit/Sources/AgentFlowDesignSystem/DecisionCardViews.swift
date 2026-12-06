@@ -193,6 +193,46 @@ public struct DecisionEvidenceListView: View {
     }
 }
 
+public struct DecisionReadOnlyOptionEntry: Identifiable, Sendable, Equatable {
+    public let id, label: String
+    public let claims: DecisionOptionClaims
+    public init(id: String, label: String, claims: DecisionOptionClaims) {
+        self.id = id; self.label = label; self.claims = claims
+    }
+}
+
+public struct DecisionReadOnlyOptionClaimsListView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let entries: [DecisionReadOnlyOptionEntry]
+    private let recommendedOptionId: String?
+    private let splitOptionIds: Set<String>
+
+    public init(entries: [DecisionReadOnlyOptionEntry], recommendedOptionId: String? = nil, splitOptionIds: Set<String> = []) {
+        self.entries = entries; self.recommendedOptionId = recommendedOptionId; self.splitOptionIds = splitOptionIds
+    }
+
+    public var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        if !entries.isEmpty {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                ForEach(entries) { entry in
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                        AgentFlowWrapLayout(spacing: AgentFlowSpace.u1) {
+                            Text(entry.label).font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg)
+                            if recommendedOptionId == entry.id { DecisionRecommendationBadge() }
+                            if splitOptionIds.contains(entry.id) { DecisionSplitBadge() }
+                        }
+                        DecisionOptionClaimsView(claims: entry.claims)
+                    }
+                    .padding(AgentFlowSpace.u2).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
+                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line))
+                }
+            }
+        }
+    }
+}
+
 public struct DecisionUnverifiedSectionView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let items: [DecisionCardPresentation.UnverifiedDisplay]

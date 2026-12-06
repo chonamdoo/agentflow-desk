@@ -50,7 +50,9 @@ public enum GenUiActivityMapper {
         let title = string(c["title"]) ?? ""
         let payloadObj = c["payload"]?.objectValue
         let rawOptions = resolveOptionObjects(content: c, payload: payloadObj).compactMap { o -> GenUiOption? in
-            guard let id = string(o["id"]), let t = string(o["title"]) ?? string(o["label"]) else { return nil }
+            guard let rawId = string(o["id"]), let t = string(o["title"]) ?? string(o["label"]) else { return nil }
+            let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { return nil }
             return GenUiOption(
                 id: id, title: t,
                 subtitle: string(o["subtitle"]) ?? string(o["detail"]) ?? "",
@@ -84,8 +86,8 @@ public enum GenUiActivityMapper {
     }
 
     private static func resolveDecisionContainer(content: [String: JsonValue], payload: [String: JsonValue]?) -> [String: JsonValue]? {
-        if case .array? = content["options"] { return content }
-        if let payload, (payload["options"]?.arrayValue != nil || payload["items"]?.arrayValue != nil) { return payload }
+        if !objects(content["options"]).isEmpty { return content }
+        if let payload, (!objects(payload["options"]).isEmpty || !objects(payload["items"]).isEmpty) { return payload }
         if DecisionEvidenceJsonParser.hasAnyEvidenceKey(content) { return content }
         if let payload, DecisionEvidenceJsonParser.hasAnyEvidenceKey(payload) { return payload }
         return nil
@@ -103,8 +105,11 @@ public enum GenUiActivityMapper {
         guard let container = resolveDecisionContainer(content: content, payload: payloadObj) else { return block }
         var claimsByOptionId: [String: DecisionOptionClaims] = [:]
         for o in resolveOptionObjects(content: content, payload: payloadObj) {
-            if let id = string(o["id"]), !id.isEmpty {
-                claimsByOptionId[id] = DecisionEvidenceJsonParser.parseOptionClaims(from: o)
+            if let rawId = string(o["id"]) {
+                let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !id.isEmpty, claimsByOptionId[id] == nil {
+                    claimsByOptionId[id] = DecisionEvidenceJsonParser.parseOptionClaims(from: o)
+                }
             }
         }
         let normalized = DecisionEvidenceValidator.normalizeStoredDecision(

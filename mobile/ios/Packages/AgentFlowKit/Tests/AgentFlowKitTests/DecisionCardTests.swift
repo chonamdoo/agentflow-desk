@@ -169,19 +169,23 @@ final class DecisionCardTests: XCTestCase {
     }
 
     func testSafeWebUrlAndFileLinePathRejectUnsafeInputs() throws {
-        for raw in ["https://example.com/docs/spec", "http://example.org/path?q=1", "https://1.1.1.1/dns"] {
+        for raw in ["https://example.com/docs/spec", "http://example.org/path?q=1", "https://1.1.1.1/dns", "https://[2606:4700:4700::1111]/dns"] {
             XCTAssertNotNil(DecisionEvidenceValidator.safeWebURL(raw), "Expected valid URL: \(raw)")
         }
         let blockedUrls = [
             "javascript:alert(1)", "JAVASCRIPT:alert(1)", "data:text/html,<h1>x</h1>", "file:///etc/passwd",
             "ftp://example.com/file", "https://user:pass@example.com/secret", "https://@example.com/secret",
-            "http://localhost/admin", "http://api.localhost/v1", "http://LOCALHOST./admin",
-            "https://host.local/x", "https://svc.internal/x", "https://node.ts.net/x",
+            "http://localhost/admin", "http://api.localhost/v1", "http://LOCALHOST./admin", "http://localhost../admin",
+            "https://host.local/x", "https://svc.internal/x", "https://node.ts.net/x", "http://example..com/",
             "http://127.0.0.1:8080/x", "http://10.0.0.1/x", "http://169.254.169.254/latest",
             "http://100.64.0.1/", "http://2130706433/", "http://[::1]/x", "http://[fd00::1]/x",
-            "http://[fe80::1]/x", "http://[::ffff:127.0.0.1]/x", "https://example.com/a\nb",
-            "https://example.com/a\tb", "https://example.com/a\u{0000}b", "https://example.com/a\u{001B}b",
-            "https://example.com/a\u{202E}b", "https://example.com/a\u{E0001}b", ""
+            "http://[fe80::1]/x", "http://[::ffff:127.0.0.1]/x", "http://[2606:4700:4700::1111%25lo0]/x",
+            "http://localhost%0a/admin", "http://localhost%00.example.com/", "http://127.0.0.1%09/x",
+            "http://%ef%bd%8c%ef%bd%8f%ef%bd%83%ef%bd%81%ef%bd%8c%ef%bd%88%ef%bd%8f%ef%bd%83%ef%bd%94/",
+            "http://localhost%e3%80%82example.com/", "http://\u{FF4C}\u{FF4F}\u{FF43}\u{FF41}\u{FF4C}\u{FF48}\u{FF4F}\u{FF53}\u{FF54}/",
+            "http://a\u{3002}localhost/", "https://example.com/a\nb", "https://example.com/a\tb",
+            "https://example.com/a\u{0000}b", "https://example.com/a\u{001B}b", "https://example.com/a\u{202E}b",
+            "https://example.com/a\u{E0001}b", ""
         ]
         for raw in blockedUrls {
             XCTAssertNil(DecisionEvidenceValidator.safeWebURL(raw), "Expected blocked URL: \(raw)")
@@ -264,10 +268,22 @@ final class DecisionCardTests: XCTestCase {
             )
         )
         let pres = DecisionCardPresentation(block: block)
+        let longForm = GenUiBlock(
+            id: "blk-long-form", rawKind: GenUiAllowedKind.form.rawValue, agentName: "코딩 봇", title: "장문 폼",
+            fields: (1...4).map { GenUiField(id: "f\($0)", label: "필드 \($0)", value: "") },
+            plainTextFallback: "장문 폼",
+            blockClaims: DecisionOptionClaims(impact: [DecisionEvidenceClaim(text: "4개 필드 영향", evidence: [DecisionEvidenceItem(kind: "file_line", path: "src/f.swift", line: 3)])]),
+            decisionEvidence: DecisionCardEvidence(unverified: [DecisionUnverifiedItem(text: "장문 미확인", field: "impact")])
+        )
+        let readOnlyEntries = [DecisionReadOnlyOptionEntry(id: "opt-1", label: "새 브랜치로 코딩 시작", claims: block.options[0].claims)]
+        XCTAssertGreaterThan(longForm.fields.count, GenUiFrameView.inlineFieldLimit)
+        XCTAssertFalse(DecisionCardPresentation(block: longForm).isEmpty)
         for scheme in [ColorScheme.light, ColorScheme.dark] {
             let root = VStack {
                 GenUiFrameView(block: block)
+                GenUiFrameView(block: longForm)
                 DecisionCardHeaderSectionsView(presentation: pres)
+                DecisionReadOnlyOptionClaimsListView(entries: readOnlyEntries, recommendedOptionId: "opt-1", splitOptionIds: ["opt-1"])
                 DecisionUnverifiedSectionView(items: pres.unverifiedItems, overflowText: pres.unverifiedOverflowText)
             }.environment(\.colorScheme, scheme)
             #if canImport(AppKit)
@@ -278,5 +294,83 @@ final class DecisionCardTests: XCTestCase {
             XCTAssertNotNil(root)
             #endif
         }
+    }
+
+    func testRoundOneHardeningDuplicateIdsOverflowContainerAlignmentCanonicalWireAndWireShapes() throws {
+        let dupBlock = GenUiBlock(
+            id: "blk-dup", rawKind: GenUiAllowedKind.choiceList.rawValue, agentName: "봇", title: "중복 ID",
+            options: [
+                GenUiOption(id: "dup", title: "첫째", subtitle: "", claims: DecisionOptionClaims(pros: [DecisionEvidenceClaim(text: "p1", evidence: [DecisionEvidenceItem(kind: "file_line", path: "a.rs", line: 1)])])),
+                GenUiOption(id: "dup", title: "둘째", subtitle: "", claims: DecisionOptionClaims(pros: [DecisionEvidenceClaim(text: "p2", evidence: [DecisionEvidenceItem(kind: "file_line", path: "b.rs", line: 2)])]))
+            ], plainTextFallback: "중복"
+        )
+        let dupBlockPres = DecisionCardPresentation(block: dupBlock)
+        XCTAssertEqual(dupBlockPres.optionClaimsById["dup"]?.pros.first?.text, "p1")
+
+        let dupRoom = RoomOwnerCard(
+            cardId: "c-dup", kind: .actionProposal, status: .committed,
+            options: [
+                RoomOwnerCardOption(optionId: "dup", actionKind: .startCodingNewBranch, label: "A", claims: DecisionOptionClaims(cons: [DecisionEvidenceClaim(text: "반대 근거", evidence: [DecisionEvidenceItem(kind: "file_line", path: "c.rs", line: 3)])])),
+                RoomOwnerCardOption(optionId: "dup", actionKind: .saveResearchArtifact, label: "B")
+            ],
+            evidenceJson: "{}", evidenceState: .present
+        )
+        XCTAssertEqual(DecisionCardPresentation(roomCard: dupRoom).optionClaimsById["dup"]?.cons.first?.text, "반대 근거")
+
+        let overflowNorm = DecisionEvidenceValidator.normalizeStoredDecision(
+            optionEntries: [], blockClaims: DecisionOptionClaims(),
+            rawEvidence: DecisionCardEvidence(
+                unverified: (1...26).map { DecisionUnverifiedItem(text: "u\($0)") },
+                unverifiedOverflow: Int.max
+            )
+        )
+        XCTAssertEqual(overflowNorm.evidence.unverified.count, 24)
+        XCTAssertEqual(overflowNorm.evidence.unverifiedOverflow, Int.max)
+
+        let nestedPayloadJson = #"""
+        {"blockId":"blk-nested","kind":"choice_list","title":"중첩","options":[],"payload":{
+          "options":[{"id":" opt-a ","title":"A","pros":[{"text":"근거 있음","evidence":[{"kind":"file_line","path":"src/a.rs","line":5}]}]}],
+          "recommendation":{"optionId":"opt-a","reason":"페이로드 추천","evidence":[{"kind":"file_line","path":"src/a.rs","line":5}]},
+          "triangulation":{"mode":"auto","independence":"cross_provider","outcome":"agree","votes":[]}
+        }}
+        """#
+        let nestedBlock = try XCTUnwrap(GenUiActivityMapper.block(from: AgUiActivityItem(id: "genui:blk-nested", activityType: "genui", content: try decodeObj(nestedPayloadJson), timestamp: 1), agentName: "봇"))
+        XCTAssertEqual(nestedBlock.options.first?.id, "opt-a")
+        XCTAssertEqual(nestedBlock.decisionEvidence.recommendation?.optionId, "opt-a")
+        XCTAssertEqual(nestedBlock.decisionEvidence.triangulation?.outcome, .agree)
+
+        XCTAssertNil(DecisionTriangulationOutcome(wireValue: " AGREE "))
+        XCTAssertNil(DecisionTriangulationOutcome(wireValue: "AGREE"))
+        XCTAssertNil(DecisionTriangulationIndependence(wireValue: "CROSS_PROVIDER"))
+        XCTAssertNil(DecisionTriangulationMode(wireValue: "AUTO"))
+        XCTAssertNil(DecisionEvidenceKind(wireValue: "FILE_LINE"))
+
+        let noNoteUnknown = DecisionEvidenceItem(kind: "future\u{202E}_kind", note: nil)
+        XCTAssertEqual(noNoteUnknown.chipLabelKo, "future_kind")
+        XCTAssertEqual(noNoteUnknown.formattedPrimaryText, "")
+        let cleanVote = DecisionTriangulationVote(source: "provider:alt\u{202E}", optionId: "x\u{202E}", evidenceRefs: ["src/a.rs:1\u{202E}"])
+        XCTAssertEqual(cleanVote.sourceLabelKo, "alt 확인")
+
+        let snakeRoom = try decodeRoomCard(#"""
+        {"cardId":"c-snake","kind":"action_proposal","roomId":"room-1","reason":"snake","status":"pending",
+         "optionsJson":"[{\"optionId\":\"o1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"}]","evidence_json":"{}"}
+        """#)
+        XCTAssertEqual(snakeRoom.evidenceState, .missingEvidence)
+        let objRoom = try decodeRoomCard(#"""
+        {"cardId":"c-obj","kind":"action_proposal","roomId":"room-1","reason":"obj","status":"pending",
+         "optionsJson":"[{\"optionId\":\"o1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"}]",
+         "evidenceJson":{"unverified":[{"text":"객체 형태","origin":"agent"}]}}
+        """#)
+        XCTAssertEqual(objRoom.evidenceState, .present)
+        XCTAssertEqual(objRoom.decisionEvidence.unverified.first?.text, "객체 형태")
+
+        let formRecJson = #"""
+        {"blockId":"blk-q2a","kind":"form","title":"Q2A","fields":[{"id":"f1","label":"항목"}],
+         "recommendation":{"optionId":"opt-1","reason":"옵션 없는 폼 추천","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]}}
+        """#
+        let formRecBlock = try XCTUnwrap(GenUiActivityMapper.block(from: AgUiActivityItem(id: "genui:blk-q2a", activityType: "genui", content: try decodeObj(formRecJson), timestamp: 1), agentName: "봇"))
+        XCTAssertNil(formRecBlock.decisionEvidence.recommendation)
+        XCTAssertEqual(formRecBlock.decisionEvidence.unverified.first?.code, "option_mismatch")
+        XCTAssertEqual(DecisionCardPresentation(block: formRecBlock).unverifiedItems.first?.codeNote, "(추천 대상 옵션 없음)")
     }
 }

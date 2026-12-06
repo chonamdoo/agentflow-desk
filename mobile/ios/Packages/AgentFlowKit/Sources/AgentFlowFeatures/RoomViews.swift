@@ -982,6 +982,7 @@ public struct RoomDetailView: View {
 
             if isSettled {
                 if !decisionPresentation.isEmpty {
+                    readOnlyOptionClaimsView(card: card, presentation: decisionPresentation)
                     DecisionUnverifiedSectionView(
                         items: decisionPresentation.unverifiedItems,
                         overflowText: decisionPresentation.unverifiedOverflowText
@@ -997,6 +998,7 @@ public struct RoomDetailView: View {
                     .accessibilityIdentifier("room-owner-card-settled-\(card.cardId)")
             } else if !canMutate {
                 if !decisionPresentation.isEmpty {
+                    readOnlyOptionClaimsView(card: card, presentation: decisionPresentation)
                     DecisionUnverifiedSectionView(
                         items: decisionPresentation.unverifiedItems,
                         overflowText: decisionPresentation.unverifiedOverflowText
@@ -1143,6 +1145,28 @@ public struct RoomDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard(borderColor: borderColor)
         .accessibilityIdentifier("room-owner-card-\(card.cardId)")
+    }
+
+    @ViewBuilder
+    private func readOnlyOptionClaimsView(
+        card: RoomOwnerCard,
+        presentation: DecisionCardPresentation
+    ) -> some View {
+        let entries: [DecisionReadOnlyOptionEntry] = {
+            var seen: Set<String> = []
+            return card.options.compactMap { option in
+                guard option.actionKind != .dismiss,
+                      seen.insert(option.optionId).inserted,
+                      let claims = presentation.optionClaimsById[option.optionId],
+                      !claims.isEmpty else { return nil }
+                return DecisionReadOnlyOptionEntry(id: option.optionId, label: option.actionKind.labelKo, claims: claims)
+            }
+        }()
+        DecisionReadOnlyOptionClaimsListView(
+            entries: entries,
+            recommendedOptionId: presentation.recommendation?.optionId,
+            splitOptionIds: presentation.triangulation?.splitHighlightedOptionIds ?? []
+        )
     }
 
     @ViewBuilder

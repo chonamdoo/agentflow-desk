@@ -70,7 +70,7 @@ public struct GenUiFrameView: View {
                 }
 
                 if kind == .form && isLongForm {
-                    longFormRow(palette: palette)
+                    formDecisionBody(palette: palette, isCollapsed: true)
                 } else {
                     content(for: kind, palette: palette)
                 }
@@ -148,7 +148,7 @@ public struct GenUiFrameView: View {
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
                     }
-                    fieldList(palette: palette)
+                    formDecisionBody(palette: palette)
                 }
                 .padding(.horizontal, AgentFlowSpace.u4)
                 .padding(.top, AgentFlowSpace.u4)
@@ -231,25 +231,35 @@ public struct GenUiFrameView: View {
     }
 
     @ViewBuilder
+    private func formDecisionBody(palette: AgentFlowPalette, isCollapsed: Bool = false) -> some View {
+        let decisionPresentation = DecisionCardPresentation(block: block)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            if !decisionPresentation.isEmpty {
+                DecisionCardHeaderSectionsView(presentation: decisionPresentation)
+                if let blockClaims = decisionPresentation.blockClaims {
+                    DecisionOptionClaimsView(claims: blockClaims)
+                }
+            }
+            if isCollapsed {
+                longFormRow(palette: palette)
+            } else {
+                fieldList(palette: palette)
+            }
+            if !decisionPresentation.isEmpty {
+                DecisionUnverifiedSectionView(
+                    items: decisionPresentation.unverifiedItems,
+                    overflowText: decisionPresentation.unverifiedOverflowText
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
     private func content(for kind: GenUiAllowedKind, palette: AgentFlowPalette) -> some View {
         let decisionPresentation = DecisionCardPresentation(block: block)
         switch kind {
         case .form:
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                if !decisionPresentation.isEmpty {
-                    DecisionCardHeaderSectionsView(presentation: decisionPresentation)
-                    if let blockClaims = decisionPresentation.blockClaims {
-                        DecisionOptionClaimsView(claims: blockClaims)
-                    }
-                }
-                fieldList(palette: palette)
-                if !decisionPresentation.isEmpty {
-                    DecisionUnverifiedSectionView(
-                        items: decisionPresentation.unverifiedItems,
-                        overflowText: decisionPresentation.unverifiedOverflowText
-                    )
-                }
-            }
+            formDecisionBody(palette: palette)
 
         case .choiceList:
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {

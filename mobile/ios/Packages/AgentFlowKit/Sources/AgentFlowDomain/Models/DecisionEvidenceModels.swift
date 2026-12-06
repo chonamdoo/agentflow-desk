@@ -3,7 +3,7 @@ import Foundation
 
 public enum DecisionEvidenceKind: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
     case fileLine = "file_line", commandOutput = "command_output", measuredValue = "measured_value", link = "link"
-    public init?(wireValue: String?) { self.init(rawValue: wireValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "") }
+    public init?(wireValue: String?) { guard let wireValue else { return nil }; self.init(rawValue: wireValue) }
     public var chipLabelKo: String {
         switch self { case .fileLine: return "파일"; case .commandOutput: return "명령"; case .measuredValue: return "실측"; case .link: return "링크" }
     }
@@ -25,7 +25,7 @@ public struct DecisionEvidenceItem: Codable, Sendable, Equatable, Hashable {
     }
 
     public var knownKind: DecisionEvidenceKind? { DecisionEvidenceKind(wireValue: kind) }
-    public var chipLabelKo: String { knownKind?.chipLabelKo ?? kind.trimmingCharacters(in: .whitespacesAndNewlines) }
+    public var chipLabelKo: String { knownKind?.chipLabelKo ?? DecisionEvidenceValidator.cleanText(kind, preserveNewlines: false) }
     public var safeExternalURL: URL? { knownKind == .link ? url.flatMap(DecisionEvidenceValidator.safeWebURL) : nil }
 
     public var formattedPrimaryText: String {
@@ -46,8 +46,7 @@ public struct DecisionEvidenceItem: Codable, Sendable, Equatable, Hashable {
         case .link:
             return safeExternalURL?.absoluteString ?? ""
         case nil:
-            let cleaned = note.map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) } ?? ""
-            return cleaned.isEmpty ? chipLabelKo : cleaned
+            return note.map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) } ?? ""
         }
     }
 
@@ -93,7 +92,7 @@ public struct DecisionUnverifiedItem: Codable, Sendable, Equatable, Hashable {
         self.text = text; self.optionId = optionId; self.field = field; self.origin = origin; self.code = code
     }
     public var fieldLabelKo: String? {
-        switch field?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch field {
         case "impact": return DecisionCardCopy.impactLabel
         case "pros": return DecisionCardCopy.prosLabel
         case "cons": return DecisionCardCopy.consLabel
@@ -102,7 +101,7 @@ public struct DecisionUnverifiedItem: Codable, Sendable, Equatable, Hashable {
         }
     }
     public var codeNoteKo: String? {
-        switch code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        switch code {
         case "invalid_evidence": return DecisionCardCopy.invalidEvidenceCodeNote
         case "option_mismatch": return DecisionCardCopy.optionMismatchCodeNote
         case "evidence_rejected": return DecisionCardCopy.evidenceRejectedCodeNote
@@ -113,18 +112,18 @@ public struct DecisionUnverifiedItem: Codable, Sendable, Equatable, Hashable {
 
 public enum DecisionTriangulationMode: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
     case off, auto, manual
-    public init?(wireValue: String?) { self.init(rawValue: wireValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "") }
+    public init?(wireValue: String?) { guard let wireValue else { return nil }; self.init(rawValue: wireValue) }
 }
 
 public enum DecisionTriangulationIndependence: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
     case crossProvider = "cross_provider", sameProvider = "same_provider"
-    public init?(wireValue: String?) { self.init(rawValue: wireValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "") }
+    public init?(wireValue: String?) { guard let wireValue else { return nil }; self.init(rawValue: wireValue) }
     public var labelKo: String { self == .crossProvider ? "교차 프로바이더 확인" : "같은 프로바이더 확인" }
 }
 
 public enum DecisionTriangulationOutcome: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
     case agree, split, abstain
-    public init?(wireValue: String?) { self.init(rawValue: wireValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "") }
+    public init?(wireValue: String?) { guard let wireValue else { return nil }; self.init(rawValue: wireValue) }
     public var labelKo: String {
         switch self { case .agree: return "합의"; case .split: return "갈림"; case .abstain: return "교차 확인 실패" }
     }
@@ -138,15 +137,14 @@ public struct DecisionTriangulationVote: Codable, Sendable, Equatable, Hashable 
         self.source = source; self.optionId = optionId; self.reason = reason; self.evidenceRefs = evidenceRefs
     }
     public var sourceLabelKo: String {
-        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = trimmed.lowercased()
-        if lower == "proposer" { return "제안자" }
-        if lower == "paraphrase" { return "재질문 확인" }
-        if lower.hasPrefix("provider:") {
-            let p = String(trimmed.dropFirst("provider:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = DecisionEvidenceValidator.cleanText(source, preserveNewlines: false)
+        if cleaned == "proposer" { return "제안자" }
+        if cleaned == "paraphrase" { return "재질문 확인" }
+        if cleaned.hasPrefix("provider:") {
+            let p = DecisionEvidenceValidator.cleanText(String(cleaned.dropFirst("provider:".count)), preserveNewlines: false)
             return p.isEmpty ? "다른 프로바이더" : "\(p) 확인"
         }
-        return trimmed.isEmpty ? DecisionCardCopy.triangulationSectionLabel : trimmed
+        return cleaned.isEmpty ? DecisionCardCopy.triangulationSectionLabel : cleaned
     }
 }
 
@@ -174,16 +172,16 @@ public struct DecisionCardTriangulation: Codable, Sendable, Equatable, Hashable 
     public var isAgreement: Bool { outcome.isAgreement }
     public var splitHighlightedOptionIds: Set<String> {
         guard outcome == .split else { return [] }
-        return Set(votes.map { $0.optionId.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        return Set(votes.map { DecisionEvidenceValidator.cleanText($0.optionId, preserveNewlines: false) }.filter { !$0.isEmpty })
     }
     public var splitDifferingEvidenceRefs: [String] {
         guard outcome == .split, votes.count >= 2 else { return [] }
-        let sets = votes.map { Set($0.evidenceRefs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }) }
+        let sets = votes.map { Set($0.evidenceRefs.map { DecisionEvidenceValidator.cleanText($0, preserveNewlines: false) }.filter { !$0.isEmpty }) }
         var seen: Set<String> = []
         var differing: [String] = []
         for vote in votes {
             for raw in vote.evidenceRefs {
-                let ref = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                let ref = DecisionEvidenceValidator.cleanText(raw, preserveNewlines: false)
                 if !ref.isEmpty, seen.insert(ref).inserted, !sets.allSatisfy({ $0.contains(ref) }) { differing.append(ref) }
             }
         }
@@ -303,23 +301,30 @@ public enum DecisionEvidenceValidator {
               components.user == nil, components.password == nil else { return nil }
         let afterScheme = trimmed.dropFirst(scheme.count + 3)
         let authorityEnd = afterScheme.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? afterScheme.endIndex
-        guard !afterScheme[..<authorityEnd].contains("@"), let rawHost = components.host, !rawHost.isEmpty else { return nil }
+        guard !afterScheme[..<authorityEnd].contains("@"),
+              let encodedHost = components.percentEncodedHost, !encodedHost.isEmpty, !encodedHost.contains("%"),
+              let rawHost = components.host, !rawHost.isEmpty, !hasDisallowedControlOrHiddenChar(rawHost) else { return nil }
         let host = (rawHost.hasPrefix("[") && rawHost.hasSuffix("]")) ? String(rawHost.dropFirst().dropLast()) : rawHost
         if host.contains(":") {
             guard let segments = parseIPv6Segments(host), !isForbiddenIPv6(segments) else { return nil }
             return url
         }
-        let domain = host.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-        guard !domain.isEmpty else { return nil }
+        let normalizedHost = host.hasSuffix(".") ? String(host.dropLast()) : host
+        guard !normalizedHost.isEmpty else { return nil }
+        let isAsciiDns = normalizedHost.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 0x61 && v <= 0x7A) || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x30 && v <= 0x39) || v == 0x2D || v == 0x2E
+        }
+        guard isAsciiDns, normalizedHost.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ !$0.isEmpty }) else { return nil }
+        let domain = normalizedHost.lowercased()
         if let ipv4 = parseFlexibleIPv4(domain) { return isForbiddenIPv4(ipv4) ? nil : url }
         if domain == "localhost" || [".localhost", ".local", ".internal", ".ts.net"].contains(where: { domain.hasSuffix($0) }) { return nil }
         return url
     }
 
     public static func isValidStoredEvidenceItem(_ item: DecisionEvidenceItem) -> Bool {
-        let trimmedKind = item.kind.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKind.isEmpty else { return false }
-        switch DecisionEvidenceKind(wireValue: trimmedKind) {
+        switch DecisionEvidenceKind(wireValue: item.kind) {
         case .fileLine:
             guard let path = item.path, validateFileLinePath(path) != nil,
                   let line = item.line, (1...maxEvidenceLine).contains(line) else { return false }
@@ -332,7 +337,7 @@ public enum DecisionEvidenceValidator {
             return !cleanText(item.metric ?? "", preserveNewlines: false).isEmpty
                 && !cleanText(item.value ?? "", preserveNewlines: false).isEmpty
         case .link: return item.url.flatMap(safeWebURL) != nil
-        case nil: return true
+        case nil: return !cleanText(item.kind, preserveNewlines: false).isEmpty
         }
     }
 
@@ -341,11 +346,12 @@ public enum DecisionEvidenceValidator {
         blockClaims: DecisionOptionClaims,
         rawEvidence: DecisionCardEvidence
     ) -> (options: [(id: String, claims: DecisionOptionClaims)], blockClaims: DecisionOptionClaims, evidence: DecisionCardEvidence) {
-        let validIds = Set(optionEntries.map(\.id).filter { !$0.isEmpty })
+        let validIds = Set(optionEntries.map { $0.id.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         var moved: [DecisionUnverifiedItem] = []
         let outOptions = optionEntries.map { entry -> (id: String, claims: DecisionOptionClaims) in
-            let optId = entry.id.isEmpty ? nil : entry.id
-            return (entry.id, DecisionOptionClaims(
+            let trimmedId = entry.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let optId = trimmedId.isEmpty ? nil : trimmedId
+            return (trimmedId, DecisionOptionClaims(
                 impact: filterClaims(entry.claims.impact, optionId: optId, field: "impact", moved: &moved),
                 pros: filterClaims(entry.claims.pros, optionId: optId, field: "pros", moved: &moved),
                 cons: filterClaims(entry.claims.cons, optionId: optId, field: "cons", moved: &moved)
@@ -379,7 +385,8 @@ public enum DecisionEvidenceValidator {
         } + moved
         var overflow = rawEvidence.unverifiedOverflow
         if unverified.count > maxUnverifiedItems {
-            overflow += unverified.count - maxUnverifiedItems
+            let (sum, didOverflow) = overflow.addingReportingOverflow(unverified.count - maxUnverifiedItems)
+            overflow = didOverflow ? Int.max : sum
             unverified = Array(unverified.prefix(maxUnverifiedItems))
         }
         return (outOptions, outBlock, DecisionCardEvidence(
@@ -421,9 +428,8 @@ public enum DecisionEvidenceValidator {
     }
 
     private static func parseIPv6Segments(_ host: String) -> [UInt16]? {
-        let bare = host.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? host
         var addr = in6_addr()
-        guard bare.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else { return nil }
+        guard host.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else { return nil }
         return withUnsafeBytes(of: &addr) { raw in
             (0..<8).map { (UInt16(raw[$0 * 2]) << 8) | UInt16(raw[$0 * 2 + 1]) }
         }
@@ -465,7 +471,7 @@ public struct DecisionCardPresentation: Sendable, Equatable, Hashable {
             self.outcome = triangulation.outcome; self.outcomeLabel = triangulation.outcome.labelKo
             self.independenceLabel = triangulation.independence?.labelKo; self.isAgreement = triangulation.isAgreement
             self.votes = triangulation.votes.map { v in
-                let id = v.optionId.trimmingCharacters(in: .whitespacesAndNewlines)
+                let id = DecisionEvidenceValidator.cleanText(v.optionId, preserveNewlines: false)
                 return TriangulationVoteDisplay(sourceLabel: v.sourceLabelKo, optionId: id, optionLabel: optionLabelsById[id] ?? id, reason: DecisionEvidenceValidator.cleanText(v.reason, preserveNewlines: false))
             }
             self.splitHighlightedOptionIds = triangulation.splitHighlightedOptionIds
@@ -481,7 +487,7 @@ public struct DecisionCardPresentation: Sendable, Equatable, Hashable {
         public init(item: DecisionUnverifiedItem, optionLabelsById: [String: String]) {
             self.text = item.text
             let optLabel: String? = item.optionId.flatMap { id -> String? in
-                let t = id.trimmingCharacters(in: .whitespacesAndNewlines)
+                let t = DecisionEvidenceValidator.cleanText(id, preserveNewlines: false)
                 return t.isEmpty ? nil : (optionLabelsById[t] ?? t)
             }
             let parts = [optLabel, item.fieldLabelKo].compactMap { $0?.isEmpty == false ? $0 : nil }
@@ -505,8 +511,8 @@ public struct DecisionCardPresentation: Sendable, Equatable, Hashable {
 
     public init(block: GenUiBlock) {
         self.init(
-            optionLabelsById: Dictionary(uniqueKeysWithValues: block.options.map { ($0.id, $0.title) }),
-            optionClaimsById: Dictionary(uniqueKeysWithValues: block.options.compactMap { $0.claims.isEmpty ? nil : ($0.id, $0.claims) }),
+            optionLabelsById: Dictionary(block.options.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first }),
+            optionClaimsById: Dictionary(block.options.compactMap { $0.claims.isEmpty ? nil : ($0.id, $0.claims) }, uniquingKeysWith: { first, _ in first }),
             blockClaims: block.blockClaims.isEmpty ? nil : block.blockClaims,
             evidence: block.decisionEvidence, showsMissingEvidenceNotice: false
         )
@@ -514,8 +520,8 @@ public struct DecisionCardPresentation: Sendable, Equatable, Hashable {
 
     public init(roomCard: RoomOwnerCard) {
         self.init(
-            optionLabelsById: Dictionary(uniqueKeysWithValues: roomCard.options.map { ($0.optionId, $0.actionKind.labelKo) }),
-            optionClaimsById: Dictionary(uniqueKeysWithValues: roomCard.options.compactMap { $0.claims.isEmpty ? nil : ($0.optionId, $0.claims) }),
+            optionLabelsById: Dictionary(roomCard.options.map { ($0.optionId, $0.actionKind.labelKo) }, uniquingKeysWith: { first, _ in first }),
+            optionClaimsById: Dictionary(roomCard.options.compactMap { $0.claims.isEmpty ? nil : ($0.optionId, $0.claims) }, uniquingKeysWith: { first, _ in first }),
             blockClaims: nil, evidence: roomCard.decisionEvidence,
             showsMissingEvidenceNotice: roomCard.evidenceState == .missingEvidence
         )
@@ -527,7 +533,8 @@ public struct DecisionCardPresentation: Sendable, Equatable, Hashable {
     ) {
         self.showsMissingEvidenceNotice = showsMissingEvidenceNotice
         self.recommendation = evidence.recommendation.map {
-            RecommendationDisplay(optionId: $0.optionId, optionLabel: optionLabelsById[$0.optionId] ?? $0.optionId, reason: $0.reason, evidence: $0.evidence)
+            let cleanOptId = DecisionEvidenceValidator.cleanText($0.optionId, preserveNewlines: false)
+            return RecommendationDisplay(optionId: cleanOptId, optionLabel: optionLabelsById[cleanOptId] ?? cleanOptId, reason: $0.reason, evidence: $0.evidence)
         }
         self.triangulation = evidence.triangulation.map { TriangulationDisplay(triangulation: $0, optionLabelsById: optionLabelsById) }
         self.blockClaims = blockClaims; self.optionClaimsById = optionClaimsById
@@ -579,7 +586,9 @@ public struct DecisionCardPresentation: Sendable, Equatable, Hashable {
 
     private func appendEvidence(_ items: [DecisionEvidenceItem], to texts: inout [String]) {
         for item in items {
-            texts += [item.chipLabelKo, item.formattedPrimaryText]
+            texts.append(item.chipLabelKo)
+            let primary = item.formattedPrimaryText
+            if !primary.isEmpty { texts.append(primary) }
             if let secondary = item.formattedSecondaryText { texts.append(secondary) }
         }
     }
