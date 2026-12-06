@@ -66,19 +66,20 @@ pub use a2ui::{
     validate_and_classify_a2ui_surface,
 };
 pub use af_ops::{
-    AbortTarget, AfAbortOutcome, AfCheckCompositionRequest, AfCheckCompositionResponse,
-    AfCompositionDetailResponse, AfCompositionDisposition, AfCompositionExpandedEdge,
-    AfCompositionExpandedNode, AfCompositionFinding, AfCompositionItem, AfCompositionKitStatus,
-    AfCompositionListResponse, AfCompositionNodeSummary, AfCompositionSource,
-    AfDeleteCompositionResponse, AfKitSummary, AfOperationResult, AfProjectRef,
-    AfProjectRegistration, AfProjectRemoveOutcome, AfSaveCompositionOutcome,
-    AfSaveCompositionRequest, AfSaveCompositionResponse, AfStartRefusalDiagnostic,
-    AfStartRunOutcome, AfStartRunRequest, CloneProjectResponse, ProjectAddFailure,
-    ProjectRemoveBlocker, ProjectRemoveErrorCode, V1RegistrationDiagnostic,
-    classify_project_remove_blocker, classify_project_remove_op, parse_af_abort_outcome,
-    parse_project_remove_error_code, parse_project_remove_http_blocker,
-    parse_v1_registration_refusal, project_busy_error_message_ko, validate_composition_id,
-    validate_project_id,
+    AbortTarget, AfAbortOutcome, AfAttachRetryCleared, AfAttachRetryRequest, AfAttachRetryResponse,
+    AfCheckCompositionRequest, AfCheckCompositionResponse, AfCompositionDetailResponse,
+    AfCompositionDisposition, AfCompositionExpandedEdge, AfCompositionExpandedNode,
+    AfCompositionFinding, AfCompositionItem, AfCompositionKitStatus, AfCompositionListResponse,
+    AfCompositionNodeSummary, AfCompositionSource, AfDeleteCompositionResponse, AfKitSummary,
+    AfOperationResult, AfProjectRef, AfProjectRegistration, AfProjectRemoveOutcome,
+    AfSaveCompositionOutcome, AfSaveCompositionRequest, AfSaveCompositionResponse,
+    AfStartRefusalDiagnostic, AfStartRunOutcome, AfStartRunRequest, CloneProjectResponse,
+    ProjectAddFailure, ProjectRemoveBlocker, ProjectRemoveErrorCode, V1RegistrationDiagnostic,
+    classify_project_remove_blocker, classify_project_remove_op, find_card_attach_blocked,
+    find_run_attach_blocked, format_attach_blocked_reason, format_attach_retry_cleared,
+    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_error_code,
+    parse_project_remove_http_blocker, parse_v1_registration_refusal,
+    project_busy_error_message_ko, validate_composition_id, validate_project_id,
 };
 pub use agent_config::{
     AgentConfigDiffResponse, AgentConfigFileContent, AgentConfigFileDescriptor,
@@ -174,8 +175,8 @@ pub use health_studio::{
     is_class_b_off_value, is_oncall_repro_disabled,
 };
 pub use inbox::{
-    ApprovalDecider, ApprovalDecision, DismissInboxResponse, InboxItem, InboxItemKind,
-    InboxItemStatus, InboxNotify, InboxPriority, RuntimeResponse,
+    AF_INBOX_READ_ONLY_CODE, ApprovalDecider, ApprovalDecision, DismissInboxResponse, InboxItem,
+    InboxItemKind, InboxItemStatus, InboxNotify, InboxPriority, RuntimeResponse,
 };
 pub use liveness::{
     BotWorkloadScope, BrokenStreamKind, NON_CODING_MAX_RECOVERY_ATTEMPTS, PROBE_INTERVAL_MS,
@@ -310,13 +311,13 @@ pub use transcript_repair::{
     with_stored_answers, without_waiting_placeholders,
 };
 pub use types::{
-    AfAttempt, AfCard, AfHoldState, AfPrRow, AfProjectState, AfRequestRow, AfRun, AfRunLock,
-    AfRunWaiting, AfState, DiffAgainst, DiffChange, DiffFile, DiffResult, DiffScope, DiffTurn,
-    GitHubRepo, HealthResponse, HostMode, HostResumeResponse, HostStatusResponse, IngressKind,
-    ModelRefreshDto, Project, ProviderCapabilitiesDto, ProviderDescriptorDto, ProviderInfo,
-    ProviderRegistry, RawEventEnvelope, ResyncReason, RunnerConnectionStatus, RunnerRecord,
-    RunnerState, ServerErrorInfo, Session, SessionScope, SessionStatus, Snapshot, SnapshotFeatures,
-    WsClientMessage, WsServerMessage,
+    AfAttachBlocked, AfAttachState, AfAttempt, AfCard, AfHoldState, AfPrRow, AfProjectState,
+    AfRequestRow, AfRun, AfRunLock, AfRunWaiting, AfState, DiffAgainst, DiffChange, DiffFile,
+    DiffResult, DiffScope, DiffTurn, GitHubRepo, HealthResponse, HostMode, HostResumeResponse,
+    HostStatusResponse, IngressKind, ModelRefreshDto, Project, ProviderCapabilitiesDto,
+    ProviderDescriptorDto, ProviderInfo, ProviderRegistry, RawEventEnvelope, ResyncReason,
+    RunnerConnectionStatus, RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope,
+    SessionStatus, Snapshot, SnapshotFeatures, WsClientMessage, WsServerMessage,
 };
 pub use usage::{
     ServerTranscriptSearchHit, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,

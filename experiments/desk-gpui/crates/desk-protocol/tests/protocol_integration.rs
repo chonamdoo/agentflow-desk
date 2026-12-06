@@ -4,21 +4,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use desk_protocol::{
-    ApprovalDecision, ConnectionState, DeskClient, DeskConfig, DeskError, DiffScope,
-    InboxItemKind, InboxItemStatus, Item, OutputOrigin, PtyBinding, PtyBindingStore, PtyClient,
-    PtyEvent, RealtimeClient, RealtimeNotice, RealtimeOptions, ResyncReason, RuntimeResponse,
-    SendMessageStatus, SessionStatus, StartSessionOutcome, StartSessionRequest, ToolKind,
-    TranscriptSearchQuery, TranscriptSearchRole, WhenBusy, WorktreeCleanupStatus,
-    discover_local_desk,
+    AF_INBOX_READ_ONLY_CODE, AfAttachRetryCleared, AfAttachRetryRequest, ApprovalDecision,
+    ConnectionState, DeskClient, DeskConfig, DeskError, DiffScope, InboxItemKind, InboxItemStatus,
+    Item, OutputOrigin, PtyBinding, PtyBindingStore, PtyClient, PtyEvent, RealtimeClient,
+    RealtimeNotice, RealtimeOptions, ResyncReason, RuntimeResponse, SendMessageStatus,
+    SessionStatus, StartSessionOutcome, StartSessionRequest, ToolKind, TranscriptSearchQuery,
+    TranscriptSearchRole, WhenBusy, WorktreeCleanupStatus, discover_local_desk,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Notify, mpsc};
-use tokio_tungstenite::{accept_async, accept_hdr_async};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::{accept_async, accept_hdr_async};
 
 const TEST_TOKEN: &str = "install-token-test-139";
 
@@ -49,6 +49,7 @@ struct MockServerState {
     archive_requests: Vec<(String, Value)>,
     search_requests: Vec<String>,
     health_auth_headers: Vec<Option<String>>,
+    attach_retry_requests: Vec<Value>,
 }
 
 impl Default for MockServerState {
@@ -80,6 +81,7 @@ impl Default for MockServerState {
             archive_requests: Vec::new(),
             search_requests: Vec::new(),
             health_auth_headers: Vec::new(),
+            attach_retry_requests: Vec::new(),
         }
     }
 }
@@ -399,6 +401,59 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockServerState>>) {
         return;
     }
 
+    if method == "POST" && path == "/api/af/attach/retry" {
+        let parsed_body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        state
+            .lock()
+            .await
+            .attach_retry_requests
+            .push(parsed_body.clone());
+        let project = parsed_body
+            .get("project")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let card = parsed_body
+            .get("card")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if project == "boot-hold" {
+            let _ = write_http_response(
+                &mut stream,
+                409,
+                &json!({
+                    "error": {
+                        "code": "host_boot_hold",
+                        "message": "host is in boot-hold"
+                    }
+                }),
+            )
+            .await;
+            return;
+        }
+        if project == "stopped-loop" {
+            let _ = write_http_response(
+                &mut stream,
+                409,
+                &json!({
+                    "error": {
+                        "code": "attach_loop_not_running",
+                        "message": "attach loop is not running"
+                    }
+                }),
+            )
+            .await;
+            return;
+        }
+        let cleared = if card == "card:empty" {
+            json!([])
+        } else {
+            json!(["stalled"])
+        };
+        let _ =
+            write_http_response(&mut stream, 200, &json!({ "ok": true, "cleared": cleared })).await;
+        return;
+    }
+
     if method == "POST" && path.starts_with("/api/inbox/") && path.ends_with("/resolve") {
         let item_id = path
             .trim_start_matches("/api/inbox/")
@@ -456,8 +511,16 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockServerState>>) {
                     .collect()
             })
             .unwrap_or_default();
-        let non_af: Vec<String> = ids.iter().filter(|id| !id.starts_with("af:")).cloned().collect();
-        let af_ids: Vec<String> = ids.iter().filter(|id| id.starts_with("af:")).cloned().collect();
+        let non_af: Vec<String> = ids
+            .iter()
+            .filter(|id| !id.starts_with("af:"))
+            .cloned()
+            .collect();
+        let af_ids: Vec<String> = ids
+            .iter()
+            .filter(|id| id.starts_with("af:"))
+            .cloned()
+            .collect();
         let mut resp = json!({
             "dismissed": non_af.len(),
             "ids": non_af,
@@ -626,11 +689,7 @@ async fn write_http_response(
     stream.flush().await
 }
 
-async fn handle_ws(
-    stream: TcpStream,
-    state: Arc<Mutex<MockServerState>>,
-    notify: Arc<Notify>,
-) {
+async fn handle_ws(stream: TcpStream, state: Arc<Mutex<MockServerState>>, notify: Arc<Notify>) {
     let mut captured_uri = String::new();
     let mut authorized = false;
     let expected_auth = format!("Bearer {TEST_TOKEN}");
@@ -735,7 +794,9 @@ async fn handle_realtime_ws(
                         }
                     ]
                 });
-                let _ = write.send(Message::Text(inbox_msg.to_string().into())).await;
+                let _ = write
+                    .send(Message::Text(inbox_msg.to_string().into()))
+                    .await;
             }
             let mut events = vec![
                 json!({
@@ -852,9 +913,12 @@ async fn handle_pty_ws(
     notify.notify_waiters();
 
     let Some(pty_id) = pty_id else {
-        let opened = "\u{0000}{\"type\":\"opened\",\"ptyId\":\"pty-new-1\",\"pid\":5151,\"attached\":false}";
+        let opened =
+            "\u{0000}{\"type\":\"opened\",\"ptyId\":\"pty-new-1\",\"pid\":5151,\"attached\":false}";
         let _ = write.send(Message::Text(opened.to_string().into())).await;
-        let _ = write.send(Message::Text("NEW_PTY_LIVE_LINE\r\n".into())).await;
+        let _ = write
+            .send(Message::Text("NEW_PTY_LIVE_LINE\r\n".into()))
+            .await;
         while let Some(msg) = read.next().await {
             match msg {
                 Ok(Message::Text(text)) => {
@@ -1247,8 +1311,7 @@ async fn realtime_client_handles_server_restarted_epoch_reset() {
                     .to_ascii_lowercase()
                     .contains("upgrade: websocket")
                 {
-                    let Ok(ws) = accept_async(stream).await
-                    else {
+                    let Ok(ws) = accept_async(stream).await else {
                         return;
                     };
                     let (mut write, mut read) = ws.split();
@@ -1323,7 +1386,10 @@ async fn unauthorized_requests_fail_explicitly() {
     let client = DeskClient::new(wrong_cfg).unwrap();
 
     let http_err = client.get_snapshot().await.unwrap_err();
-    assert!(matches!(http_err, DeskError::HttpStatus { status: 401, .. }));
+    assert!(matches!(
+        http_err,
+        DeskError::HttpStatus { status: 401, .. }
+    ));
 
     let pty_err = PtyClient::attach_existing(&client, "pty-1", 80, 24)
         .await
@@ -1607,7 +1673,10 @@ async fn transcript_snapshot_send_interrupt_and_ws_notice_work() {
     let cfg = DeskConfig::new(&url, TEST_TOKEN).unwrap();
     let client = DeskClient::new(cfg).unwrap();
 
-    let snap = client.get_session_snapshot("sess-1", Some(25)).await.unwrap();
+    let snap = client
+        .get_session_snapshot("sess-1", Some(25))
+        .await
+        .unwrap();
     assert_eq!(snap.items.len(), 2);
     assert!(matches!(
         &snap.items[0].item,
@@ -1629,7 +1698,9 @@ async fn transcript_snapshot_send_interrupt_and_ws_notice_work() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {
         if let Ok(RealtimeNotice::SessionTranscriptChanged { session_id }) =
-            tokio::time::timeout(Duration::from_millis(50), notices.recv()).await.unwrap_or(Err(tokio::sync::broadcast::error::RecvError::Closed))
+            tokio::time::timeout(Duration::from_millis(50), notices.recv())
+                .await
+                .unwrap_or(Err(tokio::sync::broadcast::error::RecvError::Closed))
         {
             seen.push(session_id);
             if seen.iter().any(|s| s == "sess-1") && seen.iter().any(|s| s == "sess-live-agent") {
@@ -1743,10 +1814,11 @@ async fn inbox_ws_updates_and_rest_actions_preserve_server_errors() {
         .resolve_inbox_item("af:run-1:hold", json!({ "status": "resolved" }))
         .await
         .unwrap_err();
+    assert!(af_err.is_af_inbox_read_only());
     match af_err {
         DeskError::HttpStatus { status, message } => {
             assert_eq!(status, 409);
-            assert!(message.contains("af_inbox_read_only"));
+            assert!(message.contains(AF_INBOX_READ_ONLY_CODE));
         }
         other => panic!("expected HttpStatus 409, got {other:?}"),
     }
@@ -2003,9 +2075,78 @@ async fn probe_health_times_out_fast_on_stalled_loopback_socket() {
     let elapsed = started.elapsed();
 
     accept_task.abort();
-    assert!(matches!(err, DeskError::Transport(_)), "unexpected err: {err:?}");
+    assert!(
+        matches!(err, DeskError::Transport(_)),
+        "unexpected err: {err:?}"
+    );
     assert!(
         elapsed < Duration::from_secs(5),
         "probe_health took too long on hung socket: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn attach_retry_posts_project_and_card_and_parses_cleared() {
+    let state = Arc::new(Mutex::new(MockServerState::default()));
+    let (base_url, _notify) = spawn_mock_server(state.clone()).await;
+    let config = DeskConfig::new(&base_url, TEST_TOKEN).unwrap();
+    let client = DeskClient::new(config).unwrap();
+
+    let resp = client
+        .retry_af_attach(&AfAttachRetryRequest {
+            project: "proj-1".to_string(),
+            card: "card:42".to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(resp.ok);
+    assert_eq!(resp.cleared, vec![AfAttachRetryCleared::Stalled]);
+
+    let empty_resp = client
+        .retry_af_attach(&AfAttachRetryRequest {
+            project: "proj-1".to_string(),
+            card: "card:empty".to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(empty_resp.ok);
+    assert!(empty_resp.cleared.is_empty());
+
+    let hold_err = client
+        .retry_af_attach(&AfAttachRetryRequest {
+            project: "boot-hold".to_string(),
+            card: "card:42".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(hold_err.is_host_boot_hold());
+
+    let loop_err = client
+        .retry_af_attach(&AfAttachRetryRequest {
+            project: "stopped-loop".to_string(),
+            card: "card:42".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(loop_err.is_attach_loop_not_running());
+
+    let empty_err = client
+        .retry_af_attach(&AfAttachRetryRequest {
+            project: " ".to_string(),
+            card: "card:42".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(empty_err, DeskError::InvalidConfig(_)));
+
+    let recorded = state.lock().await.attach_retry_requests.clone();
+    assert_eq!(recorded.len(), 4);
+    assert_eq!(
+        recorded[0],
+        json!({ "project": "proj-1", "card": "card:42" })
+    );
+    assert_eq!(
+        recorded[1],
+        json!({ "project": "proj-1", "card": "card:empty" })
     );
 }

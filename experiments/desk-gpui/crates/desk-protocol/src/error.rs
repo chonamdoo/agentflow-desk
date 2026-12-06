@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::inbox::AF_INBOX_READ_ONLY_CODE;
+
 /// Errors returned by `desk-protocol` operations.
 #[derive(Debug, Error)]
 pub enum DeskError {
@@ -46,6 +48,20 @@ impl DeskError {
         matches!(
             self,
             Self::HttpStatus { status: 409, message } if message.contains("host_boot_hold")
+        )
+    }
+
+    pub fn is_af_inbox_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus { status: 409, message } if message.contains(AF_INBOX_READ_ONLY_CODE)
+        )
+    }
+
+    pub fn is_attach_loop_not_running(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus { status: 409, message } if message.contains("attach_loop_not_running")
         )
     }
 }

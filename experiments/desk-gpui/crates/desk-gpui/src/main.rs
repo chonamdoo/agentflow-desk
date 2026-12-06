@@ -183,9 +183,9 @@ use crate::task_pane::{
     normalize_session_title, project_live_status_badge,
 };
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, badge_for_card_state, badge_for_session_status,
-    danger_pill_colors, motion, primary_action_style, radius, space, status_badge, status_pill,
-    transparent, type_scale,
+    StatusTone, ThemeMode, ThemePalette, attach_blocked_tone, badge_for_card_state,
+    badge_for_session_status, danger_pill_colors, motion, primary_action_style, radius, space,
+    status_badge, status_pill, transparent, type_scale,
 };
 use crate::thread_pane::{
     ComposerPaste, THREAD_READING_MAX_WIDTH_PX, ThreadCopySelection, ThreadCutSelection,
@@ -1839,6 +1839,7 @@ struct DeskApp {
     remote_attach_progress: Option<RemoteAttachProgress>,
     qa_verdicts_by_run: HashMap<String, OverallQaVerdict>,
     pr_sha_by_run: HashMap<String, String>,
+    af_attach_blocked_by_task: HashMap<(String, String), desk_protocol::AfAttachBlocked>,
     active_qa_run: Option<String>,
     show_new_session_modal: bool,
     pending_modal_focus: bool,
@@ -2406,6 +2407,7 @@ impl DeskApp {
         let backend_for_decide = backend.clone();
         let backend_for_dismiss = backend.clone();
         let backend_for_bot_decide = backend.clone();
+        let backend_for_attach_retry = backend.clone();
         let jump_ui_tx = backend.ui_tx.clone();
         let inbox_decide_tx = backend.ui_tx.clone();
         let inbox_dismiss_tx = backend.ui_tx.clone();
@@ -2437,6 +2439,9 @@ impl DeskApp {
                     backend_for_bot_decide.decide_bot_approval_card(card, approve);
                 }),
             )
+            .with_attach_retry_handler(Arc::new(move |item_id, target| {
+                backend_for_attach_retry.retry_af_attach(item_id, target);
+            }))
         });
 
         let backend_for_bot_run = backend.clone();
@@ -3632,6 +3637,7 @@ impl DeskApp {
             remote_attach_progress: initial_remote_attach_progress,
             qa_verdicts_by_run: HashMap::new(),
             pr_sha_by_run: HashMap::new(),
+            af_attach_blocked_by_task: HashMap::new(),
             active_qa_run: None,
             show_new_session_modal: false,
             pending_modal_focus: false,
@@ -6780,6 +6786,16 @@ impl DeskApp {
                     self.optimistically_remove_inbox_item(&item_id, cx);
                 }
             }
+            BackendMsg::AttachRetryResult { item_id, result } => {
+                let is_ok = result.is_ok();
+                self.inbox_pane.update(cx, |pane, cx| {
+                    pane.finish_attach_retry(&item_id, result);
+                    cx.notify();
+                });
+                if is_ok {
+                    self.backend.refresh_af_state();
+                }
+            }
             BackendMsg::OpenNewSessionModal => {
                 let explicit_pid = self
                     .pending_new_task_project_slot
@@ -9870,6 +9886,34 @@ impl DeskApp {
                 }
             }
             BackendMsg::AfStateLoaded(res) => {
+                if let Ok(af) = &res {
+                    self.af_attach_blocked_by_task.clear();
+                    for proj in &af.projects {
+                        for card in &proj.cards {
+                            if let Some(blocked) = desk_protocol::find_card_attach_blocked(
+                                af.attach.as_ref(),
+                                &proj.id,
+                                &card.key,
+                                card.origin.as_deref(),
+                            ) {
+                                self.af_attach_blocked_by_task
+                                    .insert((proj.id.clone(), card.key.clone()), blocked.clone());
+                            }
+                        }
+                        for run in &proj.runs {
+                            if let Some(blocked) = desk_protocol::find_run_attach_blocked(
+                                af.attach.as_ref(),
+                                &proj.id,
+                                &run.run,
+                            ) {
+                                self.af_attach_blocked_by_task
+                                    .entry((proj.id.clone(), run.run.clone()))
+                                    .or_insert_with(|| blocked.clone());
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
                 self.settings_pane.update(cx, |p, cx| {
                     match res {
                         Ok(state) => p.af_state = Some(state),
@@ -10325,6 +10369,8 @@ impl DeskApp {
                 .collect();
             active_projects.sort_by_key(|p| (!p.pinned, p.sort_order, p.name.clone()));
 
+            self.af_attach_blocked_by_task.clear();
+            let af_attach_state = snap.af.as_ref().and_then(|af| af.attach.as_ref());
             for p in active_projects {
                 if !p.path.trim().is_empty() {
                     project_paths.insert(p.id.clone(), std::path::PathBuf::from(p.path.trim()));
@@ -10378,6 +10424,23 @@ impl DeskApp {
                                         .is_some_and(|r| s.af_run.as_deref() == Some(r))
                             })
                             .map(|s| s.id.clone());
+                        if let Some(blocked) = desk_protocol::find_card_attach_blocked(
+                            af_attach_state,
+                            &p.id,
+                            &card.key,
+                            card.origin.as_deref(),
+                        )
+                        .or_else(|| {
+                            desk_protocol::find_card_attach_blocked(
+                                af_attach_state,
+                                &ap.id,
+                                &card.key,
+                                card.origin.as_deref(),
+                            )
+                        }) {
+                            self.af_attach_blocked_by_task
+                                .insert((p.id.clone(), card.key.clone()), blocked.clone());
+                        }
                         tasks.push(ProjectTaskItem {
                             id: card.key.clone(),
                             session_id: linked_sid,
@@ -10413,6 +10476,19 @@ impl DeskApp {
                             working_count += 1;
                         } else if st == "READY_TO_MERGE" {
                             merge_ready_count += 1;
+                        }
+                        if let Some(blocked) =
+                            desk_protocol::find_run_attach_blocked(af_attach_state, &p.id, &run.run)
+                                .or_else(|| {
+                                    desk_protocol::find_run_attach_blocked(
+                                        af_attach_state,
+                                        &ap.id,
+                                        &run.run,
+                                    )
+                                })
+                        {
+                            self.af_attach_blocked_by_task
+                                .insert((p.id.clone(), run.run.clone()), blocked.clone());
                         }
                         tasks.push(ProjectTaskItem {
                             id: run.run.clone(),
@@ -10538,8 +10614,17 @@ impl DeskApp {
             })
             .collect();
 
+        let attach_retry_targets: HashMap<String, desk_protocol::AfAttachRetryRequest> = state
+            .inbox
+            .iter()
+            .filter_map(|item| {
+                item.attach_retry_target()
+                    .map(|target| (item.id.clone(), target))
+            })
+            .collect();
         let actionable_confirm_count = self.inbox_pane.update(cx, |pane, cx| {
             pane.set_items(inbox_views);
+            pane.set_attach_retry_targets(attach_retry_targets);
             cx.notify();
             pane.actionable_count()
         });
@@ -12874,6 +12959,10 @@ impl DeskApp {
                             .active_session_id
                             .as_deref()
                             .is_some_and(|active| sid.as_deref() == Some(active));
+                        let attach_blocked = self
+                            .af_attach_blocked_by_task
+                            .get(&(task.project_id.clone(), task.id.clone()))
+                            .cloned();
                         let has_bottom_divider = ix + 1 < task_len;
 
                         let mut trailing = div()
@@ -13006,7 +13095,31 @@ impl DeskApp {
                                                             .child(br),
                                                     )
                                                 }),
-                                        ),
+                                        )
+                                        .when_some(attach_blocked, |d, blocked| {
+                                            let tone = attach_blocked_tone(&blocked.code);
+                                            let (fg, bg, border) = palette.badge_colors(tone);
+                                            let reason =
+                                                desk_protocol::format_attach_blocked_reason(
+                                                    &blocked,
+                                                );
+                                            d.child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .mt(px(space::S0_5U))
+                                                    .px(px(space::S2U))
+                                                    .py(px(space::S1U))
+                                                    .rounded(px(radius::SM))
+                                                    .bg(bg)
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .text_size(px(type_scale::XS2))
+                                                    .line_height(px(type_scale::LH_XS2))
+                                                    .text_color(fg)
+                                                    .child(reason),
+                                            )
+                                        }),
                                 )
                                 .child(trailing),
                         );

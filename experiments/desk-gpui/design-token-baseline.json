@@ -27,7 +27,7 @@
     "experiments/desk-gpui/crates/desk-gpui/src/global_search_modal.rs": { "P1": 83, "P2": 2, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/health_studio.rs": { "P1": 114, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/icons.rs": { "P1": 2, "P2": 0, "P3": 0, "P4": 0 },
-    "experiments/desk-gpui/crates/desk-gpui/src/inbox_pane.rs": { "P1": 102, "P2": 0, "P3": 0, "P4": 25 },
+    "experiments/desk-gpui/crates/desk-gpui/src/inbox_pane.rs": { "P1": 98, "P2": 0, "P3": 0, "P4": 25 },
     "experiments/desk-gpui/crates/desk-gpui/src/limit_switch_modal.rs": { "P1": 1, "P2": 0, "P3": 0, "P4": 0 },
     "experiments/desk-gpui/crates/desk-gpui/src/main.rs": { "P1": 344, "P2": 4, "P3": 0, "P4": 2 },
     "experiments/desk-gpui/crates/desk-gpui/src/mcp_install_modal.rs": { "P1": 101, "P2": 0, "P3": 0, "P4": 4 },

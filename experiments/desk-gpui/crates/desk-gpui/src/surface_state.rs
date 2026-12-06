@@ -42,9 +42,7 @@ impl RequestBanner {
             Self::Accepted { .. } => Some("접수됨".to_string()),
             Self::AbortingPendingDurability { .. } => Some("취소 중 · 저장 확인 대기".to_string()),
             Self::Unknown { .. } => Some("접수 여부 미확인".to_string()),
-            Self::Rejected { exit_code, .. } => {
-                Some(format!("이번 요청 거절됨({exit_code})"))
-            }
+            Self::Rejected { exit_code, .. } => Some(format!("이번 요청 거절됨({exit_code})")),
         }
     }
 
@@ -471,8 +469,10 @@ impl SurfaceState {
 
     /// Records a missed 5s heartbeat; 2 consecutive misses (<=15s) mark disconnected and demote pending banners.
     pub fn on_heartbeat_missed(&mut self) {
-        self.connection.consecutive_missed_heartbeats =
-            self.connection.consecutive_missed_heartbeats.saturating_add(1);
+        self.connection.consecutive_missed_heartbeats = self
+            .connection
+            .consecutive_missed_heartbeats
+            .saturating_add(1);
         if self.connection.consecutive_missed_heartbeats >= DISCONNECT_MISSED_HEARTBEATS_THRESHOLD {
             self.connection.connected = false;
             self.connection.disconnect_reason = Some("heartbeat timeout".to_string());
@@ -581,7 +581,10 @@ impl SurfaceState {
 
     pub fn can_mutate(&self) -> bool {
         self.connection.connected
-            && !matches!(self.host_mode.mode, HostMode::Quarantine | HostMode::Adopting)
+            && !matches!(
+                self.host_mode.mode,
+                HostMode::Quarantine | HostMode::Adopting
+            )
     }
 
     pub fn can_start_work(&self) -> bool {
@@ -598,7 +601,10 @@ impl SurfaceState {
     }
 
     pub fn show_quarantine_banner(&self) -> bool {
-        matches!(self.host_mode.mode, HostMode::Quarantine | HostMode::Adopting)
+        matches!(
+            self.host_mode.mode,
+            HostMode::Quarantine | HostMode::Adopting
+        )
     }
 
     #[cfg(test)]
@@ -641,7 +647,10 @@ fn resolve_pinned_target_state(
             {
                 return classify_card_state_str(&af_run.card_state);
             }
-            if let Some(card) = all_cards.iter().find(|c| c.run.as_deref() == Some(run.as_str())) {
+            if let Some(card) = all_cards
+                .iter()
+                .find(|c| c.run.as_deref() == Some(run.as_str()))
+            {
                 return classify_card_state_str(&card.card_state);
             }
             PinnedTargetTruth::NotFound
@@ -739,6 +748,7 @@ mod tests {
                 waiting_on: None,
             }],
             requests: vec![],
+            attach: None,
         }
     }
 
@@ -771,7 +781,13 @@ mod tests {
             s.banner_for_card("card:1"),
             Some(RequestBanner::Unknown { .. })
         ));
-        assert!(!s.banner_for_card("card:1").unwrap().headline().unwrap().contains("미접수"));
+        assert!(
+            !s.banner_for_card("card:1")
+                .unwrap()
+                .headline()
+                .unwrap()
+                .contains("미접수")
+        );
 
         let mut mutant = SurfaceState::with_mutants(Model12Mutants {
             eof_unknown: false,
@@ -849,7 +865,10 @@ mod tests {
             .insert("card:1".to_string(), CardDisplayState::Live);
         mutant.begin_abort("card:1", run_target("run-1"), 1000);
         mutant.on_abort_response("card:1", AfAbortOutcome::Exit0AlreadyDone);
-        assert_eq!(mutant.cards.get("card:1"), Some(&CardDisplayState::Cancelled));
+        assert_eq!(
+            mutant.cards.get("card:1"),
+            Some(&CardDisplayState::Cancelled)
+        );
     }
 
     #[test]
@@ -1007,7 +1026,11 @@ mod tests {
         assert!(!s.can_start_work());
         assert!(s.can_abort());
 
-        s.set_host_mode(HostMode::Quarantine, true, Some("volume mismatch".to_string()));
+        s.set_host_mode(
+            HostMode::Quarantine,
+            true,
+            Some("volume mismatch".to_string()),
+        );
         assert!(s.show_quarantine_banner());
         assert!(!s.can_mutate());
         assert!(!s.can_abort());

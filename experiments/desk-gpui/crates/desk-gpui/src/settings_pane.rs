@@ -5223,6 +5223,7 @@ pub fn measure_settings_pane_layout_in_window(
                 recovery: None,
                 presets: None,
                 unregistered_scopes: Some(Vec::new()),
+                attach: None,
             }),
             "0.9.1",
             cx,

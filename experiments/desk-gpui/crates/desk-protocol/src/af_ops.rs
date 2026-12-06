@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
+use crate::types::{AfAttachBlocked, AfAttachState};
 
 const AF_PROJECT_ADD_TIMEOUT: Duration = Duration::from_secs(60);
 const AF_START_RUN_TIMEOUT: Duration = Duration::from_secs(120);
@@ -20,6 +21,120 @@ const V1_INEXACT_SUFFIX: &str =
 const V1_ENTRY_PREFIX: &str = "af install: v1 registration: ";
 const V1_NOT_REMOVED_PREFIX: &str = "af install: v1 registration not removed (";
 const MAX_DISPLAYED_V1_FILES: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfAttachRetryRequest {
+    pub project: String,
+    pub card: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfAttachRetryCleared {
+    Backoff,
+    Stalled,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AfAttachRetryResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub cleared: Vec<AfAttachRetryCleared>,
+}
+
+pub fn find_card_attach_blocked<'a>(
+    attach: Option<&'a AfAttachState>,
+    project_id: &str,
+    card_key: &str,
+    card_origin: Option<&str>,
+) -> Option<&'a AfAttachBlocked> {
+    let attach = attach?;
+    let origin_card = card_origin.and_then(|raw| raw.strip_prefix("card:"));
+    attach.blocked.iter().find(|entry| {
+        entry.project == project_id
+            && (entry.card == card_key
+                || card_origin.is_some_and(|raw| entry.card == raw)
+                || origin_card.is_some_and(|stripped| entry.card == stripped))
+    })
+}
+
+pub fn find_run_attach_blocked<'a>(
+    attach: Option<&'a AfAttachState>,
+    project_id: &str,
+    run_id: &str,
+) -> Option<&'a AfAttachBlocked> {
+    let attach = attach?;
+    attach
+        .blocked
+        .iter()
+        .find(|entry| entry.project == project_id && entry.run.as_deref() == Some(run_id))
+}
+
+pub fn format_attach_blocked_reason(blocked: &AfAttachBlocked) -> String {
+    match blocked.code.as_str() {
+        "no_scope" => {
+            "실행 범위가 없어 워커를 붙일 수 없습니다. 실행 범위를 초기화한 뒤 새로 시작해 주세요."
+                .to_string()
+        }
+        "unsupported" => "자동 연결을 지원하지 않는 프로바이더입니다.".to_string(),
+        "needs_interactive_session" => {
+            "비대화형 권한 방식이 없어 대화형 세션이 필요합니다.".to_string()
+        }
+        "provider_not_locked" => "프로바이더 잠금 목록에 없어 워커를 붙일 수 없습니다.".to_string(),
+        "backed_off" => {
+            let mut parts = vec!["빠른 종료가 반복되어 잠시 쉬는 중입니다".to_string()];
+            if let Some(count) = blocked.count {
+                parts.push(format!("{count}회"));
+            }
+            if let Some(until) = blocked
+                .until
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                parts.push(format!("재시도 예정: {until}"));
+            }
+            parts.join(" · ")
+        }
+        "stalled" => match blocked.count {
+            Some(count) => format!("진전 없는 턴이 이어져 연결이 멈췄습니다 · {count}턴"),
+            None => "진전 없는 턴이 이어져 연결이 멈췄습니다".to_string(),
+        },
+        _ => "붙이지 못함".to_string(),
+    }
+}
+
+pub fn format_attach_retry_cleared(cleared: &[AfAttachRetryCleared]) -> String {
+    if cleared.is_empty() {
+        return "다시 붙이기를 요청했습니다. 해제할 제한이 없었습니다.".to_string();
+    }
+    let labels: Vec<&'static str> = cleared
+        .iter()
+        .map(|entry| match entry {
+            AfAttachRetryCleared::Stalled => "정체 멈춤",
+            AfAttachRetryCleared::Backoff => "재시도 대기",
+            AfAttachRetryCleared::Unknown => "제한",
+        })
+        .collect();
+    format!("다시 붙이기를 요청했습니다. 해제됨: {}", labels.join(", "))
+}
+
+pub fn format_attach_retry_error(err: &DeskError) -> String {
+    if err.is_af_inbox_read_only() {
+        return "읽기 전용 작업 항목입니다. 검증된 작업 항목은 직접 닫거나 해결할 수 없습니다."
+            .to_string();
+    }
+    if err.is_host_boot_hold() {
+        return "호스트 보류 중입니다. 보류를 해제한 뒤 다시 붙여 주세요.".to_string();
+    }
+    if err.is_attach_loop_not_running() {
+        return "붙이기 루프가 실행 중이 아닙니다. 서버 붙이기 루프 상태를 확인해 주세요."
+            .to_string();
+    }
+    format!("다시 붙이기 실패: {err}")
+}
 
 /// Structured legacy v1 hook/kit registration refusal parsed from `af` stderr.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +186,9 @@ impl ProjectAddFailure {
                 v1_registration: None,
                 retry_path,
             },
-            DeskError::HttpStatus { status, message, .. } => Self {
+            DeskError::HttpStatus {
+                status, message, ..
+            } => Self {
                 summary_ko: format!("프로젝트 요청을 처리하지 못했습니다 (HTTP {status})."),
                 guidance_ko: Some(
                     "아래 문제 해결 정보에서 자세한 원인을 확인할 수 있습니다.".to_string(),
@@ -83,7 +200,9 @@ impl ProjectAddFailure {
             DeskError::SessionRevoked => Self::plain("세션이 만료되었습니다. 다시 연결해 주세요."),
             DeskError::Protocol(message) => {
                 let trimmed = message.trim();
-                let is_korean = trimmed.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
+                let is_korean = trimmed
+                    .chars()
+                    .any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c));
                 if is_korean && !trimmed.contains('\n') && trimmed.len() <= 180 {
                     Self {
                         summary_ko: trimmed.to_string(),
@@ -96,8 +215,7 @@ impl ProjectAddFailure {
                     Self {
                         summary_ko: "프로젝트 요청을 처리하지 못했습니다.".to_string(),
                         guidance_ko: Some(
-                            "아래 문제 해결 정보에서 자세한 원인을 확인할 수 있습니다."
-                                .to_string(),
+                            "아래 문제 해결 정보에서 자세한 원인을 확인할 수 있습니다.".to_string(),
                         ),
                         raw_detail: non_empty_trimmed(trimmed),
                         v1_registration: None,
@@ -246,9 +364,7 @@ fn build_v1_failure(
     let (summary_ko, guidance_ko) = if v1.has_v1_kit {
         (
             "이 저장소에 이전 버전 설치 디렉터리가 남아 있어 등록할 수 없습니다.".to_string(),
-            Some(
-                "저장소의 이전 버전 설정 디렉터리를 정리한 뒤 다시 추가해 주세요.".to_string(),
-            ),
+            Some("저장소의 이전 버전 설정 디렉터리를 정리한 뒤 다시 추가해 주세요.".to_string()),
         )
     } else if v1.has_inexact_entries {
         let guidance = if files_text.is_empty() {
@@ -1034,17 +1150,18 @@ pub fn classify_project_remove_blocker(op: &AfOperationResult) -> Option<Project
         .map(ToString::to_string);
     let outcome = classify_project_remove_op(op);
     match (error_code, outcome) {
-        (Some(code), AfProjectRemoveOutcome::Busy(message) | AfProjectRemoveOutcome::Failed(message)) => {
-            Some(ProjectRemoveBlocker {
-                error_code: Some(code),
-                message,
-                path,
-                can_force_cleanup: matches!(
-                    code,
-                    ProjectRemoveErrorCode::PendingCleanup | ProjectRemoveErrorCode::ActiveRuns
-                ),
-            })
-        }
+        (
+            Some(code),
+            AfProjectRemoveOutcome::Busy(message) | AfProjectRemoveOutcome::Failed(message),
+        ) => Some(ProjectRemoveBlocker {
+            error_code: Some(code),
+            message,
+            path,
+            can_force_cleanup: matches!(
+                code,
+                ProjectRemoveErrorCode::PendingCleanup | ProjectRemoveErrorCode::ActiveRuns
+            ),
+        }),
         (None, AfProjectRemoveOutcome::Busy(message)) => Some(ProjectRemoveBlocker {
             error_code: None,
             message,
@@ -1142,10 +1259,7 @@ pub fn validate_clone_url(raw: &str) -> Result<String, DeskError> {
         ));
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.chars().any(char::is_whitespace)
-    {
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_whitespace) {
         return Err(DeskError::InvalidConfig(
             "clone url must be non-empty, have no whitespace, and not start with '-'".to_string(),
         ));
@@ -1869,17 +1983,42 @@ impl DeskClient {
                     ));
                 }
                 let url = self.config().http_url("api/af/abort")?;
-                let req = self
-                    .authorized_request(Method::POST, url.clone())?
-                    .json(&AbortRequestBody {
-                        project,
-                        request_id,
-                    });
+                let req =
+                    self.authorized_request(Method::POST, url.clone())?
+                        .json(&AbortRequestBody {
+                            project,
+                            request_id,
+                        });
                 (url, req)
             }
         };
         let _ = url;
         let response = request_builder
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn retry_af_attach(
+        &self,
+        request: &AfAttachRetryRequest,
+    ) -> Result<AfAttachRetryResponse, DeskError> {
+        let project = request.project.trim();
+        let card = request.card.trim();
+        if project.is_empty() || card.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "attach retry target requires non-empty project and card".to_string(),
+            ));
+        }
+        let endpoint = self.config().http_url("api/af/attach/retry")?;
+        let body = AfAttachRetryRequest {
+            project: project.to_string(),
+            card: card.to_string(),
+        };
+        let response = self
+            .authorized_request(Method::POST, endpoint)?
+            .json(&body)
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -2022,7 +2161,9 @@ mod tests {
 
         let mut exit78 = op(78, "", false);
         exit78.stderr = "af: kit_upgrade_blocked: unfinished run exists".to_string();
-        let exit78_err = interpret_project_add_result(exit78).unwrap_err().to_string();
+        let exit78_err = interpret_project_add_result(exit78)
+            .unwrap_err()
+            .to_string();
         assert!(exit78_err.contains("종료 코드 78"));
         assert!(!exit78_err.contains("af:"));
 
@@ -2279,8 +2420,7 @@ mod tests {
         }
 
         let mut mixed_busy = op(2, "", false);
-        mixed_busy.stderr =
-            "af: project_busy: 1 unfinished runs and 1 pending cleanup".to_string();
+        mixed_busy.stderr = "af: project_busy: 1 unfinished runs and 1 pending cleanup".to_string();
         match classify_project_remove_op(&mixed_busy) {
             AfProjectRemoveOutcome::Busy(msg) => {
                 assert!(msg.contains("진행 중인 작업"));
@@ -2349,7 +2489,10 @@ mod tests {
         assert!(client.remove_af_project("--all").await.is_err());
 
         let result = client.remove_af_project("proj-42").await.unwrap();
-        assert_eq!(classify_project_remove_op(&result), AfProjectRemoveOutcome::Removed);
+        assert_eq!(
+            classify_project_remove_op(&result),
+            AfProjectRemoveOutcome::Removed
+        );
 
         server.await.unwrap();
     }
@@ -2370,14 +2513,21 @@ mod tests {
                 }
             ]
         });
-        let parsed: AfStartRefusalDiagnostic = serde_json::from_value(invalid_json.clone()).unwrap();
+        let parsed: AfStartRefusalDiagnostic =
+            serde_json::from_value(invalid_json.clone()).unwrap();
         assert_eq!(parsed.code(), "composition_invalid");
         assert_eq!(parsed.exit_code(), 2);
         assert_eq!(parsed.findings().len(), 1);
         assert_eq!(parsed.findings()[0].code, "V07");
         assert_eq!(
             parsed.findings()[0].cycle.as_deref(),
-            Some(&["work".to_string(), "verify".to_string(), "review".to_string()][..])
+            Some(
+                &[
+                    "work".to_string(),
+                    "verify".to_string(),
+                    "review".to_string()
+                ][..]
+            )
         );
         assert_eq!(serde_json::to_value(&parsed).unwrap(), invalid_json);
 
@@ -2386,7 +2536,8 @@ mod tests {
             "exitCode": 78,
             "message": "Run `af install` for this repository after unfinished runs settle."
         });
-        let kit_old: AfStartRefusalDiagnostic = serde_json::from_value(kit_old_json.clone()).unwrap();
+        let kit_old: AfStartRefusalDiagnostic =
+            serde_json::from_value(kit_old_json.clone()).unwrap();
         assert_eq!(kit_old.code(), "kit_too_old");
         assert_eq!(kit_old.exit_code(), 78);
         assert!(kit_old.findings().is_empty());
@@ -2397,7 +2548,8 @@ mod tests {
             "exitCode": 78,
             "message": "Finish or abort unfinished runs in this repository."
         });
-        let blocked: AfStartRefusalDiagnostic = serde_json::from_value(blocked_json.clone()).unwrap();
+        let blocked: AfStartRefusalDiagnostic =
+            serde_json::from_value(blocked_json.clone()).unwrap();
         assert_eq!(blocked.code(), "kit_upgrade_blocked");
         assert_eq!(blocked.exit_code(), 78);
         assert_eq!(serde_json::to_value(&blocked).unwrap(), blocked_json);
@@ -2804,7 +2956,10 @@ mod tests {
             .remove_af_project_with_options("proj-1", true)
             .await
             .unwrap();
-        assert_eq!(classify_project_remove_op(&forced), AfProjectRemoveOutcome::Removed);
+        assert_eq!(
+            classify_project_remove_op(&forced),
+            AfProjectRemoveOutcome::Removed
+        );
 
         server.await.unwrap();
     }
