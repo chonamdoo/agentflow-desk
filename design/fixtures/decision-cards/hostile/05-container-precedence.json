@@ -1,0 +1,191 @@
+{
+  "class": "container_precedence",
+  "cases": [
+    {
+      "id": "content_payload_blocks_outer_root_smuggling",
+      "input": {
+        "blockId": "blk-prec-1",
+        "kind": "choice_list",
+        "title": "중첩 우선순위",
+        "triangulation": {
+          "mode": "auto",
+          "independence": "cross_provider",
+          "outcome": "agree",
+          "votes": []
+        },
+        "recommendation": {
+          "optionId": "a",
+          "reason": "외부 밀수 추천",
+          "evidence": [
+            { "kind": "file_line", "path": "src/outer.rs", "line": 1 }
+          ]
+        },
+        "unverified": [
+          { "text": "외부 밀수 미확인", "origin": "host" }
+        ],
+        "options": [
+          {
+            "id": "a",
+            "title": "외부 옵션",
+            "pros": [
+              {
+                "text": "외부 밀수 장점",
+                "evidence": [
+                  { "kind": "file_line", "path": "src/outer.rs", "line": 2 }
+                ]
+              }
+            ]
+          }
+        ],
+        "content": {
+          "payload": {
+            "options": [
+              {
+                "id": "a",
+                "title": "중첩 페이로드 옵션",
+                "cons": [
+                  { "text": "중첩 근거 없는 단점" }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "optionIds": ["a"],
+        "optionTitles": ["중첩 페이로드 옵션"],
+        "hasTriangulation": false,
+        "hasRecommendation": false,
+        "firstOptionProsTexts": [],
+        "unverified": [
+          {
+            "text": "중첩 근거 없는 단점",
+            "optionId": "a",
+            "field": "cons",
+            "origin": "host",
+            "code": "no_evidence"
+          }
+        ]
+      }
+    },
+    {
+      "id": "content_blocks_outer_root_smuggling",
+      "input": {
+        "blockId": "blk-prec-2",
+        "kind": "choice_list",
+        "title": "콘텐츠 우선순위",
+        "triangulation": {
+          "mode": "auto",
+          "outcome": "agree",
+          "votes": []
+        },
+        "options": [
+          { "id": "a", "title": "외부 옵션" }
+        ],
+        "content": {
+          "options": [
+            {
+              "id": "a",
+              "title": "콘텐츠 옵션",
+              "pros": [
+                { "text": "콘텐츠 근거 없는 장점" }
+              ]
+            }
+          ]
+        }
+      },
+      "expected": {
+        "optionIds": ["a"],
+        "optionTitles": ["콘텐츠 옵션"],
+        "hasTriangulation": false,
+        "hasRecommendation": false,
+        "firstOptionProsTexts": [],
+        "unverified": [
+          {
+            "text": "콘텐츠 근거 없는 장점",
+            "optionId": "a",
+            "field": "pros",
+            "origin": "host",
+            "code": "no_evidence"
+          }
+        ]
+      }
+    },
+    {
+      "id": "empty_outer_options_falls_back_to_payload",
+      "input": {
+        "blockId": "blk-prec-3",
+        "kind": "choice_list",
+        "title": "빈 옵션 폴백",
+        "options": [],
+        "payload": {
+          "options": [
+            {
+              "id": "opt-a",
+              "title": "페이로드 옵션",
+              "pros": [
+                {
+                  "text": "페이로드 근거 장점",
+                  "evidence": [
+                    { "kind": "file_line", "path": "src/a.rs", "line": 5 }
+                  ]
+                }
+              ]
+            }
+          ],
+          "recommendation": {
+            "optionId": "opt-a",
+            "reason": "페이로드 추천",
+            "evidence": [
+              { "kind": "file_line", "path": "src/a.rs", "line": 5 }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "optionIds": ["opt-a"],
+        "optionTitles": ["페이로드 옵션"],
+        "hasTriangulation": false,
+        "hasRecommendation": true,
+        "recommendationOptionId": "opt-a",
+        "firstOptionProsTexts": ["페이로드 근거 장점"],
+        "unverified": []
+      }
+    },
+    {
+      "id": "empty_content_options_falls_back_to_content_payload",
+      "input": {
+        "blockId": "blk-prec-4",
+        "kind": "choice_list",
+        "title": "콘텐츠 빈 옵션 폴백",
+        "content": {
+          "options": [],
+          "payload": {
+            "options": [
+              {
+                "id": "opt-a",
+                "title": "중첩 폴백 옵션",
+                "pros": [
+                  {
+                    "text": "중첩 폴백 장점",
+                    "evidence": [
+                      { "kind": "file_line", "path": "src/b.rs", "line": 8 }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "expected": {
+        "optionIds": ["opt-a"],
+        "optionTitles": ["중첩 폴백 옵션"],
+        "hasTriangulation": false,
+        "hasRecommendation": false,
+        "firstOptionProsTexts": ["중첩 폴백 장점"],
+        "unverified": []
+      }
+    }
+  ]
+}

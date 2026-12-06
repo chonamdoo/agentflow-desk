@@ -1,0 +1,122 @@
+{
+  "class": "bidi_control_tag",
+  "textCases": [
+    {
+      "id": "strip_rlo_esc_c0_c1_tag_single_line",
+      "input": "  Clean \u202eclaim\u2066\u001b\u0007\u0085\ufeff\uDB40\uDC01 text  ",
+      "preserveNewlines": false,
+      "expected": "Clean claim text"
+    },
+    {
+      "id": "preserve_newline_tab_for_command_output",
+      "input": "line1\u001b[31m\n\tline2\u202e\uDB40\uDC01\u0085",
+      "preserveNewlines": true,
+      "expected": "line1[31m\n\tline2"
+    },
+    {
+      "id": "hidden_only_becomes_empty",
+      "input": "\u202e\u2066\u001b\u0000\u0085\uDB40\uDC01",
+      "preserveNewlines": false,
+      "expected": ""
+    }
+  ],
+  "cardCase": {
+    "id": "sanitize_text_and_reject_hidden_evidence",
+    "input": {
+      "cardId": "card-hostile-bidi",
+      "kind": "action_proposal",
+      "roomId": "room-hostile",
+      "reason": "제어문자 검증",
+      "status": "pending",
+      "options": [
+        {
+          "optionId": "opt-1",
+          "actionKind": "save_research_artifact",
+          "label": "문서 저장",
+          "impact": [
+            {
+              "text": "안전한 \u202e영향\u001b\u0085\uDB40\uDC01 설명",
+              "evidence": [
+                { "kind": "file_line", "path": "src/lib.rs", "line": 12 }
+              ]
+            },
+            {
+              "text": "\u202e\u001b\uDB40\uDC01",
+              "evidence": [
+                { "kind": "file_line", "path": "src/lib.rs", "line": 13 }
+              ]
+            }
+          ],
+          "pros": [
+            {
+              "text": "제어문자 경로는 거부",
+              "evidence": [
+                { "kind": "file_line", "path": "src/a\u202eb.rs", "line": 4 }
+              ]
+            },
+            {
+              "text": "TAG 문자 URL은 거부",
+              "evidence": [
+                { "kind": "link", "url": "https://example.com/a\uDB40\uDC01b" }
+              ]
+            }
+          ]
+        }
+      ],
+      "evidence": {
+        "recommendation": {
+          "optionId": "opt-1",
+          "reason": "추천 \u202e사유\u001b\uDB40\uDC01 확인",
+          "evidence": [
+            { "kind": "measured_value", "metric": "p95", "value": "12ms" }
+          ]
+        },
+        "unverified": [
+          {
+            "text": "미확인 \u202e항목\u0085\uDB40\uDC01",
+            "optionId": "opt-1",
+            "field": "cons",
+            "origin": "agent"
+          },
+          {
+            "text": "\u202e\u001b\u0007",
+            "origin": "agent"
+          },
+          {
+            "text": "AgentFlow \u202e검증 요약 위장",
+            "origin": "agent"
+          }
+        ]
+      }
+    },
+    "expected": {
+      "evidenceState": "present",
+      "keptImpactTexts": ["안전한 영향 설명"],
+      "keptProsTexts": [],
+      "recommendationReason": "추천 사유 확인",
+      "unverified": [
+        {
+          "text": "미확인 항목",
+          "optionId": "opt-1",
+          "field": "cons",
+          "origin": "agent",
+          "code": null
+        },
+        {
+          "text": "제어문자 경로는 거부",
+          "optionId": "opt-1",
+          "field": "pros",
+          "origin": "host",
+          "code": "invalid_evidence"
+        },
+        {
+          "text": "TAG 문자 URL은 거부",
+          "optionId": "opt-1",
+          "field": "pros",
+          "origin": "host",
+          "code": "invalid_evidence"
+        }
+      ]
+    }
+  }
+}

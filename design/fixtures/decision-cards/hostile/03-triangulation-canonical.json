@@ -1,0 +1,127 @@
+{
+  "class": "triangulation_canonical",
+  "forbiddenWords": ["확신", "정답"],
+  "cases": [
+    {
+      "id": "mode_off_hidden",
+      "triangulation": {
+        "mode": "off",
+        "independence": "cross_provider",
+        "outcome": "agree",
+        "votes": [
+          { "source": "proposer", "optionId": "opt-1", "reason": "동의", "evidenceRefs": ["src/a.rs:1"] }
+        ],
+        "evidenceCheck": { "verified": ["src/a.rs:1"], "failed": [] }
+      },
+      "expected": {
+        "visible": false,
+        "outcomeLabel": null,
+        "independenceLabel": null,
+        "roomEvidenceStateWhenOnlyTriangulation": "legacy"
+      }
+    },
+    {
+      "id": "outcome_uppercase_whitespace_rejected",
+      "triangulation": {
+        "mode": "auto",
+        "independence": "cross_provider",
+        "outcome": " AGREE ",
+        "votes": [],
+        "evidenceCheck": { "verified": [], "failed": [] }
+      },
+      "expected": {
+        "visible": false,
+        "outcomeLabel": null,
+        "independenceLabel": null,
+        "roomEvidenceStateWhenOnlyTriangulation": "legacy"
+      }
+    },
+    {
+      "id": "outcome_lowercase_whitespace_rejected",
+      "triangulation": {
+        "mode": "auto",
+        "independence": "same_provider",
+        "outcome": " agree ",
+        "votes": [],
+        "evidenceCheck": { "verified": [], "failed": [] }
+      },
+      "expected": {
+        "visible": false,
+        "outcomeLabel": null,
+        "independenceLabel": null,
+        "roomEvidenceStateWhenOnlyTriangulation": "legacy"
+      }
+    },
+    {
+      "id": "mode_uppercase_rejected",
+      "triangulation": {
+        "mode": "AUTO",
+        "independence": "same_provider",
+        "outcome": "agree",
+        "votes": [],
+        "evidenceCheck": { "verified": [], "failed": [] }
+      },
+      "expected": {
+        "visible": false,
+        "outcomeLabel": null,
+        "independenceLabel": null,
+        "roomEvidenceStateWhenOnlyTriangulation": "legacy"
+      }
+    },
+    {
+      "id": "independence_non_canonical_dropped_outcome_kept",
+      "triangulation": {
+        "mode": "auto",
+        "independence": " CROSS_PROVIDER ",
+        "outcome": "agree",
+        "votes": [],
+        "evidenceCheck": { "verified": [], "failed": [] }
+      },
+      "expected": {
+        "visible": true,
+        "outcomeLabel": "합의",
+        "independenceLabel": null,
+        "roomEvidenceStateWhenOnlyTriangulation": "present"
+      }
+    },
+    {
+      "id": "vote_source_bidi_and_whitespace_spoofing",
+      "triangulation": {
+        "mode": "manual",
+        "independence": "same_provider",
+        "outcome": "split",
+        "votes": [
+          { "source": "proposer\u202e", "optionId": "opt-1", "reason": "사유 1", "evidenceRefs": ["src/a.rs:1"] },
+          { "source": " provider:bot", "optionId": "opt-2", "reason": "사유 2", "evidenceRefs": ["src/b.rs:2"] }
+        ],
+        "evidenceCheck": { "verified": [], "failed": [] }
+      },
+      "expected": {
+        "visible": true,
+        "outcomeLabel": "갈림",
+        "independenceLabel": "같은 프로바이더 확인",
+        "roomEvidenceStateWhenOnlyTriangulation": "present",
+        "forbidCanonicalProposerMatch": true,
+        "forbidCanonicalProviderPrefixMatch": true
+      }
+    },
+    {
+      "id": "canonical_abstain_never_claims_agreement",
+      "triangulation": {
+        "mode": "auto",
+        "independence": "same_provider",
+        "outcome": "abstain",
+        "votes": [
+          { "source": "proposer", "optionId": "opt-1", "reason": "초안", "evidenceRefs": [] }
+        ],
+        "evidenceCheck": { "verified": [], "failed": [] }
+      },
+      "expected": {
+        "visible": true,
+        "outcomeLabel": "교차 확인 실패",
+        "independenceLabel": "같은 프로바이더 확인",
+        "roomEvidenceStateWhenOnlyTriangulation": "present"
+      }
+    }
+  ]
+}
