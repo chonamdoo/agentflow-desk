@@ -94,6 +94,8 @@ public enum UserFacingCopy {
             return "PR 검토"
         case "run_failed", "attach_failed":
             return "실행 중단"
+        case "attach_stalled":
+            return "워커 연결 멈춤"
         case "cleanup_failed":
             return "정리 필요"
         case "question":
@@ -213,7 +215,7 @@ public enum UserFacingCopy {
             "general", "coding", "research", "ops", "finance", "pm", "orchestrator"
         ].map(botRoleLabelKo))
         labels.append(contentsOf: [
-            "approval", "pr_review", "run_failed", "cleanup_failed", "question", "conflict", "spec_approval", "info"
+            "approval", "pr_review", "run_failed", "attach_failed", "attach_stalled", "cleanup_failed", "question", "conflict", "spec_approval", "info"
         ].compactMap(boardKindLabelKo))
         labels.append(contentsOf: [
             homeTitle,

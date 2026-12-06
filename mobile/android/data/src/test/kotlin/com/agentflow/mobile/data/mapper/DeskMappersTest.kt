@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.WaitingKind
 import com.agentflow.mobile.core.network.dto.AfActionDto
 import com.agentflow.mobile.core.network.dto.AfCardDto
@@ -19,6 +20,7 @@ import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.AfWaitingDto
 import com.agentflow.mobile.core.network.dto.BotDto
 import com.agentflow.mobile.core.network.dto.IncidentDraftDto
+import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
@@ -280,5 +282,31 @@ class DeskMappersTest {
         assertTrue(snapshot.windows[0].label.contains("개인"))
         assertTrue(snapshot.windows[1].label.contains("acct-work"))
         assertEquals("주간 창", snapshot.windows[2].label)
+    }
+
+    @Test
+    fun attachStalledInboxItemDecodesToNeedsYouToneAndUnknownKindFallsBackSafely() {
+        val json = Json { ignoreUnknownKeys = true }
+        val stalledDto = json.decodeFromString(
+            InboxItemDto.serializer(),
+            """{"id":"af:p1:card-1:attach_stalled","kind":"attach_stalled","status":"open","notify":"needs_you","title":"워커 연결이 멈췄습니다","createdAt":"2026-12-06T00:00:00Z"}""",
+        )
+        val stalled = DeskMappers.mapNotification(stalledDto)
+        assertEquals(CardState.NEEDS_YOU, stalled.cardState)
+        assertEquals(StatusTone.NEEDS, stalled.cardState.tone)
+        assertTrue(stalled.kindTag.isNotBlank())
+        assertEquals("워커 연결 멈춤", stalled.kindTag)
+        assertFalse(stalled.isError)
+        assertTrue(stalled.isOpen)
+
+        val unknownDto = json.decodeFromString(
+            InboxItemDto.serializer(),
+            """{"id":"inb-unknown","kind":"future_unknown_kind","status":"open","notify":"info","title":"","createdAt":"2026-12-06T00:00:00Z"}""",
+        )
+        val unknown = DeskMappers.mapNotification(unknownDto)
+        assertEquals(CardState.IDLE, unknown.cardState)
+        assertEquals("알림", unknown.kindTag)
+        assertEquals("알림", unknown.title)
+        assertFalse(unknown.isError)
     }
 }

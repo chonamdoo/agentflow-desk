@@ -119,7 +119,7 @@ class AppNavigationContractTest {
             listOf("approve", "reject", "merge", "retry", "pause", "abort", "open_report", "other").forEach {
                 add(PrimaryUiLabels.actionOpLabelKo(it))
             }
-            listOf("approval", "question", "conflict", "pr_review", "run_failed", "cleanup_failed", "other").forEach {
+            listOf("approval", "question", "conflict", "pr_review", "run_failed", "attach_failed", "attach_stalled", "cleanup_failed", "other").forEach {
                 add(PrimaryUiLabels.notificationKindLabelKo(it))
             }
             listOf("worker", "coordinator", "coding_coordinator", "research", "finance", "ops").forEach {

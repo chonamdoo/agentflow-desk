@@ -849,7 +849,7 @@ object DeskMappers {
 
     fun mapNotification(dto: InboxItemDto): NotificationEntry {
         val state = when (dto.kind) {
-            "approval", "question", "conflict", "spec_approval", "triage", "setup_change" -> CardState.NEEDS_YOU
+            "approval", "question", "conflict", "spec_approval", "triage", "setup_change", "attach_stalled" -> CardState.NEEDS_YOU
             "pr_review" -> CardState.READY_TO_MERGE
             "run_failed", "attach_failed" -> CardState.BLOCKED
             "cleanup_failed" -> CardState.ABORTING

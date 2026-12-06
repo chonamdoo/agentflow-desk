@@ -850,7 +850,7 @@ enum SurfaceMapper {
         case "cleanup_failed":
             kind = .cleanup
             isError = true
-        case "approval", "question", "spec_approval", "setup_change", "conflict", "triage":
+        case "approval", "question", "spec_approval", "setup_change", "conflict", "triage", "attach_stalled":
             kind = .needsYou
         case "info": kind = .info
         default:

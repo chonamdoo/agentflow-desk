@@ -91,6 +91,33 @@ final class SurfaceMapperTests: XCTestCase {
         XCTAssertFalse(try map("approval").isError)
     }
 
+    func testAttachStalledDecodesToNeedsYouToneAndLabelAndUnknownFallsBackSafely() throws {
+        let dto = try decode(
+            InboxItemDTO.self,
+            #"{"id":"af:p1:card-1:attach_stalled","kind":"attach_stalled","status":"open","title":"워커 연결이 멈췄습니다","createdAt":1000}"#
+        )
+        let stalled = SurfaceMapper.notification(dto)
+        XCTAssertEqual(stalled.kind, .needsYou)
+        XCTAssertEqual(stalled.kind.cardState, .needsYou)
+        XCTAssertEqual(stalled.kind.cardState.tone, .needs)
+        XCTAssertFalse(stalled.isError)
+        XCTAssertNil(stalled.rawKind)
+
+        let label = UserFacingCopy.boardKindLabelKo("attach_stalled")
+        XCTAssertEqual(label, "워커 연결 멈춤")
+        XCTAssertFalse((label ?? "").isEmpty)
+
+        let unknownDto = try decode(
+            InboxItemDTO.self,
+            #"{"id":"inb-unknown","kind":"future_unknown_kind","status":"open","title":"기타","createdAt":1000}"#
+        )
+        let unknown = SurfaceMapper.notification(unknownDto)
+        XCTAssertEqual(unknown.kind, .info)
+        XCTAssertFalse(unknown.isError)
+        XCTAssertEqual(unknown.rawKind, "future_unknown_kind")
+        XCTAssertNil(UserFacingCopy.boardKindLabelKo("future_unknown_kind"))
+    }
+
     func testUsageResponsesMapToOverviewWithoutInventingNumbers() throws {
         let report = try decode(UsageReportDTO.self, """
         {"timezone":"UTC","days":["2026-11-20","2026-11-21"],"totals":{"costUsd":22},
