@@ -91,7 +91,7 @@ fn use_item_start(src: &str, tokens: &[Token], use_at: usize) -> Option<usize> {
         }
         return None;
     }
-    [";", "}", "]"]
+    [";", "{", "}", "]"]
         .iter()
         .any(|p| before.is_punct(src, p))
         .then_some(use_at)
@@ -141,7 +141,6 @@ pub fn is_px_shadowed(src: &str, tokens: &[Token], uses: &[UseStmt]) -> bool {
     }
     let skipped = super::scan::test_item_ranges(src, tokens);
     let in_test = |offset: usize| skipped.iter().any(|r| r.contains(&offset));
-    let mut in_let_pat = false;
     let mut i = 0usize;
     while i < tokens.len() {
         let token = tokens[i];
@@ -149,7 +148,7 @@ pub fn is_px_shadowed(src: &str, tokens: &[Token], uses: &[UseStmt]) -> bool {
             i += 1;
             continue;
         }
-        if token.is_ident(src, "use") && is_stmt_use(src, tokens, i) {
+        if token.is_ident(src, "use") && use_item_start(src, tokens, i).is_some() {
             let Some(semi) = (i..tokens.len()).find(|k| tokens[*k].is_punct(src, ";")) else {
                 break;
             };
@@ -160,39 +159,17 @@ pub fn is_px_shadowed(src: &str, tokens: &[Token], uses: &[UseStmt]) -> bool {
             i = semi + 1;
             continue;
         }
-        if token.is_ident(src, "let") {
-            in_let_pat = true;
-            i += 1;
-            continue;
-        }
-        if in_let_pat
-            && (token.is_punct(src, "=")
-                || token.is_punct(src, ";")
-                || (token.is_punct(src, ":")
-                    && !tokens.get(i + 1).is_some_and(|t| t.is_punct(src, ":"))))
-        {
-            in_let_pat = false;
-        }
         if token.is_ident(src, "px") {
             let after_dot = i > 0 && tokens[i - 1].is_punct(src, ".");
             let after_colons =
                 i >= 2 && tokens[i - 1].is_punct(src, ":") && tokens[i - 2].is_punct(src, ":");
             if !after_dot && !after_colons {
-                if in_let_pat {
-                    return true;
-                }
                 let prev_binds = i > 0
-                    && ["mut", "fn", "const", "static", "ref", "as"]
+                    && ["let", "for", "mut", "fn", "const", "static", "ref", "as"]
                         .iter()
                         .any(|kw| tokens[i - 1].is_ident(src, kw));
-                let next_single_colon = tokens.get(i + 1).is_some_and(|t| t.is_punct(src, ":"))
-                    && !tokens.get(i + 2).is_some_and(|t| t.is_punct(src, ":"));
-                let closure_param = i > 0
-                    && tokens[i - 1].is_punct(src, "|")
-                    && tokens
-                        .get(i + 1)
-                        .is_some_and(|t| t.is_punct(src, "|") || t.is_punct(src, ","));
-                if prev_binds || next_single_colon || closure_param {
+                let bare_non_call = !tokens.get(i + 1).is_some_and(|t| t.is_punct(src, "("));
+                if prev_binds || bare_non_call {
                     return true;
                 }
             }
@@ -200,18 +177,6 @@ pub fn is_px_shadowed(src: &str, tokens: &[Token], uses: &[UseStmt]) -> bool {
         i += 1;
     }
     false
-}
-
-fn is_stmt_use(src: &str, tokens: &[Token], use_at: usize) -> bool {
-    let Some(prev) = use_at.checked_sub(1) else {
-        return true;
-    };
-    let before = tokens[prev];
-    before.is_ident(src, "pub")
-        || before.is_punct(src, ";")
-        || before.is_punct(src, "{")
-        || before.is_punct(src, "}")
-        || before.is_punct(src, "]")
 }
 
 fn use_path_shadows_px(raw_path: &str) -> bool {
@@ -556,6 +521,25 @@ mod tests {
         ));
         assert!(shadowed(
             "use gpui::{Styled, div, px};\nfn f() { use other::{a, px}; }"
+        ));
+        assert!(!shadowed(
+            "pub(crate) use gpui::px;\nfn f() { div().px(px(4.0)); }"
+        ));
+        assert!(shadowed("pub(crate) use other::px;\nfn f() {}"));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f() { for px in [1.0] { let _ = px; } }"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f(v: Option<f32>) { match v { Some(px) => { let _ = px; } None => {} } }"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f() { let _ = |el, px| { let _ = (el, px); }; }"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nfn f(v: Option<f32>) { if let Some(px) = v { let _ = px; } }"
+        ));
+        assert!(shadowed(
+            "use gpui::{Styled, div, px};\nstruct S { px: f32 }\nfn f(s: S) { let S { px, .. } = s; let _ = px; }"
         ));
         assert!(!shadowed(
             "use gpui::{Styled, div, px};\n#[cfg(test)]\nfn t() { let px = 1.0; }"

@@ -351,3 +351,128 @@ fn rejects_files_outside_the_target_set() {
         fs::read(fixture().join("src/ui_components.rs")).expect("read fixture")
     );
 }
+
+#[test]
+fn rewritten_pattern_shadowed_px_files_compile_with_rustc() {
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = fresh_copy("rustc_compile");
+    let _guard = TempDirGuard(root.clone());
+    let snippet = r#"use gpui::{Div, Styled, div, px};
+
+pub fn for_loop() -> Div {
+    let mut last = div();
+    for px in [1.0_f32] {
+        let _ = px;
+        last = div().p_2();
+    }
+    last
+}
+
+pub fn match_arm(v: Option<f32>) -> Div {
+    match v {
+        Some(px) => {
+            let _ = px;
+            div().p_2()
+        }
+        None => div(),
+    }
+}
+
+fn call_pair(f: impl Fn((), f32) -> Div) -> Div {
+    f((), 1.0)
+}
+
+pub fn closure_second_param() -> Div {
+    call_pair(|el, px| {
+        let _ = (el, px);
+        div().p_2()
+    })
+}
+
+pub fn if_let_arm(v: Option<f32>) -> Div {
+    if let Some(px) = v {
+        let _ = px;
+        div().p_2()
+    } else {
+        div()
+    }
+}
+
+pub struct Boxed {
+    pub px: f32,
+}
+
+pub fn struct_destructure(s: Boxed) -> Div {
+    let Boxed { px, .. } = s;
+    let _ = px;
+    div().p_2()
+}
+
+pub fn normal_px_call() -> Div {
+    div().p(px(1.0))
+}
+"#;
+    fs::write(root.join("repro.rs"), snippet).expect("write repro");
+    stdout(&run(&root, "--apply"));
+    let rewritten = fs::read_to_string(root.join("repro.rs")).expect("read rewritten repro");
+    assert!(
+        rewritten.contains("gpui::px(space::S2U)"),
+        "expected gpui::px qualification:\n{rewritten}"
+    );
+    let crate_src = format!(
+        r#"pub mod gpui {{
+    #[derive(Clone, Copy)]
+    pub struct Pixels(pub f32);
+    pub fn px(v: f32) -> Pixels {{
+        Pixels(v)
+    }}
+    pub trait Styled: Sized {{
+        fn p(self, _v: Pixels) -> Self {{
+            self
+        }}
+    }}
+    pub struct Div;
+    impl Styled for Div {{}}
+    pub fn div() -> Div {{
+        Div
+    }}
+}}
+
+pub mod theme {{
+    pub mod space {{
+        pub const S2U: f32 = 8.0;
+    }}
+}}
+
+{rewritten}
+"#
+    );
+    let lib_rs = root.join("compile_check.rs");
+    let out_rlib = root.join("libcompile_check.rlib");
+    fs::write(&lib_rs, crate_src).expect("write compile_check.rs");
+    let rustc = Command::new("rustc")
+        .args([
+            "--edition",
+            "2024",
+            "--crate-type",
+            "lib",
+            "-o",
+            &out_rlib.display().to_string(),
+            &lib_rs.display().to_string(),
+        ])
+        .output()
+        .expect("invoke rustc");
+    assert!(
+        rustc.status.success(),
+        "rustc failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        rustc.status.code(),
+        String::from_utf8_lossy(&rustc.stdout),
+        String::from_utf8_lossy(&rustc.stderr)
+    );
+}

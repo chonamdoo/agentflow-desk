@@ -352,8 +352,14 @@ mod tests {
 
         for shadowed_src in [
             "use gpui::{Styled, div, px};\nuse other::px;\n\nfn f() {\n    div().p_2();\n}\n",
+            "pub(crate) use gpui::px;\nuse other::px;\n\nfn f() {\n    div().p_2();\n}\n",
             "use gpui::{Styled, div, px};\n\nfn f(px: f32) {\n    let _ = px;\n    div().p_2();\n}\n",
             "use gpui::{Styled, div, px};\n\nfn f() {\n    let px = 1.0;\n    let _ = px;\n    div().p_2();\n}\n",
+            "use gpui::{Styled, div, px};\n\nfn f() {\n    for px in [1.0] {\n        let _ = px;\n        div().p_2();\n    }\n}\n",
+            "use gpui::{Styled, div, px};\n\nfn f(v: Option<f32>) {\n    match v {\n        Some(px) => {\n            let _ = px;\n            div().p_2();\n        }\n        None => {}\n    }\n}\n",
+            "use gpui::{Styled, div, px};\n\nfn f() {\n    let _ = |el, px| {\n        let _ = (el, px);\n        div().p_2();\n    };\n}\n",
+            "use gpui::{Styled, div, px};\n\nfn f(v: Option<f32>) {\n    if let Some(px) = v {\n        let _ = px;\n        div().p_2();\n    }\n}\n",
+            "use gpui::{Styled, div, px};\n\nstruct S {\n    px: f32,\n}\n\nfn f(s: S) {\n    let S { px, .. } = s;\n    let _ = px;\n    div().p_2();\n}\n",
         ] {
             let out = apply_plan(
                 shadowed_src,
@@ -364,5 +370,15 @@ mod tests {
                 "shadowed px must fall back to gpui::px:\n{out}"
             );
         }
+
+        let vis_gpui_px = "pub(crate) use gpui::px;\n\nfn f() {\n    div().p_2();\n}\n";
+        let vis_out = apply_plan(
+            vis_gpui_px,
+            &plan_source(vis_gpui_px, &table).expect("plan"),
+        );
+        assert!(
+            vis_out.contains(".p(px(space::S2U))"),
+            "pub(crate) use gpui::px should not trigger false shadowing:\n{vis_out}"
+        );
     }
 }
