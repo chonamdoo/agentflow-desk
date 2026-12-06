@@ -657,12 +657,12 @@ mod tests {
                     "active_runs": [],
                     "blocked": [{
                         "project": "p",
-                        "card": "42",
+                        "card": "card:42",
                         "run": "r",
                         "code": "stalled",
                         "until": null,
                         "count": 5,
-                        "inbox_id": "af:p:42:attach_stalled"
+                        "inbox_id": "af:p:card:42:attach_stalled"
                     }]
                 }
             }

@@ -37,10 +37,18 @@ pub enum AfAttachRetryCleared {
     Unknown,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AfAttachRetryResponse {
     pub ok: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub cleared: Vec<AfAttachRetryCleared>,
 }
 
@@ -51,10 +59,12 @@ pub fn find_card_attach_blocked<'a>(
     card_origin: Option<&str>,
 ) -> Option<&'a AfAttachBlocked> {
     let attach = attach?;
+    let stripped_key = card_key.strip_prefix("card:");
     let origin_card = card_origin.and_then(|raw| raw.strip_prefix("card:"));
     attach.blocked.iter().find(|entry| {
         entry.project == project_id
             && (entry.card == card_key
+                || stripped_key.is_some_and(|stripped| entry.card == stripped)
                 || card_origin.is_some_and(|raw| entry.card == raw)
                 || origin_card.is_some_and(|stripped| entry.card == stripped))
     })

@@ -303,11 +303,7 @@ impl InboxPane {
         {
             self.selected_item_id = None;
         }
-        if let Some(busy) = &self.busy_item_id
-            && !self.open_items.iter().any(|it| &it.id == busy)
-        {
-            self.busy_item_id = None;
-        }
+        self.busy_item_id = None;
         self.attach_retry.retain_open(&self.open_items);
     }
 

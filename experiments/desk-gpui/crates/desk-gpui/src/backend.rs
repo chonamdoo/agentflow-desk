@@ -1782,11 +1782,11 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
         self.runtime.spawn(async move {
-            let res = client
-                .retry_af_attach(&target)
-                .await
-                .map(|resp| format_attach_retry_cleared(&resp.cleared))
-                .map_err(|err| format_attach_retry_error(&err));
+            let res = match client.retry_af_attach(&target).await {
+                Ok(resp) if resp.ok => Ok(format_attach_retry_cleared(&resp.cleared)),
+                Ok(_) => Err("다시 붙이기 요청이 완료되지 않았습니다.".to_string()),
+                Err(err) => Err(format_attach_retry_error(&err)),
+            };
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
             let _ = tx
                 .send(BackendMsg::AttachRetryResult {
@@ -11553,13 +11553,43 @@ Idle: 2
                     };
                     let req_log = Arc::clone(&req_log);
                     tokio::spawn(async move {
-                        let mut buf = vec![0u8; 8192];
-                        let n = stream.read(&mut buf).await.unwrap_or(0);
-                        let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let mut raw_bytes = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut header_end: Option<usize> = None;
+                        let mut content_length: usize = 0;
+                        loop {
+                            let n = stream.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            raw_bytes.extend_from_slice(&chunk[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) =
+                                    raw_bytes.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&raw_bytes[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((name, value)) = line.split_once(':')
+                                        && name.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_length = value.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && raw_bytes.len() >= end + content_length
+                            {
+                                break;
+                            }
+                        }
+                        let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
                         let first_line = raw.lines().next().unwrap_or("").to_string();
-                        let body = raw
-                            .split_once("\r\n\r\n")
-                            .map(|(_, b)| b.to_string())
+                        let body = header_end
+                            .map(|end| {
+                                let slice_end = (end + content_length).min(raw_bytes.len());
+                                String::from_utf8_lossy(&raw_bytes[end..slice_end]).into_owned()
+                            })
                             .unwrap_or_default();
                         req_log.lock().expect("log").push((first_line.clone(), body));
                         let (status, payload) = if first_line.starts_with("POST /api/af/attach/retry ")
@@ -11626,7 +11656,9 @@ Idle: 2
         let mut saw_attach_ok = false;
         runtime.block_on(async {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-            while tokio::time::Instant::now() < deadline && !saw_attach_ok {
+            while tokio::time::Instant::now() < deadline
+                && !(saw_decide_err && saw_dismiss_err && saw_non_af_retry_err && saw_attach_ok)
+            {
                 if let Ok(Ok(msg)) =
                     tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
                 {

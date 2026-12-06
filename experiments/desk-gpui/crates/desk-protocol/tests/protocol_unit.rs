@@ -1015,6 +1015,14 @@ fn attach_retry_response_and_read_only_error_helpers() {
         ]
     );
 
+    let null_cleared: desk_protocol::AfAttachRetryResponse = serde_json::from_value(json!({
+        "ok": true,
+        "cleared": null
+    }))
+    .unwrap();
+    assert!(null_cleared.ok);
+    assert!(null_cleared.cleared.is_empty());
+
     assert_eq!(desk_protocol::AF_INBOX_READ_ONLY_CODE, "af_inbox_read_only");
     let ro_err = desk_protocol::DeskError::HttpStatus {
         status: 409,
@@ -1050,23 +1058,38 @@ fn attach_retry_response_and_read_only_error_helpers() {
         host_id: Some("h1".to_string()),
         reason: None,
         active_runs: Vec::new(),
-        blocked: vec![desk_protocol::AfAttachBlocked {
-            project: "proj-1".to_string(),
-            card: "42".to_string(),
-            run: Some("run-42".to_string()),
-            code: "stalled".to_string(),
-            until: None,
-            count: Some(5),
-            inbox_id: Some("af:proj-1:42:attach_stalled".to_string()),
-        }],
+        blocked: vec![
+            desk_protocol::AfAttachBlocked {
+                project: "proj-1".to_string(),
+                card: "card:42".to_string(),
+                run: Some("run-42".to_string()),
+                code: "stalled".to_string(),
+                until: None,
+                count: Some(5),
+                inbox_id: Some("af:proj-1:card:42:attach_stalled".to_string()),
+            },
+            desk_protocol::AfAttachBlocked {
+                project: "proj-1".to_string(),
+                card: "77".to_string(),
+                run: Some("run-77".to_string()),
+                code: "no_scope".to_string(),
+                until: None,
+                count: None,
+                inbox_id: None,
+            },
+        ],
     };
     let found =
         desk_protocol::find_card_attach_blocked(Some(&state), "proj-1", "card:42", Some("card:42"))
-            .expect("matched via card: prefix strip");
+            .expect("matched exact card key");
     assert_eq!(
         desk_protocol::format_attach_blocked_reason(found),
         "진전 없는 턴이 이어져 연결이 멈췄습니다 · 5턴"
     );
+    let found_stripped =
+        desk_protocol::find_card_attach_blocked(Some(&state), "proj-1", "card:77", None)
+            .expect("matched via card: prefix strip on card_key without origin");
+    assert_eq!(found_stripped.code, "no_scope");
     let unknown_blocked = desk_protocol::AfAttachBlocked {
         project: "proj-1".to_string(),
         card: "99".to_string(),
