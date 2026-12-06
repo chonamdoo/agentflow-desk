@@ -6,6 +6,7 @@ pub mod diff;
 pub mod lexer;
 pub mod manifests;
 pub mod rejection_pairing;
+pub mod repo_guards;
 pub mod rules;
 pub mod text;
 pub mod token_baseline;
@@ -22,6 +23,7 @@ use crate::diff::{
 use crate::lexer::{Language, lex_source};
 use crate::manifests::check_all_manifests;
 use crate::rejection_pairing::check_rejection_test_pairing;
+use crate::repo_guards::{RepoGuardConfig, check_repo_guards};
 use crate::rules::{RuleContext, check_file_diff, check_gallery_pending_list};
 use crate::token_baseline::check_design_tokens;
 
@@ -51,12 +53,18 @@ pub struct LintConfig {
     pub diff_source: Option<DiffSource>,
     pub check_manifests: bool,
     pub check_design_tokens: bool,
+    pub check_repo_guards: bool,
+    pub repo_guards_base: Option<String>,
     pub allow_legacy_ts: bool,
 }
 
 pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
-    if config.diff_source.is_none() && !config.check_manifests && !config.check_design_tokens {
-        return Err("specify one of --staged, --base <ref>, --diff <range>, --diff-file <path>, --check-manifests, or --check-design-tokens".to_string());
+    if config.diff_source.is_none()
+        && !config.check_manifests
+        && !config.check_design_tokens
+        && !config.check_repo_guards
+    {
+        return Err("specify one of --staged, --base <ref>, --diff <range>, --diff-file <path>, --check-manifests, --check-design-tokens, or --check-repo-guards".to_string());
     }
 
     let mut violations = Vec::new();
@@ -97,6 +105,20 @@ pub fn run_lint(config: &LintConfig) -> Result<Vec<Violation>, String> {
             config.diff_source.as_ref(),
             &mut violations,
         )?;
+    }
+
+    if config.check_repo_guards {
+        let (base_ref, staged_only) = if let Some(base) = &config.repo_guards_base {
+            (base.clone(), false)
+        } else if matches!(config.diff_source, Some(DiffSource::Staged)) {
+            ("HEAD".to_string(), true)
+        } else if let Some(DiffSource::Base(base)) = &config.diff_source {
+            (base.clone(), false)
+        } else {
+            ("main".to_string(), false)
+        };
+        let guard_cfg = RepoGuardConfig::new(config.repo_root.clone(), base_ref, staged_only);
+        check_repo_guards(&guard_cfg, &mut violations)?;
     }
 
     finalize_violations(&mut violations);

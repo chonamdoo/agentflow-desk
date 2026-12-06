@@ -1151,7 +1151,11 @@ fn find_external_ref_name(text: &str) -> Option<&'static str> {
         .find(|&label| contains_brand_term(text, label, true))
 }
 
-fn contains_brand_term(haystack: &str, needle: &str, reject_hyphen_or_colon: bool) -> bool {
+pub(crate) fn contains_brand_term(
+    haystack: &str,
+    needle: &str,
+    reject_hyphen_or_colon: bool,
+) -> bool {
     let hbytes = haystack.as_bytes();
     let nbytes = needle.as_bytes();
     if nbytes.is_empty() || hbytes.len() < nbytes.len() {
@@ -2234,7 +2238,7 @@ fn contains_issue_reference(text: &str) -> bool {
     false
 }
 
-fn contains_word(haystack: &str, word: &str) -> bool {
+pub(crate) fn contains_word(haystack: &str, word: &str) -> bool {
     let h = haystack.as_bytes();
     let w = word.as_bytes();
     if w.is_empty() || h.len() < w.len() {

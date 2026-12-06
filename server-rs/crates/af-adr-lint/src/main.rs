@@ -66,6 +66,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut diff_source: Option<DiffSource> = None;
     let mut check_manifests = false;
     let mut check_design_tokens = false;
+    let mut check_repo_guards = false;
+    let mut repo_guards_base: Option<String> = None;
     let mut print_design_token_baseline = false;
     let mut allow_legacy_ts = env::var("ADR_ALLOW_LEGACY_TS").as_deref() == Ok("1");
 
@@ -98,6 +100,13 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "--check-design-tokens" => {
                 check_design_tokens = true;
             }
+            "--check-repo-guards" => {
+                check_repo_guards = true;
+            }
+            "--repo-guards-base" => {
+                let val = take_value(args, &mut i, "--repo-guards-base")?;
+                repo_guards_base = Some(val);
+            }
             "--print-design-token-baseline" => {
                 print_design_token_baseline = true;
             }
@@ -114,6 +123,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     if diff_source.is_none()
         && !check_manifests
         && !check_design_tokens
+        && !check_repo_guards
         && !print_design_token_baseline
     {
         return Err("missing mode flag".to_string());
@@ -126,7 +136,12 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     };
 
     if print_design_token_baseline {
-        if diff_source.is_some() || check_manifests || check_design_tokens {
+        if diff_source.is_some()
+            || check_manifests
+            || check_design_tokens
+            || check_repo_guards
+            || repo_guards_base.is_some()
+        {
             return Err(
                 "--print-design-token-baseline cannot be combined with other modes".to_string(),
             );
@@ -139,6 +154,8 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         diff_source,
         check_manifests,
         check_design_tokens,
+        check_repo_guards,
+        repo_guards_base,
         allow_legacy_ts,
     }))
 }
@@ -163,5 +180,5 @@ fn take_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, 
 }
 
 fn usage() -> &'static str {
-    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--allow-legacy-ts]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]"
+    "Usage: af-adr-lint [--staged | --base <git-ref> | --diff <range> | --diff-file <path>] [--repo-root <dir>] [--check-manifests] [--check-design-tokens] [--check-repo-guards] [--repo-guards-base <git-ref>] [--allow-legacy-ts]\n       af-adr-lint --print-design-token-baseline [--repo-root <dir>]"
 }
