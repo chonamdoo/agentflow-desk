@@ -10,6 +10,22 @@ import * as React from "react";
 import { BotProse } from "@/components/ui/authority";
 import { BotCharacter } from "@/components/ui/bot-character";
 import { Button } from "@/components/ui/button";
+import {
+  type CardEvidence,
+  DecisionCardHeader,
+  DecisionOptionClaimsSection,
+  DecisionRecommendationBadge,
+  DecisionUnverifiedSection,
+  EMPTY_OPTION_CLAIMS,
+  findGenUiDecisionContainer,
+  firstGenUiArray,
+  isCardEvidenceEmpty,
+  isOptionClaimsEmpty,
+  type OptionClaims,
+  resolveGenUiChoiceDecision,
+  resolveGenUiFormDecision,
+  uniqKeys,
+} from "@/components/ui/decision-card";
 import { DsIcon } from "@/components/ui/ds-icon";
 
 export const GENUI_ALLOWED_KINDS = [
@@ -44,7 +60,7 @@ export interface GenUiFormField {
   bindingPath?: string;
 }
 
-export interface GenUiFormBlock {
+export interface GenUiFormBlock extends Partial<OptionClaims>, Partial<CardEvidence> {
   kind: "form";
   id?: string;
   blockId?: string;
@@ -55,9 +71,11 @@ export interface GenUiFormBlock {
   actionName?: string;
   reviewNote?: string;
   a2uiDataModel?: Readonly<Record<string, unknown>>;
+  blockClaims?: OptionClaims;
+  decisionEvidence?: CardEvidence;
 }
 
-export interface GenUiChoiceItem {
+export interface GenUiChoiceItem extends Partial<OptionClaims> {
   id: string;
   label?: string;
   title?: string;
@@ -67,7 +85,7 @@ export interface GenUiChoiceItem {
   bindingPath?: string;
 }
 
-export interface GenUiChoiceListBlock {
+export interface GenUiChoiceListBlock extends Partial<CardEvidence> {
   kind: "choice_list";
   id?: string;
   blockId?: string;
@@ -75,6 +93,7 @@ export interface GenUiChoiceListBlock {
   items?: readonly GenUiChoiceItem[];
   options?: readonly GenUiChoiceItem[];
   a2uiDataModel?: Readonly<Record<string, unknown>>;
+  decisionEvidence?: CardEvidence;
 }
 
 export interface GenUiProgressItem {
@@ -290,6 +309,42 @@ function compiledA2UiToBlock(
   }
 }
 
+function attachCompiledBlockDecisionMetadata(
+  block: GenUiBlock,
+  rawRecord: Record<string, unknown>,
+): GenUiBlock {
+  const container = findGenUiDecisionContainer(rawRecord);
+  if (!container || !isAllowedBlock(block)) return block;
+  if (block.kind === "choice_list") {
+    const items = resolveChoiceItems(block);
+    const { claimsByItemIndex, evidence } = resolveGenUiChoiceDecision(items, container);
+    const hasClaims = claimsByItemIndex.some((c) => !isOptionClaimsEmpty(c));
+    const hasEv = !isCardEvidenceEmpty(evidence);
+    if (!hasClaims && !hasEv) return block;
+    return {
+      ...block,
+      items: items.map((item, idx) => {
+        const c = claimsByItemIndex[idx] ?? EMPTY_OPTION_CLAIMS;
+        return isOptionClaimsEmpty(c) ? item : { ...item, ...c };
+      }),
+      ...(hasEv ? { decisionEvidence: evidence } : {}),
+    };
+  }
+  if (block.kind === "form") {
+    const { blockClaims, evidence } = resolveGenUiFormDecision(container);
+    const hasClaims = !isOptionClaimsEmpty(blockClaims);
+    const hasEv = !isCardEvidenceEmpty(evidence);
+    return hasClaims || hasEv
+      ? {
+          ...block,
+          ...(hasClaims ? { blockClaims } : {}),
+          ...(hasEv ? { decisionEvidence: evidence } : {}),
+        }
+      : block;
+  }
+  return block;
+}
+
 export function normalizeServerGenUiBlock(
   raw: Record<string, unknown> | readonly unknown[],
   fallbackBlockId?: string,
@@ -331,7 +386,10 @@ export function normalizeServerGenUiBlock(
         fallbackText: validated.fallbackText,
       };
     }
-    return compiledA2UiToBlock(validated.block, id, validated.surface.dataModel);
+    return attachCompiledBlockDecisionMetadata(
+      compiledA2UiToBlock(validated.block, id, validated.surface.dataModel),
+      record,
+    );
   }
 
   if (record.a2ui !== undefined) {
@@ -347,7 +405,10 @@ export function normalizeServerGenUiBlock(
       };
     }
     if (typeof record.kind !== "string" && typeof record.componentType !== "string") {
-      return compiledA2UiToBlock(validated.block, id, validated.surface.dataModel);
+      return attachCompiledBlockDecisionMetadata(
+        compiledA2UiToBlock(validated.block, id, validated.surface.dataModel),
+        record,
+      );
     }
   }
 
@@ -365,12 +426,8 @@ export function normalizeServerGenUiBlock(
       : null;
 
   if (kind === "form") {
-    const rawFields = Array.isArray(record.fields)
-      ? record.fields
-      : Array.isArray(payload?.fields)
-        ? payload.fields
-        : [];
-    return {
+    const rawFields = firstGenUiArray(record, ["fields"]);
+    const block: GenUiFormBlock = {
       kind: "form",
       id,
       title,
@@ -378,20 +435,18 @@ export function normalizeServerGenUiBlock(
       submitLabel: typeof record.submitLabel === "string" ? record.submitLabel : undefined,
       fields: rawFields as GenUiFormField[],
     };
+    return attachCompiledBlockDecisionMetadata(block, record);
   }
   if (kind === "choice_list") {
-    const rawItems = Array.isArray(record.items)
-      ? record.items
-      : Array.isArray(record.options)
-        ? record.options
-        : Array.isArray(payload?.options)
-          ? payload.options
-          : [];
-    return {
+    const rawItems = firstGenUiArray(record, ["options", "items"]).filter(
+      (entry): entry is Record<string, unknown> =>
+        typeof entry === "object" && entry !== null && !Array.isArray(entry),
+    );
+    const block: GenUiChoiceListBlock = {
       kind: "choice_list",
       id,
       title,
-      items: (rawItems as Array<Record<string, unknown>>).map((entry, index) => ({
+      items: rawItems.map((entry, index) => ({
         id: typeof entry.id === "string" ? entry.id : `choice_${index}`,
         label:
           typeof entry.label === "string"
@@ -407,6 +462,7 @@ export function normalizeServerGenUiBlock(
               : undefined,
       })),
     };
+    return attachCompiledBlockDecisionMetadata(block, record);
   }
   if (kind === "progress_group") {
     const rawItems = Array.isArray(record.items)
@@ -631,6 +687,14 @@ function GenUiFormRenderer({
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
   const resolvedBlockId = block.id ?? block.blockId;
+  const blockRecord = block as unknown as Record<string, unknown>;
+  const { blockClaims, evidence } = resolveGenUiFormDecision(
+    blockRecord,
+    block.blockClaims,
+    block.decisionEvidence,
+  );
+  const hasDecisionData = !isOptionClaimsEmpty(blockClaims) || !isCardEvidenceEmpty(evidence);
+  const emptyOptionLabels = new Map<string, string>();
   const [values, setValues] = React.useState<Record<string, string>>(() =>
     Object.fromEntries(
       block.fields.map((field, index) => [
@@ -663,6 +727,21 @@ function GenUiFormRenderer({
     <form data-slot="genui-form" onSubmit={handleSubmit} className="flex flex-col gap-3">
       {block.title && <p className="t-ui text-fg">{block.title}</p>}
       {block.subtitle && <p className="t-2xs text-fg3">{block.subtitle}</p>}
+      {hasDecisionData && (
+        <div data-slot="genui-decision-evidence" className="flex flex-col gap-2">
+          <DecisionCardHeader
+            evidence={evidence}
+            optionLabelsById={emptyOptionLabels}
+            showProvenance
+          />
+          <DecisionOptionClaimsSection claims={blockClaims} className="pl-0" />
+          <DecisionUnverifiedSection
+            items={evidence.unverified}
+            overflow={evidence.unverifiedOverflow}
+            optionLabelsById={emptyOptionLabels}
+          />
+        </div>
+      )}
       {block.fields.map((field, index) => {
         const key = resolveFieldKey(field, index);
         return (
@@ -714,6 +793,18 @@ function GenUiChoiceListRenderer({
 }) {
   const items = resolveChoiceItems(block);
   const resolvedBlockId = block.id ?? block.blockId;
+  const { claimsByItemIndex, evidence } = resolveGenUiChoiceDecision(
+    items,
+    block as unknown as Record<string, unknown>,
+    block.decisionEvidence,
+  );
+  const optionLabelsById = new Map(
+    items.map((item) => [item.id, item.label ?? item.title ?? item.id]),
+  );
+  const hasDecisionData =
+    claimsByItemIndex.some((claims) => !isOptionClaimsEmpty(claims)) ||
+    !isCardEvidenceEmpty(evidence);
+  const itemKeys = uniqKeys(items.map((item) => item.id));
   const [selectedId, setSelectedId] = React.useState<string | undefined>(
     () => items.find((item) => item.selected)?.id,
   );
@@ -724,13 +815,21 @@ function GenUiChoiceListRenderer({
   return (
     <div data-slot="genui-choice-list" className="flex flex-col gap-1.5">
       {block.title && <p className="mb-1.5 t-ui text-fg">{block.title}</p>}
-      {items.map((item) => {
+      <DecisionCardHeader
+        evidence={evidence}
+        optionLabelsById={optionLabelsById}
+        showProvenance={hasDecisionData}
+      />
+      {items.map((item, idx) => {
         const active = selectedId === item.id;
         const primaryLabel = item.label ?? item.title ?? item.id;
         const detailText = item.detail ?? item.subtitle;
-        return (
+        const itemClaims = claimsByItemIndex[idx] ?? EMPTY_OPTION_CLAIMS;
+        const hasItemClaims = !isOptionClaimsEmpty(itemClaims);
+        const isRecommended = evidence.recommendation?.optionId === item.id;
+        const choiceButton = (
           <button
-            key={item.id}
+            key={hasItemClaims ? undefined : itemKeys[idx]}
             type="button"
             aria-pressed={active}
             onClick={() => {
@@ -765,12 +864,34 @@ function GenUiChoiceListRenderer({
               <DsIcon name={active ? "check" : "idle"} size={15} />
             </span>
             <span className="grid min-w-0 flex-1 gap-0.5">
-              <span className="t-2xs text-fg">{primaryLabel}</span>
+              <span className="flex flex-wrap items-center gap-1.5">
+                <span className="t-2xs text-fg">{primaryLabel}</span>
+                {isRecommended && <DecisionRecommendationBadge />}
+              </span>
               {detailText && <span className="t-3xs text-fg4">{detailText}</span>}
             </span>
           </button>
         );
+        if (!hasItemClaims) {
+          return choiceButton;
+        }
+        return (
+          <div
+            key={itemKeys[idx]}
+            data-slot="genui-choice-option-wrapper"
+            data-option-id={item.id}
+            className="flex flex-col gap-1.5"
+          >
+            {choiceButton}
+            <DecisionOptionClaimsSection claims={itemClaims} />
+          </div>
+        );
       })}
+      <DecisionUnverifiedSection
+        items={evidence.unverified}
+        overflow={evidence.unverifiedOverflow}
+        optionLabelsById={optionLabelsById}
+      />
     </div>
   );
 }

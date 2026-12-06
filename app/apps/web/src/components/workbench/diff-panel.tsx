@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
+import { CommentPolicyCard } from "@/components/ui/decision-card";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -25,6 +26,11 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiRequestError, useClient } from "@/lib/api";
+import {
+  decisionKeys,
+  parseCommentPolicyBoundary,
+  SESSION_DIFF_CACHE,
+} from "@/lib/decision-queries";
 import { DIFF_LIMITS, isLargePatch, visibleFiles } from "@/lib/diff-limits";
 import {
   type CommentAnchor,
@@ -116,8 +122,10 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
   const [split, setSplit] = useState(false);
   const [wrap, setWrap] = useState(true);
   const { data, isLoading, isFetching, error, refetch } = useQuery({
-    queryKey: ["diff", sessionId, scope],
+    queryKey: decisionKeys.diff(sessionId, scope),
     queryFn: () => client.getDiff(sessionId, scope),
+    staleTime: SESSION_DIFF_CACHE.staleTime,
+    gcTime: SESSION_DIFF_CACHE.gcTime,
     retry: false,
   });
   // A session running in place in a folder without git has no diff, changes or comparison.
@@ -132,13 +140,23 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
     onSuccess: (r) => {
       const n = r.restored.length + r.deleted.length;
       toast.success(n ? `Restored ${n} file${n === 1 ? "" : "s"}` : "Nothing to restore");
-      for (const key of ["diff", "files", "file", "git-status"]) {
+      void queryClient.invalidateQueries({ queryKey: decisionKeys.sessionDiffs(sessionId) });
+      for (const key of ["files", "file", "git-status"]) {
         void queryClient.invalidateQueries({ queryKey: [key, sessionId] });
       }
     },
     onError: (e) => toast.error("Restore failed", { description: e.message }),
   });
   const files = data?.files ?? noFiles;
+  const commentPolicyBoundary = useMemo(
+    () => parseCommentPolicyBoundary(data?.commentPolicy),
+    [data?.commentPolicy],
+  );
+  const commentPolicy =
+    commentPolicyBoundary.status === "ok" ? commentPolicyBoundary.report : undefined;
+  const commentPolicyError =
+    data?.commentPolicyError ??
+    (commentPolicyBoundary.status === "error" ? commentPolicyBoundary.error : undefined);
   const add = files.reduce((n, f) => n + f.additions, 0);
   const del = files.reduce((n, f) => n + f.deletions, 0);
   // A comparison says why it couldn't run (e.g. the other session has no checkpoints yet).
@@ -313,6 +331,22 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
         <ReviewBar session={session} scopeKey={scopeKey} diffShown={ready} onShow={show} />
       )}
       <div ref={body} className="min-h-0 flex-1 overflow-y-auto pb-10 scroll-pb-10 scroll-thin">
+        {commentPolicy && (
+          <div className="p-2 pb-0">
+            <CommentPolicyCard report={commentPolicy} />
+          </div>
+        )}
+        {!commentPolicy && commentPolicyError && (
+          <div className="p-2 pb-0">
+            <div
+              role="alert"
+              data-testid="comment-policy-error"
+              className="rounded-[var(--r-md)] border border-line bg-s1 p-2.5 t-2xs text-fg2"
+            >
+              {commentPolicyError}
+            </div>
+          </div>
+        )}
         {anchors.outdated.length > 0 && (
           <div className="p-2 pb-0">
             <OutdatedComments sessionId={sessionId} ids={anchors.outdated} />
@@ -335,7 +369,11 @@ export function DiffPanel({ sessionId }: { sessionId: string }) {
           <EmptyState
             icon={<FileDiff />}
             title={comparing ? `Same code as ${sessionName(compareWith)}` : "No changes yet"}
-            className={anchors.outdated.length > 0 ? undefined : "h-full"}
+            className={
+              anchors.outdated.length > 0 || commentPolicy || commentPolicyError
+                ? undefined
+                : "h-full"
+            }
           >
             {comparing
               ? "This session's files match its latest checkpoint."

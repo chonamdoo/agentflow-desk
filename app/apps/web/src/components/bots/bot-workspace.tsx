@@ -32,11 +32,14 @@ import {
   BotCallCardList,
   type BotMentionCandidate,
   BotMentionPopup,
+  DecisionRecommendationBadge,
+  DecisionRoomCardEvidence,
   extractAtMentionQuery,
   filterMentionCandidates,
   isBotCallToolEvent,
   MentionHighlightedText,
   parseBotCallToolEvents,
+  parseRoomOwnerCardDecision,
 } from "@/components/ui/design-system";
 import {
   ANTI_LOOP_CONDITIONS,
@@ -47,6 +50,7 @@ import {
 } from "@/components/ui/fsm";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 import { type CodeDenClient, serverOrigin } from "@/lib/api";
+import { useCommitRoomCardMutation } from "@/lib/decision-queries";
 import { useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
@@ -264,6 +268,7 @@ export interface RoomOwnerCard {
   readonly prompt?: string | null;
   readonly status?: RoomOwnerCardStatus | string | null;
   readonly optionsJson?: string | null;
+  readonly evidenceJson?: string | Record<string, unknown> | null;
   readonly expiresAt?: number | null;
   readonly committedAction?: string | null;
   readonly committedRef?: string | null;
@@ -282,6 +287,7 @@ export interface BotRoomSummary {
   activeChainTokenBudget?: number;
   chainTokenBudget?: number;
   ownerCards?: readonly RoomOwnerCard[];
+  ownerCardsParseError?: string | null;
   messages?: readonly BotRoomMessageRow[];
   workspacePath?: string | null;
   workspaceLabel?: string | null;
@@ -1701,63 +1707,64 @@ export function BotWorkspace({
     }
   };
 
-  const handleCommitRoomCard = async (
-    room: BotRoomSummary,
-    card: RoomOwnerCard,
-    payload: CommitRoomCardPayload,
-  ) => {
-    if (committingCardById[card.cardId]) return;
-    const activeKey = payload.optionId ?? payload.actionKind ?? "commit";
-    setCommittingCardById((prev) => ({ ...prev, [card.cardId]: activeKey }));
-    setCardFeedbackById((prev) => {
-      if (!(card.cardId in prev)) return prev;
-      const next = { ...prev };
-      delete next[card.cardId];
-      return next;
-    });
-    try {
-      const result = onCommitRoomCard
-        ? await onCommitRoomCard(room.roomId, card.cardId, payload)
-        : await commitRoomCard(room.roomId, card.cardId, payload);
-      if (!result.ok) {
-        setCardFeedbackById((prev) => ({
-          ...prev,
-          [card.cardId]: { tone: "failed", text: result.error },
-        }));
-        toast.error(result.error);
-        if (result.statusCode === 410 || result.code === "card_expired") {
-          onRefreshRoom?.(room.roomId);
-          onRefreshWorkspace?.();
-        }
-        return;
+  const commitRoomCardMutation = useCommitRoomCardMutation({
+    commitFn: (roomId, cardId, payload) =>
+      onCommitRoomCard
+        ? onCommitRoomCard(roomId, cardId, payload)
+        : commitRoomCard(roomId, cardId, payload),
+    onOptimistic: (roomId, cardId, optimisticCard) => {
+      setOptimisticCardsByRoomId((prev) => ({
+        ...prev,
+        [roomId]: { ...(prev[roomId] ?? {}), [cardId]: optimisticCard },
+      }));
+    },
+    onRollback: (roomId, cardId) => {
+      setOptimisticCardsByRoomId((prev) => {
+        const roomMap = prev[roomId];
+        if (!roomMap || !(cardId in roomMap)) return prev;
+        const nextRoom = { ...roomMap };
+        delete nextRoom[cardId];
+        return { ...prev, [roomId]: nextRoom };
+      });
+    },
+    onFailed: (vars, result) => {
+      setCardFeedbackById((prev) => ({
+        ...prev,
+        [vars.card.cardId]: { tone: "failed", text: result.error },
+      }));
+      toast.error(result.error);
+      if (result.statusCode === 410 || result.code === "card_expired") {
+        onRefreshRoom?.(vars.roomId);
+        onRefreshWorkspace?.();
       }
-
+    },
+    onReconciled: (vars, result, settledCard) => {
+      const { roomId, card, payload } = vars;
       if (result.alreadySettled) {
+        if (settledCard) {
+          setOptimisticCardsByRoomId((prev) => ({
+            ...prev,
+            [roomId]: { ...(prev[roomId] ?? {}), [card.cardId]: settledCard },
+          }));
+        }
         const settledNotice = "이미 처리된 제안 카드입니다.";
         setCardFeedbackById((prev) => ({
           ...prev,
           [card.cardId]: { tone: "idle", text: settledNotice },
         }));
         toast(settledNotice);
-        onRefreshRoom?.(room.roomId);
+        onRefreshRoom?.(roomId);
         onRefreshWorkspace?.();
         return;
       }
 
       const resolvedAction = result.committedAction || payload.actionKind || "";
-      const settledCard: RoomOwnerCard = result.card ?? {
-        ...card,
-        status: resolvedAction === "dismiss" ? "dismissed" : "committed",
-        committedAction: resolvedAction || card.committedAction,
-        committedRef: result.committedRef ?? card.committedRef,
-      };
-      setOptimisticCardsByRoomId((prev) => ({
-        ...prev,
-        [room.roomId]: {
-          ...(prev[room.roomId] ?? {}),
-          [card.cardId]: settledCard,
-        },
-      }));
+      if (settledCard) {
+        setOptimisticCardsByRoomId((prev) => ({
+          ...prev,
+          [roomId]: { ...(prev[roomId] ?? {}), [card.cardId]: settledCard },
+        }));
+      }
 
       if (resolvedAction === "continue_with_bot") {
         const paramBotId =
@@ -1917,9 +1924,33 @@ export function BotWorkspace({
         toast.success(result.message ?? "제안 카드를 실행했습니다.");
       }
 
-      onRefreshRoom?.(room.roomId);
+      onRefreshRoom?.(roomId);
       onRefreshWorkspace?.();
-    } finally {
+    },
+    onReleased: (cardId) => {
+      setCommittingCardById((prev) => {
+        const next = { ...prev };
+        delete next[cardId];
+        return next;
+      });
+    },
+  });
+
+  const handleCommitRoomCard = (
+    room: BotRoomSummary,
+    card: RoomOwnerCard,
+    payload: CommitRoomCardPayload,
+  ) => {
+    if (committingCardById[card.cardId]) return;
+    const activeKey = payload.optionId ?? payload.actionKind ?? "commit";
+    setCommittingCardById((prev) => ({ ...prev, [card.cardId]: activeKey }));
+    setCardFeedbackById((prev) => {
+      if (!(card.cardId in prev)) return prev;
+      const next = { ...prev };
+      delete next[card.cardId];
+      return next;
+    });
+    if (!commitRoomCardMutation.commit({ roomId: room.roomId, card, payload })) {
       setCommittingCardById((prev) => {
         const next = { ...prev };
         delete next[card.cardId];
@@ -3678,6 +3709,16 @@ export function BotWorkspace({
                     </div>
                   ) : null}
 
+                  {activeRoom.ownerCardsParseError ? (
+                    <div
+                      role="alert"
+                      data-testid="room-owner-cards-parse-error"
+                      className="rounded-[var(--r-md)] border border-line bg-s1 p-2.5 t-2xs text-fg2"
+                    >
+                      {activeRoom.ownerCardsParseError}
+                    </div>
+                  ) : null}
+
                   {roomOwnerCards.length > 0 ? (
                     <div
                       data-testid="room-owner-cards"
@@ -3692,9 +3733,13 @@ export function BotWorkspace({
                           const settledSummary = formatOwnerCardSettledSummaryKo(card);
                           const isActionProposalPending =
                             card.kind === "action_proposal" && !statusMeta.settled;
-                          const parsedOptions = isActionProposalPending
-                            ? parseRoomOwnerCardOptions(card)
-                            : [];
+                          const allCardOptions =
+                            card.kind === "action_proposal" ? parseRoomOwnerCardOptions(card) : [];
+                          const roomDecision =
+                            card.kind === "action_proposal"
+                              ? parseRoomOwnerCardDecision(card, allCardOptions)
+                              : null;
+                          const parsedOptions = isActionProposalPending ? allCardOptions : [];
                           const actionOptions = parsedOptions.filter(
                             (opt) => opt.actionKind !== "dismiss",
                           );
@@ -3734,6 +3779,12 @@ export function BotWorkspace({
                                   {settledSummary}
                                 </p>
                               ) : null}
+                              {roomDecision ? (
+                                <DecisionRoomCardEvidence
+                                  cardId={card.cardId}
+                                  decision={roomDecision}
+                                />
+                              ) : null}
                               {isActionProposalPending ? (
                                 <div
                                   data-testid={`room-owner-card-actions-${card.cardId}`}
@@ -3741,6 +3792,9 @@ export function BotWorkspace({
                                 >
                                   {actionOptions.map((option) => {
                                     const isOptionBusy = activeCommitKey === option.optionId;
+                                    const isRecommendedOption =
+                                      roomDecision?.evidence.recommendation?.optionId ===
+                                      option.optionId;
                                     return (
                                       <button
                                         key={option.optionId}
@@ -3755,9 +3809,12 @@ export function BotWorkspace({
                                             ...(option.params ? { params: option.params } : {}),
                                           });
                                         }}
-                                        className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
+                                        className={`${AF_BTN_ACTION} inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px]`}
                                       >
-                                        {isOptionBusy ? "처리 중..." : option.label}
+                                        <span>{isOptionBusy ? "처리 중..." : option.label}</span>
+                                        {isRecommendedOption ? (
+                                          <DecisionRecommendationBadge />
+                                        ) : null}
                                       </button>
                                     );
                                   })}

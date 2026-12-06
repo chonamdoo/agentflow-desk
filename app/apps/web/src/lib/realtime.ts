@@ -8,6 +8,7 @@ import {
   EventEnvelope as EventEnvelopeSchema,
   GITHUB_EVENT_TYPES,
   isAgentEnvelope,
+  type RawEventEnvelope,
   type Snapshot,
 } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
@@ -20,6 +21,7 @@ import { ApiRequestError } from "./api/http";
 import { providerAccountsKey } from "./api/provider-accounts-api";
 import { syncSessionQueries } from "./archived-sessions";
 import { invalidateAutomations } from "./automations";
+import { applyRoomCardRealtimeEvent, decisionKeys } from "./decision-queries";
 import { invalidateFactory } from "./factory";
 import { startHostHeartbeat } from "./host-connection";
 import {
@@ -73,7 +75,8 @@ export function dispatchBotChatMessageEvent(event: BotChatMessageEvent): void {
 function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void {
   if (env.type === "checkpoint.created") {
     const id = env.payload.checkpoint.sessionId;
-    for (const key of ["diff", "files", "file", "git-status"]) {
+    void queryClient.invalidateQueries({ queryKey: decisionKeys.sessionDiffs(id) });
+    for (const key of ["files", "file", "git-status"]) {
       void queryClient.invalidateQueries({ queryKey: [key, id] });
     }
   }
@@ -116,11 +119,28 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let projectionRetryDelay = 500;
 
+  let previousSocketState: string = "connecting";
+  let hasOpenedOnce = false;
   conn().setSocket("connecting");
-  const offState = client.onConnectionChange((state) => conn().setSocket(state));
+  const offState = client.onConnectionChange((state) => {
+    const reconnected = hasOpenedOnce && previousSocketState !== "open" && state === "open";
+    if (state === "open") hasOpenedOnce = true;
+    previousSocketState = state;
+    conn().setSocket(state);
+    if (reconnected && !stopped) {
+      invalidateOtherQueries();
+    }
+  });
   const stopHeartbeat = client.kind === "http" ? startHostHeartbeat(client, queryClient) : () => {};
 
-  const apply = (raw: unknown) => {
+  const apply = (raw: RawEventEnvelope) => {
+    const roomCardUpdate = applyRoomCardRealtimeEvent(queryClient, raw);
+    if (roomCardUpdate.handled) {
+      if (roomCardUpdate.seq !== undefined && roomCardUpdate.seq > conn().seq) {
+        conn().setSeq(roomCardUpdate.seq);
+      }
+      return;
+    }
     const botChatMessage = BotChatMessageEnvelopeSchema.safeParse(raw);
     if (botChatMessage.success) {
       const env = botChatMessage.data;

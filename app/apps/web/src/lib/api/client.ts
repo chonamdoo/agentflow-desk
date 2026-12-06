@@ -83,6 +83,7 @@ import type {
   UserInputInit,
 } from "@codeden/contracts";
 import type { ProviderBinding } from "@codeden/contracts/bots";
+import type { CommentPolicyReport } from "@/components/ui/decision-card";
 import type { AutomationsApi } from "./automations-api";
 import type { FactoryApi } from "./factory-api";
 import type {
@@ -110,6 +111,11 @@ import type {
 import type { UpdatesApi } from "./updates-api";
 
 export type { AfCompositionsApi, SaveAfCompositionBody };
+
+export type SessionDiffResult = DiffResult & {
+  readonly commentPolicy?: CommentPolicyReport;
+  readonly commentPolicyError?: string;
+};
 
 /** How a message is delivered while a turn is running. */
 export type SendMode = "send" | "queue" | "steer";
@@ -382,7 +388,7 @@ export interface CodeDenClient extends AfCompositionsApi {
   listDirectory(path: string | null, opts?: { showHidden?: boolean }): Promise<FsListResponse>;
 
   // Workbench (§12).
-  getDiff(sessionId: string, scope: DiffScope): Promise<DiffResult>;
+  getDiff(sessionId: string, scope: DiffScope): Promise<SessionDiffResult>;
   restoreFiles(sessionId: string, req: RestoreFilesRequest): Promise<RestoreFilesResponse>;
   gitStatus(sessionId: string): Promise<GitStatusResponse>;
   gitCommit(sessionId: string, req: GitCommitRequest): Promise<GitCommitResponse>;

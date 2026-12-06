@@ -18,6 +18,7 @@ import type {
   WorktreeCockpitSnapshot,
 } from "@codeden/contracts/bots";
 import { serverOrigin } from "@/lib/api";
+import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
 import type { BotCardItem, CardTicketDispatch } from "./bot-cards";
 import type { CreateBotFormValues } from "./bot-create-modal";
 import type {
@@ -1613,9 +1614,9 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
   const messages = Array.isArray(obj.messages)
     ? obj.messages.map((entry) => normalizeRoomMessageRow(entry, roomId))
     : undefined;
-  const ownerCards = Array.isArray(obj.ownerCards)
-    ? (obj.ownerCards as readonly RoomOwnerCard[])
-    : undefined;
+  const parsedOwnerCards = parseRoomOwnerCardsBoundary(obj.ownerCards);
+  const ownerCards = parsedOwnerCards.cards;
+  const ownerCardsParseError = parsedOwnerCards.error;
   const workspacePath = readOptionalTrimmedString(obj.workspacePath);
   const workspaceLabel = readOptionalTrimmedString(obj.workspaceLabel);
   return {
@@ -1637,6 +1638,7 @@ export function normalizeRoomSummary(raw: unknown): BotRoomSummary {
       : {}),
     ...(typeof obj.chainTokenBudget === "number" ? { chainTokenBudget: obj.chainTokenBudget } : {}),
     ...(ownerCards !== undefined ? { ownerCards } : {}),
+    ...(ownerCardsParseError ? { ownerCardsParseError } : {}),
     ...(messages !== undefined ? { messages } : {}),
     ...(obj.workspacePath !== undefined ? { workspacePath } : {}),
     ...(obj.workspaceLabel !== undefined ? { workspaceLabel } : {}),
@@ -1659,16 +1661,18 @@ export async function fetchBotRoomDetail(
     (Array.isArray(payload.messages)
       ? payload.messages.map((entry) => normalizeRoomMessageRow(entry, base.roomId || roomId))
       : undefined);
-  const ownerCards =
-    base.ownerCards ??
-    (Array.isArray(payload.ownerCards)
-      ? (payload.ownerCards as readonly RoomOwnerCard[])
-      : undefined);
+  const fallbackOwnerCards =
+    base.ownerCards === undefined && !base.ownerCardsParseError && inner !== payload
+      ? parseRoomOwnerCardsBoundary(payload.ownerCards)
+      : null;
+  const ownerCards = base.ownerCards ?? fallbackOwnerCards?.cards;
+  const ownerCardsParseError = base.ownerCardsParseError ?? fallbackOwnerCards?.error ?? null;
   return {
     ...base,
     roomId: base.roomId || roomId,
     ...(messages !== undefined ? { messages } : {}),
     ...(ownerCards !== undefined ? { ownerCards } : {}),
+    ...(ownerCardsParseError ? { ownerCardsParseError } : {}),
   };
 }
 
@@ -1817,7 +1821,14 @@ export async function commitRoomCard(
     }
     const body = readRecord(await res.json().catch(() => null)) ?? {};
     const execution = readRecord(body.execution);
-    const cardRecord = readRecord(body.card) as RoomOwnerCard | null;
+    const parsedCard =
+      body.card !== undefined && body.card !== null
+        ? RoomOwnerCardWireSchema.safeParse(body.card)
+        : null;
+    if (parsedCard && !parsedCard.success) {
+      console.error("[bots-api] invalid committed room card payload", parsedCard.error.issues);
+    }
+    const cardRecord = parsedCard?.success ? (parsedCard.data as unknown as RoomOwnerCard) : null;
     const roomSource = readRecord(body.room);
     const room = roomSource ? normalizeRoomSummary(roomSource) : null;
     const delegated =
