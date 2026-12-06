@@ -145,11 +145,13 @@ fn parse_diff<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<DiffArgs
             "--head-sha" => head_sha = Some(value.clone()),
             "--macos" => macos_version = Some(value.clone()),
             "--scale" => {
-                scale = Some(
-                    value
-                        .parse::<f32>()
-                        .map_err(|_| format!("scale `{value}` is not a number"))?,
-                )
+                let parsed = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("scale `{value}` is not a number"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(format!("scale `{value}` must be a finite positive number"));
+                }
+                scale = Some(parsed);
             }
             "--gpui" => gpui_version = Some(value.clone()),
             "--sheet-dir" => sheet_dir = Some(PathBuf::from(value)),
@@ -323,6 +325,32 @@ mod tests {
             &["diff", "--base-tree", "base.json"][..],
         ] {
             assert!(parse(&args(bad)).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_diff_rejects_non_positive_or_non_finite_scale() {
+        for bad_scale in ["0", "-2", "NaN", "inf", "-inf"] {
+            let result = parse(&args(&[
+                "diff",
+                "--base-tree",
+                "base.json",
+                "--head-tree",
+                "head.json",
+                "--base-sha",
+                "aaa",
+                "--head-sha",
+                "bbb",
+                "--macos",
+                "27.2.1",
+                "--scale",
+                bad_scale,
+                "--gpui",
+                "0.2.2",
+                "--sheet-dir",
+                "sheet",
+            ]));
+            assert!(result.is_err(), "accepted scale `{bad_scale}`");
         }
     }
 }

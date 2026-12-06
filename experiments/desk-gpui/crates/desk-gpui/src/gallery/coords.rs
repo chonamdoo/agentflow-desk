@@ -208,6 +208,16 @@ impl ItemDiff {
     pub fn is_changed(&self) -> bool {
         self.change_kind.is_some()
     }
+
+    pub fn max_delta_px(&self) -> f32 {
+        clean_float(self.deltas.iter().fold(0.0_f32, |acc, delta| {
+            if !acc.is_finite() || !delta.max_delta_px.is_finite() {
+                f32::INFINITY
+            } else {
+                acc.max(delta.max_delta_px)
+            }
+        }))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -226,6 +236,7 @@ pub struct GroupItemRef {
     pub base_hash: Option<String>,
     pub head_hash: Option<String>,
     pub change_kind: ItemChangeKind,
+    pub max_delta_px: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -380,6 +391,7 @@ fn fold_groups(item_diffs: Vec<ItemDiff>) -> Vec<DiffGroup> {
                     base_hash: member.base_hash.clone(),
                     head_hash: member.head_hash.clone(),
                     change_kind: member.change_kind.unwrap_or(ItemChangeKind::Modified),
+                    max_delta_px: member.max_delta_px(),
                 })
                 .collect();
             let rep = members.remove(0);
@@ -735,17 +747,13 @@ fn index_nodes(nodes: &[TreeNode]) -> Vec<IndexedNode> {
         let (id_path, sib_path) = match node.id.as_deref() {
             Some(raw_id) => {
                 let (norm, ephemeral) = normalize_id(raw_id);
-                let segment = if ephemeral {
+                let count = sibling_id_counts.entry((parent, norm.clone())).or_insert(0);
+                let occ = *count;
+                *count += 1;
+                let segment = if occ == 0 {
                     norm
                 } else {
-                    let count = sibling_id_counts.entry((parent, norm.clone())).or_insert(0);
-                    let occ = *count;
-                    *count += 1;
-                    if occ == 0 {
-                        norm
-                    } else {
-                        format!("{norm}~{occ}")
-                    }
+                    format!("{norm}~{occ}")
                 };
                 let next_id_path = if parent_id_path.is_empty() {
                     segment
@@ -1475,5 +1483,146 @@ mod tests {
             )],
         );
         assert_eq!(canonical_item_hash(&a), canonical_item_hash(&b));
+    }
+
+    #[test]
+    fn sibling_ephemeral_views_with_identical_child_ids_do_not_collide_on_single_branch_line_shift()
+    {
+        let base = TreeDump {
+            items: vec![item(
+                "settings.general/typical@900x640/dark",
+                vec![
+                    node(
+                        None,
+                        "Div",
+                        Some("root"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:10:5"),
+                        [0.0, 0.0, 640.0, 640.0],
+                    ),
+                    node(
+                        Some(0),
+                        "Other",
+                        Some("view-4294967298"),
+                        None,
+                        [0.0, 0.0, 640.0, 60.0],
+                    ),
+                    node(
+                        Some(1),
+                        "Div",
+                        Some("card"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:40:9"),
+                        [16.0, 8.0, 300.0, 44.0],
+                    ),
+                    node(
+                        Some(0),
+                        "Other",
+                        Some("view-4294967299"),
+                        None,
+                        [0.0, 80.0, 640.0, 60.0],
+                    ),
+                    node(
+                        Some(3),
+                        "Div",
+                        Some("card"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:40:9"),
+                        [16.0, 88.0, 300.0, 44.0],
+                    ),
+                ],
+            )],
+        };
+        let head = TreeDump {
+            items: vec![item(
+                "settings.general/typical@900x640/dark",
+                vec![
+                    node(
+                        None,
+                        "Div",
+                        Some("root"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:10:5"),
+                        [0.0, 0.0, 640.0, 640.0],
+                    ),
+                    node(
+                        Some(0),
+                        "Other",
+                        Some("view-4294967400"),
+                        None,
+                        [0.0, 0.0, 640.0, 60.0],
+                    ),
+                    node(
+                        Some(1),
+                        "Div",
+                        Some("card"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:46:9"),
+                        [16.0, 8.0, 300.0, 44.0],
+                    ),
+                    node(
+                        Some(0),
+                        "Other",
+                        Some("view-4294967401"),
+                        None,
+                        [0.0, 80.0, 640.0, 60.0],
+                    ),
+                    node(
+                        Some(3),
+                        "Div",
+                        Some("card"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:40:9"),
+                        [16.0, 88.0, 300.0, 44.0],
+                    ),
+                ],
+            )],
+        };
+
+        let report = diff_trees(&base, &head, &KeyFilter::default());
+        assert_eq!(report.changed_items, 0);
+        assert!(report.groups.is_empty());
+        assert_eq!(report.screens[0].status, "같음");
+    }
+
+    #[test]
+    fn folded_group_records_per_variant_max_delta_px() {
+        let make_tree = |small_x: f32, large_x: f32| TreeDump {
+            items: vec![
+                item(
+                    "settings.general/typical@900x640/dark",
+                    vec![node(
+                        None,
+                        "Div",
+                        Some("card"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:10:5"),
+                        [small_x, 12.0, 200.0, 40.0],
+                    )],
+                ),
+                item(
+                    "settings.general/typical@1440x900/dark",
+                    vec![node(
+                        None,
+                        "Div",
+                        Some("card"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:10:5"),
+                        [large_x, 12.0, 200.0, 40.0],
+                    )],
+                ),
+            ],
+        };
+        let base = make_tree(10.0, 10.0);
+        let head = make_tree(14.0, 34.0);
+
+        let report = diff_trees(&base, &head, &KeyFilter::default());
+        assert_eq!(report.groups.len(), 1);
+        let group = &report.groups[0];
+        assert_eq!(group.items.len(), 2);
+        let small = group
+            .items
+            .iter()
+            .find(|i| i.key.contains("@900x640/"))
+            .expect("900x640 variant");
+        let large = group
+            .items
+            .iter()
+            .find(|i| i.key.contains("@1440x900/"))
+            .expect("1440x900 variant");
+        assert_eq!(small.max_delta_px, 4.0);
+        assert_eq!(large.max_delta_px, 24.0);
     }
 }

@@ -15,13 +15,15 @@ fi
 COPY="$TARGET/gallery-copy"
 BASE_COPY="$TARGET/gallery-base-copy"
 PATCHED_DIR="$TARGET/gpui-observe"
-BASE_PATCHED_DIR="$TARGET/gpui-observe-base"
+BASE_PATCHED_DIR="$TARGET/base-patch/gpui-observe"
 BASE_STAGE="$TARGET/gallery-base-stage"
 BUILD_DIR="$TARGET/observe-target"
 BASE_BUILD_DIR="$TARGET/base-observe-target"
 BIN="$BUILD_DIR/debug/desk-gpui"
 BASE_BIN="$BASE_BUILD_DIR/debug/desk-gpui"
 OUT="$TARGET/gallery-gate"
+CACHE_SCHEMA_SALT="tree-v1"
+CACHE_TMP=""
 
 usage() {
   echo "usage: sh tools/gallery-gate.sh [--base <ref>] [--only '<pattern>'] [--viewport <W>x<H>] [--theme dark|light]" >&2
@@ -96,16 +98,23 @@ if [ -z "$BASE_PATCH_BLOB" ]; then
   echo "gallery-gate: FAIL baseline commit $BASE_SHA predates tools/gallery/gpui-observe.patch" >&2
   exit 1
 fi
+BASE_APPLY_BLOB=$(git -C "$ROOT" rev-parse --verify "${BASE_SHA}:tools/gallery/apply-gpui-observe.sh" 2>/dev/null || true)
+if [ -z "$BASE_APPLY_BLOB" ]; then
+  echo "gallery-gate: FAIL baseline commit $BASE_SHA predates tools/gallery/apply-gpui-observe.sh" >&2
+  exit 1
+fi
 
 HEAD_DIRTY=0
-if [ -n "$(git -C "$ROOT" status --porcelain -- experiments/desk-gpui tools/gallery/gpui-observe.patch 2>/dev/null)" ]; then
+if [ -n "$(git -C "$ROOT" status --porcelain -- experiments/desk-gpui tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
   HEAD_DIRTY=1
 fi
 BASE_EQUALS_WORKTREE=0
-if git -C "$ROOT" diff --quiet "$BASE_SHA" -- experiments/desk-gpui tools/gallery/gpui-observe.patch 2>/dev/null \
-  && [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard -- experiments/desk-gpui tools/gallery/gpui-observe.patch 2>/dev/null)" ]; then
+if git -C "$ROOT" diff --quiet "$BASE_SHA" -- experiments/desk-gpui tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null \
+  && [ -z "$(git -C "$ROOT" ls-files --others --exclude-standard -- experiments/desk-gpui tools/gallery/gpui-observe.patch tools/gallery/apply-gpui-observe.sh 2>/dev/null)" ]; then
   BASE_EQUALS_WORKTREE=1
 fi
+
+SHEET_DIR="$TARGET/$HEAD_SHA/sheet"
 
 set -- --gallery check --only "$ONLY"
 if [ -n "$VIEWPORT" ]; then
@@ -116,6 +125,21 @@ if [ -n "$THEME" ]; then
 fi
 
 mkdir -p "$OUT" "$CACHE_ROOT"
+cleanup_tmp() {
+  if [ -n "${CACHE_TMP:-}" ]; then
+    rm -f "$CACHE_TMP"
+  fi
+  if [ -n "${BASE_STAGE:-}" ]; then
+    rm -rf "$BASE_STAGE"
+  fi
+  if [ -n "${OUT:-}" ]; then
+    rm -f "$OUT/base.tar"
+  fi
+}
+trap cleanup_tmp EXIT
+trap 'trap - EXIT; cleanup_tmp; exit 130' INT
+trap 'trap - EXIT; cleanup_tmp; exit 143' TERM
+trap 'trap - EXIT; cleanup_tmp; exit 129' HUP
 lock_sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 gpui_version_of() { awk '/^name = "gpui"$/ { getline; gsub(/version = |"/, ""); print; exit }' "$1"; }
 check_copy_lock_gpui_only() {
@@ -171,7 +195,8 @@ STATIC_RC=$?
 "$BIN" --gallery selftest > "$OUT/selftest.log" 2>&1
 SELFTEST_RC=$?
 
-rm -f "$OUT/tree-1.json" "$OUT/tree-2.json" "$OUT/check.log" "$OUT/check-2.log" "$OUT/diff.log"
+rm -f "$OUT/tree-1.json" "$OUT/tree-2.json" "$OUT/check.log" "$OUT/check-2.log" "$OUT/diff.log" \
+  "$SHEET_DIR/sheet.json" "$SHEET_DIR/index.html"
 RUN_START=$(date +%s)
 "$BIN" "$@" --json "$OUT/tree-1.json" > "$OUT/check.log" 2>&1
 CHECK_RC=$?
@@ -215,7 +240,6 @@ DIFF_RC=0
 CACHE_STATUS="skip"
 VERDICT="fail"
 SHEET_DIGEST="none"
-SHEET_DIR="$TARGET/$HEAD_SHA/sheet"
 BASE_TREE_JSON=""
 
 if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEMS:-0}" ]; then
@@ -225,7 +249,7 @@ if [ "$SAME_RC" -eq 0 ] && [ "${ITEMS:-0}" -gt 0 ] && [ "${ITEMS2:-0}" = "${ITEM
   else
     SAFE_MACOS=$(printf '%s' "$MACOS_VER" | tr -cs 'A-Za-z0-9._-' '_')
     SAFE_SCALE=$(printf '%s' "$SCALE" | tr -cs 'A-Za-z0-9._-' '_')
-    CACHE_KEY="${BASE_TREE_HASH}-macos-${SAFE_MACOS}-scale-${SAFE_SCALE}-patch-${BASE_PATCH_BLOB}"
+    CACHE_KEY="${CACHE_SCHEMA_SALT}-${BASE_TREE_HASH}-macos-${SAFE_MACOS}-scale-${SAFE_SCALE}-patch-${BASE_PATCH_BLOB}-apply-${BASE_APPLY_BLOB}"
     CACHE_FILE="$CACHE_ROOT/${CACHE_KEY}.json"
     CACHE_TMP="$CACHE_ROOT/${CACHE_KEY}.tmp.$$"
 

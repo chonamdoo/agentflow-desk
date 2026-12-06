@@ -204,7 +204,13 @@ pub fn run_diff(args: DiffArgs) -> i32 {
         hard_failures: args.hard_failures,
         requested_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
     };
-    let doc = build_sheet(&report, violations, meta);
+    let doc = match build_sheet(&report, violations, meta) {
+        Ok(doc) => doc,
+        Err(err) => {
+            eprintln!("FAIL sheet-digest-encode: {err}");
+            return 1;
+        }
+    };
     let html = render_html(&doc, &report.groups);
 
     if let Err(err) = fs::create_dir_all(&args.sheet_dir) {
@@ -308,7 +314,7 @@ pub fn build_sheet(
     report: &CoordDiffReport,
     violations: Vec<SheetViolation>,
     meta: SheetMeta,
-) -> SheetDocument {
+) -> Result<SheetDocument, serde_json::Error> {
     let enforced_violations = violations.iter().filter(|v| v.mode == "enforce").count();
     let observed_violations = violations.iter().filter(|v| v.mode != "enforce").count();
     let total_screens = report.screens.len();
@@ -368,10 +374,10 @@ pub fn build_sheet(
         violations: &violations,
         groups: &groups,
     };
-    let canonical = serde_json::to_string(&payload).unwrap_or_default();
+    let canonical = serde_json::to_string(&payload)?;
     let sheet_digest = sha256_hex(canonical.as_bytes());
 
-    SheetDocument {
+    Ok(SheetDocument {
         schema_version: SCHEMA_VERSION,
         verdict,
         base_sha: meta.base_sha,
@@ -384,7 +390,7 @@ pub fn build_sheet(
         groups,
         requested_at: meta.requested_at,
         sheet_digest,
-    }
+    })
 }
 
 pub fn render_html(doc: &SheetDocument, groups: &[DiffGroup]) -> String {
@@ -556,14 +562,22 @@ pub fn render_html(doc: &SheetDocument, groups: &[DiffGroup]) -> String {
 }
 
 fn render_group_html(out: &mut String, group: &DiffGroup) {
+    let group_max_delta = group.items.iter().fold(0.0_f32, |acc, item| {
+        if !acc.is_finite() || !item.max_delta_px.is_finite() {
+            f32::INFINITY
+        } else {
+            acc.max(item.max_delta_px)
+        }
+    });
     let _ = writeln!(
         out,
-        "<article class=\"card group\" id=\"{}\">\n<header class=\"group-head\"><div><span class=\"pill pill-changed\">{}</span><h3><code>{}</code></h3><span class=\"group-label\">{}</span></div><div class=\"rep-key\">대표 항목: <code>{}</code></div></header>",
+        "<article class=\"card group\" id=\"{}\">\n<header class=\"group-head\"><div><span class=\"pill pill-changed\">{}</span><h3><code>{}</code></h3><span class=\"group-label\">{}</span></div><div class=\"rep-key\">대표 항목: <code>{}</code> · 조합 최대 이동 {:.1}px</div></header>",
         escape_html(&group.id),
         escape_html(group.status),
         escape_html(&group.entry),
         escape_html(&group.label),
-        escape_html(&group.representative_key)
+        escape_html(&group.representative_key),
+        group_max_delta
     );
 
     out.push_str("<div class=\"tri-grid\">\n");
@@ -649,14 +663,15 @@ fn render_group_html(out: &mut String, group: &DiffGroup) {
 
     let _ = writeln!(
         out,
-        "<details class=\"variants\"><summary>포함된 조합 {}건 (기준·현재 해시)</summary><ul>",
+        "<details class=\"variants\"><summary>포함된 조합 {}건 (기준·현재 해시·최대 이동)</summary><ul>",
         group.items.len()
     );
     for item in &group.items {
         let _ = writeln!(
             out,
-            "<li><code>{}</code> · 기준 <code>{}</code> → 현재 <code>{}</code></li>",
+            "<li><code>{}</code> · 최대 이동 {:.1}px · 기준 <code>{}</code> → 현재 <code>{}</code></li>",
             escape_html(&item.key),
+            item.max_delta_px,
             escape_html(item.base_hash.as_deref().map_or("-", short_sha)),
             escape_html(item.head_hash.as_deref().map_or("-", short_sha)),
         );
@@ -993,13 +1008,16 @@ mod tests {
         };
 
         let report_a = diff_trees(&base, &head_a, &KeyFilter::default());
-        let doc1 = build_sheet(&report_a, Vec::new(), meta("2026-12-06T01:00:00Z", 0));
-        let doc2 = build_sheet(&report_a, Vec::new(), meta("2026-12-06T02:30:00Z", 0));
+        let doc1 = build_sheet(&report_a, Vec::new(), meta("2026-12-06T01:00:00Z", 0))
+            .expect("build sheet");
+        let doc2 = build_sheet(&report_a, Vec::new(), meta("2026-12-06T02:30:00Z", 0))
+            .expect("build sheet");
         assert_eq!(doc1.verdict, Verdict::NeedsApproval);
         assert_eq!(doc1.sheet_digest, doc2.sheet_digest);
 
         let report_b = diff_trees(&base, &head_b, &KeyFilter::default());
-        let doc3 = build_sheet(&report_b, Vec::new(), meta("2026-12-06T01:00:00Z", 0));
+        let doc3 = build_sheet(&report_b, Vec::new(), meta("2026-12-06T01:00:00Z", 0))
+            .expect("build sheet");
         assert_ne!(doc1.sheet_digest, doc3.sheet_digest);
     }
 
@@ -1035,7 +1053,8 @@ mod tests {
             &TreeDump { items: head_items },
             &KeyFilter::default(),
         );
-        let doc = build_sheet(&report, Vec::new(), meta("2026-12-06T01:00:00Z", 0));
+        let doc =
+            build_sheet(&report, Vec::new(), meta("2026-12-06T01:00:00Z", 0)).expect("build sheet");
         assert!(doc.summary.split_pr_warning);
         let html = render_html(&doc, &report.groups);
         assert!(html.contains(SPLIT_PR_WARNING_KO));
@@ -1066,16 +1085,19 @@ mod tests {
         };
         let report = diff_trees(&tree, &tree, &KeyFilter::default());
         let observed = collect_violations(&tree, &KeyFilter::default(), "observe");
-        let doc_obs = build_sheet(&report, observed, meta("2026-12-06T01:00:00Z", 0));
+        let doc_obs =
+            build_sheet(&report, observed, meta("2026-12-06T01:00:00Z", 0)).expect("build sheet");
         assert_eq!(doc_obs.verdict, Verdict::Pass);
         assert_eq!(doc_obs.summary.observed_violations, 1);
         assert_eq!(doc_obs.summary.enforced_violations, 0);
 
         let enforced = collect_violations(&tree, &KeyFilter::default(), "enforce");
-        let doc_enf = build_sheet(&report, enforced, meta("2026-12-06T01:00:00Z", 0));
+        let doc_enf =
+            build_sheet(&report, enforced, meta("2026-12-06T01:00:00Z", 0)).expect("build sheet");
         assert_eq!(doc_enf.verdict, Verdict::Fail);
 
-        let doc_hard = build_sheet(&report, Vec::new(), meta("2026-12-06T01:00:00Z", 1));
+        let doc_hard =
+            build_sheet(&report, Vec::new(), meta("2026-12-06T01:00:00Z", 1)).expect("build sheet");
         assert_eq!(doc_hard.verdict, Verdict::Fail);
     }
 
@@ -1106,9 +1128,69 @@ mod tests {
             }],
         };
         let report = diff_trees(&base, &head, &KeyFilter::default());
-        let doc = build_sheet(&report, Vec::new(), meta("2026-12-06T01:00:00Z", 0));
+        let doc =
+            build_sheet(&report, Vec::new(), meta("2026-12-06T01:00:00Z", 0)).expect("build sheet");
         let html = render_html(&doc, &report.groups);
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn html_displays_non_representative_variant_larger_max_delta_px() {
+        let base = TreeDump {
+            items: vec![
+                TreeItem {
+                    key: "settings.general/typical@900x640/dark".to_string(),
+                    frame: [0.0, 0.0, 640.0, 640.0],
+                    nodes: vec![make_node(
+                        Some("card"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:10:5"),
+                        [10.0, 10.0, 100.0, 40.0],
+                    )],
+                    violations: Vec::new(),
+                },
+                TreeItem {
+                    key: "settings.general/typical@1440x900/dark".to_string(),
+                    frame: [0.0, 0.0, 1180.0, 900.0],
+                    nodes: vec![make_node(
+                        Some("card"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:10:5"),
+                        [10.0, 10.0, 100.0, 40.0],
+                    )],
+                    violations: Vec::new(),
+                },
+            ],
+        };
+        let head = TreeDump {
+            items: vec![
+                TreeItem {
+                    key: "settings.general/typical@900x640/dark".to_string(),
+                    frame: [0.0, 0.0, 640.0, 640.0],
+                    nodes: vec![make_node(
+                        Some("card"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:10:5"),
+                        [14.0, 10.0, 100.0, 40.0],
+                    )],
+                    violations: Vec::new(),
+                },
+                TreeItem {
+                    key: "settings.general/typical@1440x900/dark".to_string(),
+                    frame: [0.0, 0.0, 1180.0, 900.0],
+                    nodes: vec![make_node(
+                        Some("card"),
+                        Some("crates/desk-gpui/src/settings_pane.rs:10:5"),
+                        [38.0, 10.0, 100.0, 40.0],
+                    )],
+                    violations: Vec::new(),
+                },
+            ],
+        };
+        let report = diff_trees(&base, &head, &KeyFilter::default());
+        let doc =
+            build_sheet(&report, Vec::new(), meta("2026-12-06T01:00:00Z", 0)).expect("build sheet");
+        let html = render_html(&doc, &report.groups);
+        assert!(html.contains("조합 최대 이동 28.0px"));
+        assert!(html.contains("최대 이동 28.0px"));
+        assert!(html.contains("최대 이동 4.0px"));
     }
 }
