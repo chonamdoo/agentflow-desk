@@ -528,13 +528,13 @@ const JS_HOTPATH_HARNESS_MJS: &str = concat!(
     "\n",
     r#"const rRpc = bench(() => frameRpc(rpcSample));"#,
     "\n",
-    r#"const rRedact = bench(() => redactMcpTarget(redactSample));"#,
-    "\n",
-    r#"const rStep = bench(() => subscriptionStep(stepSample));"#,
-    "\n",
     r#"const rLock = await benchAsync(() => verifyLock(lockRoot, "claude"));"#,
     "\n",
     r#"const rSkill = bench(() => verifySkillManifest(skillRoot, skillManifestRaw));"#,
+    "\n",
+    r#"const rRedact = bench(() => redactMcpTarget(redactSample));"#,
+    "\n",
+    r#"const rStep = bench(() => subscriptionStep(stepSample));"#,
     "\n",
     r#"console.log(JSON.stringify({"#,
     "\n",
@@ -1201,12 +1201,16 @@ fn bench_verify_skill_manifest(
     ))
 }
 
-fn bench_write_json(
-    iterations: usize,
-    sample: &str,
-    write_fn: fn(&str, &mut String) -> ExecResult<()>,
-) -> ExecResult<Timing> {
+fn bench_write_json<F>(iterations: usize, sample: &str, mut write_fn: F) -> ExecResult<Timing>
+where
+    F: FnMut(&str, &mut String) -> ExecResult<()>,
+{
     let mut out = String::with_capacity(256);
+    for _ in 0..5 {
+        out.clear();
+        write_fn(black_box(sample), &mut out)?;
+        black_box(out.len());
+    }
     let start = Instant::now();
     for _ in 0..iterations {
         out.clear();
