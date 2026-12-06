@@ -21,8 +21,9 @@ use url::{Host, Url};
 
 use crate::fake_cli::{
     FakeCliStateConfig, FakeProviderSpec, FakeScriptRule, InvocationRecord, SUPPORTED_PROVIDERS,
-    read_invocations_jsonl,
+    read_invocations_jsonl, write_workspace_file_confined,
 };
+use crate::schema::GitRepoFixture;
 
 pub const SANDBOX_TOKEN: &str = "journey-l1-sandbox-token-0123456789abcdef";
 pub const CLOSED_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:1";
@@ -56,6 +57,7 @@ pub struct SandboxLaunchConfig {
     pub paths: RunnerPaths,
     pub stubbed_providers: BTreeMap<String, FakeProviderSpec>,
     pub fake_script: Vec<FakeScriptRule>,
+    pub git_repos: Vec<GitRepoFixture>,
     pub extra_parent_env: Vec<(String, String)>,
     pub audit_child_env: bool,
 }
@@ -166,6 +168,17 @@ pub async fn loopback_http(
     auth_token: Option<&str>,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value), SandboxError> {
+    let (st, _, val) = loopback_http_with_cookie(method, raw_url, auth_token, None, body).await?;
+    Ok((st, val))
+}
+
+pub async fn loopback_http_with_cookie(
+    method: Method,
+    raw_url: &str,
+    auth_token: Option<&str>,
+    cookie: Option<&str>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Option<String>, Value), SandboxError> {
     let u = validate_loopback_url(raw_url)?;
     let host = u.host_str().unwrap_or("127.0.0.1");
     let port = u.port_or_known_default().unwrap_or(80);
@@ -201,9 +214,19 @@ pub async fn loopback_http(
     if let Some(tok) = auth_token {
         b = b.header("authorization", format!("Bearer {tok}"));
     }
+    if let Some(ck) = cookie {
+        b = b.header("cookie", ck);
+    }
     let req = b.body(Full::new(Bytes::from(raw))).map_err(|_| err())?;
     let res = tx.send_request(req).await.map_err(|_| err())?;
     let st = res.status();
+    let set_cookie = res
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     let bytes = res
         .into_body()
         .collect()
@@ -212,7 +235,7 @@ pub async fn loopback_http(
         .to_bytes();
     let val = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)}));
-    Ok((st, val))
+    Ok((st, set_cookie, val))
 }
 
 fn validate_label(label: &str) -> Result<(), String> {
@@ -244,6 +267,8 @@ fn sh_quote(val: &str) -> String {
 pub struct OutOfProcessSandbox {
     pub root: PathBuf,
     pub base_url: String,
+    pub port: u16,
+    pub repos: BTreeMap<String, PathBuf>,
     child: Option<Child>,
     _root_guard: TempRootGuard,
 }
@@ -251,6 +276,14 @@ pub struct OutOfProcessSandbox {
 impl OutOfProcessSandbox {
     pub fn path(&self, sub: &str) -> PathBuf {
         self.root.join(sub)
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.path("data/agentflow.db")
+    }
+
+    pub fn invocations_path(&self) -> PathBuf {
+        self.path("fake/invocations.jsonl")
     }
 
     pub async fn start(cfg: SandboxLaunchConfig) -> Result<Self, String> {
@@ -269,6 +302,20 @@ impl OutOfProcessSandbox {
         let guard = TempRootGuard(root.clone());
         for sub in ["lock", "data", "home", "bin", "fake", "repos/main"] {
             fs::create_dir_all(root.join(sub)).map_err(s)?;
+        }
+        let mut repos = BTreeMap::new();
+        if cfg.git_repos.is_empty() {
+            repos.insert("main".into(), root.join("repos/main"));
+        } else {
+            for repo in &cfg.git_repos {
+                validate_label(&repo.name)?;
+                let repo_dir = root.join("repos").join(&repo.name);
+                fs::create_dir_all(&repo_dir).map_err(s)?;
+                for (rel, content) in &repo.initial_files {
+                    write_workspace_file_confined(&root, &repo_dir, rel, content)?;
+                }
+                repos.insert(repo.name.clone(), repo_dir);
+            }
         }
         let (bin, fake) = (root.join("bin"), root.join("fake"));
         for util in POSIX_UTILITY_ALLOWLIST.split_ascii_whitespace() {
@@ -344,16 +391,17 @@ impl OutOfProcessSandbox {
                 }
                 if let Ok(v) = serde_json::from_str::<Value>(line.trim())
                     && v["ready"] == true
-                    && v["port"].as_u64().unwrap_or(0) > 0
+                    && let Some(p) = v["port"].as_u64().and_then(|n| u16::try_from(n).ok())
+                    && p > 0
                     && let Some(u) = v["url"].as_str()
                 {
-                    return Ok(u.to_string());
+                    return Ok((p, u.to_string()));
                 }
             }
         })
         .await;
-        let base_url = match ready {
-            Ok(Ok(u)) => u,
+        let (port, base_url) = match ready {
+            Ok(Ok(pair)) => pair,
             other => {
                 let _ = child.kill().await;
                 let err = fs::read_to_string(&stderr_path).unwrap_or_default();
@@ -374,13 +422,25 @@ impl OutOfProcessSandbox {
         Ok(Self {
             root,
             base_url,
+            port,
+            repos,
             child: Some(child),
             _root_guard: guard,
         })
     }
 
     pub fn read_invocations(&self) -> Result<Vec<InvocationRecord>, String> {
-        read_invocations_jsonl(&self.path("fake/invocations.jsonl"))
+        read_invocations_jsonl(&self.invocations_path())
+    }
+
+    pub async fn request_url(
+        &self,
+        method: Method,
+        raw_url: &str,
+        body: Option<Value>,
+        with_auth: bool,
+    ) -> Result<(StatusCode, Value), SandboxError> {
+        loopback_http(method, raw_url, with_auth.then_some(SANDBOX_TOKEN), body).await
     }
 
     pub async fn request(

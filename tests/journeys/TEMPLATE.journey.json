@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1, "id": "BUG-000-example", "title": "한 줄 시나리오 요약",
+  "category": "regression", "ciBucket": "ci2", "tiers": ["T0_fake"], "maxLiveTurns": 4,
+  "fixtures": { "gitRepos": [{ "name": "main", "initialFiles": { "README.md": "# demo\n" } }], "localSites": [], "fakeProviders": { "claude": { "mode": "ok" }, "codex": { "mode": "ok" }, "agy": { "mode": "ok" } } },
+  "clients": ["clientA", "clientB"],
+  "steps": [
+    { "id": "s1-change-tone", "tier": "T0", "actor": "clientA", "intent": "응답 말투를 직접 입력으로 바꾼다", "api": { "method": "PATCH", "path": "/api/settings", "expectStatus": 200, "body": { "responseStyle": { "preset": "custom", "customText": "항상 〔끝〕으로 끝낸다." } } }, "ui": { "surface": "settings.general", "action": "setResponseStyle", "args": { "preset": "custom", "customText": "항상 〔끝〕으로 끝낸다." } }, "wsAssert": [{ "client": "clientB", "eventType": "settings.updated", "withinMs": 3000 }] },
+    { "id": "s2-send-turn", "tier": "both", "actor": "clientA", "intent": "세션 턴을 보내 말투 전달을 확인한다", "api": { "method": "POST", "path": "/api/sessions", "expectStatus": 201, "waitTerminal": "session", "body": { "provider": "claude", "model": "claude-sonnet-4-6", "text": "상태를 요약해줘", "cwd": "$REPO_MAIN" } }, "ui": { "surface": "session.composer", "action": "sendMessage", "args": { "provider": "claude", "text": "상태를 요약해줘" } }, "fakeAssert": { "recording": { "invocationOrder": 1, "provider": "claude", "model": "claude-sonnet-4-6", "instructionsContains": ["항상 〔끝〕으로 끝낸다."], "promptContains": ["상태를 요약해줘"] } }, "liveAssert": { "turnStatus": "completed", "assistantRegex": "〔끝〕\\s*$", "usageModelMatchesRequested": true }, "dbAssert": [{ "table": "turns", "where": { "status": "completed" }, "minRows": 1 }] }
+  ]
+}
