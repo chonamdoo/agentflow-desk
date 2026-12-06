@@ -712,7 +712,12 @@ fn record_turn_usage_on_conn(
             prefix_sha256 = COALESCE(excluded.prefix_sha256, usage_ledger.prefix_sha256),
             peak_context_tokens = COALESCE(excluded.peak_context_tokens, usage_ledger.peak_context_tokens),
             started_at = COALESCE(excluded.started_at, usage_ledger.started_at),
-            initiator_kind = excluded.initiator_kind",
+            initiator_kind = CASE
+                WHEN usage_ledger.initiator_kind NOT IN ('owner', 'owner_routine')
+                     AND excluded.initiator_kind IN ('owner', 'owner_routine')
+                THEN usage_ledger.initiator_kind
+                ELSE excluded.initiator_kind
+            END",
         params![
             session_id,
             turn_id,
@@ -1013,6 +1018,7 @@ mod tests {
     use std::path::PathBuf;
 
     use chrono::Duration;
+    use serde_json::json;
 
     use super::*;
 
@@ -1851,5 +1857,194 @@ mod tests {
         assert!(!r_inc3);
         assert_eq!(inc3.input_tokens, 0);
         assert_eq!(inc3.cache_read_tokens, 0);
+    }
+
+    #[test]
+    fn count_non_owner_subscription_usage_rows_and_upsert_preserve_non_owner_classification() {
+        let dir = std::env::temp_dir().join(format!("af-usage-init-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = DeskDb::open(
+            &dir.join("agentflow.db"),
+            Some(&crate::test_support::migrations_dir()),
+        )
+        .expect("open db");
+
+        db.create_provider_account(&json!({
+            "id": "acc-agy-sub",
+            "providerKind": "agy",
+            "label": "AGY Sub",
+            "authMode": "subscription_cli"
+        }))
+        .expect("create agy sub account");
+        db.create_provider_account(&json!({
+            "id": "acc-codex-key",
+            "providerKind": "codex",
+            "label": "Codex Key",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:openai_api_key"
+        }))
+        .expect("create codex key account");
+
+        assert_eq!(
+            db.count_non_owner_subscription_usage_rows("agy")
+                .expect("initial count"),
+            0
+        );
+
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-init".to_string(),
+            turn_id: "t-owner".to_string(),
+            thread_id: "th-init".to_string(),
+            provider: "agy".to_string(),
+            account_id: Some("acc-agy-sub".to_string()),
+            model: "gemini-4-neon".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            input_tokens: 10,
+            output_tokens: 5,
+            initiator_kind: Some("owner".to_string()),
+            ..Default::default()
+        })
+        .expect("record owner row");
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-init".to_string(),
+            turn_id: "t-routine".to_string(),
+            thread_id: "th-init".to_string(),
+            provider: "agy".to_string(),
+            account_id: Some("acc-agy-sub".to_string()),
+            model: "gemini-4-neon".to_string(),
+            role: "bot".to_string(),
+            source: "routine".to_string(),
+            input_tokens: 10,
+            output_tokens: 5,
+            initiator_kind: Some("owner_routine".to_string()),
+            ..Default::default()
+        })
+        .expect("record routine row");
+        assert_eq!(
+            db.count_non_owner_subscription_usage_rows("agy")
+                .expect("owner rows not counted"),
+            0
+        );
+
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-init".to_string(),
+            turn_id: "t-sub-non-owner".to_string(),
+            thread_id: "th-init".to_string(),
+            provider: "agy".to_string(),
+            account_id: Some("acc-agy-sub".to_string()),
+            model: "gemini-4-neon".to_string(),
+            role: "bot".to_string(),
+            source: "bot".to_string(),
+            input_tokens: 15,
+            output_tokens: 5,
+            initiator_kind: Some("channel_non_owner".to_string()),
+            ..Default::default()
+        })
+        .expect("record non-owner sub row");
+        assert_eq!(
+            db.count_non_owner_subscription_usage_rows("agy")
+                .expect("count explicit sub non-owner"),
+            1
+        );
+
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-init".to_string(),
+            turn_id: "t-sub-non-owner".to_string(),
+            thread_id: "th-init".to_string(),
+            provider: "agy".to_string(),
+            account_id: Some("acc-agy-sub".to_string()),
+            model: "gemini-4-neon".to_string(),
+            role: "bot".to_string(),
+            source: "bot".to_string(),
+            input_tokens: 20,
+            output_tokens: 10,
+            initiator_kind: Some("owner".to_string()),
+            ..Default::default()
+        })
+        .expect("conflict upsert with owner fallback");
+        assert_eq!(
+            db.count_non_owner_subscription_usage_rows("agy")
+                .expect("non-owner row must not downgrade to owner on upsert"),
+            1
+        );
+
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-init".to_string(),
+            turn_id: "t-default-non-owner".to_string(),
+            thread_id: "th-init".to_string(),
+            provider: "agy".to_string(),
+            account_id: None,
+            model: "gemini-4-neon".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            input_tokens: 12,
+            output_tokens: 3,
+            initiator_kind: Some("external_event".to_string()),
+            ..Default::default()
+        })
+        .expect("record default-account non-owner row");
+        assert_eq!(
+            db.count_non_owner_subscription_usage_rows("agy")
+                .expect("count includes null/default account rows"),
+            2
+        );
+
+        db.record_turn_usage(RecordTurnUsageInput {
+            session_id: "s-init".to_string(),
+            turn_id: "t-api-non-owner".to_string(),
+            thread_id: "th-init".to_string(),
+            provider: "codex".to_string(),
+            account_id: Some("acc-codex-key".to_string()),
+            model: "gpt-6.2".to_string(),
+            role: "bot".to_string(),
+            source: "bot".to_string(),
+            input_tokens: 30,
+            output_tokens: 10,
+            initiator_kind: Some("channel_non_owner".to_string()),
+            ..Default::default()
+        })
+        .expect("record api_key non-owner row");
+        assert_eq!(
+            db.count_non_owner_subscription_usage_rows("codex")
+                .expect("api_key row excluded"),
+            0
+        );
+
+        assert_eq!(
+            super::TurnInitiatorKind::from_session_started_by(
+                &json!({ "kind": "human" }),
+                Some("auto-run-1"),
+            ),
+            super::TurnInitiatorKind::Owner
+        );
+        assert_eq!(
+            super::TurnInitiatorKind::from_session_started_by(
+                &json!({ "kind": "cron" }),
+                Some("auto-run-1"),
+            ),
+            super::TurnInitiatorKind::OwnerRoutine
+        );
+        assert_eq!(
+            super::TurnInitiatorKind::from_session_started_by(
+                &json!({ "kind": "automation", "ownerApproved": true }),
+                Some("auto-run-1"),
+            ),
+            super::TurnInitiatorKind::Owner
+        );
+        assert_eq!(
+            super::TurnInitiatorKind::from_session_started_by(
+                &json!({ "kind": "automation" }),
+                Some("auto-run-1"),
+            ),
+            super::TurnInitiatorKind::ExternalEvent
+        );
+        assert_eq!(
+            super::TurnInitiatorKind::from_session_started_by(&Value::Null, Some("auto-run-1")),
+            super::TurnInitiatorKind::ExternalEvent
+        );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

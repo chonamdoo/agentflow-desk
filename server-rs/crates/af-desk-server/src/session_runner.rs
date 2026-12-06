@@ -425,13 +425,14 @@ fn is_local_desk_channel_surface(channel: &str) -> bool {
     )
 }
 
-pub(crate) fn extract_turn_initiator(actor: Option<&str>, body: &Value) -> TurnInitiatorKind {
-    if let Some(a) = actor
-        && !is_owner_http_actor(a)
-    {
+pub(crate) fn extract_turn_initiator(actor: &str, body: &Value) -> TurnInitiatorKind {
+    if !is_owner_http_actor(actor) {
         return TurnInitiatorKind::NonOwner;
     }
+    extract_turn_initiator_from_body(body)
+}
 
+pub(crate) fn extract_turn_initiator_from_body(body: &Value) -> TurnInitiatorKind {
     let explicit_kind = body
         .get("initiatorKind")
         .or_else(|| body.get("initiator_kind"))
@@ -4789,6 +4790,7 @@ async fn run_session_bot_handoff(
                 parent_invocation_id,
                 initiator: handoff_initiator,
             },
+            handoff_initiator,
         )?;
         if let Some(turn) = &mut bot_turn {
             turn.attachments = handoff_attachments;
@@ -5264,25 +5266,30 @@ async fn persist_session_turn_usage(
         })
         .map(ToString::to_string);
     let prefix_sha256 = meta.prefix_sha256.map(ToString::to_string);
-    let initiator_kind = Some(meta.initiator.as_str().to_string());
     let target = match attr {
-        Some(a) => UsagePersistenceTarget {
-            session_id: session.id.clone(),
-            turn_id: meta.turn_id.to_string(),
-            thread_id: meta.thread_id.to_string(),
-            project_id: a.project_id,
-            provider: a.provider,
-            account_id: Some(meta.resolved_account_id.map_or(a.account_id, str::to_owned)),
-            model: Some(a.model),
-            role: a.role,
-            source: a.source,
-            automation_id: a.automation_id,
-            codex_thread_id,
-            codex_is_resumed,
-            prefix_sha256,
-            started_at: meta.started_at,
-            initiator_kind,
-        },
+        Some(a) => {
+            let effective_initiator = combine_turn_initiators(
+                TurnInitiatorKind::parse_normalized(&a.initiator_kind),
+                meta.initiator,
+            );
+            UsagePersistenceTarget {
+                session_id: session.id.clone(),
+                turn_id: meta.turn_id.to_string(),
+                thread_id: meta.thread_id.to_string(),
+                project_id: a.project_id,
+                provider: a.provider,
+                account_id: Some(meta.resolved_account_id.map_or(a.account_id, str::to_owned)),
+                model: Some(a.model),
+                role: a.role,
+                source: a.source,
+                automation_id: a.automation_id,
+                codex_thread_id,
+                codex_is_resumed,
+                prefix_sha256,
+                started_at: meta.started_at,
+                initiator_kind: Some(effective_initiator.as_str().to_string()),
+            }
+        }
         None => UsagePersistenceTarget {
             session_id: session.id.clone(),
             turn_id: meta.turn_id.to_string(),
@@ -5301,7 +5308,7 @@ async fn persist_session_turn_usage(
             codex_is_resumed,
             prefix_sha256,
             started_at: meta.started_at,
-            initiator_kind,
+            initiator_kind: Some(meta.initiator.as_str().to_string()),
         },
     };
     persist_usage_snapshot(db, target, Some(snapshot)).await;
@@ -5417,15 +5424,16 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
         let sid_init = session.id.clone();
         let trid_init = turn_id.clone();
         let stored_turn_initiator =
-            run_db(&db, move |d| d.turn_initiator_kind(&sid_init, &trid_init))
-                .await
-                .ok()
-                .flatten();
+            match run_db(&db, move |d| d.turn_initiator_kind(&sid_init, &trid_init)).await {
+                Ok(Some(kind)) => kind,
+                Ok(None) => TurnInitiatorKind::Owner,
+                Err(_) => TurnInitiatorKind::NonOwner,
+            };
         let effective_initiator = combine_turn_initiators(
             session_initiator,
             combine_turn_initiators(
                 initiator.unwrap_or(TurnInitiatorKind::Owner),
-                stored_turn_initiator.unwrap_or(TurnInitiatorKind::Owner),
+                stored_turn_initiator,
             ),
         );
 

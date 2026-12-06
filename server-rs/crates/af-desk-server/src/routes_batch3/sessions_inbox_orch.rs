@@ -62,6 +62,8 @@ fn prompt_mentions_subscription_bot_on_db(
     db: &DeskDb,
     prompt: Option<&str>,
     selection: Option<&af_desk_db::write_sessions::ChatTurnModel>,
+    existing_provider: Option<&str>,
+    existing_account_id: Option<&str>,
 ) -> Result<bool, DbError> {
     let Some(text) = prompt.filter(|p| p.contains('@')) else {
         return Ok(false);
@@ -71,12 +73,19 @@ fn prompt_mentions_subscription_bot_on_db(
         return Ok(false);
     };
     if let Some(sel) = selection {
-        return session_turn_uses_subscription_on_db(
-            db,
-            &sel.provider,
-            sel.account_id.as_deref(),
-            sel.subscription_only,
-        );
+        if sel.subscription_only {
+            return Ok(true);
+        }
+        let effective_account = sel.account_id.as_deref().or_else(|| {
+            if sel.preserve_account_if_same_provider
+                && existing_provider == Some(sel.provider.as_str())
+            {
+                existing_account_id
+            } else {
+                None
+            }
+        });
+        return db.is_account_subscription_login(&sel.provider, effective_account);
     }
     let bot_id = bot["botId"].as_str().unwrap_or_default();
     let (provider, _, account_id) = crate::bot_chat_runner::resolve_bot_provider(db, bot_id)?;
@@ -237,7 +246,7 @@ async fn dispatch_session_turn_action_locked(
     if is_control {
         cancel_active_turn(ctx.state, &sid);
     }
-    let req_initiator = extract_turn_initiator(Some(ctx.actor), &body);
+    let req_initiator = extract_turn_initiator(ctx.actor, &body);
     let act = action.clone();
     let sid_c = sid.clone();
     let data_dir_for_db = ctx.data_dir.to_path_buf();
@@ -271,6 +280,8 @@ async fn dispatch_session_turn_action_locked(
                     db,
                     prompt_preview.as_deref(),
                     selection.as_ref(),
+                    Some(existing.provider.as_str()),
+                    existing.account_id.as_deref(),
                 )? {
                     return Err(DbError::Forbidden {
                         code: SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE,
@@ -502,7 +513,7 @@ pub async fn handle(
                     .or_else(|| resolved.get("automation_run_id"))
                     .and_then(Value::as_str),
             ),
-            extract_turn_initiator(Some(ctx.actor), &body),
+            extract_turn_initiator(ctx.actor, &body),
         );
         if will_start_initial_turn && !create_initiator.is_owner() {
             let target_provider = resolved
@@ -525,6 +536,8 @@ pub async fn handle(
                     db,
                     initial_prompt.as_deref(),
                     None,
+                    Some(&target_provider),
+                    target_account.as_deref(),
                 )?)
             })
             .await;

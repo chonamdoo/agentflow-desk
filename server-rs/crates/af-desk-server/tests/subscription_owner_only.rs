@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::{DeskDb, TurnInitiatorKind};
+use af_desk_db::{DbError, DeskDb, RecordTurnUsageInput, TurnInitiatorKind};
 use af_desk_server::bot_chat_runner::turn_order::shared_turn_order_registry;
 use af_desk_server::bot_chat_runner::{
     BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn_with_registry, run_bot_turn_with_semaphore,
@@ -18,6 +18,7 @@ use af_desk_server::room_runner::{
     RoomReplyTarget, RoomRunRequest, RoomRunnerRuntime, spawn_room_run,
 };
 use af_desk_server::routes_batch3::Batch3State;
+use af_desk_server::schedule::dispatch_bot_routine_run;
 use af_desk_server::session_runner::{SpawnTurnParams, spawn_session_turn};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode};
@@ -495,6 +496,84 @@ async fn non_owner_channel_and_external_events_rejected_and_usage_ledger_records
         );
     }
 
+    let (st, auto_room_err) = fx
+        .api(
+            Method::POST,
+            "/api/rooms",
+            Some(json!({
+                "roomId": "room-agy-autorun-deny",
+                "title": "AGY 자동실행 차단 방",
+                "members": ["bot-agy-sub"],
+                "autoRun": true,
+                "starterPrompt": "비소유자 자동실행 시도",
+                "originClass": "guest"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{auto_room_err}");
+    assert_eq!(
+        auto_room_err["error"]["code"],
+        "subscription_owner_only_required"
+    );
+
+    let (st, adv_err) = fx
+        .api(
+            Method::POST,
+            "/api/rooms/room-agy-sub/advance",
+            Some(json!({
+                "originClass": "external"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{adv_err}");
+    assert_eq!(adv_err["error"]["code"], "subscription_owner_only_required");
+
+    let (st, rt_created) = fx
+        .api(
+            Method::POST,
+            "/api/bots/bot-agy-sub/routines",
+            Some(json!({
+                "routineId": "rt-owner-guard",
+                "title": "AGY Routine Guard",
+                "scheduleMode": "interval",
+                "intervalMinutes": 60,
+                "promptMd": "정기 점검"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{rt_created}");
+    for (label, payload) in [
+        (
+            "routine run channel non-owner",
+            json!({
+                "prompt": "비소유자 루틴 우회 프롬프트",
+                "channel": "slack",
+                "senderIsOwner": false
+            }),
+        ),
+        (
+            "routine run external event",
+            json!({
+                "prompt": "외부 웹훅 루틴 우회",
+                "originClass": "external",
+                "externalEvent": true
+            }),
+        ),
+    ] {
+        let (st, rt_err) = fx
+            .api(
+                Method::POST,
+                "/api/bots/bot-agy-sub/routines/rt-owner-guard/run",
+                Some(payload),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{label}: {rt_err}");
+        assert_eq!(
+            rt_err["error"]["code"], "subscription_owner_only_required",
+            "{label}: {rt_err}"
+        );
+    }
+
     let (st, api_sess) = fx
         .api(
             Method::POST,
@@ -533,6 +612,24 @@ async fn non_owner_channel_and_external_events_rejected_and_usage_ledger_records
     assert!(
         !agy_log.exists(),
         "agy binary must never be launched for non-owner channel or unapproved external requests"
+    );
+
+    let (st, api_sess_msg) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{api_sid}/messages"),
+            Some(json!({
+                "text": "API 키 세션 비소유자 채널 요청 허용",
+                "channel": "slack",
+                "senderIsOwner": false
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{api_sess_msg}");
+    let api_sess_snap = fx.wait_session_idle(&api_sid).await;
+    assert_eq!(
+        api_sess_snap["turns"][0]["status"], "completed",
+        "{api_sess_snap}"
     );
 
     let (st, api_msg) = fx
@@ -623,8 +720,11 @@ async fn non_owner_channel_and_external_events_rejected_and_usage_ledger_records
         .expect("query codex api usage rows");
     assert_eq!(
         codex_api_initiators,
-        vec!["channel_non_owner".to_string()],
-        "api_key non-owner channel turn must record initiator_kind='channel_non_owner'"
+        vec![
+            "channel_non_owner".to_string(),
+            "channel_non_owner".to_string()
+        ],
+        "api_key non-owner session and bot turns must record initiator_kind='channel_non_owner'"
     );
     assert_eq!(
         db.count_non_owner_subscription_usage_rows("codex")
@@ -821,19 +921,67 @@ async fn runtime_guards_reject_non_owner_bot_session_and_room_turns_before_spawn
         },
     );
     let room_deadline = tokio::time::Instant::now() + TIMEOUT;
-    loop {
+    let room_snap = loop {
         let snap = db
             .load_p4_room_execution_snapshot("room-agy-rt")
             .expect("room snap");
         if snap.messages.len() >= 2 {
-            break;
+            break snap;
         }
         assert!(
             tokio::time::Instant::now() < room_deadline,
             "timed out waiting for room runtime rejection: {snap:?}"
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    };
+    let rejected_room_msg = room_snap.messages.last().expect("room rejection msg");
+    assert_eq!(
+        rejected_room_msg["status"].as_str(),
+        Some("failed"),
+        "room rejection must commit failed status: {rejected_room_msg:?}"
+    );
+    assert!(
+        rejected_room_msg["content"].as_str().is_some_and(|c| {
+            c.contains("구독 로그인 프로바이더는 소유자가 시작한 요청에서만 실행할 수 있습니다.")
+        }),
+        "room rejection must surface subscription_owner_only_required message: {rejected_room_msg:?}"
+    );
+
+    db.create_bot_routine(
+        "bot-agy-rt",
+        &json!({
+            "routineId": "rt-agy-rt-guard",
+            "title": "AGY RT Routine Guard",
+            "scheduleMode": "interval",
+            "intervalMinutes": 60,
+            "promptMd": "점검"
+        }),
+    )
+    .expect("create runtime routine");
+    let routine_err = dispatch_bot_routine_run(
+        BotChatRuntime {
+            db: Arc::clone(&db),
+            state: Arc::clone(&state),
+            realtime: Arc::clone(&realtime),
+            data_dir: data_dir.clone(),
+        },
+        "bot-agy-rt".to_string(),
+        "rt-agy-rt-guard".to_string(),
+        Some("외부 이벤트 루틴 강제 실행".to_string()),
+        TurnInitiatorKind::ExternalEvent,
+    )
+    .await
+    .expect_err("non-owner routine dispatch must fail closed");
+    assert!(
+        matches!(
+            routine_err,
+            DbError::Forbidden {
+                code: "subscription_owner_only_required",
+                ..
+            }
+        ),
+        "expected subscription_owner_only_required for routine dispatch, got: {routine_err:?}"
+    );
 
     let (owner_api_sess, _) = db
         .create_session(&json!({
@@ -917,6 +1065,47 @@ async fn runtime_guards_reject_non_owner_bot_session_and_room_turns_before_spawn
         db.count_non_owner_subscription_usage_rows("agy")
             .expect("count non-owner agy rows"),
         0
+    );
+
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "bot:bot-agy-rt".to_string(),
+        turn_id: "synth-sub-1".to_string(),
+        thread_id: "bot:bot-agy-rt".to_string(),
+        provider: "agy".to_string(),
+        account_id: Some("acc-agy-rt".to_string()),
+        model: "gemini-4-neon".to_string(),
+        role: "bot".to_string(),
+        source: "bot".to_string(),
+        input_tokens: 10,
+        output_tokens: 5,
+        initiator_kind: Some("channel_non_owner".to_string()),
+        ..Default::default()
+    })
+    .expect("record synthetic subscription non-owner row");
+    assert_eq!(
+        db.count_non_owner_subscription_usage_rows("agy")
+            .expect("positive count for explicit subscription account"),
+        1
+    );
+    db.record_turn_usage(RecordTurnUsageInput {
+        session_id: "bot:bot-agy-rt".to_string(),
+        turn_id: "synth-default-2".to_string(),
+        thread_id: "bot:bot-agy-rt".to_string(),
+        provider: "agy".to_string(),
+        account_id: None,
+        model: "gemini-4-neon".to_string(),
+        role: "bot".to_string(),
+        source: "bot".to_string(),
+        input_tokens: 10,
+        output_tokens: 5,
+        initiator_kind: Some("external_event".to_string()),
+        ..Default::default()
+    })
+    .expect("record synthetic default-account non-owner row");
+    assert_eq!(
+        db.count_non_owner_subscription_usage_rows("agy")
+            .expect("positive count includes null/default account rows"),
+        2
     );
 
     drop(db);

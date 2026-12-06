@@ -3,9 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use af_desk_db::DeskDb;
 use af_desk_db::migrate::DbError;
 use af_desk_db::write::now_millis;
+use af_desk_db::{DeskDb, TurnInitiatorKind};
 use bytes::Bytes;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Timelike, Utc};
 use http::{Method, StatusCode};
@@ -15,12 +15,13 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::bot_chat_runner::{
-    BotChatOrigin, BotChatRuntime, execute_bot_turn, prepare_bot_chat_turn,
+    BotChatOrigin, BotChatRuntime, execute_bot_turn, prepare_bot_chat_turn, resolve_bot_provider,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::session_runner::SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE;
 
 const MAX_CALENDAR_WINDOW_MS: i64 = 62 * 86_400_000;
 const DEFAULT_CALENDAR_WINDOW_MS: i64 = 7 * 86_400_000;
@@ -1816,12 +1817,13 @@ pub fn run_scheduler_tick_sync(
     Ok(started)
 }
 
-/// Dispatches a bot routine run with estop/overlap guards, creates the `bot_run` record, notifies realtime listeners, and runs the bot turn asynchronously.
-pub(crate) async fn dispatch_bot_routine_run(
+/// Dispatches a bot routine run with estop/overlap and subscription owner-only guards, creates the `bot_run` record, notifies realtime listeners, and runs the bot turn asynchronously.
+pub async fn dispatch_bot_routine_run(
     runtime: BotChatRuntime,
     bot_id: String,
     routine_id: String,
     prompt_override: Option<String>,
+    initiator: TurnInitiatorKind,
 ) -> Result<Value, DbError> {
     let db_ref = Arc::clone(&runtime.db);
     let bid_req = bot_id.clone();
@@ -1840,6 +1842,17 @@ pub(crate) async fn dispatch_bot_routine_run(
             .and_then(Value::as_str)
             .unwrap_or(&bid_req)
             .to_string();
+        if !initiator.is_owner() {
+            let (provider, _, account_id) = resolve_bot_provider(db, &bid)?;
+            if db.is_account_subscription_login(&provider, account_id.as_deref())? {
+                return Err(DbError::Forbidden {
+                    code: SUBSCRIPTION_OWNER_ONLY_REQUIRED_CODE,
+                    message:
+                        "구독 로그인 프로바이더는 소유자가 시작한 요청에서만 실행할 수 있습니다."
+                            .to_string(),
+                });
+            }
+        }
         let routines = db.list_bot_routines(&bid)?;
         let scoped_alt = if rid_req.starts_with(&format!("{bid}:")) {
             rid_req.clone()
@@ -1913,6 +1926,7 @@ pub(crate) async fn dispatch_bot_routine_run(
             run_id,
             prompt,
             deep_drill,
+            initiator,
         ));
     }
 
@@ -1926,6 +1940,7 @@ async fn execute_dispatched_routine_run(
     run_id: String,
     prompt: String,
     deep_drill: bool,
+    initiator: TurnInitiatorKind,
 ) {
     let prep_bot_id = bot_id.clone();
     let prep_body = json!({
@@ -1934,7 +1949,13 @@ async fn execute_dispatched_routine_run(
         "deepDrill": deep_drill,
     });
     let prepared = run_db(&runtime.db, move |db| {
-        prepare_bot_chat_turn(db, &prep_bot_id, &prep_body, BotChatOrigin::Routine)
+        prepare_bot_chat_turn(
+            db,
+            &prep_bot_id,
+            &prep_body,
+            BotChatOrigin::Routine { initiator },
+            initiator,
+        )
     })
     .await;
 
@@ -2041,6 +2062,7 @@ pub fn spawn_routine_scheduler(
                                     slot.bot_id,
                                     slot.routine_id,
                                     Some(slot.prompt),
+                                    TurnInitiatorKind::OwnerRoutine,
                                 )
                                 .await;
                             }
@@ -2385,6 +2407,7 @@ mod tests {
             due[0].bot_id.clone(),
             due[0].routine_id.clone(),
             Some(due[0].prompt.clone()),
+            af_desk_db::TurnInitiatorKind::OwnerRoutine,
         )
         .await
         .expect("dispatch run");
@@ -2526,10 +2549,15 @@ mod tests {
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
-        let run =
-            dispatch_bot_routine_run(runtime, bot_id.clone(), "rt-perm-guard".to_string(), None)
-                .await
-                .expect("dispatch routine run");
+        let run = dispatch_bot_routine_run(
+            runtime,
+            bot_id.clone(),
+            "rt-perm-guard".to_string(),
+            None,
+            af_desk_db::TurnInitiatorKind::OwnerRoutine,
+        )
+        .await
+        .expect("dispatch routine run");
         let run_id = run["runId"].as_str().expect("runId").to_string();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -2734,10 +2762,15 @@ mod tests {
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
-        let run =
-            dispatch_bot_routine_run(runtime, bot_id.clone(), "rt-deep-compare".to_string(), None)
-                .await
-                .expect("dispatch");
+        let run = dispatch_bot_routine_run(
+            runtime,
+            bot_id.clone(),
+            "rt-deep-compare".to_string(),
+            None,
+            af_desk_db::TurnInitiatorKind::OwnerRoutine,
+        )
+        .await
+        .expect("dispatch");
         let run_id = run["runId"].as_str().expect("runId").to_string();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

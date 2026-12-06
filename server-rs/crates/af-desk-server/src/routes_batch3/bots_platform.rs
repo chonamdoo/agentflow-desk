@@ -897,7 +897,7 @@ async fn handle_rooms_route(
                     .get("deepDrill")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let initiator = extract_turn_initiator(Some(ctx.actor), &body);
+                let initiator = extract_turn_initiator(ctx.actor, &body);
                 if auto_run && starter_prompt.is_some() && !initiator.is_owner() {
                     let members: Vec<String> = body
                         .get("members")
@@ -1149,7 +1149,7 @@ async fn handle_rooms_route(
                 };
                 obj.insert("content".to_string(), Value::String(combined));
             }
-            let initiator = extract_turn_initiator(Some(ctx.actor), &body);
+            let initiator = extract_turn_initiator(ctx.actor, &body);
             let has_bot_sender = body
                 .get("senderBotId")
                 .or_else(|| body.get("botId"))
@@ -1252,7 +1252,7 @@ async fn handle_rooms_route(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let initiator = extract_turn_initiator(Some(ctx.actor), &body);
+            let initiator = extract_turn_initiator(ctx.actor, &body);
             let rid_check = room_id.clone();
             let body_check = body.clone();
             let check = run_db(ctx.db, move |db| {
@@ -3620,7 +3620,7 @@ async fn handle_bot_subroute(
                     ));
                 }
             }
-            let initiator = extract_turn_initiator(Some(ctx.actor), &body);
+            let initiator = extract_turn_initiator(ctx.actor, &body);
             let attachments_for_turn = saved_attachments.clone();
             let res = run_db(ctx.db, move |db| {
                 if !initiator.is_owner()
@@ -3633,13 +3633,12 @@ async fn handle_bot_subroute(
                     });
                 }
                 let (payload, mut turn) =
-                    prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Direct)?;
+                    prepare_bot_chat_turn(db, &bot_id, &body, BotChatOrigin::Direct, initiator)?;
                 if let Some(turn) = turn.as_mut() {
                     turn.model_selection = selection;
                     turn.effort_override = effort_override;
                     turn.attachment_context = attachment_context;
                     turn.attachments = attachments_for_turn;
-                    turn.initiator = initiator;
                 }
                 Ok((payload, turn))
             })
@@ -4951,6 +4950,12 @@ async fn handle_bot_subroute(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let initiator = extract_turn_initiator(ctx.actor, &body);
+            let routine_initiator = if initiator.is_owner() {
+                af_desk_db::TurnInitiatorKind::OwnerRoutine
+            } else {
+                initiator
+            };
             let runtime = BotChatRuntime {
                 db: Arc::clone(ctx.db),
                 state: Arc::clone(ctx.state),
@@ -4962,6 +4967,7 @@ async fn handle_bot_subroute(
                 bot_id,
                 routine_id.to_string(),
                 prompt_override,
+                routine_initiator,
             )
             .await;
             return Some(match res {

@@ -46,10 +46,11 @@ use crate::session_runner::{
     CliInvocation, CliProgressSignal, CliTurnError, CliTurnInvocationInput, CliUsageSnapshot,
     FileEvidenceSink, InvocationTrace, ParsedCliOutput, ProviderCliOutput, ToolProfile,
     TurnPermissionPolicy, UsagePersistenceTarget, UsageSnapshotSink, classify_cli_turn_error,
-    compute_static_prefix_sha256, emit_turn_progress, extract_claude_or_agy_tool_events,
-    extract_turn_initiator, format_conversation_handoff, format_utc_date_instruction,
-    merge_activity_events, persist_usage_snapshot, push_activity_event,
-    resolve_agy_env_for_session, subscription_owner_only_turn_error,
+    combine_turn_initiators, compute_static_prefix_sha256, emit_turn_progress,
+    extract_claude_or_agy_tool_events, extract_turn_initiator_from_body,
+    format_conversation_handoff, format_utc_date_instruction, merge_activity_events,
+    persist_usage_snapshot, push_activity_event, resolve_agy_env_for_session,
+    subscription_owner_only_turn_error,
 };
 use crate::turn_files::FileEvidence;
 
@@ -896,7 +897,9 @@ pub struct BotChatRuntime {
 #[derive(Clone)]
 pub enum BotChatOrigin {
     Direct,
-    Routine,
+    Routine {
+        initiator: TurnInitiatorKind,
+    },
     Session {
         session_id: String,
         project_id: Option<String>,
@@ -916,7 +919,7 @@ impl BotChatOrigin {
     pub(crate) fn turn_context(&self) -> BotTurnContext {
         match self {
             Self::Direct => BotTurnContext::Direct,
-            Self::Routine => BotTurnContext::Routine,
+            Self::Routine { .. } => BotTurnContext::Routine,
             Self::Session {
                 session_permission,
                 plan_mode,
@@ -941,8 +944,8 @@ struct BotTurnModelOverride {
     initiator: TurnInitiatorKind,
 }
 
-impl Default for BotTurnModelOverride {
-    fn default() -> Self {
+impl BotTurnModelOverride {
+    fn for_initiator(initiator: TurnInitiatorKind) -> Self {
         Self {
             selection: None,
             subscription_only: true,
@@ -952,7 +955,7 @@ impl Default for BotTurnModelOverride {
             attachments: Vec::new(),
             extra_readable_dirs: Vec::new(),
             file_sink: None,
-            initiator: TurnInitiatorKind::Owner,
+            initiator,
         }
     }
 }
@@ -990,7 +993,7 @@ impl BotChatTurn {
 
     fn base_turn_id(&self) -> &str {
         match &self.origin {
-            BotChatOrigin::Direct | BotChatOrigin::Routine => &self.message_id,
+            BotChatOrigin::Direct | BotChatOrigin::Routine { .. } => &self.message_id,
             BotChatOrigin::Session { turn_id, .. } => turn_id,
         }
     }
@@ -1041,8 +1044,19 @@ pub(crate) fn prepare_bot_chat_turn(
     bot_id: &str,
     body: &Value,
     origin: BotChatOrigin,
+    initiator: TurnInitiatorKind,
 ) -> Result<(Value, Option<BotChatTurn>), DbError> {
-    prepare_bot_chat_turn_with_registry(db, bot_id, body, origin, shared_turn_order_registry())
+    let (payload, mut turn) = prepare_bot_chat_turn_with_registry(
+        db,
+        bot_id,
+        body,
+        origin,
+        shared_turn_order_registry(),
+    )?;
+    if let Some(t) = turn.as_mut() {
+        t.initiator = combine_turn_initiators(t.initiator, initiator);
+    }
+    Ok((payload, turn))
 }
 
 pub fn prepare_bot_chat_turn_with_registry(
@@ -1101,21 +1115,24 @@ pub fn prepare_bot_chat_turn_with_registry(
         return Ok((result, None));
     };
     let trace = match &origin {
-        BotChatOrigin::Direct | BotChatOrigin::Routine => InvocationTrace::root(),
+        BotChatOrigin::Direct | BotChatOrigin::Routine { .. } => InvocationTrace::root(),
         BotChatOrigin::Session {
             parent_invocation_id,
             ..
         } => InvocationTrace::child(parent_invocation_id.clone()),
     };
-    let direct_cwd = if matches!(origin, BotChatOrigin::Direct | BotChatOrigin::Routine) {
+    let direct_cwd = if matches!(
+        origin,
+        BotChatOrigin::Direct | BotChatOrigin::Routine { .. }
+    ) {
         let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
         db.resolve_bot_project_dir(canonical_id)?
     } else {
         None
     };
     let initiator = match &origin {
-        BotChatOrigin::Direct => extract_turn_initiator(None, body),
-        BotChatOrigin::Routine => TurnInitiatorKind::OwnerRoutine,
+        BotChatOrigin::Direct => extract_turn_initiator_from_body(body),
+        BotChatOrigin::Routine { initiator } => *initiator,
         BotChatOrigin::Session { initiator, .. } => *initiator,
     };
     let turn = BotChatTurn {
@@ -1677,7 +1694,7 @@ struct BotUsageAttribution {
 impl BotUsageAttribution {
     fn from_origin(bot_id: &str, origin: &BotChatOrigin, initiator: TurnInitiatorKind) -> Self {
         match origin {
-            BotChatOrigin::Direct | BotChatOrigin::Routine => Self {
+            BotChatOrigin::Direct | BotChatOrigin::Routine { .. } => Self {
                 session_id: format!("bot:{bot_id}"),
                 project_id: None,
                 thread_id_override: None,
@@ -1710,7 +1727,7 @@ impl BotUsageAttribution {
         initiator: TurnInitiatorKind,
     ) -> Self {
         match origin {
-            BotChatOrigin::Direct | BotChatOrigin::Routine => Self {
+            BotChatOrigin::Direct | BotChatOrigin::Routine { .. } => Self {
                 session_id: format!("bot:{bot_id}"),
                 project_id: None,
                 thread_id_override: None,
@@ -2058,7 +2075,10 @@ pub(crate) async fn resolve_account_runtime_env(
     let norm_provider = normalize_provider_id(&provider.trim().to_ascii_lowercase()).to_string();
     let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
     let mut env_remove = Vec::new();
-    let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(aid) = account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("default:"))
+    else {
         if !initiator.is_owner() {
             return Err(subscription_owner_only_turn_error());
         }
@@ -3148,13 +3168,14 @@ async fn run_delegated_bot_turn(
         (delegated_cwd.as_path(), false),
         None,
         trace.clone(),
-        &BotChatOrigin::Routine,
+        &BotChatOrigin::Routine {
+            initiator: host_turn.initiator,
+        },
         BotTurnModelOverride {
             readonly_mcp_budget: host_turn.readonly_mcp_budget.clone(),
             attachments: host_turn.attachments.clone(),
             extra_readable_dirs,
-            initiator: host_turn.initiator,
-            ..BotTurnModelOverride::default()
+            ..BotTurnModelOverride::for_initiator(host_turn.initiator)
         },
     )
     .await?;
@@ -4234,7 +4255,7 @@ fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec
                 session_id,
             )
         }
-        BotChatOrigin::Direct | BotChatOrigin::Routine => {
+        BotChatOrigin::Direct | BotChatOrigin::Routine { .. } => {
             crate::chat_attachments::bot_conversation_attachments_dir_if_exists(
                 &runtime.data_dir,
                 turn.bot_id(),
@@ -4252,7 +4273,7 @@ fn turn_extra_readable_dirs(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Vec
 
 fn turn_cwd(runtime: &BotChatRuntime, turn: &BotChatTurn) -> Result<(PathBuf, bool), CliTurnError> {
     match &turn.origin {
-        BotChatOrigin::Direct | BotChatOrigin::Routine => {
+        BotChatOrigin::Direct | BotChatOrigin::Routine { .. } => {
             if let Some(cwd) = turn.direct_cwd.clone() {
                 Ok((cwd, true))
             } else {
@@ -5266,7 +5287,7 @@ async fn run_bot_passes(
         BotChatOrigin::Session { context, .. } => {
             cli.context = merge_optional_context(context.clone(), merged_extra.clone());
         }
-        BotChatOrigin::Routine => {
+        BotChatOrigin::Routine { .. } => {
             cli.context = merged_extra.clone();
         }
         BotChatOrigin::Direct => {
@@ -6577,6 +6598,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 &bot_id,
                 &json!({"content": format!("task-{idx}")}),
                 BotChatOrigin::Direct,
+                TurnInitiatorKind::Owner,
             )
             .expect("prepare turn");
             let turn = turn.expect("turn");
@@ -6695,6 +6717,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "host-id",
             &json!({"content": "@market-research 자체 점검"}),
             BotChatOrigin::Direct,
+            TurnInitiatorKind::Owner,
         )
         .expect("prepare self turn");
         let self_turn = self_turn.expect("self turn");
@@ -6708,6 +6731,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             "host-id",
             &json!({"content": "@deep-drill AI 코딩 툴 시장 조사"}),
             BotChatOrigin::Direct,
+            TurnInitiatorKind::Owner,
         )
         .expect("prepare deleg turn");
         let deleg_turn = deleg_turn.expect("deleg turn");
@@ -8065,6 +8089,7 @@ done
             "bot-agy-direct-cancel",
             &json!({"content": "cancel me"}),
             BotChatOrigin::Direct,
+            TurnInitiatorKind::Owner,
         )
         .expect("prepare direct");
         let direct_turn = direct_turn.expect("direct turn");
@@ -8108,6 +8133,7 @@ done
             "bot-agy-sub-cancel",
             &json!({"content": "run manual agy subagent"}),
             BotChatOrigin::Direct,
+            TurnInitiatorKind::Owner,
         )
         .expect("prepare sub");
         let sub_turn = sub_turn.expect("sub turn");
@@ -8192,6 +8218,7 @@ done
             "bot-agy-precancel",
             &json!({"content": "do not spawn"}),
             BotChatOrigin::Direct,
+            TurnInitiatorKind::Owner,
         )
         .expect("prepare turn");
         let turn = turn.expect("turn");
@@ -8358,7 +8385,7 @@ done
             None,
             trace.clone(),
             &BotChatOrigin::Direct,
-            BotTurnModelOverride::default(),
+            BotTurnModelOverride::for_initiator(TurnInitiatorKind::Owner),
         )
         .await
         .expect("resolve direct bot cli");
@@ -8392,7 +8419,7 @@ done
                 parent_invocation_id: "inv-parent".to_string(),
                 initiator: TurnInitiatorKind::Owner,
             },
-            BotTurnModelOverride::default(),
+            BotTurnModelOverride::for_initiator(TurnInitiatorKind::Owner),
         )
         .await
         .expect("resolve project bot cli");
@@ -8460,6 +8487,7 @@ done
             bug_bot["botId"].as_str().expect("bot id"),
             &json!({ "content": "UI 확인해봐" }),
             BotChatOrigin::Direct,
+            TurnInitiatorKind::Owner,
         )
         .expect("prepare bound turn");
         assert_eq!(
@@ -8478,6 +8506,7 @@ done
             unbound_explorer["botId"].as_str().expect("bot id"),
             &json!({ "content": "프로젝트 확인" }),
             BotChatOrigin::Direct,
+            TurnInitiatorKind::Owner,
         )
         .expect("prepare default turn");
         let turn_default = turn_default.expect("turn");
@@ -8521,6 +8550,7 @@ done
             assistant_bot["botId"].as_str().expect("bot id"),
             &json!({ "content": "안녕" }),
             BotChatOrigin::Direct,
+            TurnInitiatorKind::Owner,
         )
         .expect("prepare assistant turn");
         assert_eq!(turn_assistant.expect("turn").direct_cwd, None);
