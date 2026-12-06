@@ -4,7 +4,7 @@ All notable changes to CodeDen are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
-The notes for the next release are in [`changes/`](changes/README.md), one file per change. The release moves them into a version section here.
+Historical unreleased notes live in [`changes/`](changes/README.md); the former release-fragment automation has been retired.
 
 ## [0.7.8] - 2026-11-23
 
