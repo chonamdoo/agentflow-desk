@@ -686,7 +686,6 @@ impl Focusable for SettingsPane {
 }
 
 impl SettingsPane {
-    /// Creates a new `SettingsPane` bound to backend callbacks.
     pub(crate) fn new(
         cx: &mut Context<Self>,
         factory_stop: Entity<FactoryStopControl>,
