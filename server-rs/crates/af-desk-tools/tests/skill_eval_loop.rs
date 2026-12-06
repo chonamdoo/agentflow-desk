@@ -1541,3 +1541,101 @@ fn regex_quantifier_above_cap_fails_closed_and_crate_has_zero_network_imports() 
         }
     }
 }
+
+#[test]
+fn layer1_rejects_blank_and_same_family_models_via_config_and_cli() {
+    for (exec_m, judge_m) in [
+        ("", ""),
+        ("   ", "gpt-5.4"),
+        ("claude-opus-4-6", ""),
+        ("claude-opus-4-6", "claude-sonnet-4-6"),
+        ("opus low", "opus-high"),
+        ("gpt-5.4", "gpt-5.4-xhigh"),
+        ("gemini-2.5-pro", "gemini-2.5-flash"),
+    ] {
+        assert!(
+            runner::HillClimbConfig {
+                layer: 1,
+                budget_usd: 1.0,
+                executor_model: exec_m.to_string(),
+                judge_model: judge_m.to_string(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err(),
+            "expected Layer 1 rejection for pair ({exec_m:?}, {judge_m:?})"
+        );
+    }
+
+    assert!(
+        runner::HillClimbConfig {
+            layer: 1,
+            budget_usd: 1.0,
+            executor_model: "claude-opus-4-6".to_string(),
+            judge_model: "gpt-5.4".to_string(),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok()
+    );
+
+    let root = repo_root();
+    let app_qa_skill = root.join("skills/desk/app-qa/1.0.0/SKILL.md");
+    let app_qa_bench = fixtures_dir().join("app-qa.benchmark.json");
+
+    for (exec_m, judge_m) in [("", ""), ("claude-opus-4-6", "claude-sonnet-4-6")] {
+        let bad = run_cli(
+            &[
+                s("hill-climb"),
+                s("--skill"),
+                app_qa_skill.display().to_string(),
+                s("--benchmark"),
+                app_qa_bench.display().to_string(),
+                s("--layer"),
+                s("1"),
+                s("--budget-usd"),
+                s("1.0"),
+                s("--executor-model"),
+                s(exec_m),
+                s("--judge-model"),
+                s(judge_m),
+                s("--format"),
+                s("json"),
+            ],
+            &[],
+        );
+        assert_eq!(
+            bad.status.code(),
+            Some(constants::EXIT_USAGE_ERROR),
+            "CLI must reject ({exec_m:?}, {judge_m:?}), stdout={}",
+            String::from_utf8_lossy(&bad.stdout)
+        );
+    }
+
+    let ok = run_cli(
+        &[
+            s("hill-climb"),
+            s("--skill"),
+            app_qa_skill.display().to_string(),
+            s("--benchmark"),
+            app_qa_bench.display().to_string(),
+            s("--layer"),
+            s("1"),
+            s("--budget-usd"),
+            s("1.0"),
+            s("--executor-model"),
+            s("claude-opus-4-6"),
+            s("--judge-model"),
+            s("gpt-5.4"),
+            s("--format"),
+            s("json"),
+        ],
+        &[],
+    );
+    assert_eq!(
+        ok.status.code(),
+        Some(constants::EXIT_OK),
+        "distinct families must pass Layer 1: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+}

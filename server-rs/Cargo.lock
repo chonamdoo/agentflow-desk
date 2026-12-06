@@ -82,6 +82,7 @@ version = "0.1.0"
 dependencies = [
  "af-protocol",
  "af-redact",
+ "af-review-gate",
  "af-skill-bundle",
  "chrono",
  "icu_normalizer",

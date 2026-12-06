@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use af_review_gate::submission::normalize_model_family;
 use serde_json::{Map, Value, json};
 
 use crate::eval_golden::round_decimals;
@@ -114,17 +115,17 @@ impl HillClimbConfig {
                     "Layer 1 requires a positive --budget-usd cap".to_string(),
                 ));
             }
-            if !self.executor_model.is_empty()
-                && !self.judge_model.is_empty()
-                && self
-                    .executor_model
-                    .trim()
-                    .eq_ignore_ascii_case(self.judge_model.trim())
-            {
+            let executor_family = normalize_model_family(&self.executor_model);
+            let judge_family = normalize_model_family(&self.judge_model);
+            if executor_family.is_empty() || judge_family.is_empty() {
                 return Err(ConfigValidationError(
-                    "Cross-model judge required: judge_model must differ from executor_model"
-                        .to_string(),
+                    "Layer 1 requires non-empty --executor-model and --judge-model".to_string(),
                 ));
+            }
+            if executor_family == judge_family {
+                return Err(ConfigValidationError(format!(
+                    "Cross-model judge required: judge_model family ('{judge_family}') must differ from executor_model family ('{executor_family}')"
+                )));
             }
         }
         Ok(())

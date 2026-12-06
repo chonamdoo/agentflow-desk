@@ -4028,3 +4028,92 @@ fn round3_m1_submission_judged_forged_closers_resolve_finding_and_cli_invariants
         .expect("run judge with invariant-violating round-state");
     assert_eq!(cli_tampered.status.code(), Some(2));
 }
+
+#[test]
+fn corroborated_by_ignores_session_and_same_model_family_variants() {
+    let shared_finding = Finding {
+        severity: Severity::Blocking,
+        kind: FindingKind::Defect,
+        lens: Lens::Bug,
+        path: Some("src/lib.rs".to_string()),
+        line: Some(10),
+        side: Side::New,
+        snippet: Some("let x = unsafe_call();".to_string()),
+        class: Some("security".to_string()),
+        message: "unchecked call".to_string(),
+    };
+
+    let make_sub = |provider: &str, model: &str, session: &str| ReviewSubmission {
+        reviewer: ReviewerRef {
+            provider: provider.to_string(),
+            model: model.to_string(),
+            session: session.to_string(),
+        },
+        head_sha: "head-same-family".to_string(),
+        round: 1,
+        verdict: Verdict::RequestChanges,
+        coverage: Vec::new(),
+        findings: vec![shared_finding.clone()],
+        responses: Vec::new(),
+        escalate: None,
+        requested_at: None,
+        submitted_at: None,
+        raw_sha256: format!("raw-{provider}-{model}-{session}"),
+    };
+
+    let same_model_diff_session = corroborate_dual_submissions(
+        &make_sub("anthropic", "claude-opus-4-6", "session-1"),
+        &make_sub("anthropic", "claude-opus-4-6", "session-2"),
+        0,
+    );
+    assert_eq!(same_model_diff_session.dual_agreed_findings, 0);
+    assert_eq!(
+        same_model_diff_session.per_submission_counts,
+        vec![vec![0], vec![0]]
+    );
+
+    let opus_low_vs_high = corroborate_dual_submissions(
+        &make_sub("claude", "opus low", "s1"),
+        &make_sub("claude", "opus-high", "s2"),
+        0,
+    );
+    assert_eq!(opus_low_vs_high.dual_agreed_findings, 0);
+
+    let same_family_tier_and_date = corroborate_dual_submissions(
+        &make_sub("anthropic", "claude-opus-4-6-20260101", "s1"),
+        &make_sub("anthropic", "claude-sonnet-4-6", "s2"),
+        0,
+    );
+    assert_eq!(same_family_tier_and_date.dual_agreed_findings, 0);
+
+    let same_generic_version_effort = corroborate_dual_submissions(
+        &make_sub("custom", "acme-v1-low", "s1"),
+        &make_sub("custom", "acme-v2-high", "s2"),
+        0,
+    );
+    assert_eq!(same_generic_version_effort.dual_agreed_findings, 0);
+
+    let distinct_families = corroborate_dual_submissions(
+        &make_sub("anthropic", "claude-opus-4-6", "s1"),
+        &make_sub("openai", "gpt-5.4", "s2"),
+        0,
+    );
+    assert_eq!(distinct_families.dual_agreed_findings, 1);
+    assert_eq!(
+        distinct_families.per_submission_counts,
+        vec![vec![1], vec![1]]
+    );
+
+    let three_with_dup_family = corroborate_submissions(
+        &[
+            &make_sub("anthropic", "claude-opus-4-6", "s1"),
+            &make_sub("openai", "gpt-5.4", "s2"),
+            &make_sub("openai", "gpt-5.4-xhigh", "s3"),
+        ],
+        0,
+    );
+    assert_eq!(
+        three_with_dup_family.per_submission_counts,
+        vec![vec![1], vec![1], vec![1]]
+    );
+}
