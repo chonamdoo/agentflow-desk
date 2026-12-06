@@ -12,6 +12,7 @@ use af_desk_server::schedule::{
     RoutineSchedulerState, collect_due_routine_slots, run_scheduler_tick_sync,
 };
 use af_desk_server::server::{RunningServer, spawn_server};
+use desk_protocol::{DeskClient, DeskConfig, RoutineQuietHours};
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
@@ -1176,6 +1177,255 @@ async fn routine_dry_run_validates_ownership_policies_invalid_types_and_preserve
     ));
     wait_for_run_terminal_state(port, &bot_a, run_slow["runId"].as_str().unwrap(), "DONE").await;
     assert_eq!(read_invocation_lines(&inv_log).len(), 4);
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn routine_dry_run_desk_client_round_trip_normalizes_quiet_hours_and_validates_schedule() {
+    let root = temp_dir("g12-desk-client-rt");
+    let inv_log = root.join("invocations.jsonl");
+    let fake_cli = root.join("fake-codex-rt.sh");
+    write_fake_cli(
+        &fake_cli,
+        &format!(
+            "#!/bin/sh\nset -eu\nprintf '{{\"invoked\":true}}\\n' >> \"{}\"\nprintf '%s\\n' '{{\"thread_id\":\"g12-rt\",\"last_agent_message\":\"ok\"}}'\n",
+            inv_log.display()
+        ),
+    );
+    let server = spawn_test_server(&root, Some(fake_cli)).await;
+    let port = server.port();
+
+    let bot_id = create_codex_bot(port, "G12 Client RoundTrip Bot").await;
+    let qh_str_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "qh-str",
+            "title": "문자열 방해금지",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "Asia/Seoul",
+            "quietHours": "not-an-object",
+            "paused": false
+        }),
+    )
+    .await;
+    let qh_bad_tz_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "qh-bad-tz",
+            "title": "숫자 시간대 방해금지",
+            "scheduleMode": "daily",
+            "timeOfDay": "09:00",
+            "timezone": "Asia/Seoul",
+            "quietHours": { "start": "22:00", "end": "07:00", "timezone": 123 },
+            "paused": false
+        }),
+    )
+    .await;
+    let qh_valid_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "qh-valid",
+            "title": "정상 방해금지",
+            "scheduleMode": "daily",
+            "timeOfDay": "10:00",
+            "timezone": "Asia/Seoul",
+            "quietHours": { "start": "09:00", "end": "18:00", "timezone": " Asia/Seoul ", "ignoredExtra": true },
+            "paused": false
+        }),
+    )
+    .await;
+    let weekly_bad_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "weekly-bad-dow",
+            "title": "잘못된 요일",
+            "scheduleMode": "weekly",
+            "daysOfWeek": ["funday"],
+            "timeOfDay": "09:00",
+            "timezone": "Asia/Seoul",
+            "paused": false
+        }),
+    )
+    .await;
+    let weekly_missing_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "weekly-missing-dow",
+            "title": "요일 누락",
+            "scheduleMode": "weekly",
+            "timeOfDay": "09:00",
+            "timezone": "Asia/Seoul",
+            "paused": false
+        }),
+    )
+    .await;
+    let empty_slots_rid = create_routine_ok(
+        port,
+        &bot_id,
+        json!({
+            "routineId": "feb-31-cron",
+            "title": "도래하지 않는 크론",
+            "scheduleMode": "custom",
+            "cron": "0 9 31 2 *",
+            "timezone": "Asia/Seoul",
+            "paused": false
+        }),
+    )
+    .await;
+
+    let cfg = DeskConfig::new(format!("http://127.0.0.1:{port}"), TEST_TOKEN).expect("desk config");
+    let client = DeskClient::new(cfg).expect("desk client");
+
+    let (st_bad_rid, body_bad_rid) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/routines/bad%2Frid/run"),
+        json!({ "dryRun": true }),
+    )
+    .await;
+    assert_eq!(st_bad_rid, StatusCode::BAD_REQUEST);
+    assert_eq!(body_bad_rid["error"]["code"], "invalid_routine_id");
+
+    let (st_bad_patch_rid, body_bad_patch_rid) = send_request(
+        port,
+        "PATCH",
+        &format!("/api/bots/{bot_id}/routines/bad%ZZrid"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "paused": true })),
+    )
+    .await;
+    assert_eq!(st_bad_patch_rid, StatusCode::BAD_REQUEST);
+    assert_eq!(body_bad_patch_rid["error"]["code"], "invalid_routine_id");
+
+    for rid in [&qh_str_rid, &qh_bad_tz_rid] {
+        let (st, raw) = post_auth(
+            port,
+            &format!("/api/bots/{bot_id}/routines/{rid}/run"),
+            json!({ "dryRun": true }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            raw["dryRun"]["quietHours"].is_null(),
+            "raw dryRun.quietHours must be null for invalid input, got {}",
+            raw["dryRun"]["quietHours"]
+        );
+        assert!(dry_run_has_code(&raw, "errors", "invalid_quiet_hours"));
+
+        let typed = client
+            .dry_run_bot_routine_preview(&bot_id, rid)
+            .await
+            .expect("DeskClient::dry_run_bot_routine_preview must succeed");
+        assert!(!typed.ok);
+        assert_eq!(typed.state, "FAILED");
+        assert!(!typed.dry_run.valid);
+        assert!(!typed.dry_run.would_execute);
+        assert!(typed.dry_run.quiet_hours.is_none());
+        assert!(
+            typed
+                .dry_run
+                .errors
+                .iter()
+                .any(|e| e == "invalid_quiet_hours")
+        );
+    }
+
+    let (st, raw_valid) = post_auth(
+        port,
+        &format!("/api/bots/{bot_id}/routines/{qh_valid_rid}/run"),
+        json!({ "dryRun": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        raw_valid["dryRun"]["quietHours"],
+        json!({ "start": "09:00", "end": "18:00", "timezone": "Asia/Seoul" })
+    );
+    let typed_valid = client
+        .dry_run_bot_routine_preview(&bot_id, &qh_valid_rid)
+        .await
+        .expect("valid normalized quietHours preview");
+    assert!(typed_valid.ok);
+    assert_eq!(typed_valid.state, "NEEDS_YOU");
+    assert!(typed_valid.dry_run.valid);
+    assert_eq!(
+        typed_valid.dry_run.quiet_hours,
+        Some(RoutineQuietHours {
+            start: "09:00".to_string(),
+            end: "18:00".to_string(),
+            timezone: Some("Asia/Seoul".to_string()),
+        })
+    );
+    assert!(
+        typed_valid
+            .dry_run
+            .warnings
+            .iter()
+            .any(|w| w == "next_slot_in_quiet_hours")
+    );
+
+    let typed_weekly_bad = client
+        .dry_run_bot_routine_preview(&bot_id, &weekly_bad_rid)
+        .await
+        .expect("weekly bad dow preview");
+    assert!(!typed_weekly_bad.ok);
+    assert_eq!(typed_weekly_bad.state, "FAILED");
+    assert!(!typed_weekly_bad.dry_run.valid);
+    assert!(!typed_weekly_bad.dry_run.would_execute);
+    assert!(
+        typed_weekly_bad
+            .dry_run
+            .errors
+            .iter()
+            .any(|e| e == "invalid_days_of_week")
+    );
+
+    let typed_weekly_missing = client
+        .dry_run_bot_routine_preview(&bot_id, &weekly_missing_rid)
+        .await
+        .expect("weekly missing dow preview");
+    assert!(typed_weekly_missing.ok);
+    assert_eq!(typed_weekly_missing.state, "NEEDS_YOU");
+    assert!(
+        typed_weekly_missing
+            .dry_run
+            .warnings
+            .iter()
+            .any(|w| w == "missing_days_of_week")
+    );
+
+    let typed_empty_slots = client
+        .dry_run_bot_routine_preview(&bot_id, &empty_slots_rid)
+        .await
+        .expect("empty slot cron preview");
+    assert!(!typed_empty_slots.ok);
+    assert_eq!(typed_empty_slots.state, "FAILED");
+    assert!(!typed_empty_slots.dry_run.valid);
+    assert!(!typed_empty_slots.dry_run.would_execute);
+    assert!(typed_empty_slots.dry_run.next_scheduled_slot_ms.is_none());
+    assert!(
+        typed_empty_slots
+            .dry_run
+            .errors
+            .iter()
+            .any(|e| e == "no_upcoming_occurrence")
+    );
+
+    assert!(
+        get_auth_ok(port, &format!("/api/bots/{bot_id}/runs")).await["runs"]
+            .as_array()
+            .expect("runs")
+            .is_empty()
+    );
+    assert!(read_invocation_lines(&inv_log).is_empty());
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);

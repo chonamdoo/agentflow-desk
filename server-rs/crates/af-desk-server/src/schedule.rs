@@ -1915,6 +1915,74 @@ fn push_unique_code(list: &mut Vec<String>, code: &str) {
     }
 }
 
+fn normalize_quiet_hours(raw: Option<&Value>) -> Result<Option<Value>, ()> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(obj) = val.as_object() else {
+        return Err(());
+    };
+    let Some((sh, sm)) = parse_time_of_day(obj.get("start").and_then(Value::as_str)) else {
+        return Err(());
+    };
+    let Some((eh, em)) = parse_time_of_day(obj.get("end").and_then(Value::as_str)) else {
+        return Err(());
+    };
+    let tz = match obj.get("timezone") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return Err(()),
+    };
+    let mut normalized = serde_json::Map::new();
+    normalized.insert("start".to_string(), json!(format!("{sh:02}:{sm:02}")));
+    normalized.insert("end".to_string(), json!(format!("{eh:02}:{em:02}")));
+    if let Some(tz_str) = tz {
+        normalized.insert("timezone".to_string(), Value::String(tz_str));
+    }
+    Ok(Some(Value::Object(normalized)))
+}
+
+fn validate_days_of_week(
+    meta: &Value,
+    schedule_mode: &str,
+    has_explicit_cron: bool,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    match meta.get("daysOfWeek") {
+        Some(raw) if !raw.is_null() => match raw.as_array() {
+            Some(arr) => {
+                let all_valid = arr.iter().all(|item| {
+                    if let Some(s) = item.as_str() {
+                        parse_dow_token(s).is_ok()
+                    } else if let Some(n) = item.as_u64() {
+                        n <= 7
+                    } else {
+                        false
+                    }
+                });
+                if !all_valid || (schedule_mode == "weekly" && !has_explicit_cron && arr.is_empty())
+                {
+                    push_unique_code(errors, "invalid_days_of_week");
+                }
+            }
+            None => push_unique_code(errors, "invalid_days_of_week"),
+        },
+        _ => {
+            if schedule_mode == "weekly" && !has_explicit_cron {
+                push_unique_code(warnings, "missing_days_of_week");
+            }
+        }
+    }
+}
+
 fn slot_in_quiet_hours(slot_ms: i64, quiet: &Value, default_offset: FixedOffset) -> bool {
     let Some(start) = parse_time_of_day(quiet.get("start").and_then(Value::as_str)) else {
         return false;
@@ -2146,6 +2214,14 @@ pub fn evaluate_bot_routine_dry_run_at(
         push_unique_code(&mut errors, "invalid_interval");
     }
 
+    validate_days_of_week(
+        &meta,
+        &schedule_mode,
+        raw_cron.is_some(),
+        &mut errors,
+        &mut warnings,
+    );
+
     let explicit_tz = meta
         .get("timezone")
         .and_then(Value::as_str)
@@ -2186,18 +2262,22 @@ pub fn evaluate_bot_routine_dry_run_at(
         }
     }
 
-    let quiet_hours = meta.get("quietHours").cloned().unwrap_or(Value::Null);
-    let mut quiet_hours_valid = false;
-    if !quiet_hours.is_null() {
-        let valid_qh = quiet_hours.is_object()
-            && parse_time_of_day(quiet_hours.get("start").and_then(Value::as_str)).is_some()
-            && parse_time_of_day(quiet_hours.get("end").and_then(Value::as_str)).is_some();
-        if valid_qh {
-            quiet_hours_valid = true;
-        } else {
-            push_unique_code(&mut errors, "invalid_quiet_hours");
+    let (quiet_hours, quiet_hours_valid) = match normalize_quiet_hours(meta.get("quietHours")) {
+        Ok(Some(qh)) => {
+            if let Some(qh_tz) = qh.get("timezone").and_then(Value::as_str)
+                && named_timezone_offset_minutes(qh_tz).is_none()
+                && parse_utc_offset_minutes(qh_tz).is_none()
+            {
+                push_unique_code(&mut warnings, "unrecognized_timezone");
+            }
+            (qh, true)
         }
-    }
+        Ok(None) => (Value::Null, false),
+        Err(()) => {
+            push_unique_code(&mut errors, "invalid_quiet_hours");
+            (Value::Null, false)
+        }
+    };
 
     if af_desk_db::validation::validate_schedule_payload_dates(&meta).is_err()
         && !errors.iter().any(|e| e == "invalid_quiet_hours")
@@ -2209,7 +2289,7 @@ pub fn evaluate_bot_routine_dry_run_at(
         push_unique_code(&mut warnings, "manual_schedule_only");
     }
 
-    let valid = errors.is_empty();
+    let mut valid = errors.is_empty();
     let next_scheduled_slot_ms = if valid && !matches!(schedule_mode.as_str(), "off" | "first_chat")
     {
         expand_routine_occurrences(
@@ -2224,6 +2304,13 @@ pub fn evaluate_bot_routine_dry_run_at(
     } else {
         None
     };
+    if valid
+        && !matches!(schedule_mode.as_str(), "off" | "first_chat")
+        && next_scheduled_slot_ms.is_none()
+    {
+        push_unique_code(&mut errors, "no_upcoming_occurrence");
+        valid = false;
+    }
 
     if quiet_hours_valid
         && let Some(slot_ms) = next_scheduled_slot_ms
@@ -3410,6 +3497,84 @@ mod tests {
         )
         .expect("create bad interval");
 
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "bad-qh-tz",
+                "title": "잘못된 방해금지 시간대",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "quietHours": { "start": "09:00", "end": "18:00", "timezone": 123 },
+                "paused": false
+            }),
+        )
+        .expect("create bad qh tz");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "norm-qh",
+                "title": "정규화 방해금지",
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "timezone": "Asia/Seoul",
+                "quietHours": { "start": "09:00", "end": "18:00", "timezone": " Asia/Seoul ", "extra": true },
+                "paused": false
+            }),
+        )
+        .expect("create norm qh");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "weekly-missing-dow",
+                "title": "요일 누락 주간",
+                "scheduleMode": "weekly",
+                "timeOfDay": "09:00",
+                "paused": false
+            }),
+        )
+        .expect("create weekly missing dow");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "weekly-bad-dow",
+                "title": "잘못된 요일",
+                "scheduleMode": "weekly",
+                "daysOfWeek": ["funday"],
+                "timeOfDay": "09:00",
+                "paused": false
+            }),
+        )
+        .expect("create weekly bad dow");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "weekly-empty-dow",
+                "title": "빈 요일",
+                "scheduleMode": "weekly",
+                "daysOfWeek": [],
+                "timeOfDay": "09:00",
+                "paused": false
+            }),
+        )
+        .expect("create weekly empty dow");
+
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": "feb-31-cron",
+                "title": "2월 31일 크론",
+                "scheduleMode": "custom",
+                "cron": "0 9 31 2 *",
+                "timezone": "Asia/Seoul",
+                "paused": false
+            }),
+        )
+        .expect("create feb 31 cron");
+
         let now = ts_ms("2026-12-06T08:30:00+09:00");
         let expected_slot = ts_ms("2026-12-06T09:00:00+09:00");
 
@@ -3450,6 +3615,7 @@ mod tests {
         assert_eq!(bad["state"], "FAILED");
         assert_eq!(bad["dryRun"]["valid"], false);
         assert_eq!(bad["dryRun"]["wouldExecute"], false);
+        assert!(bad["dryRun"]["quietHours"].is_null());
         for code in [
             "invalid_schedule_mode",
             "invalid_time_of_day",
@@ -3466,6 +3632,55 @@ mod tests {
         assert_eq!(bad_int["ok"], false);
         assert_eq!(bad_int["state"], "FAILED");
         assert!(has_code(&bad_int, "errors", "invalid_interval"));
+
+        let bad_qh_tz = evaluate_bot_routine_dry_run_at(&db, &bot_id, "bad-qh-tz", None, 540, now)
+            .expect("evaluate bad qh tz");
+        assert_eq!(bad_qh_tz["ok"], false);
+        assert_eq!(bad_qh_tz["state"], "FAILED");
+        assert!(bad_qh_tz["dryRun"]["quietHours"].is_null());
+        assert!(has_code(&bad_qh_tz, "errors", "invalid_quiet_hours"));
+
+        let norm_qh = evaluate_bot_routine_dry_run_at(&db, &bot_id, "norm-qh", None, 540, now)
+            .expect("evaluate norm qh");
+        assert_eq!(norm_qh["ok"], true);
+        assert_eq!(
+            norm_qh["dryRun"]["quietHours"],
+            json!({ "start": "09:00", "end": "18:00", "timezone": "Asia/Seoul" })
+        );
+        assert!(has_code(&norm_qh, "warnings", "next_slot_in_quiet_hours"));
+
+        let missing_dow =
+            evaluate_bot_routine_dry_run_at(&db, &bot_id, "weekly-missing-dow", None, 540, now)
+                .expect("evaluate weekly missing dow");
+        assert_eq!(missing_dow["ok"], true);
+        assert_eq!(missing_dow["state"], "NEEDS_YOU");
+        assert!(has_code(&missing_dow, "warnings", "missing_days_of_week"));
+
+        let bad_dow =
+            evaluate_bot_routine_dry_run_at(&db, &bot_id, "weekly-bad-dow", None, 540, now)
+                .expect("evaluate weekly bad dow");
+        assert_eq!(bad_dow["ok"], false);
+        assert_eq!(bad_dow["state"], "FAILED");
+        assert_eq!(bad_dow["dryRun"]["valid"], false);
+        assert_eq!(bad_dow["dryRun"]["wouldExecute"], false);
+        assert!(has_code(&bad_dow, "errors", "invalid_days_of_week"));
+
+        let empty_dow =
+            evaluate_bot_routine_dry_run_at(&db, &bot_id, "weekly-empty-dow", None, 540, now)
+                .expect("evaluate weekly empty dow");
+        assert_eq!(empty_dow["ok"], false);
+        assert_eq!(empty_dow["state"], "FAILED");
+        assert!(has_code(&empty_dow, "errors", "invalid_days_of_week"));
+
+        let empty_slots =
+            evaluate_bot_routine_dry_run_at(&db, &bot_id, "feb-31-cron", None, 540, now)
+                .expect("evaluate feb 31 cron");
+        assert_eq!(empty_slots["ok"], false);
+        assert_eq!(empty_slots["state"], "FAILED");
+        assert_eq!(empty_slots["dryRun"]["valid"], false);
+        assert_eq!(empty_slots["dryRun"]["wouldExecute"], false);
+        assert!(empty_slots["dryRun"]["nextScheduledSlotMs"].is_null());
+        assert!(has_code(&empty_slots, "errors", "no_upcoming_occurrence"));
 
         assert!(db.list_bot_runs(&bot_id).expect("runs").is_empty());
         assert_eq!(

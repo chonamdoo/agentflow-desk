@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use desk_protocol::{
     BotApprovalCard, BotChatMessage, BotChatSendResponse, BotDetail, BotPatchRequest,
-    BotRunRequest, BotRunSummary, BotSummary, BotsStatus, DeskClient, DeskConfig, DeskError,
+    BotRoutineDryRunPreview, BotRunRequest, BotRunSummary, BotSummary, BotsStatus, DeskClient,
+    DeskConfig, DeskError, RoutineQuietHours,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1682,4 +1683,50 @@ async fn dry_run_bot_routine_posts_dry_run_true_and_decodes_preview_for_gpui_and
     assert_eq!(bad.dry_run.errors, vec!["invalid_cron"]);
 
     server.await.unwrap();
+}
+
+#[test]
+fn dry_run_preview_defensively_decodes_optional_null_and_invalid_quiet_hours() {
+    for quiet_hours in [
+        json!(null),
+        json!("not-an-object"),
+        json!(["22:00", "07:00"]),
+        json!({ "start": "22:00" }),
+        json!({ "start": "", "end": "07:00" }),
+        json!({ "start": "22:00", "end": "07:00", "timezone": 123 }),
+    ] {
+        let preview: BotRoutineDryRunPreview = serde_json::from_value(json!({
+            "result": "ok",
+            "valid": true,
+            "quietHours": quiet_hours
+        }))
+        .expect("invalid quietHours must decode defensively");
+        assert!(preview.quiet_hours.is_none());
+    }
+
+    let omitted: BotRoutineDryRunPreview = serde_json::from_value(json!({
+        "result": "ok",
+        "valid": true
+    }))
+    .expect("omitted quietHours");
+    assert!(omitted.quiet_hours.is_none());
+
+    let valid: BotRoutineDryRunPreview = serde_json::from_value(json!({
+        "result": "ok",
+        "valid": true,
+        "quietHours": {
+            "start": "22:00",
+            "end": "07:00",
+            "timezone": " Asia/Seoul "
+        }
+    }))
+    .expect("valid quietHours");
+    assert_eq!(
+        valid.quiet_hours,
+        Some(RoutineQuietHours {
+            start: "22:00".to_string(),
+            end: "07:00".to_string(),
+            timezone: Some("Asia/Seoul".to_string()),
+        })
+    );
 }

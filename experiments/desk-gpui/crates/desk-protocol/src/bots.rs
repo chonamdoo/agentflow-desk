@@ -655,6 +655,53 @@ struct BotRoutineDeleteEnvelope {
     ok: bool,
 }
 
+fn deserialize_optional_quiet_hours<'de, D>(
+    deserializer: D,
+) -> Result<Option<RoutineQuietHours>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(val) = Option::<Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let Some(obj) = val.as_object() else {
+        return Ok(None);
+    };
+    let Some(start) = obj
+        .get("start")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(end) = obj
+        .get("end")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let timezone = match obj.get("timezone") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return Ok(None),
+    };
+    Ok(Some(RoutineQuietHours {
+        start: start.to_string(),
+        end: end.to_string(),
+        timezone,
+    }))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotRoutineDryRunPreview {
@@ -696,7 +743,7 @@ pub struct BotRoutineDryRunPreview {
     pub missed_policy: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub overlap_policy: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_quiet_hours")]
     pub quiet_hours: Option<RoutineQuietHours>,
     #[serde(default)]
     pub deep_drill: bool,
