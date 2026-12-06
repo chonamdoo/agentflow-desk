@@ -242,6 +242,21 @@ fn is_publish_credential_env_active() -> bool {
     })
 }
 
+pub fn always_stripped_publish_env_keys() -> &'static [&'static str] {
+    &ALWAYS_STRIPPED_PUBLISH_ENV_KEYS
+}
+
+pub fn is_publish_credential_isolation_active_in_env(entries: &[(String, String)]) -> bool {
+    let cred_file_key = ALWAYS_STRIPPED_PUBLISH_ENV_KEYS[0];
+    entries
+        .iter()
+        .any(|(key, val)| key == cred_file_key && !val.trim().is_empty())
+}
+
+pub fn is_stripped_publish_credential_env_key(key: &str, isolation_active: bool) -> bool {
+    ALWAYS_STRIPPED_PUBLISH_ENV_KEYS.contains(&key) || (isolation_active && key == "GH_TOKEN")
+}
+
 /// Strips publish-credential environment variables from non-publish child commands.
 ///
 /// Always removes `CODEDEN_GIT_CREDENTIAL_FILE`, `AF_PUBLISH_GIT_USERNAME`, and

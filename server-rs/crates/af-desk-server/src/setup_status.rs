@@ -16,7 +16,7 @@ use crate::providers::drivers::build_enriched_path_with_system_dirs;
 use crate::providers::{LoginVerification, ProviderDescriptor, SupportedProvider};
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
-const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const LOGIN_EXPIRY_WARNING_DAYS: i64 = 3;
 const MIN_NODE_MAJOR: u64 = 24;
 const MAX_DETAIL_CHARS: usize = 300;
@@ -81,6 +81,10 @@ pub struct SetupProbeEnv {
     pub system_dirs: Vec<PathBuf>,
     pub use_enriched_home_dirs: bool,
     pub command_timeout: Duration,
+    pub agy_usage_probe_enabled: bool,
+    pub agy_usage_probe_timeout: Duration,
+    pub class_b_off_override: Option<bool>,
+    pub agy_home_override: Option<PathBuf>,
 }
 
 impl SetupProbeEnv {
@@ -96,6 +100,10 @@ impl SetupProbeEnv {
             ],
             use_enriched_home_dirs: true,
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
+            agy_usage_probe_enabled: crate::providers::agy_usage_probe::AGY_USAGE_PROBE_ENABLED,
+            agy_usage_probe_timeout: crate::providers::agy_usage_probe::AGY_USAGE_PROBE_TIMEOUT,
+            class_b_off_override: None,
+            agy_home_override: None,
         }
     }
 
@@ -106,10 +114,34 @@ impl SetupProbeEnv {
             system_dirs: Vec::new(),
             use_enriched_home_dirs: false,
             command_timeout,
+            agy_usage_probe_enabled: crate::providers::agy_usage_probe::AGY_USAGE_PROBE_ENABLED,
+            agy_usage_probe_timeout: command_timeout,
+            class_b_off_override: None,
+            agy_home_override: None,
         }
     }
 
-    fn effective_search_path(&self) -> String {
+    pub fn with_agy_usage_probe(mut self, enabled: bool) -> Self {
+        self.agy_usage_probe_enabled = enabled;
+        self
+    }
+
+    pub fn with_agy_usage_probe_timeout(mut self, timeout: Duration) -> Self {
+        self.agy_usage_probe_timeout = timeout;
+        self
+    }
+
+    pub fn with_class_b_off(mut self, off: bool) -> Self {
+        self.class_b_off_override = Some(off);
+        self
+    }
+
+    pub fn with_agy_home(mut self, agy_home: PathBuf) -> Self {
+        self.agy_home_override = Some(agy_home);
+        self
+    }
+
+    pub(crate) fn effective_search_path(&self) -> String {
         if !self.use_enriched_home_dirs {
             return self.path.clone();
         }
@@ -249,7 +281,9 @@ fn is_setup_ready(checks: &[SetupCheck]) -> bool {
         };
         match provider.descriptor().setup.login_verification {
             LoginVerification::CliStatusCommand => check.installed && check.logged_in == Some(true),
-            LoginVerification::DeferredToSession => check.installed,
+            LoginVerification::DeferredToSession => {
+                check.installed && check.logged_in != Some(false)
+            }
         }
     })
 }
@@ -538,7 +572,11 @@ pub(crate) struct CommandRun {
     pub(crate) spawn_error: Option<String>,
 }
 
-pub(crate) async fn run_cli_command(program: &Path, args: &[&str], env: &SetupProbeEnv) -> CommandRun {
+pub(crate) async fn run_cli_command(
+    program: &Path,
+    args: &[&str],
+    env: &SetupProbeEnv,
+) -> CommandRun {
     let mut cmd = Command::new(program);
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     cmd.args(args)
@@ -1156,11 +1194,8 @@ mod tests {
         fs::create_dir_all(&bin_dir).expect("bin");
         fs::create_dir_all(&home_dir).expect("home");
 
-        let env = SetupProbeEnv::for_isolated_path(
-            bin_dir.clone(),
-            home_dir,
-            Duration::from_millis(400),
-        );
+        let env =
+            SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir, Duration::from_millis(400));
 
         let missing = check_node(&env).await;
         assert_eq!(missing.state, "missing");
