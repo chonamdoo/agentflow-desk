@@ -171,6 +171,8 @@ pub struct CreateProviderAccountRequest {
     pub provider_kind: String,
     pub label: String,
     pub auth_mode: ProviderAccountAuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_isolation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -651,6 +653,7 @@ mod tests {
                         assert_eq!(req_json["providerKind"], "agy");
                         assert_eq!(req_json["label"], "AGY Work");
                         assert_eq!(req_json["authMode"], "subscription_cli");
+                        assert_eq!(req_json["profileIsolation"], "isolated_dir");
                         (
                             "201 Created",
                             sample_account_with_status("acct_1", "agy", "AGY Work", true, 1)
@@ -708,6 +711,7 @@ mod tests {
                 provider_kind: "agy".to_string(),
                 label: "AGY Work".to_string(),
                 auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: Some("isolated_dir".to_string()),
                 api_key: None,
                 endpoint_url: None,
                 default_model: None,
@@ -781,5 +785,40 @@ mod tests {
         assert_eq!(probed.account.id, "default:agy");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn create_provider_account_request_serializes_profile_isolation_only_when_present() {
+        let isolated = CreateProviderAccountRequest {
+            provider_kind: "codex".to_string(),
+            label: "Codex Isolated".to_string(),
+            auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+            profile_isolation: Some("isolated_dir".to_string()),
+            api_key: None,
+            endpoint_url: None,
+            default_model: None,
+            default_effort: None,
+        };
+        let isolated_json = serde_json::to_value(&isolated).unwrap();
+        assert_eq!(isolated_json["profileIsolation"], "isolated_dir");
+        let parsed_isolated: CreateProviderAccountRequest =
+            serde_json::from_value(isolated_json).unwrap();
+        assert_eq!(parsed_isolated, isolated);
+
+        let api_key = CreateProviderAccountRequest {
+            provider_kind: "claude".to_string(),
+            label: "Claude Key".to_string(),
+            auth_mode: ProviderAccountAuthMode::ApiKey,
+            profile_isolation: None,
+            api_key: Some("sk-ant-synthetic-g17".to_string()),
+            endpoint_url: None,
+            default_model: None,
+            default_effort: None,
+        };
+        let api_key_json = serde_json::to_value(&api_key).unwrap();
+        assert!(api_key_json.get("profileIsolation").is_none());
+        let parsed_api_key: CreateProviderAccountRequest =
+            serde_json::from_value(api_key_json).unwrap();
+        assert_eq!(parsed_api_key, api_key);
     }
 }

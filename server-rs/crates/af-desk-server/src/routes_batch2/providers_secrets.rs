@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::write::{new_uuid, now_iso};
 use af_desk_db::{
@@ -67,9 +69,26 @@ pub async fn handle(
                         ));
                     }
                 }
+                if let Err(err) =
+                    validate_create_provider_account_profile_input(ctx.data_dir, &body)
+                {
+                    return Some(profile_dir_error_response(err, ctx));
+                }
                 let res = run_db(ctx.db, move |db| db.create_provider_account(&body)).await;
                 Some(match res {
                     Ok(acc) => {
+                        if let Err(err) = ensure_isolated_profile_dir(ctx.data_dir, &acc) {
+                            if let Some(acc_id) = acc
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string)
+                            {
+                                let _ =
+                                    run_db(ctx.db, move |db| db.delete_provider_account(&acc_id))
+                                        .await;
+                            }
+                            return Some(profile_dir_error_response(err, ctx));
+                        }
                         let secrets = if acc.get("authMode").and_then(Value::as_str)
                             == Some("api_key")
                             && let Some(ref key_value) = api_key
@@ -491,8 +510,8 @@ pub async fn handle(
                         let Some(payload) = build_login_command_payload(
                             &id,
                             legacy_provider.id(),
-                            None,
                             ctx.data_dir,
+                            None,
                         ) else {
                             return Some(json_error_opts(
                                 StatusCode::BAD_REQUEST,
@@ -512,13 +531,18 @@ pub async fn handle(
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
+                            let validated_profile_dir =
+                                match ensure_isolated_profile_dir(ctx.data_dir, &acc) {
+                                    Ok(dir) => dir,
+                                    Err(err) => return Some(profile_dir_error_response(err, ctx)),
+                                };
                             let acc_id = acc["id"].as_str().unwrap_or("").to_string();
                             let kind = acc["providerKind"].as_str().unwrap_or("");
                             let Some(payload) = build_login_command_payload(
                                 &acc_id,
                                 kind,
-                                Some(&acc),
                                 ctx.data_dir,
+                                validated_profile_dir.as_deref(),
                             ) else {
                                 return Some(json_error_opts(
                                     StatusCode::BAD_REQUEST,
@@ -1101,37 +1125,337 @@ pub(crate) fn select_active_account_for_provider(
         .cloned()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ProfileDirError {
+    Invalid(String),
+    Io(String),
+}
+
+fn profile_dir_error_response(
+    err: ProfileDirError,
+    ctx: &Batch2Context<'_>,
+) -> Response<Full<Bytes>> {
+    match err {
+        ProfileDirError::Invalid(msg) => json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_profile_dir",
+            &msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        ProfileDirError::Io(msg) => json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "profile_dir_io_error",
+            &msg,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+    }
+}
+
+fn canonicalize_data_dir(data_dir: &Path) -> Result<PathBuf, ProfileDirError> {
+    let meta = fs::symlink_metadata(data_dir)
+        .map_err(|err| ProfileDirError::Io(format!("Failed to inspect data_dir: {err}")))?;
+    if meta.file_type().is_symlink() {
+        return Err(ProfileDirError::Invalid(
+            "data_dir must not be a symlink".to_string(),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(ProfileDirError::Invalid(
+            "data_dir must be a directory".to_string(),
+        ));
+    }
+    fs::canonicalize(data_dir)
+        .map_err(|err| ProfileDirError::Io(format!("Failed to canonicalize data_dir: {err}")))
+}
+
+fn validate_account_id_segment(raw_id: &str) -> Result<(), ProfileDirError> {
+    if raw_id.trim().is_empty() || raw_id != raw_id.trim() || raw_id.contains('\0') {
+        return Err(ProfileDirError::Invalid(
+            "Account id must not be empty, whitespace-padded, or contain NUL".to_string(),
+        ));
+    }
+    if raw_id.contains('/') || raw_id.contains('\\') {
+        return Err(ProfileDirError::Invalid(
+            "Account id must not contain path separators".to_string(),
+        ));
+    }
+    let mut comps = Path::new(raw_id).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(ProfileDirError::Invalid(
+            "Account id must be a single normal path segment".to_string(),
+        )),
+    }
+}
+
+fn resolve_isolated_profile_components(
+    data_dir: &Path,
+    raw: &str,
+) -> Result<(PathBuf, Vec<OsString>), ProfileDirError> {
+    if raw.trim().is_empty() || raw != raw.trim() || raw.contains('\0') || raw.contains('\\') {
+        return Err(ProfileDirError::Invalid(
+            "profileDir must be a non-empty path without whitespace padding, NUL, or backslashes"
+                .to_string(),
+        ));
+    }
+    let path = Path::new(raw);
+    for comp in path.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::Prefix(_) | Component::CurDir
+        ) {
+            return Err(ProfileDirError::Invalid(
+                "profileDir contains disallowed path component".to_string(),
+            ));
+        }
+    }
+    let canonical_data_dir = canonicalize_data_dir(data_dir)?;
+    let rel_path = if path.is_absolute() {
+        path.strip_prefix(data_dir)
+            .or_else(|_| path.strip_prefix(&canonical_data_dir))
+            .map_err(|_| {
+                ProfileDirError::Invalid(
+                    "Absolute profileDir must be strictly beneath data_dir".to_string(),
+                )
+            })?
+    } else {
+        if path.components().any(|c| matches!(c, Component::RootDir)) {
+            return Err(ProfileDirError::Invalid(
+                "Relative profileDir must not contain root component".to_string(),
+            ));
+        }
+        path
+    };
+
+    let mut rel_components = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => rel_components.push(seg.to_os_string()),
+            _ => {
+                return Err(ProfileDirError::Invalid(
+                    "profileDir contains invalid relative component".to_string(),
+                ));
+            }
+        }
+    }
+    if rel_components.is_empty() {
+        return Err(ProfileDirError::Invalid(
+            "profileDir must be strictly beneath data_dir".to_string(),
+        ));
+    }
+    Ok((canonical_data_dir, rel_components))
+}
+
+fn verify_existing_profile_components(
+    data_dir: &Path,
+    rel_components: &[OsString],
+) -> Result<(), ProfileDirError> {
+    let mut cursor = data_dir.to_path_buf();
+    for seg in rel_components {
+        cursor.push(seg);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ProfileDirError::Invalid(
+                        "profileDir must not traverse or target a symlink".to_string(),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(ProfileDirError::Invalid(
+                        "profileDir component is not a directory".to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(ProfileDirError::Io(format!(
+                    "Failed to inspect profileDir component: {err}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_create_provider_account_profile_input(
+    data_dir: &Path,
+    body: &Value,
+) -> Result<(), ProfileDirError> {
+    let explicit_id = if let Some(id_val) = body.get("id")
+        && !id_val.is_null()
+    {
+        let Some(raw_id) = id_val.as_str() else {
+            return Err(ProfileDirError::Invalid(
+                "Account id must be a string".to_string(),
+            ));
+        };
+        if !raw_id.is_empty() {
+            validate_account_id_segment(raw_id)?;
+            Some(raw_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if body.get("profileIsolation").and_then(Value::as_str) != Some("isolated_dir") {
+        return Ok(());
+    }
+
+    let effective_raw = match body.get("profileDir") {
+        Some(v) if !v.is_null() => {
+            let Some(s) = v.as_str() else {
+                return Err(ProfileDirError::Invalid(
+                    "profileDir must be a string".to_string(),
+                ));
+            };
+            s.to_string()
+        }
+        _ => format!("profiles/{}", explicit_id.unwrap_or("pending-account")),
+    };
+    let (_, rel_components) = resolve_isolated_profile_components(data_dir, &effective_raw)?;
+    verify_existing_profile_components(data_dir, &rel_components)
+}
+
+fn ensure_isolated_profile_dir(
+    data_dir: &Path,
+    account: &Value,
+) -> Result<Option<PathBuf>, ProfileDirError> {
+    if account.get("profileIsolation").and_then(Value::as_str) != Some("isolated_dir") {
+        return Ok(None);
+    }
+    if let Some(raw_id) = account.get("id").and_then(Value::as_str) {
+        validate_account_id_segment(raw_id)?;
+    }
+    let Some(raw) = account.get("profileDir").and_then(Value::as_str) else {
+        return Err(ProfileDirError::Invalid(
+            "isolated_dir account is missing profileDir".to_string(),
+        ));
+    };
+    let (canonical_data_dir, rel_components) = resolve_isolated_profile_components(data_dir, raw)?;
+
+    let mut cursor = data_dir.to_path_buf();
+    for seg in &rel_components {
+        cursor.push(seg);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ProfileDirError::Invalid(
+                        "profileDir must not traverse or target a symlink".to_string(),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(ProfileDirError::Invalid(
+                        "profileDir component is not a directory".to_string(),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                match fs::create_dir(&cursor) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&cursor).map_err(|e| {
+                            ProfileDirError::Io(format!("Failed to inspect profileDir: {e}"))
+                        })?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(ProfileDirError::Invalid(
+                                "profileDir component is a symlink or non-directory".to_string(),
+                            ));
+                        }
+                    }
+                    Err(create_err) => {
+                        return Err(ProfileDirError::Io(format!(
+                            "Failed to create profileDir: {create_err}"
+                        )));
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&cursor, fs::Permissions::from_mode(0o700)).map_err(
+                        |err| {
+                            ProfileDirError::Io(format!(
+                                "Failed to set permissions on profileDir: {err}"
+                            ))
+                        },
+                    )?;
+                }
+            }
+            Err(err) => {
+                return Err(ProfileDirError::Io(format!(
+                    "Failed to inspect profileDir component: {err}"
+                )));
+            }
+        }
+    }
+
+    let final_meta = fs::symlink_metadata(&cursor)
+        .map_err(|err| ProfileDirError::Io(format!("Failed to verify profileDir: {err}")))?;
+    if final_meta.file_type().is_symlink() || !final_meta.is_dir() {
+        return Err(ProfileDirError::Invalid(
+            "profileDir must resolve to a non-symlink directory".to_string(),
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cursor, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            ProfileDirError::Io(format!("Failed to enforce 0o700 on profileDir: {err}"))
+        })?;
+    }
+
+    let canonical_target = fs::canonicalize(&cursor)
+        .map_err(|err| ProfileDirError::Io(format!("Failed to canonicalize profileDir: {err}")))?;
+    if canonical_target == canonical_data_dir || !canonical_target.starts_with(&canonical_data_dir)
+    {
+        return Err(ProfileDirError::Invalid(
+            "profileDir must resolve strictly beneath canonical data_dir".to_string(),
+        ));
+    }
+    Ok(Some(cursor))
+}
+
 fn build_login_command_payload(
     account_id: &str,
     provider_kind: &str,
-    account: Option<&Value>,
     data_dir: &Path,
+    validated_profile_dir: Option<&Path>,
 ) -> Option<Value> {
     let provider = SupportedProvider::from_id(provider_kind).ok()?;
     let desc = provider.descriptor();
-    let home_dir = resolve_user_home_dir(data_dir);
-    let profile_dir_opt = account
-        .and_then(|acc| acc.get("profileDir").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            let p = std::path::PathBuf::from(s);
-            if p.is_absolute() {
-                p.display().to_string()
-            } else {
-                data_dir.join(p).display().to_string()
-            }
-        });
-
     let mut argv = Vec::with_capacity(1 + desc.setup.login_args.len());
     argv.push(desc.binary_name);
     argv.extend_from_slice(desc.setup.login_args);
 
     match desc.account_env.profile_dir {
         ProfileDirEnv::AgyHome => {
+            if let Some(pdir) = validated_profile_dir {
+                let dir = pdir.display().to_string();
+                let env_key = desc.account_env.profile_dir.env_var_name();
+                let mut env = BTreeMap::new();
+                env.insert(env_key.to_string(), dir.clone());
+                env.insert(
+                    crate::agy_account::AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV.to_string(),
+                    "1".to_string(),
+                );
+                return Some(json!({
+                    "accountId": account_id,
+                    "command": desc.setup.login_command,
+                    "argv": argv,
+                    "envKeys": [env_key],
+                    "env": env,
+                    "cwd": dir,
+                    "profileDir": dir,
+                }));
+            }
+            let home_dir = resolve_user_home_dir(data_dir);
             let env_agy_home = std::env::var("AGY_HOME").ok();
             let resolved =
-                resolve_agy_account_env(data_dir, &home_dir, env_agy_home.as_deref(), account);
+                resolve_agy_account_env(data_dir, &home_dir, env_agy_home.as_deref(), None);
             Some(json!({
                 "accountId": account_id,
                 "command": desc.setup.login_command,
@@ -1146,11 +1470,14 @@ fn build_login_command_payload(
             let env_key = desc.account_env.profile_dir.env_var_name();
             let mut env = BTreeMap::new();
             let mut env_keys = Vec::new();
-            if let Some(ref pdir) = profile_dir_opt {
-                env.insert(env_key.to_string(), pdir.clone());
+            let dir = if let Some(pdir) = validated_profile_dir {
+                let s = pdir.display().to_string();
+                env.insert(env_key.to_string(), s.clone());
                 env_keys.push(env_key.to_string());
-            }
-            let dir = profile_dir_opt.unwrap_or_else(|| home_dir.display().to_string());
+                s
+            } else {
+                resolve_user_home_dir(data_dir).display().to_string()
+            };
             Some(json!({
                 "accountId": account_id,
                 "command": desc.setup.login_command,
@@ -1544,5 +1871,174 @@ mod tests {
         assert!(super::read_secrets_map_strict(&dir).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_isolated_profile_dir_rejects_traversal_empty_self_and_outside() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("af-g17-ps-unit-{nanos}"));
+        let data_dir = root.join("data");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let abs_traversal = format!("{}/../../outside", data_dir.display());
+        let data_self = data_dir.display().to_string();
+        let outside_str = outside.display().to_string();
+        let invalid_dirs = [
+            "",
+            "   ",
+            ".",
+            "./profiles/a",
+            "../outside",
+            "profiles/../outside",
+            "profiles\\..\\outside",
+            &abs_traversal,
+            &data_self,
+            &outside_str,
+        ];
+        for raw in invalid_dirs {
+            let acc = json!({
+                "id": "acc-1",
+                "profileIsolation": "isolated_dir",
+                "profileDir": raw,
+            });
+            assert!(
+                matches!(
+                    super::ensure_isolated_profile_dir(&data_dir, &acc),
+                    Err(super::ProfileDirError::Invalid(_))
+                ),
+                "expected Invalid for profileDir={raw:?}"
+            );
+            let body = json!({
+                "providerKind": "claude",
+                "profileIsolation": "isolated_dir",
+                "profileDir": raw,
+            });
+            assert!(
+                matches!(
+                    super::validate_create_provider_account_profile_input(&data_dir, &body),
+                    Err(super::ProfileDirError::Invalid(_))
+                ),
+                "expected pre-validate Invalid for profileDir={raw:?}"
+            );
+        }
+
+        let missing_dir_acc = json!({
+            "id": "acc-1",
+            "profileIsolation": "isolated_dir",
+        });
+        assert!(matches!(
+            super::ensure_isolated_profile_dir(&data_dir, &missing_dir_acc),
+            Err(super::ProfileDirError::Invalid(_))
+        ));
+
+        let bad_id_body = json!({
+            "id": "../escape",
+            "providerKind": "claude",
+            "profileIsolation": "isolated_dir",
+        });
+        assert!(matches!(
+            super::validate_create_provider_account_profile_input(&data_dir, &bad_id_body),
+            Err(super::ProfileDirError::Invalid(_))
+        ));
+
+        let host_acc = json!({
+            "id": "acc-host",
+            "profileIsolation": "host_default",
+        });
+        assert_eq!(
+            super::ensure_isolated_profile_dir(&data_dir, &host_acc),
+            Ok(None)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_isolated_profile_dir_rejects_symlinks_and_enforces_0700() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("af-g17-ps-sym-{nanos}"));
+        let data_dir = root.join("data");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(data_dir.join("profiles")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let sym_leaf = data_dir.join("profiles").join("sym-leaf");
+        symlink(&outside, &sym_leaf).unwrap();
+        let sym_acc = json!({
+            "id": "sym-leaf",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/sym-leaf",
+        });
+        assert!(matches!(
+            super::ensure_isolated_profile_dir(&data_dir, &sym_acc),
+            Err(super::ProfileDirError::Invalid(_))
+        ));
+        let nested_under_sym = json!({
+            "id": "sym-nested",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/sym-leaf/sub",
+        });
+        assert!(matches!(
+            super::ensure_isolated_profile_dir(&data_dir, &nested_under_sym),
+            Err(super::ProfileDirError::Invalid(_))
+        ));
+
+        let file_comp = data_dir.join("profiles").join("not-a-dir");
+        std::fs::write(&file_comp, b"x").unwrap();
+        let file_acc = json!({
+            "id": "not-a-dir",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/not-a-dir",
+        });
+        assert!(matches!(
+            super::ensure_isolated_profile_dir(&data_dir, &file_acc),
+            Err(super::ProfileDirError::Invalid(_))
+        ));
+
+        let valid_acc = json!({
+            "id": "valid-acc",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/valid-acc",
+        });
+        let created = super::ensure_isolated_profile_dir(&data_dir, &valid_acc)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let payload =
+            super::build_login_command_payload("valid-acc", "claude", &data_dir, Some(&created))
+                .unwrap();
+        assert_eq!(payload["profileDir"], created.display().to_string());
+        assert_eq!(payload["cwd"], created.display().to_string());
+        assert_eq!(
+            payload["env"]["CLAUDE_CONFIG_DIR"],
+            created.display().to_string()
+        );
+
+        let agy_payload =
+            super::build_login_command_payload("valid-acc", "agy", &data_dir, Some(&created))
+                .unwrap();
+        assert_eq!(agy_payload["profileDir"], created.display().to_string());
+        assert_eq!(
+            agy_payload["env"]["AGY_HOME"],
+            created.display().to_string()
+        );
+        assert_eq!(agy_payload["env"]["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "1");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

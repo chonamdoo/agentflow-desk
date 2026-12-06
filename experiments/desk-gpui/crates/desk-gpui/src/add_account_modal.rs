@@ -207,10 +207,13 @@ impl AddAccountModalState {
         } else {
             None
         };
+        let profile_isolation = (auth_mode == ProviderAccountAuthMode::SubscriptionCli)
+            .then(|| "isolated_dir".to_string());
         Ok(CreateProviderAccountRequest {
             provider_kind: kind,
             label,
             auth_mode,
+            profile_isolation,
             api_key,
             endpoint_url,
             default_model: None,
@@ -1200,5 +1203,279 @@ mod tests {
         assert_eq!(req.api_key.as_deref(), Some("sk-ant-synthetic-999"));
         state.clear_secrets();
         assert_eq!(state.api_key_composer.text(), "");
+    }
+
+    #[test]
+    fn build_request_sets_isolated_dir_only_for_subscription_cli() {
+        let mut state = AddAccountModalState::default();
+        state.set_registry(ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                ..Default::default()
+            },
+            desk_protocol::ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                ..Default::default()
+            },
+        ]));
+        state.reset(HostDeploymentKind::LocalMac);
+
+        for (idx, kind) in [(0usize, "claude"), (1usize, "codex"), (2usize, "agy")] {
+            state.provider_idx = idx;
+            state.set_auth_mode(ProviderAccountAuthMode::SubscriptionCli);
+            state.label_composer.clear();
+            state
+                .label_composer
+                .replace_text_in_range(None, &format!("CLI {kind}"));
+            let req = state.build_request().unwrap();
+            assert_eq!(req.provider_kind, kind);
+            assert_eq!(req.profile_isolation.as_deref(), Some("isolated_dir"));
+        }
+
+        state.provider_idx = 0;
+        state.set_auth_mode(ProviderAccountAuthMode::ApiKey);
+        state.label_composer.clear();
+        state.label_composer.replace_text_in_range(None, "API Key");
+        state
+            .api_key_composer
+            .replace_text_in_range(None, "sk-ant-synthetic-g17");
+        let api_req = state.build_request().unwrap();
+        assert_eq!(api_req.profile_isolation, None);
+
+        let ollama_idx = state
+            .available_provider_kinds()
+            .iter()
+            .position(|k| k == "ollama")
+            .unwrap();
+        state.provider_idx = ollama_idx;
+        state.label_composer.clear();
+        state.label_composer.replace_text_in_range(None, "Ollama");
+        let local_req = state.build_request().unwrap();
+        assert_eq!(local_req.profile_isolation, None);
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct ChildGuard(Option<std::process::Child>);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    async fn start_local_provider_account_server(
+        root: &std::path::Path,
+        data_dir: &std::path::Path,
+        fake_host_home: &std::path::Path,
+        token: &str,
+    ) -> (String, ChildGuard) {
+        use std::io::{BufRead, BufReader};
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+
+        use serde_json::Value;
+
+        let bin = std::env::var_os("AF_DESK_SERVER_BIN")
+            .filter(|v| !v.is_empty())
+            .expect("AF_DESK_SERVER_BIN must be set to a real af-desk-server binary");
+        assert!(
+            std::path::Path::new(&bin).is_file(),
+            "AF_DESK_SERVER_BIN does not point to an existing file: {}",
+            bin.to_string_lossy()
+        );
+        let lock_dir = root.join("lock");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../server-rs/crates/af-desk-db/migrations");
+        let mut child = Command::new(bin)
+            .args([
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--lock-home",
+                lock_dir.to_str().unwrap(),
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                "--migrations-dir",
+                migrations_dir.to_str().unwrap(),
+            ])
+            .env("AFDESK_TOKEN", token)
+            .env("AFDESK_HOME", root)
+            .env("AF_DESK_HOME", root)
+            .env("HOME", fake_host_home)
+            .env_remove("AGY_HOME")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(
+            n > 0,
+            "af-desk-server exited before emitting ready JSON line"
+        );
+        let ready: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(ready["ready"], true);
+        let url = ready["url"].as_str().unwrap().to_string();
+        (url, ChildGuard(Some(child)))
+    }
+
+    #[tokio::test]
+    async fn subscription_cli_build_request_and_client_round_trip_uses_isolated_dir() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use desk_protocol::{DeskClient, DeskConfig, ProfileIsolation, ProviderDescriptorDto};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("af-g17-modal-test-{}-{nanos}", std::process::id()));
+        let data_dir = root.join("data");
+        let fake_host_home = root.join("fake-host-home");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&fake_host_home).unwrap();
+        let _tmp_guard = TempDirGuard(root.clone());
+
+        let token = "g17-isolated-cli-test-token-0123456789abcdef";
+        let (base_url, _server_guard) =
+            start_local_provider_account_server(&root, &data_dir, &fake_host_home, token).await;
+        let client = DeskClient::new(DeskConfig::new(base_url, token).unwrap()).unwrap();
+
+        let mut state = AddAccountModalState::default();
+        state.set_registry(ProviderRegistry::new(vec![
+            ProviderDescriptorDto {
+                id: "claude".to_string(),
+                display_name: "Claude".to_string(),
+                ..Default::default()
+            },
+            ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                ..Default::default()
+            },
+            ProviderDescriptorDto {
+                id: "agy".to_string(),
+                display_name: "Antigravity".to_string(),
+                ..Default::default()
+            },
+        ]));
+        state.reset(HostDeploymentKind::LocalMac);
+
+        let fake_host_home_str = fake_host_home.display().to_string();
+        for (idx, kind, expected_env_key) in [
+            (0usize, "claude", "CLAUDE_CONFIG_DIR"),
+            (1usize, "codex", "CODEX_HOME"),
+            (2usize, "agy", "AGY_HOME"),
+        ] {
+            state.provider_idx = idx;
+            state.set_auth_mode(ProviderAccountAuthMode::SubscriptionCli);
+            state.label_composer.clear();
+            state
+                .label_composer
+                .replace_text_in_range(None, &format!("Isolated {kind}"));
+            let req = state.build_request().unwrap();
+            assert_eq!(req.provider_kind, kind);
+            assert_eq!(req.auth_mode, ProviderAccountAuthMode::SubscriptionCli);
+
+            let created = client.create_provider_account(&req).await.unwrap();
+            assert_eq!(
+                created.account.profile_isolation,
+                ProfileIsolation::IsolatedDir
+            );
+            let expected_rel = format!("profiles/{}", created.account.id);
+            assert_eq!(
+                created.account.profile_dir.as_deref(),
+                Some(expected_rel.as_str())
+            );
+            let expected_abs = data_dir.join(&expected_rel);
+            assert!(expected_abs.is_dir());
+            let expected_abs_str = expected_abs.display().to_string();
+
+            let login_cmd = client
+                .account_login_command(&created.account.id)
+                .await
+                .unwrap();
+            assert_eq!(login_cmd.env_keys, vec![expected_env_key.to_string()]);
+            assert_eq!(
+                login_cmd.env.get(expected_env_key).map(String::as_str),
+                Some(expected_abs_str.as_str())
+            );
+            assert_eq!(login_cmd.profile_dir, expected_abs_str);
+            assert_eq!(login_cmd.cwd, expected_abs_str);
+            assert!(!login_cmd.profile_dir.starts_with(&fake_host_home_str));
+            if let Ok(real_home) = std::env::var("HOME") {
+                let real_home = real_home.trim();
+                if !real_home.is_empty() && real_home != "/" {
+                    assert!(!std::path::Path::new(&login_cmd.profile_dir).starts_with(real_home));
+                }
+            }
+            if kind == "agy" {
+                assert_eq!(
+                    login_cmd
+                        .env
+                        .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+                        .map(String::as_str),
+                    Some("1")
+                );
+            }
+        }
+
+        state.provider_idx = 0;
+        state.set_auth_mode(ProviderAccountAuthMode::ApiKey);
+        state.label_composer.clear();
+        state
+            .label_composer
+            .replace_text_in_range(None, "API Key Claude");
+        state.api_key_composer.clear();
+        state
+            .api_key_composer
+            .replace_text_in_range(None, "sk-ant-synthetic-g17");
+        let api_req = state.build_request().unwrap();
+        let api_created = client.create_provider_account(&api_req).await.unwrap();
+        assert_eq!(
+            api_created.account.profile_isolation,
+            ProfileIsolation::HostDefault
+        );
+        assert_eq!(api_created.account.profile_dir, None);
+
+        let ollama_idx = state
+            .available_provider_kinds()
+            .iter()
+            .position(|k| k == "ollama")
+            .unwrap();
+        state.provider_idx = ollama_idx;
+        state.label_composer.clear();
+        state
+            .label_composer
+            .replace_text_in_range(None, "Local Ollama");
+        let local_req = state.build_request().unwrap();
+        let local_created = client.create_provider_account(&local_req).await.unwrap();
+        assert_eq!(
+            local_created.account.profile_isolation,
+            ProfileIsolation::HostDefault
+        );
+        assert_eq!(local_created.account.profile_dir, None);
     }
 }
