@@ -1243,6 +1243,15 @@ impl BuildEnv {
             .expect("exists")
     }
 
+    fn event_types(&self, item_id: &str) -> Vec<String> {
+        self.db()
+            .list_factory_item_events(&self.pid, item_id)
+            .expect("events")
+            .into_iter()
+            .filter_map(|(_, ev, _)| ev["type"].as_str().map(ToString::to_string))
+            .collect()
+    }
+
     async fn finish(self) {
         self.srv.shutdown().await;
         let _ = fs::remove_dir_all(&self.root);
@@ -1602,15 +1611,44 @@ async fn build_i6_m07_gate_precedence_and_kill_switch_abort_resume() {
 async fn build_t6_crash_recovery_all_four_points_single_run_single_pr() {
     let lim = json!({ "dailyBudgetUsd": 20.0, "maxConcurrentBuilds": 4, "maxOpenPrs": 4 });
     let env = BuildEnv::new("build-t6", lim).await;
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(703, "maintainer", "Crash point a", 1_764_892_810),
+    );
+    env.af.enqueue_start(Err(PortError::TimedOut(
+        "crash before start accepted".to_string(),
+    )));
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.builds_started, 0);
+    let row_a = env.item(703);
+    let StageData::Building {
+        request_id: req_a,
+        run: None,
+    } = row_a.state.data
+    else {
+        panic!("expected Building(run: None), got {:?}", row_a.state.data);
+    };
+    assert_eq!(
+        env.event_types(&row_a.id),
+        vec!["issue_seen", "start_initiated"]
+    );
+    assert_eq!(
+        (env.starts().len(), env.starts()[0].request_id.as_str()),
+        (1, req_a.as_str())
+    );
+    env.af.clear_calls();
+
     let (sha_c, sha_d) = ("c".repeat(40), "d".repeat(40));
-    env.seed_build(703, "req-t6a", None);
     env.seed_build(704, "req-t6b", None);
     env.seed_pub(705, "run-t6c", &sha_c);
     env.seed_pub(706, "run-t6d", &sha_d);
 
+    let mut run_b = live_run("run-t6b", 704, Some("req-t6b"), WaitingKind::None);
+    run_b.origin = None;
     env.set_board(
         vec![
-            live_run("run-t6b", 704, Some("req-t6b"), WaitingKind::None),
+            run_b,
             done_run("run-t6c", 705, DoneSha::known(&sha_c)),
             done_run("run-t6d", 706, DoneSha::known(&sha_d)),
         ],
@@ -1630,7 +1668,11 @@ async fn build_t6_crash_recovery_all_four_points_single_run_single_pr() {
     );
     assert_eq!(
         (env.starts().len(), env.starts()[0].request_id.as_str()),
-        (1, "req-t6a")
+        (1, req_a.as_str())
+    );
+    assert_eq!(
+        env.event_types(&row_a.id),
+        vec!["issue_seen", "start_initiated", "start_accepted"]
     );
     assert_eq!(env.publishes(), vec![RunId::new("run-t6c")]);
     assert!(env.item(703).state.live_build_run().is_some());
@@ -1660,9 +1702,9 @@ async fn build_t6b_wiped_factory_tables_adopt_board_run_by_origin_with_zero_af_s
         s.labels.push("af-factory".to_string());
         env.gh.upsert_issue(&env.repo, s);
     }
-    let _ = env.pass().await;
-    let sql =
-        "DELETE FROM factory_item_events; DELETE FROM factory_items; DELETE FROM factory_loops;";
+    let p1 = env.pass().await;
+    assert_eq!(p1.builds_started, 2);
+    let sql = "DELETE FROM factory_review_gate_reports; DELETE FROM factory_item_events; DELETE FROM factory_items; DELETE FROM factory_loops;";
     env.db()
         .with_conn(|c| c.execute_batch(sql).map_err(Into::into))
         .expect("wipe");
@@ -1713,6 +1755,10 @@ async fn build_t12_transient_refusal_and_board_capacity_keep_queued_reusing_requ
     assert_eq!(env.pass().await.builds_started, 0);
     let q = env.item(712);
     assert_eq!(q.state.stage(), ItemStage::Queued);
+    assert_eq!(
+        env.event_types(&q.id),
+        vec!["issue_seen", "start_initiated", "start_deferred"]
+    );
     let req1 = q.state.last_request_id.clone().expect("req1");
     let (_, st) = http_req(
         env.srv.port(),
