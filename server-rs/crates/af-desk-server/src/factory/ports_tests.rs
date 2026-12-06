@@ -1811,7 +1811,7 @@ fn parse_run_done_summary_validates_done_sha_and_fails_closed() {
 
     let ok_with_hash = parse_run_done_summary(
         &json!({
-            "summary": { "sha": valid_sha, "run_done_event_sha256": valid_event_hash, "verify": [] }
+            "summary": { "run": "r1", "sha": valid_sha, "run_done_event_sha256": valid_event_hash, "verify": [] }
         })
         .to_string(),
         "r1",
@@ -1825,6 +1825,39 @@ fn parse_run_done_summary_validates_done_sha_and_fails_closed() {
     );
     assert_eq!(
         parse_run_done_summary(
+            &json!({ "summary": { "sha": valid_sha } }).to_string(),
+            "r1"
+        )
+        .expect("missing run and proof fails closed"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
+            &json!({ "summary": { "run": "r1", "sha": valid_sha } }).to_string(),
+            "r1",
+        )
+        .expect("missing outcome and event hash fails closed"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
+            &json!({ "summary": { "outcome": "done", "sha": valid_sha } }).to_string(),
+            "r1",
+        )
+        .expect("missing run fails closed"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
+            &json!({ "summary": { "sha": valid_sha, "run_done_event_sha256": valid_event_hash } })
+                .to_string(),
+            "r1",
+        )
+        .expect("missing run with hash fails closed"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
             &json!({ "summary": { "run": "r1", "outcome": "aborted", "sha": valid_sha } })
                 .to_string(),
             "r1",
@@ -1834,7 +1867,17 @@ fn parse_run_done_summary_validates_done_sha_and_fails_closed() {
     );
     assert_eq!(
         parse_run_done_summary(
-            &json!({ "summary": { "sha": valid_sha, "run_done_event_sha256": null } }).to_string(),
+            &json!({ "summary": { "run": "r1", "outcome": "aborted", "sha": valid_sha, "run_done_event_sha256": valid_event_hash } })
+                .to_string(),
+            "r1",
+        )
+        .expect("aborted summary with hash fails closed"),
+        DoneSha::Unknown
+    );
+    assert_eq!(
+        parse_run_done_summary(
+            &json!({ "summary": { "run": "r1", "sha": valid_sha, "run_done_event_sha256": null } })
+                .to_string(),
             "r1",
         )
         .expect("null event hash fails closed"),
@@ -1858,29 +1901,30 @@ fn parse_run_done_summary_validates_done_sha_and_fails_closed() {
     ));
     assert!(matches!(
         parse_run_done_summary(
-            &json!({ "summary": { "sha": valid_sha, "run_done_event_sha256": "short" } })
+            &json!({ "summary": { "run": "r1", "sha": valid_sha, "run_done_event_sha256": "short" } })
                 .to_string(),
             "r1",
         ),
         Err(PortError::ParseError(_))
     ));
 
+    let large_cap = u64::from(u32::MAX) + 1;
     let with_cap = parse_board_snapshot(
         &json!({
             "schema": "af-board/1",
             "runs": [],
             "requests": [],
             "prs": [],
-            "capacity": { "max_live_runs": 2, "counted": 2 }
+            "capacity": { "max_live_runs": large_cap, "counted": large_cap }
         })
         .to_string(),
     )
-    .expect("board with capacity");
+    .expect("board with u64 capacity");
     assert_eq!(
         with_cap.capacity,
         Some(BoardCapacity {
-            max_live_runs: 2,
-            counted: 2,
+            max_live_runs: large_cap,
+            counted: large_cap,
         })
     );
     assert!(with_cap.capacity.is_some_and(BoardCapacity::is_full));
@@ -1888,6 +1932,20 @@ fn parse_run_done_summary_validates_done_sha_and_fails_closed() {
         !BoardCapacity {
             max_live_runs: 2,
             counted: 1,
+        }
+        .is_full()
+    );
+    assert!(
+        !BoardCapacity {
+            max_live_runs: 0,
+            counted: 0,
+        }
+        .is_full()
+    );
+    assert!(
+        !BoardCapacity {
+            max_live_runs: 0,
+            counted: 5,
         }
         .is_full()
     );

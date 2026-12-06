@@ -408,17 +408,26 @@ impl DeskDb {
                     if map
                         .get("pausedReason")
                         .and_then(Value::as_str)
-                        .is_some_and(|r| matches!(r, "failures" | "regression"))
+                        .is_some_and(|r| matches!(r.trim(), "failures" | "regression"))
                     {
                         map.insert("pausedReason".to_string(), Value::Null);
                     }
                 }
+                let next_loop_state = if loop_obj
+                    .get("pausedReason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| !r.trim().is_empty())
+                {
+                    "paused"
+                } else {
+                    "idle"
+                };
                 let loop_json = serde_json::to_string(&loop_obj)?;
                 tx.execute(
                     "INSERT INTO factory_loops (project_id, state, loop, updated_at) \
-                     VALUES (?1, 'idle', ?2, ?3) \
+                     VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT(project_id) DO UPDATE SET state = excluded.state, loop = excluded.loop, updated_at = excluded.updated_at",
-                    params![pid, loop_json, now],
+                    params![pid, next_loop_state, loop_json, now],
                 )?;
 
                 let queued_rows: Vec<(String, String, i64)> = {
@@ -481,13 +490,13 @@ impl DeskDb {
                     tx,
                     None,
                     "factory.loop.updated",
-                    &json!({ "projectId": pid, "state": "idle", "killSwitch": false }),
+                    &json!({ "projectId": pid, "state": next_loop_state, "killSwitch": false }),
                 )?;
                 Ok(json!({
                     "ok": true,
                     "projectId": pid,
                     "killSwitch": false,
-                    "state": "idle",
+                    "state": next_loop_state,
                     "resumedItems": resumed_items,
                     "loop": loop_obj,
                     "updatedAt": now,
@@ -1957,7 +1966,7 @@ mod tests {
         db.merge_factory_loop_state(
             &proj.id,
             "stopped",
-            &json!({ "pausedReason": "failures", "consecutiveFailures": 3 }),
+            &json!({ "pausedReason": " failures ", "consecutiveFailures": 3 }),
         )
         .expect("seed failure pause");
 
@@ -2024,10 +2033,23 @@ mod tests {
 
         let res = db.resume_project_factory(&proj.id).expect("resume factory");
         assert_eq!(res["killSwitch"], false);
+        assert_eq!(res["project"]["killSwitch"], false);
+        assert!(
+            !db.get_project(&proj.id)
+                .expect("reload project")
+                .kill_switch
+        );
         assert_eq!(res["state"], "idle");
         assert_eq!(res["resumedItems"], 1);
         assert_eq!(res["loop"]["pausedReason"], Value::Null);
         assert_eq!(res["loop"]["consecutiveFailures"], 0);
+        assert_eq!(
+            db.get_factory_loop_row(&proj.id)
+                .expect("loop row after idle resume")
+                .expect("loop row present")
+                .state,
+            "idle"
+        );
 
         let ks_row = db
             .get_factory_item_state(&proj.id, "item-ks")
@@ -2063,6 +2085,14 @@ mod tests {
             .resume_project_factory(&proj.id)
             .expect("resume preserves daily_budget");
         assert_eq!(after_budget["resumedItems"], 0);
+        assert_eq!(after_budget["state"], "paused");
         assert_eq!(after_budget["loop"]["pausedReason"], "daily_budget");
+        assert_eq!(
+            db.get_factory_loop_row(&proj.id)
+                .expect("loop row after budget resume")
+                .expect("loop row present")
+                .state,
+            "paused"
+        );
     }
 }

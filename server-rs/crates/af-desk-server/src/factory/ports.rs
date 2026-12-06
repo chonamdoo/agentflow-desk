@@ -371,13 +371,13 @@ pub struct BoardPrEntry {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardCapacity {
-    pub max_live_runs: u32,
-    pub counted: u32,
+    pub max_live_runs: u64,
+    pub counted: u64,
 }
 
 impl BoardCapacity {
     pub fn is_full(self) -> bool {
-        self.counted >= self.max_live_runs
+        self.max_live_runs > 0 && self.counted >= self.max_live_runs
     }
 }
 

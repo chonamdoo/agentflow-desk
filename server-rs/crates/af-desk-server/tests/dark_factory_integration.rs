@@ -1314,6 +1314,8 @@ async fn factory_resume_route_clears_kill_switch_and_resume_required_items() {
     .await;
     assert_eq!(st, StatusCode::OK, "{resumed}");
     assert_eq!(resumed["killSwitch"], false);
+    assert_eq!(resumed["project"]["killSwitch"], false);
+    assert!(!db.get_project(&pid).expect("reload project").kill_switch);
     assert_eq!(resumed["resumedItems"], 1);
 
     let row = db

@@ -461,7 +461,6 @@ pub fn parse_board_snapshot(stdout: &str) -> Result<BoardSnapshot, PortError> {
             let max_live_runs = cap_obj
                 .get("max_live_runs")
                 .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| {
                     PortError::ParseError(
                         "af board 'capacity' missing valid 'max_live_runs'".to_string(),
@@ -470,7 +469,6 @@ pub fn parse_board_snapshot(stdout: &str) -> Result<BoardSnapshot, PortError> {
             let counted = cap_obj
                 .get("counted")
                 .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| {
                     PortError::ParseError("af board 'capacity' missing valid 'counted'".to_string())
                 })?;
@@ -518,16 +516,23 @@ pub fn parse_run_done_summary(stdout: &str, expected_run: &str) -> Result<DoneSh
     let summary = summary_val.as_object().ok_or_else(|| {
         PortError::ParseError("af summary 'summary' field must be an object or null".to_string())
     })?;
-    if let Some(run_val) = summary.get("run") {
-        let actual_run = run_val.as_str().map(str::trim).ok_or_else(|| {
-            PortError::ParseError("af summary 'run' field must be a string".to_string())
-        })?;
-        if actual_run != expected_run.trim() {
-            return Err(PortError::ParseError(format!(
-                "af summary run '{actual_run}' did not match expected '{expected_run}'"
-            )));
+    match summary.get("run") {
+        None | Some(Value::Null) => return Ok(DoneSha::Unknown),
+        Some(Value::String(s)) => {
+            let actual_run = s.trim();
+            if actual_run != expected_run.trim() {
+                return Err(PortError::ParseError(format!(
+                    "af summary run '{actual_run}' did not match expected '{expected_run}'"
+                )));
+            }
+        }
+        Some(_) => {
+            return Err(PortError::ParseError(
+                "af summary 'run' field must be a string".to_string(),
+            ));
         }
     }
+    let mut has_done_proof = false;
     if let Some(outcome_val) = summary.get("outcome") {
         let outcome = outcome_val.as_str().map(str::trim).ok_or_else(|| {
             PortError::ParseError("af summary 'outcome' field must be a string".to_string())
@@ -535,6 +540,7 @@ pub fn parse_run_done_summary(stdout: &str, expected_run: &str) -> Result<DoneSh
         if outcome != "done" {
             return Ok(DoneSha::Unknown);
         }
+        has_done_proof = true;
     }
     if let Some(event_hash_val) = summary.get("run_done_event_sha256") {
         let hash_str = match event_hash_val {
@@ -552,6 +558,10 @@ pub fn parse_run_done_summary(stdout: &str, expected_run: &str) -> Result<DoneSh
                 "af summary invalid run_done_event_sha256 '{hash_str}'"
             )));
         }
+        has_done_proof = true;
+    }
+    if !has_done_proof {
+        return Ok(DoneSha::Unknown);
     }
     let sha = match summary.get("sha") {
         None | Some(Value::Null) => return Ok(DoneSha::Unknown),
