@@ -2893,17 +2893,82 @@ fn disabled_providers_from_settings(settings: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn validate_account_failover_accounts_on_conn(
+    tx: &rusqlite::Connection,
+    patch: &Value,
+) -> Result<(), DbError> {
+    let Some(map) = patch
+        .get("providers")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("accountFailover"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(());
+    };
+    let bad = |message: String| DbError::InvalidInput {
+        code: "invalid_settings_patch",
+        message,
+    };
+    for (provider, entry_val) in map {
+        let Some(arr) = entry_val
+            .as_object()
+            .and_then(|o| o.get("backupAccountIds"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let mut seen: Vec<&str> = Vec::with_capacity(arr.len());
+        for account_id in arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+        {
+            if seen.contains(&account_id) {
+                continue;
+            }
+            seen.push(account_id);
+            let row: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT provider_kind, archived_at FROM provider_accounts WHERE id = ?1 LIMIT 1",
+                    [account_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((provider_kind, archived_at)) = row else {
+                return Err(bad(format!(
+                    "Unknown backup account '{account_id}' for '{provider}'"
+                )));
+            };
+            if archived_at.is_some() {
+                return Err(bad(format!(
+                    "Archived backup account '{account_id}' for '{provider}'"
+                )));
+            }
+            let lower = provider_kind.trim().to_ascii_lowercase();
+            if crate::settings::normalize_provider_id(&lower) != provider.as_str() {
+                return Err(bad(format!(
+                    "Backup account '{account_id}' belongs to '{provider_kind}', not '{provider}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_settings_patch_on_conn(
     tx: &rusqlite::Connection,
     data_dir: &Path,
     patch: &Value,
 ) -> Result<Value, DbError> {
     crate::settings::validate_response_style_patch(patch)?;
+    crate::settings::validate_account_failover_patch(patch)?;
+    validate_account_failover_accounts_on_conn(tx, patch)?;
     let mut base = try_read_settings_json(data_dir)?;
     let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::dedup_disabled_providers(&mut base);
+    crate::settings::normalize_account_failover_in_place(&mut base);
     let next_disabled = disabled_providers_from_settings(&base);
     let newly_disabled: Vec<String> = next_disabled
         .iter()
