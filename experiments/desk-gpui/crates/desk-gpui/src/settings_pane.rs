@@ -26,8 +26,8 @@ use crate::icons::{IconName, icon_svg};
 use crate::model_picker::{PickerProvider, parse_picker_providers};
 use crate::theme::{
     ACTIVE_OS_SHORTCUT_LABEL, IS_MACOS, MONO_FONT_FAMILY, ShortcutMods, StatusTone, ThemeMode,
-    ThemePalette, danger_pill_colors, format_shortcut_for_os, kbd_chip, primary_action_style,
-    radius, space, status_pill, type_scale, well_surface,
+    ThemePalette, border, danger_pill_colors, format_shortcut_for_os, kbd_chip,
+    primary_action_style, radius, space, status_pill, type_scale, well_surface,
 };
 use crate::ui_components::factory_stop::FactoryStopControl;
 use crate::ui_components::{
@@ -1512,7 +1512,7 @@ impl SettingsPane {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .p(px(16.0))
+            .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.surface_card))
             .border_1()
@@ -1520,17 +1520,17 @@ impl SettingsPane {
             .shadow(palette.lift_1())
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .w_full()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(space::legacy::PX3))
                     .child(
                         div()
-                            .text_size(px(13.5))
+                            .text_size(px(type_scale::legacy::T13_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.text_primary))
                             .child(title),
@@ -1538,13 +1538,18 @@ impl SettingsPane {
                     .when_some(description.map(ToOwned::to_owned), |d, desc| {
                         d.child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child(desc),
                         )
                     }),
             );
-        card = card.child(div().w_full().h(px(1.0)).bg(rgba(palette.line)));
+        card = card.child(
+            div()
+                .w_full()
+                .h(px(border::HAIRLINE))
+                .bg(rgba(palette.line)),
+        );
         card
     }
 
@@ -1561,17 +1566,17 @@ impl SettingsPane {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(200.0))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::S0_5U))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.text_primary))
                             .child(label.into()),
@@ -1579,7 +1584,7 @@ impl SettingsPane {
                     .when_some(help, |d, h| {
                         d.child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.text_tertiary))
                                 .child(h),
                         )
@@ -1593,7 +1598,7 @@ impl SettingsPane {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(control),
             )
     }
@@ -1612,8 +1617,8 @@ impl SettingsPane {
             .id(id_shared)
             .flex_shrink_0()
             .whitespace_nowrap()
-            .px(px(10.0))
-            .py(px(5.0))
+            .px(px(space::S2_5U))
+            .py(px(space::legacy::PX5))
             .rounded(px(radius::MD))
             .bg(if checked {
                 palette.tint_bg(palette.done)
@@ -1627,7 +1632,7 @@ impl SettingsPane {
                 rgba(palette.line2)
             })
             .hover(|s| s.bg(rgb(palette.s3)))
-            .text_size(px(11.5))
+            .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if checked {
                 rgb(palette.done)
@@ -1652,7 +1657,7 @@ impl SettingsPane {
             .id(id_shared)
             .flex_shrink_0()
             .whitespace_nowrap()
-            .px(px(10.0))
+            .px(px(space::S2_5U))
             .py(px(4.5))
             .rounded(px(radius::MD))
             .bg(if active {
@@ -1667,7 +1672,7 @@ impl SettingsPane {
                 rgba(palette.line)
             })
             .hover(|s| s.bg(rgb(palette.s3)))
-            .text_size(px(11.5))
+            .text_size(px(type_scale::legacy::T11_5))
             .font_weight(if active {
                 FontWeight::SEMIBOLD
             } else {
@@ -1697,7 +1702,7 @@ impl SettingsPane {
             .id(id_shared)
             .flex_shrink_0()
             .whitespace_nowrap()
-            .px(px(11.0))
+            .px(px(space::legacy::PX11))
             .py(px(5.5))
             .rounded(px(radius::MD))
             .bg(if primary {
@@ -1708,7 +1713,7 @@ impl SettingsPane {
             .border_1()
             .border_color(rgba(palette.border_strong))
             .hover(|s| s.shadow(palette.lift_2()))
-            .text_size(px(11.5))
+            .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if primary {
                 p_fg
@@ -1836,7 +1841,7 @@ impl SettingsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(helper_badge)
             .when(session_locked, |d| {
                 d.child(status_pill(palette, "⊘", "화면 잠김", StatusTone::Needs))
@@ -1847,7 +1852,7 @@ impl SettingsPane {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(Self::render_setting_row(
                 palette,
                 "손쉬운 사용",
@@ -1906,13 +1911,13 @@ impl SettingsPane {
             let banner = div()
                 .w_full()
                 .flex_shrink_0()
-                .px(px(12.0))
-                .py(px(8.0))
+                .px(px(space::S3U))
+                .py(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(fb_bg)
                 .border_1()
                 .border_color(fb_border)
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(fb_fg)
                 .child(feedback.clone());
@@ -1927,14 +1932,14 @@ impl SettingsPane {
             .id("settings-computer-reset")
             .flex_shrink_0()
             .whitespace_nowrap()
-            .px(px(11.0))
+            .px(px(space::legacy::PX11))
             .py(px(5.5))
             .rounded(px(radius::MD))
             .bg(reset_bg)
             .border_1()
             .border_color(reset_border)
             .hover(|s| s.shadow(palette.lift_2()))
-            .text_size(px(11.5))
+            .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(reset_fg)
             .cursor_pointer()
@@ -1954,7 +1959,7 @@ impl SettingsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(Self::render_action_button(
                 "settings-computer-refresh",
                 "상태 새로고침",
@@ -2027,7 +2032,7 @@ impl SettingsPane {
             Some("모든 에이전트의 기본 답변 말투를 선택합니다."),
         );
 
-        let mut preset_pills = div().max_w_full().flex().flex_wrap().gap(px(6.0));
+        let mut preset_pills = div().max_w_full().flex().flex_wrap().gap(px(space::S1_5U));
         for &(preset_id, label, _) in RESPONSE_STYLE_PRESETS {
             let active = active_preset == preset_id;
             preset_pills = preset_pills.child(Self::render_pill_button(
@@ -2084,13 +2089,13 @@ impl SettingsPane {
                     "response-style-desc",
                     div()
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(8.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::S2U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .border_1()
                         .border_color(rgba(palette.line))
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .line_height(px(17.0))
                         .text_color(rgb(palette.fg2))
                         .child(format!(
@@ -2108,7 +2113,7 @@ impl SettingsPane {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(div().flex_1().min_w(px(220.0)).child(self.render_input_box(
                     SettingsInputSpec {
                         id: "settings-response-style-custom-input",
@@ -2146,12 +2151,12 @@ impl SettingsPane {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(180.0))
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(if over_limit {
                             rgb(palette.failed)
                         } else {
@@ -2164,7 +2169,7 @@ impl SettingsPane {
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(if over_limit {
                             rgb(palette.failed)
                         } else {
@@ -2223,7 +2228,7 @@ impl SettingsPane {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(Self::render_pill_button(
                         "settings-lang-ko",
                         "한국어",
@@ -2362,7 +2367,7 @@ impl SettingsPane {
             "토큰 절약 모드",
             Some("새로 시작하거나 재개하는 세션의 시스템 프롬프트에 응답 압축 지침을 반영합니다."),
         );
-        let mut default_pills = div().flex().flex_wrap().gap(px(4.0));
+        let mut default_pills = div().flex().flex_wrap().gap(px(space::S1U));
         for (lvl, label) in ts_levels {
             let active = self.settings.token_saver.default == lvl;
             default_pills = default_pills.child(Self::render_pill_button(
@@ -2404,7 +2409,7 @@ impl SettingsPane {
                 self.settings.token_saver.roles.agent,
             ),
         ] {
-            let mut row_pills = div().flex().flex_wrap().gap(px(4.0));
+            let mut row_pills = div().flex().flex_wrap().gap(px(space::S1U));
             row_pills = row_pills.child(Self::render_pill_button(
                 format!("settings-ts-{role_key}-inherit"),
                 "기본값 따름",
@@ -2491,7 +2496,7 @@ impl SettingsPane {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(Self::render_toggle_button(
                         "settings-worktree-cleanup",
                         cleanup,
@@ -2525,8 +2530,8 @@ impl SettingsPane {
                     ))
                     .child(
                         div()
-                            .px(px(8.0))
-                            .text_size(px(12.0))
+                            .px(px(space::S2U))
+                            .text_size(px(type_scale::legacy::T12))
                             .font_family(MONO_FONT_FAMILY)
                             .text_color(rgb(palette.fg))
                             .child(format!("{after_days}일")),
@@ -2554,7 +2559,7 @@ impl SettingsPane {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(Self::render_pill_button(
                         "settings-upd-mode-off",
                         "끄기",
@@ -2625,12 +2630,12 @@ impl SettingsPane {
             af_card = af_card.child(
                 div()
                     .w_full()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(warn_bg)
                     .border_1()
                     .border_color(warn_border)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(warn_fg)
                     .child(mismatch_msg),
             );
@@ -2660,7 +2665,12 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+        let mut col = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U));
 
         let mut roles_card = Self::render_section_card(
             palette,
@@ -2695,7 +2705,7 @@ impl SettingsPane {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(Self::render_action_button(
                         format!("settings-role-prov-{role}"),
                         format!("프로바이더: {prov_label}"),
@@ -2822,7 +2832,7 @@ impl SettingsPane {
         if enabled_providers.is_empty() {
             visibility_card = visibility_card.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.text_tertiary))
                     .child("활성화된 프로바이더가 연결되면 모델 목록이 표시됩니다."),
             );
@@ -2841,7 +2851,7 @@ impl SettingsPane {
                     .filter(|m| hidden_list.iter().any(|h| h == &m.id))
                     .count();
                 let pid = p.id.clone();
-                let mut chips = div().w_full().flex().flex_wrap().gap(px(6.0));
+                let mut chips = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
                 for (mx, m) in p.models.iter().enumerate() {
                     let is_shown = !hidden_list.iter().any(|h| h == &m.id);
                     let pid_click = p.id.clone();
@@ -2892,7 +2902,7 @@ impl SettingsPane {
             Some("프로바이더 목록에 없는 신규 또는 사설 모델 ID를 추가합니다."),
         );
         if !enabled_providers.is_empty() {
-            let mut prov_pills = div().w_full().flex().flex_wrap().gap(px(6.0));
+            let mut prov_pills = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
             for p in &enabled_providers {
                 let active = self.selected_custom_provider_id.as_deref() == Some(p.id.as_str());
                 let pid = p.id.clone();
@@ -2919,7 +2929,7 @@ impl SettingsPane {
                 .cloned()
                 .unwrap_or_default();
             if !list.is_empty() {
-                let mut existing = div().w_full().flex().flex_wrap().gap(px(6.0));
+                let mut existing = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
                 for (ix, cm) in list.iter().enumerate() {
                     let pid_rm = pid.clone();
                     let mid_rm = cm.id.clone();
@@ -2948,7 +2958,7 @@ impl SettingsPane {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(div().flex_1().min_w(px(180.0)).child(self.render_input_box(
                     SettingsInputSpec {
                         id: "settings-custom-model-id",
@@ -2990,7 +3000,7 @@ impl SettingsPane {
             Some("외부 AI 모델 연결에 허용할 공개 도메인(호스트명)을 관리합니다."),
         );
         if !self.settings.providers.http_endpoint_hosts.is_empty() {
-            let mut host_chips = div().w_full().flex().flex_wrap().gap(px(6.0));
+            let mut host_chips = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
             for (ix, host) in self
                 .settings
                 .providers
@@ -3017,7 +3027,7 @@ impl SettingsPane {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(div().flex_1().min_w(px(220.0)).child(self.render_input_box(
                     SettingsInputSpec {
                         id: "settings-http-host-input",
@@ -3051,7 +3061,12 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+        let mut col = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U));
 
         let mut autonomy_card = Self::render_section_card(
             palette,
@@ -3061,7 +3076,12 @@ impl SettingsPane {
             ),
         );
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let mut level_grid = div().w_full().min_w_0().flex().flex_wrap().gap(px(8.0));
+        let mut level_grid = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S2U));
         for (lvl, title, desc) in AUTONOMY_LEVEL_CARDS {
             let active = normalize_autonomy_level(Some(&self.settings.autonomy.default))
                 .unwrap_or("auto")
@@ -3096,7 +3116,7 @@ impl SettingsPane {
                     .flex_1()
                     .min_w(px(220.0))
                     .max_w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::LG))
                     .bg(card_bg)
                     .border_1()
@@ -3112,7 +3132,7 @@ impl SettingsPane {
                     }))
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         self.probe_children(
                             "autonomy-card-hdr",
@@ -3123,13 +3143,13 @@ impl SettingsPane {
                                 .flex_wrap()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w(px(140.0))
                                         .max_w_full()
-                                        .text_size(px(12.5))
+                                        .text_size(px(type_scale::UI))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(title_color)
                                         .child(*title),
@@ -3141,7 +3161,7 @@ impl SettingsPane {
                         div()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .child(*desc),
                     ),
@@ -3159,22 +3179,22 @@ impl SettingsPane {
             div()
                 .w_full()
                 .min_w_0()
-                .px(px(12.0))
-                .py(px(9.0))
+                .px(px(space::S3U))
+                .py(px(space::legacy::PX9))
                 .rounded(px(radius::MD))
                 .bg(danger_bg)
                 .border_1()
                 .border_color(danger_border)
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(danger_fg)
                 .child("경고: 전체 허용(위험) 모드가 켜져 있습니다. 사람이 연 코딩 세션은 확인과 샌드박스 제한을 건너뛰며 실행됩니다. 무인 스케줄·외부 봇은 별도 보호 규칙으로 계속 제한됩니다.")
         } else {
             well_surface(palette)
                 .w_full()
                 .min_w_0()
-                .px(px(12.0))
-                .py(px(9.0))
-                .text_size(px(11.5))
+                .px(px(space::S3U))
+                .py(px(space::legacy::PX9))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(rgb(palette.fg2))
                 .child("기본 권장 모드는 작업트리 안 편집만 자동 허용합니다. 필요할 때 위에서 '전체 허용 (위험 · 모든 확인 건너뛰기)'을 원클릭으로 켤 수 있으며, 무인 스케줄·외부 봇은 별도로 보호됩니다.")
         };
@@ -3192,12 +3212,12 @@ impl SettingsPane {
         if self.projects.is_empty() {
             proj_card = proj_card.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.text_tertiary))
                     .child("등록된 프로젝트가 없습니다."),
             );
         } else {
-            let mut proj_pills = div().w_full().flex().flex_wrap().gap(px(6.0));
+            let mut proj_pills = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
             for p in &self.projects {
                 let active = self.selected_project_id.as_deref() == Some(p.id.as_str());
                 let pid = p.id.clone();
@@ -3274,7 +3294,7 @@ impl SettingsPane {
                                 .max_w_full()
                                 .flex()
                                 .flex_wrap()
-                                .gap(px(4.0));
+                                .gap(px(space::S1U));
                             for (lvl, title, _) in AUTONOMY_LEVEL_CARDS {
                                 let pid_au = proj.id.clone();
                                 let lvl_s = (*lvl).to_string();
@@ -3305,7 +3325,7 @@ impl SettingsPane {
                         div()
                             .flex()
                             .flex_wrap()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(Self::render_action_button(
                                 "settings-proj-cycle-provider",
                                 "기본 프로바이더 전환",
@@ -3404,7 +3424,7 @@ impl SettingsPane {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(if configured {
                         status_pill(palette, "●", "등록됨", StatusTone::Done)
                     } else {
@@ -3443,7 +3463,7 @@ impl SettingsPane {
             .cloned()
             .collect();
         if !custom_secrets.is_empty() {
-            let mut list_box = div().w_full().flex().flex_wrap().gap(px(6.0));
+            let mut list_box = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
             for (ix, entry) in custom_secrets.iter().enumerate() {
                 let k_del = entry.key.clone();
                 list_box = list_box.child(Self::render_action_button(
@@ -3464,7 +3484,7 @@ impl SettingsPane {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(div().flex_1().min_w(px(180.0)).child(self.render_input_box(
                     SettingsInputSpec {
                         id: "settings-secret-key-input",
@@ -3525,7 +3545,7 @@ impl SettingsPane {
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(if gh_connected {
                     status_pill(palette, "●", "연결됨", StatusTone::Done)
                 } else {
@@ -3550,7 +3570,12 @@ impl SettingsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+        let mut col = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U));
 
         let notif = self.settings.notifications.clone();
         let mut notif_card = Self::render_section_card(
@@ -3620,7 +3645,7 @@ impl SettingsPane {
                     cx,
                 ),
             ));
-        let mut cat_row = div().w_full().flex().flex_wrap().gap(px(6.0));
+        let mut cat_row = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
         for (cat_id, cat_label, on) in [
             ("needs_you", "승인 · 질문", notif.categories.needs_you),
             ("failure", "실패 · 오류", notif.categories.failure),
@@ -3665,7 +3690,7 @@ impl SettingsPane {
         if let Some(resp) = &self.image_engines
             && !resp.engines.is_empty()
         {
-            let mut engines_grid = div().w_full().flex().flex_wrap().gap(px(8.0));
+            let mut engines_grid = div().w_full().flex().flex_wrap().gap(px(space::S2U));
             for eng in &resp.engines {
                 let is_active =
                     resp.active.as_ref().and_then(|a| a.engine.as_deref()) == Some(eng.id.as_str());
@@ -3673,23 +3698,23 @@ impl SettingsPane {
                     div()
                         .flex_1()
                         .min_w(px(180.0))
-                        .p(px(10.0))
+                        .p(px(space::S2_5U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(space::legacy::PX3))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(eng.label.clone()),
@@ -3705,7 +3730,7 @@ impl SettingsPane {
                         .when_some(eng.default_model.clone(), |d, m| {
                             d.child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .font_family(MONO_FONT_FAMILY)
                                     .text_color(rgb(palette.fg3))
                                     .child(m),
@@ -3721,7 +3746,7 @@ impl SettingsPane {
                 "기본 이미지 엔진",
                 None,
                 {
-                    let mut epills = div().flex().flex_wrap().gap(px(4.0));
+                    let mut epills = div().flex().flex_wrap().gap(px(space::S1U));
                     for (eid, elabel) in [
                         ("auto", "자동"),
                         ("codex", "Codex"),
@@ -3755,7 +3780,7 @@ impl SettingsPane {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(Self::render_pill_button(
                         "settings-img-size-sq",
                         "1024×1024",
@@ -3834,7 +3859,7 @@ impl SettingsPane {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(Self::render_action_button(
                         "settings-img-cap-dec",
                         "-5",
@@ -3901,7 +3926,7 @@ impl SettingsPane {
             };
             img_card = img_card.child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(if res.ok {
                         rgb(palette.done)
                     } else {
@@ -3932,7 +3957,7 @@ impl SettingsPane {
                     "로컬 모델 {local_models_count}개 · 음성 {cloud_voices_count}개 감지"
                 )),
                 {
-                    let mut vpills = div().flex().flex_wrap().gap(px(4.0));
+                    let mut vpills = div().flex().flex_wrap().gap(px(space::S1U));
                     for (vid, vlabel) in [
                         ("browser", "브라우저"),
                         ("local", "로컬 Whisper"),
@@ -3976,7 +4001,7 @@ impl SettingsPane {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(Self::render_action_button(
                         "settings-voice-lang-cycle",
                         format!(
@@ -4041,7 +4066,7 @@ impl SettingsPane {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(Self::render_toggle_button(
                         "settings-voice-ra-enabled",
                         voice.read_aloud.enabled,
@@ -4131,7 +4156,12 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+        let mut col = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U));
 
         let current_ver = self
             .updates
@@ -4183,7 +4213,7 @@ impl SettingsPane {
             div()
                 .flex()
                 .flex_wrap()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(Self::render_action_button(
                     "settings-upd-check",
                     "업데이트 확인",
@@ -4247,12 +4277,12 @@ impl SettingsPane {
             upd_card = upd_card.child(
                 div()
                     .w_full()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg2))
                     .child(summary),
             );
@@ -4308,7 +4338,7 @@ impl SettingsPane {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(div().flex_1().min_w(px(220.0)).child(self.render_input_box(
                         SettingsInputSpec {
                             id: "settings-network-password-input",
@@ -4377,7 +4407,7 @@ impl SettingsPane {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(status_pill(
                 palette,
                 if count > 0 { "●" } else { "○" },
@@ -4394,7 +4424,7 @@ impl SettingsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(Self::render_action_button(
                 "settings-net-devices-refresh",
                 "새로고침",
@@ -4409,13 +4439,13 @@ impl SettingsPane {
                 div()
                     .id("settings-net-devices-revoke-all")
                     .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(5.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::legacy::PX5))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
                     .border_1()
                     .border_color(danger_border)
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(danger_fg)
                     .whitespace_nowrap()
@@ -4434,13 +4464,13 @@ impl SettingsPane {
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(px(12.0))
-                    .py(px(10.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .line_height(px(17.5))
                     .text_color(rgb(palette.fg3))
                     .child("연결된 원격 기기가 없습니다. 모바일 연결 화면에서 QR로 기기를 연결할 수 있습니다."),
@@ -4448,7 +4478,12 @@ impl SettingsPane {
             return card;
         }
 
-        let mut list = div().w_full().min_w_0().flex().flex_col().gap(px(8.0));
+        let mut list = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U));
         for (ix, device) in devices.iter().enumerate() {
             let display_name = format_remote_device_name(&device.label);
             let scope_summary = device_scope_summary_ko(device.scope.as_deref());
@@ -4468,8 +4503,8 @@ impl SettingsPane {
                 .id(("settings-connected-device", ix))
                 .w_full()
                 .min_w_0()
-                .px(px(12.0))
-                .py(px(10.0))
+                .px(px(space::S3U))
+                .py(px(space::S2_5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.s2))
                 .border_1()
@@ -4478,7 +4513,7 @@ impl SettingsPane {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .flex_1()
@@ -4486,7 +4521,7 @@ impl SettingsPane {
                         .max_w_full()
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(space::S1U))
                         .child(
                             div()
                                 .w_full()
@@ -4494,12 +4529,12 @@ impl SettingsPane {
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(space::S1_5U))
                                 .child(
                                     div()
                                         .min_w(px(120.0))
                                         .max_w_full()
-                                        .text_size(px(12.5))
+                                        .text_size(px(type_scale::UI))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .child(display_name),
@@ -4521,7 +4556,7 @@ impl SettingsPane {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .line_height(px(16.5))
                                 .text_color(rgb(palette.fg3))
                                 .child(subtitle),
@@ -4531,13 +4566,13 @@ impl SettingsPane {
                     div()
                         .id(("settings-revoke-device", ix))
                         .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .px(px(space::S2_5U))
+                        .py(px(space::legacy::PX5))
                         .rounded(px(radius::MD))
                         .bg(danger_bg)
                         .border_1()
                         .border_color(danger_border)
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(danger_fg)
                         .whitespace_nowrap()
@@ -4557,12 +4592,17 @@ impl SettingsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div().w_full().min_w_0().flex().flex_col().gap(px(12.0));
+        let mut col = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::S3U));
 
         let header_card = div()
             .w_full()
             .min_w_0()
-            .p(px(12.0))
+            .p(px(space::S3U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.surface_card))
             .border_1()
@@ -4572,17 +4612,17 @@ impl SettingsPane {
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(10.0))
+            .gap(px(space::S2_5U))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(200.0))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::S0_5U))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child(format!("현재 운영체제: {ACTIVE_OS_SHORTCUT_LABEL}")),
@@ -4590,7 +4630,7 @@ impl SettingsPane {
                     .when(self.shortcuts_preview_mac != IS_MACOS, |d| {
                         d.child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
                                 .child("다른 운영체제 표기법을 미리 보고 있습니다."),
                         )
@@ -4600,7 +4640,7 @@ impl SettingsPane {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(Self::render_pill_button(
                         "settings-shortcuts-os-mac",
                         "macOS",
@@ -4626,12 +4666,17 @@ impl SettingsPane {
             );
         col = col.child(header_card);
 
-        let mut grid = div().w_full().min_w_0().flex().flex_wrap().gap(px(12.0));
+        let mut grid = div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::S3U));
         for group in ShortcutGroup::ALL {
             let mut group_card = div()
                 .flex_1()
                 .min_w(px(260.0))
-                .p(px(14.0))
+                .p(px(space::S3_5U))
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.surface_card))
                 .border_1()
@@ -4639,10 +4684,10 @@ impl SettingsPane {
                 .shadow(palette.lift_1())
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(type_scale::legacy::T12))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(palette.fg2))
                         .child(group.title_ko()),
@@ -4657,8 +4702,8 @@ impl SettingsPane {
                     div()
                         .w_full()
                         .min_w_0()
-                        .px(px(8.0))
-                        .py(px(6.0))
+                        .px(px(space::S2U))
+                        .py(px(space::S1_5U))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.surface_sunk))
                         .border_1()
@@ -4666,12 +4711,12 @@ impl SettingsPane {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(10.0))
+                        .gap(px(space::S2_5U))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .text_color(rgb(palette.text_secondary))
                                 .child(entry.label_ko),
                         )
@@ -4695,7 +4740,7 @@ impl SettingsPane {
         let mut tabs_bar = div()
             .w_full()
             .min_w_0()
-            .p(px(6.0))
+            .p(px(space::S1_5U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
             .border_1()
@@ -4704,7 +4749,7 @@ impl SettingsPane {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0));
+            .gap(px(space::S1_5U));
         for tab in SettingsTab::ALL {
             let active = self.active_tab == tab;
             tabs_bar = tabs_bar.child(Self::render_pill_button(
@@ -4735,13 +4780,13 @@ impl SettingsPane {
             div()
                 .w_full()
                 .min_w_0()
-                .px(px(12.0))
-                .py(px(8.0))
+                .px(px(space::S3U))
+                .py(px(space::S2U))
                 .rounded(px(radius::MD))
                 .bg(bg)
                 .border_1()
                 .border_color(border)
-                .text_size(px(11.5))
+                .text_size(px(type_scale::legacy::T11_5))
                 .text_color(fg)
                 .child(msg.clone())
         });
@@ -4770,7 +4815,7 @@ impl SettingsPane {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(
                 self.probe_children(
                     "settings-header",
@@ -4779,12 +4824,12 @@ impl SettingsPane {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(8.0))
+                        .gap(px(space::S2U))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(icon_svg(
                                     IconName::Settings,
                                     15.0,
@@ -4792,7 +4837,7 @@ impl SettingsPane {
                                 ))
                                 .child(
                                     div()
-                                        .text_size(px(14.0))
+                                        .text_size(px(type_scale::BODY))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(palette.fg))
                                         .child("환경 및 상세 설정"),
@@ -5363,8 +5408,8 @@ pub fn measure_settings_pane_layout_in_window(
                         .child(content);
                     let mut root = div()
                         .w(px(container_w))
-                        .px(px(24.0))
-                        .py(px(24.0))
+                        .px(px(space::S6U))
+                        .py(px(space::S6U))
                         .flex()
                         .justify_center()
                         .on_children_prepainted(move |children, _, _| {

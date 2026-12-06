@@ -2668,14 +2668,14 @@ impl Render for AfWorkflowModal {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -2691,13 +2691,13 @@ impl Render for AfWorkflowModal {
                                 .flex_shrink_0()
                                 .max_w(px(240.0))
                                 .truncate()
-                                .px(px(7.0))
-                                .py(px(2.0))
+                                .px(px(space::legacy::PX7))
+                                .py(px(space::S0_5U))
                                 .rounded(px(radius::PILL))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line))
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg2))
                                 .child(self.state.project_name.clone()),
                         )
@@ -2708,13 +2708,13 @@ impl Render for AfWorkflowModal {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
                             .id("af-wf-refresh")
                             .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(4.0))
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -2744,8 +2744,8 @@ impl Render for AfWorkflowModal {
                         div()
                             .id("af-wf-close")
                             .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(4.0))
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -2765,16 +2765,16 @@ impl Render for AfWorkflowModal {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .py(px(8.0));
+            .gap(px(space::S3U))
+            .py(px(space::S2U));
 
         body_col = body_col.child(
             div()
                 .w_full()
                 .min_w_0()
                 .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(7.0))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX7))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .border_1()
@@ -2783,13 +2783,13 @@ impl Render for AfWorkflowModal {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .min_w(px(140.0))
                         .max_w_full()
                         .flex_1()
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .text_color(rgb(palette.fg2))
                         .child(ACTIVE_RUN_IMMUTABILITY_NOTICE_KO),
                 )
@@ -2808,7 +2808,7 @@ impl Render for AfWorkflowModal {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(palette.tint_bg(palette.needs))
                     .border_1()
@@ -2816,12 +2816,12 @@ impl Render for AfWorkflowModal {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.needs))
                             .child("이 프로젝트의 작업 엔진이 구버전이라 사용자 정의 흐름 실행 전 업데이트가 필요합니다."),
                     )
@@ -2829,13 +2829,13 @@ impl Render for AfWorkflowModal {
                         div()
                             .id("af-wf-upgrade-kit")
                             .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(4.0))
+                            .px(px(space::S2U))
+                            .py(px(space::S1U))
                             .rounded(px(radius::SM))
                             .bg(rgb(palette.s2))
                             .border_1()
                             .border_color(rgba(palette.line2))
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .cursor_pointer()
@@ -2855,10 +2855,10 @@ impl Render for AfWorkflowModal {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
                     .child("기본 템플릿에서 복제:"),
@@ -2868,14 +2868,14 @@ impl Render for AfWorkflowModal {
             clone_bar = clone_bar.child(
                 div()
                     .id(("af-wf-clone", idx))
-                    .px(px(9.0))
-                    .py(px(4.0))
+                    .px(px(space::legacy::PX9))
+                    .py(px(space::S1U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .border_1()
                     .border_color(rgba(palette.line2))
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(palette.fg))
                     .cursor_pointer()
@@ -2891,24 +2891,24 @@ impl Render for AfWorkflowModal {
         let mut selector_col = div()
             .w_full()
             .flex_shrink_0()
-            .p(px(10.0))
+            .p(px(space::S2_5U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
-            .gap(px(8.0));
+            .gap(px(space::S2U));
 
         let mut builtin_row = div()
             .w_full()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
                     .child("내장 흐름 (읽기 전용)"),
@@ -2919,14 +2919,14 @@ impl Render for AfWorkflowModal {
             builtin_row = builtin_row.child(
                 div()
                     .id("af-wf-clone-current-builtin")
-                    .px(px(8.0))
-                    .py(px(3.0))
+                    .px(px(space::S2U))
+                    .py(px(space::legacy::PX3))
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s3))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .border_1()
                     .border_color(rgba(palette.line2))
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .cursor_pointer()
@@ -2954,7 +2954,7 @@ impl Render for AfWorkflowModal {
             builtin_row = builtin_row.child(
                 div()
                     .id(("af-wf-builtin-item", idx))
-                    .px(px(8.0))
+                    .px(px(space::S2U))
                     .py(px(3.5))
                     .rounded(px(radius::PILL))
                     .bg(if active {
@@ -2968,7 +2968,7 @@ impl Render for AfWorkflowModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(if active {
                         rgb(palette.fg)
                     } else {
@@ -2989,10 +2989,10 @@ impl Render for AfWorkflowModal {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg3))
                     .child("이 저장소의 흐름"),
@@ -3000,7 +3000,7 @@ impl Render for AfWorkflowModal {
         if self.state.customs.is_empty() {
             custom_row = custom_row.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child("아직 저장된 사용자 정의 흐름이 없습니다. 위에서 기본 템플릿을 복제해 시작하세요."),
             );
@@ -3025,7 +3025,7 @@ impl Render for AfWorkflowModal {
                 custom_row = custom_row.child(
                     div()
                         .id(("af-wf-custom-item", idx))
-                        .px(px(8.0))
+                        .px(px(space::S2U))
                         .py(px(3.5))
                         .rounded(px(radius::PILL))
                         .bg(if active {
@@ -3042,7 +3042,7 @@ impl Render for AfWorkflowModal {
                             rgba(palette.line)
                         })
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(if !item.valid {
                             danger_fg
                         } else if active {
@@ -3075,19 +3075,19 @@ impl Render for AfWorkflowModal {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.0))
+                .gap(px(space::S2_5U))
                 .child(
                     div()
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
                                 .id("af-wf-tab-stages")
                                 .flex_shrink_0()
-                                .px(px(12.0))
-                                .py(px(5.0))
+                                .px(px(space::S3U))
+                                .py(px(space::legacy::PX5))
                                 .rounded(px(radius::MD))
                                 .bg(if tab_stages_active {
                                     rgb(palette.s3)
@@ -3100,7 +3100,7 @@ impl Render for AfWorkflowModal {
                                 } else {
                                     rgba(palette.line)
                                 })
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if tab_stages_active {
                                     rgb(palette.fg)
@@ -3119,8 +3119,8 @@ impl Render for AfWorkflowModal {
                             div()
                                 .id("af-wf-tab-yaml")
                                 .flex_shrink_0()
-                                .px(px(12.0))
-                                .py(px(5.0))
+                                .px(px(space::S3U))
+                                .py(px(space::legacy::PX5))
                                 .rounded(px(radius::MD))
                                 .bg(if tab_yaml_active {
                                     rgb(palette.s3)
@@ -3133,7 +3133,7 @@ impl Render for AfWorkflowModal {
                                 } else {
                                     rgba(palette.line)
                                 })
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if tab_yaml_active {
                                     rgb(palette.fg)
@@ -3155,11 +3155,11 @@ impl Render for AfWorkflowModal {
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
                                 .whitespace_nowrap()
                                 .child("흐름 이름"),
@@ -3212,12 +3212,12 @@ impl Render for AfWorkflowModal {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(palette.tint_bg(palette.needs))
                     .border_1()
                     .border_color(palette.tint_border(palette.needs))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.needs))
                     .child(conflict_msg.clone()),
             );
@@ -3233,17 +3233,17 @@ impl Render for AfWorkflowModal {
             let mut banner = div()
                 .w_full()
                 .flex_shrink_0()
-                .p(px(10.0))
+                .p(px(space::S2_5U))
                 .rounded(px(radius::MD))
                 .bg(danger_bg)
                 .border_1()
                 .border_color(danger_border)
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(type_scale::legacy::T11_5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(danger_fg)
                         .child(err_msg.clone()),
@@ -3259,15 +3259,15 @@ impl Render for AfWorkflowModal {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
+                                    .px(px(space::legacy::PX7))
+                                    .py(px(space::S0_5U))
                                     .rounded(px(radius::PILL))
                                     .bg(rgb(palette.s2))
                                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .text_color(rgb(palette.fg))
                                     .child(cycle_text),
                             )
@@ -3275,13 +3275,13 @@ impl Render for AfWorkflowModal {
                                 d.child(
                                     div()
                                         .id(("af-wf-fix-collector", fidx))
-                                        .px(px(8.0))
+                                        .px(px(space::S2U))
                                         .py(px(2.5))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s3))
                                         .border_1()
                                         .border_color(rgba(palette.line2))
-                                        .text_size(px(10.5))
+                                        .text_size(px(type_scale::legacy::T10_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.fg))
                                         .cursor_pointer()
@@ -3303,12 +3303,12 @@ impl Render for AfWorkflowModal {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg))
                     .child(status_msg.clone()),
             );
@@ -3336,8 +3336,8 @@ impl Render for AfWorkflowModal {
             let yaml_header = div()
                 .w_full()
                 .min_w_0()
-                .px(px(10.0))
-                .py(px(7.0))
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX7))
                 .bg(rgb(palette.s2))
                 .border_b_1()
                 .border_color(rgba(palette.line))
@@ -3345,7 +3345,7 @@ impl Render for AfWorkflowModal {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .gap(px(space::S2U))
                 .child(
                     div()
                         .min_w(px(180.0))
@@ -3354,7 +3354,7 @@ impl Render for AfWorkflowModal {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .when_some(self.layout_probe.clone(), |el, probe| {
                             el.on_children_prepainted(move |children, _, _| {
                                 if let Ok(mut map) = probe.lock()
@@ -3377,7 +3377,7 @@ impl Render for AfWorkflowModal {
                                 .max_w_full()
                                 .truncate()
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg))
                                 .child(format!("{file_id}.yaml")),
@@ -3406,14 +3406,14 @@ impl Render for AfWorkflowModal {
                                 div()
                                     .id("af-wf-yaml-clone-builtin")
                                     .flex_shrink_0()
-                                    .px(px(8.0))
-                                    .py(px(2.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S0_5U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.s3))
                                     .hover(|s| s.bg(rgb(palette.s2)))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .whitespace_nowrap()
@@ -3431,14 +3431,14 @@ impl Render for AfWorkflowModal {
                                     .flex_shrink_0()
                                     .max_w(px(220.0))
                                     .truncate()
-                                    .px(px(6.0))
+                                    .px(px(space::S1_5U))
                                     .py(px(1.5))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.sunk))
                                     .border_1()
                                     .border_color(rgba(palette.line))
                                     .font_family(crate::theme::MONO_FONT_FAMILY)
-                                    .text_size(px(10.0))
+                                    .text_size(px(type_scale::XS3))
                                     .text_color(rgb(palette.fg3))
                                     .child(rel_path),
                             )
@@ -3447,14 +3447,14 @@ impl Render for AfWorkflowModal {
                 .child(
                     div()
                         .flex_shrink_0()
-                        .px(px(7.0))
+                        .px(px(space::legacy::PX7))
                         .py(px(1.5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.sunk))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(rgb(palette.fg3))
                         .whitespace_nowrap()
                         .child(format!("{yaml_line_count}줄")),
@@ -3466,16 +3466,16 @@ impl Render for AfWorkflowModal {
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .when_some(self.state.yaml_parse_error.clone(), |d, parse_err| {
                         d.child(
                             div()
-                                .p(px(8.0))
+                                .p(px(space::S2U))
                                 .rounded(px(radius::MD))
                                 .bg(danger_bg)
                                 .border_1()
                                 .border_color(danger_border)
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(danger_fg)
                                 .child(parse_err),
                         )
@@ -3529,14 +3529,14 @@ impl Render for AfWorkflowModal {
             let mut diag_box = div()
                 .w_full()
                 .flex_shrink_0()
-                .p(px(10.0))
+                .p(px(space::S2_5U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .border_1()
                 .border_color(rgba(palette.line))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(
                     div()
                         .id("af-wf-diag-toggle")
@@ -3550,14 +3550,14 @@ impl Render for AfWorkflowModal {
                         }))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg2))
                                 .child("문제 해결 정보"),
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
                                 .child(if diag_open {
                                     "접기 ▾"
@@ -3570,11 +3570,11 @@ impl Render for AfWorkflowModal {
                 diag_box = diag_box.child(
                     div()
                         .w_full()
-                        .p(px(8.0))
+                        .p(px(space::S2U))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.sunk))
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(rgb(palette.fg3))
                         .child(raw_diag.clone()),
                 );
@@ -3595,26 +3595,26 @@ impl Render for AfWorkflowModal {
 
         let footer = div()
             .flex_shrink_0()
-            .pt(px(8.0))
+            .pt(px(space::S2U))
             .border_t_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .when(can_delete, |d| {
                         d.child(
                             div()
                                 .id("af-wf-delete-btn")
                                 .flex_shrink_0()
-                                .px(px(11.0))
-                                .py(px(6.0))
+                                .px(px(space::legacy::PX11))
+                                .py(px(space::S1_5U))
                                 .rounded(px(radius::MD))
                                 .bg(danger_bg)
                                 .border_1()
@@ -3636,13 +3636,13 @@ impl Render for AfWorkflowModal {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .id("af-wf-cancel-btn")
                             .flex_shrink_0()
-                            .px(px(12.0))
-                            .py(px(6.0))
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -3659,8 +3659,8 @@ impl Render for AfWorkflowModal {
                         div()
                             .id("af-wf-check-btn")
                             .flex_shrink_0()
-                            .px(px(12.0))
-                            .py(px(6.0))
+                            .px(px(space::S3U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .hover(|s| s.bg(rgb(palette.s3)))
@@ -3684,8 +3684,8 @@ impl Render for AfWorkflowModal {
                         div()
                             .id("af-wf-save-btn")
                             .flex_shrink_0()
-                            .px(px(14.0))
-                            .py(px(6.0))
+                            .px(px(space::S3_5U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(if can_save { action_bg } else { rgb(palette.s2) })
                             .text_xs()
@@ -3725,7 +3725,7 @@ impl Render for AfWorkflowModal {
             .p(px(18.0))
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(space::S3U))
             .child(header)
             .child(scroll)
             .child(footer)
@@ -3812,22 +3812,22 @@ impl AfWorkflowModal {
 
         let mut section = div()
             .w_full()
-            .pt(px(6.0))
+            .pt(px(space::S1_5U))
             .border_t_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
                             .child("단계별 모델 (이 단계만 재정의)"),
@@ -3836,16 +3836,16 @@ impl AfWorkflowModal {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .when(self.state.model_default_dirty, |d| {
                                 d.child(
                                     div()
                                         .id("af-step-save-model-default")
-                                        .px(px(8.0))
-                                        .py(px(3.0))
+                                        .px(px(space::S2U))
+                                        .py(px(space::legacy::PX3))
                                         .rounded(px(radius::SM))
                                         .bg(step_save_bg)
-                                        .text_size(px(10.5))
+                                        .text_size(px(type_scale::legacy::T10_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(step_save_fg)
                                         .whitespace_nowrap()
@@ -3859,14 +3859,14 @@ impl AfWorkflowModal {
                             .child(
                                 div()
                                     .id("af-step-refresh-models")
-                                    .px(px(8.0))
-                                    .py(px(3.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::legacy::PX3))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.sunk))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_size(px(10.5))
+                                    .text_size(px(type_scale::legacy::T10_5))
                                     .text_color(rgb(palette.fg2))
                                     .cursor_pointer()
                                     .on_click(move |_, _, _| {
@@ -3878,7 +3878,7 @@ impl AfWorkflowModal {
             )
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg3))
                     .child(format!(
                         "이 단계({sel_id})에만 다른 모델을 지정합니다. 다른 단계는 바꾸지 않으며 '이 흐름만 저장'으로 저장됩니다."
@@ -3889,7 +3889,7 @@ impl AfWorkflowModal {
         let mut prov_row = div().w_full().flex().flex_wrap().gap(px(5.0)).child(
             div()
                 .id("af-step-model-follow-wf")
-                .px(px(8.0))
+                .px(px(space::S2U))
                 .py(px(3.5))
                 .rounded(px(radius::SM))
                 .bg(if !has_override {
@@ -3903,7 +3903,7 @@ impl AfWorkflowModal {
                 } else {
                     rgba(palette.line)
                 })
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(if !has_override {
                     rgb(palette.fg)
                 } else {
@@ -3929,7 +3929,7 @@ impl AfWorkflowModal {
             prov_row = prov_row.child(
                 div()
                     .id(("af-step-provider-chip", pidx))
-                    .px(px(8.0))
+                    .px(px(space::S2U))
                     .py(px(3.5))
                     .rounded(px(radius::SM))
                     .bg(if active {
@@ -3943,7 +3943,7 @@ impl AfWorkflowModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(if active {
                         rgb(palette.fg)
                     } else {
@@ -3967,11 +3967,15 @@ impl AfWorkflowModal {
                 .any(|m| m.id == mid || m.resolved_id.as_deref() == Some(mid))
         });
 
-        let mut model_row = div().w_full().flex().flex_wrap().gap(px(5.0));
+        let mut model_row = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(space::legacy::PX5));
         if available_models.is_empty() && !has_custom_step_model {
             model_row = model_row.child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg3))
                     .child(empty_af_models_notice_ko(
                         &self.state.registry,
@@ -3984,7 +3988,7 @@ impl AfWorkflowModal {
             model_row = model_row.child(
                 div()
                     .id("af-step-model-default")
-                    .px(px(8.0))
+                    .px(px(space::S2U))
                     .py(px(3.5))
                     .rounded(px(radius::SM))
                     .bg(if selected_step_model.is_none() {
@@ -3998,7 +4002,7 @@ impl AfWorkflowModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(if selected_step_model.is_none() {
                         rgb(palette.fg)
                     } else {
@@ -4015,14 +4019,14 @@ impl AfWorkflowModal {
                 model_row = model_row.child(
                     div()
                         .id("af-step-model-custom")
-                        .px(px(8.0))
+                        .px(px(space::S2U))
                         .py(px(3.5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s3))
                         .border_1()
                         .border_color(palette.active_border())
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(rgb(palette.fg))
                         .child(custom_id.to_string()),
                 );
@@ -4034,7 +4038,7 @@ impl AfWorkflowModal {
                 model_row = model_row.child(
                     div()
                         .id(("af-step-model-chip", midx))
-                        .px(px(8.0))
+                        .px(px(space::S2U))
                         .py(px(3.5))
                         .rounded(px(radius::SM))
                         .bg(if active {
@@ -4048,7 +4052,7 @@ impl AfWorkflowModal {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(if active {
                             rgb(palette.fg)
                         } else {
@@ -4068,7 +4072,11 @@ impl AfWorkflowModal {
 
         if !available_efforts.is_empty() {
             let active_effort = eff_step.effort.as_deref();
-            let mut effort_row = div().w_full().flex().flex_wrap().gap(px(5.0));
+            let mut effort_row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(space::legacy::PX5));
             for (eidx, eff) in available_efforts.into_iter().enumerate() {
                 let active = active_effort == Some(eff.as_str());
                 let step_for_eff = sel_id.clone();
@@ -4076,7 +4084,7 @@ impl AfWorkflowModal {
                 effort_row = effort_row.child(
                     div()
                         .id(("af-step-effort-chip", eidx))
-                        .px(px(8.0))
+                        .px(px(space::S2U))
                         .py(px(3.5))
                         .rounded(px(radius::SM))
                         .bg(if active {
@@ -4090,7 +4098,7 @@ impl AfWorkflowModal {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(10.5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .text_color(if active {
                             rgb(palette.fg)
                         } else {
@@ -4124,7 +4132,7 @@ impl AfWorkflowModal {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(10.0));
+            .gap(px(space::S2_5U));
 
         if let Some(graph) = &self.state.parsed_graph {
             let mut list = div()
@@ -4132,7 +4140,7 @@ impl AfWorkflowModal {
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
-                .gap(px(2.0));
+                .gap(px(space::S0_5U));
             let node_count = graph.nodes.len();
             for (idx, node) in graph.nodes.iter().enumerate() {
                 let selected = idx == self.state.selected_stage_idx;
@@ -4152,7 +4160,7 @@ impl AfWorkflowModal {
                 let mut row = div()
                     .id(("af-stage-row", idx))
                     .w_full()
-                    .p(px(9.0))
+                    .p(px(space::legacy::PX9))
                     .rounded(px(radius::LG))
                     .bg(if selected {
                         rgb(palette.s2)
@@ -4168,7 +4176,7 @@ impl AfWorkflowModal {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.selected_stage_idx = idx;
@@ -4181,7 +4189,7 @@ impl AfWorkflowModal {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(3.0))
+                            .gap(px(space::legacy::PX3))
                             .child(
                                 div()
                                     .w_full()
@@ -4189,7 +4197,7 @@ impl AfWorkflowModal {
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(space::S1_5U))
                                     .when_some(self.layout_probe.clone(), |el, probe| {
                                         el.on_children_prepainted(move |children, _, _| {
                                             const TITLE_KEYS: [&str; 6] = [
@@ -4302,7 +4310,7 @@ impl AfWorkflowModal {
                             .when(!routes_summary.is_empty(), |d| {
                                 d.child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg3))
                                         .child(routes_summary),
                                 )
@@ -4312,18 +4320,22 @@ impl AfWorkflowModal {
                 if !self.state.selected_is_builtin {
                     let can_up = idx > 0;
                     let can_down = idx + 1 < node_count;
-                    let mut actions_row = div().flex_shrink_0().flex().items_center().gap(px(4.0));
+                    let mut actions_row = div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S1U));
                     actions_row = actions_row
                         .child(
                             div()
                                 .id(("af-stage-up", idx))
-                                .px(px(6.0))
-                                .py(px(3.0))
+                                .px(px(space::S1_5U))
+                                .py(px(space::legacy::PX3))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line))
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(if can_up {
                                     rgb(palette.fg2)
                                 } else {
@@ -4346,13 +4358,13 @@ impl AfWorkflowModal {
                         .child(
                             div()
                                 .id(("af-stage-down", idx))
-                                .px(px(6.0))
-                                .py(px(3.0))
+                                .px(px(space::S1_5U))
+                                .py(px(space::legacy::PX3))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s2))
                                 .border_1()
                                 .border_color(rgba(palette.line))
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(if can_down {
                                     rgb(palette.fg2)
                                 } else {
@@ -4376,11 +4388,11 @@ impl AfWorkflowModal {
                         actions_row = actions_row.child(
                             div()
                                 .id(("af-stage-del", idx))
-                                .px(px(7.0))
-                                .py(px(3.0))
+                                .px(px(space::legacy::PX7))
+                                .py(px(space::legacy::PX3))
                                 .rounded(px(radius::SM))
                                 .bg(danger_bg)
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(danger_fg)
                                 .cursor_pointer()
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -4403,8 +4415,8 @@ impl AfWorkflowModal {
                             .w_full()
                             .flex()
                             .justify_center()
-                            .py(px(1.0))
-                            .text_size(px(10.5))
+                            .py(px(space::legacy::PX1))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg4))
                             .child("↓"),
                     );
@@ -4418,32 +4430,36 @@ impl AfWorkflowModal {
                 let mut inspector = div()
                     .w_full()
                     .flex_shrink_0()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.s2))
                     .border_1()
                     .border_color(rgba(palette.line))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(type_scale::legacy::T11_5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
                             .child(format!("선택한 단계 설정: {sel_id}")),
                     );
 
                 if !self.state.selected_is_builtin {
-                    let mut kind_chips = div().w_full().flex().flex_wrap().gap(px(5.0));
+                    let mut kind_chips = div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(space::legacy::PX5));
                     for (kidx, kind) in AfStageKind::CUSTOM_STAGE1_ALL.iter().enumerate() {
                         let active = sel.kind == *kind;
                         let target_kind = kind.clone();
                         kind_chips = kind_chips.child(
                             div()
                                 .id(("af-stage-kind-chip", kidx))
-                                .px(px(8.0))
-                                .py(px(3.0))
+                                .px(px(space::S2U))
+                                .py(px(space::legacy::PX3))
                                 .rounded(px(radius::SM))
                                 .bg(if active {
                                     rgb(palette.s3)
@@ -4456,7 +4472,7 @@ impl AfWorkflowModal {
                                 } else {
                                     rgba(palette.line)
                                 })
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(if active {
                                     rgb(palette.fg)
                                 } else {
@@ -4477,12 +4493,12 @@ impl AfWorkflowModal {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2U))
                             .child(
                                 div()
                                     .id("af-stage-collector-toggle")
-                                    .px(px(9.0))
-                                    .py(px(4.0))
+                                    .px(px(space::legacy::PX9))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(if sel.collector {
                                         rgb(palette.s3)
@@ -4495,7 +4511,7 @@ impl AfWorkflowModal {
                                     } else {
                                         rgba(palette.line)
                                     })
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -4518,17 +4534,17 @@ impl AfWorkflowModal {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.0))
+                                        .gap(px(space::S1U))
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
+                                                .text_size(px(type_scale::XS2))
                                                 .text_color(rgb(palette.fg2))
                                                 .child(format!("최대 반복 횟수: {rm_label}")),
                                         )
                                         .child(
                                             div()
                                                 .id("af-stage-rounds-dec")
-                                                .px(px(7.0))
+                                                .px(px(space::legacy::PX7))
                                                 .py(px(2.5))
                                                 .rounded(px(radius::SM))
                                                 .bg(rgb(palette.s3))
@@ -4543,7 +4559,7 @@ impl AfWorkflowModal {
                                         .child(
                                             div()
                                                 .id("af-stage-rounds-inc")
-                                                .px(px(7.0))
+                                                .px(px(space::legacy::PX7))
                                                 .py(px(2.5))
                                                 .rounded(px(radius::SM))
                                                 .bg(rgb(palette.s3))
@@ -4558,13 +4574,13 @@ impl AfWorkflowModal {
                                         .child(
                                             div()
                                                 .id("af-stage-rounds-policy")
-                                                .px(px(7.0))
+                                                .px(px(space::legacy::PX7))
                                                 .py(px(2.5))
                                                 .rounded(px(radius::SM))
                                                 .bg(rgb(palette.sunk))
                                                 .border_1()
                                                 .border_color(rgba(palette.line))
-                                                .text_size(px(10.5))
+                                                .text_size(px(type_scale::legacy::T10_5))
                                                 .text_color(rgb(palette.fg2))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -4594,11 +4610,11 @@ impl AfWorkflowModal {
                                 .flex_1()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(space::S2U))
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(11.0))
+                                        .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg3))
                                         .whitespace_nowrap()
                                         .child("안내 문서 경로"),
@@ -4649,7 +4665,8 @@ impl AfWorkflowModal {
 
                     let specs = sel.kind.outcome_specs();
                     if !specs.is_empty() {
-                        let mut routes_box = div().w_full().flex().flex_wrap().gap(px(6.0));
+                        let mut routes_box =
+                            div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
                         for (ridx, (raw_key, label_ko, is_rework)) in specs.iter().enumerate() {
                             let current_target = graph
                                 .routes_for(&sel_id)
@@ -4663,14 +4680,14 @@ impl AfWorkflowModal {
                             routes_box = routes_box.child(
                                 div()
                                     .id(("af-stage-route-btn", ridx))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(rgb(palette.sunk))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -4699,10 +4716,10 @@ impl AfWorkflowModal {
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(space::legacy::PX5))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(palette.fg3))
                                 .child("단계 추가:"),
@@ -4712,14 +4729,14 @@ impl AfWorkflowModal {
                         add_palette = add_palette.child(
                             div()
                                 .id(("af-stage-add", aidx))
-                                .px(px(8.0))
+                                .px(px(space::S2U))
                                 .py(px(3.5))
                                 .rounded(px(radius::SM))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .border_1()
                                 .border_color(rgba(palette.line))
-                                .text_size(px(10.5))
+                                .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg2))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -4736,12 +4753,12 @@ impl AfWorkflowModal {
             container = container.child(
                 div()
                     .w_full()
-                    .p(px(12.0))
+                    .p(px(space::S3U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .text_size(px(11.5))
+                    .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.fg3))
                     .child(YAML_INVALID_FORM_LOCK_KO),
             );
@@ -4775,11 +4792,11 @@ impl AfWorkflowModal {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::S1_5U))
             .child(
                 div()
                     .id("af-wf-default-provider-follow")
-                    .px(px(10.0))
+                    .px(px(space::S2_5U))
                     .py(px(4.5))
                     .rounded(px(radius::MD))
                     .bg(if follow_active {
@@ -4793,7 +4810,7 @@ impl AfWorkflowModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(if follow_active {
                         rgb(palette.fg)
                     } else {
@@ -4822,7 +4839,7 @@ impl AfWorkflowModal {
             provider_row = provider_row.child(
                 div()
                     .id(("af-wf-default-provider", pidx))
-                    .px(px(10.0))
+                    .px(px(space::S2_5U))
                     .py(px(4.5))
                     .rounded(px(radius::MD))
                     .bg(if active {
@@ -4836,7 +4853,7 @@ impl AfWorkflowModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(if active {
                         rgb(palette.fg)
                     } else {
@@ -4855,14 +4872,14 @@ impl AfWorkflowModal {
         provider_row = provider_row.child(
             div()
                 .id("af-wf-default-refresh-models")
-                .px(px(9.0))
+                .px(px(space::legacy::PX9))
                 .py(px(4.5))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
                 .border_1()
                 .border_color(rgba(palette.line))
-                .text_size(px(10.5))
+                .text_size(px(type_scale::legacy::T10_5))
                 .text_color(rgb(palette.fg2))
                 .cursor_pointer()
                 .on_click(move |_, _, _| {
@@ -4871,11 +4888,11 @@ impl AfWorkflowModal {
                 .child("모델 새로고침"),
         );
 
-        let mut model_row = div().w_full().flex().flex_wrap().gap(px(6.0));
+        let mut model_row = div().w_full().flex().flex_wrap().gap(px(space::S1_5U));
         if available_models.is_empty() && !has_custom_model {
             model_row = model_row.child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child(empty_af_models_notice_ko(
                         &self.state.registry,
@@ -4887,7 +4904,7 @@ impl AfWorkflowModal {
             model_row = model_row.child(
                 div()
                     .id("af-wf-default-model-default")
-                    .px(px(10.0))
+                    .px(px(space::S2_5U))
                     .py(px(4.5))
                     .rounded(px(radius::MD))
                     .bg(if self.state.model_default_model.is_none() {
@@ -4901,7 +4918,7 @@ impl AfWorkflowModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(if self.state.model_default_model.is_none() {
                         rgb(palette.fg)
                     } else {
@@ -4918,14 +4935,14 @@ impl AfWorkflowModal {
                 model_row = model_row.child(
                     div()
                         .id("af-wf-default-model-custom")
-                        .px(px(10.0))
+                        .px(px(space::S2_5U))
                         .py(px(4.5))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s3))
                         .border_1()
                         .border_color(palette.active_border())
                         .font_family(crate::theme::MONO_FONT_FAMILY)
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg))
                         .child(custom_id),
                 );
@@ -4937,7 +4954,7 @@ impl AfWorkflowModal {
                 model_row = model_row.child(
                     div()
                         .id(("af-wf-default-model", midx))
-                        .px(px(10.0))
+                        .px(px(space::S2_5U))
                         .py(px(4.5))
                         .rounded(px(radius::MD))
                         .bg(if active {
@@ -4951,7 +4968,7 @@ impl AfWorkflowModal {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(if active {
                             rgb(palette.fg)
                         } else {
@@ -4975,14 +4992,14 @@ impl AfWorkflowModal {
             .id("af-wf-model-default-card")
             .w_full()
             .flex_shrink_0()
-            .p(px(10.0))
+            .p(px(space::S2_5U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.sunk))
             .border_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .w_full()
@@ -4991,7 +5008,7 @@ impl AfWorkflowModal {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(space::S2U))
                     .child(
                         div()
                             .min_w(px(140.0))
@@ -5000,7 +5017,7 @@ impl AfWorkflowModal {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .when_some(self.layout_probe.clone(), |el, probe| {
                                 el.on_children_prepainted(move |children, _, _| {
                                     if let Ok(mut map) = probe.lock()
@@ -5022,7 +5039,7 @@ impl AfWorkflowModal {
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .max_w_full()
-                                    .text_size(px(11.5))
+                                    .text_size(px(type_scale::legacy::T11_5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(model_card_title),
@@ -5052,19 +5069,19 @@ impl AfWorkflowModal {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 div()
                                     .id("af-wf-default-reset")
                                     .flex_shrink_0()
-                                    .px(px(9.0))
-                                    .py(px(4.0))
+                                    .px(px(space::legacy::PX9))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line))
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg2))
                                     .whitespace_nowrap()
                                     .cursor_pointer()
@@ -5077,14 +5094,14 @@ impl AfWorkflowModal {
                                 div()
                                     .id("af-wf-default-apply-all")
                                     .flex_shrink_0()
-                                    .px(px(9.0))
-                                    .py(px(4.0))
+                                    .px(px(space::legacy::PX9))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
                                     .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
                                     .border_color(rgba(palette.line2))
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(palette.fg))
                                     .whitespace_nowrap()
@@ -5098,11 +5115,11 @@ impl AfWorkflowModal {
                                 div()
                                     .id("af-wf-default-save")
                                     .flex_shrink_0()
-                                    .px(px(10.0))
-                                    .py(px(4.0))
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::MD))
                                     .bg(save_def_bg)
-                                    .text_size(px(11.0))
+                                    .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(save_def_fg)
                                     .whitespace_nowrap()
@@ -5116,7 +5133,7 @@ impl AfWorkflowModal {
             )
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg3))
                     .child("이 흐름의 모든 단계에 적용되는 기본 모델입니다. 특정 단계만 바꾸려면 위 '선택한 단계 설정'에서 지정하세요."),
             )
@@ -5125,13 +5142,13 @@ impl AfWorkflowModal {
                 d.child(
                     div()
                         .w_full()
-                        .px(px(8.0))
-                        .py(px(5.0))
+                        .px(px(space::S2U))
+                        .py(px(space::legacy::PX5))
                         .rounded(px(radius::SM))
                         .bg(bg)
                         .border_1()
                         .border_color(border)
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(fg)
                         .child(err_msg),
                 )
@@ -5152,13 +5169,13 @@ impl AfWorkflowModal {
                     d.child(
                         div()
                             .w_full()
-                            .px(px(8.0))
-                            .py(px(5.0))
+                            .px(px(space::S2U))
+                            .py(px(space::legacy::PX5))
                             .rounded(px(radius::SM))
                             .bg(bg)
                             .border_1()
                             .border_color(border)
-                            .text_size(px(11.0))
+                            .text_size(px(type_scale::XS2))
                             .text_color(fg)
                             .child(notice_msg),
                     )
@@ -5168,10 +5185,10 @@ impl AfWorkflowModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg3))
                             .child("프로바이더"),
@@ -5179,7 +5196,7 @@ impl AfWorkflowModal {
                     .child(provider_row)
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .text_color(rgb(palette.fg3))
                             .child(af_provider_scope_hint_ko(&self.state.registry)),
                     ),
@@ -5188,10 +5205,10 @@ impl AfWorkflowModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg3))
                             .child("기본 모델"),
@@ -5203,7 +5220,7 @@ impl AfWorkflowModal {
             let mut effort_row = div().w_full().flex().flex_wrap().gap(px(6.0)).child(
                 div()
                     .id("af-wf-default-effort-default")
-                    .px(px(10.0))
+                    .px(px(space::S2_5U))
                     .py(px(4.5))
                     .rounded(px(radius::MD))
                     .bg(if self.state.model_default_effort.is_none() {
@@ -5217,7 +5234,7 @@ impl AfWorkflowModal {
                     } else {
                         rgba(palette.line)
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(type_scale::XS2))
                     .text_color(if self.state.model_default_effort.is_none() {
                         rgb(palette.fg)
                     } else {
@@ -5236,7 +5253,7 @@ impl AfWorkflowModal {
                 effort_row = effort_row.child(
                     div()
                         .id(("af-wf-default-effort", eidx))
-                        .px(px(10.0))
+                        .px(px(space::S2_5U))
                         .py(px(4.5))
                         .rounded(px(radius::MD))
                         .bg(if active {
@@ -5250,7 +5267,7 @@ impl AfWorkflowModal {
                         } else {
                             rgba(palette.line)
                         })
-                        .text_size(px(11.0))
+                        .text_size(px(type_scale::XS2))
                         .text_color(if active {
                             rgb(palette.fg)
                         } else {
@@ -5268,10 +5285,10 @@ impl AfWorkflowModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::S1U))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg3))
                             .child("추론 강도"),
@@ -5281,7 +5298,11 @@ impl AfWorkflowModal {
         }
 
         if !flow_overview.is_empty() {
-            let mut overview_row = div().w_full().flex().flex_wrap().gap(px(5.0));
+            let mut overview_row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(space::legacy::PX5));
             for (oidx, (flow_key, flow_label, summary_opt)) in flow_overview.into_iter().enumerate()
             {
                 let is_selected = active_flow_key.as_deref() == Some(flow_key.as_str());
@@ -5295,7 +5316,7 @@ impl AfWorkflowModal {
                         .id(("af-wf-default-overview", oidx))
                         .flex_shrink_0()
                         .max_w_full()
-                        .px(px(8.0))
+                        .px(px(space::S2U))
                         .py(px(3.5))
                         .rounded(px(radius::MD))
                         .bg(if is_selected {
@@ -5314,8 +5335,8 @@ impl AfWorkflowModal {
                         })
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(10.5))
+                        .gap(px(space::legacy::PX5))
+                        .text_size(px(type_scale::legacy::T10_5))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.state.select_flow_by_key(&target_key) {
@@ -5356,13 +5377,13 @@ impl AfWorkflowModal {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .pt(px(2.0))
+                    .gap(px(space::S1U))
+                    .pt(px(space::S0_5U))
                     .border_t_1()
                     .border_color(rgba(palette.line))
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(type_scale::legacy::T10_5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg3))
                             .child("흐름별 적용 현황"),
@@ -5374,13 +5395,13 @@ impl AfWorkflowModal {
         model_card = model_card
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg3))
                     .child(MODEL_PRIORITY_SUMMARY_KO),
             )
             .child(
                 div()
-                    .text_size(px(10.5))
+                    .text_size(px(type_scale::legacy::T10_5))
                     .text_color(rgb(palette.fg3))
                     .child(BUILTIN_APPROVAL_LOCK_NOTICE_KO),
             );

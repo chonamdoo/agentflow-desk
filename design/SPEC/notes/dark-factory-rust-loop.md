@@ -18,7 +18,7 @@ method: 소스 읽기와 `git show HEAD:<path>`. 실행해서 확인한 것은 �
 3. **Desk가 새로 갖는 것은 셋이다.** 입출력이 없는 상태 기계 크레이트 `af-factory-core`, 프로젝트마다 하나인 루프 태스크, `gh` CLI 뒤의 `GithubPort`. 시험은 가짜 시계·`FakeGithub`·가짜 `af` 스크립트로만 돈다.
 4. **미루는 것:** 자동 병합(`af merge --expect`는 사람만 부를 수 있다), 스카우트, 교훈 주입, 후속 이슈 등록, 병합 뒤 자동 revert(2차), 웹 공장 화면 연결.
 5. **첫 PR은 "작업자 미연결"을 화면에 그대로 보이는 것이다.** 지금은 켜도 아무 일도 일어나지 않는데 화면이 그것을 말하지 않는다.
-6. **착수 전에 사람이 정할 것이 6건 있다(§7).** 그중 H1~H4가 닫히기 전에는 S6(빌드) 이후를 시작하지 않는다.
+6. **착수 전에 사람이 정할 것이 6건 있다(§7).** 2026-12-05·12-06 결정과 구현으로 H1–H4가 모두 닫혔다(H4: Rust 붙이기 루프 A1 `#236`·A2 `#251`·A3 `#256`–`#267`, H1–H3: `CONTRACTS.md` §7.7 계약 개정 `df-h2h3`). 계약 PR 병합 뒤 S6(빌드)에 착수할 수 있다.
 
 ### 0.1 성공 기준 (1차 출하)
 
@@ -50,10 +50,10 @@ method: 소스 읽기와 `git show HEAD:<path>`. 실행해서 확인한 것은 �
 설계가 기대는 기존 결정은 다음과 같다.
 
 - 원래 설계는 공장을 껐다(`design/DESIGN.md:224`의 T9). "이슈에서 일감 받기", "자동 병합", "비용 천장"은 북극성 M7의 요소이고 각각 착수 조건이 있다(`design/DESIGN.md:252-270`).
-- 능동 병합은 사람 주체만 한다(`design/SPEC/CONTRACTS.md:944`, `af:crates/af-cli/src/merge.rs:222-224`). 리뷰 게이트 노트의 소유자 결정 Q1은 "보류, 2단계 진입 때 계약 개정", Q8은 "문서 전용 변경부터"다(`design/SPEC/notes/review-gate-rust-fable52.md:890`, `:969`).
+- 능동 병합은 사람 주체만 한다(`design/SPEC/CONTRACTS.md:1042` §16.6, `af:crates/af-cli/src/merge.rs:222-224`). 리뷰 게이트 노트의 소유자 결정 Q1은 "보류, 2단계 진입 때 계약 개정", Q8은 "문서 전용 변경부터"다(`design/SPEC/notes/review-gate-rust-fable52.md:890`, `:969`).
 - 공장 리뷰는 TS를 고치지 않고 Rust 공장 작업자가 생길 때 잇는다(같은 노트 Q3, `:971`). 게이트 결과는 원장에 넣지 않고 Desk DB에 지울 수 있는 캐시로만 둔다(Q2, `:970`).
-- Desk DB에는 코딩 상태·승인 답·완료의 사본을 두지 않는다(`CONTRACTS.md:1084`).
-- 포크는 `af` 호출을 이어 붙이는 서비스를 만들지 않는다(`design/SPEC/IMPLEMENTER-GUIDE.md:63`). 호스트의 붙이기·대기열·진행 루프는 board의 안정 필드를 판단에 쓸 수 있다(`CONTRACTS.md:1059`).
+- Desk DB에는 코딩 상태·승인 답·완료의 사본을 두지 않는다(`CONTRACTS.md:1189-1190` §20.2).
+- 포크는 `af` 호출을 이어 붙이는 서비스를 만들지 않는다(`design/SPEC/IMPLEMENTER-GUIDE.md:63`). 호스트의 붙이기·대기열·진행·공장 루프는 board의 안정 필드를 판단에 쓸 수 있다(`CONTRACTS.md:1164` §19, §7.7).
 
 ## 2. 범위 결정
 
@@ -69,10 +69,10 @@ method: 소스 읽기와 `git show HEAD:<path>`. 실행해서 확인한 것은 �
 | 일일 예산, 연속 실패 정지 | `policy.ts`, `failures.ts`, `item-budget.ts` | 1차 | 무인 실행의 최소 안전 장치다 |
 | 병합 대기 알림 | `status.ts`, `stuck.ts` | 1차. INBOX로만 알린다 | Desk가 GitHub에 쓰는 일을 0건으로 둔다 |
 | 병합 뒤 main CI 감시, revert | `main-ci.ts`, `revert*.ts` | 2차. 1차는 병합 관측까지만 한다 | revert PR도 `af` run으로 만들어야 하고(§3.4), 사람이 병합한다 |
-| 병합 대기열, 자동 병합, 리베이스 | `queue.ts`, `merge.ts`, `rebase.ts`, `fast-merge.ts` | 3차. 계약 개정 뒤 | `CONTRACTS.md:944`. Q1·Q8 |
+| 병합 대기열, 자동 병합, 리베이스 | `queue.ts`, `merge.ts`, `rebase.ts`, `fast-merge.ts` | 3차. 계약 개정 뒤 | `CONTRACTS.md:1042`(§16.6). Q1·Q8 |
 | 스카우트, 영역 리뷰어, 보류 후속 | `scout*.ts`, `follow-ups*.ts` | 3차 | 새 일감을 스스로 만드는 것은 접수 품질을 잰 뒤에 연다. Desk가 이슈를 써야 한다 |
 | 교훈 주입 | `lessons.ts` | 미룬다 | T9가 자동 주입을 껐고 승인형 교훈은 M7이다(`DESIGN.md:1190`) |
-| 프로바이더 가용성·백오프 | `availability.ts`, `provider-*.ts` | 버린다 | board의 `waiting.kind == provider_backoff`를 읽기만 한다(`CONTRACTS.md:1052`) |
+| 프로바이더 가용성·백오프 | `availability.ts`, `provider-*.ts` | 버린다 | board의 `waiting.kind == provider_backoff`를 읽기만 한다(`CONTRACTS.md:1157` §19) |
 | spec 승인, 표본 확인 | `spec-approval.ts`, `spot-checks.ts` | 기존 라우트를 그대로 둔다 | 1차 루프는 읽지 않는다 |
 
 ### 2.2 빌더: `af` 위임 대 프로바이더 세션 직접 실행
@@ -82,7 +82,7 @@ method: 소스 읽기와 `git show HEAD:<path>`. 실행해서 확인한 것은 �
 | **(가) `af` run (채택)** | `server:features/af_cli/`의 argv 조립·호출기·board 해석을 다시 쓴다. 새 코드는 루프와 포트다 | 완료가 `run.done` 하나다. 격리·중단·리뷰·상한이 코어에 있다. 가짜 `af` 스크립트로 시험하는 선례가 있다(`tests/af_delegation_and_room_reply_target_e2e.rs:88`) | Rust 서버가 띄운 run을 `run.done`까지 미는 주체가 확인되지 않았다(§9 R1). 리뷰어를 다른 프로바이더로 두는 것은 코어 조합의 능력에 달렸다 `[미확인]` |
 | (나) 프로바이더 세션 직접 실행 | `session_runner.rs`, `providers/` | 지금도 돈다. `AFDESK_TEST_PROVIDER_BIN`으로 시험할 수 있다 | 완료가 세션의 자기 신고가 된다. Desk 안에 두 번째 코어가 생긴다. AGENTS.md 3항과 어긋난다 |
 
-(가) 안에서 위임 모듈을 어디까지 다시 쓸지도 정한다. `start_af_delegation`을 통째로 부르지 않는다. 그 함수는 룸·봇 회신, 프리필 폴백, run마다의 폴러를 함께 한다. 공장은 argv 조립(`build_af_op_argv`), 호출기(`invoke_af_with_options`), board 해석(`parse_af_status_board_for_run`)만 쓰고, pass마다 `af status --board` 한 번으로 프로젝트의 모든 run을 읽는다. `af`를 실행하는 곳이 호출기 하나라는 규칙(`CONTRACTS.md:593-`)은 그대로다.
+(가) 안에서 위임 모듈을 어디까지 다시 쓸지도 정한다. `start_af_delegation`을 통째로 부르지 않는다. 그 함수는 룸·봇 회신, 프리필 폴백, run마다의 폴러를 함께 한다. 공장은 argv 조립(`build_af_op_argv`), 호출기(`invoke_af_with_options`), board 해석(`parse_af_status_board_for_run`)만 쓰고, pass마다 `af status --board` 한 번으로 프로젝트의 모든 run을 읽는다. `af`를 실행하는 곳이 호출기 하나라는 규칙(`CONTRACTS.md:608-` §7.1)은 그대로다.
 
 ### 2.3 리뷰어
 
@@ -209,7 +209,7 @@ pub trait FactoryClock { fn now(&self) -> Timestamp; fn local_day(&self) -> Loca
 
 ### 3.4 루프
 
-- **태스크.** `FactorySupervisor`가 프로젝트마다 tokio 태스크 하나를 둔다. 띄우는 조건은 위임 부팅 재개와 같다(`HostMode::Normal`, 레거시 upstream 없음; `server:server.rs:411-419`). pass마다 호스트 모드를 다시 읽으므로 boot-hold에서는 pass가 첫 단계에서 끝난다(`CONTRACTS.md:1271`).
+- **태스크.** `FactorySupervisor`가 프로젝트마다 tokio 태스크 하나를 둔다. 띄우는 조건은 위임 부팅 재개와 같다(`HostMode::Normal`, 레거시 upstream 없음; `server:server.rs:411-419`). pass마다 호스트 모드를 다시 읽으므로 boot-hold에서는 pass가 첫 단계에서 끝난다(`CONTRACTS.md:1395` §26.4, §7.7).
 - **주기.** 30초. 시험용 환경 변수 `AFDESK_FACTORY_PASS_MS`(하한 20ms, 위임의 `AFDESK_DELEGATION_POLL_MS`와 같은 규칙). 접수는 5분마다 또는 `POST factory/tick` 때 한다.
 - **사건으로 깨우기.** 라우트(kill switch, resume, tick, admit, retry, dismiss)는 DB에 적은 뒤 `tokio::sync::Notify`로 루프를 깨운다. 라우트는 `af`나 `gh`를 부르지 않는다. `POST factory/tick`의 뜻은 "지금 pass를 한 번 돌려라"가 된다.
 - **동시성.** pass는 프로젝트마다 하나만 돈다(태스크가 하나다). 항목을 바꾸는 길은 `db.apply_item_event(project, item, expected_rev, event)` 하나다. 한 쓰기 트랜잭션 안에서 행을 읽고 `next()`를 부르고 `rev + 1`로 쓴다. `rev`가 다르면 pass는 그 항목을 건너뛰고 다음 pass에서 다시 본다.
@@ -242,7 +242,7 @@ pass 한 번의 순서:
   - `factory_review_gate_reports`(리뷰 게이트 노트 §4.9가 정한 캐시 표).
 - `factory_items.item` JSON은 `ItemState`의 직렬화다. `stage` 열은 그 사본이다.
 - `factory_loops.loop` JSON에 `worker{attached, reason}`, `pausedReason`, `spendToday`, `consecutiveFailures`, `lastPassAt`, `lastIntakeAt`을 둔다.
-- **`CONTRACTS.md:1084`와의 관계.** 항목의 단계는 run 상태의 사본이 아니라 공장의 장부다. run에 달린 판단(`RunDone`, `MergedObserved`, `needs_human`)은 pass마다 board에서 다시 읽고, DB의 값으로 `af` 호출을 정당화하지 않는다. 공장 표를 모두 지우면 이슈를 다시 접수하고 board에서 같은 origin의 run을 찾아 이어 간다. 이 성질을 T6b가 시험한다. 이 해석이 맞는지는 §7 H2에서 묻는다.
+- **`CONTRACTS.md:1189-1190`(§20.2)와의 관계.** 항목의 단계는 run 상태의 사본이 아니라 공장의 장부다. run에 달린 판단(`RunDone`, `MergedObserved`, `needs_human`)은 pass마다 board에서 다시 읽고, DB의 값으로 `af` 호출을 정당화하지 않는다. 공장 표를 모두 지우면 이슈를 다시 접수하고 board에서 같은 origin의 run을 찾아 이어 간다. 이 성질을 T6b가 시험한다. 이 해석은 2026-12-06 H2 계약 개정(`CONTRACTS.md` §7.7·§20.2)으로 확정됐다.
 
 ### 3.6 마이그레이션 소유권 (결정, #219 `a7d4e1584`)
 
@@ -259,14 +259,14 @@ pass 한 번의 순서:
 
 | 항목 | 결정 | 이유 |
 |---|---|---|
-| GPUI | 1차 대상. `ready` 단계 배지와 "작업자 상태" 줄을 더한다 | 네이티브 클라이언트 목표가 GPUI다(`CONTRACTS.md:591`) |
+| GPUI | 1차 대상. `ready` 단계 배지와 "작업자 상태" 줄을 더한다 | 네이티브 클라이언트 목표가 GPUI다(`CONTRACTS.md:606` §7) |
 | 웹 공장 화면 | 1차에는 "이 서버에서는 공장 화면이 연결되지 않았다"는 안내로 바꾼다. 2차에 Rust 응답 모양을 읽는 어댑터를 둔다 | Rust가 `FactoryStatus`(스키마 파일 1,001줄)를 흉내 내면 TS 시절 계약이 두 번째 계약으로 남는다 |
 | `factory/set-type` | 2차(웹 어댑터와 함께). 그때까지 미연결 | 1차의 유형은 표시용이다 |
 | `follow-ups/{file,dismiss}`, `spot-check/file-issue` | 3차. 그때까지 미연결 | Desk가 GitHub 이슈를 써야 한다 |
 | `POST factory/admit` | `ignored` 항목을 들여보내는 뜻으로 좁힌다. 본문의 `stage`는 받지 않는다 | 지금은 클라이언트가 아무 단계나 쓸 수 있다 |
 | `POST factory/scout` | `executed:false`, `reason:"scout_not_implemented"`를 계속 낸다 | 없는 것을 있다고 하지 않는다 |
 | `dark_factory` 모드 | 받되 소프트웨어 팩토리와 같게 돌고, 상태에 "스카우트 미연결"을 보인다 | 기존 시험(`dark_factory_integration.rs`)의 기대를 바꾸지 않는다 |
-| `autoMerge: true` | `409 auto_merge_unavailable` | `CONTRACTS.md:944` |
+| `autoMerge: true` | `409 auto_merge_unavailable` | `CONTRACTS.md:1042` (§16.6, §7.7) |
 
 ## 4. 안전과 예산 `[제안]`
 
@@ -274,7 +274,7 @@ pass 한 번의 순서:
 
 | 장치 | 기본값 | 동작 |
 |---|---|---|
-| 동시 빌드 | 1 (옛 TS는 2) | `building` 수가 이 값이면 `af start`를 부르지 않는다. 코어의 `max_live_runs`(`CONTRACTS.md:952-956`)가 더 낮으면 `at_capacity`로 돌아오고 항목은 `queued`에 남는다 |
+| 동시 빌드 | 1 (옛 TS는 2) | `building` 수가 이 값이면 `af start`를 부르지 않는다. 코어의 `max_live_runs`(`CONTRACTS.md:1050-1054` §16.7)가 더 낮으면 `at_capacity`로 돌아오고 항목은 `queued`에 남는다 |
 | 열린 PR | 2 | `verifying` + `ready` 수가 이 값이면 새 빌드를 시작하지 않는다 |
 | 일일 예산 | **필수, 기본값 없음** | 없으면 `software_factory`·`dark_factory`로 바꾸는 요청을 `409 daily_budget_required`로 거절한다. 오늘 쓴 금액이 넘으면 `paused(daily_budget)`. 새 시작만 막고 다음 지역 자정에 풀린다 |
 | 항목 상한 | 꺼짐 | 켜면 넘은 항목을 `held(item_budget)`로 보내고 INBOX에 높은 우선순위로 올린다. 자동 중단은 하지 않는다(§7 H6) |
@@ -293,7 +293,7 @@ pass 한 번의 순서:
 | kill switch | — | §3.4 |
 | boot-hold, E-STOP | — | pass의 문지기에서 끝난다. 기존 라우트 차단(`server:boot_hold.rs:109`)은 그대로다 |
 
-일일 예산의 원본은 `af cost --since <지역 자정>`이다(읽기 전용, `af:crates/af-cli/src/cost.rs:1`, 출력 형식 `af-cost/1`). Desk의 usage 원장은 쓰지 않는다. 공장의 비용은 `af` run 안에서 생기기 때문이다. 출력의 어느 필드를 금액으로 읽을지는 S8의 첫 작업으로 확인한다 `[미확인]`.
+일일 예산의 원본은 `af cost --since <지역 자정>`이다(읽기 전용·무잠금, `af:crates/af-cli/src/cost.rs:1, 40-59, 280-290, 479-485`, 출력 형식 `af-cost/1`, `currency: "USD"`, `valuation: "recorded_estimate_not_billing"`). 스키마상 `summary.{calls, usd, known_usd, usd_missing, total_tokens, known_total_tokens}`를 내보내며 `usd_missing > 0`이면 `summary.usd`는 `null`이 되고 `known_usd`에만 합계가 남는다. Desk의 usage 원장은 쓰지 않는다. 공장의 비용은 `af` run 안에서 생기기 때문이다. 실제 구독 로그인(`claude`/`codex`) run에서 `summary.usd`와 `summary.known_usd`에 어떤 값이 찍히는지와 최종 집계 필드 선택은 S8 첫 작업(R5)으로 실측 확인한다 `[미확인]`.
 
 남는 위험 하나를 적는다. 예산 정지와 항목 상한은 이미 도는 run을 멈추지 않는다. 그 run이 쓸 수 있는 양은 코어 정책(`max_attempts`, `review_rounds_max`, `attempt`의 `budget_usd`; `af:crates/af-decl/src/policy.rs:22-24`, `:188-195`)이 묶는다. 그 묶음이 실제로 run을 끝내는지는 `[미확인]`이다. 동시 빌드 기본값을 1로 둔 이유가 이것이다.
 
@@ -364,10 +364,10 @@ pass 한 번의 순서:
 |---|---|---|---|---|
 | S1 | (완료, #216 `a3b28e596`) `GET factory`와 tick 응답에 `worker{attached:false, reason}`. GPUI에 "작업자 미연결: 켜도 실행되지 않는다" 줄. 웹 공장 화면에 미연결 안내 | 켜도 왜 아무 일이 없는지 화면에서 안다 | `cargo test -p af-desk-server --test dark_factory_integration worker_status` 와 `cargo test --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui factory_worker_status` | 없음 |
 | S2 | (완료, #219 `a7d4e1584`. 공장 표는 `ensure_factory_schema` 대신 마이그레이션 `20261205120000_factory_loop_rs`) 마이그레이션 폴더 이전, `test_support::migrations_dir()`, `ensure_factory_schema` | `app/apps/server`를 지워도 서버가 뜬다 | `cargo test -p af-desk-db` 와 `grep -rl "app/apps/server/drizzle" server-rs experiments tools .github \| wc -l`이 `find_migrations_dir`의 후보 한 곳만 센다 | 삭제 커밋보다 먼저. 파일 104개를 고치므로 크기가 두 배를 넘으면 경로 교체와 스키마 추가로 나눈다 |
-| S3 | `af-factory-core`: 상태, 사건, `next()`, `plan()`, 검사, 한도. `factory_loop_model.rs`와 변이 | 없음(토대) | `cargo test -p af-factory-core` 와 §5.1의 모델 명령(반례 0, 변이마다 반례) | 없음 |
-| S4 | 포트 트레이트, `GhCli`, `AfInvokerPort`, `FakeGithub`, `FakeAf`, `FakeClock`, `AFDESK_TEST_GH_BIN` | 없음(토대) | `cargo test -p af-desk-server factory::ports` | S3 |
-| S5 | `FactorySupervisor`와 `run_pass()`의 1~4, 8, 10단계. 접수만 한다. `af start`는 부르지 않고 `worker.reason = "build_disabled"` | 신뢰 작성자의 이슈가 공장 화면에 "대기 중"으로, 그 밖은 "무시됨"으로 보인다 | `cargo test -p af-desk-server --test factory_loop_e2e intake_` (T7, T8, T11) | S2, S4, H5 |
-| S6 | 빌드: `queued` → `af start` → board 관측 → `run.done` → `af publish` | 이슈가 PR이 된다 | `cargo test -p af-desk-server --test factory_loop_e2e build_` (T1의 앞 절반, T6, T6b, T12, T13) | S5, **H1~H4** |
+| S3 | (완료, #243 `b8a620f59` / `695f745e8`) `af-factory-core`: 상태, 사건, `next()`, `plan()`, 검사, 한도. `factory_loop_model.rs`와 변이 | 없음(토대) | `cargo test -p af-factory-core` 와 §5.1의 모델 명령(반례 0, 변이 18/18 검출) | 없음 |
+| S4 | (완료, #250 `5fd24d9c8` / `0a62a09a0`) 포트 트레이트, `GhCli`, `AfInvokerPort`, `FakeGithub`, `FakeAf`, `FakeClock`, `AFDESK_TEST_GH_BIN` | 없음(토대) | `cargo test -p af-desk-server factory::ports` | S3 |
+| S5 | (완료, #261 `614a42096`, 후속 #269 `642fb3dfd`; 일일 예산 입력·모드 게이트 #275 `d57b1c50f`) `FactorySupervisor`와 `run_pass()`의 1~4, 8, 10단계. 접수만 한다. `af start`는 부르지 않고 `worker.reason = "build_disabled"` | 신뢰 작성자의 이슈가 공장 화면에 "대기 중"으로, 그 밖은 "무시됨"으로 보인다 | `cargo test -p af-desk-server --test factory_loop_e2e intake_` (T7, T8, T11) | S2, S4, H5 |
+| S6 | 빌드: `queued` → `af start` → board 관측 → `run.done` → `af publish` | 이슈가 PR이 된다 | `cargo test -p af-desk-server --test factory_loop_e2e build_` (T1의 앞 절반, T6, T6b, T12, T13) | S5(완료), **H1–H3(`df-h2h3` 계약 개정 PR), H4(A1 `#236`·A2 `#251`·A3 `#256`–`#267` 완료)** |
 | S7 | 검사와 `ready`: 매니페스트, 크기, 보호 경로, CI, head 이동, INBOX | "병합 대기"가 INBOX에 온다. 큰 변경과 보호 경로는 사람에게 온다 | `cargo test -p af-desk-server --test factory_loop_e2e ready_` (T1, T9, T10) | S6 |
 | S8 | 일일 예산, 항목 상한, 연속 실패, kill switch 중단, Resume | 하루 지출이 묶이고, 멈추면 멈춘다 | `cargo test -p af-desk-server --test factory_loop_e2e safety_` (T2, T4, T5, T14) | S7, H6 |
 | S9 | 지표, scorecard 채우기, `af-factory-eval score` | 공장의 품질을 숫자로 본다 | `cargo test -p af-factory-core metrics` 와 `cargo run -p af-factory-eval -- score tools/factory-eval/fixtures` | S7 |
@@ -390,23 +390,23 @@ AGENTS.md 3항과 `IMPLEMENTER-GUIDE.md:80-94`에 따라 구현 전에 묻는다
 
 **H2. 공장 루프가 `af` 동사를 이어 부르는 것.**
 - 하려던 것: 루프가 `start` → (board에서 `run.done` 관측) → `publish`를 부른다.
-- 막는 것: "조작 하나는 `af` 호출 하나다. `af` 호출을 이어 붙이는 서비스를 만들지 않는다"(`IMPLEMENTER-GUIDE.md:63`). "데스크톱이 결과를 해석해 다른 af 호출을 잇지 않는다"(`CONTRACTS.md:617`). 한편 호스트의 붙이기·대기열·진행 루프는 board의 안정 필드로 판단할 수 있다(`CONTRACTS.md:1059`).
+- 막는 것: "조작 하나는 `af` 호출 하나다. `af` 호출을 이어 붙이는 서비스를 만들지 않는다"(`IMPLEMENTER-GUIDE.md:63`). "데스크톱이 결과를 해석해 다른 af 호출을 잇지 않는다"(`CONTRACTS.md:632` §7.2). 한편 호스트의 붙이기·대기열·진행 루프는 board의 안정 필드로 판단할 수 있다(`CONTRACTS.md:1164` §19).
 - 길: (가) 계약에 "공장 루프"를 호스트 루프의 하나로 적고, 부를 수 있는 동사를 `start`, `publish`, `abort`, `status`, `cost`로 닫는다. 각 호출의 근거는 직전 호출의 결과가 아니라 board다. §3.5의 "공장 장부는 사본이 아니다"는 해석도 같은 개정에 넣는다. (나) `af publish`를 사람의 조작으로 남긴다. 공장은 `run.done`에서 멈추고 INBOX에 "PR 열기"를 올린다. 계약 변경이 없지만 사람 손이 한 번 더 든다.
 
 **H3. 규칙으로 시작하는 것의 출처와 origin 표기.**
 - 하려던 것: 신뢰 작성자의 이슈를 사람의 승인 없이 `af start --origin issue:<번호>`로 시작한다.
-- 막는 것: `DESIGN.md:260`은 "사람이(또는 정해진 규칙이) 승인하면"이라고 하지만 `CONTRACTS.md:1013`은 `external` 출처의 시작을 막는다(역할을 깨우는 경우의 규칙이다). 설계가 적은 `issue:<저장소>#<번호>`는 코어의 origin 문법 `^[a-z]+:[A-Za-z0-9_-]{1,64}$`에 맞지 않는다(`af:crates/af-cli/src/start.rs:5886-5894`).
+- 막는 것: `DESIGN.md:260`은 "사람이(또는 정해진 규칙이) 승인하면"이라고 하지만 `CONTRACTS.md:1111`(§18.4)은 `external` 출처의 시작을 막는다(역할을 깨우는 경우의 규칙이다). 원래 설계가 적은 `issue:<저장소>#<번호>`는 코어의 origin 문법 `^[a-z]+:[A-Za-z0-9_-]{1,64}$`에 맞지 않는다(`af:crates/af-cli/src/start.rs:5886-5894`, `control.rs:47-60`).
 - 길: (가) "`software_factory` 모드 + 신뢰 작성자"를 정해진 규칙으로 계약에 적고 origin을 `issue:<번호>`로 정한다(원장이 저장소마다 있다). (나) 1차는 사람이 INBOX에서 항목마다 "시작"을 누른다. 계약 변경이 없고 무인 시작이 없다.
 
 **H4. Rust 서버가 띄운 run을 누가 `run.done`까지 미는가.**
 - 하려던 것: `af start` 뒤 run이 스스로 진행한다.
-- 막는 것: 계약의 붙이기 루프(`CONTRACTS.md:637-639`)는 옛 TS에 있었고(`HEAD:app/apps/server/src/af/attach-loop.ts`) Rust 서버에서는 찾지 못했다(`server:` 아래에 `"IDLE"` 카드 처리나 `scope exec` 호출부가 없다). 지금의 위임 경로가 실제 run을 끝까지 보낸 기록이 있는지는 `[미확인]`이다.
+- 막는 것: 계약의 붙이기 루프(`CONTRACTS.md:652-675` §7.3)는 옛 TS에 있었고(`HEAD:app/apps/server/src/af/attach-loop.ts`) 작성 당시 Rust 서버에서는 찾지 못했다(`server:` 아래에 `"IDLE"` 카드 처리나 `scope exec` 호출부가 없다). 지금의 위임 경로가 실제 run을 끝까지 보낸 기록이 있는지는 `[미확인]`이다.
 - 길: (가) S6 전에 사람이 실제 `af`로 위임 한 건을 돌려 확인한다. 끝까지 가면 그대로 쓴다. (나) 가지 않으면 붙이기 루프를 Rust로 옮기는 패키지를 S6 앞에 둔다. (다) `--managed`가 되는 Linux 호스트에서만 공장을 연다(`CONTRACTS.md:186`).
-- 설계와 슬라이스: `design/SPEC/notes/af-attach-loop-rust.md` (§2·§5 A1/A2. 결정 기록 §10 H4에 따라 길 (나)로 닫힌다).
+- 설계와 슬라이스: `design/SPEC/notes/af-attach-loop-rust.md` (§2·§5 A1/A2. 결정 기록 §10 H4에 따라 길 (나)로 닫혔고, A1 `#236`·A2 `#251`·A3 `#256`–`#267` 병합 완료).
 
 **H5. 헤드리스 호스트에서 `gh` 읽기 자격.**
 - 하려던 것: `gh issue list`, `gh pr view`를 서버가 부른다.
-- 막는 것: 헤드리스 호스트의 GitHub 자격은 `af publish` 호출에만 실린다(`CONTRACTS.md:612`, `server:features/af_cli/cli.rs:832-834`).
+- 막는 것: 헤드리스 호스트의 GitHub 자격은 `af publish` 호출에만 실린다(`CONTRACTS.md:627` §7.1, `server:features/af_cli/cli.rs:832-834`).
 - 길: (가) 1차 공장은 사용자가 `gh auth login`을 해 둔 기계에서만 켠다. 자격이 없으면 `worker.reason = "gh_unauthenticated"`를 보인다. 계약 변경 없음. (나) 읽기 전용 토큰을 같은 방식으로 `gh` 읽기 호출에 싣도록 §7.1을 넓힌다.
 
 **H6. 예산을 이유로 한 자동 중단.**
@@ -439,9 +439,9 @@ B의 코드는 `server:factory/github_gh.rs`, `loop_task.rs`의 주기 부분, `
 | R2 | `[미확인]` `af publish`가 만드는 PR 본문에 이슈 번호가 들어가는지(병합 때 이슈가 닫히는지) | 닫히지 않으면 항목이 `merged`인데 이슈가 열려 있다 | S6의 첫날 확인. 안 들어가면 `--title`에 번호를 넣는 것을 묻는다 |
 | R3 | `[미확인]` 코어 조합이 리뷰어를 빌더와 다른 프로바이더로 둘 수 있는지 | 옛 TS의 "다른 프로바이더 리뷰"가 약해진다 | 코어 조합 확인. 안 되면 리뷰 게이트 노트의 평가 루프로 보완한다 |
 | R4 | `[미확인]` 코어 정책의 `budget_usd`·`max_attempts`가 실제로 run을 끝내는지 | 예산 정지 뒤에도 run 하나가 계속 쓴다 | §4의 남는 위험. H6 |
-| R5 | `[미확인]` `af cost`의 출력에서 금액을 읽는 필드와 구독 로그인의 금액 표기 | 일일 예산을 금액으로 못 재면 토큰이나 run 수로 바꿔야 한다 | S8의 첫 작업 |
+| R5 | `[미확인]` 실제 구독 로그인(`claude`/`codex`) run에서 `af cost`(`af-cost/1`, `af:crates/af-cli/src/cost.rs:280-290, 479-485`)의 `summary.usd` vs `summary.known_usd` 값(`usd_missing > 0`이면 `summary.usd == null`) | 일일 예산을 금액으로 못 재면 토큰이나 run 수로 바꿔야 한다 | S8의 첫 작업 |
 | R6 | `[미확인]` 대상 저장소의 기본 브랜치 CI 상태. 이 저장소는 CI를 켠 뒤 main head 49개 중 36개가 붉었다(리뷰 게이트 노트 `:25`) | PR의 CI가 계속 붉으면 `ready`가 나오지 않고 연속 실패로 멈춘다 | 공장을 켜기 전 기본 브랜치를 초록으로. 켤 때 상태를 보이는 것을 S7에 넣는다 |
-| R7 | `[미확인]` `max_live_runs`를 정하지 않은 프로젝트에서 `af start`가 어떻게 답하는지(`CONTRACTS.md:954`의 "없으면 2"가 기본값인지 종료 코드인지) | 종료 코드라면 설정 안내가 필요하다 | S6의 첫날 확인 |
+| R7 | `[미확인]` `max_live_runs`를 정하지 않은 프로젝트에서 `af start`가 어떻게 답하는지(`CONTRACTS.md:1052` §16.7의 "없으면 2"가 기본값인지 종료 코드인지) | 종료 코드라면 설정 안내가 필요하다 | S6의 첫날 확인 |
 | R8 | `[미확인]` 웹 공장 화면이 지금 Rust 서버에서 실제로 어떻게 보이는지 | S1의 웹 안내 범위 | S1에서 실행해 확인 |
 | R9 | `[미확인]` 이슈 조회 주기(5분)가 `gh`의 호출 한도에 주는 부담 | 프로젝트가 많으면 조정이 필요하다 | S5에서 호출 수를 기록 |
 | R10 | S2가 고치는 파일이 104개다 | 다른 브랜치와 충돌한다 | 다른 작업이 적을 때 한 번에 넣는다 |
@@ -455,10 +455,10 @@ B의 코드는 `server:factory/github_gh.rs`, `loop_task.rs`의 주기 부분, `
 | # | 결정 | 근거 |
 |---|---|---|
 | H1 | (가) 설계 변경 절차(`IMPLEMENTER-GUIDE.md` §8)로 T9를 부분 개정하고 1차 범위를 M7의 첫 요소로 연다 | (나)는 S5에서 멈춰 공장이 접수만 보인다. 사용자 목표와 맞지 않는다 |
-| H2 | (가) 계약에 공장 루프를 호스트 루프의 하나로 적고 부를 수 있는 동사를 `start`, `publish`, `abort`, `status`, `cost`로 닫는다. 각 호출의 근거는 board다 | 호스트 루프가 board의 안정 필드로 판단하는 길은 이미 있다(`CONTRACTS.md:1059`). (나)는 PR마다 사람 조작이 필요하다 |
+| H2 | (가) 계약에 공장 루프를 호스트 루프의 하나로 적고 부를 수 있는 동사를 `start`, `publish`, `abort`, `status`, `cost`로 닫는다. 각 호출의 근거는 board다 | 호스트 루프가 board의 안정 필드로 판단하는 길은 이미 있다(`CONTRACTS.md:1164` §19). (나)는 PR마다 사람 조작이 필요하다 |
 | H3 | (가) "`software_factory` 모드 + 신뢰 작성자"를 정해진 규칙으로 계약에 적고 origin을 `issue:<번호>`로 정한다 | 코어 origin 문법에 맞는다(`af:crates/af-cli/src/start.rs:5886-5894`). (나)는 무인 시작이 없다 |
 | H4 | 붙이기 루프를 Rust로 옮기는 설계를 먼저 한다(별도 문서 `af-attach-loop-rust.md`). S6은 그 뒤다 | `CONTRACTS.md` §7.3 붙이기 루프가 Rust 서버에 없다(`server-rs/crates/af-desk-server/src`에 `scope exec`·`"IDLE"` 처리 없음). 옛 TS에는 `attach-loop.ts` 1,146줄이 있었다(`bf7a25fde:app/apps/server/src/af/attach-loop.ts`) |
 | H5 | (가) `gh auth login`을 해 둔 기계에서만 켠다. 자격이 없으면 `worker.reason = "gh_unauthenticated"` | 계약 변경 없음 |
 | H6 | (가) 예산 초과는 중단하지 않고 `held`와 INBOX로 알린다 | `af abort --cause`는 `user|hold`뿐이다(`CONTRACTS.md:210`). 계약 변경 없음 |
 
-H2·H3의 계약 개정 문구는 H4 설계가 나온 뒤 한 번에 쓴다. S1(작업자 상태 표시)은 계약과 무관해 먼저 진행한다.
+2026-12-06 반영 완료 (`df-h2h3`, 사용자 승인 안 A — 닫힌 5동사 `status`·`cost`·`start`·`publish`·`abort`, `af merge` 등 나머지 금지): H4(Rust 붙이기 루프 A1 `#236`·A2 `#251`·A3 `#256`–`#267`)와 S1–S5(`#216`, `#219`, `#243`, `#250`, `#261`, `#269`)가 병합된 뒤, H1·H2·H3 계약 개정(`CONTRACTS.md` §7.7 신설 및 §1·§7.1·§7.2·§18.4·§19·§20.2·§26.3·§26.4 개정, `DESIGN.md` T9 부분 개정·T11·§0.8·§13, `M1.md`, `IMPLEMENTER-GUIDE.md` §3 규칙 8·§8, `ADR-0002` §2.3, `design/model/factory_loop_output.txt`)을 한 PR로 반영했다. 이 PR이 병합되면 S6(빌드)에 착수한다.

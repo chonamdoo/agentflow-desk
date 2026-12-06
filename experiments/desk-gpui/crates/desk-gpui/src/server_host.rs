@@ -3039,7 +3039,6 @@ mod tests {
             command_line: cmd.clone(),
         };
 
-        // Stale dead PID cleans backend.json + matching server.json + matching desk.server.lock.
         write_desktop_backend_record(&home, &rec).unwrap();
         fs::write(home.join("server.json"), r#"{"pid":987654}"#).unwrap();
         fs::write(home.join("desk.server.lock"), "987654\n").unwrap();
@@ -3059,7 +3058,6 @@ mod tests {
         assert!(!home.join("server.json").exists());
         assert!(!home.join("desk.server.lock").exists());
 
-        // Protected PID is refused without signaling.
         let protected = DesktopBackendRecord {
             pid: std::process::id(),
             ..rec.clone()
@@ -3084,7 +3082,6 @@ mod tests {
         );
         assert!(protected_deps.signals.lock().unwrap().is_empty());
 
-        // TOCTOU PID reuse between SIGTERM and SIGKILL aborts SIGKILL escalation.
         write_desktop_backend_record(&home, &rec).unwrap();
         let toctou_deps = FakeRecoveryDeps {
             alive: std::sync::Mutex::new(vec![true]),

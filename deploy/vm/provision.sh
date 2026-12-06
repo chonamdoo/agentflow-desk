@@ -124,7 +124,6 @@ run_check() {
 
   check_item "boot-guard system unit matches" bash -c "diff -u <(sed 's/__AFDESK_UID__/${uid}/g' '$SCRIPT_DIR/systemd/system/afdesk-boot-guard.service') '$BOOT_GUARD_DST' >/dev/null"
   check_item "user@uid drop-in matches" cmp -s "$SCRIPT_DIR/systemd/system/user@.service.d/afdesk-boot-guard.conf" "/etc/systemd/system/user@${uid}.service.d/afdesk-boot-guard.conf"
-  check_item "user unit afdesk-runner.service matches" cmp -s "$SCRIPT_DIR/systemd/user/afdesk-runner.service" /etc/systemd/user/afdesk-runner.service
   check_item "user unit afdesk-server.service matches" cmp -s "$SCRIPT_DIR/systemd/user/afdesk-server.service" /etc/systemd/user/afdesk-server.service
   check_item "user unit afdesk-reconcile-all.service matches" cmp -s "$SCRIPT_DIR/systemd/user/afdesk-reconcile-all.service" /etc/systemd/user/afdesk-reconcile-all.service
   check_item "user unit afdesk-reconcile-all.timer matches" cmp -s "$SCRIPT_DIR/systemd/user/afdesk-reconcile-all.timer" /etc/systemd/user/afdesk-reconcile-all.timer
@@ -254,7 +253,7 @@ install -m 0644 -o root -g root \
   "/etc/systemd/system/user@${AFDESK_UID}.service.d/afdesk-boot-guard.conf"
 
 install -d -m 0755 -o root -g root /etc/systemd/user
-for unit in afdesk-runner.service afdesk-server.service afdesk-reconcile-all.service afdesk-reconcile-all.timer; do
+for unit in afdesk-server.service afdesk-reconcile-all.service afdesk-reconcile-all.timer; do
   install -m 0644 -o root -g root "$SCRIPT_DIR/systemd/user/$unit" "/etc/systemd/user/$unit"
 done
 
@@ -271,11 +270,11 @@ fi
 sudo -u "$AFDESK_USER" env HOME="$AFDESK_HOME" XDG_RUNTIME_DIR="/run/user/$AFDESK_UID" \
   systemctl --user daemon-reload
 sudo -u "$AFDESK_USER" env HOME="$AFDESK_HOME" XDG_RUNTIME_DIR="/run/user/$AFDESK_UID" \
-  systemctl --user enable afdesk-runner.service afdesk-server.service afdesk-reconcile-all.timer >/dev/null
+  systemctl --user enable afdesk-server.service afdesk-reconcile-all.timer >/dev/null
 
 if [ -f /run/afdesk/start-ok ]; then
   sudo -u "$AFDESK_USER" env HOME="$AFDESK_HOME" XDG_RUNTIME_DIR="/run/user/$AFDESK_UID" \
-    systemctl --user start afdesk-runner.service afdesk-server.service afdesk-reconcile-all.timer
+    systemctl --user start afdesk-server.service afdesk-reconcile-all.timer
 fi
 
 echo "provision.sh: complete (mode=$(cat /run/afdesk/mode 2>/dev/null || echo unknown))"

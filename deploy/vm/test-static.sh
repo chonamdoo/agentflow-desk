@@ -78,7 +78,6 @@ assert_not_grep "versions.env has no 'latest'" 'latest' "$SCRIPT_DIR/versions.en
 BOOT_UNIT="$SCRIPT_DIR/systemd/system/afdesk-boot-guard.service"
 USER_DROPIN="$SCRIPT_DIR/systemd/system/user@.service.d/afdesk-boot-guard.conf"
 SERVER_UNIT="$SCRIPT_DIR/systemd/user/afdesk-server.service"
-RUNNER_UNIT="$SCRIPT_DIR/systemd/user/afdesk-runner.service"
 RECON_SVC="$SCRIPT_DIR/systemd/user/afdesk-reconcile-all.service"
 RECON_TMR="$SCRIPT_DIR/systemd/user/afdesk-reconcile-all.timer"
 
@@ -90,13 +89,13 @@ assert_grep "boot-guard Before=user@" '^Before=user@__AFDESK_UID__\.service$' "$
 assert_grep "user@.service drop-in Requires=afdesk-boot-guard.service" '^Requires=afdesk-boot-guard\.service$' "$USER_DROPIN"
 assert_grep "user@.service drop-in After=afdesk-boot-guard.service" '^After=afdesk-boot-guard\.service$' "$USER_DROPIN"
 
-for u in "$SERVER_UNIT" "$RUNNER_UNIT" "$RECON_SVC" "$RECON_TMR"; do
+for u in "$SERVER_UNIT" "$RECON_SVC" "$RECON_TMR"; do
   name=$(basename "$u")
   assert_grep "$name ConditionUser=afdesk" '^ConditionUser=afdesk$' "$u"
   assert_grep "$name ConditionPathExists=/run/afdesk/start-ok" '^ConditionPathExists=/run/afdesk/start-ok$' "$u"
 done
 
-for u in "$SERVER_UNIT" "$RUNNER_UNIT" "$RECON_SVC"; do
+for u in "$SERVER_UNIT" "$RECON_SVC"; do
   name=$(basename "$u")
   assert_grep "$name UMask=0022" '^UMask=0022$' "$u"
   assert_not_grep "$name has no AGENT_FLOW_STATE_ROOT" 'AGENT_FLOW_STATE_ROOT' "$u"
@@ -112,8 +111,15 @@ assert_not_grep "server unit does not pass legacy --no-open flag" '--no-open' "$
 assert_not_grep "server unit does not pass legacy --tailscale-mobile flag" '--tailscale-mobile' "$SERVER_UNIT"
 assert_grep "server unit Restart=always" '^Restart=always$' "$SERVER_UNIT"
 assert_not_grep "server unit does not enable remoteAccess" 'AFDESK_REMOTE_ACCESS' "$SERVER_UNIT"
-assert_not_grep "runner unit does not receive CODEDEN_GIT_CREDENTIAL_FILE" 'CODEDEN_GIT_CREDENTIAL_FILE' "$RUNNER_UNIT"
-assert_grep "runner unit guards legacy runner.js existence" '^ConditionPathExists=/opt/afdesk/app/apps/cli/dist/runner\.js$' "$RUNNER_UNIT"
+if [ ! -e "$SCRIPT_DIR/systemd/user/afdesk-runner.service" ]; then
+  pass "legacy afdesk-runner.service is removed"
+else
+  fail "legacy afdesk-runner.service must stay removed"
+fi
+assert_not_grep "server unit does not reference legacy afdesk-runner.service" 'afdesk-runner\.service' "$SERVER_UNIT"
+assert_not_grep "provision.sh does not reference legacy afdesk-runner.service" 'afdesk-runner\.service' "$SCRIPT_DIR/provision.sh"
+assert_not_grep "check-scope.sh does not reference legacy afdesk-runner.service" 'afdesk-runner\.service' "$SCRIPT_DIR/check-scope.sh"
+assert_not_grep "check-state-root.sh does not reference legacy afdesk-runner.service" 'afdesk-runner\.service' "$SCRIPT_DIR/check-state-root.sh"
 
 if python3 - "$SERVER_UNIT" <<'PY'
 import shlex, sys

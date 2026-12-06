@@ -1,15 +1,21 @@
+mod coords;
 mod fixtures;
 mod registry;
 mod rules;
 mod runner;
 mod selftest;
+mod sheet;
 mod static_layer;
 mod tree;
 
-use crate::theme::ThemeMode;
-use registry::{GalleryEntry, Viewport};
+use std::path::PathBuf;
 
-const USAGE: &str = "usage: desk-gpui --gallery <check|list|static|selftest> [--only <pattern>] [--viewport <W>x<H>] [--theme dark|light] [--json <path>]";
+use crate::theme::ThemeMode;
+use coords::KeyFilter;
+use registry::{GalleryEntry, Viewport};
+use sheet::DiffArgs;
+
+const USAGE: &str = "usage: desk-gpui --gallery <check|list|static|selftest|diff> [--only <pattern>] [--viewport <W>x<H>] [--theme dark|light] [--json <path>]";
 
 pub struct Selection {
     pub only: Option<String>,
@@ -37,10 +43,11 @@ impl Selection {
 }
 
 enum Command {
-    Check,
-    List,
+    Check(Selection),
+    List(Selection),
     Static,
     Selftest,
+    Diff(DiffArgs),
 }
 
 pub fn dispatch(args: &[String]) -> Option<i32> {
@@ -49,10 +56,11 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
         return None;
     }
     Some(match parse(rest) {
-        Ok((Command::Check, selection)) => runner::check(selection),
-        Ok((Command::List, selection)) => runner::list(&selection),
-        Ok((Command::Static, _)) => static_layer::check(),
-        Ok((Command::Selftest, _)) => selftest::run(),
+        Ok(Command::Check(selection)) => runner::check(selection),
+        Ok(Command::List(selection)) => runner::list(&selection),
+        Ok(Command::Static) => static_layer::check(),
+        Ok(Command::Selftest) => selftest::run(),
+        Ok(Command::Diff(diff_args)) => sheet::run_diff(diff_args),
         Err(message) => {
             eprintln!("gallery: {message}");
             eprintln!("{USAGE}");
@@ -61,16 +69,27 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     })
 }
 
-fn parse(args: &[String]) -> Result<(Command, Selection), String> {
+fn parse(args: &[String]) -> Result<Command, String> {
     let mut iter = args.iter();
-    let command = match iter.next().map(String::as_str) {
-        Some("check") => Command::Check,
-        Some("list") => Command::List,
-        Some("static") => Command::Static,
-        Some("selftest") => Command::Selftest,
-        Some(other) => return Err(format!("unknown command `{other}`")),
-        None => return Err("missing command".to_string()),
-    };
+    let sub = iter.next().map(String::as_str);
+    match sub {
+        Some("check") => Ok(Command::Check(parse_selection(iter)?)),
+        Some("list") => Ok(Command::List(parse_selection(iter)?)),
+        Some("static") => {
+            parse_selection(iter)?;
+            Ok(Command::Static)
+        }
+        Some("selftest") => {
+            parse_selection(iter)?;
+            Ok(Command::Selftest)
+        }
+        Some("diff") => Ok(Command::Diff(parse_diff(iter)?)),
+        Some(other) => Err(format!("unknown command `{other}`")),
+        None => Err("missing command".to_string()),
+    }
+}
+
+fn parse_selection<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<Selection, String> {
     let mut selection = Selection {
         only: None,
         viewport: None,
@@ -95,7 +114,82 @@ fn parse(args: &[String]) -> Result<(Command, Selection), String> {
             other => return Err(format!("unknown flag `{other}`")),
         }
     }
-    Ok((command, selection))
+    Ok(selection)
+}
+
+fn parse_diff<'a>(mut iter: impl Iterator<Item = &'a String>) -> Result<DiffArgs, String> {
+    let mut base_tree: Option<PathBuf> = None;
+    let mut head_tree: Option<PathBuf> = None;
+    let mut base_sha: Option<String> = None;
+    let mut head_sha: Option<String> = None;
+    let mut head_dirty = false;
+    let mut macos_version: Option<String> = None;
+    let mut scale: Option<f32> = None;
+    let mut gpui_version: Option<String> = None;
+    let mut sheet_dir: Option<PathBuf> = None;
+    let mut hard_failures: usize = 0;
+    let mut filter = KeyFilter::default();
+
+    while let Some(flag) = iter.next() {
+        if flag == "--head-dirty" {
+            head_dirty = true;
+            continue;
+        }
+        let value = iter
+            .next()
+            .ok_or_else(|| format!("`{flag}` needs a value"))?;
+        match flag.as_str() {
+            "--base-tree" => base_tree = Some(PathBuf::from(value)),
+            "--head-tree" => head_tree = Some(PathBuf::from(value)),
+            "--base-sha" => base_sha = Some(value.clone()),
+            "--head-sha" => head_sha = Some(value.clone()),
+            "--macos" => macos_version = Some(value.clone()),
+            "--scale" => {
+                let parsed = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("scale `{value}` is not a number"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(format!("scale `{value}` must be a finite positive number"));
+                }
+                scale = Some(parsed);
+            }
+            "--gpui" => gpui_version = Some(value.clone()),
+            "--sheet-dir" => sheet_dir = Some(PathBuf::from(value)),
+            "--hard-failures" => {
+                hard_failures = value
+                    .parse::<usize>()
+                    .map_err(|_| format!("hard-failures `{value}` is not a number"))?;
+            }
+            "--only" => {
+                if value != "*" {
+                    filter.only = Some(value.clone());
+                }
+            }
+            "--viewport" => {
+                let vp = parse_viewport(value)?;
+                filter.viewport = Some((vp.width, vp.height));
+            }
+            "--theme" => match value.as_str() {
+                "dark" | "light" => filter.theme = Some(value.clone()),
+                other => return Err(format!("unknown theme `{other}`")),
+            },
+            other => return Err(format!("unknown flag `{other}`")),
+        }
+    }
+
+    Ok(DiffArgs {
+        base_tree: base_tree.ok_or("diff requires --base-tree")?,
+        head_tree: head_tree.ok_or("diff requires --head-tree")?,
+        base_sha: base_sha.ok_or("diff requires --base-sha")?,
+        head_sha: head_sha.ok_or("diff requires --head-sha")?,
+        head_dirty,
+        macos_version: macos_version.ok_or("diff requires --macos")?,
+        scale: scale.ok_or("diff requires --scale")?,
+        gpui_version: gpui_version.ok_or("diff requires --gpui")?,
+        sheet_dir: sheet_dir.ok_or("diff requires --sheet-dir")?,
+        hard_failures,
+        filter,
+    })
 }
 
 fn parse_viewport(value: &str) -> Result<Viewport, String> {
@@ -111,7 +205,7 @@ fn parse_viewport(value: &str) -> Result<Viewport, String> {
     Ok(Viewport { width, height })
 }
 
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(super) fn glob_match(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let (mut p, mut t) = (0, 0);
@@ -164,7 +258,7 @@ mod tests {
 
     #[test]
     fn parse_reads_command_and_selection() {
-        let Ok((command, selection)) = parse(&args(&[
+        let Ok(Command::Check(selection)) = parse(&args(&[
             "check",
             "--only",
             "bots.chat/*",
@@ -177,21 +271,43 @@ mod tests {
         ])) else {
             panic!("valid arguments were rejected");
         };
-        assert!(matches!(command, Command::Check));
         assert_eq!(selection.only.as_deref(), Some("bots.chat/*"));
         let viewport = selection.viewport.map(|v| (v.width, v.height));
         assert_eq!(viewport, Some((1024.0, 700.0)));
         assert_eq!(selection.theme, Some(ThemeMode::Light));
         assert_eq!(selection.json_out.as_deref(), Some("tree.json"));
-        assert!(matches!(parse(&args(&["list"])), Ok((Command::List, _))));
-        assert!(matches!(
-            parse(&args(&["static"])),
-            Ok((Command::Static, _))
-        ));
-        assert!(matches!(
-            parse(&args(&["selftest"])),
-            Ok((Command::Selftest, _))
-        ));
+        assert!(matches!(parse(&args(&["list"])), Ok(Command::List(_))));
+        assert!(matches!(parse(&args(&["static"])), Ok(Command::Static)));
+        assert!(matches!(parse(&args(&["selftest"])), Ok(Command::Selftest)));
+        let Ok(Command::Diff(diff)) = parse(&args(&[
+            "diff",
+            "--base-tree",
+            "base.json",
+            "--head-tree",
+            "head.json",
+            "--base-sha",
+            "aaa",
+            "--head-sha",
+            "bbb",
+            "--macos",
+            "27.2.1",
+            "--scale",
+            "2",
+            "--gpui",
+            "0.2.2",
+            "--sheet-dir",
+            "sheet",
+            "--head-dirty",
+            "--hard-failures",
+            "1",
+            "--only",
+            "settings.general/*",
+        ])) else {
+            panic!("valid diff arguments were rejected");
+        };
+        assert!(diff.head_dirty);
+        assert_eq!(diff.hard_failures, 1);
+        assert_eq!(diff.filter.only.as_deref(), Some("settings.general/*"));
     }
 
     #[test]
@@ -205,8 +321,36 @@ mod tests {
             &["check", "--viewport", "wide x700"][..],
             &["check", "--theme", "blue"][..],
             &["check", "--zoom", "2"][..],
+            &["diff"][..],
+            &["diff", "--base-tree", "base.json"][..],
         ] {
             assert!(parse(&args(bad)).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parse_diff_rejects_non_positive_or_non_finite_scale() {
+        for bad_scale in ["0", "-2", "NaN", "inf", "-inf"] {
+            let result = parse(&args(&[
+                "diff",
+                "--base-tree",
+                "base.json",
+                "--head-tree",
+                "head.json",
+                "--base-sha",
+                "aaa",
+                "--head-sha",
+                "bbb",
+                "--macos",
+                "27.2.1",
+                "--scale",
+                bad_scale,
+                "--gpui",
+                "0.2.2",
+                "--sheet-dir",
+                "sheet",
+            ]));
+            assert!(result.is_err(), "accepted scale `{bad_scale}`");
         }
     }
 }

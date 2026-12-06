@@ -70,7 +70,7 @@
 | `project.json` (M1) | `<common>/agent-flow/project.json`. 그 저장소가 등록된 상태 뿌리(§25.1) |
 | 영수증 | `<run 디렉터리>/scope/<잎>.json`(§4.4). 상태 뿌리가 아니라 run 디렉터리에 둔다 |
 | `afx` | `af`를 가리키는 심볼릭 링크. `argv[0]`으로 동작이 달라지지 않는다 |
-| origin | run과 시작 요청의 꼬리표. `^[a-z]+:[A-Za-z0-9_-]{1,64}$`. 카드는 `card:<id>` |
+| origin | run과 시작 요청의 꼬리표. `^[a-z]+:[A-Za-z0-9_-]{1,64}$`(`af:crates/af-cli/src/control.rs` `valid_origin`). 카드는 `card:<id>`, 봇 위임은 `bot:<stepId>`(§26.2), 공장 루프의 GitHub 이슈는 `issue:<번호>`(§7.7, `<번호>`는 양의 십진 정수) |
 
 ---
 
@@ -620,7 +620,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - 실행 파일은 `tools.lock.json`의 `af.path`다(기계 층의 진입 실행 파일, §25). `PATH`를 찾지 않는다.
 - **상태 뿌리는 데스크톱이 정하지 않는다.** 서버는 뜰 때 `af state-root`(§25.1)를 **사용자의 로그인 셸 환경에서**(`af tools resolve`와 같은 방법, §14) 한 번 불러 그 출력(`resolved`)을 얻고, 그 뒤의 모든 호출에 `AGENT_FLOW_STATE_ROOT=<그 값>`으로 넘긴다. 정하는 규칙은 af 안에만 있고, 데스크톱은 터미널이 얻었을 값을 옮길 뿐이다. 서버 자신의 환경에 `AGENT_FLOW_STATE_ROOT`가 있으면(시험, 사용자의 명시) 그것이 먼저다. 6.1판의 "호출기가 상태 뿌리를 명시한다"는 이 뜻으로 바뀐다.
-- `human: true`인 호출에만 `AF_HUMAN_SURFACE=1`을 붙인다(§5.3). 투영기, 붙이기 루프, PM의 도구에서 온 호출에는 붙이지 않는다.
+- `human: true`인 호출에만 `AF_HUMAN_SURFACE=1`을 붙인다(§5.3). 투영기, 붙이기 루프(§7.3), 공장 루프(§7.7), PM의 도구에서 온 호출에는 붙이지 않는다.
 - `onLine`: af가 끝나기 전에 낸 줄을 넘긴다. `start`는 `{"requested":…}` 줄에서 응답하고, 호출기는 그 프로세스를 끝까지 지켜본다(결과는 로그와 다음 스냅숏으로 드러난다).
 - 기한: 쓰기 60초(`start`는 600초, `hold --global`은 600초), 읽기 10초. 넘으면 SIGTERM, 2초 뒤 SIGKILL. 감독자를 띄우는 `spawn_af_supervised`(`scopeExecArgv` 전용)는 기한 없이 실행하는 예외이며 서버 정상 종료 시 감독자 프로세스에만 SIGTERM을 보낸다.
 - 호출마다 `<home>/af-calls.jsonl`에 `{"seq","kind","argv","exe","code","human"}` 한 줄.
@@ -629,7 +629,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 ### 7.2 변환표
 
-`server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`(`build_af_op_argv`). 화면 조작 하나에 af 호출 하나다. 조작 목록은 `M1.md` §4. 응답은 af의 종료 코드와 표준 출력을 그대로 담는다. 데스크톱이 결과를 해석해 다른 af 호출을 잇지 않는다. 승인·결정·spec 조작의 인자는 화면이 만들지 않고 `af-board/1`의 `actions[].argv`를 그대로 쓴다(§19).
+`server-rs/crates/af-desk-server/src/features/af_cli/cli.rs`(`build_af_op_argv`). 화면 조작 하나에 af 호출 하나다. 조작 목록은 `M1.md` §4. 응답은 af의 종료 코드와 표준 출력을 그대로 담는다. 화면 조작 경로에서 데스크톱이 결과를 해석해 다른 af 호출을 잇지 않는다. 호스트 루프(§7.3 붙이기 루프, §7.7 공장 루프 등)도 직전 호출의 결과를 이어 붙이지 않고, 각 절이 닫은 범위 안에서 board를 근거로 단발 호출만 낸다. 승인·결정·spec 조작의 인자는 화면이 만들지 않고 `af-board/1`의 `actions[].argv`를 그대로 쓴다(§19).
 
 - **화면의 표시 규칙과 취소 대상 고정 (모델 12, #135).**
   1. **카드는 `card_state` 그대로 그린다.** 종료 코드 `0`으로 카드를 `CANCELLED`로 바꾸지 않는다(이미 완료된 run에도 `0` + `{"already":"done"}`이 온다).
@@ -712,6 +712,37 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **`ssh-attach` 기기 세션 교환.** 설치 토큰은 VM을 떠나지 않는다. 데스크톱 클라이언트는 포워드 전용 SSH 키(VM의 root 소유 `/etc/ssh/authorized_keys.d/afdesk`에서 `restrict,port-forwarding,permitopen="127.0.0.1:4327",command="codeden session issue --scope desktop:attach --json"`으로 제한)로 일회용 코드(120초, 1회)와 `{instanceId, version}`을 받고, `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:<lp>:127.0.0.1:4327` 뒤 포워드 너머 `GET /api/health`의 `instanceId`·`version`이 일치할 때만 `POST /api/auth/device/exchange`로 `HttpOnly`·`SameSite=Strict` 쿠키(12시간, 요청 `Origin` 결속, 메모리 전용 세션 파티션)를 받는다. 포워드 실패 시 로컬 서버를 대신 띄우지 않으며, SSH 프로세스가 죽으면 클라이언트가 해당 파티션의 요청을 즉시 차단한다. 데스크톱 클라이언트는 로컬에서 `af`를 실행하지 않는다(`zero-local-af`).
 - **Tailscale Serve의 수명.** 헤드리스 호스트는 "Serve를 원함"을 `<home>`에 기록해 두고, 서버 기동 시 모드(§26.4)에 따라 `normal`·`boot-hold`에서는 이전 잔여 매핑 정리 뒤 Serve를 복원하고, `quarantine`·`adopting`에서는 부팅 가드가 `tailscale serve reset`을 실행한다.
+
+### 7.7 공장 루프 (호스트 루프, M7 1차, H2·H3)
+
+공장 루프(`server-rs/crates/af-desk-server/src/factory/`, `af-factory-core`)는 붙이기 루프(§7.3)와 나란히 두는 **호스트 루프**다. 프로젝트마다 하나가 돌며, 상태를 바꾸는 유일한 경로가 `af` 동사이고 코딩 완료의 유일한 진실이 `run.done`이라는 원칙(§2.1, §26.1)을 유지한다.
+
+- **단일 호출기와 주체.** 공장 루프의 모든 `af` 호출은 §7.1 단일 호출기(`cli.rs`)만 거치며 `human: false`(`AF_HUMAN_SURFACE=1` 미부착, 코어 유도 주체 `Ci`, §5.3)로 부른다. 공장 루프는 워커 프로세스를 직접 띄우지 않고 `af start`에 `--host <이 호스트 id>`(§15.3의 읽기 전용 `af host id`로 확보, 미확보 시 시작 거절)를 실어 붙이기 루프(§7.3)가 `IDLE` 카드에 워커를 붙이게 둔다.
+- **닫힌 동사 집합과 금지 동사.** 공장 루프가 부를 수 있는 `af` 동사는 다음 다섯 종으로 닫는다(호출기 공통의 읽기 전용 `af host id` 확보와 읽기 전용 `git diff`는 제외):
+  - **`status`**: `af status --board`(§3.7·§19 관측), `af status --run <run> --summary`(§3.7 완료 sha 조회). 읽기 전용·무잠금.
+  - **`cost`**: `af cost --since <RFC3339>` 또는 `af cost --run <run>`(`af:crates/af-cli/src/cost.rs`, `af-cost/1`). 읽기 전용·무잠금. 일일·항목 예산 집계에 읽을 세부 필드 해석은 구현 단계(S8 R5 실측)에서 고정하며, 예산 초과 시에도 `af abort`를 보내지 않고 보류(`held`)와 INBOX로만 알린다(H6).
+  - **`start`**: `af start --request-id <uuid> --origin issue:<번호> --host <호스트 id> --title <글> [--provider claude|codex] [--composition <이름>] <작업>`.
+  - **`publish`**: `af publish --run <run>`(§3.8). 헤드리스 호스트의 `publish` 전용 자격 경계는 §7.1을 그대로 따르며, 1차 공장의 GitHub 읽기(`gh`)는 사용자가 `gh auth login`을 해 둔 기계에서만 연다(H5; 미인증 시 `worker.reason = "gh_unauthenticated"`).
+  - **`abort`**: `af abort --run <run> --cause user`(§3.5). 전역 또는 프로젝트 `kill switch`로 미발행 빌드를 멈출 때만 부른다. `--cause` 집합(`user|hold`, §3.5)은 넓히지 않는다.
+  - **금지 동사.** **`af merge --expect`(§16.6, 사람 주체 전용 — 1차 자동 병합 금지, `autoMerge: true`는 `409 auto_merge_unavailable`)**, `continue`(특히 `--approve`), `spec approve`, `decision answer`, `pause`, `resume`, `hold`, `project`, `install`, `gc`, `review set`, `skill`·`stack` 쓰기 동사 등 위 다섯 종 밖의 모든 `af` 동사는 공장 루프가 부를 수 없다. 자동 병합은 3차(S12)에서 §16.6 별도 계약 개정 뒤에만 연다.
+- **호출의 유일한 근거는 `board`.** 공장 루프는 직전 `af` 호출의 표준 출력이나 서버 DB 행을 근거로 다음 `af` 동사를 이어 부르지 않는다. 모든 쓰기 호출은 해당 pass에서 새로 읽은 `af status --board`의 **안정 필드**(§19; 진단 필드 금지)로 전제를 확인한 뒤 단발 멱등 호출로 낸다:
+  1. `af start`: board에 같은 `origin`의 끝나지 않은 run과 `queued` 요청이 없고 `control.hold == null`일 때만 부른다. `--request-id`는 호출 전에 항목에 먼저 기록하고 재시도·복구 시 같은 값을 재사용한다(§3.4 멱등성, I2). 일시적 거절(`busy`, `on_hold`, `at_capacity`, §3.4)은 실패로 세지 않는다.
+  2. `af publish`: board가 해당 run의 `desired == "done"`을 보이고 `prs[]`에 그 run의 PR이 없을 때만 부른다(I3; §3.8 멱등성). 종료 코드 0이나 워커 프로세스 종료는 완료가 아니다(§7.5 P3).
+  3. `af abort`: 전역·프로젝트 `kill switch`가 켜져 있고, board가 해당 run을 미종결(`desired`가 `done`도 `aborted`도 아님)이면서 `prs[]`에 열린 PR이 없는 상태로 보일 때만 부른다(I6).
+- **`origin` 표기 (`issue:<번호>`).** 공장 루프의 GitHub 이슈 `origin`은 **`issue:<번호>`**(`<번호>`는 양의 십진 정수)로 고정한다. 원장이 저장소마다 따로 있으므로 저장소 이름을 넣지 않으며, 코어 문법 `^[a-z]+:[A-Za-z0-9_-]{1,64}$`(§1, `af:crates/af-cli/src/control.rs` `valid_origin`, `af:crates/af-cli/src/start.rs` `validate_start_args`)을 만족한다. 서버 DB 중복 방지 색인의 `work_key`(`issue:<owner/repo>#<번호>`)는 DB 내부 열이며 `--origin`으로 넘기지 않는다. 같은 `origin`에는 끝나지 않은 run이 하나뿐이다(§3.4 4단계 `conflict_state`).
+- **무인 시작 규칙 (`software_factory` 모드 + 신뢰 작성자).** 아래 조건을 모두 채울 때만 사람의 항목별 시작 조작 없이 `af start --origin issue:<번호>`를 허용한다:
+  1. 프로젝트 자율 모드가 `software_factory`(1차 호환으로 동일하게 동작하는 `dark_factory` 포함; `manual`·`assisted`는 거부), 전역 `factory.enabled == true`, 양의 일일 예산(`dailyBudgetUsd > 0`)이 설정돼 있다.
+  2. 이슈 작성자가 **신뢰 작성자**(로그인된 `gh` 계정 또는 프로젝트 `limits.trustedAuthors`, 대소문자 무시 일치)이거나, 비신뢰 작성자 이슈를 사람이 `POST /api/projects/:id/factory/admit`로 명시 승인(`trust = admitted`)했다. 비신뢰 작성자 이슈는 `ignored`로 남기고 `af` 호출 0건이다.
+  3. 공장을 켠 시각 이후 열린 이슈이거나 `af-factory` 라벨이 붙어 있다. 이슈 제목과 본문은 "신뢰하지 않는 외부 입력"으로 표시해 넘긴다.
+  4. 사람이 중단한 run(`aborted`)은 자동 재시도 0회이며 사람의 명시적 `Retry` 전까지 다시 시작하지 않는다. `kill switch`로 중단된 항목은 사람의 명시적 `Resume` 전까지 다시 시작하지 않는다(I4, X19).
+  이 규칙은 §7.7 공장 루프에만 적용하며, §18.4의 역할 세션(`wakeRole`) 출처 금지(`external`, `schedule`)를 완화하지 않는다.
+- **정지 장치 상호작용 (`boot-hold` · `estop` · `kill switch` · 코어 `hold`).** pass 문지기의 정지 우선순위는 **`boot-hold` > `estop` > `!enabled` > `global_kill_switch` > `project_kill_switch` > `!autonomous_mode`**다:
+  - **`boot-hold` (§26.4):** `HostMode != Normal`이면 공장 루프는 기동하지 않으며, pass 문지기에서도 `af`·`gh` 호출 0건으로 즉시 종료한다(`af abort` 미송신). `factory/{tick,scout,admit,resume}`과 자율 모드 상향은 `409 host_boot_hold`로 거절한다.
+  - **Desk 봇 `estop` (§26.3):** `desk_flags.estop = 1`이면 공장 루프는 문지기에서 즉시 종료해 새 `af`·`gh` 호출을 0건으로 막되, 진행 중인 코딩 `af` run에 `af abort`를 보내지 않는다(§26.3 코딩 `af` 비침범 유지).
+  - **전역·프로젝트 `kill switch`:** `HostMode::Normal`이고 `estop == false`일 때 사람이 켠 `kill switch`는 포트 호출 직전마다 메모리·DB 플래그를 다시 확인해 공장 루프의 새 `af start`·`af publish`를 0건으로 막고, PR이 아직 없는 미종결 빌드에만 `af abort --run <run> --cause user`를 보낸다(PR이 이미 열린 항목은 유지; 붙이기 루프 §7.3의 읽기 전용 board 관측은 계속된다).
+  - **코어 `af hold` (§16.2, §17) 및 중단 절차 (§2.3, §6):** 공장 루프는 코어의 표지·commit gate·조정·보류 이행 의무를 바꾸지 않는다. 코어 보류 중 `af start`는 코어가 `2 (on_hold)`로 거절한다.
+- **공장 장부는 사본이 아니다 (§20.2 해석).** 서버 DB(`<home>/agentflow.db`)의 `factory_items`, `factory_loops`, `factory_item_events`, `factory_review_gate_reports`(마이그레이션 `20261205120000_factory_loop_rs`)는 코딩 run 상태·승인 답·완료의 사본이 아니라 공장의 접수·게이트 검사·감사 장부다. run에 달린 판단(`desired`, `waiting.kind`, `prs[]`, `card_state`)은 pass마다 `af status --board`에서 새로 읽고 DB 행만으로 `af` 호출을 정당화하지 않으며, 공장 표를 전부 지우고 다시 띄워도 이슈 재접수와 board의 동일 `origin`(`issue:<번호>`) 매칭으로 중복 없이 이어 간다(T6b). §9의 서버 DB 열 이름 금지 규칙은 그대로 유지한다.
+- **부류 경계 (`ADR-0002` §2.3).** 항목 상태 기계와 불변식(I1–I6), 문지기(`boot-hold`·`estop`·`kill switch`), 예산·크기·보호 경로·신뢰 작성자 가드의 존재, `request_id` 선기록, 토큰 비접촉 `GithubPort`는 영구 코어(Class A)다. 30초 폴링 pass, `GhCli` 출력 해석, 키워드 유형 분류, Desk 일일 예산 집계는 삭제 가능한 하네스(Class B)다.
 
 ---
 
@@ -1085,6 +1116,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 - **홈 직접 사용자 전달 경로 (`ADR-0005` `DC4`).** 홈에서 사용자가 특정 프로젝트에 직접 맡긴 원문은, 서버가 대상 프로젝트와 요청 ID를 결속한 경우 해당 프로젝트 화면의 직접 사용자 메시지와 같은 `wakeRole` 경로(`provenance: user`)로 전달하며 원래 대화 위치를 보존한다. 기존 `message_pm`의 `noSpawn`, 공유 턴 상한 3, 취소된 origin 보호, 비사용자 출처 제한(`ledger`/`schedule`/`external`)은 유지한다.
 - 중복 제거의 열쇠는 `(project, origin, card_state)`다(같은 전이로 두 번 깨우지 않는다).
 - 구독 목록, 필터, 라우팅 같은 일반 기계는 만들지 않는다(M7, DESIGN §0.8).
+- **공장 루프와의 경계(§7.7, H3).** §7.7 공장 루프의 GitHub 이슈 접수·시작은 `wakeRole` 경로를 쓰지 않으며 PM이나 Orchestrator 역할 세션을 깨우지 않는다. 역할 세션에 대한 `schedule`·`external` 금지 규칙은 변하지 않는다.
 
 ## 19. `af-board/1`에 더하는 필드 (M1, M2)
 
@@ -1131,7 +1163,7 @@ PM과 Orchestrator의 턴을 시작시키는 호스트 함수는 **하나**다(`
 
   `retries` = 가장 최근 `worker.turn_ended` 뒤의 `provider.error` 수. 재시도를 세는 원본은 이것이다(새 레코드를 두지 않는다). 몇 번에서 그만둘지는 호스트의 설정이다(B).
 
-- **안정 필드와 진단 필드.** 호스트의 판단(붙이기·대기열·진행 루프, INBOX, PM 요약)에 써도 되는 것은 안정 필드뿐이다. 진단 필드는 화면의 "자세히"에만 쓰고, 예고 없이 바뀔 수 있다. 단, `af`가 권위 있는 backoff deadline을 내보내기 전까지 `waiting.since`는 호스트 진행 루프의 `provider_backoff` 재시도 임시 폴백으로만 허용한다(`C-4`, `ADR-0002`; 사람 대기·예산 정지·보류·중단은 타이머로 재개하지 않는다). 커스텀 v2 YAML 조합 run도 `actions[].argv` 조립 금지·`AF_HUMAN_SURFACE=1` 표면 중립성(§7.2, §7.5)을 동일하게 유지하며, 커스텀 조합 식별·다이제스트 메타는 진단 필드에만 둔다(호스트 분기 입력 금지).
+- **안정 필드와 진단 필드.** 호스트의 판단(붙이기·대기열·진행·공장 루프, INBOX, PM 요약)에 써도 되는 것은 안정 필드뿐이다. 진단 필드는 화면의 "자세히"에만 쓰고, 예고 없이 바뀔 수 있다. 단, `af`가 권위 있는 backoff deadline을 내보내기 전까지 `waiting.since`는 호스트 진행 루프의 `provider_backoff` 재시도 임시 폴백으로만 허용한다(`C-4`, `ADR-0002`; 사람 대기·예산 정지·보류·중단은 타이머로 재개하지 않는다). 커스텀 v2 YAML 조합 run도 `actions[].argv` 조립 금지·`AF_HUMAN_SURFACE=1` 표면 중립성(§7.2, §7.5)을 동일하게 유지하며, 커스텀 조합 식별·다이제스트 메타는 진단 필드에만 둔다(호스트 분기 입력 금지).
 
 | 안정 | 진단 |
 |---|---|
@@ -1157,6 +1189,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **af 세션의 프로세스 사건(종료, 충돌)은 세션을 `failed`로 바꾸지 않고 INBOX 행을 만들지 않는다**(§7.5의 P3). 화면의 상태는 투영의 `card_state`뿐이다.
 - 금지 이름은 §9. 서버 DB 파일(`<home>/agentflow.db`, 레거시 계약 명칭 `desk.db` 및 레거시 `codeden.db` 읽기 폴백 보존; `server-rs/crates/af-desk-db`가 관리: 열기 `src/migrate.rs`의 `DeskDb::open`, SQL 마이그레이션 `server-rs/crates/af-desk-db/migrations/`)은 UI·세션 테이블과 비코딩 P4 봇 도메인 테이블을 단일 스키마로 수용하며, 백업·복원 안전 정화는 §26.4를 따른다(이 DB를 지우거나 복원해도 `af` 코딩 원장과 `<home>/projection.db` 진실은 변하지 않는다).
 - **지속 대화 저장 경계 (`ADR-0005` `DC1`).** `<home>/agentflow.db` 단일 Drizzle 스키마에 지속 대화 식별자, 메시지, 재전송 방지 키 및 원본 작업 참조를 보존할 수 있다. 기존 세션 기록은 참조로 재사용한다. 평문 응답은 메시지로 종결하며 `bot_run`, 산출물 행, `deliverable.sealed`를 생성하지 않는다(`required = 0` 가짜 보고서도 금지). 코딩 상태·승인 답·완료의 사본을 두지 않는다.
+- **공장 장부 경계 (§7.7, H2).** `<home>/agentflow.db`의 `factory_items`, `factory_loops`, `factory_item_events`, `factory_review_gate_reports`(마이그레이션 `20261205120000_factory_loop_rs`)는 코딩 run 상태·승인 답·완료의 사본이 아니라 공장의 이슈 접수·게이트 검사·감사 장부다. run에 달린 판단은 pass마다 `af status --board`에서 다시 읽고 DB 값으로 `af` 호출을 정당화하지 않으며, 공장 표를 전부 지워도 `origin`(`issue:<번호>`)과 board 매칭으로 중복 없이 이어 간다.
 - **프로젝트 주석 금지 정책 설정 (`projects.no_comment_policy`).** `<home>/agentflow.db`의 `projects` 테이블에 `no_comment_policy INTEGER DEFAULT 0 NOT NULL`을 둔다(JSON `noCommentPolicy?: bool`, 기본·부재·`null` 읽기 시 `false`). `POST /api/projects`와 `PATCH /api/projects/:id`는 비불리언 값을 `400 invalid_no_comment_policy`로 거절한다. 켜진 프로젝트의 코딩·PM 세션과 `af` 붙이기 워커에는 실행 지침 조립 시점에 메모리에서만 주석 금지 규칙 블록을 덧붙이며, 사용자 저장소 파일은 수정하지 않고 코딩 상태 변경은 `af` 동사만 수행한다.
 
 ### 20.3 서버 메모리의 계산 INBOX (B)
@@ -1339,6 +1372,7 @@ gates:
 ### 26.3 Desk 봇 `estop`과 코딩 `af` 중단의 비침범 (`M-07`, `F-05`, `F-06`)
 
 - **코딩 `af` 비침범(`M-07`, `ADR-0005` `DC2`).** Desk 봇 `estop`(`desk_flags.estop = 1` 영속 및 `estop_epoch` 증가)은 **Desk 봇 도메인(봇 턴, 루틴 디스패치, 위임 폴링·대기, `HarnessGate`, `CredentialBroker`, `InputArbiter`)만 즉시 정지**(`WAITING_DELEGATION` 포함 비종결 봇 run은 종결 상태 `ESTOPPED`로 전이)하며, **진행 중인 코딩 `af` run에 `af abort`나 취소 신호를 보내지 않는다.** 긴급 정지(`estop`)·일시정지·`policy_epoch`·출처 제약은 지속 대화 턴과 도구 호출 양쪽에 적용한다. 진행 중인 위임 `af` run은 UI에 읽기 전용 링크로 노출해 사람이 §7.2 경로로 직접 조회·중단할 수 있게 하며, `estop` 해제 뒤 후속 확인은 새 `af` CLI 읽기로 상태를 조회한다.
+- **공장 루프와의 구분 (§7.7).** `desk_flags.estop = 1`일 때 공장 루프(§7.7)는 pass 문지기에서 즉시 정지해 새 `af` 호출을 0건으로 막되, 이 절의 비침범 규칙대로 진행 중인 코딩 `af` run에 `af abort`를 보내지 않는다. 반면 사람이 공장 전용 `kill switch`를 켠 경우(`HostMode::Normal`·`estop == false`)에만 §7.7 규칙으로 PR이 없는 미종결 빌드에 `af abort --cause user`를 보낸다.
 - **모바일 세션의 해제.** 모바일 세션의 `estop` 해제는 생체 서명 검증 뒤에만 허용한다.
 - 봇·세션 토큰은 `estop`을 해제할 수 없다. MCP `desk.bots.estop`의 해제는 설치 토큰만 허용한다.
 - **재기동 내구화(`F-05`).** 서버 재기동 시 `HarnessGate`와 `CredentialBroker`를 포함한 모든 봇 게이트는 영속 `desk_flags.estop`과 `estop_epoch`를 필수 재수화하며(읽기 실패 시 fail-closed `estopped = true`), `HarnessGate`는 프로세스당 임시 무작위 서명 키(`randomBytes(32)`)만 사용해 재기동 이전 capability 토큰을 자동 무효화하고, `CredentialBroker`도 재기동 시 기존 `af_tok_*` 토큰을 전부 무효화한다.
@@ -1361,7 +1395,7 @@ gates:
     - `normal`: 결속 일치 + 이번 부팅에서 사람이 재개함(`afdesk-hostctl resume`이 `boot-hold`에서만 `normal`로 바꾸고 서버가 응답 뒤 스스로 종료해 `Restart=always`로 `normal` 기동 경로를 처음부터 탄다).
     - `quarantine`: 결속 불일치·읽기 실패·`dataVolumeSerial` 비어 있음(`/data` **읽기 전용**, 서버·러너·타이머 미기동, `tailscale serve reset`). 모드 파일이 없거나 읽지 못하면 서버는 뜨지 않는다.
     - `adopting`: `codeden host adopt` 진행 중 미완료(`/data` rw, 서버·러너·타이머 미기동, 재실행 멱등).
-  - **`boot-hold`의 기동 경로(기본은 "막음").** 조회와 사람의 조작에 필요한 경로(`extensionHost.init()`, `af.start()`, `createAfInboxBridge({observePr: false})`, 업데이트 방송 구독, `af.prepareHost()`/Serve 정리/`listen`, 서버 lock 쓰기, `startHomeRunner` 붙기)만 켠다. 대기 세션 시작(`lifecycle.start()`), `afRuntime.start()`, 봇 부팅 복구·미디어 복구·드라이버, `orchestration`, `github` 동기화, `redetector`, `usage`, `automations`, `factory`, `worktreeCleanup`, `unwatchedApprovals`, `generatedImages`, `prFeedback`, `autoRetry`, `checksLoop`, `inboxSettler`, `searchBackfill`, `setup.status`, `sandboxes.reattach`, **QA 배정**은 모두 막는다. 새 일을 시작하는 조작(세션 시작, 화면의 run 시작)은 `409`(`host_boot_hold`)로 거절하고, 조회·취소·보류·일시정지·QA 승인·재개는 허용한다.
+  - **`boot-hold`의 기동 경로(기본은 "막음").** 조회와 사람의 조작에 필요한 경로(`extensionHost.init()`, `af.start()`, `createAfInboxBridge({observePr: false})`, 업데이트 방송 구독, `af.prepareHost()`/Serve 정리/`listen`, 서버 lock 쓰기, `startHomeRunner` 붙기)만 켠다. 대기 세션 시작(`lifecycle.start()`), `afRuntime.start()`, 봇 부팅 복구·미디어 복구·드라이버, `orchestration`, `github` 동기화, `redetector`, `usage`, `automations`, `factory`(§7.7 공장 루프 기동·pass 문지기 및 `factory/{tick,scout,admit,resume}`·자율 모드 상향 `409 host_boot_hold`), `worktreeCleanup`, `unwatchedApprovals`, `generatedImages`, `prFeedback`, `autoRetry`, `checksLoop`, `inboxSettler`, `searchBackfill`, `setup.status`, `sandboxes.reattach`, **QA 배정**은 모두 막는다. 새 일을 시작하는 조작(세션 시작, 화면의 run 시작)은 `409`(`host_boot_hold`)로 거절하고, 조회·취소·보류·일시정지·QA 승인·재개는 허용한다.
   - **`codeden host adopt` 정화.** 원본 인스턴스 종료와 원본 GitHub 자격·Tailscale 노드 폐기 확인(`--original-retired`) → `/data` rw + `adopting` → 사람이 `af hold --global --pause` 실행 → `codeden host adopt --commit`이 `af status --all --board`의 `global.hold == {mode: "pause", drained: true}`를 확인한 뒤 `<home>/desk.server.lock` 배타 잠금과 동일 파일시스템 스테이징 원자 교체로 위 5항목 정화에 더해 다음을 실행한다: **(6) 끝나지 않은 QA 작업 → `unknown`, 미결 QA 승인 `void`, QA 임대 회수, (7) 설치 토큰과 러너 lock 재발급 및 데스크톱·폰·QA 노드 세션 전부 삭제.** 완료 후 새 결속을 쓰고 모드를 `boot-hold`로 둔다(중간 실패·`ENOSPC` 시 `adopting` 유지, 운영 DB 무변경).
 
 ### 26.5 Opaque Fill 및 샌드박스 격리 경계 (`F-09`, `F-17`, `M-12`, `M-13`)
@@ -1473,6 +1507,14 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 |---|---|---|---|
 | 1 | `§7.4`에 `POST /api/sessions/:id/diff`의 선택적 읽기 전용 필드 `commentPolicy`(`checked`, `violations[]`, `totalCount`, `truncated`, `partialContext`)를 더했다 | 프로젝트별 주석 금지 정책(`ncp`)이 켜진 프로젝트에서 `af-adr-lint`와 동일한 규칙으로 diff 추가 줄을 결정적으로 검사해 표시 전용으로 보여 주기 위함(`SPEC/notes/user-project-no-comment-policy.md` §4–§5) | `af-adr-lint`, `af-desk-server`, `desk-protocol`, `desk-gpui` |
 | 2 | `§20.2`의 `sessions` af 투영 표시용 열 문구 범위를 명확히 하고, `projects.no_comment_policy`(`noCommentPolicy`, 기본 `false`, 비불리언 `400 invalid_no_comment_policy`) 및 메모리 조립 전용 지침 주입 경계를 더했다 | 기존 `projects` 테이블 패턴을 재사용해 프로젝트별 선택 설정을 저장하되, 꺼진 프로젝트의 기존 동작과 `af` 코어 단일 소유권을 유지하기 위함(같은 문서 §2–§3) | `af-desk-db`, `af-desk-server`, `desk-protocol`, `desk-gpui` |
+
+### 2026-12-06, 설계 변경 (공장 루프 호스트 계약, `issue:<번호>` origin, T9 부분 개정 — `df-h2h3`, H1·H2·H3, 이슈 번호는 PR 발행 시 연결)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `§7.7`을 신설하고 `§7.1`·`§7.2`·`§19`를 맞춰 공장 루프를 호스트 루프의 하나로 등재했다: 호출 가능 동사를 `start`, `publish`, `abort`, `status`, `cost` 5종으로 닫고(`af merge --expect` 등 나머지 금지), 모든 호출의 근거를 `af status --board` 안정 필드로 고정하며 `human: false`로 단일 호출기(`cli.rs`)만 거치게 했다 | S6(빌드: `af start` → `run.done` → `af publish`) 착수를 위해 `§7.2`의 화면 조작 1:1 규칙과 호스트 루프 경계를 분리하고 무인 PR 발행까지 계약으로 닫기 위함(`SPEC/notes/dark-factory-rust-loop.md` §7·§10 H2) | `af-factory-core`, `af-desk-server/factory`, `af-desk-db`, `desk-protocol`, `desk-gpui` (S6–S9) |
+| 2 | `§1`과 `§7.7`·`§18.4`에 "`software_factory`(`dark_factory` 1차 호환) 모드 + 신뢰 작성자(또는 사람 `admit`)" 무인 시작 규칙과 `issue:<번호>` origin 표기를 적었다. `§18.4`의 역할 세션(`wakeRole`) `external`/`schedule` 금지는 그대로 유지했다 | 코어 origin 문법 `^[a-z]+:[A-Za-z0-9_-]{1,64}$`(`af:crates/af-cli/src/control.rs:48-60`, `start.rs:5886-5895`)과 맞추고 신뢰 작성자 이슈의 무인 시작을 정해진 규칙으로 닫기 위함(같은 문서 §7·§10 H3) | `af-factory-core`, `af-desk-server/factory` (S6–S8) |
+| 3 | `§7.7`·`§20.2`에 "공장 장부는 사본이 아니다" 해석(DB 삭제 뒤 board `issue:<번호>` 복구 T6b)을, `§7.7`·`§26.3`·`§26.4`에 `boot-hold` > `estop` > `kill switch` 우선순위와 `estop` 비침범 경계를 적었다. 중단 절차(`§2.3`, `§6`)와 고장 모델(`§0`)은 바꾸지 않았다 | `§20.2` 코딩 상태 사본 금지·`§26.3` `estop` 비침범·`§26.4` `boot-hold`와의 충돌을 없애고 `DESIGN.md` T9 부분 개정(H1, `IMPLEMENTER-GUIDE.md` §8)을 계약에 고정하기 위함 | `af-factory-core`, `af-desk-server/factory`, `af-desk-db` (S6–S8) |
 
 ### 2026-12-06, 설계 결정 (붙이기 상태 필드, 계산 INBOX, 정체 상한 설정, A3)
 

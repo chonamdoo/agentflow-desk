@@ -149,7 +149,6 @@ sh tools/lint-diff.sh --staged
 | `server-rs/` | 로컬 백엔드(`af-desk-server`), SQLite 저장소(`af-desk-db`), 린트·평가 도구(`af-desk-tools`, `af-adr-lint`, `af-arch-lint`) | Rust (edition 2024) |
 | `experiments/desk-gpui/` | macOS 네이티브 데스크톱 클라이언트(`desk-gpui`)와 `.app`/DMG 번들 스크립트 | Rust GPUI (Metal + CoreText) |
 | `app/apps/web/` | 로컬 웹 클라이언트 UI | TypeScript, React, TanStack Query, Zod |
-| `app/apps/runner/` | 러너 프로세스: 프로바이더 세션과 이벤트 기록 | TypeScript |
 | `mobile/android/` | Android 네이티브 동반 앱 | Kotlin, Jetpack Compose |
 | `mobile/ios/` | iOS 네이티브 동반 앱 | Swift, SwiftUI |
 | `native/computer-use-macos/` | macOS 컴퓨터 사용 도구(`AgentFlowComputerUse`). GPUI `.app` 번들에 들어간다 | Swift |

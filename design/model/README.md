@@ -7,6 +7,8 @@
 - `src/bin/custom_workflow_model.rs`: v2 커스텀 YAML phase 조합 모델(모델 14, ADR-0007, #166, `afdesk/5`)이다.
 - `custom_workflow_output.txt`: `custom_workflow_model`의 출력이다.
 - `src/bin/review_gate_model.rs`: Rust 코드 리뷰 게이트 상태 기계(I1–I9, 변이 9개)와 Q6 레거시 TS 공장 자동 재리뷰 전이 모델이다(`SPEC/notes/review-gate-rust-fable52.md` §4.7, §6.5).
+- `src/bin/factory_loop_model.rs`: 다크 팩토리 루프 항목 상태 기계(I1–I6, HEAD, HOLD, RECOVERY, M07, INBOX, 변이 18개)다(`SPEC/CONTRACTS.md` §7.7, `SPEC/notes/dark-factory-rust-loop.md` §3.3).
+- `factory_loop_output.txt`: `factory_loop_model`의 출력이다.
 
 ## 실행
 
@@ -18,6 +20,8 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin qa_lease_model
 diff /tmp/qa.txt design/model/qa_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin custom_workflow_model > /tmp/cw.txt; echo "rc=$?"
 diff /tmp/cw.txt design/model/custom_workflow_output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin factory_loop_model > /tmp/fl.txt; echo "rc=$?"
+diff /tmp/fl.txt design/model/factory_loop_output.txt && echo SAME
 ```
 
 ## 무엇을 보는가
@@ -135,6 +139,20 @@ cargo test --manifest-path design/model/Cargo.toml --bin review_gate_model
 |---|---|---|---|---|---|
 | 1 | Rust 리뷰 게이트(라운드·반려·head·커버리지·위험 단계·사람 자리·차단기·지적 닫힘) | 4,890 | 17,803 | I1 I2 I3 I4 I5 I6 I7 I8 I9 (반례 0, 순환 0) | 9 / 9 |
 | 2 | Q6 레거시 TS 자동 재리뷰 전이(`rereview.ts`/`owned.ts`/`failures.ts`, CI green 전제; `recover`/`recheck`/`restart` 제외) | 14 | 17 | I1 | TS 현행 반례 확인, Q6(가) 반례 0 |
+
+## 공장 루프 모델 (`src/bin/factory_loop_model.rs`, `df-h2h3`)
+
+공장 루프 호스트 계약(`SPEC/CONTRACTS.md` §7.7, `SPEC/notes/dark-factory-rust-loop.md` §3.3)의 항목 상태 기계와 불변식(`I1`–`I6`, `HEAD`, `HOLD`, `RECOVERY`, `M07`, `INBOX`)을 검증한다. `src/lib.rs`의 탐색기(`explore`, `found`, `report`)를 공유한다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin factory_loop_model > /tmp/fl.txt; echo "rc=$?"
+diff /tmp/fl.txt design/model/factory_loop_output.txt && echo SAME
+cargo test --release --manifest-path design/model/Cargo.toml --bin factory_loop_model
+```
+
+| 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
+|---|---|---|---|---|---|
+| 1 | 공장 루프 항목 상태 기계(종결 불변, 단일 run·`request_id` 선기록, `RunDone`/`MergedObserved` 완료 진실, 사람 중단·`kill switch` 재시작 차단, 보호 경로·`admitted` 자동 병합 금지, `kill switch` 중 `AfAbort` 전용, head 이동 재검증, `boot-hold`/`estop` 우선순위 `M07`, 크래시 복구 빌드 자리, 비종결 INBOX 정리) | 3,916 | 10,486 | I1 I2 I3 I4 I5 I6 HEAD HOLD RECOVERY M07 INBOX (반례 0) | 18 / 18 |
 
 ## 설계가 바뀔 때
 

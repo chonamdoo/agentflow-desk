@@ -2,8 +2,8 @@
 Description=AgentFlow Desk Server (headless host)
 ConditionUser=afdesk
 ConditionPathExists=/run/afdesk/start-ok
-After=afdesk-root.service afdesk-runner.service
-Wants=afdesk-root.service afdesk-runner.service
+After=afdesk-root.service
+Wants=afdesk-root.service
 
 [Service]
 Type=simple
