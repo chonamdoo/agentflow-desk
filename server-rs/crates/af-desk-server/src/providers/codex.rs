@@ -538,7 +538,6 @@ impl QuotaProbe for CodexAdapter {
     }
 }
 
-/// Parses Codex `account/rateLimits/read` JSON-RPC results into ordinary Codex rate-limit windows.
 pub(crate) fn codex_account_quota_response(result: &Value) -> Option<Vec<CliRateLimitWindow>> {
     let mut windows = Vec::new();
     if let Some(view) = result
@@ -571,7 +570,6 @@ pub(crate) fn codex_account_quota_response(result: &Value) -> Option<Vec<CliRate
     Some(windows)
 }
 
-/// Collects Codex-scoped rate-limit windows from a JSON event container.
 pub(crate) fn collect_codex_rate_limits(container: &Value, out: &mut Vec<CliRateLimitWindow>) {
     if container.get("rate_limits_available") == Some(&Value::Bool(false)) {
         return;
