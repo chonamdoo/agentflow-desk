@@ -22,9 +22,9 @@ use tokio::sync::oneshot;
 
 use crate::agent_instructions::{
     AutoSkillsPolicy, MAX_AUTO_SKILLS_PROMPT_BYTES, format_resumed_turn_skill_reminder,
-    persist_session_skill_receipts, project_instructions_path,
+    is_class_b_auto_skills_disabled, persist_session_skill_receipts, project_instructions_path,
     read_persisted_session_skill_fingerprint, reset_session_skill_receipts,
-    resolve_workspace_auto_skills_injection, skill_receipt_set_fingerprint,
+    resolve_workspace_auto_skills_injection_with_class_b_off, skill_receipt_set_fingerprint,
 };
 use crate::agy_account::resolve_agy_account_env;
 use crate::agy_acp::AcpTurnPlan;
@@ -3903,6 +3903,12 @@ pub async fn prepare_session_turn_context(
     .await
 }
 
+#[derive(Clone, Copy)]
+struct TurnContextResolveOptions {
+    dedup_turn_context: bool,
+    auto_skills_class_b_off: bool,
+}
+
 async fn prepare_session_turn_context_inner(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -3911,6 +3917,30 @@ async fn prepare_session_turn_context_inner(
     prompt: &str,
     utc_date: chrono::NaiveDate,
     dedup_turn_context: bool,
+) -> PreparedSessionTurnContext {
+    prepare_session_turn_context_with_options(
+        db,
+        data_dir,
+        session,
+        cwd,
+        prompt,
+        utc_date,
+        TurnContextResolveOptions {
+            dedup_turn_context,
+            auto_skills_class_b_off: is_class_b_auto_skills_disabled(),
+        },
+    )
+    .await
+}
+
+async fn prepare_session_turn_context_with_options(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+    cwd: &str,
+    prompt: &str,
+    utc_date: chrono::NaiveDate,
+    options: TurnContextResolveOptions,
 ) -> PreparedSessionTurnContext {
     let Ok(official) = SupportedProvider::from_id(&session.provider) else {
         return PreparedSessionTurnContext {
@@ -3961,12 +3991,19 @@ async fn prepare_session_turn_context_inner(
         .await
     };
 
-    let auto_injection = if let Some(dir) = project_meta.skill_scan_dir.clone() {
+    let auto_injection = if options.auto_skills_class_b_off {
+        None
+    } else if let Some(dir) = project_meta.skill_scan_dir.clone() {
         let data_dir_owned = data_dir.to_path_buf();
         let settings = read_settings_json(data_dir);
         let turn_policy = infer_session_auto_skills_policy(session, &settings, Some(prompt));
         tokio::task::spawn_blocking(move || {
-            resolve_workspace_auto_skills_injection(&data_dir_owned, &dir, &turn_policy)
+            resolve_workspace_auto_skills_injection_with_class_b_off(
+                &data_dir_owned,
+                &dir,
+                &turn_policy,
+                false,
+            )
         })
         .await
         .unwrap_or(None)
@@ -3986,7 +4023,7 @@ async fn prepare_session_turn_context_inner(
     };
     let rendered_turn_context =
         format_session_turn_context_for_date(&role_lower, &orchestrator_projects, utc_date);
-    let (turn_context, turn_context_delivery) = if dedup_turn_context {
+    let (turn_context, turn_context_delivery) = if options.dedup_turn_context {
         turn_context_dedup::resolve_session_turn_context(
             &session.id,
             &session.provider,
@@ -12510,6 +12547,120 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(!committed2);
         assert!(!identity_matches2);
         assert!(db.has_session_account_reseed(&session.id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn prepare_session_turn_context_bypasses_pre_turn_skill_dump_when_class_b_off() {
+        let root = std::env::temp_dir().join(format!("af-skill-boff-{}", uuid::Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        std::fs::create_dir_all(workspace.join("src")).expect("workspace dir");
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[package]\nname = \"boff-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("Cargo.toml");
+        std::fs::write(
+            workspace.join("src/lib.rs"),
+            "pub fn ok() -> bool { true }\n",
+        )
+        .expect("lib.rs");
+        std::fs::write(
+            data_dir.join(crate::agent_instructions::AGENTFLOW_INSTRUCTIONS_FILENAME),
+            "CLASS_A_SHARED_INSTRUCTION",
+        )
+        .expect("instructions");
+
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db =
+            std::sync::Arc::new(af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+        let (proj, _) = db
+            .create_project(&json!({
+                "name": "BOffRustApp",
+                "path": workspace.display().to_string(),
+            }))
+            .expect("project");
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 6).expect("day");
+
+        for provider in ["claude", "codex", "agy"] {
+            let (session, _) = db
+                .create_session(&json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": workspace.display().to_string(),
+                }))
+                .expect("session");
+
+            let active = super::prepare_session_turn_context_with_options(
+                &db,
+                &data_dir,
+                &session,
+                &session.cwd,
+                "Implement helper function in Rust",
+                day,
+                super::TurnContextResolveOptions {
+                    dedup_turn_context: true,
+                    auto_skills_class_b_off: false,
+                },
+            )
+            .await;
+            assert!(
+                !active.loaded_receipt.is_empty(),
+                "provider={provider} must load pre-turn skills when Class B active"
+            );
+            assert!(active.persist_loaded_receipt);
+            let active_carrier = if provider == "claude" {
+                active.effective_prompt.as_str()
+            } else {
+                active.instructions.as_deref().unwrap_or_default()
+            };
+            assert!(
+                active_carrier.contains(crate::agent_instructions::AUTO_SKILLS_SECTION_HEADER),
+                "provider={provider} missing auto-skills header when active"
+            );
+
+            let bypassed = super::prepare_session_turn_context_with_options(
+                &db,
+                &data_dir,
+                &session,
+                &session.cwd,
+                "Implement helper function in Rust",
+                day,
+                super::TurnContextResolveOptions {
+                    dedup_turn_context: true,
+                    auto_skills_class_b_off: true,
+                },
+            )
+            .await;
+            assert!(
+                bypassed.loaded_receipt.is_empty(),
+                "provider={provider} must emit zero skill receipts when AFDESK_B_OFF=1"
+            );
+            assert!(!bypassed.persist_loaded_receipt);
+            assert!(
+                !bypassed
+                    .effective_prompt
+                    .contains(crate::agent_instructions::AUTO_SKILLS_SECTION_HEADER)
+                    && !bypassed
+                        .effective_prompt
+                        .contains(crate::agent_instructions::AUTO_SKILLS_REMINDER_HEADER),
+                "provider={provider} prompt must contain 0 B of auto-loaded skills"
+            );
+            let inst_text = bypassed.instructions.as_deref().unwrap_or_default();
+            assert!(
+                !inst_text.contains(crate::agent_instructions::AUTO_SKILLS_SECTION_HEADER)
+                    && !inst_text.contains(crate::agent_instructions::AUTO_SKILLS_REMINDER_HEADER),
+                "provider={provider} instructions must contain 0 B of auto-loaded skills"
+            );
+            assert!(
+                inst_text.contains("CLASS_A_SHARED_INSTRUCTION"),
+                "provider={provider} Class A INSTRUCTIONS.md must remain intact"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

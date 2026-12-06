@@ -2429,3 +2429,214 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
         "coding-and-review-principles must stay hidden from UI Skills tab"
     );
 }
+
+struct SubprocessServer {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl Drop for SubprocessServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn spawn_subprocess_server(
+    root: &Path,
+    data_dir: &Path,
+    fake_provider_bin: &Path,
+    b_off: Option<&str>,
+) -> SubprocessServer {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let lock_home = root.join("lock");
+    fs::create_dir_all(&lock_home).expect("lock dir");
+    fs::create_dir_all(data_dir).expect("data dir");
+
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.env("AFDESK_TEST_PROVIDER_BIN", fake_provider_bin)
+        .env("AFDESK_MIGRATIONS_DIR", migrations_dir())
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--token-file",
+            token_path.to_str().expect("token path"),
+            "--lock-home",
+            lock_home.to_str().expect("lock path"),
+            "--data-dir",
+            data_dir.to_str().expect("data path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match b_off {
+        Some(v) => {
+            cmd.env("AFDESK_B_OFF", v);
+        }
+        None => {
+            cmd.env_remove("AFDESK_B_OFF");
+        }
+    }
+
+    let mut child = cmd.spawn().expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read ready line");
+    assert!(n > 0, "af-desk-server exited before printing ready line");
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready line");
+    let port = ready["port"].as_u64().expect("ready port") as u16;
+    let srv = SubprocessServer { child, port };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let (StatusCode::OK, _) = http_req(srv.port, Method::GET, "/api/health", None).await {
+            return srv;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "server did not become healthy on port {}",
+            srv.port
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn real_server_afdesk_b_off_gates_pre_turn_skill_dump_on_rust_repo() {
+    for (label, b_off_env, expect_skills) in [
+        ("unset", None, true),
+        ("zero", Some("0"), true),
+        ("one", Some("1"), false),
+    ] {
+        let env = TempEnv::new(&format!("b-off-e2e-{label}"));
+        env.write_workspace(
+            "Cargo.toml",
+            "[package]\nname = \"b-off-e2e\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        env.write_workspace("src/lib.rs", "pub fn ok() -> bool { true }\n");
+        env.git(&["init"]);
+        env.git(&["add", "."]);
+        env.git(&["commit", "-m", "initial"]);
+
+        fs::write(
+            env.data_dir.join("INSTRUCTIONS.md"),
+            "CLASS_A_INSTRUCTIONS_SENTINEL",
+        )
+        .expect("write INSTRUCTIONS.md");
+
+        let capture_file = env.root.join("codex-capture.txt");
+        let fake_codex = env.root.join("codex");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{cap}\"\n\
+             echo '{{\"type\":\"thread.started\",\"thread_id\":\"cx-boff-1\"}}'\n\
+             echo '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"done\"}}}}'\n",
+            cap = capture_file.display()
+        );
+        write_executable(&fake_codex, &script);
+
+        let srv = spawn_subprocess_server(&env.root, &env.data_dir, &fake_codex, b_off_env).await;
+        let port = srv.port;
+
+        let (st, proj) = http_req(
+            port,
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "RustBOff", "path": env.workspace.display().to_string() })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "label={label}");
+        let pid = proj["project"]["id"].as_str().expect("pid");
+
+        let (st, created) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": pid,
+                "provider": "codex",
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+                "prompt": "Implement pure Rust helper"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "label={label}: {created}");
+        let sid = created["session"]["id"].as_str().expect("sid");
+
+        let (st, _) = http_req(
+            port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "Implement pure Rust helper" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "label={label}");
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if capture_file.is_file() {
+                let (st_s, sess_json) =
+                    http_req(port, Method::GET, &format!("/api/sessions/{sid}"), None).await;
+                if st_s == StatusCode::OK
+                    && sess_json["session"]["status"].as_str() != Some("running")
+                {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for turn completion label={label}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let captured = fs::read_to_string(&capture_file).expect("read captured args");
+        let receipt_file = session_skill_receipts_path(&env.data_dir, sid);
+        assert!(
+            captured.contains("CLASS_A_INSTRUCTIONS_SENTINEL"),
+            "label={label} Class A INSTRUCTIONS.md must remain active"
+        );
+        if expect_skills {
+            assert!(
+                captured.contains(AUTO_SKILLS_SECTION_HEADER),
+                "label={label} expected pre-turn skill dump"
+            );
+            assert!(
+                captured.contains("coding-and-review-principles@sha256:"),
+                "label={label} expected coding-and-review-principles pin"
+            );
+            assert!(
+                receipt_file.is_file(),
+                "label={label} expected persisted receipt file"
+            );
+        } else {
+            assert!(
+                !captured.contains(AUTO_SKILLS_SECTION_HEADER),
+                "label={label} AFDESK_B_OFF=1 must inject 0 B of [Auto-Loaded Stack Skills]"
+            );
+            assert!(
+                !captured.contains(AUTO_SKILLS_REMINDER_HEADER),
+                "label={label} AFDESK_B_OFF=1 must inject 0 B of skill reminders"
+            );
+            assert!(
+                !captured.contains("coding-and-review-principles@sha256:"),
+                "label={label} AFDESK_B_OFF=1 must not inject coding-and-review-principles"
+            );
+            assert!(
+                !receipt_file.exists(),
+                "label={label} AFDESK_B_OFF=1 must not persist skill receipts"
+            );
+        }
+
+        drop(srv);
+    }
+}
