@@ -166,7 +166,7 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin factory_loop_
 
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
-| 1 | 공장 루프 항목 상태 기계(종결 불변, 단일 run·`request_id` 선기록, `RunDone`/`MergedObserved` 완료 진실, 사람 중단·`kill switch` 재시작 차단, 보호 경로·`admitted` 자동 병합 금지, `kill switch` 중 `AfAbort` 전용, head 이동 재검증, `boot-hold`/`estop` 우선순위 `M07`, 크래시 복구 빌드 자리, 비종결 INBOX 정리, `StartDeferred` 미부착 복귀·빌드 슬롯 반환 `SLOT`, `queued`/`building` 닫힌 이슈 `IssueClosedObserved` 처리 `CLOSED`, `VISION.md` 누락·공백·정책오류 fail-closed 게이트 차단 `VISION`, 수동 admit `Admitted` 신뢰·로컬 저장소 격리 `SCOPE`·kill switch 중 입수 차단 `ADMIT`) | 17,808 | 58,545 | I1 I2 I3 I4 I5 I6 HEAD HOLD RECOVERY M07 INBOX SLOT CLOSED VISION SCOPE ADMIT (반례 0) | 28 / 28 |
+| 1 | 공장 루프 항목 상태 기계(종결 불변, 단일 run·`request_id` 선기록, `RunDone`/`MergedObserved` 완료 진실, 사람 중단·`kill switch` 재시작 차단, 보호 경로·`admitted` 자동 병합 금지, `kill switch` 중 `AfAbort` 전용, head 이동 재검증, `boot-hold`/`estop` 우선순위 `M07`, 크래시 복구 빌드 자리, 비종결 INBOX 정리, `StartDeferred` 미부착 복귀·빌드 슬롯 반환 `SLOT`, `queued`/`building` 닫힌 이슈 `IssueClosedObserved` 처리 `CLOSED`, `VISION.md` 누락·공백·정책오류 fail-closed 게이트 차단 `VISION`, 수동 admit `Admitted` 신뢰·로컬 저장소 격리 `SCOPE`·kill switch 중 입수 차단 `ADMIT`) | 22,712 | 72,794 | I1 I2 I3 I4 I5 I6 HEAD HOLD RECOVERY M07 INBOX SLOT CLOSED VISION SCOPE ADMIT (반례 0) | 28 / 28 |
 
 ## 복수 계정 페일오버 모델 (`src/bin/failover_model.rs`, `s26-7`, #322)
 

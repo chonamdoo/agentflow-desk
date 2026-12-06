@@ -67,12 +67,13 @@ const I_INBOX: usize = 18;
 const I_ACTIVE_BUILDS: usize = 19;
 const I_BLOCKED_REASON: usize = 20;
 const I_VISION_OK: usize = 21;
-const I_ISSUE_CLOSED: usize = 22;
+const I_GH_ISSUE_CLOSED: usize = 22;
 const I_LOCAL: usize = 23;
+const I_GATE_VISION_OK: usize = 24;
 
 const MAX_CONCURRENT_BUILDS: i32 = 1;
 
-const F_FACTORY: [&str; 24] = [
+const F_FACTORY: [&str; 25] = [
     "stage",
     "trust",
     "held",
@@ -95,15 +96,16 @@ const F_FACTORY: [&str; 24] = [
     "active_builds",
     "blocked_reason",
     "vision_ok",
-    "issue_closed",
+    "gh_issue_closed",
     "local",
+    "gate_vision_ok",
 ];
 
-type FactoryState = [i32; 24];
+type FactoryState = [i32; 25];
 
 const INIT_FACTORY: FactoryState = [
     ST_NONE, TRUST_NONE, HELD_NONE, 0, 0, 0, RUN_NONE, PR_NONE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    INBOX_NONE, 0, 0, 1, 0, 0,
+    INBOX_NONE, 0, 0, 1, 0, 0, 0,
 ];
 
 #[derive(Clone, Copy)]
@@ -209,8 +211,9 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     let active_builds = s[I_ACTIVE_BUILDS];
     let blocked_reason = s[I_BLOCKED_REASON];
     let vision_ok = s[I_VISION_OK];
-    let issue_closed = s[I_ISSUE_CLOSED];
+    let gh_issue_closed = s[I_GH_ISSUE_CLOSED];
     let local = s[I_LOCAL];
+    let gate_vision_ok = s[I_GATE_VISION_OK];
 
     if live_runs > 1 {
         out.push(Step {
@@ -269,12 +272,12 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             target: Outcome::Viol("SLOT building 외 단계에 active_builds 슬롯이 남았다"),
         });
     }
-    if issue_closed == 1 && local == 1 {
+    if matches!(stage, ST_VERIFYING_CI | ST_READY) && gate_vision_ok == 0 {
         out.push(Step {
-            label: "check:SCOPE".to_string(),
+            label: "check:VISION".to_string(),
             kind: StepKind::Env,
             target: Outcome::Viol(
-                "SCOPE 로컬·타저장소 항목에 프로젝트 GitHub IssueClosedObserved가 오적용됐다",
+                "VISION VISION.md 검증 통과 없이 verifying(ci) 또는 ready에 진입했다",
             ),
         });
     }
@@ -308,6 +311,50 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 kind: StepKind::Prog,
                 target: Outcome::State(nx),
             });
+        }
+    };
+
+    let push_admit = |out: &mut Vec<Step<FactoryState>>, lab: &str, nx: FactoryState| {
+        if kill == 1 {
+            out.push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Env,
+                target: Outcome::Viol("ADMIT kill switch 활성 중 수동 입수(Admit)가 실행됐다"),
+            });
+        } else {
+            push_env(out, lab, nx);
+        }
+    };
+
+    let push_af_start = |out: &mut Vec<Step<FactoryState>>, lab: &str, nx: FactoryState| {
+        if kill == 1 {
+            out.push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("I6 kill switch가 켜진 동안 plan()이 AfAbort 외 효과를 냈다"),
+            });
+        } else if local == 0 && gh_issue_closed == 1 {
+            out.push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("CLOSED 닫힌 이슈에서 AfStart가 실행됐다"),
+            });
+        } else {
+            push_prog(out, lab, nx);
+        }
+    };
+
+    let push_issue_closed = |out: &mut Vec<Step<FactoryState>>, lab: &str, nx: FactoryState| {
+        if local == 1 {
+            out.push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol(
+                    "SCOPE 로컬·타저장소 항목에 프로젝트 GitHub IssueClosedObserved가 오적용됐다",
+                ),
+            });
+        } else {
+            push_prog(out, lab, nx);
         }
     };
 
@@ -388,25 +435,27 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         u[I_TRUST] = TRUST_NONE;
         push_env(&mut out, "env:IssueSeen(untrusted) -> ignored", u);
 
-        let mut m = *s;
-        m[I_STAGE] = ST_QUEUED;
-        m[I_TRUST] = if c.manual_admit_sets_admitted_trust {
-            TRUST_ADMITTED
-        } else {
-            TRUST_TRUSTED
-        };
-        m[I_LOCAL] = 1;
-        m[I_REQ] = if c.persist_request_id_before_start {
-            1
-        } else {
-            0
-        };
-        push_env(&mut out, "human:ManualAdmit(local) -> queued(admitted)", m);
+        if kill == 0 || !c.kill_switch_blocks_admit {
+            let mut m = *s;
+            m[I_STAGE] = ST_QUEUED;
+            m[I_TRUST] = if c.manual_admit_sets_admitted_trust {
+                TRUST_ADMITTED
+            } else {
+                TRUST_TRUSTED
+            };
+            m[I_LOCAL] = 1;
+            m[I_REQ] = if c.persist_request_id_before_start {
+                1
+            } else {
+                0
+            };
+            push_admit(&mut out, "human:ManualAdmit(local) -> queued(admitted)", m);
+        }
         return out;
     }
 
     if stage == ST_IGNORED {
-        if kill == 0 {
+        if kill == 0 || !c.kill_switch_blocks_admit {
             let mut nx = *s;
             nx[I_STAGE] = ST_QUEUED;
             nx[I_TRUST] = TRUST_ADMITTED;
@@ -415,13 +464,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             } else {
                 0
             };
-            push_env(&mut out, "human:Admitted -> queued(trust=admitted)", nx);
-        } else if !c.kill_switch_blocks_admit {
-            out.push(Step {
-                label: "mut:ADMIT kill switch 중 Admitted 허용".to_string(),
-                kind: StepKind::Env,
-                target: Outcome::Viol("ADMIT kill switch 중 Admitted가 허용됐다"),
-            });
+            push_admit(&mut out, "human:Admitted -> queued(trust=admitted)", nx);
         }
 
         let mut rej = *s;
@@ -430,16 +473,24 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         return out;
     }
 
+    let issue_closed_applies =
+        gh_issue_closed == 1 && (local == 0 || !c.scope_issue_closed_to_project_repo);
+    let start_gate_closed_ok = !issue_closed_applies || !c.block_start_on_closed_issue;
+
     if stage == ST_QUEUED {
-        if issue_closed == 0 && (local == 0 || !c.scope_issue_closed_to_project_repo) {
+        if gh_issue_closed == 0 {
             let mut closed = *s;
-            closed[I_ISSUE_CLOSED] = 1;
+            closed[I_GH_ISSUE_CLOSED] = 1;
             push_env(&mut out, "env:이슈 닫힘 관측(queued)", closed);
-        } else if issue_closed == 1 && kill == 0 && gate_hold == 0 && c.reject_closed_queued_issue {
+        } else if issue_closed_applies
+            && kill == 0
+            && gate_hold == 0
+            && c.reject_closed_queued_issue
+        {
             let mut rej = *s;
             rej[I_STAGE] = ST_REJECTED;
             rej[I_RESUME_REQ] = 0;
-            push_prog(&mut out, "prog:IssueClosedObserved -> rejected", rej);
+            push_issue_closed(&mut out, "prog:IssueClosedObserved -> rejected", rej);
         }
 
         if resume_req == 1 && kill == 0 {
@@ -449,24 +500,12 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         }
 
         let can_start_normally =
-            kill == 0 && gate_hold == 0 && resume_req == 0 && issue_closed == 0 && live_runs < 2;
-        let can_start_closed = kill == 0
-            && gate_hold == 0
-            && resume_req == 0
-            && issue_closed == 1
-            && !c.block_start_on_closed_issue;
+            kill == 0 && gate_hold == 0 && resume_req == 0 && start_gate_closed_ok && live_runs < 2;
         let can_start_violating_kill =
             kill == 1 && gate_hold == 0 && !c.kill_switch_blocks_plan && resume_req == 0;
         let can_start_violating_resume =
             kill == 0 && gate_hold == 0 && resume_req == 1 && !c.require_resume_after_kill_switch;
 
-        if can_start_closed {
-            out.push(Step {
-                label: "mut:CLOSED 닫힌 queued 이슈에서 AfStart가 실행됐다".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("CLOSED 닫힌 queued 이슈에서 AfStart가 실행됐다"),
-            });
-        }
         if can_start_violating_kill {
             out.push(Step {
                 label: "mut:I6 kill switch 중 plan()이 AfStart를 냄".to_string(),
@@ -490,7 +529,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 nx[I_LIVE_RUNS] = live_runs + 1;
                 nx[I_BOARD_RUN] = RUN_LIVE;
                 nx[I_ACTIVE_BUILDS] = active_builds + 1;
-                push_prog(&mut out, "prog:plan(AfStart) -> building(run)", nx);
+                push_af_start(&mut out, "prog:plan(AfStart) -> building(run)", nx);
 
                 let mut crash_before = *s;
                 crash_before[I_STAGE] = ST_BUILDING;
@@ -538,17 +577,21 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     }
 
     if stage == ST_BUILDING {
-        if issue_closed == 0 && (local == 0 || !c.scope_issue_closed_to_project_repo) {
+        if gh_issue_closed == 0 {
             let mut closed = *s;
-            closed[I_ISSUE_CLOSED] = 1;
+            closed[I_GH_ISSUE_CLOSED] = 1;
             push_env(&mut out, "env:이슈 닫힘 관측(building)", closed);
-        } else if issue_closed == 1 && kill == 0 && gate_hold == 0 && c.hold_closed_building_issue {
+        } else if issue_closed_applies
+            && kill == 0
+            && gate_hold == 0
+            && c.hold_closed_building_issue
+        {
             let mut closed_h = *s;
             closed_h[I_STAGE] = ST_HELD;
             closed_h[I_HELD] = HELD_ISSUE_CLOSED;
             closed_h[I_ACTIVE_BUILDS] = (active_builds - 1).max(0);
             closed_h[I_BLOCKED_REASON] = 1;
-            push_prog(
+            push_issue_closed(
                 &mut out,
                 "prog:IssueClosedObserved -> held(issue_closed)",
                 closed_h,
@@ -575,14 +618,14 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 && board_run != RUN_LIVE
                 && kill == 0
                 && gate_hold == 0
-                && issue_closed == 0
+                && start_gate_closed_ok
                 && recovery_slot_ok
             {
                 let mut nx = *s;
                 nx[I_ITEM_RUN] = req;
                 nx[I_LIVE_RUNS] = 1;
                 nx[I_BOARD_RUN] = RUN_LIVE;
-                push_prog(
+                push_af_start(
                     &mut out,
                     "prog:부팅 복구 같은 request_id로 af start 재호출",
                     nx,
@@ -732,6 +775,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             nx[I_STAGE] = ST_VERIFYING_GATES;
             nx[I_PR] = PR_OPEN;
             nx[I_PR_HEAD] = 1;
+            nx[I_GATE_VISION_OK] = 0;
             push_prog(&mut out, "prog:plan(AfPublish) -> verifying(gates)", nx);
         }
     }
@@ -741,6 +785,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             let mut pass = *s;
             pass[I_STAGE] = ST_VERIFYING_CI;
             pass[I_GATE_HEAD] = pr_head;
+            pass[I_GATE_VISION_OK] = 1;
             push_prog(&mut out, "prog:GatesEvaluated(pass) -> verifying(ci)", pass);
 
             let mut prot = *s;
@@ -748,32 +793,38 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             prot[I_HELD] = HELD_PROTECTED;
             prot[I_PROTECTED] = 1;
             prot[I_GATE_HEAD] = pr_head;
+            prot[I_GATE_VISION_OK] = 1;
             if !c.forbid_protected_auto_merge {
                 prot[I_AUTO_MERGE] = 1;
             }
             push_env(&mut out, "env:GatesEvaluated(protected_path) -> held", prot);
-        } else if !c.vision_fail_closed_gates {
-            out.push(Step {
-                label: "mut:VISION VISION.md 누락·공백·오류 상태에서 게이트 통과".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol(
-                    "VISION VISION.md 누락·공백·오류 상태에서 GatesEvaluated(pass)로 verifying(ci)에 진입했다",
-                ),
-            });
         } else if !c.vision_missing_stalls_gates {
-            let mut fail_closed = *s;
-            fail_closed[I_STAGE] = ST_HELD;
-            fail_closed[I_HELD] = HELD_PROTECTED;
-            fail_closed[I_PROTECTED] = 1;
-            fail_closed[I_GATE_HEAD] = pr_head;
-            if !c.forbid_protected_auto_merge {
-                fail_closed[I_AUTO_MERGE] = 1;
+            if c.vision_fail_closed_gates {
+                let mut fail_closed = *s;
+                fail_closed[I_STAGE] = ST_HELD;
+                fail_closed[I_HELD] = HELD_PROTECTED;
+                fail_closed[I_PROTECTED] = 1;
+                fail_closed[I_GATE_HEAD] = pr_head;
+                fail_closed[I_GATE_VISION_OK] = 0;
+                if !c.forbid_protected_auto_merge {
+                    fail_closed[I_AUTO_MERGE] = 1;
+                }
+                push_prog(
+                    &mut out,
+                    "prog:GatesEvaluated(vision_fail_closed) -> held(protected_path)",
+                    fail_closed,
+                );
+            } else {
+                let mut pass = *s;
+                pass[I_STAGE] = ST_VERIFYING_CI;
+                pass[I_GATE_HEAD] = pr_head;
+                pass[I_GATE_VISION_OK] = 0;
+                push_prog(
+                    &mut out,
+                    "mut:VISION VISION.md 누락·공백·오류 상태에서 GatesEvaluated(pass)",
+                    pass,
+                );
             }
-            push_prog(
-                &mut out,
-                "prog:GatesEvaluated(vision_fail_closed) -> held(protected_path)",
-                fail_closed,
-            );
         }
     }
 
@@ -783,7 +834,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         if (trust == TRUST_ADMITTED || local == 1) && !c.forbid_admitted_auto_merge {
             green[I_AUTO_MERGE] = 1;
         }
-        if !c.manual_admit_sets_admitted_trust && local == 1 && trust == TRUST_TRUSTED {
+        if trust == TRUST_TRUSTED && protected == 0 {
             green[I_AUTO_MERGE] = 1;
         }
         push_env(&mut out, "env:CiObserved(green) -> ready", green);
@@ -800,6 +851,8 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             moved[I_PR_HEAD] = 2;
             if c.revalidate_on_head_move {
                 moved[I_STAGE] = ST_VERIFYING_GATES;
+                moved[I_AUTO_MERGE] = 0;
+                moved[I_GATE_VISION_OK] = 0;
             }
             push_env(&mut out, "env:HeadMoved(sha2)", moved);
         }
@@ -808,24 +861,28 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
         merged[I_STAGE] = ST_MERGED;
         merged[I_PR] = PR_MERGED;
         merged[I_MERGED_OBS] = 1;
+        merged[I_AUTO_MERGE] = 0;
         push_env(&mut out, "env:MergedObserved(1차) -> merged", merged);
 
         let mut watching = *s;
         watching[I_STAGE] = ST_WATCHING;
         watching[I_PR] = PR_MERGED;
         watching[I_MERGED_OBS] = 1;
+        watching[I_AUTO_MERGE] = 0;
         push_env(&mut out, "env:MergedObserved(2차) -> watching", watching);
 
         if !c.require_merged_observed_for_merged {
             let mut fake_m = *s;
             fake_m[I_STAGE] = ST_MERGED;
             fake_m[I_PR] = PR_CLOSED;
+            fake_m[I_AUTO_MERGE] = 0;
             push_env(&mut out, "mut:I3 MergedObserved 없이 merged 전이", fake_m);
         }
 
         let mut closed = *s;
         closed[I_STAGE] = ST_REJECTED;
         closed[I_PR] = PR_CLOSED;
+        closed[I_AUTO_MERGE] = 0;
         push_env(&mut out, "env:PrClosedObserved -> rejected", closed);
     }
 
@@ -945,7 +1002,8 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             retry[I_DONE_OBS] = 0;
             retry[I_RETRIED] = 1;
             retry[I_BLOCKED_REASON] = 0;
-            retry[I_ISSUE_CLOSED] = 0;
+            retry[I_GH_ISSUE_CLOSED] = 0;
+            retry[I_GATE_VISION_OK] = 0;
             push_env(&mut out, "human:Retry -> queued(새 request_id)", retry);
         }
         let mut rej = *s;
@@ -974,6 +1032,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             retry[I_GATE_HEAD] = 0;
             retry[I_DONE_OBS] = 0;
             retry[I_RETRIED] = 1;
+            retry[I_GATE_VISION_OK] = 0;
             push_env(&mut out, "human:Retry -> queued(새 request_id)", retry);
         }
         let mut rej = *s;
@@ -1007,7 +1066,8 @@ fn sinks_factory(s: &FactoryState) -> Vec<&'static str> {
     }
     if s[I_KILL] == 0
         && s[I_GATE_HOLD] == 0
-        && s[I_ISSUE_CLOSED] == 1
+        && s[I_LOCAL] == 0
+        && s[I_GH_ISSUE_CLOSED] == 1
         && matches!(s[I_STAGE], ST_QUEUED | ST_BUILDING)
     {
         bad.push("CLOSED");
@@ -1341,14 +1401,22 @@ mod tests {
                 && s[I_ITEM_RUN] == 0
                 && s[I_BOARD_RUN] == RUN_LIVE
         }));
-        assert!(res.state_table.iter().any(|s| {
+        assert!(res.state_table.iter().enumerate().any(|(sid, s)| {
             s[I_STAGE] == ST_HELD
                 && s[I_HELD] == HELD_PROTECTED
                 && s[I_PROTECTED] == 1
-                && s[I_VISION_OK] == 0
+                && s[I_GATE_VISION_OK] == 0
+                && res.parent[sid].as_ref().is_some_and(|(pid, lab)| {
+                    lab == "prog:GatesEvaluated(vision_fail_closed) -> held(protected_path)"
+                        && res.state_table[*pid][I_VISION_OK] == 0
+                        && res.state_table[*pid][I_PROTECTED] == 0
+                })
         }));
         assert!(res.state_table.iter().any(|s| {
-            s[I_LOCAL] == 1 && s[I_TRUST] == TRUST_ADMITTED && s[I_STAGE] == ST_READY
+            s[I_LOCAL] == 1
+                && s[I_GH_ISSUE_CLOSED] == 1
+                && s[I_TRUST] == TRUST_ADMITTED
+                && s[I_STAGE] == ST_READY
         }));
     }
 
