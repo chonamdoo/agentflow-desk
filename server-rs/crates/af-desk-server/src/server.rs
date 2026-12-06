@@ -297,6 +297,7 @@ impl ServerState {
             loop_cfg,
             self.shutdown_tx.subscribe(),
         );
+        supervisor.set_attach_supervisor(self.af_attach.clone());
         supervisor.spawn();
         self.batch3_state
             .set_factory_supervisor(Some(Arc::clone(&supervisor)));

@@ -788,7 +788,7 @@ async fn worker_status() {
         .await
         .expect("spawn server");
     let port = srv.port();
-    let build_disabled = json!({ "attached": false, "reason": "build_disabled" });
+    let attached = json!({ "attached": true, "reason": "" });
     let detached = json!({ "attached": false, "reason": "no_autonomous_worker_attached" });
 
     let (st, created) = http_req(
@@ -855,7 +855,7 @@ async fn worker_status() {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
-        if current["worker"] == build_disabled {
+        if current["worker"] == attached {
             settled = true;
             break;
         }
@@ -863,7 +863,7 @@ async fn worker_status() {
     }
     assert!(
         settled,
-        "supervisor pass should record build_disabled with attached=false"
+        "supervisor pass should record attached worker status"
     );
 
     let (st, tick) = http_req(
@@ -876,8 +876,8 @@ async fn worker_status() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(tick["executed"], false);
-    assert_eq!(tick["reason"], "build_disabled");
-    assert_eq!(tick["worker"], build_disabled);
+    assert_eq!(tick["reason"], "");
+    assert_eq!(tick["worker"], attached);
 
     let (st, after_tick) = http_req(
         port,
@@ -889,7 +889,7 @@ async fn worker_status() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(after_tick["loop"]["loop"]["executed"], false);
-    assert_eq!(after_tick["worker"], build_disabled);
+    assert_eq!(after_tick["worker"], attached);
 
     let (st, df) = http_req(
         port,
@@ -913,7 +913,7 @@ async fn worker_status() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(scout["executed"], false);
     assert_eq!(scout["reason"], "scout_not_implemented");
-    assert_eq!(scout["worker"], build_disabled);
+    assert_eq!(scout["worker"], attached);
 
     let (st, manual_down) = http_req(
         port,
