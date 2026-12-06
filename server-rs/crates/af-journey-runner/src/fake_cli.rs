@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, Stdout, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, ErrorKind, Stdout, Write};
+use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +16,9 @@ pub const SUPPORTED_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
 pub enum FakeAction {
     #[default]
     Ok,
+    #[serde(rename = "fail_exit_17")]
     FailExit17,
+    #[serde(rename = "fail_429_rate_limit")]
     Fail429RateLimit,
     WriteWorkspaceFile,
 }
@@ -95,18 +97,82 @@ pub fn read_invocations_jsonl(path: &Path) -> Result<Vec<InvocationRecord>, Stri
         .collect()
 }
 
+fn load_fake_script_rules(path: &Path) -> Result<Vec<FakeScriptRule>, String> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(s),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(s(err)),
+    }
+}
+
+pub fn write_workspace_file_confined(
+    sandbox_root: &Path,
+    cwd: &Path,
+    rel_path: &str,
+    content: &str,
+) -> Result<PathBuf, String> {
+    if rel_path.is_empty() {
+        return Err("empty filePath".into());
+    }
+    let raw = Path::new(rel_path);
+    if raw.is_absolute() {
+        return Err(format!("absolute filePath rejected: {rel_path}"));
+    }
+    let mut comps = raw.components().peekable();
+    if comps.peek().is_none() || !comps.all(|c| matches!(c, Component::Normal(_))) {
+        return Err(format!("non-normal filePath rejected: {rel_path}"));
+    }
+    let canon_root = fs::canonicalize(sandbox_root).map_err(s)?;
+    let canon_cwd = fs::canonicalize(cwd).map_err(s)?;
+    if !canon_cwd.starts_with(&canon_root) {
+        return Err("cwd escapes sandbox_root".into());
+    }
+    let mut cur = canon_cwd.clone();
+    for comp in raw.components() {
+        cur.push(comp.as_os_str());
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("symlink escape blocked: {rel_path}"));
+                }
+                if !fs::canonicalize(&cur).map_err(s)?.starts_with(&canon_cwd) {
+                    return Err(format!("path escapes workspace: {rel_path}"));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(err) => return Err(s(err)),
+        }
+    }
+    let target = canon_cwd.join(raw);
+    if let Some(par) = target.parent()
+        && par != canon_cwd
+    {
+        fs::create_dir_all(par).map_err(s)?;
+        if !fs::canonicalize(par).map_err(s)?.starts_with(&canon_cwd) {
+            return Err(format!("parent escapes workspace: {rel_path}"));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("symlink target blocked: {rel_path}"));
+    }
+    fs::write(&target, content).map_err(s)?;
+    Ok(target)
+}
+
 pub fn run_fake_cli_main(args: &[String]) -> i32 {
     let run = || -> Result<i32, String> {
         let sep = args.iter().position(|a| a == "--").unwrap_or(args.len());
         let (head, cli) = (&args[..sep], args.get(sep + 1..).unwrap_or(&[]));
         let provider = fval(head, "--provider").ok_or("missing --provider")?;
+        if !SUPPORTED_PROVIDERS.contains(&provider.as_str()) {
+            return Err(format!("unsupported provider: {provider}"));
+        }
         let dir = PathBuf::from(fval(head, "--state-dir").ok_or("missing --state-dir")?);
         let raw = fs::read(dir.join("state.json")).map_err(s)?;
         let cfg: FakeCliStateConfig = serde_json::from_slice(&raw).map_err(s)?;
-        let raw_r = fs::read(dir.join("fake-script.json")).ok();
-        let rules: Vec<FakeScriptRule> = raw_r
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let rules = load_fake_script_rules(&dir.join("fake-script.json"))?;
         if cfg.audit_env {
             dump_env_audit(&dir, &provider)?;
         }
@@ -218,11 +284,14 @@ impl CliCtx<'_> {
         if let Some(r) = matched
             && r.action == FakeAction::WriteWorkspaceFile
         {
-            let p = Path::new(r.file_path.as_deref().ok_or("missing filePath")?);
-            if let Some(par) = p.parent().filter(|x| !x.as_os_str().is_empty()) {
-                fs::create_dir_all(par).map_err(s)?;
-            }
-            fs::write(p, r.file_content.as_deref().unwrap_or("")).map_err(s)?;
+            let cwd = std::env::current_dir().map_err(s)?;
+            let rel = r.file_path.as_deref().ok_or("missing filePath")?;
+            write_workspace_file_confined(
+                Path::new(&self.cfg.sandbox_root),
+                &cwd,
+                rel,
+                r.file_content.as_deref().unwrap_or(""),
+            )?;
         }
         Ok((seq, act, reply))
     }
@@ -349,7 +418,15 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         );
         let res = match m {
             "initialize" => {
-                json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true}}})
+                json!({
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "loadSession": true,
+                        "promptCapabilities": {"image": true},
+                        "mcpCapabilities": {"http": true},
+                        "sessionCapabilities": {"close": {}}
+                    }
+                })
             }
             "session/new" | "session/load" => {
                 if m == "session/load" {
@@ -428,4 +505,145 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         rpc(&mut out, id, "result", res)?;
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "af-fake-cli-{tag}-{}-{seq}-{ns}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn write_workspace_file_blocks_absolute_parent_and_symlink_escapes() {
+        let root = temp_root("confined");
+        let outside = temp_root("outside");
+        let cwd = root.join("repos/main");
+        fs::create_dir_all(&cwd).expect("cwd");
+
+        let abs_target = outside.join("abs.txt");
+        assert!(
+            write_workspace_file_confined(&root, &cwd, &abs_target.display().to_string(), "x")
+                .is_err()
+        );
+        assert!(!abs_target.exists());
+
+        assert!(write_workspace_file_confined(&root, &cwd, "", "x").is_err());
+        assert!(write_workspace_file_confined(&root, &cwd, "../escape.txt", "x").is_err());
+        assert!(write_workspace_file_confined(&root, &cwd, "sub/../../escape.txt", "x").is_err());
+        assert!(write_workspace_file_confined(&root, &cwd, "./dot.txt", "x").is_err());
+        assert!(!root.join("repos/escape.txt").exists());
+
+        symlink(&outside, cwd.join("linkdir")).expect("symlink dir");
+        assert!(write_workspace_file_confined(&root, &cwd, "linkdir/pwn.txt", "x").is_err());
+        assert!(!outside.join("pwn.txt").exists());
+
+        let outside_file = outside.join("target.txt");
+        symlink(&outside_file, cwd.join("linkfile")).expect("symlink file");
+        assert!(write_workspace_file_confined(&root, &cwd, "linkfile", "x").is_err());
+        assert!(!outside_file.exists());
+
+        assert!(write_workspace_file_confined(&root, &outside, "ok.txt", "x").is_err());
+
+        let written = write_workspace_file_confined(&root, &cwd, "nested/report.md", "ok")
+            .expect("confined write");
+        assert_eq!(fs::read_to_string(written).expect("read"), "ok");
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn run_fake_cli_rejects_unknown_provider_before_audit_and_malformed_script() {
+        let root = temp_root("script-and-provider");
+        let state_dir = root.join("fake");
+        fs::create_dir_all(&state_dir).expect("state_dir");
+        let cfg = FakeCliStateConfig {
+            sandbox_root: root.display().to_string(),
+            providers: BTreeMap::new(),
+            audit_env: true,
+        };
+        fs::write(
+            state_dir.join("state.json"),
+            serde_json::to_vec(&cfg).expect("state json"),
+        )
+        .expect("write state");
+
+        let bad_args: Vec<String> = [
+            "--provider",
+            "../evil",
+            "--state-dir",
+            &state_dir.display().to_string(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_ne!(run_fake_cli_main(&bad_args), 0);
+        assert!(!root.join("env-names-evil.log").exists());
+        assert!(!state_dir.join("env-names-../evil.log").exists());
+
+        assert!(
+            load_fake_script_rules(&state_dir.join("fake-script.json"))
+                .expect("missing allowed")
+                .is_empty()
+        );
+
+        let dir_as_script = state_dir.join("dir-script");
+        fs::create_dir_all(&dir_as_script).expect("dir script");
+        assert!(load_fake_script_rules(&dir_as_script).is_err());
+
+        fs::write(state_dir.join("fake-script.json"), "{not-valid-json").expect("malformed");
+        assert!(load_fake_script_rules(&state_dir.join("fake-script.json")).is_err());
+        let ok_provider_args: Vec<String> = [
+            "--provider",
+            "claude",
+            "--state-dir",
+            &state_dir.display().to_string(),
+            "--",
+            "-p",
+            "hi",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_ne!(run_fake_cli_main(&ok_provider_args), 0);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fake_action_serde_renames_match_wire_names() {
+        assert_eq!(
+            serde_json::to_string(&FakeAction::FailExit17).expect("ser"),
+            r#""fail_exit_17""#
+        );
+        assert_eq!(
+            serde_json::to_string(&FakeAction::Fail429RateLimit).expect("ser"),
+            r#""fail_429_rate_limit""#
+        );
+        assert_eq!(
+            serde_json::from_str::<FakeAction>(r#""fail_exit_17""#).expect("de"),
+            FakeAction::FailExit17
+        );
+        assert_eq!(
+            serde_json::from_str::<FakeAction>(r#""fail_429_rate_limit""#).expect("de"),
+            FakeAction::Fail429RateLimit
+        );
+    }
 }

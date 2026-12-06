@@ -581,6 +581,9 @@ pub(crate) async fn run_cli_command(
     env: &SetupProbeEnv,
 ) -> CommandRun {
     let mut cmd = Command::new(program);
+    if crate::providers::drivers::isolated_bin_dir_from_env().is_some() {
+        crate::providers::drivers::apply_isolated_env_clear(&mut cmd);
+    }
     crate::publish_credential::strip_publish_credential_env(&mut cmd);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -1243,5 +1246,75 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn run_cli_command_strips_isolated_env_vars() {
+        if std::env::var_os("AFDESK_SETUP_ISOLATED_ENV_CHILD").is_none() {
+            let root = temp_dir("isolated-env");
+            let bin_dir = root.join("bin");
+            fs::create_dir_all(&bin_dir).expect("bin");
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "setup_status::tests::run_cli_command_strips_isolated_env_vars",
+                    "--nocapture",
+                ])
+                .env("AFDESK_SETUP_ISOLATED_ENV_CHILD", "1")
+                .env(crate::providers::drivers::AFDESK_TEST_ENV_VAR, "1")
+                .env(
+                    crate::providers::drivers::AFDESK_ISOLATED_BIN_DIR_ENV_VAR,
+                    &bin_dir,
+                )
+                .env("ANTHROPIC_API_KEY", "canary-secret")
+                .env("OPENAI_API_KEY", "canary-secret")
+                .output()
+                .expect("spawn child test");
+            let _ = fs::remove_dir_all(&root);
+            assert!(
+                out.status.success(),
+                "child failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let bin_dir = PathBuf::from(
+            std::env::var(crate::providers::drivers::AFDESK_ISOLATED_BIN_DIR_ENV_VAR)
+                .expect("isolated bin dir"),
+        );
+        let home_dir = bin_dir.parent().expect("root").join("home");
+        fs::create_dir_all(&home_dir).expect("home");
+        let env_bin = ["/usr/bin/env", "/bin/env"]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .expect("env binary");
+        write_fake_bin(&bin_dir, "dump-env", &format!("#!/bin/sh\n{env_bin}\n"));
+        let probe_env =
+            SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir, Duration::from_secs(2));
+        let run = run_cli_command(&bin_dir.join("dump-env"), &[], &probe_env).await;
+        assert_eq!(run.code, Some(0), "stderr: {}", run.stderr);
+        let keys: Vec<&str> = run
+            .stdout
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(k, _)| k))
+            .collect();
+        assert!(keys.contains(&"PATH"), "missing PATH: {keys:?}");
+        assert!(keys.contains(&"HOME"), "missing HOME: {keys:?}");
+        for forbidden in [
+            "AFDESK_TEST",
+            "AFDESK_ISOLATED_BIN_DIR",
+            "AFDESK_SETUP_ISOLATED_ENV_CHILD",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "CARGO_MANIFEST_DIR",
+        ] {
+            assert!(
+                !keys.contains(&forbidden),
+                "run_cli_command leaked {forbidden}: {keys:?}"
+            );
+        }
     }
 }

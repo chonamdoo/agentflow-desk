@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use http::{Method, StatusCode};
@@ -36,8 +37,6 @@ async fn run_turn(sb: &OutOfProcessSandbox, provider: &str, text: &str) -> Resul
 }
 
 pub async fn harness_rejects_unstubbed_binary(paths: &RunnerPaths) -> Result<(), String> {
-    let has_ls = Path::new("/bin/ls").is_file() || Path::new("/usr/bin/ls").is_file();
-    check!(has_ls, "host missing ls");
     for omitted in SUPPORTED_PROVIDERS {
         let mut stubbed = BTreeMap::new();
         for p in SUPPORTED_PROVIDERS {
@@ -49,10 +48,36 @@ pub async fn harness_rejects_unstubbed_binary(paths: &RunnerPaths) -> Result<(),
         let cfg = SandboxLaunchConfig::minimal(format!("unstubbed-{omitted}"), paths, stubbed);
         let sb = OutOfProcessSandbox::start(cfg).await?;
         check!(!sb.path("bin").join(omitted).exists(), "present: {omitted}");
+        let local_bin = sb.path("home/.local/bin");
+        fs::create_dir_all(&local_bin).map_err(|e| e.to_string())?;
+        let marker = sb.path(&format!("fake/decoy-ran-{omitted}"));
+        let decoy = local_bin.join(omitted);
+        let decoy_sh = format!(
+            "#!/bin/sh\nprintf 'decoy\\n' > '{}'\necho '9.9.9'\nexit 0\n",
+            marker.display()
+        );
+        fs::write(&decoy, decoy_sh).map_err(|e| e.to_string())?;
+        fs::set_permissions(&decoy, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
         let snap = run_turn(&sb, omitted, "must fail closed").await?;
         let bad = snap["turns"][0]["status"] == "failed";
         let code = snap["items"][1]["item"]["error"]["code"] == "binary_not_found";
-        check!(bad && code, "unstubbed {omitted}: {snap}");
+        check!(
+            bad && code && !marker.exists(),
+            "unstubbed {omitted}: {snap}"
+        );
+        let (st, setup) = sb
+            .request(Method::GET, "/api/setup/status?refresh=1", None)
+            .await?;
+        check!(st == StatusCode::OK, "setup status {omitted}: {st}");
+        let omitted_chk = setup["checks"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|c| c["id"].as_str() == Some(omitted)));
+        let installed = omitted_chk.and_then(|c| c["installed"].as_bool());
+        check!(
+            installed == Some(false) && !marker.exists(),
+            "setup status detected decoy {omitted}: {omitted_chk:?}"
+        );
         let done = run_turn(&sb, &first, "stubbed ok").await?;
         sb.shutdown().await;
         check!(done["turns"][0]["status"] == "completed", "stubbed {first}");

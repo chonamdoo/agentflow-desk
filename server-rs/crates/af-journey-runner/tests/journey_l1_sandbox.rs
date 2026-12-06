@@ -70,7 +70,7 @@ async fn fake_cli_records_structured_invocations_and_executes_script_rules() {
     let mut cfg = SandboxLaunchConfig::minimal("record-script", &paths, providers);
     let script = json!([
         {"provider": "codex", "promptContains": "trigger-write", "action": "write_workspace_file", "filePath": "report.md", "fileContent": "# report\n"},
-        {"provider": "claude", "promptContains": "trigger-429", "action": "fail429_rate_limit"}
+        {"provider": "claude", "promptContains": "trigger-429", "action": "fail_429_rate_limit"}
     ]);
     cfg.fake_script = serde_json::from_value(script).expect("script rules");
     let sb = OutOfProcessSandbox::start(cfg)
@@ -96,6 +96,7 @@ async fn fake_cli_records_structured_invocations_and_executes_script_rules() {
         ("agy", "gemini-2.5-pro", "", "에이지와이 확인", "completed"),
         ("claude", "claude-sonnet-4-6", "", "trigger-429", "failed"),
     ];
+    let mut agy_sid = String::new();
     for (p, m, e, text, want) in cases {
         let mut body = json!({"provider": p, "model": m, "text": text, "cwd": cwd});
         if !e.is_empty() {
@@ -109,9 +110,27 @@ async fn fake_cli_records_structured_invocations_and_executes_script_rules() {
         let sid = res["sessionId"].as_str().expect("sid");
         let snap = sb.wait_for_session_terminal(sid).await.expect("term");
         assert_eq!(snap["turns"][0]["status"], want);
+        if p == "agy" {
+            agy_sid = sid.to_string();
+        }
     }
+    let (st, _) = sb
+        .request(
+            Method::POST,
+            &format!("/api/sessions/{agy_sid}/messages"),
+            Some(json!({"text": "에이지와이 이어서"})),
+        )
+        .await
+        .expect("agy followup");
+    assert_eq!(st, StatusCode::OK);
+    let agy_snap = sb
+        .wait_for_session_terminal(&agy_sid)
+        .await
+        .expect("agy term 2");
+    assert_eq!(agy_snap["turns"].as_array().map(Vec::len), Some(2));
+    assert_eq!(agy_snap["turns"][1]["status"], "completed");
     let r = sb.read_invocations().expect("jsonl");
-    assert_eq!(r.len(), 4);
+    assert_eq!(r.len(), 5);
     assert_eq!((r[0].seq, r[0].provider.as_str()), (1, "claude"));
     assert_eq!(r[0].model.as_deref(), Some("claude-sonnet-4-6"));
     assert_eq!(r[0].effort.as_deref(), Some("medium"));
@@ -129,6 +148,9 @@ async fn fake_cli_records_structured_invocations_and_executes_script_rules() {
     );
     assert!(has_instr(&r[2], tone));
     assert_eq!(r[3].seq, 4);
+    assert_eq!((r[4].seq, r[4].provider.as_str()), (5, "agy"));
+    assert_eq!(r[4].resume_token.as_deref(), Some("agy-s-1"));
+    assert!(r[4].prompt_text.contains("에이지와이 이어서"));
     sb.shutdown().await;
 }
 
@@ -148,4 +170,15 @@ fn cli_self_test_subcommand_exits_zero() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains(r#""selfTests":"pass""#));
+
+    for bad in [
+        &["self-test", "--server-bin"][..],
+        &["self-test", "unexpected-arg"][..],
+    ] {
+        let bad_out = Command::new(&p.runner_bin)
+            .args(bad)
+            .output()
+            .expect("bad cli");
+        assert_eq!(bad_out.status.code(), Some(2));
+    }
 }

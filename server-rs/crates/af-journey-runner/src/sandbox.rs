@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fs::{self, File};
+use std::net::SocketAddr;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -19,7 +20,8 @@ use tokio::time::{Instant, sleep, timeout};
 use url::{Host, Url};
 
 use crate::fake_cli::{
-    FakeCliStateConfig, FakeProviderSpec, FakeScriptRule, InvocationRecord, read_invocations_jsonl,
+    FakeCliStateConfig, FakeProviderSpec, FakeScriptRule, InvocationRecord, SUPPORTED_PROVIDERS,
+    read_invocations_jsonl,
 };
 
 pub const SANDBOX_TOKEN: &str = "journey-l1-sandbox-token-0123456789abcdef";
@@ -168,7 +170,18 @@ pub async fn loopback_http(
     let host = u.host_str().unwrap_or("127.0.0.1");
     let port = u.port_or_known_default().unwrap_or(80);
     let err = || SandboxError::InvalidUrl(raw_url.into());
-    let sock = TcpStream::connect((host, port)).await.map_err(|_| err())?;
+    let sock = match u.host() {
+        Some(Host::Ipv4(ip)) => TcpStream::connect(SocketAddr::from((ip, port)))
+            .await
+            .map_err(|_| err())?,
+        Some(Host::Ipv6(ip)) => TcpStream::connect(SocketAddr::from((ip, port)))
+            .await
+            .map_err(|_| err())?,
+        Some(Host::Domain(_)) => TcpStream::connect(("localhost", port))
+            .await
+            .map_err(|_| err())?,
+        None => return Err(err()),
+    };
     let hs = hyper::client::conn::http1::handshake(TokioIo::new(sock)).await;
     let (mut tx, conn) = hs.map_err(|_| err())?;
     tokio::spawn(async move {
@@ -202,6 +215,28 @@ pub async fn loopback_http(
     Ok((st, val))
 }
 
+fn validate_label(label: &str) -> Result<(), String> {
+    let ok = !label.is_empty()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !ok {
+        return Err(format!("invalid sandbox label: {label}"));
+    }
+    Ok(())
+}
+
+fn validate_stubbed_providers(
+    providers: &BTreeMap<String, FakeProviderSpec>,
+) -> Result<(), String> {
+    for p in providers.keys() {
+        if !SUPPORTED_PROVIDERS.contains(&p.as_str()) {
+            return Err(format!("unsupported stubbed provider: {p}"));
+        }
+    }
+    Ok(())
+}
+
 fn sh_quote(val: &str) -> String {
     format!("'{}'", val.replace('\'', "'\\''"))
 }
@@ -219,6 +254,8 @@ impl OutOfProcessSandbox {
     }
 
     pub async fn start(cfg: SandboxLaunchConfig) -> Result<Self, String> {
+        validate_label(&cfg.label)?;
+        validate_stubbed_providers(&cfg.stubbed_providers)?;
         let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
         let ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -323,7 +360,11 @@ impl OutOfProcessSandbox {
                 return Err(format!("server start failed ({other:?}): {err}"));
             }
         };
-        validate_loopback_url(&base_url).map_err(|e| format!("non-loopback: {e:?}"))?;
+        if let Err(e) = validate_loopback_url(&base_url) {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(format!("non-loopback: {e:?}"));
+        }
         tokio::spawn(async move {
             let mut l = String::new();
             while rdr.read_line(&mut l).await.unwrap_or(0) > 0 {
@@ -383,10 +424,11 @@ impl OutOfProcessSandbox {
 
     pub async fn shutdown(mut self) {
         if let Some(mut c) = self.child.take() {
-            if let Some(pid) = c.id() {
-                let _ = std::process::Command::new(self.path("bin/kill"))
+            if let Some(pid) = c.id().filter(|&pid| pid > 1) {
+                let _ = Command::new(self.path("bin/kill"))
                     .args(["-TERM", &pid.to_string()])
-                    .output();
+                    .output()
+                    .await;
             }
             if timeout(Duration::from_secs(3), c.wait()).await.is_err() {
                 let _ = c.kill().await;
@@ -399,7 +441,25 @@ impl OutOfProcessSandbox {
 impl Drop for OutOfProcessSandbox {
     fn drop(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let _ = c.start_kill();
+            if let Some(pid) = c.id().filter(|&pid| pid > 1) {
+                let _ = std::process::Command::new(self.path("bin/kill"))
+                    .args(["-TERM", &pid.to_string()])
+                    .output();
+            }
+            let wait_bounded = |child: &mut Child, max_ms: u64| -> bool {
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_millis(max_ms) {
+                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                matches!(child.try_wait(), Ok(Some(_)) | Err(_))
+            };
+            if !wait_bounded(&mut c, 500) {
+                let _ = c.start_kill();
+                let _ = wait_bounded(&mut c, 500);
+            }
         }
     }
 }
@@ -453,4 +513,57 @@ pub fn resolve_default_paths(
         runner_bin,
         migrations_dir,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv6Addr;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn start_rejects_invalid_label_and_unknown_stubbed_provider() {
+        for bad in ["", "../escape", "a/b", "bad label", "a.b"] {
+            assert!(validate_label(bad).is_err(), "label should fail: {bad}");
+            let cfg = SandboxLaunchConfig::minimal(bad, &RunnerPaths::default(), BTreeMap::new());
+            assert!(OutOfProcessSandbox::start(cfg).await.is_err());
+        }
+        assert!(validate_label("ok_label-01").is_ok());
+
+        let bad_providers = BTreeMap::from([("../evil".into(), FakeProviderSpec::default())]);
+        assert!(validate_stubbed_providers(&bad_providers).is_err());
+        let cfg =
+            SandboxLaunchConfig::minimal("valid-label", &RunnerPaths::default(), bad_providers);
+        assert!(OutOfProcessSandbox::start(cfg).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn loopback_http_connects_to_ipv6_loopback_without_bracket_error() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)))
+            .await
+            .expect("bind [::1]");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"ok":true}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.expect("write");
+        });
+        let url = format!("http://[::1]:{port}/api/health");
+        let (st, val) = loopback_http(Method::GET, &url, None, None)
+            .await
+            .expect("ipv6 loopback http");
+        srv.await.expect("join");
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(val["ok"], true);
+    }
 }
