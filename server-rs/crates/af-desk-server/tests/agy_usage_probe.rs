@@ -1,22 +1,27 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::capability::{ProbeCtx, snapshot_value};
 use af_desk_server::providers::SupportedProvider;
-use af_desk_server::providers::agy::{probe_agy_quota_with_options, probe_agy_setup_for_account};
+use af_desk_server::providers::agy::{
+    build_agy_probe_child_env, probe_agy_quota_with_options, probe_agy_setup_for_account,
+};
 use af_desk_server::providers::agy_usage_probe::{
     AGY_PROBE_USAGE_JSON_ARGS, AGY_PROBE_VERSION_ARGS, AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS,
     AGY_USAGE_PROBE_CACHE_TTL, AGY_USAGE_PROBE_ENABLED, AGY_USAGE_PROBE_MIN_VERSION,
-    AGY_USAGE_PROBE_TIMEOUT, AgyProbeCommand, AgyQuotaProbeCache, AgyUsageProbeOptions,
-    AgyUsageProbeOutcome, extract_agy_usage_windows, is_class_b_off_value,
+    AGY_USAGE_PROBE_TIMEOUT, AgyProbeCommand, AgyQuotaCacheKey, AgyQuotaProbeCache,
+    AgyUsageProbeOptions, AgyUsageProbeOutcome, extract_agy_usage_windows, is_class_b_off_value,
     is_parent_session_env_key, meets_min_usage_probe_version, parse_agy_usage_probe_output,
     parse_semver_triple,
 };
+use af_desk_server::publish_credential::always_stripped_publish_env_keys;
 use af_desk_server::setup_status::{SetupProbeEnv, SetupStatusCache};
 use serde_json::json;
 
@@ -41,6 +46,25 @@ fn write_fake_agy(bin_dir: &Path, script: &str) {
     let path = bin_dir.join("agy");
     fs::write(&path, script).expect("write fake agy");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake agy");
+}
+
+fn pid_is_alive(pid: &str) -> bool {
+    Command::new("/bin/kill")
+        .args(["-0", pid])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn pgid_is_alive(pgid: &str) -> bool {
+    let target = format!("-{pgid}");
+    Command::new("/bin/kill")
+        .args(["-0", "--", &target])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 #[tokio::test]
@@ -82,7 +106,8 @@ async fn default_production_switch_is_off_with_dedicated_15s_timeout_and_never_s
     assert_eq!(prod_env.agy_usage_probe_timeout, Duration::from_secs(15));
 
     let isolated_env =
-        SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir.clone(), Duration::from_secs(2));
+        SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir.clone(), Duration::from_secs(2))
+            .with_class_b_off(false);
     assert!(!isolated_env.agy_usage_probe_enabled);
 
     let cache = SetupStatusCache::default();
@@ -163,6 +188,120 @@ async fn class_b_off_disables_probe_even_when_opted_in() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[test]
+fn child_env_builder_strips_parent_session_subscription_and_publish_credential_vars() {
+    assert!(is_parent_session_env_key("CLAUDECODE"));
+    assert!(is_parent_session_env_key("CODEX_THREAD_ID"));
+    assert!(is_parent_session_env_key("AF_HOST_SESSION"));
+    assert!(is_parent_session_env_key("ANTIGRAVITY_AGENT"));
+    assert!(is_parent_session_env_key("ANTIGRAVITY_CSRF_TOKEN"));
+    assert!(!is_parent_session_env_key("AGY_HOME"));
+
+    let publish_keys = always_stripped_publish_env_keys();
+    assert_eq!(publish_keys.len(), 3);
+
+    let mut parent = vec![
+        ("USER".to_string(), "tester".to_string()),
+        ("TMPDIR".to_string(), "/tmp".to_string()),
+        ("CLAUDECODE".to_string(), "1".to_string()),
+        ("CODEX_THREAD_ID".to_string(), "th-123".to_string()),
+        ("AF_HOST_SESSION".to_string(), "sess-456".to_string()),
+        ("ANTIGRAVITY_AGENT".to_string(), "1".to_string()),
+        (
+            "ANTIGRAVITY_CSRF_TOKEN".to_string(),
+            "csrf-secret-value".to_string(),
+        ),
+        ("GEMINI_API_KEY".to_string(), "gm-secret-key".to_string()),
+        ("GOOGLE_API_KEY".to_string(), "g-secret-key".to_string()),
+        (
+            "GOOGLE_APPLICATION_CREDENTIALS".to_string(),
+            "/tmp/creds.json".to_string(),
+        ),
+        (
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+            "1".to_string(),
+        ),
+        ("GH_TOKEN".to_string(), "gh-secret-token".to_string()),
+    ];
+    for key in publish_keys {
+        parent.push(((*key).to_string(), "pub-secret-value".to_string()));
+    }
+
+    let mut account_env = BTreeMap::new();
+    account_env.insert(
+        "AGY_HOME".to_string(),
+        "/tmp/home/.gemini/antigravity-cli".to_string(),
+    );
+
+    let child =
+        build_agy_probe_child_env(&parent, "/tmp/bin", Path::new("/tmp/home"), &account_env);
+    assert_eq!(child.get("USER").map(String::as_str), Some("tester"));
+    assert_eq!(child.get("TMPDIR").map(String::as_str), Some("/tmp"));
+    assert_eq!(child.get("PATH").map(String::as_str), Some("/tmp/bin"));
+    assert_eq!(child.get("HOME").map(String::as_str), Some("/tmp/home"));
+    assert_eq!(
+        child.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        child.get("AGY_HOME").map(String::as_str),
+        Some("/tmp/home/.gemini/antigravity-cli")
+    );
+    for stripped in [
+        "CLAUDECODE",
+        "CODEX_THREAD_ID",
+        "AF_HOST_SESSION",
+        "ANTIGRAVITY_AGENT",
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+        "GH_TOKEN",
+    ] {
+        assert!(
+            !child.contains_key(stripped),
+            "forbidden env var {stripped} leaked into child env"
+        );
+    }
+    for key in publish_keys {
+        assert!(
+            !child.contains_key(*key),
+            "publish credential env var {key} leaked into child env"
+        );
+    }
+
+    let parent_without_pub_iso: Vec<(String, String)> = parent
+        .iter()
+        .filter(|(k, _)| k != publish_keys[0])
+        .cloned()
+        .collect();
+    let child_local = build_agy_probe_child_env(
+        &parent_without_pub_iso,
+        "/tmp/bin",
+        Path::new("/tmp/home"),
+        &account_env,
+    );
+    assert_eq!(
+        child_local.get("GH_TOKEN").map(String::as_str),
+        Some("gh-secret-token")
+    );
+
+    let mut isolated_env = account_env.clone();
+    isolated_env.insert(
+        "AGY_CLI_FORCE_FILE_TOKEN_STORAGE".to_string(),
+        "1".to_string(),
+    );
+    let child_iso =
+        build_agy_probe_child_env(&parent, "/tmp/bin", Path::new("/tmp/home"), &isolated_env);
+    assert_eq!(
+        child_iso
+            .get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+            .map(String::as_str),
+        Some("1")
+    );
+}
+
 #[tokio::test]
 async fn valid_agy_v1_5_25_json_sets_logged_in_true_extracts_grouped_buckets_and_omits_identifiers()
 {
@@ -172,13 +311,6 @@ async fn valid_agy_v1_5_25_json_sets_logged_in_true_extracts_grouped_buckets_and
     fs::create_dir_all(&home_dir).expect("home");
     let argv_log = root.join("argv.log");
     let env_log = root.join("env.log");
-
-    assert!(is_parent_session_env_key("CLAUDECODE"));
-    assert!(is_parent_session_env_key("CODEX_THREAD_ID"));
-    assert!(is_parent_session_env_key("AF_HOST_SESSION"));
-    assert!(is_parent_session_env_key("ANTIGRAVITY_AGENT"));
-    assert!(is_parent_session_env_key("ANTIGRAVITY_CSRF_TOKEN"));
-    assert!(!is_parent_session_env_key("AGY_HOME"));
 
     write_fake_agy(
         &bin_dir,
@@ -225,15 +357,15 @@ if [ \"$1\" = \"usage\" ] && [ \"$2\" = \"--json\" ]; then\n\
           \"name\": \"gemini\",\n\
           \"description\": \"Gemini pool\",\n\
           \"buckets\": [\n\
-            {{\"id\": \"gemini-weekly\", \"name\": \"Weekly\", \"window\": \"weekly\", \"remaining_fraction\": 0.85, \"reset_time\": \"2026-12-13T00:00:00Z\"}},\n\
-            {{\"id\": \"gemini-5h\", \"name\": \"5h\", \"window\": \"5h\", \"remaining_fraction\": 0.45, \"reset_time\": \"2026-12-06T18:00:00Z\"}}\n\
+            {{\"id\": \"gemini-weekly\", \"name\": \"Weekly\", \"window\": \"weekly\", \"status\": \"status-leak@example.invalid\", \"remaining_fraction\": 0.85, \"reset_time\": \"2026-12-13T00:00:00Z\"}},\n\
+            {{\"id\": \"gemini-5h\", \"name\": \"5h\", \"window\": \"5h\", \"status\": \"Bearer secret-status-token-999\", \"remaining_fraction\": 0.45, \"reset_time\": \"2026-12-06T18:00:00Z\"}}\n\
           ]\n\
         }},\n\
         {{\n\
           \"name\": \"partner\",\n\
           \"description\": \"Partner pool\",\n\
           \"buckets\": [\n\
-            {{\"id\": \"partner-weekly\", \"name\": \"Weekly\", \"window\": \"weekly\", \"remaining_fraction\": 0.05, \"reset_time\": \"2026-12-13T00:00:00Z\"}},\n\
+            {{\"id\": \"partner-weekly\", \"name\": \"Weekly\", \"window\": \"weekly\", \"remaining_fraction\": 0.18, \"reset_time\": \"2026-12-13T00:00:00Z\"}},\n\
             {{\"id\": \"partner-5h\", \"name\": \"5h\", \"window\": \"5h\", \"remaining_fraction\": 0.0, \"reset_time\": \"2026-12-06T18:00:00Z\"}},\n\
             {{\"id\": \"private-owner@example.invalid\", \"window\": \"5h\", \"remaining_fraction\": 0.5}},\n\
             {{\"id\": \"Bearer fake-probe-secret-token-value\", \"window\": \"5h\", \"remaining_fraction\": 0.5}}\n\
@@ -259,7 +391,8 @@ exit 99\n",
 
     let env =
         SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir.clone(), Duration::from_secs(2))
-            .with_agy_usage_probe(true);
+            .with_agy_usage_probe(true)
+            .with_class_b_off(false);
     let check = SupportedProvider::Agy.probe_setup(&env).await;
     assert!(check.installed);
     assert_eq!(check.version.as_deref(), Some("1.5.25"));
@@ -274,6 +407,8 @@ exit 99\n",
     let serialized = serde_json::to_string(&check).expect("serialize SetupCheck");
     for secret in [
         "private-owner@example.invalid",
+        "status-leak@example.invalid",
+        "secret-status-token-999",
         "acct-secret-9988",
         "ya29.fake-secret-token-value",
     ] {
@@ -315,8 +450,11 @@ exit 99\n",
 
     assert_eq!(windows.len(), 4);
     assert!(windows.iter().all(|w| {
-        !w.window_id.contains("private-owner@example.invalid")
+        matches!(w.status.as_str(), "ok" | "warning" | "limited")
+            && !w.window_id.contains("private-owner@example.invalid")
             && !w.window_id.contains("fake-probe-secret-token-value")
+            && !w.status.contains("status-leak@example.invalid")
+            && !w.status.contains("secret-status-token-999")
             && w.window_id != "top-envelope-not-a-window"
     }));
     let gw = windows
@@ -324,7 +462,7 @@ exit 99\n",
         .find(|w| w.window_id == "gemini-weekly")
         .expect("gemini-weekly");
     assert!((gw.used_percent.expect("used") - 15.0).abs() < 1e-6);
-    assert_eq!(gw.status, "allowed");
+    assert_eq!(gw.status, "ok");
     assert_eq!(gw.resets_at.as_deref(), Some("2026-12-13T00:00:00+00:00"));
 
     let g5 = windows
@@ -332,13 +470,13 @@ exit 99\n",
         .find(|w| w.window_id == "gemini-5h")
         .expect("gemini-5h");
     assert!((g5.used_percent.expect("used") - 55.0).abs() < 1e-6);
-    assert_eq!(g5.status, "allowed");
+    assert_eq!(g5.status, "ok");
 
     let pw = windows
         .iter()
         .find(|w| w.window_id == "partner-weekly")
         .expect("partner-weekly");
-    assert!((pw.used_percent.expect("used") - 95.0).abs() < 1e-6);
+    assert!((pw.used_percent.expect("used") - 82.0).abs() < 1e-6);
     assert_eq!(pw.status, "warning");
 
     let p5 = windows
@@ -352,7 +490,7 @@ exit 99\n",
 }
 
 #[test]
-fn grouped_buckets_disambiguate_colliding_ids_and_redact_tainted_group_names() {
+fn grouped_buckets_disambiguate_colliding_ids_80char_truncation_and_same_named_groups() {
     let payload = json!({
         "status": "SUCCESS",
         "command": {
@@ -392,10 +530,64 @@ fn grouped_buckets_disambiguate_colliding_ids_and_redact_tainted_group_names() {
     assert!((windows[0].used_percent.expect("used") - 14.0).abs() < 1e-6);
     assert!((windows[2].used_percent.expect("used") - 94.0).abs() < 1e-6);
     assert_eq!(windows[2].status, "warning");
+
+    let long_prefix = "p".repeat(80);
+    let long_a = format!("{long_prefix}-alpha");
+    let long_b = format!("{long_prefix}-beta");
+    let three_same_and_long = json!({
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {"name": "pool", "buckets": [{"id": "weekly", "window": "weekly", "remaining_fraction": 0.9}]},
+                    {"name": "pool", "buckets": [{"id": "weekly", "window": "weekly", "remaining_fraction": 0.5}]},
+                    {"name": "pool", "buckets": [{"id": "weekly", "window": "weekly", "remaining_fraction": 0.1}]},
+                    {
+                        "name": "long",
+                        "buckets": [
+                            {"id": long_a, "window": "5h", "remaining_fraction": 0.7},
+                            {"id": long_b, "window": "5h", "remaining_fraction": 0.3}
+                        ]
+                    }
+                ]
+            }
+        }
+    });
+    let disambiguated = extract_agy_usage_windows(&three_same_and_long);
+    assert_eq!(disambiguated.len(), 5);
+    let unique_ids: std::collections::HashSet<&str> =
+        disambiguated.iter().map(|w| w.window_id.as_str()).collect();
+    assert_eq!(unique_ids.len(), 5);
+    assert!(
+        disambiguated
+            .iter()
+            .all(|w| w.window_id.chars().count() <= 80)
+    );
+    assert!((disambiguated[0].used_percent.expect("used") - 10.0).abs() < 1e-6);
+    assert!((disambiguated[1].used_percent.expect("used") - 50.0).abs() < 1e-6);
+    assert!((disambiguated[2].used_percent.expect("used") - 90.0).abs() < 1e-6);
+    assert!((disambiguated[3].used_percent.expect("used") - 30.0).abs() < 1e-6);
+    assert!((disambiguated[4].used_percent.expect("used") - 70.0).abs() < 1e-6);
 }
 
 #[tokio::test]
 async fn p2_non_zero_exit_distinguishes_logged_out_vs_fail_closed_unknown() {
+    assert_eq!(
+        parse_agy_usage_probe_output(Some(1), false, None, "", "TLS authentication error"),
+        AgyUsageProbeOutcome::Unknown
+    );
+    assert_eq!(
+        parse_agy_usage_probe_output(
+            Some(1),
+            false,
+            None,
+            "",
+            "403 Forbidden: org quota API disabled"
+        ),
+        AgyUsageProbeOutcome::Unknown
+    );
+
     let root = unique_temp_dir("nonzero");
     let bin_dir = root.join("bin");
     let home_dir = root.join("home");
@@ -423,6 +615,14 @@ if [ \"$mode\" = \"logged_out_json\" ]; then\n\
   echo '{{\"loggedIn\": false}}'\n\
   exit 0\n\
 fi\n\
+if [ \"$mode\" = \"tls_auth_err\" ]; then\n\
+  echo 'TLS authentication error during handshake' >&2\n\
+  exit 1\n\
+fi\n\
+if [ \"$mode\" = \"forbidden_org\" ]; then\n\
+  echo '403 Forbidden: org quota API disabled' >&2\n\
+  exit 1\n\
+fi\n\
 echo 'temporary backend failure 503' >&2\n\
 exit 2\n",
             mode_file.display()
@@ -438,7 +638,8 @@ exit 2\n",
                 home_dir.clone(),
                 Duration::from_secs(2),
             )
-            .with_agy_usage_probe(true),
+            .with_agy_usage_probe(true)
+            .with_class_b_off(false),
         ),
         Some(Duration::from_secs(300)),
     );
@@ -475,17 +676,22 @@ exit 2\n",
     assert_eq!(agy_json.state, "missing");
     assert_eq!(agy_json.logged_in, Some(false));
 
-    fs::write(&mode_file, "transient_crash").expect("mode");
-    let status_err = cache.get_status(&root, false, true).await;
-    let agy_err = status_err
-        .checks
-        .iter()
-        .find(|c| c.id == "agy")
-        .expect("agy");
-    assert_eq!(agy_err.state, "unknown");
-    assert_eq!(agy_err.logged_in, None);
-    assert!(agy_err.login_deferred_to_session);
-    assert_eq!(agy_err.message, "세션 시작 시 확인");
+    for transient_mode in ["tls_auth_err", "forbidden_org", "transient_crash"] {
+        fs::write(&mode_file, transient_mode).expect("mode");
+        let status_err = cache.get_status(&root, false, true).await;
+        let agy_err = status_err
+            .checks
+            .iter()
+            .find(|c| c.id == "agy")
+            .expect("agy");
+        assert_eq!(agy_err.state, "unknown", "mode={transient_mode}");
+        assert_eq!(agy_err.logged_in, None, "mode={transient_mode}");
+        assert!(agy_err.login_deferred_to_session, "mode={transient_mode}");
+        assert_eq!(
+            agy_err.message, "세션 시작 시 확인",
+            "mode={transient_mode}"
+        );
+    }
 
     let quota_cache = AgyQuotaProbeCache::default();
     let opts =
@@ -506,44 +712,56 @@ exit 2\n",
 }
 
 #[tokio::test]
-async fn dedicated_agy_timeout_is_independent_of_command_timeout_and_times_out_fail_closed() {
+async fn dedicated_agy_timeout_is_independent_of_command_timeout_and_reaps_child_and_grandchild() {
     let root = unique_temp_dir("timeout");
     let bin_dir = root.join("bin");
     let home_dir = root.join("home");
     fs::create_dir_all(&home_dir).expect("home");
     let mode_file = root.join("mode.txt");
+    let child_pid_file = root.join("child.pid");
+    let gc_pid_file = root.join("gc.pid");
 
     write_fake_agy(
         &bin_dir,
         &format!(
             "#!/bin/sh\n\
+read -r mode < '{}'\n\
 if [ \"$1\" = \"--version\" ]; then\n\
+  if [ \"$mode\" = \"slow_version\" ]; then\n\
+    /bin/sleep 0.9\n\
+  fi\n\
   echo '1.5.25'\n\
   exit 0\n\
 fi\n\
-read -r mode < '{}'\n\
 if [ \"$mode\" = \"slow_ok\" ]; then\n\
-  /bin/sleep 0.3\n\
+  /bin/sleep 0.7\n\
   echo '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[]}}}}}}'\n\
   exit 0\n\
 fi\n\
-exec /bin/sleep 5\n",
-            mode_file.display()
+printf '%s\\n' \"$$\" > '{}'\n\
+/bin/sleep 30 &\n\
+gc_pid=$!\n\
+printf '%s\\n' \"$gc_pid\" > '{}'\n\
+wait \"$gc_pid\"\n",
+            mode_file.display(),
+            child_pid_file.display(),
+            gc_pid_file.display(),
         ),
     );
 
     let node_bin = bin_dir.join("node");
-    fs::write(&node_bin, "#!/bin/sh\n/bin/sleep 0.35\necho 'v24.1.0'\n").expect("write fake node");
+    fs::write(&node_bin, "#!/bin/sh\n/bin/sleep 0.9\necho 'v24.1.0'\n").expect("write fake node");
     fs::set_permissions(&node_bin, fs::Permissions::from_mode(0o755)).expect("chmod node");
 
     fs::write(&mode_file, "slow_ok").expect("slow ok");
     let env_longer_agy = SetupProbeEnv::for_isolated_path(
         bin_dir.clone(),
         home_dir.clone(),
-        Duration::from_millis(120),
+        Duration::from_millis(450),
     )
     .with_agy_usage_probe(true)
-    .with_agy_usage_probe_timeout(Duration::from_millis(2000));
+    .with_agy_usage_probe_timeout(Duration::from_millis(3000))
+    .with_class_b_off(false);
     let status_cache = SetupStatusCache::default();
     status_cache.configure_for_test(Some(env_longer_agy), Some(Duration::from_secs(300)));
     let combined = status_cache.get_status(&root, false, true).await;
@@ -552,7 +770,7 @@ exec /bin/sleep 5\n",
         .iter()
         .find(|c| c.id == "agy")
         .expect("agy check");
-    assert_eq!(ok_check.state, "ok");
+    assert_eq!(ok_check.state, "ok", "ok_check={ok_check:?}");
     assert_eq!(ok_check.logged_in, Some(true));
     let node_check = combined
         .checks
@@ -562,11 +780,29 @@ exec /bin/sleep 5\n",
     assert_eq!(node_check.state, "warning");
     assert!(node_check.detail.as_deref().unwrap_or("").contains("초과"));
 
+    fs::write(&mode_file, "slow_version").expect("slow version");
+    let env_slow_ver = SetupProbeEnv::for_isolated_path(
+        bin_dir.clone(),
+        home_dir.clone(),
+        Duration::from_millis(350),
+    )
+    .with_agy_usage_probe(true)
+    .with_agy_usage_probe_timeout(Duration::from_millis(3000))
+    .with_class_b_off(false);
+    let slow_ver_check = SupportedProvider::Agy.probe_setup(&env_slow_ver).await;
+    assert_eq!(slow_ver_check.state, "unknown");
+    assert_eq!(slow_ver_check.logged_in, None);
+    assert_eq!(slow_ver_check.version, None);
+    assert_eq!(slow_ver_check.message, "세션 시작 시 확인");
+
     fs::write(&mode_file, "hang").expect("hang");
+    let _ = fs::remove_file(&child_pid_file);
+    let _ = fs::remove_file(&gc_pid_file);
     let env_short_agy =
         SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir.clone(), Duration::from_secs(5))
             .with_agy_usage_probe(true)
-            .with_agy_usage_probe_timeout(Duration::from_millis(250));
+            .with_agy_usage_probe_timeout(Duration::from_millis(450))
+            .with_class_b_off(false);
     let timeout_check = SupportedProvider::Agy.probe_setup(&env_short_agy).await;
     assert!(timeout_check.installed);
     assert_eq!(timeout_check.version.as_deref(), Some("1.5.25"));
@@ -582,9 +818,44 @@ exec /bin/sleep 5\n",
             .contains("초과")
     );
 
+    let child_pid = fs::read_to_string(&child_pid_file)
+        .expect("child pid written")
+        .trim()
+        .to_string();
+    let gc_pid = fs::read_to_string(&gc_pid_file)
+        .expect("grandchild pid written")
+        .trim()
+        .to_string();
+    assert!(!child_pid.is_empty());
+    assert!(!gc_pid.is_empty());
+
+    let child_alive = pid_is_alive(&child_pid);
+    let gc_alive = pid_is_alive(&gc_pid);
+    let group_alive = pgid_is_alive(&child_pid);
+    if gc_alive {
+        let _ = Command::new("/bin/kill").args(["-9", &gc_pid]).status();
+    }
+    if child_alive {
+        let _ = Command::new("/bin/kill").args(["-9", &child_pid]).status();
+    }
+    assert!(
+        !child_alive,
+        "timed-out child {child_pid} must be reaped before probe returns"
+    );
+    assert!(
+        !gc_alive,
+        "timed-out grandchild {gc_pid} must be killed before probe returns"
+    );
+    assert!(
+        !group_alive,
+        "timed-out process group -{child_pid} must have no survivors"
+    );
+
+    let _ = fs::remove_file(&child_pid_file);
+    let _ = fs::remove_file(&gc_pid_file);
     let quota_cache = AgyQuotaProbeCache::default();
     let opts =
-        AgyUsageProbeOptions::for_test(true, Duration::from_millis(250), Duration::from_secs(300));
+        AgyUsageProbeOptions::for_test(true, Duration::from_millis(450), Duration::from_secs(300));
     let quota = probe_agy_quota_with_options(
         &quota_cache,
         &root,
@@ -596,54 +867,43 @@ exec /bin/sleep 5\n",
     )
     .await;
     assert_eq!(quota, None);
+    let q_gc_pid = fs::read_to_string(&gc_pid_file)
+        .expect("quota grandchild pid written")
+        .trim()
+        .to_string();
+    let q_gc_alive = pid_is_alive(&q_gc_pid);
+    if q_gc_alive {
+        let _ = Command::new("/bin/kill").args(["-9", &q_gc_pid]).status();
+    }
+    assert!(
+        !q_gc_alive,
+        "quota probe grandchild {q_gc_pid} must be killed on timeout"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
-async fn malformed_json_empty_object_and_error_status_fail_closed_to_unknown() {
-    assert_eq!(
-        parse_agy_usage_probe_output(Some(0), false, None, "{broken", ""),
-        AgyUsageProbeOutcome::Unknown
-    );
-    assert_eq!(
-        parse_agy_usage_probe_output(Some(0), false, None, "", ""),
-        AgyUsageProbeOutcome::Unknown
-    );
-    assert_eq!(
-        parse_agy_usage_probe_output(Some(0), false, None, "{}", ""),
-        AgyUsageProbeOutcome::Unknown
-    );
-    assert_eq!(
-        parse_agy_usage_probe_output(
-            Some(0),
-            false,
-            None,
-            r#"{"status":"ERROR","command":{"name":"usage"}}"#,
-            ""
-        ),
-        AgyUsageProbeOutcome::Unknown
-    );
-    assert_eq!(
-        parse_agy_usage_probe_output(
-            Some(0),
-            false,
-            None,
-            r#"{"status":"SUCCESS","id":"not-a-rate-limit-window"}"#,
-            ""
-        ),
-        AgyUsageProbeOutcome::Unknown
-    );
-    assert_eq!(
-        parse_agy_usage_probe_output(
-            Some(0),
-            false,
-            None,
-            r#"{"status":"ok","id":"health-ping"}"#,
-            ""
-        ),
-        AgyUsageProbeOutcome::Unknown
-    );
+async fn malformed_json_empty_object_and_fail_open_shapes_fail_closed_to_unknown() {
+    for fail_closed_stdout in [
+        "{broken",
+        "",
+        "{}",
+        r#"{"models":[]}"#,
+        r#"{"windows":["garbage"]}"#,
+        r#"{"models":[{"id":"gemini-4-neon"}]}"#,
+        r#"{"status":"allowed","id":"health-ping"}"#,
+        r#"{"status":"SUCCESS","id":"not-a-rate-limit-window"}"#,
+        r#"{"status":"ok","id":"health-ping"}"#,
+        r#"{"status":"SUCCESS","command":{"name":"usage"}}"#,
+        r#"{"status":"ERROR","command":{"name":"usage","data":{"groups":[]}}}"#,
+    ] {
+        assert_eq!(
+            parse_agy_usage_probe_output(Some(0), false, None, fail_closed_stdout, ""),
+            AgyUsageProbeOutcome::Unknown,
+            "payload must fail closed: {fail_closed_stdout}"
+        );
+    }
     assert_eq!(
         parse_agy_usage_probe_output(
             Some(0),
@@ -669,8 +929,10 @@ async fn malformed_json_empty_object_and_error_status_fail_closed_to_unknown() {
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '1.5.25'\n  exit 0\nfi\necho 'not-valid-json email=leak@example.invalid'\nexit 0\n",
     );
 
-    let env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(2))
-        .with_agy_usage_probe(true);
+    let env =
+        SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir.clone(), Duration::from_secs(2))
+            .with_agy_usage_probe(true)
+            .with_class_b_off(false);
     let check = SupportedProvider::Agy.probe_setup(&env).await;
     assert_eq!(check.state, "unknown");
     assert_eq!(check.logged_in, None);
@@ -678,6 +940,27 @@ async fn malformed_json_empty_object_and_error_status_fail_closed_to_unknown() {
     assert_eq!(check.detail, None);
     let serialized = serde_json::to_string(&check).expect("serialize");
     assert!(!serialized.contains("leak@example.invalid"));
+
+    write_fake_agy(
+        &bin_dir,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '1.5.25'\n  exit 0\nfi\necho '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\",\"data\":{\"groups\":[]}}}'\nexit 0\n",
+    );
+    let empty_groups_setup = SupportedProvider::Agy.probe_setup(&env).await;
+    assert_eq!(empty_groups_setup.logged_in, Some(true));
+    let quota_cache = AgyQuotaProbeCache::default();
+    let opts =
+        AgyUsageProbeOptions::for_test(true, Duration::from_secs(2), Duration::from_secs(300));
+    let empty_groups_quota = probe_agy_quota_with_options(
+        &quota_cache,
+        &root,
+        &home_dir,
+        Some(&bin_dir.display().to_string()),
+        None,
+        &opts,
+        true,
+    )
+    .await;
+    assert_eq!(empty_groups_quota, None);
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -705,7 +988,7 @@ if [ \"$1\" = \"--version\" ]; then\n\
   exit 0\n\
 fi\n\
 echo hit >> '{}'\n\
-echo '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\"}}}}'\n\
+echo '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[]}}}}}}'\n\
 exit 0\n",
             usage_hits.display()
         ),
@@ -713,7 +996,8 @@ exit 0\n",
 
     let env =
         SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir.clone(), Duration::from_secs(2))
-            .with_agy_usage_probe(true);
+            .with_agy_usage_probe(true)
+            .with_class_b_off(false);
     let check = SupportedProvider::Agy.probe_setup(&env).await;
     assert!(check.installed);
     assert_eq!(check.version.as_deref(), Some("1.5.21"));
@@ -762,13 +1046,15 @@ exit 0\n",
 }
 
 #[tokio::test]
-async fn t5_caches_invoke_once_within_ttl_and_p3_skips_isolated_accounts_by_default() {
+async fn t5_caches_invoke_once_within_ttl_expires_single_flights_and_skips_isolated_p3() {
     let root = unique_temp_dir("t5-cache");
     let data_dir = root.join("data");
     let bin_dir = root.join("bin");
     let home_dir = root.join("home");
+    let other_home_dir = root.join("other-home");
     fs::create_dir_all(&data_dir).expect("data");
     fs::create_dir_all(&home_dir).expect("home");
+    fs::create_dir_all(&other_home_dir).expect("other home");
 
     let setup_hits = root.join("setup-usage.hits");
     let acct_log = root.join("acct-usage.log");
@@ -808,7 +1094,8 @@ exit 1\n",
                 home_dir.clone(),
                 Duration::from_secs(2),
             )
-            .with_agy_usage_probe(true),
+            .with_agy_usage_probe(true)
+            .with_class_b_off(false),
         ),
         Some(AGY_USAGE_PROBE_CACHE_TTL),
     );
@@ -877,7 +1164,8 @@ exit 1\n",
     });
     let setup_env =
         SetupProbeEnv::for_isolated_path(bin_dir.clone(), home_dir.clone(), Duration::from_secs(2))
-            .with_agy_usage_probe(true);
+            .with_agy_usage_probe(true)
+            .with_class_b_off(false);
     let isolated_setup =
         probe_agy_setup_for_account(&setup_env, &data_dir, Some(&isolated_account)).await;
     assert!(isolated_setup.installed);
@@ -984,6 +1272,33 @@ exit 1\n",
         4
     );
 
+    let other_home_quota = probe_agy_quota_with_options(
+        &quota_cache,
+        &data_dir,
+        &other_home_dir,
+        Some(&bin_path_str),
+        None,
+        &opts,
+        false,
+    )
+    .await
+    .expect("other home quota");
+    assert!((other_home_quota[0].used_percent.expect("used") - 12.0).abs() < 1e-6);
+    assert_eq!(
+        fs::read_to_string(&acct_log)
+            .expect("acct log")
+            .lines()
+            .count(),
+        5
+    );
+
+    let key_a = AgyQuotaCacheKey::from_probe_env(&bin_dir.join("agy"), &home_dir, "same", false);
+    let key_b =
+        AgyQuotaCacheKey::from_probe_env(&bin_dir.join("agy"), &other_home_dir, "same", false);
+    let key_c = AgyQuotaCacheKey::from_probe_env(&bin_dir.join("agy"), &home_dir, "same", true);
+    assert_ne!(key_a, key_b);
+    assert_ne!(key_a, key_c);
+
     let api_key_account = json!({
         "id": "acc-apikey",
         "providerKind": "agy",
@@ -1010,7 +1325,143 @@ exit 1\n",
             .expect("acct log")
             .lines()
             .count(),
-        4
+        5
+    );
+
+    let sf_hits = root.join("singleflight.hits");
+    write_fake_agy(
+        &bin_dir,
+        &format!(
+            "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then\n\
+  echo 'agy 1.5.25'\n\
+  exit 0\n\
+fi\n\
+/bin/sleep 0.25\n\
+echo hit >> '{}'\n\
+echo '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[{{\"name\":\"g\",\"buckets\":[{{\"id\":\"sf-5h\",\"window\":\"5h\",\"remaining_fraction\":0.5}}]}}]}}}}}}'\n\
+exit 0\n",
+            sf_hits.display()
+        ),
+    );
+    let key_after_rewrite =
+        AgyQuotaCacheKey::from_probe_env(&bin_dir.join("agy"), &home_dir, "same", false);
+    assert_ne!(key_a, key_after_rewrite);
+
+    let sf_cache = AgyQuotaProbeCache::default();
+    let sf_opts =
+        AgyUsageProbeOptions::for_test(true, Duration::from_secs(2), Duration::from_secs(300));
+    let (r1, r2, r3) = tokio::join!(
+        probe_agy_quota_with_options(
+            &sf_cache,
+            &data_dir,
+            &home_dir,
+            Some(&bin_path_str),
+            None,
+            &sf_opts,
+            false,
+        ),
+        probe_agy_quota_with_options(
+            &sf_cache,
+            &data_dir,
+            &home_dir,
+            Some(&bin_path_str),
+            None,
+            &sf_opts,
+            false,
+        ),
+        probe_agy_quota_with_options(
+            &sf_cache,
+            &data_dir,
+            &home_dir,
+            Some(&bin_path_str),
+            None,
+            &sf_opts,
+            false,
+        ),
+    );
+    assert!(r1.is_some());
+    assert!(r2.is_some());
+    assert!(r3.is_some());
+    assert_eq!(
+        fs::read_to_string(&sf_hits)
+            .expect("singleflight hits")
+            .lines()
+            .count(),
+        1
+    );
+
+    let ttl_cache = AgyQuotaProbeCache::default();
+    let short_ttl_opts =
+        AgyUsageProbeOptions::for_test(true, Duration::from_secs(2), Duration::from_millis(250));
+    let ttl_hits = root.join("ttl.hits");
+    write_fake_agy(
+        &bin_dir,
+        &format!(
+            "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then\n\
+  echo 'agy 1.5.25'\n\
+  exit 0\n\
+fi\n\
+echo hit >> '{}'\n\
+echo '{{\"status\":\"SUCCESS\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[{{\"name\":\"g\",\"buckets\":[{{\"id\":\"ttl-5h\",\"window\":\"5h\",\"remaining_fraction\":0.5}}]}}]}}}}}}'\n\
+exit 0\n",
+            ttl_hits.display()
+        ),
+    );
+    assert!(
+        probe_agy_quota_with_options(
+            &ttl_cache,
+            &data_dir,
+            &home_dir,
+            Some(&bin_path_str),
+            None,
+            &short_ttl_opts,
+            false,
+        )
+        .await
+        .is_some()
+    );
+    assert!(
+        probe_agy_quota_with_options(
+            &ttl_cache,
+            &data_dir,
+            &home_dir,
+            Some(&bin_path_str),
+            None,
+            &short_ttl_opts,
+            false,
+        )
+        .await
+        .is_some()
+    );
+    assert_eq!(
+        fs::read_to_string(&ttl_hits)
+            .expect("ttl hits before expiry")
+            .lines()
+            .count(),
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert!(
+        probe_agy_quota_with_options(
+            &ttl_cache,
+            &data_dir,
+            &home_dir,
+            Some(&bin_path_str),
+            None,
+            &short_ttl_opts,
+            false,
+        )
+        .await
+        .is_some()
+    );
+    assert_eq!(
+        fs::read_to_string(&ttl_hits)
+            .expect("ttl hits after expiry")
+            .lines()
+            .count(),
+        2
     );
 
     let _ = fs::remove_dir_all(&root);
@@ -1057,7 +1508,8 @@ exit 1\n",
     let cap_before = snapshot_value(&ProbeCtx::default());
 
     let env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(2))
-        .with_agy_usage_probe(true);
+        .with_agy_usage_probe(true)
+        .with_class_b_off(false);
     let check_in = SupportedProvider::Agy.probe_setup(&env).await;
     assert_eq!(check_in.logged_in, Some(true));
     let cap_after_in = snapshot_value(&ProbeCtx::default());

@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use af_redact::{
     is_sensitive_json_key, redact_sensitive_text_untruncated, scan_secret_spans,
@@ -13,9 +14,7 @@ use serde_json::Value;
 use crate::agy_account::is_legacy_agy_alias;
 use crate::providers::ProviderDescriptor;
 use crate::providers::drivers::{json_f64, non_empty_trimmed};
-use crate::session_runner::{
-    CliRateLimitWindow, parse_generic_rate_limits, text_indicates_auth_error,
-};
+use crate::session_runner::CliRateLimitWindow;
 use crate::setup_status::{SetupCheck, fix_cmd, parse_version};
 
 pub const AGY_USAGE_PROBE_ENABLED: bool = false;
@@ -30,22 +29,12 @@ pub const AGY_PROBE_STRIP_PARENT_ENV_KEYS: [&str; 3] =
     ["CLAUDECODE", "CODEX_THREAD_ID", "AF_HOST_SESSION"];
 pub const AGY_PROBE_STRIP_PARENT_ENV_PREFIX: &str = "ANTIGRAVITY_";
 
+const MAX_WINDOW_ID_CHARS: usize = 80;
+
 pub fn is_parent_session_env_key(key: &str) -> bool {
     AGY_PROBE_STRIP_PARENT_ENV_KEYS.contains(&key)
         || key.starts_with(AGY_PROBE_STRIP_PARENT_ENV_PREFIX)
 }
-
-const MAX_WINDOW_ID_CHARS: usize = 80;
-const QUOTA_CONTAINER_KEYS: [&str; 8] = [
-    "windows",
-    "rateLimits",
-    "rate_limits",
-    "buckets",
-    "quotas",
-    "models",
-    "limits",
-    "tiers",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgyProbeCommand {
@@ -195,10 +184,7 @@ pub fn parse_agy_usage_probe_output(
             return AgyUsageProbeOutcome::Unknown;
         }
         let windows = extract_agy_usage_windows(&val);
-        if is_agy_usage_command_success(obj)
-            || explicit_auth == Some(true)
-            || !windows.is_empty()
-            || has_valid_quota_container(obj)
+        if is_agy_usage_command_success(&val) || explicit_auth == Some(true) || !windows.is_empty()
         {
             return AgyUsageProbeOutcome::LoggedIn { windows };
         }
@@ -213,17 +199,19 @@ pub fn parse_agy_usage_probe_output(
     AgyUsageProbeOutcome::Unknown
 }
 
-fn is_agy_usage_command_success(obj: &serde_json::Map<String, Value>) -> bool {
-    let status_ok = obj
+fn is_agy_usage_command_success(val: &Value) -> bool {
+    let status_ok = val
         .get("status")
         .and_then(Value::as_str)
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("success"));
-    let cmd_ok = obj
-        .get("command")
-        .and_then(|c| c.get("name"))
+    let cmd_ok = val
+        .pointer("/command/name")
         .and_then(Value::as_str)
         .is_some_and(|n| n.trim().eq_ignore_ascii_case("usage"));
-    status_ok && cmd_ok
+    let groups_ok = val
+        .pointer("/command/data/groups")
+        .is_some_and(Value::is_array);
+    status_ok && cmd_ok && groups_ok
 }
 
 fn has_non_null_error(obj: &serde_json::Map<String, Value>) -> bool {
@@ -277,14 +265,10 @@ fn json_indicates_logged_out(obj: &serde_json::Map<String, Value>) -> bool {
 }
 
 fn indicates_agy_logged_out(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
         return false;
     }
-    if text_indicates_auth_error(trimmed) {
-        return true;
-    }
-    let lower = trimmed.to_ascii_lowercase();
     lower.contains("not logged in")
         || lower.contains("not signed in")
         || lower.contains("not authenticated")
@@ -307,49 +291,33 @@ fn indicates_agy_logged_out(text: &str) -> bool {
         || lower.contains("agy auth login")
 }
 
-fn has_valid_quota_container(obj: &serde_json::Map<String, Value>) -> bool {
-    if has_non_null_error(obj) {
-        return false;
-    }
-    QUOTA_CONTAINER_KEYS.iter().any(|key| match obj.get(*key) {
-        Some(Value::Array(_)) => true,
-        Some(Value::Object(map)) => !map.is_empty(),
-        None | Some(Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)) => false,
-    })
-}
-
 pub fn extract_agy_usage_windows(val: &Value) -> Vec<CliRateLimitWindow> {
     let mut out = Vec::new();
-    if let Some(groups) = val
+    let Some(groups) = val
         .pointer("/command/data/groups")
         .and_then(Value::as_array)
-    {
-        extract_agy_grouped_buckets(groups, &mut out);
+    else {
         return out;
-    }
-
-    parse_generic_rate_limits(val, &mut out);
+    };
+    extract_agy_grouped_buckets(groups, &mut out);
     sanitize_windows(&mut out);
-
-    if let Some(obj) = val.as_object() {
-        for key in QUOTA_CONTAINER_KEYS {
-            if let Some(container) = obj.get(key) {
-                parse_agy_window_container(container, &mut out);
-            }
-        }
-        if let Some(plan) = obj.get("plan").filter(|v| v.is_object()) {
-            parse_agy_window_container(plan, &mut out);
-        }
-        if let Some(win) = parse_agy_window_item(val, None) {
-            upsert_window(&mut out, win);
-        }
-    }
     out
 }
 
 fn extract_agy_grouped_buckets(groups: &[Value], out: &mut Vec<CliRateLimitWindow>) {
     let mut raw_id_counts: HashMap<String, usize> = HashMap::new();
-    for group in groups {
+    let mut group_name_counts: HashMap<String, usize> = HashMap::new();
+    let mut group_names: Vec<String> = Vec::with_capacity(groups.len());
+
+    for (group_idx, group) in groups.iter().enumerate() {
+        let safe_group_name = non_empty_trimmed(group.get("name"))
+            .as_deref()
+            .and_then(sanitize_window_id_untruncated)
+            .unwrap_or_else(|| format!("group-{group_idx}"));
+        *group_name_counts
+            .entry(safe_group_name.clone())
+            .or_insert(0) += 1;
+        group_names.push(safe_group_name);
         if let Some(buckets) = group.get("buckets").and_then(Value::as_array) {
             for bucket in buckets {
                 if let Some(raw_id) = non_empty_trimmed(bucket.get("id")) {
@@ -360,10 +328,12 @@ fn extract_agy_grouped_buckets(groups: &[Value], out: &mut Vec<CliRateLimitWindo
     }
 
     for (group_idx, group) in groups.iter().enumerate() {
-        let safe_group_name = non_empty_trimmed(group.get("name"))
-            .as_deref()
-            .and_then(sanitize_window_id)
-            .unwrap_or_else(|| format!("group-{group_idx}"));
+        let base_group_name = &group_names[group_idx];
+        let group_label = if group_name_counts.get(base_group_name).copied().unwrap_or(0) > 1 {
+            format!("{base_group_name}:g{group_idx}")
+        } else {
+            base_group_name.clone()
+        };
         let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
             continue;
         };
@@ -371,18 +341,17 @@ fn extract_agy_grouped_buckets(groups: &[Value], out: &mut Vec<CliRateLimitWindo
             let Some(obj) = bucket.as_object() else {
                 continue;
             };
-            let used_percent = extract_used_percent(bucket);
+            let Some(used_percent) = extract_used_percent(bucket) else {
+                continue;
+            };
             let resets_at = extract_resets_at(bucket);
             let recognized_status =
                 parse_rate_limit_status(non_empty_trimmed(obj.get("status")).as_deref());
-            if used_percent.is_none() && resets_at.is_none() && recognized_status.is_none() {
-                continue;
-            }
             let safe_window = non_empty_trimmed(obj.get("window"))
                 .as_deref()
-                .and_then(sanitize_window_id);
+                .and_then(sanitize_window_id_untruncated);
             let candidate_id = if let Some(raw_id) = non_empty_trimmed(obj.get("id")) {
-                let Some(clean_id) = sanitize_window_id(&raw_id) else {
+                let Some(clean_id) = sanitize_window_id_untruncated(&raw_id) else {
                     continue;
                 };
                 if raw_id_counts.get(&raw_id).copied().unwrap_or(0) <= 1 {
@@ -390,39 +359,62 @@ fn extract_agy_grouped_buckets(groups: &[Value], out: &mut Vec<CliRateLimitWindo
                 } else {
                     match safe_window.as_deref() {
                         Some(win) if !clean_id.eq_ignore_ascii_case(win) => {
-                            format!("{safe_group_name}:{clean_id}:{win}")
+                            format!("{group_label}:{clean_id}:{win}")
                         }
-                        Some(_) | None => format!("{safe_group_name}:{clean_id}"),
+                        Some(_) | None => format!("{group_label}:{clean_id}"),
                     }
                 }
             } else {
                 match safe_window.as_deref() {
-                    Some(win) => format!("{safe_group_name}:{win}"),
-                    None => format!("{safe_group_name}:{bucket_idx}"),
+                    Some(win) => format!("{group_label}:{win}"),
+                    None => format!("{group_label}:{bucket_idx}"),
                 }
             };
-            let Some(mut window_id) = sanitize_window_id(&candidate_id) else {
+            let Some(window_id) =
+                allocate_unique_window_id(&candidate_id, group_idx, bucket_idx, out)
+            else {
                 continue;
             };
-            if out.iter().any(|existing| existing.window_id == window_id) {
-                let deduped = format!("{window_id}:{bucket_idx}");
-                let Some(clean_deduped) = sanitize_window_id(&deduped) else {
-                    continue;
-                };
-                window_id = clean_deduped;
-            }
-            let status = normalize_status(recognized_status, used_percent);
-            upsert_window(
-                out,
-                CliRateLimitWindow {
-                    window_id,
-                    status,
-                    used_percent,
-                    resets_at,
-                },
-            );
+            let status = normalize_status(recognized_status, Some(used_percent));
+            out.push(CliRateLimitWindow {
+                window_id,
+                status,
+                used_percent: Some(used_percent),
+                resets_at,
+            });
         }
     }
+}
+
+fn allocate_unique_window_id(
+    candidate: &str,
+    group_idx: usize,
+    bucket_idx: usize,
+    existing: &[CliRateLimitWindow],
+) -> Option<String> {
+    let clean = sanitize_window_id_untruncated(candidate)?;
+    let truncated: String = clean.chars().take(MAX_WINDOW_ID_CHARS).collect();
+    if !existing.iter().any(|w| w.window_id == truncated) {
+        return Some(truncated);
+    }
+    let suffix = format!(":g{group_idx}:b{bucket_idx}");
+    let suffix_len = suffix.chars().count();
+    let prefix_len = MAX_WINDOW_ID_CHARS.saturating_sub(suffix_len);
+    let prefix: String = clean.chars().take(prefix_len).collect();
+    let disambiguated = format!("{prefix}{suffix}");
+    if !existing.iter().any(|w| w.window_id == disambiguated) {
+        return sanitize_window_id(&disambiguated);
+    }
+    for extra in 1usize..=64 {
+        let extra_suffix = format!(":g{group_idx}:b{bucket_idx}:{extra}");
+        let extra_prefix_len = MAX_WINDOW_ID_CHARS.saturating_sub(extra_suffix.chars().count());
+        let extra_prefix: String = clean.chars().take(extra_prefix_len).collect();
+        let candidate_extra = format!("{extra_prefix}{extra_suffix}");
+        if !existing.iter().any(|w| w.window_id == candidate_extra) {
+            return sanitize_window_id(&candidate_extra);
+        }
+    }
+    None
 }
 
 fn sanitize_windows(windows: &mut Vec<CliRateLimitWindow>) {
@@ -435,77 +427,10 @@ fn sanitize_windows(windows: &mut Vec<CliRateLimitWindow>) {
             .used_percent
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 100.0));
+        w.status = canonical_window_status(&w.status, w.used_percent).to_string();
         w.resets_at = w.resets_at.as_deref().and_then(sanitize_reset_iso);
         true
     });
-}
-
-fn parse_agy_window_container(container: &Value, out: &mut Vec<CliRateLimitWindow>) {
-    let mut generic = Vec::new();
-    parse_generic_rate_limits(container, &mut generic);
-    sanitize_windows(&mut generic);
-    for win in generic {
-        upsert_window(out, win);
-    }
-
-    match container {
-        Value::Array(items) => {
-            for item in items {
-                if let Some(win) = parse_agy_window_item(item, None) {
-                    upsert_window(out, win);
-                }
-            }
-        }
-        Value::Object(map) => {
-            for (k, v) in map {
-                if is_sensitive_json_key(k) {
-                    continue;
-                }
-                if let Some(arr) = v.as_array() {
-                    for item in arr {
-                        if let Some(win) = parse_agy_window_item(item, Some(k)) {
-                            upsert_window(out, win);
-                        }
-                    }
-                } else if v.is_object()
-                    && let Some(win) = parse_agy_window_item(v, Some(k))
-                {
-                    upsert_window(out, win);
-                }
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
-    }
-}
-
-fn parse_agy_window_item(item: &Value, fallback_key: Option<&str>) -> Option<CliRateLimitWindow> {
-    let obj = item.as_object()?;
-    let used_percent = extract_used_percent(item);
-    let recognized_status =
-        parse_rate_limit_status(non_empty_trimmed(obj.get("status")).as_deref());
-    let resets_at = extract_resets_at(item);
-    if used_percent.is_none() && recognized_status.is_none() && resets_at.is_none() {
-        return None;
-    }
-
-    let raw_id = non_empty_trimmed(obj.get("window_id"))
-        .or_else(|| non_empty_trimmed(obj.get("windowId")))
-        .or_else(|| non_empty_trimmed(obj.get("bucket")))
-        .or_else(|| non_empty_trimmed(obj.get("modelId")))
-        .or_else(|| non_empty_trimmed(obj.get("model")))
-        .or_else(|| non_empty_trimmed(obj.get("id")))
-        .or_else(|| fallback_key.map(ToString::to_string))
-        .or_else(|| non_empty_trimmed(obj.get("name")))
-        .or_else(|| non_empty_trimmed(obj.get("label")))?;
-    let window_id = sanitize_window_id(&raw_id)?;
-    let status = normalize_status(recognized_status, used_percent);
-
-    Some(CliRateLimitWindow {
-        window_id,
-        status,
-        used_percent,
-        resets_at,
-    })
 }
 
 fn extract_used_percent(item: &Value) -> Option<f64> {
@@ -570,7 +495,7 @@ fn sanitize_reset_iso(raw: &str) -> Option<String> {
         .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
 }
 
-fn sanitize_window_id(raw: &str) -> Option<String> {
+fn sanitize_window_id_untruncated(raw: &str) -> Option<String> {
     let stripped = strip_untrusted_control_and_bidi_chars(raw, false);
     let trimmed = stripped.trim();
     if trimmed.is_empty()
@@ -589,38 +514,44 @@ fn sanitize_window_id(raw: &str) -> Option<String> {
     if redacted != trimmed {
         return None;
     }
-    Some(trimmed.chars().take(MAX_WINDOW_ID_CHARS).collect())
+    Some(trimmed.to_string())
+}
+
+fn sanitize_window_id(raw: &str) -> Option<String> {
+    sanitize_window_id_untruncated(raw)
+        .map(|clean| clean.chars().take(MAX_WINDOW_ID_CHARS).collect())
 }
 
 fn parse_rate_limit_status(raw: Option<&str>) -> Option<&'static str> {
     let text = raw?;
     let lower = text.trim().to_ascii_lowercase();
     match lower.as_str() {
-        "restricted" | "blocked" | "denied" | "suspended" => Some("restricted"),
-        "limited" | "exhausted" | "exceeded" | "throttled" | "rate_limited" => Some("limited"),
-        "warning" | "low" => Some("warning"),
-        "allowed" | "normal" => Some("allowed"),
+        "rejected" | "restricted" | "blocked" | "denied" | "suspended" | "limited"
+        | "exhausted" | "exceeded" | "throttled" | "rate_limited" => Some("limited"),
+        "allowed_warning" | "warning" | "low" => Some("warning"),
+        "allowed" | "ok" | "normal" => Some("ok"),
         _ => None,
+    }
+}
+
+fn canonical_window_status(raw: &str, used_percent: Option<f64>) -> &'static str {
+    match raw {
+        "limited" => "limited",
+        "warning" => "warning",
+        "ok" => "ok",
+        _ => match used_percent {
+            Some(pct) if pct >= 100.0 => "limited",
+            Some(pct) if pct >= 80.0 => "warning",
+            Some(_) | None => "ok",
+        },
     }
 }
 
 fn normalize_status(recognized: Option<&'static str>, used_percent: Option<f64>) -> String {
     if let Some(status) = recognized {
-        return status.to_string();
+        return canonical_window_status(status, used_percent).to_string();
     }
-    match used_percent {
-        Some(pct) if pct >= 100.0 => "limited".to_string(),
-        Some(pct) if pct >= 85.0 => "warning".to_string(),
-        Some(_) | None => "allowed".to_string(),
-    }
-}
-
-fn upsert_window(out: &mut Vec<CliRateLimitWindow>, entry: CliRateLimitWindow) {
-    if let Some(existing) = out.iter_mut().find(|w| w.window_id == entry.window_id) {
-        *existing = entry;
-    } else {
-        out.push(entry);
-    }
+    canonical_window_status("", used_percent).to_string()
 }
 
 pub fn apply_agy_usage_outcome_to_check(
@@ -669,9 +600,42 @@ pub fn apply_agy_usage_outcome_to_check(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct AgyQuotaCacheKey {
-    bin_path: PathBuf,
-    agy_home: String,
+pub struct AgyQuotaCacheKey {
+    pub bin_path: PathBuf,
+    pub bin_len: u64,
+    pub bin_mtime_ns: u128,
+    pub home_dir: PathBuf,
+    pub agy_home: String,
+    pub force_file_token_storage: bool,
+}
+
+impl AgyQuotaCacheKey {
+    pub fn from_probe_env(
+        bin_path: &Path,
+        home_dir: &Path,
+        agy_home: &str,
+        force_file_token_storage: bool,
+    ) -> Self {
+        let (bin_len, bin_mtime_ns) = fs::metadata(bin_path)
+            .map(|meta| {
+                let len = meta.len();
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                (len, mtime_ns)
+            })
+            .unwrap_or((0, 0));
+        Self {
+            bin_path: bin_path.to_path_buf(),
+            bin_len,
+            bin_mtime_ns,
+            home_dir: home_dir.to_path_buf(),
+            agy_home: agy_home.to_string(),
+            force_file_token_storage,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -689,30 +653,21 @@ pub struct AgyQuotaProbeCache {
 impl AgyQuotaProbeCache {
     pub fn read_fresh_cached(
         &self,
-        bin_path: &Path,
-        agy_home: &str,
+        key: &AgyQuotaCacheKey,
         ttl: Duration,
     ) -> Option<Option<Vec<CliRateLimitWindow>>> {
-        let key = AgyQuotaCacheKey {
-            bin_path: bin_path.to_path_buf(),
-            agy_home: agy_home.to_string(),
-        };
         let guard = self
             .entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.get(&key)?;
+        let entry = guard.get(key)?;
         if entry.checked_at.elapsed() >= ttl {
             return None;
         }
         Some(entry.windows.clone())
     }
 
-    pub fn store(&self, bin_path: &Path, agy_home: &str, windows: Option<Vec<CliRateLimitWindow>>) {
-        let key = AgyQuotaCacheKey {
-            bin_path: bin_path.to_path_buf(),
-            agy_home: agy_home.to_string(),
-        };
+    pub fn store(&self, key: AgyQuotaCacheKey, windows: Option<Vec<CliRateLimitWindow>>) {
         let mut guard = self
             .entries
             .lock()

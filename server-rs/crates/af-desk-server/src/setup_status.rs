@@ -16,7 +16,7 @@ use crate::providers::drivers::build_enriched_path_with_system_dirs;
 use crate::providers::{LoginVerification, ProviderDescriptor, SupportedProvider};
 
 const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(300);
-const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const LOGIN_EXPIRY_WARNING_DAYS: i64 = 3;
 const MIN_NODE_MAJOR: u64 = 24;
 const MAX_DETAIL_CHARS: usize = 300;
