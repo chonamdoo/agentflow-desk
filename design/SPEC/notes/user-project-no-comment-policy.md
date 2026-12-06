@@ -334,7 +334,7 @@ Allowed exceptions only (remove if unclear):
 
 1. **Dark Factory `held(comment_policy)` (2차 — 2026-12-06 안 A 설계 승인 완료, `approved-2026-12-06-n.md`):**
    - `CONTRACTS.md` §7.7 개정 없이(§7.7이 이미 허용한 읽기 전용 `git diff`만 사용, `run.done`·`af publish` 비차단, 새 `af` 동사 0건) `design/SPEC/notes/dark-factory-rust-loop.md`에 `HeldReason::comment_policy`(§3.3), 전이표·게이트 우선순위(`protected_path > diff_incomplete > too_large > comment_policy`, §3.3·§4), 연속 실패 정지 제외 및 I5 비대상(§3.3·§4), T9b–T9d 시험 행렬(§5.2), Class A·정책 값 경계(§8)를 확정 반영했다.
-   - `af-factory-core`의 입출력 없는 경량 경계를 유지하기 위해 호스트(`server:factory/loop_task.rs`)가 프로젝트 `no_comment_policy == true`일 때 읽기 전용 `git diff`에 `af-adr-lint::lint_comments_in_diff_with_files`를 실행해 순수 결과를 `GateEvalInput`으로 전달하고, `af-factory-core`가 `HeldReason::CommentPolicy`로 판정하는 형태로 **S7 직후 별도 Phase 2 PR(`S7b`)**에서 구현한다.
+   - `af-factory-core`의 입출력 없는 경량 경계를 유지하기 위해 호스트(`server:src/factory/loop_task.rs`)가 프로젝트 `no_comment_policy == true`일 때 읽기 전용 `git diff`에 `af-adr-lint::lint_comments_in_diff_with_files`를 실행해 순수 결과를 `GateEvalInput`으로 전달하고, `af-factory-core`가 `HeldReason::CommentPolicy`로 판정하는 형태로 **S7 직후 별도 Phase 2 PR(`S7b`)**에서 구현한다.
 2. **세션 없는 터미널 단독 `af` 실행(`session_id: None`) 조회 표면:**
    - 1차에서는 단일 읽기 전용 필드(`DiffResult.commentPolicy`) 승인 범위를 지키기 위해 Desk `Session`이 연결된 실행만 다룬다. 터미널 단독 `af start` 실행의 워크트리 diff를 검사·표시할 필요가 생기면 별도 계약 승인(`decisions/`)으로 `GET /api/af/runs/:run/comment-policy` 또는 `Snapshot.af` 확장을 검토한다.
 3. **공용 예외 목록 보강 시 단일 출처 원칙:**

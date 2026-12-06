@@ -454,7 +454,7 @@ B의 코드는 `server:factory/github_gh.rs`, `loop_task.rs`의 주기 부분, `
 | R10 | S2가 고치는 파일이 104개다 | 다른 브랜치와 충돌한다 | 다른 작업이 적을 때 한 번에 넣는다 |
 | R11 | `dark_factory`·`software_factory` 모드인 기존 프로젝트가 1차 출하 뒤 예고 없이 빌드를 시작한다 | 사용자가 기대하지 않은 지출 | 일일 예산이 없는 프로젝트의 루프는 `paused(daily_budget_required)`로 시작하게 한다 `[제안]`. 기존 행에 예산이 있는지는 `[미확인]` |
 | R12 | 이슈 본문이 워커를 유도한다(프롬프트 주입) | 신뢰 작성자만 받으므로 범위가 좁다. `admit`된 이슈는 위험이 남는다 | 신뢰하지 않는 입력 표시, 보호 경로, 사람 병합 |
-| R13 | `[미확인]` `verifying(gates)` 시점 대상 PR `head_sha`의 로컬 전체 파일 조회(`git show <head_sha>:<path>`) 가능 여부 및 `comment_policy` 위반 상세(`file:line`, `kind`)의 `GateReport`·GPUI 표시 경로 | 전체 파일 본문이 없으면 `af-adr-lint`가 `synthesize_content()` 부분 문맥 폴백으로 동작하며(`user-project-no-comment-policy.md` §4.2), GPUI 보류 사유 표시 위치도 S7 배선과 맞춰야 한다 | S7 및 S7b(2차 Phase 2) 구현 시 실측 확인 |
+| R13 | `[미확인]` `comment_policy` 위반 상세(`file:line`, `kind`)의 `GateReport` 저장·GPUI 표시 경로. (S7b는 `CONTRACTS.md` §7.7이 허용한 읽기 전용 `git diff`(`AfPort::diff`)와 `af-adr-lint`의 hunk 폴백(`synthesize_compact_content()`, `server-rs/crates/af-adr-lint/src/lib.rs:170`)만 사용하며 `git show <head_sha>:<path>`를 호출하지 않는다) | 전체 파일 본문 없이 diff hunk만으로 검사하면 문서 주석 위치 판정이 부분 문맥으로 제한될 수 있고(`user-project-no-comment-policy.md` §4.2), GPUI 보류 사유 표시 위치도 S7 배선과 맞춰야 한다 | 위반 상세 저장·GPUI 표시 경로는 S7 및 S7b(2차 Phase 2) 구현 시 확인. 향후 `git show <head_sha>:<path>` 기반 전체 파일 조회가 필요하면 별도 §7.7 결정·개정으로 다룬다 |
 
 ## 10. 결정 기록 (2026-12-05, 사용자)
 
