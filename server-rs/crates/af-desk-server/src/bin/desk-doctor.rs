@@ -18,6 +18,7 @@ use af_desk_server::publish_credential::strip_publish_credential_env;
 use af_desk_server::tailscale_serve::TAILSCALE_DESIRED_FILE;
 use af_redact::redact_sensitive_text;
 use af_skill_bundle::registry::reviewed_releases;
+#[cfg(feature = "skills-sync")]
 use af_skills_sync::paths::CONFIG_FILE as SKILLS_SYNC_CONFIG_FILE;
 use bytes::Bytes;
 use http::Request;
@@ -876,6 +877,7 @@ fn read_small_json_readonly(path: &Path) -> Option<Result<Value, String>> {
     }
 }
 
+#[cfg(feature = "skills-sync")]
 fn check_skills_sync(home: &Path) -> DoctorCheck {
     let config_path = home.join(SKILLS_SYNC_CONFIG_FILE);
     let state_path = home.join(SKILLS_SYNC_STATE_FILE);
@@ -937,6 +939,21 @@ fn check_skills_sync(home: &Path) -> DoctorCheck {
             "configPresent": config_present,
             "statePresent": state_present,
             "trackedEntries": tracked_entries,
+        }),
+        remediation: None,
+    }
+}
+
+#[cfg(not(feature = "skills-sync"))]
+fn check_skills_sync(_home: &Path) -> DoctorCheck {
+    DoctorCheck {
+        id: "skills_sync",
+        status: CheckStatus::Ok,
+        summary:
+            "스킬 동기화 기능이 기본 빌드에서 비활성화되어 있으며 내장 번들 기준으로 정상입니다."
+                .to_string(),
+        detail: json!({
+            "featureEnabled": false,
         }),
         remediation: None,
     }

@@ -112,6 +112,12 @@
 | **3. 24 KiB 선제 스킬 덤프·75개 정적 `AFFINITIES` 축소/Unship** | **Class B 재평가 대상** (`af-skill-bundle/src/auto_resolve.rs:247-1148`, `agent_instructions.rs:47, 104-354`, 고유 78개 스킬/79개 릴리스) | **Unship 트리거**: ① 3프로바이더(`claude -p` 포함)가 Class A 세션 격리 경계 안에서 읽기 전용 온디맨드 스킬 로드를 네이티브 지원하거나, ② 메이저 모델 출시 후 오프라인 회귀 평가에서 선제 스킬 덤프 유무 간 품질 차이가 사라질 때 일반 대화형 세션 기본값을 `off` 또는 필수 1종·명시 핀 전용으로 축소한다. 이때 `ADR-0010` 무인 `af` run 고정 주입과 `providers/mod.rs:931-955` Class A 격리 인자는 유지한다. |
 | **4. `/sync-cli` 쓰기 경로·`turn_context_dedup`·`auto_mode_fallback`** | **Class B 재평가 대상** (`agent_instructions.rs:980-1204`, `session_runner.rs:2758-3000`, `providers/claude.rs:61-744`) | • **`/sync-cli` 쓰기 경로**: 외부 터미널 동기화 수요 대비 기본 프로필 중복 혼동이 크면 `ADR-0012 §1 결정 3항`을 개정해 쓰기 경로를 폐기한다.<br>• **`turn_context_dedup`**: PM 턴당 실측 절감은 `20 B`에 불과하므로, 다수 프로젝트 등록 Orchestrator 실측 후 절감 실익이 무시 가능하거나 CLI 턴 메타데이터 델타 API가 제공되면 단일 diff로 삭제한다.<br>• **`auto_mode_fallback`**: 업스트림 Claude CLI가 대상 플랜 전반에서 `--permission-mode auto`를 정식 지원하거나 사전 capability 판별을 제공하고 연속 관찰 기간 발동 `0건`이면 삭제한다(`ADR-0022 §1.5`). |
 
+### 2.6 주기적 Unship 실행 이력 (Unship Log)
+
+| 단계 · 날짜 | 대상 | 조치 내용 | 후속 조건 |
+|---|---|---|---|
+| **Stage 1 (`#360 4A` Option B, `360-unship-s1`, 2026-12-06)** | ① Gate G1 JS 대비 벤치 이관<br>② `af-skills-sync` 기본 비활성화 | ① `app/packages/contracts/src/evidence-sha256.ts`(4,096 B × 1,000) SHA-256 + 실측 `af-leader-mcp initialize` 시작 지연의 Rust < Bun/Node 엄격 `<` 검증을 `af-desk-tools size-speed-gate`에 이관했다(기존 `af-provider-exec-bench --strict-vs-js`는 Stage 2 전까지 병행 유지해 Gate G1 공백 0건 보장).<br>② `af-desk-server`에서 `af-skills-sync`를 기본 꺼짐(default-off) Cargo 피처 `skills-sync` 뒤로 옮겨 기본 빌드에서 라우트(`404 feature_disabled`), `boot_hold`, `desk-doctor` 연동을 격리했다(`--features skills-sync` 및 `skills_sync_e2e`는 유지, `ADR-0010 §2.6·§3 P1` 연동). | Stage 2(`360-unship-s2`)는 Stage 1 병합 뒤 착수하며 `crates/af-provider-exec/`·`ext-mcp-*` 잔재·`shim_firings`(신규 순방향 `DROP TABLE IF EXISTS shim_firings`) 정리 및 `ADR-0002`·`ADR-0006`·`af-adr-lint`·`check-adr-ci.sh` Stage 6 개정을 수행한다(`NoStaticExtensionImport` 영구 가드는 유지). |
+
 ---
 
 ## 3. 개발자·에이전트 착수 체크리스트 (요약 5항목)

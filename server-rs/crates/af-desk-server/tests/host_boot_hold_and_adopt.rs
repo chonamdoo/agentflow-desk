@@ -4,10 +4,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "skills-sync")]
 use std::process::{Command, Stdio};
+#[cfg(feature = "skills-sync")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(feature = "skills-sync")]
+use std::time::Instant;
 
 use af_desk_db::DeskDb;
 use af_desk_db::rusqlite::{Connection, OpenFlags, params};
@@ -19,8 +23,13 @@ use af_desk_server::host_adopt::{
     AdoptGlobalHold, AdoptRestoredHostOptions, HostAdoptErrorCode, adopt_restored_host,
 };
 use af_desk_server::lock::DeskServerLock;
+#[cfg(not(feature = "skills-sync"))]
+use af_desk_server::server::{RunningServer, spawn_server};
+#[cfg(feature = "skills-sync")]
 use af_desk_server::server::{RunningServer, spawn_server_with_trust_anchors};
+#[cfg(feature = "skills-sync")]
 use af_skill_bundle::store::keys::VerifyingKey;
+#[cfg(feature = "skills-sync")]
 use af_skills_sync::TrustAnchors;
 use bytes::Bytes;
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
@@ -32,6 +41,7 @@ use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 
 const TEST_TOKEN: &str = "boot-hold-adopt-test-token-0123456789abcdef";
+#[cfg(feature = "skills-sync")]
 const CHANNEL: &str = "stable";
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -39,6 +49,7 @@ fn migrations_dir() -> PathBuf {
     af_desk_db::test_support::migrations_dir()
 }
 
+#[cfg(feature = "skills-sync")]
 fn desk_skills_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
@@ -65,6 +76,7 @@ fn desk_skills_bin() -> &'static Path {
     })
 }
 
+#[cfg(feature = "skills-sync")]
 fn run_desk_skills(args: &[&str]) {
     let output = Command::new(desk_skills_bin())
         .args(args)
@@ -126,9 +138,12 @@ struct TestEnv {
     root: PathBuf,
     home: PathBuf,
     lock_home: PathBuf,
+    #[cfg(feature = "skills-sync")]
     store: PathBuf,
     fake_af: PathBuf,
+    #[cfg(feature = "skills-sync")]
     private_key: PathBuf,
+    #[cfg(feature = "skills-sync")]
     public_key: VerifyingKey,
 }
 
@@ -156,24 +171,35 @@ impl TestEnv {
         )
         .expect("write tools.lock.json");
 
-        let private_key = root.join("dev.key");
-        let public_file = root.join("dev.pub");
-        run_desk_skills(&[
-            "key",
-            "generate",
-            "--out-private",
-            path_str(&private_key),
-            "--out-public",
-            path_str(&public_file),
-        ]);
+        #[cfg(feature = "skills-sync")]
+        let (store, private_key, public_key) = {
+            let private_key = root.join("dev.key");
+            let public_file = root.join("dev.pub");
+            run_desk_skills(&[
+                "key",
+                "generate",
+                "--out-private",
+                path_str(&private_key),
+                "--out-public",
+                path_str(&public_file),
+            ]);
+            (
+                root.join("store"),
+                private_key,
+                VerifyingKey::read(&public_file).expect("read public key"),
+            )
+        };
 
         Self {
-            store: root.join("store"),
-            public_key: VerifyingKey::read(&public_file).expect("read public key"),
+            #[cfg(feature = "skills-sync")]
+            store,
+            #[cfg(feature = "skills-sync")]
+            public_key,
             root,
             home,
             lock_home,
             fake_af,
+            #[cfg(feature = "skills-sync")]
             private_key,
         }
     }
@@ -183,6 +209,7 @@ impl TestEnv {
         fs::read_to_string(log_path).unwrap_or_default()
     }
 
+    #[cfg(feature = "skills-sync")]
     fn publish_and_activate_skill(&self, name: &str, version: &str) {
         let dir = self.root.join(format!("src-{name}-{version}")).join(name);
         fs::create_dir_all(&dir).expect("skill dir");
@@ -319,13 +346,20 @@ impl TestEnv {
             resume_cmd: None,
             attach_port: None,
         };
-        spawn_server_with_trust_anchors(
-            config,
-            None,
-            TrustAnchors::from_keys(vec![self.public_key.clone()]),
-        )
-        .await
-        .expect("spawn server")
+        #[cfg(feature = "skills-sync")]
+        {
+            spawn_server_with_trust_anchors(
+                config,
+                None,
+                TrustAnchors::from_keys(vec![self.public_key.clone()]),
+            )
+            .await
+            .expect("spawn server")
+        }
+        #[cfg(not(feature = "skills-sync"))]
+        {
+            spawn_server(config, None).await.expect("spawn server")
+        }
     }
 }
 
@@ -574,6 +608,7 @@ fn seed_adopt_home(home_dir: &Path) -> (String, String, String) {
 #[tokio::test]
 async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_normal_resumes_sync() {
     let env = TestEnv::new("boot-hold-allowlist");
+    #[cfg(feature = "skills-sync")]
     env.publish_and_activate_skill("alpha", "1.0.0");
     env.seed_mobile_session();
     env.seed_queued_session_and_due_routine();
@@ -618,34 +653,55 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
         "queued sessions must not auto-start in boot-hold"
     );
 
-    let (status_code, status_body) =
-        send_json_request(server.port(), Method::GET, "/api/skills/sync/status", None).await;
-    assert_eq!(status_code, StatusCode::OK);
-    assert_eq!(status_body["channel"], CHANNEL);
+    #[cfg(feature = "skills-sync")]
+    {
+        let (status_code, status_body) =
+            send_json_request(server.port(), Method::GET, "/api/skills/sync/status", None).await;
+        assert_eq!(status_code, StatusCode::OK);
+        assert_eq!(status_body["channel"], CHANNEL);
 
-    let (prop_code, _prop_body) = send_json_request(
-        server.port(),
-        Method::GET,
-        "/api/skills/sync/proposals",
-        None,
-    )
-    .await;
-    assert_eq!(prop_code, StatusCode::OK);
+        let (prop_code, _prop_body) = send_json_request(
+            server.port(),
+            Method::GET,
+            "/api/skills/sync/proposals",
+            None,
+        )
+        .await;
+        assert_eq!(prop_code, StatusCode::OK);
 
-    let (run_code, run_body) =
-        send_json_request(server.port(), Method::POST, "/api/skills/sync/run", None).await;
-    assert_eq!(run_code, StatusCode::CONFLICT);
-    assert_eq!(run_body["error"]["code"], "host_boot_hold");
+        let (run_code, run_body) =
+            send_json_request(server.port(), Method::POST, "/api/skills/sync/run", None).await;
+        assert_eq!(run_code, StatusCode::CONFLICT);
+        assert_eq!(run_body["error"]["code"], "host_boot_hold");
 
-    let (trust_code, trust_body) = send_json_request(
-        server.port(),
-        Method::POST,
-        "/api/skills/sync/trust-key",
-        Some(json!({"keyId": "k1", "human": true})),
-    )
-    .await;
-    assert_eq!(trust_code, StatusCode::CONFLICT);
-    assert_eq!(trust_body["error"]["code"], "host_boot_hold");
+        let (trust_code, trust_body) = send_json_request(
+            server.port(),
+            Method::POST,
+            "/api/skills/sync/trust-key",
+            Some(json!({"keyId": "k1", "human": true})),
+        )
+        .await;
+        assert_eq!(trust_code, StatusCode::CONFLICT);
+        assert_eq!(trust_body["error"]["code"], "host_boot_hold");
+    }
+
+    #[cfg(not(feature = "skills-sync"))]
+    {
+        for (method, path, body) in [
+            (Method::GET, "/api/skills/sync/status", None),
+            (Method::GET, "/api/skills/sync/proposals", None),
+            (Method::POST, "/api/skills/sync/run", None),
+            (
+                Method::POST,
+                "/api/skills/sync/trust-key",
+                Some(json!({"keyId": "k1", "human": true})),
+            ),
+        ] {
+            let (code, resp) = send_json_request(server.port(), method, path, body).await;
+            assert_eq!(code, StatusCode::NOT_FOUND, "path={path}");
+            assert_eq!(resp["error"]["code"], "feature_disabled", "path={path}");
+        }
+    }
 
     let (host_code, host_body) =
         send_json_request(server.port(), Method::GET, "/api/host/status", None).await;
@@ -680,6 +736,7 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
 
     let normal_server = env.spawn(true, HostMode::Normal).await;
     assert!(normal_server.has_qa_browser());
+    #[cfg(feature = "skills-sync")]
     assert!(
         normal_server
             .executed_startup_steps()
@@ -696,18 +753,23 @@ async fn boot_hold_startup_matches_allowlist_suppresses_background_tasks_and_nor
             .contains(&StartupStep::StartQaBrowser)
     );
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if env.calls_log().contains("skill user put alpha") {
-            break;
+    #[cfg(feature = "skills-sync")]
+    {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if env.calls_log().contains("skill user put alpha") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            env.calls_log().contains("skill user put alpha"),
+            "normal mode must spawn skills_sync loop and apply alpha; calls={}",
+            env.calls_log()
+        );
     }
-    assert!(
-        env.calls_log().contains("skill user put alpha"),
-        "normal mode must spawn skills_sync loop and apply alpha; calls={}",
-        env.calls_log()
-    );
+    #[cfg(not(feature = "skills-sync"))]
+    assert!(env.calls_log().is_empty());
     normal_server.shutdown().await;
 }
 
@@ -721,14 +783,32 @@ async fn non_headless_local_mac_normal_startup_behavior_unchanged() {
         StartupStep::WriteServerJson,
         StartupStep::LoadMobileSessions,
         StartupStep::ReconcileTailscaleServe,
-        StartupStep::BuildSkillsSync,
         StartupStep::StartQaBrowser,
         StartupStep::SpawnRoutineScheduler,
-        StartupStep::SpawnSkillsSyncLoop,
     ] {
         assert!(
             server.executed_startup_steps().contains(&required),
             "local mac normal startup missing {required:?}"
+        );
+    }
+    #[cfg(feature = "skills-sync")]
+    for required in [
+        StartupStep::BuildSkillsSync,
+        StartupStep::SpawnSkillsSyncLoop,
+    ] {
+        assert!(
+            server.executed_startup_steps().contains(&required),
+            "skills-sync normal startup missing {required:?}"
+        );
+    }
+    #[cfg(not(feature = "skills-sync"))]
+    for omitted in [
+        StartupStep::BuildSkillsSync,
+        StartupStep::SpawnSkillsSyncLoop,
+    ] {
+        assert!(
+            !server.executed_startup_steps().contains(&omitted),
+            "default startup must not run {omitted:?}"
         );
     }
     server.shutdown().await;

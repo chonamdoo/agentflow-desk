@@ -1,17 +1,35 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::hint::black_box;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::journey::{JOURNEY_RUNNER_BIN_ENV, RunnerInvocation, resolve_runner_invocation};
 
 const NO_TS_HTTP_SERVER_LINE: &str = "No TS HTTP server exists in the repository (app/apps/server was removed), so af-desk-server latency is gated against its own budget rather than against Bun.";
 const MCP_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const JS_BENCH_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_SHA256_ITERATIONS: usize = 1000;
+const EVIDENCE_SHA256_REL_PATH: &str = "app/packages/contracts/src/evidence-sha256.ts";
+const JS_SHA256_SCRIPT: &str = concat!(
+    "const { pathToFileURL } = await import(\"node:url\");",
+    "const { sha256HexUtf8 } = await import(pathToFileURL(process.env.AF_BENCH_TS_PATH).href);",
+    "const iters = Number(process.env.AF_BENCH_ITERS);",
+    "const payload = \"a\".repeat(4096);",
+    "let last = \"\";",
+    "for (let w = 0; w < 5; w++) last = sha256HexUtf8(payload);",
+    "const t0 = performance.now();",
+    "for (let i = 0; i < iters; i++) last = sha256HexUtf8(payload);",
+    "const ms = performance.now() - t0;",
+    "console.log(JSON.stringify({ total_ms: ms, digest: last }));",
+);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PerfBudgets {
@@ -69,6 +87,8 @@ pub struct GateArgs {
     pub bench_only: bool,
     pub strict: bool,
     pub allow_missing_bun: bool,
+    pub allow_missing_node: bool,
+    pub sha256_iterations: Option<usize>,
     pub max_bytes_overrides: Vec<(&'static str, u64)>,
 }
 
@@ -101,6 +121,17 @@ pub fn parse_gate_args(args: &[String]) -> Result<GateArgs, String> {
             "--bench-only" => p.bench_only = true,
             "--strict" => p.strict = true,
             "--allow-missing-bun" => p.allow_missing_bun = true,
+            "--allow-missing-node" => p.allow_missing_node = true,
+            "--sha256-iterations" => {
+                let raw = next_arg_value(args, &mut i, f)?;
+                let iters = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid integer for {f}: {raw}"))?;
+                if iters == 0 {
+                    return Err("--sha256-iterations must be at least 1".to_string());
+                }
+                p.sha256_iterations = Some(iters);
+            }
             "--max-af-provider-exec-bytes"
             | "--max-af-desk-server-bytes"
             | "--max-af-leader-mcp-bytes"
@@ -538,25 +569,385 @@ fn measure_leader_mcp_suite(
     })
 }
 
-fn measure_bun_version_p50_ms() -> Result<Option<f64>, String> {
+fn read_all_pipe<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = reader.read_to_end(&mut out);
+    out
+}
+
+enum TimedCommandOutcome {
+    Missing,
+    TimedOut,
+    SpawnFailed(String),
+    Completed { status: ExitStatus, stdout: Vec<u8> },
+}
+
+fn sanitized_js_env() -> BTreeMap<String, String> {
+    const SAFE_VARS: [&str; 13] = [
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "LC_ALL",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "SYSTEMROOT",
+        "WINDIR",
+    ];
+    let mut out = BTreeMap::new();
+    for key in SAFE_VARS {
+        if let Some(val) = env::var_os(key)
+            && let Ok(s) = val.into_string()
+        {
+            out.insert(key.to_string(), s);
+        }
+    }
+    out
+}
+
+fn run_command_with_timeout(
+    program: &str,
+    args: &[&str],
+    env_map: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> TimedCommandOutcome {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env_clear()
+        .envs(env_map)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return TimedCommandOutcome::Missing,
+        Err(err) => return TimedCommandOutcome::SpawnFailed(err.to_string()),
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_handle = std::thread::spawn(move || stdout.map(read_all_pipe).unwrap_or_default());
+    let err_handle = std::thread::spawn(move || stderr.map(read_all_pipe).unwrap_or_default());
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let _ = err_handle.join();
+
+    match status {
+        Some(status) => TimedCommandOutcome::Completed {
+            status,
+            stdout: out_bytes,
+        },
+        None => TimedCommandOutcome::TimedOut,
+    }
+}
+
+fn encode_sha256_hex(digest: &[u8], out: &mut [u8; 64]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (idx, &byte) in digest.iter().take(32).enumerate() {
+        out[idx * 2] = HEX[(byte >> 4) as usize];
+        out[idx * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+}
+
+pub fn measure_rust_sha256_ms(iterations: usize) -> Result<(f64, String), String> {
+    if iterations == 0 {
+        return Err("sha256 iterations must be >= 1".to_string());
+    }
+    let payload = vec![b'a'; 4096];
+    let mut hex_buf = [0u8; 64];
+    let expected = Sha256::digest(&payload);
+    encode_sha256_hex(&expected, &mut hex_buf);
+    let expected_hex = std::str::from_utf8(&hex_buf)
+        .map_err(|e| format!("invalid hex digest: {e}"))?
+        .to_string();
+
+    let mut samples = [0.0f64; 3];
+    for slot in &mut samples {
+        let start = Instant::now();
+        for _ in 0..iterations {
+            let digest = Sha256::digest(black_box(&payload));
+            encode_sha256_hex(&digest, &mut hex_buf);
+            black_box(hex_buf[0]);
+        }
+        *slot = start.elapsed().as_secs_f64() * 1000.0;
+    }
+    let median =
+        percentile_ms(&samples, 0.50).ok_or_else(|| "no rust sha256 samples".to_string())?;
+    Ok((median, expected_hex))
+}
+
+pub fn parse_js_sha256_output(
+    stdout: &[u8],
+    expected_digest: &str,
+    runtime: &str,
+) -> Result<f64, String> {
+    let text = String::from_utf8_lossy(stdout);
+    let last_line = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| format!("{runtime} sha256 bench produced empty output"))?;
+    let val: serde_json::Value = serde_json::from_str(last_line.trim())
+        .map_err(|e| format!("{runtime} sha256 invalid JSON: {e}"))?;
+    let digest = val
+        .get("digest")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("{runtime} sha256 output missing digest"))?;
+    if digest != expected_digest {
+        return Err(format!(
+            "{runtime} sha256 digest mismatch: expected {expected_digest}, got {digest}"
+        ));
+    }
+    val.get("total_ms")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|v| *v > 0.0 && v.is_finite())
+        .ok_or_else(|| format!("{runtime} sha256 output missing valid total_ms"))
+}
+
+pub fn validate_rust_faster_than_js(
+    runtime: &str,
+    rust_sha256_ms: f64,
+    js_sha256_ms: f64,
+    rust_startup_ms: f64,
+    js_startup_ms: f64,
+) -> Result<(), String> {
+    for (label, value) in [
+        ("rust sha256", rust_sha256_ms),
+        ("js sha256", js_sha256_ms),
+        ("af-leader-mcp initialize p50", rust_startup_ms),
+        ("js --version p50", js_startup_ms),
+    ] {
+        if !value.is_finite() || value <= 0.0 {
+            return Err(format!(
+                "js-gate FAIL: {runtime} comparison received invalid {label} timing ({value} ms)"
+            ));
+        }
+    }
+    if rust_sha256_ms >= js_sha256_ms {
+        return Err(format!(
+            "js-gate FAIL: rust sha256 ({rust_sha256_ms:.4} ms) is not strictly faster than {runtime} ({js_sha256_ms:.4} ms)"
+        ));
+    }
+    if rust_startup_ms >= js_startup_ms {
+        return Err(format!(
+            "js-gate FAIL: af-leader-mcp initialize p50 ({rust_startup_ms:.4} ms) is not strictly faster than {runtime} --version p50 ({js_startup_ms:.4} ms)"
+        ));
+    }
+    Ok(())
+}
+
+fn measure_js_version_p50_ms(
+    program: &str,
+    env_map: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<Option<f64>, String> {
     let mut samples = Vec::with_capacity(3);
     for idx in 0..4 {
         let t0 = Instant::now();
-        match Command::new("bun")
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output()
-        {
-            Ok(out) if out.status.success() => {}
-            Ok(_) => return Err("bun --version failed".to_string()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && idx == 0 => return Ok(None),
-            Err(e) => return Err(format!("bun --version failed: {e}")),
+        match run_command_with_timeout(program, &["--version"], env_map, timeout) {
+            TimedCommandOutcome::Missing if idx == 0 => return Ok(None),
+            TimedCommandOutcome::Missing => {
+                return Err(format!("{program} disappeared during probe"));
+            }
+            TimedCommandOutcome::TimedOut => {
+                return Err(format!("{program} --version timed out"));
+            }
+            TimedCommandOutcome::SpawnFailed(err) => {
+                return Err(format!("{program} --version failed: {err}"));
+            }
+            TimedCommandOutcome::Completed { status, stdout } => {
+                if !status.success() || stdout.is_empty() {
+                    return Err(format!("{program} --version failed"));
+                }
+            }
         }
         if idx > 0 {
             samples.push(t0.elapsed().as_secs_f64() * 1000.0);
         }
     }
     Ok(percentile_ms(&samples, 0.50))
+}
+
+fn measure_js_sha256_ms(
+    program: &str,
+    args: &[&str],
+    evidence_ts: &Path,
+    iterations: usize,
+    expected_digest: &str,
+    base_env: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Result<f64, String> {
+    let mut child_env = base_env.clone();
+    child_env.insert(
+        "AF_BENCH_TS_PATH".to_string(),
+        evidence_ts.display().to_string(),
+    );
+    child_env.insert("AF_BENCH_ITERS".to_string(), iterations.to_string());
+    let mut samples = [0.0f64; 3];
+    for slot in &mut samples {
+        match run_command_with_timeout(program, args, &child_env, timeout) {
+            TimedCommandOutcome::Completed { status, stdout } if status.success() => {
+                *slot = parse_js_sha256_output(&stdout, expected_digest, program)?;
+            }
+            TimedCommandOutcome::TimedOut => {
+                return Err(format!("{program} evidence-sha256 bench timed out"));
+            }
+            _ => {
+                return Err(format!("{program} evidence-sha256 bench failed"));
+            }
+        }
+    }
+    percentile_ms(&samples, 0.50).ok_or_else(|| format!("no {program} sha256 samples"))
+}
+
+struct JsRuntimeMetrics {
+    startup_ms: f64,
+    sha256_ms: f64,
+}
+
+fn check_js_sha256_and_startup_gate_with<F>(
+    parsed: &GateArgs,
+    iterations: usize,
+    rust_sha256_ms: f64,
+    rust_startup_p50_ms: f64,
+    bun_startup_p50_ms: Option<f64>,
+    stdout: &mut dyn Write,
+    mut measure_runtime: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, &[&str], Option<f64>) -> Result<Option<JsRuntimeMetrics>, String>,
+{
+    let bun_args = ["-e", JS_SHA256_SCRIPT];
+    let node_args = ["--input-type=module", "-e", JS_SHA256_SCRIPT];
+
+    let runtimes: [(&str, &[&str], bool, Option<f64>); 2] = [
+        (
+            "bun",
+            &bun_args,
+            parsed.allow_missing_bun,
+            bun_startup_p50_ms,
+        ),
+        ("node", &node_args, parsed.allow_missing_node, None),
+    ];
+
+    let mut compared_any = false;
+    for (prog, args, allow_missing, cached_startup_ms) in runtimes {
+        let Some(metrics) = measure_runtime(prog, args, cached_startup_ms)? else {
+            if parsed.strict || !allow_missing {
+                return Err(format!(
+                    "js-gate FAIL: {prog} unavailable to verify strict Rust < {prog} sha256 and startup"
+                ));
+            }
+            let _ = writeln!(
+                stdout,
+                "js-gate NOTE: {prog} unavailable locally; skipped {prog} sha256/startup comparison"
+            );
+            continue;
+        };
+
+        compared_any = true;
+        validate_rust_faster_than_js(
+            prog,
+            rust_sha256_ms,
+            metrics.sha256_ms,
+            rust_startup_p50_ms,
+            metrics.startup_ms,
+        )?;
+        let sha_speedup = metrics.sha256_ms / rust_sha256_ms.max(1e-9);
+        let start_speedup = metrics.startup_ms / rust_startup_p50_ms.max(1e-9);
+        let _ = writeln!(
+            stdout,
+            "js-gate PASS: rust vs {prog}: sha256 {rust_sha256_ms:.4}ms < {:.4}ms ({sha_speedup:.2}x), startup {rust_startup_p50_ms:.4}ms < {:.4}ms ({start_speedup:.2}x) [iterations={iterations}]",
+            metrics.sha256_ms, metrics.startup_ms
+        );
+    }
+
+    if !compared_any {
+        return Err(
+            "js-gate FAIL: no JS runtime (bun or node) available to verify strict Rust < JS comparison"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn check_js_sha256_and_startup_gate(
+    repo_root: &Path,
+    parsed: &GateArgs,
+    rust_startup_p50_ms: f64,
+    bun_startup_p50_ms: Option<f64>,
+    stdout: &mut dyn Write,
+) -> Result<(), String> {
+    let evidence_ts = repo_root.join(EVIDENCE_SHA256_REL_PATH);
+    if !evidence_ts.is_file() {
+        return Err(format!("js-gate FAIL: missing {}", evidence_ts.display()));
+    }
+    let iterations = parsed
+        .sha256_iterations
+        .unwrap_or(DEFAULT_SHA256_ITERATIONS);
+    let (rust_sha256_ms, expected_digest) = measure_rust_sha256_ms(iterations)?;
+    let js_env = sanitized_js_env();
+
+    check_js_sha256_and_startup_gate_with(
+        parsed,
+        iterations,
+        rust_sha256_ms,
+        rust_startup_p50_ms,
+        bun_startup_p50_ms,
+        stdout,
+        |prog, args, cached_startup_ms| {
+            let startup_ms = match cached_startup_ms {
+                Some(ms) => Some(ms),
+                None => measure_js_version_p50_ms(prog, &js_env, JS_BENCH_TIMEOUT)?,
+            };
+            let Some(startup_ms) = startup_ms else {
+                return Ok(None);
+            };
+            let sha256_ms = measure_js_sha256_ms(
+                prog,
+                args,
+                &evidence_ts,
+                iterations,
+                &expected_digest,
+                &js_env,
+                JS_BENCH_TIMEOUT,
+            )?;
+            Ok(Some(JsRuntimeMetrics {
+                startup_ms,
+                sha256_ms,
+            }))
+        },
+    )
+}
+
+fn measure_bun_version_p50_ms() -> Result<Option<f64>, String> {
+    let js_env = sanitized_js_env();
+    measure_js_version_p50_ms("bun", &js_env, JS_BENCH_TIMEOUT)
 }
 
 fn check_sizes(
@@ -694,6 +1085,8 @@ fn run_cli_inner(args: &[String], stdout: &mut dyn Write) -> Result<(), (i32, St
             lb.rss_kib,
         );
         validate_leader_mcp_measurements(&mcp_m, lb, bun_ms).map_err(|e| (1, e))?;
+        check_js_sha256_and_startup_gate(&repo_root, &parsed, mcp_m.init_p50_ms, bun_ms, stdout)
+            .map_err(|e| (1, e))?;
     }
     let _ = writeln!(stdout, "size-speed-gate PASS");
     Ok(())
@@ -703,7 +1096,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
     if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
         let _ = writeln!(
             stdout,
-            "Usage: af-desk-tools size-speed-gate [--repo-root <dir>] [--budget-file <path>] [--root-target-dir <dir>] [--server-target-dir <dir>] [--gpui-target-dir <dir>] [--include-gpui] [--size-only] [--bench-only] [--strict] [--allow-missing-bun] [--max-af-provider-exec-bytes <N>] [--max-af-desk-server-bytes <N>] [--max-af-leader-mcp-bytes <N>] [--max-desk-gpui-bytes <N>]"
+            "Usage: af-desk-tools size-speed-gate [--repo-root <dir>] [--budget-file <path>] [--root-target-dir <dir>] [--server-target-dir <dir>] [--gpui-target-dir <dir>] [--include-gpui] [--size-only] [--bench-only] [--strict] [--allow-missing-bun] [--allow-missing-node] [--sha256-iterations <N>] [--max-af-provider-exec-bytes <N>] [--max-af-desk-server-bytes <N>] [--max-af-leader-mcp-bytes <N>] [--max-desk-gpui-bytes <N>]"
         );
         return 0;
     }
@@ -1001,5 +1394,164 @@ mod tests {
                 .expect_err("must timeout on hung stdio");
             assert!(err.contains("timeout"), "unexpected err: {err}");
         }
+    }
+
+    #[test]
+    fn strict_js_comparison_rejects_equal_or_slower_rust() {
+        assert!(validate_rust_faster_than_js("bun", 10.0, 20.0, 2.0, 4.0).is_ok());
+        assert!(validate_rust_faster_than_js("bun", 20.0, 20.0, 2.0, 4.0).is_err());
+        assert!(validate_rust_faster_than_js("bun", 25.0, 20.0, 2.0, 4.0).is_err());
+        assert!(validate_rust_faster_than_js("node", 10.0, 20.0, 4.0, 4.0).is_err());
+        assert!(validate_rust_faster_than_js("node", 10.0, 20.0, 5.0, 4.0).is_err());
+    }
+
+    #[test]
+    fn parses_js_sha256_output_and_verifies_digest_and_rust_sha256() {
+        let (rust_ms, expected) = measure_rust_sha256_ms(5).expect("rust sha256");
+        assert!(rust_ms >= 0.0);
+        assert_eq!(expected.len(), 64);
+
+        let ok_line = format!(r#"{{"total_ms":42.5,"digest":"{expected}"}}"#);
+        let parsed_ms = parse_js_sha256_output(ok_line.as_bytes(), &expected, "node").expect("ok");
+        assert!((parsed_ms - 42.5).abs() < 1e-6);
+
+        assert!(
+            parse_js_sha256_output(
+                r#"{"total_ms":42.5,"digest":"0000"}"#.as_bytes(),
+                &expected,
+                "node"
+            )
+            .is_err()
+        );
+        assert!(parse_js_sha256_output(b"", &expected, "node").is_err());
+
+        let parsed = parse_gate_args(&[
+            "--allow-missing-node".to_string(),
+            "--sha256-iterations".to_string(),
+            "25".to_string(),
+        ])
+        .expect("args");
+        assert!(parsed.allow_missing_node);
+        assert_eq!(parsed.sha256_iterations, Some(25));
+        assert!(parse_gate_args(&["--sha256-iterations".to_string(), "0".to_string()]).is_err());
+    }
+
+    #[test]
+    fn rejects_non_finite_and_non_positive_timings_in_js_validators() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            assert!(
+                validate_rust_faster_than_js("bun", bad, 20.0, 2.0, 4.0).is_err(),
+                "rust_sha256_ms={bad} must fail"
+            );
+            assert!(
+                validate_rust_faster_than_js("bun", 10.0, bad, 2.0, 4.0).is_err(),
+                "js_sha256_ms={bad} must fail"
+            );
+            assert!(
+                validate_rust_faster_than_js("bun", 10.0, 20.0, bad, 4.0).is_err(),
+                "rust_startup_ms={bad} must fail"
+            );
+            assert!(
+                validate_rust_faster_than_js("bun", 10.0, 20.0, 2.0, bad).is_err(),
+                "js_startup_ms={bad} must fail"
+            );
+        }
+
+        let (_, expected) = measure_rust_sha256_ms(1).expect("rust sha256");
+        for bad_total in ["0.0", "-0.0", "-1.5", "1e309", "\"NaN\"", "\"Infinity\""] {
+            let line = format!(r#"{{"total_ms":{bad_total},"digest":"{expected}"}}"#);
+            assert!(
+                parse_js_sha256_output(line.as_bytes(), &expected, "node").is_err(),
+                "total_ms={bad_total} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn js_comparison_gate_fails_closed_when_runtimes_missing_or_strict() {
+        let strict_args = GateArgs {
+            strict: true,
+            allow_missing_bun: true,
+            allow_missing_node: true,
+            ..GateArgs::default()
+        };
+        let mut out = Vec::new();
+        let err = check_js_sha256_and_startup_gate_with(
+            &strict_args,
+            1000,
+            10.0,
+            2.0,
+            None,
+            &mut out,
+            |_, _, _| Ok(None),
+        )
+        .expect_err("--strict must fail closed even with allow-missing flags");
+        assert!(err.contains("bun unavailable"), "unexpected err: {err}");
+
+        let missing_node_args = GateArgs {
+            allow_missing_bun: true,
+            allow_missing_node: false,
+            ..GateArgs::default()
+        };
+        let mut out2 = Vec::new();
+        let err2 = check_js_sha256_and_startup_gate_with(
+            &missing_node_args,
+            1000,
+            10.0,
+            2.0,
+            Some(5.0),
+            &mut out2,
+            |prog, _, _| match prog {
+                "bun" => Ok(Some(JsRuntimeMetrics {
+                    startup_ms: 5.0,
+                    sha256_ms: 100.0,
+                })),
+                _ => Ok(None),
+            },
+        )
+        .expect_err("missing node without --allow-missing-node must fail closed");
+        assert!(err2.contains("node unavailable"), "unexpected err: {err2}");
+
+        let both_allowed_args = GateArgs {
+            allow_missing_bun: true,
+            allow_missing_node: true,
+            ..GateArgs::default()
+        };
+        let mut out3 = Vec::new();
+        let err3 = check_js_sha256_and_startup_gate_with(
+            &both_allowed_args,
+            1000,
+            10.0,
+            2.0,
+            None,
+            &mut out3,
+            |_, _, _| Ok(None),
+        )
+        .expect_err("both runtimes missing with allow flags must fail closed (!compared_any)");
+        assert!(
+            err3.contains("no JS runtime (bun or node) available"),
+            "unexpected err: {err3}"
+        );
+
+        let mut out4 = Vec::new();
+        check_js_sha256_and_startup_gate_with(
+            &both_allowed_args,
+            1000,
+            10.0,
+            2.0,
+            None,
+            &mut out4,
+            |prog, _, _| match prog {
+                "bun" => Ok(Some(JsRuntimeMetrics {
+                    startup_ms: 5.0,
+                    sha256_ms: 100.0,
+                })),
+                _ => Ok(None),
+            },
+        )
+        .expect("single runtime passing with other allowed missing should pass");
+        let stdout4 = String::from_utf8_lossy(&out4);
+        assert!(stdout4.contains("js-gate PASS: rust vs bun"));
+        assert!(stdout4.contains("js-gate NOTE: node unavailable locally"));
     }
 }
