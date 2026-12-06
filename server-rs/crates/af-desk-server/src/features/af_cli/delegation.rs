@@ -77,11 +77,13 @@ pub enum AfDelegationOutcome {
         project_path: PathBuf,
         branch: Option<String>,
         worktree: Option<String>,
+        tainted: bool,
         prefill: Value,
     },
     FallbackPrefill {
         fallback_reason_code: &'static str,
         reason: String,
+        tainted: bool,
         prefill: Value,
     },
 }
@@ -132,6 +134,7 @@ fn build_prefill_payload(params: &AfDelegationParams) -> Value {
         "defaultBranch": params.project.as_ref().and_then(|p| p.default_branch.as_deref()),
         "branchName": params.branch_name,
         "task": params.task,
+        "tainted": params.taint,
     });
     if let Some(map) = prefill.as_object_mut() {
         match &params.origin {
@@ -642,6 +645,7 @@ pub async fn start_af_delegation(
         return AfDelegationOutcome::FallbackPrefill {
             fallback_reason_code: "estop_active",
             reason: "긴급 중지(E-STOP)가 활성화되어 코딩 위임을 시작할 수 없습니다.".to_string(),
+            tainted: params.taint,
             prefill,
         };
     }
@@ -650,6 +654,7 @@ pub async fn start_af_delegation(
         return AfDelegationOutcome::FallbackPrefill {
             fallback_reason_code: "project_not_specified",
             reason: "대상 프로젝트가 지정되지 않아 코딩 세션 프리필로 전환합니다.".to_string(),
+            tainted: params.taint,
             prefill,
         };
     };
@@ -664,6 +669,7 @@ pub async fn start_af_delegation(
             fallback_reason_code: "not_a_git_repo",
             reason: "선택한 프로젝트 경로가 Git 저장소가 아니어서 코딩 세션 프리필로 전환합니다."
                 .to_string(),
+            tainted: params.taint,
             prefill,
         };
     }
@@ -675,6 +681,7 @@ pub async fn start_af_delegation(
                 "af 코딩 코어 실행 파일을 찾을 수 없어 코딩 세션 프리필로 전환합니다 ({}).",
                 err.code
             ),
+            tainted: params.taint,
             prefill,
         };
     }
@@ -725,6 +732,7 @@ pub async fn start_af_delegation(
                             "프로바이더 '{}'는 `af` 코딩 위임을 지원하지 않아 코딩 세션 프리필로 전환합니다.",
                             p.id()
                         ),
+                        tainted: params.taint,
                         prefill,
                     };
                 }
@@ -734,6 +742,7 @@ pub async fn start_af_delegation(
                         reason: format!(
                             "알 수 없는 프로바이더 '{provider_raw}'가 지정되어 코딩 세션 프리필로 전환합니다."
                         ),
+                        tainted: params.taint,
                         prefill,
                     };
                 }
@@ -771,6 +780,7 @@ pub async fn start_af_delegation(
             return AfDelegationOutcome::FallbackPrefill {
                 fallback_reason_code: "af_start_unsupported",
                 reason: "af start 명령을 구성하지 못해 코딩 세션 프리필로 전환합니다.".to_string(),
+                tainted: params.taint,
                 prefill,
             };
         }
@@ -778,6 +788,7 @@ pub async fn start_af_delegation(
             return AfDelegationOutcome::FallbackPrefill {
                 fallback_reason_code: code,
                 reason: msg,
+                tainted: params.taint,
                 prefill,
             };
         }
@@ -788,6 +799,7 @@ pub async fn start_af_delegation(
             "origin": origin_str,
             "projectId": project.id,
             "projectName": project.name,
+            "tainted": params.taint,
         }),
         &params.origin,
     );
@@ -810,6 +822,7 @@ pub async fn start_af_delegation(
             return AfDelegationOutcome::FallbackPrefill {
                 fallback_reason_code: "delegation_persist_failed",
                 reason: format!("코딩 위임 기록 저장에 실패했습니다: {err}"),
+                tainted: params.taint,
                 prefill,
             };
         }
@@ -827,6 +840,7 @@ pub async fn start_af_delegation(
                 "origin": origin_str,
                 "projectId": project.id,
                 "projectName": project.name,
+                "tainted": params.taint,
                 "fallbackReasonCode": reason_code,
                 "reason": detail,
             }),
@@ -844,6 +858,7 @@ pub async fn start_af_delegation(
         return AfDelegationOutcome::FallbackPrefill {
             fallback_reason_code: "host_id_unavailable",
             reason,
+            tainted: params.taint,
             prefill,
         };
     };
@@ -873,6 +888,7 @@ pub async fn start_af_delegation(
             return AfDelegationOutcome::FallbackPrefill {
                 fallback_reason_code: "af_start_timeout",
                 reason,
+                tainted: params.taint,
                 prefill,
             };
         }
@@ -885,6 +901,7 @@ pub async fn start_af_delegation(
             return AfDelegationOutcome::FallbackPrefill {
                 fallback_reason_code: "af_start_declined",
                 reason,
+                tainted: params.taint,
                 prefill,
             };
         }
@@ -898,6 +915,7 @@ pub async fn start_af_delegation(
             return AfDelegationOutcome::FallbackPrefill {
                 fallback_reason_code: err.code,
                 reason,
+                tainted: params.taint,
                 prefill,
             };
         }
@@ -912,6 +930,7 @@ pub async fn start_af_delegation(
         return AfDelegationOutcome::FallbackPrefill {
             fallback_reason_code: "af_run_id_missing",
             reason,
+            tainted: params.taint,
             prefill,
         };
     };
@@ -924,6 +943,7 @@ pub async fn start_af_delegation(
             "origin": origin_str,
             "projectId": project.id,
             "projectName": project.name,
+            "tainted": params.taint,
         }),
         &params.origin,
     );
@@ -971,6 +991,7 @@ pub async fn start_af_delegation(
         project_path,
         branch: start_meta.branch,
         worktree: start_meta.worktree,
+        tainted: params.taint,
         prefill,
     }
 }

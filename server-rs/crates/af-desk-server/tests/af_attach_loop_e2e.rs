@@ -2436,6 +2436,21 @@ async fn attach_ignores_client_and_card_exec_args() {
     assert_eq!(st, StatusCode::OK, "{commit}");
     assert_eq!(commit["execution"]["delegated"], true, "{commit}");
 
+    let (st_non_member, non_member_err) = fx
+        .request(
+            Method::POST,
+            "/api/bots/rooms/room-sec/delegate-af",
+            json!({
+                "projectId": "proj-sec",
+                "task": "Non-member room delegate test",
+                "provider": "claude",
+                "botId": "bot-sec-high"
+            }),
+        )
+        .await;
+    assert_eq!(st_non_member, StatusCode::FORBIDDEN, "{non_member_err}");
+    assert_eq!(non_member_err["error"]["code"], "bot_not_room_member");
+
     let (st, room_del) = fx
         .request(
             Method::POST,
@@ -2444,7 +2459,7 @@ async fn attach_ignores_client_and_card_exec_args() {
                 "projectId": "proj-sec",
                 "task": "Room delegate test",
                 "provider": "claude",
-                "botId": "bot-sec-high",
+                "botId": "bot-sec",
                 "execArgs": ["--dangerously-skip-permissions"],
                 "preset": "full",
                 "autonomy": "full",
@@ -5112,7 +5127,7 @@ async fn room_delegation_card_none_picks_higher_level_member_and_guards_boundari
         .expect("high run id")
         .to_string();
 
-    let (st, pick_outsider) = fx
+    let (st_outsider, pick_outsider) = fx
         .request(
             Method::POST,
             "/api/bots/rooms/room-member-pick/delegate-af",
@@ -5124,12 +5139,8 @@ async fn room_delegation_card_none_picks_higher_level_member_and_guards_boundari
             }),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{pick_outsider}");
-    assert_eq!(pick_outsider["delegated"], true, "{pick_outsider}");
-    let run_outsider = pick_outsider["afRunId"]
-        .as_str()
-        .expect("outsider run id")
-        .to_string();
+    assert_eq!(st_outsider, StatusCode::FORBIDDEN, "{pick_outsider}");
+    assert_eq!(pick_outsider["error"]["code"], "bot_not_room_member");
 
     let card_options = json!([{
         "optionId": "opt-sibling",
@@ -5181,7 +5192,7 @@ async fn room_delegation_card_none_picks_higher_level_member_and_guards_boundari
         .to_string();
 
     let starts = fx.af.calls_of(("start", ""));
-    assert_eq!(starts.len(), 4, "{starts:?}");
+    assert_eq!(starts.len(), 3, "{starts:?}");
     assert!(
         !starts[0].argv.iter().any(|a| a == "--exec-arg"),
         "default L1 member must pass no --exec-arg: {:?}",
@@ -5197,13 +5208,8 @@ async fn room_delegation_card_none_picks_higher_level_member_and_guards_boundari
     );
     assert!(
         !starts[2].argv.iter().any(|a| a == "--exec-arg"),
-        "non-member L3 outsider must pass no --exec-arg: {:?}",
-        starts[2].argv
-    );
-    assert!(
-        !starts[3].argv.iter().any(|a| a == "--exec-arg"),
         "card commit authored by L1 member must ignore sibling L2 botId: {:?}",
-        starts[3].argv
+        starts[2].argv
     );
 
     assert_eq!(fx.af.board_run(&run_default)["exec_args"], json!([]));
@@ -5211,7 +5217,6 @@ async fn room_delegation_card_none_picks_higher_level_member_and_guards_boundari
         fx.af.board_run(&run_high)["exec_args"],
         json!(["--permission-mode", "auto"])
     );
-    assert_eq!(fx.af.board_run(&run_outsider)["exec_args"], json!([]));
     assert_eq!(fx.af.board_run(&run_card)["exec_args"], json!([]));
 
     fx.shutdown_server().await;
