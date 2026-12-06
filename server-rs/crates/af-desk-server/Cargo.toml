@@ -45,4 +45,3 @@ uuid = { version = "1", features = ["v4"] }
 af-desk-server = { path = ".", features = ["test-support"] }
 af-desk-db = { path = "../af-desk-db", features = ["test-support"] }
 af-skills-sync = { path = "../af-skills-sync", features = ["test-seams"] }
-desk-protocol = { path = "../../../experiments/desk-gpui/crates/desk-protocol" }
