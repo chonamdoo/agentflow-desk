@@ -47,11 +47,11 @@ pub const AGY_ACP_ENV_DEFAULTS: [(&str, &str); 1] = [("AGY_CLI_DISABLE_AUTO_UPDA
 pub const ACP_PROTOCOL_VERSION: u64 = 1;
 
 const ACP_PROVIDER: &str = SupportedProvider::Agy.id();
-const ACP_CLIENT_NAME: &str = "agentflow-desk";
-const ACP_CLIENT_TITLE: &str = "AgentFlow Desk";
-const ACP_CLIENT_VERSION: &str = "0.7.14";
-const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ACP_ERROR_CHARS: usize = 2000;
+pub(crate) const ACP_CLIENT_NAME: &str = "agentflow-desk";
+pub(crate) const ACP_CLIENT_TITLE: &str = "AgentFlow Desk";
+pub(crate) const ACP_CLIENT_VERSION: &str = "0.7.14";
+pub(crate) const MAX_ACP_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ACP_ERROR_CHARS: usize = 2000;
 const MAX_SEEN_TOOL_CALLS: usize = 256;
 const MAX_TOOL_CALL_ID_CHARS: usize = 256;
 const ACP_STOP_REASONS: [&str; 5] = [
@@ -1449,6 +1449,7 @@ struct TurnState<F> {
     active_model: Option<String>,
     active_config_model: Option<String>,
     active_thought_level: Option<String>,
+    active_thought_levels: Option<Vec<String>>,
     cancelling: bool,
     capabilities: AgentCapabilities,
     capture_updates: bool,
@@ -1499,6 +1500,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             active_model: None,
             active_config_model: None,
             active_thought_level: None,
+            active_thought_levels: None,
             cancelling: false,
             capabilities: AgentCapabilities::default(),
             capture_updates: false,
@@ -1546,6 +1548,20 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         }
         if let Some(level) = config_option_current_value(value, THOUGHT_LEVEL_CONFIG_ID) {
             self.active_thought_level = Some(level);
+        }
+        if let Some(levels) = config_option_values(value, THOUGHT_LEVEL_CONFIG_ID) {
+            self.active_thought_levels = Some(levels);
+        } else if let Some(options) = value.get("configOptions").and_then(Value::as_array)
+            && !options
+                .iter()
+                .any(|option| config_option_matches(option, THOUGHT_LEVEL_CONFIG_ID))
+            && (options.is_empty()
+                || options
+                    .iter()
+                    .any(|option| option.get("options").and_then(Value::as_array).is_some()))
+        {
+            self.active_thought_levels = Some(Vec::new());
+            self.active_thought_level = None;
         }
     }
 
@@ -2531,6 +2547,7 @@ where
                     state.active_model = None;
                     state.active_config_model = None;
                     state.active_thought_level = None;
+                    state.active_thought_levels = None;
                     let raw_detail = failure.describe("");
                     if plan.surface_session_not_found {
                         if classify_acp_error_text(&raw_detail).code == "cli_failed" {
@@ -2555,6 +2572,7 @@ where
                     state.active_model = None;
                     state.active_config_model = None;
                     state.active_thought_level = None;
+                    state.active_thought_levels = None;
                     return Err(err);
                 }
             }
@@ -2787,14 +2805,23 @@ where
     let effort = plan.effort.as_deref();
     let session_id = opened.session_id.as_str();
     let Some(model) = plan.model.as_deref() else {
-        if let Some(level) = effort.filter(|level| levels.iter().any(|value| value == level)) {
+        let effective_levels = state
+            .active_thought_levels
+            .as_deref()
+            .unwrap_or(levels.as_slice());
+        if let Some(level) = effort.and_then(|wanted| {
+            effective_levels
+                .iter()
+                .find(|value| value.eq_ignore_ascii_case(wanted))
+                .cloned()
+        }) {
             apply_config_option_if_changed(
                 conn,
                 state,
                 session_id,
                 THOUGHT_LEVEL_CONFIG_ID,
                 current_level.as_deref(),
-                level,
+                &level,
             )
             .await?;
         }
@@ -2811,6 +2838,7 @@ where
     } = resolve_model_selection(model, effort, &models, &levels)
     {
         let prev_thought_level = state.active_thought_level.take();
+        let prev_thought_levels = state.active_thought_levels.take();
         let model_outcome = apply_config_option_if_changed(
             conn,
             state,
@@ -2829,10 +2857,27 @@ where
                 if state.active_thought_level.is_none() {
                     state.active_thought_level = prev_thought_level;
                 }
+                if state.active_thought_levels.is_none() {
+                    state.active_thought_levels = prev_thought_levels;
+                }
             }
         }
         if model_outcome.is_applied() {
-            if let Some(level) = thought_level {
+            let effective_thought_level: Option<String> = if model == base {
+                let effective_levels = state
+                    .active_thought_levels
+                    .as_deref()
+                    .unwrap_or(levels.as_slice());
+                effort.and_then(|wanted| {
+                    effective_levels
+                        .iter()
+                        .find(|value| value.eq_ignore_ascii_case(wanted))
+                        .cloned()
+                })
+            } else {
+                thought_level.map(ToString::to_string)
+            };
+            if let Some(level) = effective_thought_level.as_deref() {
                 let _ = apply_config_option_if_changed(
                     conn,
                     state,
@@ -5209,6 +5254,102 @@ done
                 assert_eq!(config_calls[1]["params"]["value"], "high");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn model_selection_clears_stale_thought_levels_when_switching_to_non_effort_model() {
+        let setup = json!({
+            "sessionId": "m-clear-levels",
+            "configOptions": [
+                {
+                    "id": "model",
+                    "currentValue": "gemini-4-neon",
+                    "options": [
+                        { "value": "gemini-4-neon" },
+                        { "value": "gemini-pro-orchestrator" }
+                    ]
+                },
+                {
+                    "id": "thought_level",
+                    "currentValue": "high",
+                    "options": [{ "value": "low" }, { "value": "high" }]
+                }
+            ]
+        });
+
+        let mut req_plan = plan(ToolProfile::WriteWorker);
+        req_plan.model = Some("gemini-pro-orchestrator".to_string());
+        req_plan.effort = Some("low".to_string());
+        let (outcome, log) = run_model_selection_turn(req_plan, setup.clone(), |method, params| {
+            if method == "session/set_config_option" && params["configId"] == "model" {
+                (
+                    json!({
+                        "configOptions": [
+                            {
+                                "id": "model",
+                                "currentValue": "gemini-pro-orchestrator",
+                                "options": [
+                                    { "value": "gemini-4-neon" },
+                                    { "value": "gemini-pro-orchestrator" }
+                                ]
+                            },
+                            {
+                                "id": "mode",
+                                "currentValue": "default",
+                                "options": [{ "value": "default" }, { "value": "plan" }]
+                            }
+                        ]
+                    }),
+                    None,
+                )
+            } else {
+                (json!({}), None)
+            }
+        })
+        .await;
+        assert_eq!(outcome.ok().as_deref(), Some("end_turn"));
+        let config_calls: Vec<&Value> = log
+            .iter()
+            .filter(|msg| msg["method"] == "session/set_config_option")
+            .collect();
+        assert_eq!(
+            config_calls.len(),
+            1,
+            "expected only model switch without stale thought_level RPC, got {config_calls:?}"
+        );
+        assert_eq!(config_calls[0]["params"]["configId"], "model");
+        assert_eq!(
+            config_calls[0]["params"]["value"],
+            "gemini-pro-orchestrator"
+        );
+
+        let mut case_plan = plan(ToolProfile::WriteWorker);
+        case_plan.model = Some("gemini-4-neon".to_string());
+        case_plan.effort = Some("LOW".to_string());
+        let (case_outcome, case_log) =
+            run_model_selection_turn(case_plan, setup, |method, params| {
+                if method == "session/set_config_option" {
+                    (
+                        json!({
+                            "configOptions": [
+                                { "id": "thought_level", "currentValue": params["value"] }
+                            ]
+                        }),
+                        None,
+                    )
+                } else {
+                    (json!({}), None)
+                }
+            })
+            .await;
+        assert_eq!(case_outcome.ok().as_deref(), Some("end_turn"));
+        let case_calls: Vec<&Value> = case_log
+            .iter()
+            .filter(|msg| msg["method"] == "session/set_config_option")
+            .collect();
+        assert_eq!(case_calls.len(), 1, "case_calls={case_calls:?}");
+        assert_eq!(case_calls[0]["params"]["configId"], "thought_level");
+        assert_eq!(case_calls[0]["params"]["value"], "low");
     }
 
     #[test]
