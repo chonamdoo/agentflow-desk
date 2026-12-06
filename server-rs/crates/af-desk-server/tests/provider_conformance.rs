@@ -18,9 +18,13 @@ use af_desk_server::agent_instructions::{
 use af_desk_server::agy_acp::permission_outcome_for_policy;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::{
-    AccountRuntimeEnv, EffectiveInstructions, IsolationScope, LoginVerification,
+    AccountRuntimeEnv, BotRouting, EffectiveInstructions, IsolationScope, LoginVerification,
     ResolvedPermission, SessionWorkItemsMcpAttachment, SupportedProvider, TurnInstructions,
     TurnRequest, TurnTransport, all_provider_dtos,
+};
+use af_desk_server::routes_batch3::qa_summary_turn::{
+    ModelOneShotRequest, ModelOneShotResponse, TextOnlyModelExecutor, TextOnlyProviderTarget,
+    execute_text_only_one_shot, provider_capabilities_for_harness,
 };
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
@@ -34,7 +38,7 @@ use tokio::net::TcpStream;
 #[path = "common/fake_provider.rs"]
 mod fake_provider;
 
-use fake_provider::{FakeCliMode, FakeCliSpec, build_universal_fake_cli};
+use fake_provider::{FakeCliMode, FakeCliSpec, build_universal_fake_cli, write_executable};
 
 const TEST_TOKEN: &str = "provider-conformance-token-0123456789abcdef";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2009,4 +2013,540 @@ fn all_providers_attach_real_image_args_and_attachment_dirs() {
         }
         other => panic!("expected AcpSession for AGY BotWorkspaceWrite, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn agy_t3_not_text_only_one_shot_and_ignores_text_routing_tags() {
+    struct CountingOneShotExecutor {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl TextOnlyModelExecutor for CountingOneShotExecutor {
+        fn invoke_one_shot(
+            &self,
+            target: &TextOnlyProviderTarget,
+            _request: &ModelOneShotRequest,
+        ) -> Result<ModelOneShotResponse, &'static str> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ModelOneShotResponse {
+                prose: format!("ok:{}", target.provider_id),
+                tool_call: None,
+            })
+        }
+    }
+
+    let agy_caps = SupportedProvider::Agy.descriptor().capabilities;
+    assert!(
+        !agy_caps.text_only_one_shot,
+        "agy descriptor must declare text_only_one_shot = false (T3)"
+    );
+    assert_eq!(
+        agy_caps.bot_routing,
+        BotRouting::DeskMcpTools,
+        "agy descriptor must declare BotRouting::DeskMcpTools (T3 / ADR-0011)"
+    );
+    assert_eq!(
+        SupportedProvider::from_id("antigravity"),
+        Ok(SupportedProvider::Agy),
+        "antigravity alias must resolve to SupportedProvider::Agy"
+    );
+    assert!(!provider_capabilities_for_harness("agy").text_only_one_shot);
+    assert!(!provider_capabilities_for_harness("antigravity").text_only_one_shot);
+    assert!(provider_capabilities_for_harness("claude").text_only_one_shot);
+
+    let one_shot_req = ModelOneShotRequest {
+        instructions_md: "summary".to_string(),
+        user_prompt: "summarize".to_string(),
+        tool_mode: "none",
+        stream: false,
+        allowed_mcp_tools: Vec::new(),
+        optional_mcp_tools: None,
+        required_capabilities: vec!["textOnlyOneShot"],
+    };
+    let agy_exec = CountingOneShotExecutor {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let agy_one_shot = execute_text_only_one_shot(
+        &agy_exec,
+        &[TextOnlyProviderTarget {
+            provider_id: "agy".to_string(),
+            capabilities: provider_capabilities_for_harness("agy"),
+        }],
+        &one_shot_req,
+    );
+    assert_eq!(agy_one_shot, Err("capability_unavailable"));
+    assert_eq!(agy_exec.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let claude_exec = CountingOneShotExecutor {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let claude_one_shot = execute_text_only_one_shot(
+        &claude_exec,
+        &[TextOnlyProviderTarget {
+            provider_id: "claude".to_string(),
+            capabilities: provider_capabilities_for_harness("claude"),
+        }],
+        &one_shot_req,
+    );
+    assert_eq!(
+        claude_one_shot,
+        Ok(ModelOneShotResponse {
+            prose: "ok:claude".to_string(),
+            tool_call: None,
+        })
+    );
+    assert_eq!(
+        claude_exec.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    let subagent_tag_payload = r#"<subagent_plan>{"tasks":[{"slot":0,"task":"DELEGATE_PROBE"}]}</subagent_plan>DIRECT_REPLY"#;
+    let room_ask_payload = r#"ROOM_REPLY<handoff to="bot-target" brief="FORWARD_PROBE"/><room_control action="ask_owner" reason="ASK_PROBE"/><handoff_summary>SUMMARY_PROBE</handoff_summary>"#;
+    let room_handoff_payload = r#"ROOM_REPLY<handoff to="bot-target" brief="FORWARD_PROBE"/><handoff_summary>SUMMARY_PROBE</handoff_summary>"#;
+
+    let subagent_json_str = serde_json::to_string(subagent_tag_payload).expect("json escape");
+    let room_ask_json_str = serde_json::to_string(room_ask_payload).expect("json escape");
+    let room_handoff_json_str = serde_json::to_string(room_handoff_payload).expect("json escape");
+
+    let root = unique_temp_dir("agy-t3-no-text-loop");
+    let non_agy_call_log = root.join("non-agy-calls.log");
+    let fake_bin = root.join("fake-provider");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "acp" ]; then
+  while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{\"mcpCapabilities\":{{\"http\":true}}}}}}}}" ;;
+      *'"method":"session/new"'*)
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"sessionId\":\"agy-t3-1\",\"modes\":{{\"availableModes\":[{{\"id\":\"default\"}},{{\"id\":\"plan\"}}]}}}}}}" ;;
+      *'"method":"session/set_mode"'*)
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"modeId\":\"plan\"}}}}" ;;
+      *'"method":"session/prompt"'*)
+        case "$line" in
+          *'T3_SUBAGENT_TAG_TEST'*)
+            printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-t3-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{subagent_json}}}}}}}}}' ;;
+          *'T3_ROOM_ASK_TEST'*)
+            printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-t3-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{room_ask_json}}}}}}}}}' ;;
+          *'T3_ROOM_HANDOFF_TEST'*)
+            printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-t3-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":{room_handoff_json}}}}}}}}}' ;;
+          *)
+            printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-t3-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY_FALLBACK"}}}}}}}}' ;;
+        esac
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{\"stopReason\":\"end_turn\",\"usage\":{{\"inputTokens\":10,\"outputTokens\":5}}}}}}" ;;
+      *'"method":"session/close"'*)
+        printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+        exit 0 ;;
+      *)
+        if [ -n "$id" ]; then
+          printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{{}}}}"
+        fi ;;
+    esac
+  done
+  exit 0
+fi
+all_args="$*"
+case "$all_args" in
+  *'SUBAGENT_FINDING_OK'*)
+    printf 'synthesis\n' >> "{log_path}"
+    printf '%s\n' '{{"type":"result","result":"SYNTHESIZED_REPLY_OK"}}' ;;
+  *'DELEGATE_PROBE'*)
+    printf 'subagent-executed\n' >> "{log_path}"
+    printf '%s\n' '{{"type":"result","result":"SUBAGENT_FINDING_OK"}}' ;;
+  *'T3_CTRL_SUBAGENT_TAG'*)
+    printf 'ctrl-bot-plan\n' >> "{log_path}"
+    printf '%s\n' '{{"type":"result","result":{subagent_json}}}' ;;
+  *'FORWARD_PROBE'*|*'ROOM_REPLY'*)
+    printf 'room-target-executed\n' >> "{log_path}"
+    printf '%s\n' '{{"type":"result","result":"TARGET_BOT_REPLY_OK"}}' ;;
+  *'T3_CTRL_ROOM_ASK'*)
+    printf 'ctrl-room-ask\n' >> "{log_path}"
+    printf '%s\n' '{{"type":"result","result":{room_ask_json}}}' ;;
+  *'T3_CTRL_ROOM_HANDOFF'*)
+    printf 'ctrl-room-handoff\n' >> "{log_path}"
+    printf '%s\n' '{{"type":"result","result":{room_handoff_json}}}' ;;
+  *)
+    printf 'other:%s\n' "$all_args" >> "{log_path}"
+    printf '%s\n' '{{"type":"result","result":"CLAUDE_FALLBACK"}}' ;;
+esac
+"#,
+        subagent_json = subagent_json_str,
+        room_ask_json = room_ask_json_str,
+        room_handoff_json = room_handoff_json_str,
+        log_path = non_agy_call_log.display(),
+    );
+    write_executable(&fake_bin, &script);
+
+    let srv = spawn_test_server(&root, None).await;
+    srv.set_test_provider_bin(Some(fake_bin));
+    let port = srv.port();
+
+    let shared_subagent_config = json!({
+        "mode": "manual",
+        "maxConcurrency": 1,
+        "failoverOnLimit": false,
+        "subAgents": [
+            { "harness": "claude", "model": "claude-sonnet-5-5", "role": "조사" }
+        ]
+    });
+
+    let (st, created_bot) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "agy-t3-bot",
+            "slug": "agy-t3-bot",
+            "displayName": "AGY T3 Bot",
+            "agentHarness": "agy",
+            "writeMode": "workspace_write",
+            "subagentConfig": shared_subagent_config.clone()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
+
+    let (st, ctrl_bot) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "claude-ctrl-bot",
+            "slug": "claude-ctrl-bot",
+            "displayName": "Claude Control Bot",
+            "agentHarness": "claude",
+            "subagentConfig": shared_subagent_config
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ctrl_bot}");
+
+    let (st, target_bot) = http_req(
+        port,
+        Method::POST,
+        "/api/bots",
+        Some(json!({
+            "botId": "bot-target",
+            "slug": "bot-target",
+            "displayName": "Target Bot",
+            "agentHarness": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{target_bot}");
+
+    let wait_bot_reply = |bot_id: &'static str| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (st, body) = http_req(
+                port,
+                Method::GET,
+                &format!("/api/bots/{bot_id}/messages"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            let msgs = body["messages"].as_array().expect("bot messages array");
+            if msgs.len() >= 2
+                && (msgs[1]["isFinal"].as_bool() == Some(true)
+                    || matches!(
+                        msgs[1]["phase"].as_str(),
+                        Some("done" | "error" | "cancelled")
+                    ))
+            {
+                return body;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {bot_id} reply: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+
+    let wait_room_terminal = |room_id: &'static str| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (st, body) =
+                http_req(port, Method::GET, &format!("/api/rooms/{room_id}"), None).await;
+            assert_eq!(st, StatusCode::OK, "{body}");
+            let state = body["state"].as_str().unwrap_or("");
+            if state == "COMPLETED" || state == "AWAITING_OWNER" || state == "FAILED" {
+                return body;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for room {room_id}: {body}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+
+    let (st, sent_bot) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/agy-t3-bot/messages",
+        Some(json!({ "content": "T3_SUBAGENT_TAG_TEST" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent_bot}");
+
+    let bot_chat = wait_bot_reply("agy-t3-bot").await;
+    let bot_reply = &bot_chat["messages"][1];
+    assert_eq!(bot_reply["phase"], "done", "{bot_chat}");
+    assert_eq!(bot_reply["isFinal"], true, "{bot_chat}");
+    assert!(
+        bot_reply["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("<subagent_plan>") && c.contains("DIRECT_REPLY")),
+        "agy text tags must stay literal without triggering delegation: {bot_chat}"
+    );
+    let agy_delegated_events: Vec<&Value> = bot_reply["toolEvents"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|ev| ev["kind"] == "subagent" && ev["summary"] != "직접 응답")
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        agy_delegated_events.is_empty(),
+        "agy <subagent_plan> text tag must not delegate: {agy_delegated_events:?}"
+    );
+    assert!(
+        !non_agy_call_log.exists(),
+        "subagent CLI must never be invoked from agy text tag"
+    );
+
+    let (st, created_room) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms",
+        Some(json!({
+            "roomId": "room-agy-ask",
+            "name": "AGY T3 Ask Room",
+            "mode": "pipeline",
+            "memberBotIds": ["agy-t3-bot", "bot-target"],
+            "maxHops": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_room}");
+
+    let (st, sent_room) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms/room-agy-ask/messages",
+        Some(json!({
+            "content": "T3_ROOM_ASK_TEST",
+            "replyTarget": { "mode": "bot", "botId": "agy-t3-bot" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent_room}");
+
+    let agy_room_ask = wait_room_terminal("room-agy-ask").await;
+    assert_eq!(
+        agy_room_ask["state"], "COMPLETED",
+        "agy <room_control> tag must not trigger AWAITING_OWNER: {agy_room_ask}"
+    );
+    let agy_room_msgs = agy_room_ask["messages"].as_array().expect("room messages");
+    assert_eq!(
+        agy_room_msgs.len(),
+        2,
+        "agy <handoff> tag must not forward to bot-target: {agy_room_ask}"
+    );
+    assert!(agy_room_msgs[1]["handoffTo"].is_null(), "{agy_room_ask}");
+    assert!(
+        agy_room_msgs[1]["handoffSummary"].is_null(),
+        "{agy_room_ask}"
+    );
+    assert!(
+        agy_room_msgs[1]["content"]
+            .as_str()
+            .is_some_and(|c| c.contains("<handoff ") && c.contains("ROOM_REPLY")),
+        "agy room text tags must remain literal: {agy_room_ask}"
+    );
+
+    let (st, created_room_ho) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms",
+        Some(json!({
+            "roomId": "room-agy-handoff",
+            "name": "AGY T3 Handoff Room",
+            "mode": "pipeline",
+            "memberBotIds": ["agy-t3-bot", "bot-target"],
+            "maxHops": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_room_ho}");
+
+    let (st, sent_room_ho) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms/room-agy-handoff/messages",
+        Some(json!({
+            "content": "T3_ROOM_HANDOFF_TEST",
+            "replyTarget": { "mode": "bot", "botId": "agy-t3-bot" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent_room_ho}");
+
+    let agy_room_ho = wait_room_terminal("room-agy-handoff").await;
+    assert_eq!(agy_room_ho["state"], "COMPLETED", "{agy_room_ho}");
+    assert_eq!(
+        agy_room_ho["messages"].as_array().expect("msgs").len(),
+        2,
+        "agy <handoff>-only tag must not forward to bot-target: {agy_room_ho}"
+    );
+    assert!(
+        !non_agy_call_log.exists(),
+        "non-agy CLI must never be invoked from any agy text tags"
+    );
+
+    let (st, created_pipe_ctrl) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms",
+        Some(json!({
+            "roomId": "room-claude-pipe-ctrl",
+            "name": "Claude Pipeline Control Room",
+            "mode": "pipeline",
+            "memberBotIds": ["claude-ctrl-bot", "bot-target"],
+            "maxHops": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_pipe_ctrl}");
+
+    let (st, sent_pipe_ctrl) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms/room-claude-pipe-ctrl/messages",
+        Some(json!({
+            "content": "T3_CTRL_ROOM_ASK",
+            "replyTarget": { "mode": "bot", "botId": "claude-ctrl-bot" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent_pipe_ctrl}");
+
+    let ctrl_pipe = wait_room_terminal("room-claude-pipe-ctrl").await;
+    assert_eq!(
+        ctrl_pipe["messages"][1]["handoffSummary"], "SUMMARY_PROBE",
+        "positive control: identical pipeline replyTarget payload on ResponseTags must parse <handoff_summary>: {ctrl_pipe}"
+    );
+
+    let (st, sent_ctrl_bot) = http_req(
+        port,
+        Method::POST,
+        "/api/bots/claude-ctrl-bot/messages",
+        Some(json!({ "content": "T3_CTRL_SUBAGENT_TAG" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sent_ctrl_bot}");
+
+    let ctrl_chat = wait_bot_reply("claude-ctrl-bot").await;
+    let ctrl_reply = &ctrl_chat["messages"][1];
+    assert_eq!(ctrl_reply["phase"], "done", "{ctrl_chat}");
+    let ctrl_delegated_events: Vec<&Value> = ctrl_reply["toolEvents"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|ev| ev["kind"] == "subagent" && ev["summary"] != "직접 응답")
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !ctrl_delegated_events.is_empty(),
+        "positive control: identical <subagent_plan> payload on ResponseTags provider must delegate: {ctrl_chat}"
+    );
+    let log_after_subagent = fs::read_to_string(&non_agy_call_log).expect("non-agy call log");
+    assert!(
+        log_after_subagent.contains("subagent-executed"),
+        "positive control: subagent CLI must actually run for ResponseTags bot: {log_after_subagent}"
+    );
+
+    let (st, created_ctrl_ask) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms",
+        Some(json!({
+            "roomId": "room-claude-ask",
+            "name": "Claude Control Ask Room",
+            "mode": "coordinator",
+            "coordinatorBotId": "claude-ctrl-bot",
+            "memberBotIds": ["claude-ctrl-bot", "bot-target"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_ctrl_ask}");
+
+    let (st, sent_ctrl_ask) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms/room-claude-ask/messages",
+        Some(json!({ "content": "T3_CTRL_ROOM_ASK" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent_ctrl_ask}");
+
+    let ctrl_room_ask = wait_room_terminal("room-claude-ask").await;
+    assert_eq!(
+        ctrl_room_ask["state"], "AWAITING_OWNER",
+        "positive control: identical <room_control action=ask_owner/> on ResponseTags must enter AWAITING_OWNER: {ctrl_room_ask}"
+    );
+    assert_eq!(
+        ctrl_room_ask["messages"][1]["handoffSummary"], "SUMMARY_PROBE",
+        "positive control: identical <handoff_summary> on ResponseTags must parse: {ctrl_room_ask}"
+    );
+
+    let (st, created_ctrl_ho) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms",
+        Some(json!({
+            "roomId": "room-claude-handoff",
+            "name": "Claude Control Handoff Room",
+            "mode": "coordinator",
+            "coordinatorBotId": "claude-ctrl-bot",
+            "memberBotIds": ["claude-ctrl-bot", "bot-target"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_ctrl_ho}");
+
+    let (st, sent_ctrl_ho) = http_req(
+        port,
+        Method::POST,
+        "/api/rooms/room-claude-handoff/messages",
+        Some(json!({ "content": "T3_CTRL_ROOM_HANDOFF" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent_ctrl_ho}");
+
+    let ctrl_room_ho = wait_room_terminal("room-claude-handoff").await;
+    assert_eq!(ctrl_room_ho["state"], "COMPLETED", "{ctrl_room_ho}");
+    let ctrl_ho_msgs = ctrl_room_ho["messages"].as_array().expect("ctrl ho msgs");
+    assert!(
+        ctrl_ho_msgs.len() >= 3,
+        "positive control: identical <handoff> payload on ResponseTags must forward to bot-target: {ctrl_room_ho}"
+    );
+    assert_eq!(ctrl_ho_msgs[1]["handoffTo"], "bot-target", "{ctrl_room_ho}");
+    assert_eq!(
+        ctrl_ho_msgs[2]["senderBotId"], "bot-target",
+        "{ctrl_room_ho}"
+    );
+    let log_after_room = fs::read_to_string(&non_agy_call_log).expect("non-agy call log");
+    assert!(
+        log_after_room.contains("room-target-executed"),
+        "positive control: bot-target CLI must actually run for ResponseTags handoff: {log_after_room}"
+    );
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
 }

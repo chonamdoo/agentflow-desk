@@ -8,15 +8,18 @@ use af_adr_lint::diff::{
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{
-    AdapterInvocation, resolve_contained_path, resolve_contained_write_path, run_check_adapter,
-    run_graph_adapter,
+    AdapterInvocation, CheckPayload, deterministic_violation_fingerprint, resolve_contained_path,
+    resolve_contained_write_path, run_check_adapter, run_graph_adapter,
 };
+use crate::agy_terms::{AgyCheckMode, run_agy_terms_check};
 use crate::baseline::load_baseline;
 use crate::fixtures::{FixtureVerificationReport, verify_all_rule_fixtures};
 use crate::glob::normalize_posix_path;
 use crate::graph::evaluate_graph_rule;
 use crate::meta_guard::{MetaGuardInput, check_meta_policy_weakening};
-use crate::schema::{ArchRulesConfig, ArchViolation, RuleKind, RuleMode, validate_config};
+use crate::schema::{
+    ArchRulesConfig, ArchViolation, RuleConfig, RuleKind, RuleMode, validate_config,
+};
 use crate::toml_io::parse_rules_toml;
 use crate::universal::{
     evaluate_universal_rule_on_diff, evaluate_universal_rule_on_tree, is_excluded,
@@ -239,32 +242,26 @@ fn evaluate_all_rules(
                     violations.push(v);
                 }
             }
-            RuleKind::CheckAdapter => {
-                let payload = run_check_adapter(&AdapterInvocation {
-                    repo_root,
-                    target_dir: repo_root,
-                    rule_id: &rule.id,
-                    command: &rule.command,
-                    timeout_sec: rule.timeout_sec,
-                })
-                .map_err(|err| CheckFailClosedError::new(err.code, err.message))?;
-                for raw_v in payload.violations {
-                    if raw_v.rule_id != rule.id {
+            RuleKind::CheckAdapter | RuleKind::AgyTerms => {
+                let payload = if rule.kind == RuleKind::CheckAdapter {
+                    run_check_adapter(&AdapterInvocation {
+                        repo_root,
+                        target_dir: repo_root,
+                        rule_id: &rule.id,
+                        command: &rule.command,
+                        timeout_sec: rule.timeout_sec,
+                    })
+                    .map_err(|err| CheckFailClosedError::new(err.code, err.message))?
+                } else {
+                    let mode = AgyCheckMode::from_rule_id(&rule.id)
+                        .map_err(|err| CheckFailClosedError::new("invalid_rule_id", err))?;
+                    run_agy_terms_check(repo_root, &rule.id, mode)
+                        .map_err(|err| CheckFailClosedError::new("agy_terms_failed", err))?
+                };
+                for v in check_payload_to_violations(rule, payload) {
+                    if is_excluded(&v.path, &config.repo.exclude_globs, &rule.exclude_globs) {
                         continue;
                     }
-                    if is_excluded(&raw_v.path, &config.repo.exclude_globs, &rule.exclude_globs) {
-                        continue;
-                    }
-                    let v = ArchViolation {
-                        rule_id: raw_v.rule_id,
-                        mode: rule.mode,
-                        path: raw_v.path,
-                        line: raw_v.line,
-                        fingerprint: raw_v.fingerprint,
-                        message: raw_v.message,
-                        baselined: false,
-                        related_paths: Vec::new(),
-                    };
                     if rule.mode == RuleMode::RatchetDiff
                         && diff_source.is_some()
                         && !check_violation_touches_diff(&v, diff_added_lines)
@@ -278,6 +275,36 @@ fn evaluate_all_rules(
     }
 
     Ok(violations)
+}
+
+pub(crate) fn check_payload_to_violations(
+    rule: &RuleConfig,
+    payload: CheckPayload,
+) -> Vec<ArchViolation> {
+    payload
+        .violations
+        .into_iter()
+        .filter(|v| v.rule_id == rule.id)
+        .map(|raw_v| {
+            let path = normalize_posix_path(&raw_v.path);
+            let line = raw_v.line.max(1);
+            let fingerprint = if raw_v.fingerprint.trim().is_empty() {
+                deterministic_violation_fingerprint(&raw_v.rule_id, &path, &raw_v.message)
+            } else {
+                raw_v.fingerprint
+            };
+            ArchViolation {
+                rule_id: raw_v.rule_id,
+                mode: rule.mode,
+                path,
+                line,
+                fingerprint,
+                message: raw_v.message,
+                baselined: false,
+                related_paths: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 fn build_added_lines_map(file_diffs: Option<&[FileDiff]>) -> BTreeMap<String, BTreeSet<usize>> {

@@ -16,7 +16,9 @@ use af_arch_lint::backtest::{
     BacktestOptions, DEFAULT_MAX_PER_COMMIT_DIFF_BYTES, DEFAULT_MAX_TOTAL_DIFF_BYTES,
     DismissalStats, compute_recommended_mode, run_backtest,
 };
-use af_arch_lint::baseline::{ArchBaseline, BaselineEntry, compute_entries_digest, parse_baseline_json};
+use af_arch_lint::baseline::{
+    ArchBaseline, BaselineEntry, compute_entries_digest, parse_baseline_json,
+};
 use af_arch_lint::bootstrap::{
     build_bootstrap_plan, build_bootstrap_plan_with_fixtures_rel, write_bootstrap_files,
 };
@@ -119,7 +121,8 @@ fn toml_roundtrip_is_deterministic_and_rejects_invalid_graph_rules() {
         repo: RepoConfig::default(),
         rules: vec![bad_no_adapter],
     };
-    let err = validate_config(&bad_cfg).expect_err("must reject graph fields without graph_adapter");
+    let err =
+        validate_config(&bad_cfg).expect_err("must reject graph fields without graph_adapter");
     assert_eq!(err.code, "unsupported_without_graph_adapter");
 
     let mut bad_escape = RuleConfig::new_base("escape", RuleKind::CheckAdapter, RuleMode::Blocking);
@@ -193,7 +196,11 @@ fn language_agnostic_graph_evaluator_handles_transitive_cycles_entries_and_deep_
     let trans_hits = evaluate_graph_rule(&layer_rule, &payload);
     assert_eq!(trans_hits.len(), 1);
     assert_eq!(trans_hits[0].fingerprint, "layer_deny::domain->:adapters");
-    assert!(trans_hits[0].message.contains(":domain -> :shared -> :adapters"));
+    assert!(
+        trans_hits[0]
+            .message
+            .contains(":domain -> :shared -> :adapters")
+    );
     assert!(
         trans_hits[0]
             .related_paths
@@ -430,8 +437,11 @@ fn paired_fixtures_fail_closed_on_vacuous_adapter_and_support_frozen_path() {
     let real_adapter = checks.join("read-graph.sh");
     write_executable(&real_adapter, "#!/bin/sh\ncat \"$1/graph.json\"\n");
 
-    let mut rule =
-        RuleConfig::new_base("domain-no-infra", RuleKind::GraphAdapter, RuleMode::Blocking);
+    let mut rule = RuleConfig::new_base(
+        "domain-no-infra",
+        RuleKind::GraphAdapter,
+        RuleMode::Blocking,
+    );
     rule.command = vec![".agent-flow/checks/vacuous.sh".to_string()];
     rule.graph_policy = Some(GraphPolicy::LayerDeny);
     rule.from_modules = vec!["domain".to_string()];
@@ -601,7 +611,10 @@ fn b1_b2_m2_meta_guard_blocks_baseline_swap_adapter_edit_and_fails_closed_on_unr
     assert!(approved_report.policy_update_allowed);
 
     for (downgraded_mode, expected_fp) in [
-        (RuleMode::Shadow, "mode_downgraded:universal-secret-file-hygiene:blocking->shadow"),
+        (
+            RuleMode::Shadow,
+            "mode_downgraded:universal-secret-file-hygiene:blocking->shadow",
+        ),
         (
             RuleMode::RatchetDiff,
             "mode_downgraded:universal-secret-file-hygiene:blocking->ratchet_diff",
@@ -705,7 +718,10 @@ fn b1_non_empty_baseline_introduced_when_base_had_none_is_blocked() {
     write_bootstrap_files(&dir, &plan, &cfg_path, &bl_path, &fix_dir).expect("write");
     fs::remove_file(&bl_path).expect("remove initial baseline before commit");
     run_git(&dir, &["add", "."]);
-    run_git(&dir, &["commit", "-m", "chore: commit config without baseline"]);
+    run_git(
+        &dir,
+        &["commit", "-m", "chore: commit config without baseline"],
+    );
 
     let introduced = ArchBaseline::from_entries(vec![BaselineEntry {
         rule_id: "universal-secret-file-hygiene".to_string(),
@@ -762,8 +778,7 @@ fn b1_m2_corrupt_base_baseline_or_config_fails_closed_with_meta_base_unresolved(
 
 #[test]
 fn m1_complete_policy_weakening_matrix_catches_every_field() {
-    let mut graph_rule =
-        RuleConfig::new_base("g1", RuleKind::GraphAdapter, RuleMode::Blocking);
+    let mut graph_rule = RuleConfig::new_base("g1", RuleKind::GraphAdapter, RuleMode::Blocking);
     graph_rule.command = vec![".agent-flow/checks/g.sh".to_string()];
     graph_rule.graph_policy = Some(GraphPolicy::LayerDeny);
     graph_rule.from_modules = vec![":domain".to_string(), ":core".to_string()];
@@ -775,8 +790,7 @@ fn m1_complete_policy_weakening_matrix_catches_every_field() {
         negative: ".agent-flow/fixtures/g/neg".to_string(),
     };
 
-    let mut token_rule =
-        RuleConfig::new_base("t1", RuleKind::DiffTokenRatchet, RuleMode::Blocking);
+    let mut token_rule = RuleConfig::new_base("t1", RuleKind::DiffTokenRatchet, RuleMode::Blocking);
     token_rule.scope_globs = vec!["src/**".to_string(), "lib/**".to_string()];
     token_rule.tokens = vec!["BAD_A".to_string(), "BAD_B".to_string()];
     token_rule.net_delta = false;
@@ -796,7 +810,9 @@ fn m1_complete_policy_weakening_matrix_catches_every_field() {
     weakened.rules[0].graph_policy = Some(GraphPolicy::NoCycles);
     weakened.rules[0].from_modules = vec![":domain".to_string()];
     weakened.rules[0].deny_targets = vec![":adapters".to_string()];
-    weakened.rules[0].allowed_entries.push("features/*/**".to_string());
+    weakened.rules[0]
+        .allowed_entries
+        .push("features/*/**".to_string());
     weakened.rules[0].transitive = false;
     weakened.rules[0].fixtures.negative = ".agent-flow/fixtures/g/fake".to_string();
 
@@ -808,7 +824,12 @@ fn m1_complete_policy_weakening_matrix_catches_every_field() {
     weakened.rules[2].scope_globs = vec!["only-subdir/**".to_string()];
 
     let mut violations = Vec::new();
-    compare_configs_for_weakening(".agent-flow/arch-rules.toml", &base_cfg, &weakened, &mut violations);
+    compare_configs_for_weakening(
+        ".agent-flow/arch-rules.toml",
+        &base_cfg,
+        &weakened,
+        &mut violations,
+    );
 
     let fps: Vec<&str> = violations.iter().map(|v| v.fingerprint.as_str()).collect();
     for expected in [
@@ -873,8 +894,11 @@ echo ']}'
 "#,
     );
 
-    let mut rule =
-        RuleConfig::new_base("domain-no-adapters", RuleKind::GraphAdapter, RuleMode::RatchetDiff);
+    let mut rule = RuleConfig::new_base(
+        "domain-no-adapters",
+        RuleKind::GraphAdapter,
+        RuleMode::RatchetDiff,
+    );
     rule.command = vec![".agent-flow/checks/deps-graph.sh".to_string()];
     rule.graph_policy = Some(GraphPolicy::LayerDeny);
     rule.from_modules = vec!["domain".to_string()];
@@ -894,7 +918,10 @@ echo ']}'
     fs::write(dir.join("domain/deps.txt"), "application\n").expect("existing edge");
     fs::write(dir.join("application/deps.txt"), "").expect("clean app");
     run_git(&dir, &["add", "."]);
-    run_git(&dir, &["commit", "-m", "feat: baseline domain->application"]);
+    run_git(
+        &dir,
+        &["commit", "-m", "feat: baseline domain->application"],
+    );
 
     fs::write(dir.join("application/deps.txt"), "adapters\n").expect("pr adds second hop");
 
@@ -1028,8 +1055,11 @@ fn backtest_is_deterministic_rejects_git_option_injection_and_marks_skipped_adap
     );
     shadow_rule.tokens = vec!["FORBIDDEN_TOKEN".to_string()];
 
-    let mut noisy_rule =
-        RuleConfig::new_base("noisy-rule", RuleKind::DiffTokenRatchet, RuleMode::RatchetDiff);
+    let mut noisy_rule = RuleConfig::new_base(
+        "noisy-rule",
+        RuleKind::DiffTokenRatchet,
+        RuleMode::RatchetDiff,
+    );
     noisy_rule.tokens = vec!["NEVER_HIT".to_string()];
     noisy_rule.max_dismissal_rate = 0.25;
     noisy_rule.min_eval_samples = 10;
@@ -1201,4 +1231,84 @@ fn cli_handles_relative_repo_root_for_bootstrap_and_check() {
     );
 
     let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn meta_guard_protects_agy_terms_builtin_checks_and_validates_agy_terms_kind() {
+    let dir = temp_dir("meta-agy-terms");
+    init_git_repo(&dir);
+
+    let plan = build_bootstrap_plan(&dir).expect("bootstrap");
+    let cfg_path = dir.join(".agent-flow/arch-rules.toml");
+    let bl_path = dir.join(".agent-flow/arch-baseline.json");
+    let fix_dir = dir.join(".agent-flow/fixtures");
+    write_bootstrap_files(&dir, &plan, &cfg_path, &bl_path, &fix_dir).expect("write bootstrap");
+
+    let agy_terms_file = dir.join("server-rs/crates/af-arch-lint/src/agy_terms/text_loop.rs");
+    fs::create_dir_all(agy_terms_file.parent().expect("parent")).expect("mkdir");
+    fs::write(&agy_terms_file, "pub fn v1() {}\n").expect("write agy_terms");
+    run_git(&dir, &["add", "."]);
+    run_git(&dir, &["commit", "-m", "chore: baseline with agy_terms"]);
+
+    fs::write(&agy_terms_file, "pub fn v2_weakened() {}\n").expect("modify agy_terms");
+    let blocked = run_check(&CheckOptions {
+        repo_root: dir.clone(),
+        config_path: cfg_path.clone(),
+        diff_source: Some(DiffSource::Base("main".to_string())),
+        allow_policy_update: false,
+    })
+    .expect("check runs");
+    assert_eq!(blocked.exit_code, 1);
+    assert!(
+        blocked
+            .violations
+            .iter()
+            .any(|v| v.rule_id == META_WEAKENED_RULE_ID
+                && v.fingerprint.contains("agy_terms_modified")),
+        "expected agy_terms_modified violation without --allow-policy-update, got {:?}",
+        blocked.violations
+    );
+
+    let allowed = run_check(&CheckOptions {
+        repo_root: dir.clone(),
+        config_path: cfg_path,
+        diff_source: Some(DiffSource::Base("main".to_string())),
+        allow_policy_update: true,
+    })
+    .expect("approved update succeeds");
+    assert_eq!(allowed.exit_code, 0);
+
+    let mut bad_cmd = RuleConfig::new_base(
+        "agy-no-text-driven-loop",
+        RuleKind::AgyTerms,
+        RuleMode::Blocking,
+    );
+    bad_cmd.command = vec![".agent-flow/checks/should-not-exist.sh".to_string()];
+    bad_cmd.fixtures = RuleFixtures {
+        positive: "a".to_string(),
+        negative: "b".to_string(),
+    };
+    let bad_cmd_err = validate_config(&ArchRulesConfig {
+        schema_version: RULES_SCHEMA_VERSION.to_string(),
+        repo: RepoConfig::default(),
+        rules: vec![bad_cmd],
+    })
+    .expect_err("agy_terms must reject command");
+    assert_eq!(bad_cmd_err.code, "unexpected_adapter_command");
+
+    let mut bad_id =
+        RuleConfig::new_base("unknown-agy-rule", RuleKind::AgyTerms, RuleMode::Blocking);
+    bad_id.fixtures = RuleFixtures {
+        positive: "a".to_string(),
+        negative: "b".to_string(),
+    };
+    let bad_id_err = validate_config(&ArchRulesConfig {
+        schema_version: RULES_SCHEMA_VERSION.to_string(),
+        repo: RepoConfig::default(),
+        rules: vec![bad_id],
+    })
+    .expect_err("agy_terms must reject unknown rule id");
+    assert_eq!(bad_id_err.code, "invalid_rule_id");
+
+    let _ = fs::remove_dir_all(&dir);
 }

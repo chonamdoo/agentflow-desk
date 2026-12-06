@@ -63,7 +63,12 @@ pub fn check_meta_policy_weakening(
     };
 
     if let Some(ref base_cfg) = old_cfg {
-        compare_configs_for_weakening(&norm_config, base_cfg, input.current_config, &mut violations);
+        compare_configs_for_weakening(
+            &norm_config,
+            base_cfg,
+            input.current_config,
+            &mut violations,
+        );
     }
 
     let base_baseline_rel = old_cfg
@@ -76,9 +81,7 @@ pub fn check_meta_policy_weakening(
         let old_bl = parse_baseline_json(&old_bl_raw).map_err(|err| {
             MetaGuardError::new(
                 "meta_base_unresolved",
-                format!(
-                    "failed to parse base baseline '{base_ref}:{base_baseline_rel}': {err}"
-                ),
+                format!("failed to parse base baseline '{base_ref}:{base_baseline_rel}': {err}"),
             )
         })?;
         if let Some(cur_bl) = input.current_baseline {
@@ -137,7 +140,22 @@ pub fn check_meta_policy_weakening(
                 ));
             }
 
-            if !input.allow_policy_update && is_protected_fixture_path(&path, &protected_fixture_roots) {
+            if !input.allow_policy_update
+                && (path == "server-rs/crates/af-arch-lint/src/agy_terms"
+                    || path.starts_with("server-rs/crates/af-arch-lint/src/agy_terms/"))
+            {
+                violations.push(meta_violation(
+                    &path,
+                    &format!("agy_terms_modified:{path}"),
+                    &format!(
+                        "modifying, adding, renaming, or deleting built-in agy_terms policy checker '{path}' requires explicit human policy approval"
+                    ),
+                ));
+            }
+
+            if !input.allow_policy_update
+                && is_protected_fixture_path(&path, &protected_fixture_roots)
+            {
                 violations.push(meta_violation(
                     &path,
                     &format!("fixture_modified:{path}"),
@@ -188,11 +206,7 @@ pub fn compare_configs_for_weakening(
         }
     }
 
-    let new_by_id: BTreeMap<&str, _> = new_cfg
-        .rules
-        .iter()
-        .map(|r| (r.id.as_str(), r))
-        .collect();
+    let new_by_id: BTreeMap<&str, _> = new_cfg.rules.iter().map(|r| (r.id.as_str(), r)).collect();
 
     for old_rule in &old_cfg.rules {
         if !old_rule.enabled {
@@ -281,11 +295,8 @@ pub fn compare_configs_for_weakening(
             ));
         }
 
-        let old_excludes: BTreeSet<&str> = old_rule
-            .exclude_globs
-            .iter()
-            .map(String::as_str)
-            .collect();
+        let old_excludes: BTreeSet<&str> =
+            old_rule.exclude_globs.iter().map(String::as_str).collect();
         for glob in &new_rule.exclude_globs {
             if !old_excludes.contains(glob.as_str()) {
                 violations.push(meta_violation(
@@ -306,11 +317,8 @@ pub fn compare_configs_for_weakening(
                 ),
             ));
         } else {
-            let new_scopes: BTreeSet<&str> = new_rule
-                .scope_globs
-                .iter()
-                .map(String::as_str)
-                .collect();
+            let new_scopes: BTreeSet<&str> =
+                new_rule.scope_globs.iter().map(String::as_str).collect();
             for glob in &old_rule.scope_globs {
                 if !new_scopes.contains(glob.as_str()) {
                     violations.push(meta_violation(
@@ -388,7 +396,10 @@ pub fn compare_configs_for_weakening(
             violations.push(meta_violation(
                 config_path,
                 &format!("rule_fixtures_changed:{}", old_rule.id),
-                &format!("rule '{}' modified or removed its paired fixtures", old_rule.id),
+                &format!(
+                    "rule '{}' modified or removed its paired fixtures",
+                    old_rule.id
+                ),
             ));
         }
     }
@@ -439,11 +450,9 @@ fn resolve_base_ref(repo_root: &Path, source: &DiffSource) -> Result<String, Met
     match source {
         DiffSource::Staged => verify_commit_ref(repo_root, "HEAD"),
         DiffSource::Base(git_ref) => {
-            let merge_base = run_git_trim(
-                repo_root,
-                &["merge-base", "--", git_ref.as_str(), "HEAD"],
-            )
-            .or_else(|| run_git_trim(repo_root, &["merge-base", git_ref.as_str(), "HEAD"]));
+            let merge_base =
+                run_git_trim(repo_root, &["merge-base", "--", git_ref.as_str(), "HEAD"])
+                    .or_else(|| run_git_trim(repo_root, &["merge-base", git_ref.as_str(), "HEAD"]));
             let candidate = merge_base.ok_or_else(|| {
                 MetaGuardError::new(
                     "meta_base_unresolved",
@@ -520,7 +529,10 @@ fn verify_commit_ref(repo_root: &Path, git_ref: &str) -> Result<String, MetaGuar
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(MetaGuardError::new(
             "meta_base_unresolved",
-            format!("unable to resolve base commit '{git_ref}': {}", stderr.trim()),
+            format!(
+                "unable to resolve base commit '{git_ref}': {}",
+                stderr.trim()
+            ),
         ));
     }
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -533,11 +545,7 @@ fn verify_commit_ref(repo_root: &Path, git_ref: &str) -> Result<String, MetaGuar
     Ok(sha)
 }
 
-fn git_blob_exists(
-    repo_root: &Path,
-    rev: &str,
-    rel_path: &str,
-) -> Result<bool, MetaGuardError> {
+fn git_blob_exists(repo_root: &Path, rev: &str, rel_path: &str) -> Result<bool, MetaGuardError> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -562,17 +570,16 @@ fn git_blob_exists(
     if stderr.contains("not a git repository") || stderr.contains("bad object") {
         return Err(MetaGuardError::new(
             "meta_base_unresolved",
-            format!("git cat-file failed for '{rev}:{rel_path}': {}", stderr.trim()),
+            format!(
+                "git cat-file failed for '{rev}:{rel_path}': {}",
+                stderr.trim()
+            ),
         ));
     }
     Ok(false)
 }
 
-fn git_show_file(
-    repo_root: &Path,
-    rev: &str,
-    rel_path: &str,
-) -> Result<String, MetaGuardError> {
+fn git_show_file(repo_root: &Path, rev: &str, rel_path: &str) -> Result<String, MetaGuardError> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)

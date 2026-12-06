@@ -361,3 +361,29 @@ origin = "ADR-0028"
 [rules.fixtures]
 positive = ".agent-flow/checks/fixtures/agy-forbidden-flags/positive"
 negative = ".agent-flow/checks/fixtures/agy-forbidden-flags/negative"
+
+[[rules]]
+id = "agy-no-text-driven-loop"
+kind = "agy_terms"
+mode = "blocking"
+enabled = true
+description = "parse_subagent_plan과 parse_room_response 호출이 agy(BotRouting::DeskMcpTools) 분기에 닿지 않는다"
+scope_globs = ["server-rs/crates/**/*.rs"]
+origin = "ADR-0028"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/agy-no-text-driven-loop/positive"
+negative = ".agent-flow/checks/fixtures/agy-no-text-driven-loop/negative"
+
+[[rules]]
+id = "agy-descriptor-no-text-proxy"
+kind = "agy_terms"
+mode = "blocking"
+enabled = true
+description = "providers/agy.rs 기술자는 bot_routing: BotRouting::DeskMcpTools와 리터럴 text_only_one_shot: false를 유지한다"
+scope_globs = ["server-rs/crates/af-desk-server/src/providers/agy.rs"]
+origin = "ADR-0028"
+
+[rules.fixtures]
+positive = ".agent-flow/checks/fixtures/agy-descriptor-no-text-proxy/positive"
+negative = ".agent-flow/checks/fixtures/agy-descriptor-no-text-proxy/negative"

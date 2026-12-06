@@ -10,8 +10,9 @@ use crate::schema::CHECK_PROTOCOL_VERSION;
 
 mod checks;
 mod patterns;
+mod text_loop;
 
-use patterns::{KEYCHAIN_CRATES, PATTERNS_SELF_PATH};
+use patterns::{KEYCHAIN_CRATES, PATTERNS_SELF_PATH, PROVIDERS_AGY_PATH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgyCheckMode {
@@ -20,6 +21,8 @@ pub enum AgyCheckMode {
     LaunchSite,
     Subcommand,
     ForbiddenFlags,
+    TextLoopCallsite,
+    TextLoopDescriptor,
 }
 
 impl AgyCheckMode {
@@ -32,18 +35,34 @@ impl AgyCheckMode {
             "launch-site" => LaunchSite,
             "subcommand" => Subcommand,
             "forbidden-flags" => ForbiddenFlags,
+            "callsite" | "text-loop-callsite" => TextLoopCallsite,
+            "descriptor" | "text-loop-descriptor" => TextLoopDescriptor,
             _ => return Err(format!("unknown --mode '{r}'")),
         };
         match (m, group.map(str::trim)) {
             (_, None)
             | (Fs | Keychain, Some("credential"))
-            | (LaunchSite | Subcommand | ForbiddenFlags, Some("argv")) => Ok(m),
-            (_, Some(g @ ("argv" | "credential"))) => {
+            | (LaunchSite | Subcommand | ForbiddenFlags, Some("argv"))
+            | (TextLoopCallsite | TextLoopDescriptor, Some("text-loop")) => Ok(m),
+            (_, Some(g @ ("argv" | "credential" | "text-loop"))) => {
                 Err(format!("mode '{r}' is invalid for group '{g}'"))
             }
             (_, Some(g)) => Err(format!(
-                "unknown --group '{g}' (expected argv or credential)"
+                "unknown --group '{g}' (expected argv, credential, or text-loop)"
             )),
+        }
+    }
+
+    pub fn from_rule_id(rule_id: &str) -> Result<Self, String> {
+        match rule_id.trim() {
+            "agy-no-credential-io" => Ok(Self::Fs),
+            "agy-no-keychain" => Ok(Self::Keychain),
+            "agy-argv-allowlist" => Ok(Self::LaunchSite),
+            "agy-subcommand-allowlist" => Ok(Self::Subcommand),
+            "agy-forbidden-flags" => Ok(Self::ForbiddenFlags),
+            "agy-no-text-driven-loop" => Ok(Self::TextLoopCallsite),
+            "agy-descriptor-no-text-proxy" => Ok(Self::TextLoopDescriptor),
+            other => Err(format!("unknown agy_terms rule id '{other}'")),
         }
     }
 
@@ -54,6 +73,8 @@ impl AgyCheckMode {
             Self::LaunchSite => "agy-argv-allowlist",
             Self::Subcommand => "agy-subcommand-allowlist",
             Self::ForbiddenFlags => "agy-forbidden-flags",
+            Self::TextLoopCallsite => "agy-no-text-driven-loop",
+            Self::TextLoopDescriptor => "agy-descriptor-no-text-proxy",
         }
     }
 }
@@ -111,6 +132,7 @@ pub fn run_agy_terms_check(
         files.push(("server-rs/Cargo.toml".into(), ws));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut saw_agy_descriptor = false;
     for (rel, full) in files {
         let toml = rel.ends_with("/Cargo.toml") || rel == "server-rs/Cargo.toml";
         let mut p = rel.split('/');
@@ -126,6 +148,12 @@ pub fn run_agy_terms_check(
         if (toml && mode != AgyCheckMode::Keychain) || (!toml && (!rel.ends_with(".rs") || excl)) {
             continue;
         }
+        if mode == AgyCheckMode::TextLoopDescriptor && rel != PROVIDERS_AGY_PATH {
+            continue;
+        }
+        if rel == PROVIDERS_AGY_PATH {
+            saw_agy_descriptor = true;
+        }
         let raw = fs::read_to_string(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
         if toml {
             check_cargo_toml(&rel, &raw, &mut em);
@@ -135,8 +163,19 @@ pub fn run_agy_terms_check(
         let pat_only = rel == PATTERNS_SELF_PATH && !matches!(mode, AgyCheckMode::Fs | AgyCheckMode::LaunchSite)
             && ast.items.iter().all(|i| matches!(i, syn::Item::Const(c) if matches!(&*c.expr, syn::Expr::Lit(l) if matches!(l.lit, syn::Lit::Str(_)))));
         if !pat_only {
-            checks::check_rust_file(mode, &rel, &ast, &mut em);
+            match mode {
+                AgyCheckMode::TextLoopCallsite => {
+                    text_loop::check_callsite_file(&rel, &ast, &mut em);
+                }
+                AgyCheckMode::TextLoopDescriptor => {
+                    text_loop::check_descriptor_file(&rel, &ast, &mut em);
+                }
+                _ => checks::check_rust_file(mode, &rel, &ast, &mut em),
+            }
         }
+    }
+    if mode == AgyCheckMode::TextLoopDescriptor && !saw_agy_descriptor {
+        em.emit(PROVIDERS_AGY_PATH, 1, patterns::MSG_T3_MISSING_DESCRIPTOR);
     }
     Ok(CheckPayload {
         schema_version: CHECK_PROTOCOL_VERSION.into(),

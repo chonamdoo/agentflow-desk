@@ -693,6 +693,6 @@ fn print_usage() {
     );
     eprintln!("  af-arch-lint baseline --repo-root <dir> --config <toml> --prune [--dry-run]");
     eprintln!(
-        "  af-arch-lint agy-check --mode <fs|keychain|launch-site|subcommand|forbidden-flags> [--group <argv|credential>] [--rule <id>] [<target_dir>]"
+        "  af-arch-lint agy-check --mode <fs|keychain|launch-site|subcommand|forbidden-flags|callsite|descriptor> [--group <argv|credential|text-loop>] [--rule <id>] [<target_dir>]"
     );
 }

@@ -124,9 +124,7 @@ pub fn validate_git_branch_ref(branch: &str) -> Result<(), String> {
         return Err("branch ref must not be empty".to_string());
     }
     if branch.starts_with('-') {
-        return Err(format!(
-            "branch ref '{branch}' must not start with '-'"
-        ));
+        return Err(format!("branch ref '{branch}' must not start with '-'"));
     }
     if branch.contains("..") {
         return Err(format!("branch ref '{branch}' must not contain '..'"));
@@ -193,7 +191,7 @@ pub fn run_backtest(
             .collect();
 
         for rule in &config.rules {
-            if !rule.enabled || rule.kind.requires_adapter() {
+            if !rule.enabled || rule.kind.requires_fixtures() {
                 continue;
             }
             let hits = evaluate_universal_rule_on_diff(
@@ -227,7 +225,7 @@ pub fn run_backtest(
         if !rule.enabled {
             continue;
         }
-        if rule.kind.requires_adapter() {
+        if rule.kind.requires_fixtures() {
             rule_summaries.push(RuleBacktestSummary {
                 rule_id: rule.id.clone(),
                 kind: rule.kind,
@@ -544,10 +542,7 @@ fn resolve_verified_commit_sha(repo_root: &Path, branch: &str) -> Result<String,
         .map_err(|e| format!("failed to run git rev-parse: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "invalid commit ref '{branch}': {}",
-            stderr.trim()
-        ));
+        return Err(format!("invalid commit ref '{branch}': {}", stderr.trim()));
     }
     let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {

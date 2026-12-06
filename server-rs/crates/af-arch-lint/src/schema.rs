@@ -62,6 +62,7 @@ pub enum RuleKind {
     DiffTokenRatchet,
     GraphAdapter,
     CheckAdapter,
+    AgyTerms,
 }
 
 impl RuleKind {
@@ -72,8 +73,9 @@ impl RuleKind {
             "diff_token_ratchet" => Ok(Self::DiffTokenRatchet),
             "graph_adapter" => Ok(Self::GraphAdapter),
             "check_adapter" => Ok(Self::CheckAdapter),
+            "agy_terms" => Ok(Self::AgyTerms),
             other => Err(format!(
-                "invalid rule kind '{other}' (expected secret_file_hygiene, frozen_path, diff_token_ratchet, graph_adapter, or check_adapter)"
+                "invalid rule kind '{other}' (expected secret_file_hygiene, frozen_path, diff_token_ratchet, graph_adapter, check_adapter, or agy_terms)"
             )),
         }
     }
@@ -85,11 +87,19 @@ impl RuleKind {
             Self::DiffTokenRatchet => "diff_token_ratchet",
             Self::GraphAdapter => "graph_adapter",
             Self::CheckAdapter => "check_adapter",
+            Self::AgyTerms => "agy_terms",
         }
     }
 
     pub fn requires_adapter(self) -> bool {
         matches!(self, Self::GraphAdapter | Self::CheckAdapter)
+    }
+
+    pub fn requires_fixtures(self) -> bool {
+        matches!(
+            self,
+            Self::GraphAdapter | Self::CheckAdapter | Self::AgyTerms
+        )
     }
 }
 
@@ -297,10 +307,7 @@ pub fn validate_config(config: &ArchRulesConfig) -> Result<(), ValidationError> 
         if !(0.0..=1.0).contains(&rule.max_dismissal_rate) {
             return Err(ValidationError::new(
                 "invalid_rule_threshold",
-                format!(
-                    "rule '{}' max_dismissal_rate must be in 0.0..=1.0",
-                    rule.id
-                ),
+                format!("rule '{}' max_dismissal_rate must be in 0.0..=1.0", rule.id),
             ));
         }
         if rule.timeout_sec == 0 || rule.timeout_sec > MAX_ADAPTER_TIMEOUT_SEC {
@@ -378,6 +385,29 @@ pub fn validate_config(config: &ArchRulesConfig) -> Result<(), ValidationError> 
                         "invalid_rule_fixture",
                         format!(
                             "check_adapter rule '{}' requires both fixtures.positive and fixtures.negative",
+                            rule.id
+                        ),
+                    ));
+                }
+            }
+            RuleKind::AgyTerms => {
+                if !rule.command.is_empty() {
+                    return Err(ValidationError::new(
+                        "unexpected_adapter_command",
+                        format!(
+                            "agy_terms rule '{}' is built-in Rust and must not set command",
+                            rule.id
+                        ),
+                    ));
+                }
+                if let Err(err) = crate::agy_terms::AgyCheckMode::from_rule_id(&rule.id) {
+                    return Err(ValidationError::new("invalid_rule_id", err));
+                }
+                if !rule.fixtures.is_complete() {
+                    return Err(ValidationError::new(
+                        "invalid_rule_fixture",
+                        format!(
+                            "agy_terms rule '{}' requires both fixtures.positive and fixtures.negative",
                             rule.id
                         ),
                     ));

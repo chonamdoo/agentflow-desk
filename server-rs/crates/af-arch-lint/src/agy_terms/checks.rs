@@ -24,13 +24,13 @@ const C: usize = 4;
 const WR: usize = 5;
 const AR: usize = 6;
 
-fn ln(s: Span) -> usize {
+pub(super) fn ln(s: Span) -> usize {
     s.start().line.max(1)
 }
 fn ln_at(st: usize, t: &str, off: usize) -> usize {
     st + t[..off.min(t.len())].matches('\n').count()
 }
-fn segs(p: &Path) -> Vec<String> {
+pub(super) fn segs(p: &Path) -> Vec<String> {
     p.segments.iter().map(|s| s.ident.to_string()).collect()
 }
 fn ok_launch(p: &str) -> bool {
@@ -44,7 +44,7 @@ fn bin_base(raw: &str) -> String {
     let b = low.rsplit(['/', '\\']).next().unwrap_or(&low);
     b.strip_suffix(".exe").unwrap_or(b).to_string()
 }
-fn unwrap_e(mut e: &Expr) -> &Expr {
+pub(super) fn unwrap_e(mut e: &Expr) -> &Expr {
     while let Expr::Group(ExprGroup { expr, .. })
     | Expr::Paren(ExprParen { expr, .. })
     | Expr::Reference(ExprReference { expr, .. }) = e
@@ -89,7 +89,7 @@ fn type_has_path(ty: &Type) -> bool {
         _ => false,
     }
 }
-fn lit_str(lit: &Lit) -> Option<(String, usize)> {
+pub(super) fn lit_str(lit: &Lit) -> Option<(String, usize)> {
     match lit {
         Lit::Str(s) => Some((s.value(), ln(s.span()))),
         Lit::ByteStr(b) => Some((
@@ -100,7 +100,7 @@ fn lit_str(lit: &Lit) -> Option<(String, usize)> {
         _ => None,
     }
 }
-fn mac_exprs(mac: &Macro) -> Option<Vec<Expr>> {
+pub(super) fn mac_exprs(mac: &Macro) -> Option<Vec<Expr>> {
     let p = Punctuated::<Expr, syn::Token![,]>::parse_terminated;
     Some(p.parse2(mac.tokens.clone()).ok()?.into_iter().collect())
 }
@@ -363,7 +363,7 @@ fn classify_fs(s: &[String], imp: &ImpChain<'_>) -> Option<&'static str> {
         _ => None,
     }
 }
-fn collect_ts(
+pub(super) fn collect_ts(
     tokens: TokenStream,
     strs: &mut Vec<(String, usize)>,
     ids: &mut Vec<(String, usize)>,
@@ -473,7 +473,7 @@ fn tainted(mode: AgyCheckMode, f: &Facts, cs: &BTreeSet<String>, fns: &BTreeSet<
             .strs
             .iter()
             .any(|x| in_words(DISALLOWED_SUBCMDS, &x.0.to_ascii_lowercase())),
-        ForbiddenFlags => false,
+        ForbiddenFlags | TextLoopCallsite | TextLoopDescriptor => false,
     }
 }
 fn resolve_str_with<'a>(

@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::{
     AdapterInvocation, resolve_contained_path, run_check_adapter, run_graph_adapter,
 };
+use crate::agy_terms::{AgyCheckMode, run_agy_terms_check};
+use crate::check::check_payload_to_violations;
 use crate::graph::evaluate_graph_rule;
 use crate::schema::{ArchRulesConfig, ArchViolation, RuleConfig, RuleKind};
 use crate::universal::evaluate_universal_rule_on_tree;
@@ -42,7 +44,7 @@ pub fn verify_all_rule_fixtures(
         if !rule.enabled {
             continue;
         }
-        if rule.fixtures.is_empty() && !rule.kind.requires_adapter() {
+        if rule.fixtures.is_empty() && !rule.kind.requires_fixtures() {
             continue;
         }
         if !rule.fixtures.is_complete() {
@@ -176,22 +178,12 @@ fn evaluate_rule_on_fixture(
                 timeout_sec: rule.timeout_sec,
             })
             .map_err(|e| e.to_string())?;
-            let out: Vec<ArchViolation> = payload
-                .violations
-                .into_iter()
-                .filter(|v| v.rule_id == rule.id)
-                .map(|v| ArchViolation {
-                    rule_id: v.rule_id,
-                    mode: rule.mode,
-                    path: v.path,
-                    line: v.line,
-                    fingerprint: v.fingerprint,
-                    message: v.message,
-                    baselined: false,
-                    related_paths: Vec::new(),
-                })
-                .collect();
-            Ok(out)
+            Ok(check_payload_to_violations(rule, payload))
+        }
+        RuleKind::AgyTerms => {
+            let mode = AgyCheckMode::from_rule_id(&rule.id)?;
+            let payload = run_agy_terms_check(&target_dir, &rule.id, mode)?;
+            Ok(check_payload_to_violations(rule, payload))
         }
         RuleKind::FrozenPath => {
             let mut fixture_rule = rule.clone();

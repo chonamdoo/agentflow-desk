@@ -9,9 +9,15 @@ pub(crate) const AGY_MODEL_DISCOVERY_PATH: &str =
     "server-rs/crates/af-desk-server/src/providers/agy_model_discovery.rs";
 pub(crate) const PROVIDERS_CLAUDE_PATH: &str =
     "server-rs/crates/af-desk-server/src/providers/claude.rs";
+pub(crate) const BOT_CHAT_RUNNER_PATH: &str =
+    "server-rs/crates/af-desk-server/src/bot_chat_runner.rs";
+pub(crate) const ROOM_RUNNER_PATH: &str = "server-rs/crates/af-desk-server/src/room_runner.rs";
 pub(crate) const AF_CLI_PATH: &str = "server-rs/crates/af-desk-server/src/features/af_cli/cli.rs";
 pub(crate) const ATTACH_PLAN_PATH: &str =
     "server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs";
+
+pub(crate) const PARSE_SUBAGENT_PLAN: &str = "parse_subagent_plan";
+pub(crate) const PARSE_ROOM_RESPONSE: &str = "parse_room_response";
 
 pub(crate) const GOOGLEAPIS_HOST: &str = "googleapis.com";
 pub(crate) const ANTIGRAVITY_HOST: &str = "antigravity.google";
@@ -76,3 +82,12 @@ pub(crate) const MSG_ANTIGRAVITY: &str =
 pub(crate) const MSG_FLAG: &str = "forbidden agy flag is disallowed in source (T2/T6)";
 pub(crate) const MSG_DANGER: &str =
     "forbidden --dangerously-skip-permissions flag outside Claude-only path (T2)";
+pub(crate) const MSG_T3_VISIBILITY: &str =
+    "parse_subagent_plan and parse_room_response must remain module-private (T3)";
+pub(crate) const MSG_T3_DESC_RESPONSE_TAGS: &str =
+    "agy provider must use BotRouting::DeskMcpTools, never ResponseTags (T3)";
+pub(crate) const MSG_T3_DESC_DESK_MCP: &str =
+    "agy provider must declare bot_routing: BotRouting::DeskMcpTools (T3)";
+pub(crate) const MSG_T3_DESC_TEXT_ONLY: &str =
+    "agy provider must keep literal text_only_one_shot: false (T3)";
+pub(crate) const MSG_T3_MISSING_DESCRIPTOR: &str = "missing agy provider descriptor file (T3)";

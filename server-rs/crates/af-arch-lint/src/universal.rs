@@ -55,7 +55,9 @@ pub fn evaluate_universal_rule_on_diff(
                         path: rel_path.clone(),
                         line: 1,
                         fingerprint: format!("secret_file:{rel_path}"),
-                        message: format!("secret, certificate, or signing file is forbidden: {name}"),
+                        message: format!(
+                            "secret, certificate, or signing file is forbidden: {name}"
+                        ),
                         baselined: false,
                         related_paths: Vec::new(),
                     });
@@ -74,7 +76,9 @@ pub fn evaluate_universal_rule_on_diff(
                         path: rel_path.clone(),
                         line,
                         fingerprint: format!("frozen_path:{rel_path}"),
-                        message: format!("modifications inside frozen path are forbidden: {rel_path}"),
+                        message: format!(
+                            "modifications inside frozen path are forbidden: {rel_path}"
+                        ),
                         baselined: false,
                         related_paths: Vec::new(),
                     });
@@ -89,7 +93,7 @@ pub fn evaluate_universal_rule_on_diff(
                     &mut violations,
                 );
             }
-            RuleKind::GraphAdapter | RuleKind::CheckAdapter => {}
+            RuleKind::GraphAdapter | RuleKind::CheckAdapter | RuleKind::AgyTerms => {}
         }
     }
     violations.sort();
@@ -119,7 +123,9 @@ pub fn evaluate_universal_rule_on_tree(
                         path: rel_path.clone(),
                         line: 1,
                         fingerprint: format!("secret_file:{rel_path}"),
-                        message: format!("secret, certificate, or signing file is forbidden: {name}"),
+                        message: format!(
+                            "secret, certificate, or signing file is forbidden: {name}"
+                        ),
                         baselined: false,
                         related_paths: Vec::new(),
                     });
@@ -143,7 +149,7 @@ pub fn evaluate_universal_rule_on_tree(
                 };
                 evaluate_token_scan_full_file(rule, &rel_path, &content, &mut violations);
             }
-            RuleKind::GraphAdapter | RuleKind::CheckAdapter => {}
+            RuleKind::GraphAdapter | RuleKind::CheckAdapter | RuleKind::AgyTerms => {}
         }
     }
     violations.sort();
