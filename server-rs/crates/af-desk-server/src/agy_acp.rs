@@ -983,13 +983,34 @@ fn permission_outcome_for_policy_with_context(
         return select_permission(params, &REJECT_ONCE_ONLY);
     }
     if profile == ToolProfile::ReadOnlyExplorer || policy == TurnPermissionPolicy::ReadOnly {
-        let kinds: &[&str] =
-            if !is_interaction && has_tool_call_id && READ_ONLY_TOOL_KINDS.contains(&kind) {
+        if is_interaction || !has_tool_call_id || !READ_ONLY_TOOL_KINDS.contains(&kind) {
+            return select_permission(params, &REJECT_ONCE_ONLY);
+        }
+        if matches!(kind, "think" | "fetch" | "web") {
+            return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+        }
+        if let Some(base_cwd) = cwd {
+            let target_paths = extract_acp_tool_call_paths(tool_call);
+            if target_paths.is_empty() {
+                if kind == "search" {
+                    return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
+                }
+                return select_permission(params, &REJECT_ONCE_ONLY);
+            }
+            let all_allowed = target_paths.iter().all(|target| {
+                path_is_within_root(target, base_cwd, base_cwd)
+                    || readable_dirs
+                        .iter()
+                        .any(|dir| path_is_within_root(target, dir, base_cwd))
+            });
+            let kinds: &[&str] = if all_allowed {
                 &ALLOW_ONCE_OR_REJECT_ONCE
             } else {
                 &REJECT_ONCE_ONLY
             };
-        return select_permission(params, kinds);
+            return select_permission(params, kinds);
+        }
+        return select_permission(params, &ALLOW_ONCE_OR_REJECT_ONCE);
     }
     if is_interaction {
         return json!({ "outcome": "cancelled" });
@@ -7196,6 +7217,108 @@ done
             &req,
         );
         assert_eq!(outcome["optionId"], "reject");
+    }
+
+    #[test]
+    fn readonly_explorer_enforces_cwd_and_readable_dirs_boundaries_and_rejects_writes() {
+        let root = std::env::temp_dir().join(format!("agy-ro-bounds-{}", uuid::Uuid::new_v4()));
+        let leader_dir = root.join("leader");
+        let project_dir = root.join("project");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&leader_dir).expect("leader");
+        std::fs::create_dir_all(&project_dir).expect("project");
+        std::fs::create_dir_all(&outside_dir).expect("outside");
+
+        let options = json!([
+            { "optionId": "allow", "kind": "allow_once" },
+            { "optionId": "reject", "kind": "reject_once" }
+        ]);
+        let req = |kind: &str, path: Option<&Path>| {
+            let mut raw = json!({});
+            if let Some(p) = path {
+                raw["path"] = json!(p.display().to_string());
+            }
+            json!({
+                "toolCall": {
+                    "toolCallId": "tc-ro-1",
+                    "kind": kind,
+                    "rawInput": raw
+                },
+                "options": options
+            })
+        };
+
+        let in_leader = leader_dir.join("notes.txt");
+        let in_project = project_dir.join("src/lib.rs");
+        let in_outside = outside_dir.join("secret.txt");
+
+        for allowed_path in [&in_leader, &in_project] {
+            for kind in ["read", "search"] {
+                let res = permission_outcome_for_policy_with_context(
+                    ToolProfile::ReadOnlyExplorer,
+                    TurnPermissionPolicy::ReadOnly,
+                    &req(kind, Some(allowed_path)),
+                    Some(&leader_dir),
+                    std::slice::from_ref(&project_dir),
+                    false,
+                    false,
+                );
+                assert_eq!(
+                    res["optionId"],
+                    "allow",
+                    "{kind} in {} must be allowed",
+                    allowed_path.display()
+                );
+            }
+        }
+
+        for kind in ["read", "search"] {
+            let res = permission_outcome_for_policy_with_context(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                &req(kind, Some(&in_outside)),
+                Some(&leader_dir),
+                std::slice::from_ref(&project_dir),
+                false,
+                false,
+            );
+            assert_eq!(
+                res["optionId"], "reject",
+                "{kind} outside cwd/readable_dirs must be rejected"
+            );
+        }
+
+        let empty_read = permission_outcome_for_policy_with_context(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            &req("read", None),
+            Some(&leader_dir),
+            std::slice::from_ref(&project_dir),
+            false,
+            false,
+        );
+        assert_eq!(empty_read["optionId"], "reject");
+
+        for write_kind in [
+            "edit", "write", "delete", "move", "execute", "terminal", "bash", "shell", "create",
+            "patch", "other",
+        ] {
+            let res = permission_outcome_for_policy_with_context(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                &req(write_kind, Some(&in_project)),
+                Some(&leader_dir),
+                std::slice::from_ref(&project_dir),
+                false,
+                false,
+            );
+            assert_eq!(
+                res["optionId"], "reject",
+                "{write_kind} must be rejected under ReadOnlyExplorer"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

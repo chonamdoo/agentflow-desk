@@ -469,7 +469,20 @@ fn assert_provider_permission_flags(
                                 .iter()
                                 .any(|a| a.contains("WebSearch") || a.contains("WebFetch"))
                         );
-                        assert!(!spec.args.iter().any(|a| a == "--allowedTools"));
+                        assert!(
+                            spec.args
+                                .windows(2)
+                                .any(|w| w == ["--permission-mode", "dontAsk"])
+                        );
+                        let allowed = spec
+                            .args
+                            .windows(2)
+                            .find(|w| w[0] == "--allowedTools")
+                            .map(|w| w[1].as_str())
+                            .expect("ReadOnlyExplorer Session must emit --allowedTools");
+                        for forbidden in ["Edit", "Write", "Bash", "WebSearch", "WebFetch"] {
+                            assert!(!allowed.contains(forbidden));
+                        }
                     }
                     IsolationScope::Bot => {
                         assert!(

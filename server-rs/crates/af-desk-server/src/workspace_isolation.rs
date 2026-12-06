@@ -201,6 +201,13 @@ pub fn ensure_scratch_session_workspace_dir(
     ensure_isolated_workspace_dir(data_dir, "scratch", session_id)
 }
 
+pub fn ensure_leader_project_workspace_dir(
+    data_dir: &Path,
+    project_id: &str,
+) -> std::io::Result<PathBuf> {
+    ensure_isolated_workspace_dir(data_dir, "leaders", project_id)
+}
+
 pub fn ensure_isolated_mcp_tmp_dir() -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join("afdesk-mcp");
     create_secure_dir(&dir)?;
@@ -287,10 +294,8 @@ impl StagedReadOnlyAttachments {
         if attachments.is_empty() && extra_readable_dirs.is_empty() {
             return Ok(None);
         }
-        let raw_root = std::env::temp_dir().join(format!(
-            "afdesk-turn-att-{}",
-            af_desk_db::write::new_uuid()
-        ));
+        let raw_root =
+            std::env::temp_dir().join(format!("afdesk-turn-att-{}", af_desk_db::write::new_uuid()));
         create_secure_dir(&raw_root)?;
         let root_dir = fs::canonicalize(&raw_root).unwrap_or(raw_root);
         let mut cleanup_guard = StagedDirCleanupGuard {
@@ -424,10 +429,8 @@ mod tests {
 
     #[test]
     fn sibling_workspaces_stay_outside_data_dir_with_0700_permissions() {
-        let base = std::env::temp_dir().join(format!(
-            "af-ws-iso-{}",
-            af_desk_db::write::new_uuid()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("af-ws-iso-{}", af_desk_db::write::new_uuid()));
         let data_dir = base.join("data");
         fs::create_dir_all(&data_dir).expect("data dir");
 
@@ -435,9 +438,11 @@ mod tests {
         let room_dir = ensure_room_workspace_dir(&data_dir, "room-1").expect("room dir");
         let scratch_dir =
             ensure_scratch_session_workspace_dir(&data_dir, "sess-1").expect("scratch dir");
+        let leader_dir =
+            ensure_leader_project_workspace_dir(&data_dir, "proj-1").expect("leader dir");
         let canon_data = fs::canonicalize(&data_dir).expect("canon data");
 
-        for dir in [&bot_dir, &room_dir, &scratch_dir] {
+        for dir in [&bot_dir, &room_dir, &scratch_dir, &leader_dir] {
             assert!(dir.is_dir());
             assert!(!dir.starts_with(&canon_data));
             assert_ne!(dir, &canon_data);
@@ -451,6 +456,7 @@ mod tests {
         assert!(bot_dir.ends_with("bots/bot-1"));
         assert!(room_dir.ends_with("rooms/room-1"));
         assert!(scratch_dir.ends_with("scratch/sess-1"));
+        assert!(leader_dir.ends_with("leaders/proj-1"));
 
         let mcp_tmp = ensure_isolated_mcp_tmp_dir().expect("mcp tmp");
         assert!(!mcp_tmp.starts_with(&canon_data));
@@ -460,10 +466,8 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_write_lease_serializes_same_canonical_cwd() {
-        let base = std::env::temp_dir().join(format!(
-            "af-ws-lease-{}",
-            af_desk_db::write::new_uuid()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("af-ws-lease-{}", af_desk_db::write::new_uuid()));
         fs::create_dir_all(&base).expect("dir");
         let lease1 = acquire_workspace_write_lease(&base).await;
         let base_clone = base.clone();
@@ -518,10 +522,8 @@ mod tests {
 
     #[test]
     fn staged_readonly_attachments_copies_outside_data_dir_with_0500_0400_and_cleans_on_drop() {
-        let base = std::env::temp_dir().join(format!(
-            "af-stage-ro-{}",
-            af_desk_db::write::new_uuid()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("af-stage-ro-{}", af_desk_db::write::new_uuid()));
         let data_dir = base.join("data");
         let att_dir = data_dir.join("chat-attachments/bots/b1/conv-b1");
         fs::create_dir_all(&att_dir).expect("att dir");
@@ -559,8 +561,16 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir_mode = fs::metadata(&staged_dir).expect("dir meta").permissions().mode() & 0o777;
-            let file_mode = fs::metadata(&staged_png).expect("file meta").permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(&staged_dir)
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::metadata(&staged_png)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(dir_mode, 0o500);
             assert_eq!(file_mode, 0o400);
         }

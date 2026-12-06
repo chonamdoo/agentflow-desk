@@ -902,7 +902,13 @@ impl ClaudeAdapter {
         let has_mode = args
             .iter()
             .any(|arg| arg == "--permission-mode" || arg.starts_with("--permission-mode="));
-        if permission.rejects_interactive_prompts() && !has_mode {
+        let force_dont_ask = permission.rejects_interactive_prompts()
+            || (permission.profile() == ToolProfile::ReadOnlyExplorer
+                && matches!(
+                    isolation,
+                    IsolationScope::Session | IsolationScope::AfWorker
+                ));
+        if force_dont_ask && !has_mode {
             args.push("--permission-mode".to_string());
             args.push("dontAsk".to_string());
         }
@@ -1044,6 +1050,34 @@ impl TurnLauncher for ClaudeAdapter {
             scoped_rules.push("WebSearch".to_string());
             scoped_rules.push("WebFetch".to_string());
             append_claude_allowed_tools(&mut args, &scoped_rules);
+        } else if request.permission.profile() == ToolProfile::ReadOnlyExplorer
+            && matches!(
+                request.isolation,
+                IsolationScope::Session | IsolationScope::AfWorker
+            )
+            && request.permission.policy() != TurnPermissionPolicy::UnattendedReject
+        {
+            let mut ro_rules: Vec<String> = Vec::new();
+            if let Some(cwd) = request.cwd {
+                for tool in ["Read", "Grep", "Glob"] {
+                    if let Some(rule) = claude_abs_dir_glob_rule(tool, cwd) {
+                        ro_rules.push(rule);
+                    }
+                }
+            }
+            for dir in &readable_dirs {
+                for tool in ["Read", "Grep", "Glob"] {
+                    if let Some(rule) = claude_abs_dir_glob_rule(tool, dir) {
+                        ro_rules.push(rule);
+                    }
+                }
+            }
+            if ro_rules.is_empty() {
+                for tool in ["Read", "Grep", "Glob"] {
+                    ro_rules.push(tool.to_string());
+                }
+            }
+            append_claude_allowed_tools(&mut args, &ro_rules);
         } else if (has_attachments || has_web_url)
             && request.permission.policy() != TurnPermissionPolicy::UnattendedReject
         {
@@ -2262,5 +2296,86 @@ mod tests {
                 .any(|a| a == "--include-partial-messages"),
             "expected --include-partial-messages on Claude session turns: {session_args:?}"
         );
+    }
+
+    #[test]
+    fn claude_readonly_session_emits_dont_ask_and_scoped_read_grep_glob_for_cwd_and_extra_dirs() {
+        use crate::providers::{
+            AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
+            SupportedProvider, TurnInstructions, TurnRequest,
+        };
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+
+        let root = std::env::temp_dir().join(format!(
+            "af-claude-ro-scope-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let leader_dir = root.join("leader");
+        let project_dir = root.join("project");
+        std::fs::create_dir_all(&leader_dir).expect("leader dir");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+        let canon_leader = std::fs::canonicalize(&leader_dir).expect("canon leader");
+        let canon_project = std::fs::canonicalize(&project_dir).expect("canon project");
+
+        let instructions =
+            TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+        let account_env = AccountRuntimeEnv::default();
+        let transport = SupportedProvider::Claude.launch(&TurnRequest {
+            prompt: "review repo",
+            resume_token: None,
+            model: Some("claude-opus-5-5"),
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::ReadOnlyExplorer,
+                TurnPermissionPolicy::ReadOnly,
+                false,
+            ),
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: std::slice::from_ref(&project_dir),
+            cwd: Some(leader_dir.as_path()),
+        });
+        let args = &transport.spawn_spec().args;
+        assert!(
+            args.windows(2).any(|w| w == ["--tools", "Read,Grep,Glob"]),
+            "expected Read,Grep,Glob tools: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--permission-mode", "dontAsk"]),
+            "expected --permission-mode dontAsk: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--add-dir" && w[1] == project_dir.display().to_string()),
+            "expected --add-dir project_dir: {args:?}"
+        );
+        let allowed = args
+            .windows(2)
+            .find(|w| w[0] == "--allowedTools")
+            .map(|w| w[1].as_str())
+            .expect("expected --allowedTools");
+        for dir in [&canon_leader, &canon_project] {
+            for tool in ["Read", "Grep", "Glob"] {
+                let expected = format!("{tool}(/{}/**)", dir.display());
+                assert!(
+                    allowed.split(',').any(|r| r == expected),
+                    "missing {expected} in {allowed}"
+                );
+            }
+        }
+        for forbidden in ["Edit", "Write", "Bash", "WebSearch", "WebFetch"] {
+            assert!(
+                !allowed.contains(forbidden),
+                "ReadOnlyExplorer Session must never allow {forbidden}: {allowed}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

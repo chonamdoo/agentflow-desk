@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -159,6 +161,10 @@ fn worktree_paths_match(a: &str, b: &str) -> bool {
 pub fn is_placeholder_session_cwd(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed.is_empty() || trimmed == "."
+}
+
+pub fn resolve_leader_project_workspace_path(data_dir: &Path, project_id: &str) -> PathBuf {
+    crate::rooms::resolve_isolated_workspace_path(data_dir, "leaders", project_id)
 }
 
 /// Resolves the effective working directory for a session following `worktree_path -> explicit session cwd -> project path -> "."`.
@@ -705,6 +711,14 @@ pub(crate) fn create_session_on_conn(
     tx: &Connection,
     input: &Value,
 ) -> Result<(SessionRecord, i64), DbError> {
+    create_session_on_conn_with_data_dir(tx, input, None)
+}
+
+pub(crate) fn create_session_on_conn_with_data_dir(
+    tx: &Connection,
+    input: &Value,
+    data_dir: Option<&Path>,
+) -> Result<(SessionRecord, i64), DbError> {
     let id = input
         .get("id")
         .and_then(Value::as_str)
@@ -779,10 +793,17 @@ pub(crate) fn create_session_on_conn(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+    let is_pm_role = role.trim().eq_ignore_ascii_case("pm");
     let unattended = crate::settings::is_unattended_session_input(input);
     let explicit_autonomy =
         crate::settings::normalize_autonomy_level(input.get("autonomy").and_then(Value::as_str));
-    let fallback_autonomy = if unattended { "supervised" } else { "auto" };
+    let fallback_autonomy = if is_pm_role {
+        "read_only"
+    } else if unattended {
+        "supervised"
+    } else {
+        "auto"
+    };
     let autonomy = explicit_autonomy.unwrap_or(fallback_autonomy).to_string();
     let raw_start_meta = input.get("startMeta").or_else(|| input.get("start_meta"));
     let incoming_explicit = raw_start_meta
@@ -813,10 +834,9 @@ pub(crate) fn create_session_on_conn(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let requested_cwd = input.get("cwd").and_then(Value::as_str).unwrap_or("");
-    let project_path = match (
-        requested_worktree.is_none() && is_placeholder_session_cwd(requested_cwd),
-        project_id.as_deref(),
-    ) {
+    let needs_project_path_lookup =
+        requested_worktree.is_none() && (is_placeholder_session_cwd(requested_cwd) || is_pm_role);
+    let project_path = match (needs_project_path_lookup, project_id.as_deref()) {
         (true, Some(pid)) => tx
             .query_row(
                 "SELECT path FROM projects WHERE id = ?1 AND archived_at IS NULL",
@@ -826,11 +846,28 @@ pub(crate) fn create_session_on_conn(
             .optional()?,
         _ => None,
     };
-    let cwd = resolve_session_cwd_from_project(
-        requested_worktree.as_deref(),
-        requested_cwd,
-        project_path.as_deref(),
-    );
+    let cwd = if is_pm_role && requested_worktree.is_none() {
+        let points_to_placeholder_or_project = is_placeholder_session_cwd(requested_cwd)
+            || project_path
+                .as_deref()
+                .is_some_and(|pp| worktree_paths_match(requested_cwd, pp));
+        if points_to_placeholder_or_project {
+            match (data_dir, project_id.as_deref()) {
+                (Some(dir), Some(pid)) => resolve_leader_project_workspace_path(dir, pid)
+                    .display()
+                    .to_string(),
+                _ => ".".to_string(),
+            }
+        } else {
+            resolve_session_cwd_from_project(None, requested_cwd, None)
+        }
+    } else {
+        resolve_session_cwd_from_project(
+            requested_worktree.as_deref(),
+            requested_cwd,
+            project_path.as_deref(),
+        )
+    };
     let plan_mode = input
         .get("planMode")
         .and_then(Value::as_bool)
@@ -918,7 +955,12 @@ fn append_session_archived_on_conn(
 
 impl DeskDb {
     pub fn create_session(&self, input: &Value) -> Result<(SessionRecord, i64), DbError> {
-        self.with_conn(|conn| with_write_tx(conn, |tx| create_session_on_conn(tx, input)))
+        let data_dir = self.data_dir().map(Path::to_path_buf);
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                create_session_on_conn_with_data_dir(tx, input, data_dir.as_deref())
+            })
+        })
     }
 
     pub fn update_session(&self, id: &str, patch: &Value) -> Result<(SessionRecord, i64), DbError> {
@@ -3132,6 +3174,7 @@ impl DeskDb {
         let role_owned = role.to_string();
         let pid_owned = project_id.map(ToString::to_string);
         let now = now_iso();
+        let data_dir = self.data_dir().map(Path::to_path_buf);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 if !force_new {
@@ -3143,7 +3186,8 @@ impl DeskDb {
                         let existing = get_session_on_conn(tx, &id)?;
                         return Ok((existing, 0, None));
                     }
-                    let (created, seq) = create_session_on_conn(tx, &payload)?;
+                    let (created, seq) =
+                        create_session_on_conn_with_data_dir(tx, &payload, data_dir.as_deref())?;
                     return Ok((created, seq, None));
                 }
                 let mut stmt = tx.prepare(
@@ -3172,7 +3216,8 @@ impl DeskDb {
                     )?;
                     append_session_archived_on_conn(tx, &updated)?;
                 }
-                let (created, seq) = create_session_on_conn(tx, &payload)?;
+                let (created, seq) =
+                    create_session_on_conn_with_data_dir(tx, &payload, data_dir.as_deref())?;
                 Ok((created, seq, archived_primary))
             })
         })
@@ -4150,24 +4195,46 @@ mod tests {
             }))
             .expect("create project");
 
-        let (omitted, _) = db
+        let (omitted_worker, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "worker"
+            }))
+            .expect("omitted worker cwd");
+        assert_eq!(omitted_worker.cwd, "/tmp/cwd-proj-root");
+        assert_eq!(omitted_worker.autonomy, "auto");
+
+        let (dot_worker, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": "."
+            }))
+            .expect("dot worker cwd");
+        assert_eq!(dot_worker.cwd, "/tmp/cwd-proj-root");
+
+        let (omitted_pm, _) = db
             .create_session(&json!({
                 "projectId": proj.id,
                 "provider": "claude",
                 "role": "pm"
             }))
-            .expect("omitted cwd");
-        assert_eq!(omitted.cwd, "/tmp/cwd-proj-root");
+            .expect("omitted pm cwd");
+        assert_eq!(omitted_pm.cwd, ".");
+        assert_eq!(omitted_pm.autonomy, "read_only");
 
-        let (dot_cwd, _) = db
+        let (dot_pm, _) = db
             .create_session(&json!({
                 "projectId": proj.id,
                 "provider": "claude",
                 "role": "pm",
                 "cwd": "."
             }))
-            .expect("dot cwd");
-        assert_eq!(dot_cwd.cwd, "/tmp/cwd-proj-root");
+            .expect("dot pm cwd");
+        assert_eq!(dot_pm.cwd, ".");
+        assert_eq!(dot_pm.autonomy, "read_only");
 
         let (explicit, _) = db
             .create_session(&json!({
@@ -4186,6 +4253,40 @@ mod tests {
             }))
             .expect("no project");
         assert_eq!(no_project.cwd, ".");
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("af-pm-leader-db-{}", crate::write::new_uuid()));
+        let data_dir = tmp_dir.join("data");
+        std::fs::create_dir_all(&data_dir).expect("mkdir data");
+        let file_db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("file db");
+        let (f_proj, _) = file_db
+            .create_project(&json!({
+                "name": "file-proj",
+                "path": "/tmp/file-proj-root"
+            }))
+            .expect("create file project");
+        let expected_leader = super::resolve_leader_project_workspace_path(&data_dir, &f_proj.id);
+        let (pm_file, _) = file_db
+            .create_session(&json!({
+                "projectId": f_proj.id,
+                "provider": "claude",
+                "role": "pm"
+            }))
+            .expect("create pm on file db");
+        assert_eq!(pm_file.autonomy, "read_only");
+        assert_eq!(pm_file.cwd, expected_leader.display().to_string());
+        let (pm_file_repo_cwd, _) = file_db
+            .create_session(&json!({
+                "projectId": f_proj.id,
+                "provider": "codex",
+                "role": "pm",
+                "cwd": "/tmp/file-proj-root"
+            }))
+            .expect("pm with repo cwd resolves to leader dir");
+        assert_eq!(pm_file_repo_cwd.autonomy, "read_only");
+        assert_eq!(pm_file_repo_cwd.cwd, expected_leader.display().to_string());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
 
         assert_eq!(
             super::resolve_session_cwd_from_project(
