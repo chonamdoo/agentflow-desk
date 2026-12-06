@@ -729,7 +729,8 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(st, StatusCode::OK);
+    assert!(bad_pack.get("result").is_none());
     assert_eq!(bad_pack["error"]["code"], -32602);
     assert_eq!(bad_pack["error"]["data"]["code"], "invalid_token_cap");
 
@@ -749,7 +750,8 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(st, StatusCode::OK);
+    assert!(bad_estop.get("result").is_none());
     assert_eq!(bad_estop["error"]["code"], -32602);
     assert_eq!(bad_estop["error"]["data"]["code"], "invalid_estop_flag");
 
@@ -798,7 +800,7 @@ async fn mcp_memory_pack_skills_list_conflict_redaction_and_estop_validation() {
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(st, StatusCode::OK);
     assert_eq!(conflict_resp["error"]["code"], -32009);
     assert_eq!(conflict_resp["error"]["data"]["code"], "skill_pin_conflict");
     assert!(conflict_resp.get("result").is_none());
