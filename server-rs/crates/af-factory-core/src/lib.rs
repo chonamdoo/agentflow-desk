@@ -9,10 +9,11 @@ pub mod state;
 pub mod vision;
 
 pub use checks::{
-    CiCheckConclusion, CiCheckRun, CiSnapshot, DiffIntegrity, GatePolicy,
+    CiCheckConclusion, CiCheckRun, CiSnapshot, DiffIntegrity, GatePolicy, ReviewManifest,
     build_protected_path_policy, build_protected_path_policy_with_vision, check_protected_paths,
     classify_by_labels, counts_as_consecutive_failure, evaluate_ci, evaluate_gates,
-    evaluate_gates_with_vision, is_issue_eligible_for_intake, is_protected_path,
+    evaluate_gates_with_manifest, evaluate_gates_with_vision,
+    evaluate_gates_with_vision_and_manifest, is_issue_eligible_for_intake, is_protected_path,
     is_protected_path_with_vision, is_transient_start_code, is_trusted_author, sort_queued_items,
 };
 pub use events::{

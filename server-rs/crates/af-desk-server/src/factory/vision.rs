@@ -5,8 +5,8 @@ use std::path::{Component, Path, PathBuf};
 use af_desk_db::write::new_uuid;
 use af_factory_core::checks::GateEvalInput;
 use af_factory_core::{
-    FactoryLimits, GatePolicy, GateReport, VisionProtectedPathError, evaluate_gates,
-    merge_protected_paths_into_limits, parse_vision_protected_paths,
+    FactoryLimits, GatePolicy, GateReport, ReviewManifest, VisionProtectedPathError,
+    evaluate_gates_with_manifest, merge_protected_paths_into_limits, parse_vision_protected_paths,
 };
 use http::StatusCode;
 use thiserror::Error;
@@ -568,6 +568,12 @@ pub struct ProjectDiffGateInput<'a> {
 pub fn evaluate_project_diff_gates(
     input: &ProjectDiffGateInput<'_>,
 ) -> Result<GateReport, VisionPolicyError> {
+    Ok(evaluate_project_diff_gates_with_manifest(input)?.0)
+}
+
+pub fn evaluate_project_diff_gates_with_manifest(
+    input: &ProjectDiffGateInput<'_>,
+) -> Result<(GateReport, ReviewManifest), VisionPolicyError> {
     let resolved = resolve_project_effective_limits(
         input.project_root,
         input.configured_vision_path,
@@ -577,7 +583,7 @@ pub fn evaluate_project_diff_gates(
         return Err(VisionPolicyError::VisionRequired);
     }
     let gate_policy = GatePolicy::default();
-    Ok(evaluate_gates(&GateEvalInput {
+    Ok(evaluate_gates_with_manifest(&GateEvalInput {
         base_sha: input.base_sha,
         head_sha: input.head_sha,
         diff_text: input.diff_text,

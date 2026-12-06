@@ -6,22 +6,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use af_desk_db::factory::FactoryItemStateRow;
+use af_desk_db::factory::{
+    FactoryInboxNoticeInput, FactoryItemStateRow, FactoryReviewGateReportInput,
+};
 use af_desk_db::models::ProjectRecord;
 use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::new_uuid;
 use af_desk_db::{DbError, DeskDb};
 use af_factory_core::{
-    AutonomyMode, DiffIntegrity, Effect, FactoryLimits, GateReport, HeldPreviousStage, HeldReason,
-    InboxKind, ItemEvent, ItemStage, ItemState, LocalDay, LoopPhase, LoopState, Observations,
-    PauseReason, PrRef, RunDesired, RunEndOutcome, StageData, StopReason, Timestamp,
-    VerifySubstage, WaitingKind, WorkType, admit_issue, classify_by_labels,
-    is_issue_eligible_for_intake, is_transient_start_code, is_trusted_author,
-    plan as plan_factory_effects, sort_queued_items,
+    AutonomyMode, CiStatus, DiffIntegrity, Effect, FactoryLimits, GateReport, HeldPreviousStage,
+    HeldReason, InboxKind, InboxPriority, ItemEvent, ItemStage, ItemState, LocalDay, LoopPhase,
+    LoopState, Observations, PauseReason, PrRef, ReviewManifest, RunDesired, RunEndOutcome,
+    StageData, StopReason, Timestamp, VerifySubstage, WaitingKind, WorkType, admit_issue,
+    classify_by_labels, evaluate_ci, is_issue_eligible_for_intake, is_transient_start_code,
+    is_trusted_author, plan as plan_factory_effects, sort_queued_items,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
@@ -34,8 +37,8 @@ use crate::factory::ports::{
     PrSnapshot, PrState, ProjectRef, RepoRef, RunId, StartOutcome, StartRequest,
 };
 use crate::factory::vision::{
-    DEFAULT_VISION_REL_PATH, ProjectDiffGateInput, VisionPolicyError, evaluate_project_diff_gates,
-    resolve_project_effective_limits,
+    DEFAULT_VISION_REL_PATH, ProjectDiffGateInput, VisionPolicyError,
+    evaluate_project_diff_gates_with_manifest, resolve_project_effective_limits,
 };
 use crate::features::af_cli::attach::AfAttachSupervisor;
 use crate::routes_batch1::run_db;
@@ -119,6 +122,82 @@ impl FactoryLoopConfig {
     }
 }
 
+pub struct DbInboxPort {
+    db: Arc<DeskDb>,
+}
+
+impl DbInboxPort {
+    pub fn new(db: Arc<DeskDb>) -> Self {
+        Self { db }
+    }
+}
+
+impl InboxPort for DbInboxPort {
+    fn raise<'a>(&'a self, notice: InboxNotice) -> PortFuture<'a, Result<(), PortError>> {
+        Box::pin(async move {
+            let db = Arc::clone(&self.db);
+            run_db(&db, move |conn| {
+                let wire_kind = match &notice.kind {
+                    InboxKind::ReadyToMerge => "pr_review",
+                    InboxKind::Held { .. } => "conflict",
+                    InboxKind::LoopPaused { .. } => "message",
+                };
+                let priority = match notice.priority {
+                    InboxPriority::High => "high",
+                    InboxPriority::Normal => "normal",
+                };
+                conn.raise_factory_inbox_notice(&FactoryInboxNoticeInput {
+                    project_id: &notice.project_id,
+                    item_id: &notice.item_id,
+                    core_kind: &notice.kind,
+                    wire_kind,
+                    priority,
+                    title: &notice.title,
+                    body: notice.detail.as_deref(),
+                    pr: None,
+                })
+                .map(|_| ())
+            })
+            .await
+            .map_err(|err| PortError::Io(err.to_string()))
+        })
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        project_id: &'a str,
+        item_id: &'a str,
+    ) -> PortFuture<'a, Result<(), PortError>> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        Box::pin(async move {
+            let db = Arc::clone(&self.db);
+            run_db(&db, move |conn| {
+                conn.resolve_factory_inbox_notice(&pid, &iid).map(|_| ())
+            })
+            .await
+            .map_err(|err| PortError::Io(err.to_string()))
+        })
+    }
+
+    fn open_kind<'a>(
+        &'a self,
+        project_id: &'a str,
+        item_id: &'a str,
+    ) -> PortFuture<'a, Result<Option<InboxKind>, PortError>> {
+        let pid = project_id.to_string();
+        let iid = item_id.to_string();
+        Box::pin(async move {
+            let db = Arc::clone(&self.db);
+            run_db(&db, move |conn| {
+                conn.get_open_factory_inbox_kind(&pid, &iid)
+            })
+            .await
+            .map_err(|err| PortError::Io(err.to_string()))
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct NoopInboxPort;
 
@@ -174,6 +253,11 @@ pub struct PassReport {
     pub runs_completed: usize,
     pub published_prs: usize,
     pub aborted_runs: usize,
+    pub gates_evaluated: usize,
+    pub ready_items: usize,
+    pub head_moves: usize,
+    pub inbox_raised: usize,
+    pub inbox_resolved: usize,
     pub rolled_new_day: bool,
     pub gh_calls_attempted: bool,
 }
@@ -203,6 +287,11 @@ struct PassProgress {
     runs_completed: usize,
     published_prs: usize,
     aborted_runs: usize,
+    gates_evaluated: usize,
+    ready_items: usize,
+    head_moves: usize,
+    inbox_raised: usize,
+    inbox_resolved: usize,
     rolled_new_day: bool,
     gh_calls_attempted: bool,
 }
@@ -225,6 +314,7 @@ struct PassWorkCtx<'a> {
     now_rfc3339: &'a str,
     gh_repo: GhRepoState<'a>,
     observed_issues: &'a BTreeMap<u64, IssueSnapshot>,
+    observed_prs: &'a BTreeMap<u64, PrSnapshot>,
     loop_state: &'a mut LoopState,
     progress: &'a mut PassProgress,
     last_error: &'a mut Option<String>,
@@ -266,6 +356,11 @@ impl PassProgress {
             runs_completed: self.runs_completed,
             published_prs: self.published_prs,
             aborted_runs: self.aborted_runs,
+            gates_evaluated: self.gates_evaluated,
+            ready_items: self.ready_items,
+            head_moves: self.head_moves,
+            inbox_raised: self.inbox_raised,
+            inbox_resolved: self.inbox_resolved,
             rolled_new_day: self.rolled_new_day,
             gh_calls_attempted: self.gh_calls_attempted,
         }
@@ -984,6 +1079,7 @@ impl FactorySupervisor {
                 StopReason::GlobalKillSwitch | StopReason::ProjectKillSwitch
             ) {
                 let empty_issues = BTreeMap::new();
+                let empty_prs = BTreeMap::new();
                 let mut err_slot = None;
                 let mut dirty = false;
                 let mut abort_ctx = PassWorkCtx {
@@ -997,6 +1093,7 @@ impl FactorySupervisor {
                     now_rfc3339: &now_rfc3339,
                     gh_repo: GhRepoState::Unconfigured,
                     observed_issues: &empty_issues,
+                    observed_prs: &empty_prs,
                     loop_state: &mut loop_state,
                     progress: &mut progress,
                     last_error: &mut err_slot,
@@ -1319,6 +1416,107 @@ impl FactorySupervisor {
             let mut current_rev = row.rev;
             let mut current_state = row.state.clone();
 
+            if matches!(
+                current_state.stage(),
+                ItemStage::Ready | ItemStage::Held | ItemStage::Verifying
+            ) && let Some(pr) = current_state.attached_pr()
+            {
+                let merged_sha = if let Some(pr_snap) = observed_prs.get(&pr.number)
+                    && pr_snap.state == PrState::Merged
+                {
+                    let sha = pr_snap.head_sha.trim();
+                    if sha.is_empty() {
+                        Some(pr.head_sha.clone())
+                    } else {
+                        Some(sha.to_string())
+                    }
+                } else if let Some(board) = board_snapshot.as_ref()
+                    && let Some(bp) = board
+                        .prs
+                        .iter()
+                        .find(|entry| entry.number == pr.number && entry.merged)
+                {
+                    let sha = bp.sha.trim();
+                    if sha.is_empty() {
+                        Some(pr.head_sha.clone())
+                    } else {
+                        Some(sha.to_string())
+                    }
+                } else {
+                    None
+                };
+                if let Some(sha) = merged_sha {
+                    if let Some(report) = self
+                        .check_mid_pass_or_stop(project_id, &entry, &worker, &now_rfc3339, progress)
+                        .await?
+                    {
+                        return Ok(report);
+                    }
+                    match self
+                        .apply_event_or_skip(
+                            project_id,
+                            &row.id,
+                            current_rev,
+                            ItemEvent::MergedObserved {
+                                sha,
+                                watch_main_ci: false,
+                                at: now,
+                            },
+                            &now_rfc3339,
+                        )
+                        .await?
+                    {
+                        Some(updated) => {
+                            entry.clear_publish_failures(&row.id);
+                            current_rev = updated.rev;
+                            current_state = updated.state.clone();
+                            *row = updated;
+                            progress.cleanup_events = progress.cleanup_events.saturating_add(1);
+                        }
+                        None => continue,
+                    }
+                }
+            }
+
+            if current_state.is_terminal() {
+                continue;
+            }
+
+            if let Some(pr) = current_state.attached_pr()
+                && let Some(pr_snap) = observed_prs.get(&pr.number)
+                && pr_snap.state == PrState::Closed
+            {
+                if let Some(report) = self
+                    .check_mid_pass_or_stop(project_id, &entry, &worker, &now_rfc3339, progress)
+                    .await?
+                {
+                    return Ok(report);
+                }
+                match self
+                    .apply_event_or_skip(
+                        project_id,
+                        &row.id,
+                        current_rev,
+                        ItemEvent::PrClosedObserved,
+                        &now_rfc3339,
+                    )
+                    .await?
+                {
+                    Some(updated) => {
+                        entry.clear_publish_failures(&row.id);
+                        current_rev = updated.rev;
+                        current_state = updated.state.clone();
+                        *row = updated;
+                        progress.cleanup_events = progress.cleanup_events.saturating_add(1);
+                    }
+                    None => continue,
+                }
+            }
+
+            if current_state.is_terminal() {
+                continue;
+            }
+
             let matches_project_repo = current_state.issue.repo != "local"
                 && repo
                     .as_ref()
@@ -1346,41 +1544,6 @@ impl FactorySupervisor {
                         &row.id,
                         current_rev,
                         ItemEvent::IssueClosedObserved,
-                        &now_rfc3339,
-                    )
-                    .await?
-                {
-                    Some(updated) => {
-                        entry.clear_publish_failures(&row.id);
-                        current_rev = updated.rev;
-                        current_state = updated.state.clone();
-                        *row = updated;
-                        progress.cleanup_events = progress.cleanup_events.saturating_add(1);
-                    }
-                    None => continue,
-                }
-            }
-
-            if current_state.is_terminal() {
-                continue;
-            }
-
-            if let Some(pr) = current_state.attached_pr()
-                && let Some(pr_snap) = observed_prs.get(&pr.number)
-                && pr_snap.state == PrState::Closed
-            {
-                if let Some(report) = self
-                    .check_mid_pass_or_stop(project_id, &entry, &worker, &now_rfc3339, progress)
-                    .await?
-                {
-                    return Ok(report);
-                }
-                match self
-                    .apply_event_or_skip(
-                        project_id,
-                        &row.id,
-                        current_rev,
-                        ItemEvent::PrClosedObserved,
                         &now_rfc3339,
                     )
                     .await?
@@ -1451,7 +1614,7 @@ impl FactorySupervisor {
             (Some(repo_ref), Some(_)) => GhRepoState::Ready(repo_ref),
         };
 
-        if let Some(board) = board_snapshot.as_ref() {
+        {
             let mut work_ctx = PassWorkCtx {
                 project_id,
                 project: &project,
@@ -1463,13 +1626,14 @@ impl FactorySupervisor {
                 now_rfc3339: &now_rfc3339,
                 gh_repo,
                 observed_issues: &observed_issues,
+                observed_prs: &observed_prs,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
                 last_error: &mut last_gh_error,
                 board_dirty: &mut board_dirty,
             };
             match self
-                .process_active_board_items(&mut work_ctx, &mut items, board)
+                .process_active_board_items(&mut work_ctx, &mut items, board_snapshot.as_ref())
                 .await?
             {
                 StartCallResult::Stopped(report) => return Ok(report),
@@ -1569,6 +1733,7 @@ impl FactorySupervisor {
                 now_rfc3339: &now_rfc3339,
                 gh_repo,
                 observed_issues: &observed_issues,
+                observed_prs: &observed_prs,
                 loop_state: &mut loop_state,
                 progress: &mut progress,
                 last_error: &mut last_gh_error,
@@ -1601,6 +1766,14 @@ impl FactorySupervisor {
         let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
         loop_state.active_builds = count_active_builds(&core_items);
         loop_state.open_prs = count_open_prs(&core_items);
+        let (inbox_raised, inbox_resolved, inbox_err) = self
+            .reconcile_inboxes(project_id, &items, &loop_state, &limits, now)
+            .await;
+        progress.inbox_raised = progress.inbox_raised.saturating_add(inbox_raised);
+        progress.inbox_resolved = progress.inbox_resolved.saturating_add(inbox_resolved);
+        if let Some(err) = inbox_err {
+            record_error(&mut last_gh_error, err);
+        }
         let phase = loop_state.compute_phase(&core_items, &limits);
 
         let mut next_loop = Map::new();
@@ -1775,8 +1948,9 @@ impl FactorySupervisor {
         &self,
         ctx: &mut PassWorkCtx<'_>,
         items: &mut [FactoryItemStateRow],
-        board: &BoardSnapshot,
+        board: Option<&BoardSnapshot>,
     ) -> Result<StartCallResult, String> {
+        let mut stepped: HashSet<String> = HashSet::new();
         for idx in 0..items.len() {
             if matches!(
                 items[idx].state.data,
@@ -1788,17 +1962,51 @@ impl FactorySupervisor {
                 if let Some(report) = self.process_verifying_gates(ctx, &mut items[idx]).await? {
                     return Ok(StartCallResult::Stopped(report));
                 }
+                stepped.insert(items[idx].id.clone());
                 recompute_loop_counts(ctx.loop_state, items);
             }
         }
         for idx in 0..items.len() {
-            if matches!(
-                items[idx].state.data,
-                StageData::Verifying {
-                    substage: VerifySubstage::Publish,
-                    ..
+            if !stepped.contains(&items[idx].id)
+                && matches!(
+                    items[idx].state.data,
+                    StageData::Verifying {
+                        substage: VerifySubstage::Ci,
+                        ..
+                    }
+                )
+            {
+                if let Some(report) = self.process_verifying_ci(ctx, &mut items[idx]).await? {
+                    return Ok(StartCallResult::Stopped(report));
                 }
-            ) {
+                stepped.insert(items[idx].id.clone());
+                recompute_loop_counts(ctx.loop_state, items);
+            }
+        }
+        for idx in 0..items.len() {
+            if !stepped.contains(&items[idx].id)
+                && matches!(items[idx].state.data, StageData::Ready { .. })
+            {
+                if let Some(report) = self.process_ready_item(ctx, &mut items[idx]).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                stepped.insert(items[idx].id.clone());
+                recompute_loop_counts(ctx.loop_state, items);
+            }
+        }
+        let Some(board) = board else {
+            return Ok(StartCallResult::Continued);
+        };
+        for idx in 0..items.len() {
+            if !stepped.contains(&items[idx].id)
+                && matches!(
+                    items[idx].state.data,
+                    StageData::Verifying {
+                        substage: VerifySubstage::Publish,
+                        ..
+                    }
+                )
+            {
                 if let Some(report) = self
                     .process_verifying_publish(ctx, &mut items[idx], board)
                     .await?
@@ -1856,33 +2064,59 @@ impl FactorySupervisor {
     ) -> Result<Option<PassReport>, String> {
         let StageData::Verifying {
             substage: VerifySubstage::Gates,
+            run,
             pr: Some(pr),
             ..
         } = &row.state.data
         else {
             return Ok(None);
         };
-        let head_sha = pr.head_sha.clone();
+        let run_id = run.clone();
+        let pr_number = pr.number;
+        let mut head_sha = pr.head_sha.clone();
         if let Some(report) = self.mid_pass_stop(ctx).await? {
             return Ok(Some(report));
         }
 
+        if let Some(next_sha) = detect_open_pr_head_drift(ctx.observed_prs, pr_number, &head_sha) {
+            if !self
+                .apply_row_event(
+                    ctx,
+                    row,
+                    ItemEvent::HeadMoved {
+                        sha: next_sha.clone(),
+                    },
+                )
+                .await?
+            {
+                return Ok(None);
+            }
+            ctx.progress.head_moves = ctx.progress.head_moves.saturating_add(1);
+            head_sha = next_sha;
+        }
+
         let project_root = Path::new(&ctx.project.path);
-        let report = match resolve_project_effective_limits(
+        let (report, manifest) = match resolve_project_effective_limits(
             project_root,
             &ctx.project.vision_path,
             ctx.limits,
         ) {
             Err(err) => {
                 record_error(ctx.last_error, err.to_string());
-                fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha)
+                (
+                    fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha),
+                    None,
+                )
             }
             Ok(resolved) if !(resolved.vision_exists && resolved.vision_non_empty) => {
                 record_error(
                     ctx.last_error,
                     VisionPolicyError::VisionRequired.to_string(),
                 );
-                fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha)
+                (
+                    fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha),
+                    None,
+                )
             }
             Ok(_) => {
                 let base_branch = ctx
@@ -1908,7 +2142,7 @@ impl FactorySupervisor {
                 if let Some(report) = self.mid_pass_stop(ctx).await? {
                     return Ok(Some(report));
                 }
-                match evaluate_project_diff_gates(&ProjectDiffGateInput {
+                match evaluate_project_diff_gates_with_manifest(&ProjectDiffGateInput {
                     project_root,
                     configured_vision_path: &ctx.project.vision_path,
                     base_limits: ctx.limits,
@@ -1918,16 +2152,22 @@ impl FactorySupervisor {
                     expected_paths: None,
                     diff_truncated: false,
                 }) {
-                    Ok(report) => report,
+                    Ok((report, manifest)) => (report, Some(manifest)),
                     Err(err) => {
                         record_error(ctx.last_error, err.to_string());
-                        fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha)
+                        (
+                            fail_closed_vision_gate_report(&ctx.project.vision_path, head_sha),
+                            None,
+                        )
                     }
                 }
             }
         };
 
-        let _ = self
+        self.persist_gate_report(ctx, &row.id, &run_id, &report, manifest.as_ref())
+            .await?;
+
+        if self
             .apply_row_event(
                 ctx,
                 row,
@@ -1936,8 +2176,190 @@ impl FactorySupervisor {
                     at: ctx.now,
                 },
             )
-            .await?;
+            .await?
+        {
+            ctx.progress.gates_evaluated = ctx.progress.gates_evaluated.saturating_add(1);
+        }
         Ok(None)
+    }
+
+    async fn persist_gate_report(
+        &self,
+        ctx: &PassWorkCtx<'_>,
+        item_id: &str,
+        run_id: &str,
+        report: &GateReport,
+        manifest: Option<&ReviewManifest>,
+    ) -> Result<(), String> {
+        let report_json = json!({
+            "gateReport": report,
+            "manifest": manifest,
+        });
+        let manifest_sha256 = if let Some(manifest) = manifest {
+            manifest.canonical_sha256()
+        } else {
+            let encoded = serde_json::to_vec(&report_json).map_err(|err| err.to_string())?;
+            let digest = Sha256::digest(&encoded);
+            format!("{digest:x}")
+        };
+        let project_id = ctx.project_id.to_string();
+        let item_id = item_id.to_string();
+        let run_id = run_id.to_string();
+        let head_sha = report.head_sha.clone();
+        let created_at = ctx.now_rfc3339.to_string();
+        run_db(&self.db, move |db| {
+            db.upsert_factory_review_gate_report(&FactoryReviewGateReportInput {
+                project_id: &project_id,
+                item_id: &item_id,
+                run_id: &run_id,
+                head_sha: &head_sha,
+                manifest_sha256: &manifest_sha256,
+                report_json: &report_json,
+                mode: "enforce",
+                created_at: &created_at,
+            })
+        })
+        .await
+        .map(|_| ())
+        .map_err(|err| err.to_string())
+    }
+
+    async fn process_verifying_ci(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        row: &mut FactoryItemStateRow,
+    ) -> Result<Option<PassReport>, String> {
+        let StageData::Verifying {
+            substage: VerifySubstage::Ci,
+            pr: Some(pr),
+            ci_wait_since,
+            ..
+        } = &row.state.data
+        else {
+            return Ok(None);
+        };
+        let pr_number = pr.number;
+        let head_sha = pr.head_sha.clone();
+        let wait_since = ci_wait_since.unwrap_or(ctx.now);
+        if let Some(report) = self.mid_pass_stop(ctx).await? {
+            return Ok(Some(report));
+        }
+
+        let Some(pr_snap) = ctx.observed_prs.get(&pr_number) else {
+            return Ok(None);
+        };
+        if let Some(next_sha) = detect_open_pr_head_drift(ctx.observed_prs, pr_number, &head_sha) {
+            if self
+                .apply_row_event(ctx, row, ItemEvent::HeadMoved { sha: next_sha })
+                .await?
+            {
+                ctx.progress.head_moves = ctx.progress.head_moves.saturating_add(1);
+            }
+            return Ok(None);
+        }
+        if pr_snap.state != PrState::Open {
+            return Ok(None);
+        }
+
+        let status = evaluate_ci(&pr_snap.checks, wait_since, ctx.now, ctx.limits);
+        if status == CiStatus::Pending {
+            return Ok(None);
+        }
+        if self
+            .apply_row_event(ctx, row, ItemEvent::CiObserved { status })
+            .await?
+            && matches!(row.state.data, StageData::Ready { .. })
+        {
+            ctx.progress.ready_items = ctx.progress.ready_items.saturating_add(1);
+        }
+        Ok(None)
+    }
+
+    async fn process_ready_item(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        row: &mut FactoryItemStateRow,
+    ) -> Result<Option<PassReport>, String> {
+        let StageData::Ready { pr, head_sha, .. } = &row.state.data else {
+            return Ok(None);
+        };
+        let pr_number = pr.number;
+        let current_head = head_sha.clone();
+        if let Some(report) = self.mid_pass_stop(ctx).await? {
+            return Ok(Some(report));
+        }
+
+        if let Some(next_sha) =
+            detect_open_pr_head_drift(ctx.observed_prs, pr_number, &current_head)
+            && self
+                .apply_row_event(ctx, row, ItemEvent::HeadMoved { sha: next_sha })
+                .await?
+        {
+            ctx.progress.head_moves = ctx.progress.head_moves.saturating_add(1);
+        }
+        Ok(None)
+    }
+
+    async fn reconcile_inboxes(
+        &self,
+        project_id: &str,
+        items: &[FactoryItemStateRow],
+        loop_state: &LoopState,
+        limits: &FactoryLimits,
+        now: Timestamp,
+    ) -> (usize, usize, Option<String>) {
+        let mut raised = 0usize;
+        let mut resolved = 0usize;
+        let mut first_error = None;
+        for row in items {
+            let open_kind = match self.ports.inbox.open_kind(project_id, &row.id).await {
+                Ok(kind) => kind,
+                Err(err) => {
+                    record_error(&mut first_error, err.to_string());
+                    continue;
+                }
+            };
+            let obs = Observations {
+                now,
+                board_run: None,
+                pr_obs: None,
+                item_spend_usd: None,
+                open_inbox: open_kind,
+            };
+            let effects = plan_factory_effects(&row.state, loop_state, limits, &obs);
+            for effect in effects {
+                match effect {
+                    Effect::ResolveInbox { item_id } => {
+                        match self.ports.inbox.resolve(project_id, &item_id).await {
+                            Ok(()) => {
+                                resolved = resolved.saturating_add(1);
+                            }
+                            Err(err) => {
+                                record_error(&mut first_error, err.to_string());
+                            }
+                        }
+                    }
+                    Effect::RaiseInbox {
+                        item_id,
+                        kind,
+                        priority,
+                    } => {
+                        let notice =
+                            build_inbox_notice(project_id, &row.state, &item_id, kind, priority);
+                        match self.ports.inbox.raise(notice).await {
+                            Ok(()) => {
+                                raised = raised.saturating_add(1);
+                            }
+                            Err(err) => {
+                                record_error(&mut first_error, err.to_string());
+                            }
+                        }
+                    }
+                    Effect::AfStart { .. } | Effect::AfPublish { .. } | Effect::AfAbort { .. } => {}
+                }
+            }
+        }
+        (raised, resolved, first_error)
     }
 
     async fn process_verifying_publish(
@@ -2554,6 +2976,101 @@ impl FactorySupervisor {
         .map_err(|err| err.to_string())?;
         sync_db_events_and_notify(&self.db, &self.realtime).await;
         Ok(())
+    }
+}
+
+fn detect_open_pr_head_drift(
+    observed_prs: &BTreeMap<u64, PrSnapshot>,
+    pr_number: u64,
+    current_head: &str,
+) -> Option<String> {
+    let pr_snap = observed_prs.get(&pr_number)?;
+    if pr_snap.state != PrState::Open {
+        return None;
+    }
+    let trimmed = pr_snap.head_sha.trim();
+    if trimmed.is_empty() || trimmed == current_head {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn build_inbox_notice(
+    project_id: &str,
+    item: &ItemState,
+    item_id: &str,
+    kind: InboxKind,
+    priority: InboxPriority,
+) -> InboxNotice {
+    let pr_detail = item
+        .attached_pr()
+        .map(|pr| format!("PR #{}: {} ({})", pr.number, pr.url, pr.head_sha));
+    let held_gates = match &item.data {
+        StageData::Held { previous, .. } => match previous.as_ref() {
+            HeldPreviousStage::Verifying { gates, .. } => gates.as_ref(),
+            _ => None,
+        },
+        _ => None,
+    };
+    let (title, detail) = match kind {
+        InboxKind::ReadyToMerge => (
+            format!("병합 대기: #{} {}", item.issue.number, item.issue.title),
+            pr_detail,
+        ),
+        InboxKind::Held { reason } => {
+            let reason_label = match reason {
+                HeldReason::ProtectedPath => "보호 경로 수정",
+                HeldReason::TooLarge => "변경량 초과",
+                HeldReason::DiffIncomplete => "diff 검증 불가",
+                HeldReason::CiRed => "CI 실패",
+                HeldReason::ItemBudget => "예산 한도",
+                HeldReason::NeedsHuman => "사람 응답 대기",
+                HeldReason::PublishFailed => "PR 생성 실패",
+                HeldReason::IssueClosed => "이슈 닫힘",
+            };
+            let title = format!(
+                "확인 필요 ({reason_label}): #{} {}",
+                item.issue.number, item.issue.title
+            );
+            let reason_detail = match reason {
+                HeldReason::ProtectedPath => held_gates
+                    .filter(|g| !g.protected_paths.is_empty())
+                    .map(|g| format!("보호 경로: {}", g.protected_paths.join(", "))),
+                HeldReason::TooLarge => held_gates.map(|g| {
+                    format!(
+                        "변경량: {}줄 / {}파일",
+                        g.reviewable_lines, g.reviewable_files
+                    )
+                }),
+                HeldReason::DiffIncomplete => Some("diff가 잘렸거나 불완전합니다".to_string()),
+                HeldReason::CiRed => Some("PR CI 체크가 실패했습니다".to_string()),
+                HeldReason::ItemBudget => Some("이슈 단위 예산 상한에 도달했습니다".to_string()),
+                HeldReason::NeedsHuman => {
+                    Some("작업 에이전트가 사람 응답을 기다립니다".to_string())
+                }
+                HeldReason::PublishFailed => Some("PR 게시에 실패했습니다".to_string()),
+                HeldReason::IssueClosed => Some("원본 이슈가 닫혔습니다".to_string()),
+            };
+            let detail = match (reason_detail, pr_detail) {
+                (Some(r), Some(p)) => Some(format!("{r}\n{p}")),
+                (Some(r), None) => Some(r),
+                (None, Some(p)) => Some(p),
+                (None, None) => None,
+            };
+            (title, detail)
+        }
+        InboxKind::LoopPaused { reason } => (
+            format!("공장 루프 일시 정지: {reason:?}"),
+            Some(format!("이슈 #{}", item.issue.number)),
+        ),
+    };
+    InboxNotice {
+        project_id: project_id.to_string(),
+        item_id: item_id.to_string(),
+        kind,
+        priority,
+        title,
+        detail,
     }
 }
 
@@ -5167,5 +5684,208 @@ mod tests {
         let items = h.db.list_factory_item_states(&h.project_id).expect("items");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].state.stage(), ItemStage::Queued);
+    }
+
+    #[tokio::test]
+    async fn s7_ci_grace_period_red_hold_and_merged_resolve_with_db_inbox() {
+        use af_factory_core::{CiCheckConclusion, CiCheckRun, CiSnapshot, TrustKind};
+
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "s7-ci-and-db-inbox",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let sup_db = FactorySupervisor::new(
+            Arc::clone(&h.db),
+            h.data_dir.clone(),
+            h.host_state.mode_handle(),
+            Arc::clone(&h.realtime),
+            FactoryPorts {
+                github: h.gh.clone(),
+                af: h.af.clone(),
+                clock: h.clock.clone(),
+                inbox: Arc::new(DbInboxPort::new(Arc::clone(&h.db))),
+            },
+            FactoryLoopConfig {
+                pass_interval: Duration::from_millis(50),
+                intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+                viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+                spawn_background_tasks: false,
+            },
+            shutdown_rx,
+        );
+
+        let seed_ci = |num: u64, sha: &str, ci: CiSnapshot| {
+            let issue_snap = sample_issue(num, "maintainer", &format!("Item #{num}"), base_ts);
+            let pr = PrRef {
+                number: num,
+                url: format!("https://github.com/acme/demo/pull/{num}"),
+                head_sha: sha.to_string(),
+            };
+            let report = GateReport {
+                passed: true,
+                head_sha: sha.to_string(),
+                reviewable_lines: 2,
+                reviewable_files: 1,
+                protected_paths: vec![],
+                diff_integrity: DiffIntegrity::Complete,
+                failure_reason: None,
+            };
+            let item = ItemState {
+                id: format!("s7-{num}"),
+                issue: issue_snap.to_issue_ref(&h.repo_ref),
+                work_type: Some(WorkType::Bug),
+                trust: Some(TrustKind::Trusted),
+                last_request_id: Some(format!("req-{num}")),
+                protected_touched: false,
+                retry_count: 0,
+                data: StageData::Verifying {
+                    substage: VerifySubstage::Ci,
+                    run: format!("run-{num}"),
+                    done_sha: sha.to_string(),
+                    pr: Some(pr),
+                    gates: Some(report),
+                    ci_wait_since: Some(base_ts),
+                },
+            };
+            h.db.insert_factory_item_from_issue(
+                &h.project_id,
+                &item,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some(format!("req-{num}")),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .expect("seed ci item");
+            h.gh.upsert_pr(
+                &h.repo_ref,
+                PrSnapshot {
+                    number: num,
+                    url: format!("https://github.com/acme/demo/pull/{num}"),
+                    state: PrState::Open,
+                    head_sha: sha.to_string(),
+                    mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                    checks: ci,
+                },
+            );
+        };
+
+        let sha_grace = "a".repeat(40);
+        let sha_red = "b".repeat(40);
+        seed_ci(601, &sha_grace, CiSnapshot::default());
+        seed_ci(
+            602,
+            &sha_red,
+            CiSnapshot {
+                checks: vec![CiCheckRun {
+                    name: "unit".to_string(),
+                    conclusion: CiCheckConclusion::Failure,
+                }],
+            },
+        );
+
+        let r1 = sup_db
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("pass 1");
+        assert_eq!(r1.ready_items, 0);
+        assert_eq!(r1.inbox_raised, 1);
+        let row_grace_1 =
+            h.db.get_factory_item_state(&h.project_id, "s7-601")
+                .expect("get 601")
+                .expect("601 exists");
+        assert_eq!(row_grace_1.state.stage(), ItemStage::Verifying);
+        let row_red =
+            h.db.get_factory_item_state(&h.project_id, "s7-602")
+                .expect("get 602")
+                .expect("602 exists");
+        assert!(matches!(
+            row_red.state.data,
+            StageData::Held {
+                reason: HeldReason::CiRed,
+                ..
+            }
+        ));
+        assert_eq!(
+            h.db.get_open_factory_inbox_kind(&h.project_id, "s7-602")
+                .expect("open 602"),
+            Some(InboxKind::Held {
+                reason: HeldReason::CiRed
+            })
+        );
+
+        let grace_secs =
+            i64::try_from(FactoryLimits::default().ci_grace_seconds).expect("ci_grace_seconds");
+        h.clock.advance(grace_secs + 5);
+        let r2 = sup_db
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("pass 2");
+        assert_eq!(r2.ready_items, 1);
+        assert_eq!(r2.inbox_raised, 1);
+        let row_ready =
+            h.db.get_factory_item_state(&h.project_id, "s7-601")
+                .expect("get 601")
+                .expect("601 exists");
+        assert_eq!(row_ready.state.stage(), ItemStage::Ready);
+        assert_eq!(
+            h.db.get_open_factory_inbox_kind(&h.project_id, "s7-601")
+                .expect("open 601"),
+            Some(InboxKind::ReadyToMerge)
+        );
+        let open_rows =
+            h.db.list_inbox(Some("open"), Some(&h.project_id), 20)
+                .expect("list inbox");
+        assert!(
+            open_rows
+                .iter()
+                .any(|row| row.item_id.as_deref() == Some("s7-601")
+                    && row.title.contains("병합 대기"))
+        );
+
+        let mut closed_601 = sample_issue(601, "maintainer", "Item #601", base_ts);
+        closed_601.state = IssueState::Closed;
+        h.gh.upsert_issue(&h.repo_ref, closed_601);
+        h.gh.upsert_pr(
+            &h.repo_ref,
+            PrSnapshot {
+                number: 601,
+                url: "https://github.com/acme/demo/pull/601".to_string(),
+                state: PrState::Merged,
+                head_sha: sha_grace.clone(),
+                mergeable: crate::factory::ports::PrMergeable::Mergeable,
+                checks: CiSnapshot::default(),
+            },
+        );
+        let r3 = sup_db
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("pass 3");
+        assert_eq!(r3.cleanup_events, 1);
+        assert_eq!(r3.inbox_resolved, 1);
+        let row_merged =
+            h.db.get_factory_item_state(&h.project_id, "s7-601")
+                .expect("get 601")
+                .expect("601 exists");
+        assert_eq!(row_merged.state.stage(), ItemStage::Merged);
+        assert_eq!(
+            h.db.get_open_factory_inbox_kind(&h.project_id, "s7-601")
+                .expect("closed 601"),
+            None
+        );
+        let events_601 =
+            h.db.list_factory_item_events(&h.project_id, "s7-601")
+                .expect("events 601");
+        assert!(
+            !events_601
+                .iter()
+                .any(|(_, ev, _)| ev.get("type").and_then(Value::as_str)
+                    == Some("issue_closed_observed"))
+        );
     }
 }

@@ -45,7 +45,7 @@ use crate::event_hub::{Batch4State, sync_db_events_and_notify};
 use crate::factory::af_port::AfInvokerPort;
 use crate::factory::github_gh::GhCli;
 use crate::factory::loop_task::{
-    FactoryLoopConfig, FactoryPorts, FactorySupervisor, NoopInboxPort,
+    DbInboxPort, FactoryLoopConfig, FactoryPorts, FactorySupervisor, NoopInboxPort,
 };
 use crate::factory::ports::SystemClock;
 use crate::features::af_cli::attach::{AfAttachConfig, AfAttachSupervisor};
@@ -271,7 +271,7 @@ impl ServerState {
         Ok(state)
     }
 
-    fn init_factory_supervisor(&mut self, custom: Option<(FactoryPorts, FactoryLoopConfig)>) {
+    fn init_factory_supervisor(&mut self, custom: Option<(FactoryPorts, FactoryLoopConfig, bool)>) {
         let startup_plan = StartupPlan::for_mode(self.config.host_mode);
         let (Some(db), Some(dir)) = (self.db.as_ref(), self.data_dir.as_ref()) else {
             return;
@@ -283,8 +283,8 @@ impl ServerState {
         }
         self.executed_startup_steps
             .push(StartupStep::SpawnFactoryLoop);
-        let (ports, loop_cfg) = match custom {
-            Some(pair) => pair,
+        let (mut ports, loop_cfg, use_db_inbox) = match custom {
+            Some(triple) => triple,
             None => {
                 let mut af_port = AfInvokerPort::new(dir.clone());
                 if let Some(ref cred) = self.publish_credential {
@@ -295,12 +295,16 @@ impl ServerState {
                         github: Arc::new(GhCli::new()),
                         af: Arc::new(af_port),
                         clock: Arc::new(SystemClock),
-                        inbox: Arc::new(NoopInboxPort),
+                        inbox: Arc::new(DbInboxPort::new(Arc::clone(db))),
                     },
                     FactoryLoopConfig::from_env(),
+                    false,
                 )
             }
         };
+        if use_db_inbox {
+            ports.inbox = Arc::new(DbInboxPort::new(Arc::clone(db)));
+        }
         let supervisor = FactorySupervisor::new(
             Arc::clone(db),
             dir.clone(),
@@ -1144,7 +1148,33 @@ pub async fn spawn_server_with_factory_ports(
         af_skills_sync::TrustAnchors::compiled(),
         SpawnServerExtras {
             af_attach_config: None,
-            factory_override: Some((ports, loop_config)),
+            factory_override: Some((ports, loop_config, false)),
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
+pub async fn spawn_server_with_factory_ports_and_db_inbox(
+    config: Config,
+    github: Arc<dyn crate::factory::ports::GithubPort>,
+    af: Arc<dyn crate::factory::ports::AfPort>,
+    clock: Arc<dyn crate::factory::ports::FactoryClock>,
+    loop_config: FactoryLoopConfig,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    let ports = FactoryPorts {
+        github,
+        af,
+        clock,
+        inbox: Arc::new(NoopInboxPort),
+    };
+    spawn_server_inner(
+        config,
+        None,
+        af_skills_sync::TrustAnchors::compiled(),
+        SpawnServerExtras {
+            af_attach_config: None,
+            factory_override: Some((ports, loop_config, true)),
             ..SpawnServerExtras::default()
         },
     )
@@ -1214,7 +1244,7 @@ struct SpawnServerExtras {
     publish_credential: Option<PublishCredentialOptions>,
     test_tailscale_bin: Option<PathBuf>,
     af_attach_config: Option<AfAttachConfig>,
-    factory_override: Option<(FactoryPorts, FactoryLoopConfig)>,
+    factory_override: Option<(FactoryPorts, FactoryLoopConfig, bool)>,
 }
 
 async fn spawn_server_inner(
