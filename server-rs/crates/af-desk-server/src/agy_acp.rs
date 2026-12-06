@@ -1453,6 +1453,7 @@ struct TurnState<F> {
     cancelling: bool,
     capabilities: AgentCapabilities,
     capture_updates: bool,
+    loading_history: bool,
     prompt_dispatched: bool,
     text_bytes: Vec<u8>,
     text_tail: String,
@@ -1504,6 +1505,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             cancelling: false,
             capabilities: AgentCapabilities::default(),
             capture_updates: false,
+            loading_history: false,
             prompt_dispatched: false,
             text_bytes: Vec::new(),
             text_tail: String::new(),
@@ -1868,7 +1870,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             Some("current_mode_update" | "config_option_update") => {
                 self.sync_setup(update);
             }
-            Some("agent_message_chunk") => {
+            Some("agent_message_chunk") if !self.loading_history => {
                 if self.capture_updates || self.prompt_dispatched {
                     self.observe_acp_message_chunk_evidence(update);
                 }
@@ -1876,20 +1878,16 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                     self.absorb_message_chunk(update);
                 }
             }
-            Some("tool_call" | "tool_call_update") => {
-                if self.capture_updates || self.prompt_dispatched {
-                    self.record_evidence(|ev| {
-                        ev.tool_use_count = ev.tool_use_count.saturating_add(1);
-                    });
-                }
+            Some("tool_call" | "tool_call_update") if !self.loading_history => {
+                self.record_evidence(|ev| {
+                    ev.tool_use_count = ev.tool_use_count.saturating_add(1);
+                });
                 if self.capture_updates {
                     self.absorb_tool_call(update);
                 }
             }
-            Some("usage_update") => {
-                if self.capture_updates || self.prompt_dispatched {
-                    self.observe_acp_usage_tokens_from_update(update);
-                }
+            Some("usage_update") if !self.loading_history => {
+                self.observe_acp_usage_tokens_from_update(update);
                 if self.capture_updates {
                     self.absorb_usage_update(update);
                 }
@@ -2464,6 +2462,37 @@ fn verify_protocol_version(init: &Value) -> Result<(), AcpFailure> {
     }
 }
 
+struct LoadingHistoryGuard<'a, F> {
+    state: &'a mut TurnState<F>,
+}
+
+impl<'a, F> LoadingHistoryGuard<'a, F> {
+    fn enter(state: &'a mut TurnState<F>) -> Self {
+        state.loading_history = true;
+        Self { state }
+    }
+}
+
+impl<F> Drop for LoadingHistoryGuard<'_, F> {
+    fn drop(&mut self) {
+        self.state.loading_history = false;
+    }
+}
+
+async fn load_session_history<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    params: Value,
+) -> Result<Value, AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    let guard = LoadingHistoryGuard::enter(state);
+    conn.request("session/load", params, guard.state).await
+}
+
 async fn resume_session<W, R, F>(
     conn: &mut AcpConnection<W, R>,
     state: &mut TurnState<F>,
@@ -2478,13 +2507,13 @@ where
     if caps.can_resume {
         match conn.request("session/resume", params.clone(), state).await {
             Err(failure) if failure.is_method_not_found() && caps.can_load => {
-                return conn.request("session/load", params, state).await;
+                return load_session_history(conn, state, params).await;
             }
             other => return other,
         }
     }
     if caps.can_load {
-        return conn.request("session/load", params, state).await;
+        return load_session_history(conn, state, params).await;
     }
     Err(AcpFailure::Rpc {
         code: JSONRPC_METHOD_NOT_FOUND,
@@ -7303,6 +7332,7 @@ done
             |_| {},
         );
         load_state.session_id = Some("hist-fail".to_string());
+        load_state.loading_history = true;
         load_state.evidence_sink = Some(Arc::clone(&failed_load_ev));
         load_state.handle_notification(
             "session/update",
@@ -7486,5 +7516,392 @@ done
         );
         let fb_out = fallback_state.finish("end_turn").expect("fallback output");
         assert_eq!(fb_out.parsed.text, "Only pre-tool text.");
+    }
+
+    async fn run_scripted_turn_with_evidence<F>(
+        turn_plan: AcpTurnPlan,
+        mut handler: F,
+    ) -> (
+        Result<String, AcpFailure>,
+        TurnState<fn(CliProgressSignal)>,
+        TurnExecutionEvidence,
+    )
+    where
+        F: FnMut(&str, &Value, &Value) -> (Value, Vec<Value>) + Send + 'static,
+    {
+        let evidence = Arc::new(std::sync::Mutex::new(TurnExecutionEvidence::for_turn(
+            turn_plan.resume_session_id.is_some(),
+        )));
+        let (client, agent) = tokio::io::duplex(1 << 16);
+        let (client_read, client_write) = tokio::io::split(client);
+        let (agent_read, mut agent_write) = tokio::io::split(agent);
+        let agent_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(agent_read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let msg: Value = serde_json::from_str(&line).expect("json");
+                let Some(method) = msg.get("method").and_then(Value::as_str) else {
+                    continue;
+                };
+                let id = msg["id"].clone();
+                let (reply, pre_notifications) = handler(method, &id, &msg["params"]);
+                for extra in pre_notifications {
+                    if agent_write
+                        .write_all(format!("{extra}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                if agent_write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let noop_progress: fn(CliProgressSignal) = |_| {};
+        let mut state = TurnState::new(
+            turn_plan.tool_profile,
+            UsageSnapshotSink::default(),
+            Duration::from_secs(30),
+            noop_progress,
+        );
+        state.evidence_sink = Some(Arc::clone(&evidence));
+        let mut conn = AcpConnection::new(client_write, client_read, Duration::from_secs(30));
+        let outcome = drive_turn(&mut conn, &mut state, &turn_plan, "/tmp/work").await;
+        drop(conn);
+        let _ = agent_task.await;
+        let snapshot = evidence.lock().expect("ev").clone();
+        (outcome, state, snapshot)
+    }
+
+    #[tokio::test]
+    async fn session_load_unflagged_replay_does_not_pollute_evidence_or_block_retry() {
+        let mut snf_plan = plan(ToolProfile::WriteWorker);
+        snf_plan.resume_session_id = Some("hist-load-snf".to_string());
+        snf_plan.surface_session_not_found = true;
+        let (outcome, state, ev) =
+            run_scripted_turn_with_evidence(snf_plan, |method, id, _params| match method {
+                "initialize" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": {
+                                "loadSession": true,
+                                "sessionCapabilities": { "resume": {} }
+                            }
+                        }
+                    }),
+                    vec![],
+                ),
+                "session/resume" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": JSONRPC_METHOD_NOT_FOUND,
+                            "message": "Method not found"
+                        }
+                    }),
+                    vec![],
+                ),
+                "session/load" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32002, "message": "session not found" }
+                    }),
+                    vec![
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-snf",
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "hist-tc-1",
+                                    "title": "Historical shell",
+                                    "kind": "execute"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-snf",
+                                "update": {
+                                    "sessionUpdate": "tool_call_update",
+                                    "toolCallId": "hist-tc-1",
+                                    "status": "completed"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-snf",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "replayed history reply" }
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-snf",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "usage": { "inputTokens": 4096, "outputTokens": 512 }
+                                }
+                            }
+                        }),
+                    ],
+                ),
+                _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), vec![]),
+            })
+            .await;
+
+        assert!(matches!(outcome, Err(AcpFailure::SessionNotFound { .. })));
+        assert!(!state.loading_history);
+        assert_eq!(ev.tool_use_count, 0);
+        assert_eq!(ev.output_text_bytes, 0);
+        assert_eq!(ev.usage.input_tokens, 0);
+        assert_eq!(ev.usage.output_tokens, 0);
+        assert!(ev.is_side_effect_free());
+        assert!(crate::bot_chat_runner::should_retry_bot_session_not_found(
+            &ev,
+            &ProviderError::SessionNotFound {
+                provider: ACP_PROVIDER,
+                detail: "session not found".to_string(),
+            },
+            false,
+            false,
+            0,
+        ));
+
+        let mut ok_plan = plan(ToolProfile::WriteWorker);
+        ok_plan.resume_session_id = Some("hist-load-ok".to_string());
+        let (ok_outcome, ok_state, ok_ev) =
+            run_scripted_turn_with_evidence(ok_plan, |method, id, _params| match method {
+                "initialize" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 1,
+                            "agentCapabilities": { "loadSession": true }
+                        }
+                    }),
+                    vec![],
+                ),
+                "session/load" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sessionId": "hist-load-ok" }
+                    }),
+                    vec![
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-ok",
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "hist-ok-tc",
+                                    "title": "Prior tool",
+                                    "kind": "read"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-ok",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "old reply" }
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-ok",
+                                "update": {
+                                    "sessionUpdate": "usage_update",
+                                    "usage": { "inputTokens": 2048, "outputTokens": 256 }
+                                }
+                            }
+                        }),
+                    ],
+                ),
+                "session/prompt" => (
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "stopReason": "end_turn" }
+                    }),
+                    vec![
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-ok",
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": "live-tc-1",
+                                    "title": "Read file",
+                                    "kind": "read"
+                                }
+                            }
+                        }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "hist-load-ok",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "fresh reply" }
+                                }
+                            }
+                        }),
+                    ],
+                ),
+                _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), vec![]),
+            })
+            .await;
+
+        assert_eq!(ok_outcome.expect("turn ok"), "end_turn");
+        assert!(!ok_state.loading_history);
+        assert_eq!(ok_ev.tool_use_count, 1);
+        assert_eq!(ok_ev.output_text_bytes, "fresh reply".len() as u64);
+        assert_eq!(ok_ev.usage.input_tokens, 0);
+        assert_eq!(ok_ev.usage.output_tokens, 0);
+        let output = ok_state.finish("end_turn").expect("output");
+        assert_eq!(output.parsed.text, "fresh reply");
+        assert_eq!(output.parsed.tool_events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn session_resume_non_replay_tool_call_and_update_count_in_evidence_and_block_retry() {
+        let cases = [
+            (
+                "resume-tc",
+                json!({
+                    "sessionId": "resume-tc",
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-resume-1",
+                        "title": "Hidden tool",
+                        "kind": "read"
+                    }
+                }),
+                1u64,
+                false,
+            ),
+            (
+                "resume-tc-update",
+                json!({
+                    "sessionId": "resume-tc-update",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-resume-2",
+                        "status": "in_progress"
+                    }
+                }),
+                1u64,
+                false,
+            ),
+            (
+                "resume-tc-replay-flagged",
+                json!({
+                    "sessionId": "resume-tc-replay-flagged",
+                    "_meta": { "isReplay": true },
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-resume-replay",
+                        "title": "Explicit replay tool",
+                        "kind": "read"
+                    }
+                }),
+                0u64,
+                true,
+            ),
+        ];
+
+        for (session_id, update_params, expected_tool_count, expected_retryable) in cases {
+            let mut turn_plan = plan(ToolProfile::WriteWorker);
+            turn_plan.resume_session_id = Some(session_id.to_string());
+            turn_plan.surface_session_not_found = true;
+            let (outcome, state, ev) = run_scripted_turn_with_evidence(
+                turn_plan,
+                move |method, id, _params| match method {
+                    "initialize" => (
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": 1,
+                                "agentCapabilities": {
+                                    "loadSession": true,
+                                    "sessionCapabilities": { "resume": {} }
+                                }
+                            }
+                        }),
+                        vec![],
+                    ),
+                    "session/resume" => (
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32002, "message": "session not found" }
+                        }),
+                        vec![json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": update_params
+                        })],
+                    ),
+                    _ => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), vec![]),
+                },
+            )
+            .await;
+
+            assert!(matches!(outcome, Err(AcpFailure::SessionNotFound { .. })));
+            assert!(!state.loading_history);
+            assert_eq!(ev.tool_use_count, expected_tool_count, "case {session_id}");
+            assert_eq!(
+                ev.is_side_effect_free(),
+                expected_retryable,
+                "case {session_id}"
+            );
+            assert_eq!(
+                crate::bot_chat_runner::should_retry_bot_session_not_found(
+                    &ev,
+                    &ProviderError::SessionNotFound {
+                        provider: ACP_PROVIDER,
+                        detail: "session not found".to_string(),
+                    },
+                    false,
+                    false,
+                    0,
+                ),
+                expected_retryable,
+                "case {session_id}"
+            );
+        }
     }
 }
