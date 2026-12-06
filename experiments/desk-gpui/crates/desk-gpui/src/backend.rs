@@ -7345,26 +7345,47 @@ async fn fetch_and_emit_bot_scope(
     Ok(())
 }
 
+fn is_valid_localhost_subdomain_host(host: &str) -> bool {
+    let Some(label) = host.strip_suffix(".localhost") else {
+        return false;
+    };
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 pub fn is_allowed_local_browser_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    let rest = if let Some(after) = trimmed.strip_prefix("http://127.0.0.1:") {
-        after
-    } else if let Some(after) = trimmed.strip_prefix("http://localhost:") {
-        after
-    } else {
+    let Some(after_scheme) = trimmed.strip_prefix("http://") else {
         return false;
     };
-    let authority_tail = match rest.find(['/', '?', '#']) {
-        Some(idx) => &rest[..idx],
-        None => rest,
+    let authority = match after_scheme.find(['/', '?', '#']) {
+        Some(idx) => &after_scheme[..idx],
+        None => after_scheme,
     };
-    if authority_tail.is_empty() || !authority_tail.bytes().all(|b| b.is_ascii_digit()) {
+    if authority.contains(['@', '\\']) {
         return false;
     }
-    matches!(authority_tail.parse::<u16>(), Ok(port) if port > 0)
+    let Some((host, port_str)) = authority.split_once(':') else {
+        return false;
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if !matches!(port_str.parse::<u16>(), Ok(port) if port > 0) {
+        return false;
+    }
+    let lower_host = host.to_ascii_lowercase();
+    lower_host == "127.0.0.1"
+        || lower_host == "localhost"
+        || is_valid_localhost_subdomain_host(&lower_host)
 }
 
 pub fn open_in_browser(url: &str) -> Result<()> {
@@ -10249,11 +10270,53 @@ mod tests {
         assert!(is_allowed_local_browser_url(
             "http://localhost:4317/bots?tab=runs"
         ));
+        assert!(is_allowed_local_browser_url(
+            "http://af0123456789abcdef0123456789abcdef.localhost:4317/?token=tok"
+        ));
+        assert!(is_allowed_local_browser_url(
+            "http://step0-host.localhost:4317/bots#panel"
+        ));
+        assert!(is_allowed_local_browser_url("http://AF1234.LOCALHOST:4317"));
 
         assert!(!is_allowed_local_browser_url("https://127.0.0.1:4317"));
         assert!(!is_allowed_local_browser_url(
+            "https://af1234.localhost:4317"
+        ));
+        assert!(!is_allowed_local_browser_url(
+            "http://af1234.localhost/bots"
+        ));
+        assert!(!is_allowed_local_browser_url(
+            "http://af1234.localhost:0/bots"
+        ));
+        assert!(!is_allowed_local_browser_url(
+            "http://af1234.localhost:65536/bots"
+        ));
+        assert!(!is_allowed_local_browser_url("http://.localhost:4317"));
+        assert!(!is_allowed_local_browser_url("http://-bad.localhost:4317"));
+        assert!(!is_allowed_local_browser_url("http://bad-.localhost:4317"));
+        assert!(!is_allowed_local_browser_url("http://a.b.localhost:4317"));
+        assert!(!is_allowed_local_browser_url(
+            "http://127.0.0.1.localhost:4317"
+        ));
+        assert!(!is_allowed_local_browser_url(
+            "http://af1234.localhost.:4317"
+        ));
+        assert!(!is_allowed_local_browser_url(
             "http://localhost:4317@evil.com/bots"
         ));
+        assert!(!is_allowed_local_browser_url(
+            "http://af1234.localhost:4317@evil.com/bots"
+        ));
+        assert!(!is_allowed_local_browser_url(
+            "http://user:pass@af1234.localhost:4317/bots"
+        ));
+        assert!(!is_allowed_local_browser_url(
+            "http://af1234.localhost:4317\\@evil.com"
+        ));
+        assert!(!is_allowed_local_browser_url(
+            "http://localhost.evil.com:4317/bots"
+        ));
+        assert!(!is_allowed_local_browser_url("http://127.0.0.2:4317/bots"));
         assert!(!is_allowed_local_browser_url(
             "http://example.com:4317/bots"
         ));
@@ -10263,6 +10326,9 @@ mod tests {
             "http://127.0.0.1:4317/bots\nfoo"
         ));
         assert!(open_in_browser("https://example.com").is_err());
+        assert!(open_in_browser("https://af1234.localhost:4317").is_err());
+        assert!(open_in_browser("http://af1234.localhost:4317@evil.com").is_err());
+        assert!(open_in_browser("http://127.0.0.1.localhost:4317").is_err());
     }
 
     #[test]

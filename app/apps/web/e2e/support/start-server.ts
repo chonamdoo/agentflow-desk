@@ -122,11 +122,15 @@ child.stdout?.on("data", (chunk: Buffer) => {
     const trimmed = line.trim();
     if (!trimmed.startsWith("{")) continue;
     try {
-      const parsed = JSON.parse(trimmed) as { port?: number; host?: string };
+      const parsed = JSON.parse(trimmed) as { port?: number; host?: string; uiUrl?: string };
       if (typeof parsed.port === "number" && parsed.port > 0) {
         readyPrinted = true;
         const host = parsed.host || "127.0.0.1";
-        const url = `http://${host}:${parsed.port}`;
+        const fallbackUrl = `http://${host}:${parsed.port}`;
+        const url =
+          typeof parsed.uiUrl === "string" && parsed.uiUrl.length > 0
+            ? parsed.uiUrl
+            : fallbackUrl;
         const launchUrl = `${url}/?token=${token}`;
         console.log(`CODEDEN_E2E_READY ${JSON.stringify({ url, launchUrl, token })}`);
         return;

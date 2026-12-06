@@ -9,9 +9,12 @@ use af_desk_server::server::{ServerState, ShutdownSignals, bind_listener, serve_
 use serde::Serialize;
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ReadyLine {
     ready: bool,
     url: String,
+    ui_host: String,
+    ui_url: String,
     port: u16,
 }
 
@@ -86,6 +89,8 @@ async fn main() -> ExitCode {
     let ready = ReadyLine {
         ready: true,
         url: format!("http://{display_host}:{bound_port}"),
+        ui_host: state.ui_host().to_string(),
+        ui_url: state.ui_base_url(),
         port: bound_port,
     };
     if let Ok(line) = serde_json::to_string(&ready) {
