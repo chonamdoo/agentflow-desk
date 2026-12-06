@@ -98,3 +98,7 @@ harness = false
 [[test]]
 name = "evidence_decision_card_layout"
 harness = false
+
+[[test]]
+name = "composer_real_server_journey"
+harness = false
