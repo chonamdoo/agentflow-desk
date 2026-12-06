@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::rusqlite::params;
 use af_desk_db::write::sha256_lower_hex;
@@ -21,11 +23,16 @@ use af_desk_server::comment_policy::{
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::features::af_cli::attach::{
-    build_headless_worker_argv_with_policy, resolve_attach_project_no_comment_policy,
-    resolve_project_no_comment_policy_from_db,
+    AfAttachConfig, build_headless_worker_argv_with_policy,
+    resolve_attach_project_no_comment_policy, resolve_project_no_comment_policy_from_db,
+};
+use af_desk_server::features::af_cli::attach_plan::{
+    AttachDecision, LocalAttachState, parse_all_board_snapshot, plan_attach,
 };
 use af_desk_server::providers::SupportedProvider;
-use af_desk_server::server::{ServerState, ShutdownSignals, serve_with_signals};
+use af_desk_server::server::{
+    ServerState, ShutdownSignals, serve_with_signals, spawn_server_with_attach_config,
+};
 use af_desk_server::session_runner::prepare_session_turn_context;
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
@@ -1039,7 +1046,11 @@ fn worktree_diff_enforces_symlink_fifo_read_bounds_and_violation_cap() {
     let outside = root.join("outside");
     fs::create_dir_all(workdir.join("src")).expect("mkdir src");
     fs::create_dir_all(&outside).expect("mkdir outside");
-    fs::write(outside.join("secret.rs"), "pub fn secret() {}\n").expect("write outside");
+    fs::write(
+        outside.join("secret.rs"),
+        "pub fn secret() {}\n// escaped secret comment\n",
+    )
+    .expect("write outside");
 
     #[cfg(unix)]
     {
@@ -1055,19 +1066,55 @@ fn worktree_diff_enforces_symlink_fifo_read_bounds_and_violation_cap() {
             .expect("run mkfifo");
         assert!(mkfifo_status.success(), "mkfifo failed");
 
-        let symlink_and_fifo_diff = concat!(
+        let ancestor_symlink_diff = concat!(
             "diff --git a/linked_dir/secret.rs b/linked_dir/secret.rs\n",
             "--- a/linked_dir/secret.rs\n",
             "+++ b/linked_dir/secret.rs\n",
             "@@ -1,1 +1,2 @@\n",
             " pub fn secret() {}\n",
-            "+// escaped ancestor comment\n",
+            "+// escaped secret comment\n",
+        );
+        let ancestor_report = check_worktree_diff_with_limits(
+            &workdir,
+            ancestor_symlink_diff,
+            false,
+            WorktreeReadLimits::default(),
+        );
+        assert!(ancestor_report.checked);
+        assert!(
+            ancestor_report.partial_context,
+            "ancestor symlink must be rejected and fall back to hunk synthesis even when outside file matches added lines"
+        );
+        assert!(!ancestor_report.truncated);
+        assert_eq!(ancestor_report.total_count, 1);
+        assert_eq!(ancestor_report.violations[0].file, "linked_dir/secret.rs");
+        assert_eq!(ancestor_report.violations[0].line, 2);
+
+        let leaf_symlink_diff = concat!(
             "diff --git a/src/leaf_link.rs b/src/leaf_link.rs\n",
             "--- a/src/leaf_link.rs\n",
             "+++ b/src/leaf_link.rs\n",
             "@@ -1,1 +1,2 @@\n",
             " pub fn secret() {}\n",
-            "+// escaped leaf comment\n",
+            "+// escaped secret comment\n",
+        );
+        let leaf_report = check_worktree_diff_with_limits(
+            &workdir,
+            leaf_symlink_diff,
+            false,
+            WorktreeReadLimits::default(),
+        );
+        assert!(leaf_report.checked);
+        assert!(
+            leaf_report.partial_context,
+            "leaf symlink must be rejected and fall back to hunk synthesis even when outside file matches added lines"
+        );
+        assert!(!leaf_report.truncated);
+        assert_eq!(leaf_report.total_count, 1);
+        assert_eq!(leaf_report.violations[0].file, "src/leaf_link.rs");
+        assert_eq!(leaf_report.violations[0].line, 2);
+
+        let fifo_diff = concat!(
             "diff --git a/src/pipe.rs b/src/pipe.rs\n",
             "--- /dev/null\n",
             "+++ b/src/pipe.rs\n",
@@ -1075,17 +1122,21 @@ fn worktree_diff_enforces_symlink_fifo_read_bounds_and_violation_cap() {
             "+pub fn pipe() {\n",
             "+    // fifo fallback comment\n",
         );
-
-        let report = check_worktree_diff_with_limits(
+        let fifo_report = check_worktree_diff_with_limits(
             &workdir,
-            symlink_and_fifo_diff,
+            fifo_diff,
             false,
             WorktreeReadLimits::default(),
         );
-        assert!(report.checked);
-        assert!(report.partial_context);
-        assert!(!report.truncated);
-        assert_eq!(report.total_count, 3);
+        assert!(fifo_report.checked);
+        assert!(
+            fifo_report.partial_context,
+            "FIFO must be rejected without blocking and fall back to hunk synthesis"
+        );
+        assert!(!fifo_report.truncated);
+        assert_eq!(fifo_report.total_count, 1);
+        assert_eq!(fifo_report.violations[0].file, "src/pipe.rs");
+        assert_eq!(fifo_report.violations[0].line, 2);
     }
 
     let mut diff_257 = String::new();
@@ -1201,5 +1252,666 @@ fn worktree_diff_enforces_symlink_fifo_read_bounds_and_violation_cap() {
     assert_eq!(report_many.total_count, total_violations);
     assert_eq!(report_many.violations.len(), MAX_COMMENT_POLICY_VIOLATIONS);
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plan_attach_and_live_supervisor_inject_no_comment_policy_from_db_project_path() {
+    const FAKE_AF_SOURCE: &str = include_str!("fixtures/fake_af_stateful.sh");
+    const FAKE_HOST_ID: &str = "0190a1b2-c3d4-7e5f-8a9b-00000000f00d";
+
+    let board_json = json!({
+        "schema": "af-board/1",
+        "projects": [{
+            "id": "board-p1",
+            "path": "/repo/policy-on-path",
+            "board": {
+                "cards": [{
+                    "key": "card:plan1",
+                    "origin": "card:plan1",
+                    "card_state": "IDLE",
+                    "host": FAKE_HOST_ID,
+                    "run": "run-plan-1",
+                    "provider": "claude"
+                }],
+                "runs": [{
+                    "run": "run-plan-1",
+                    "origin": "card:plan1",
+                    "host": FAKE_HOST_ID,
+                    "desired": "live",
+                    "card_state": "IDLE",
+                    "provider": "claude",
+                    "worktree": "/wt/run-plan-1",
+                    "attempt": { "task": "t1", "n": 1 },
+                    "exec_args": ["--permission-mode", "auto"]
+                }]
+            }
+        }],
+        "global": {}
+    })
+    .to_string();
+    let snapshot = parse_all_board_snapshot(&board_json).expect("parse board snapshot");
+    let local = LocalAttachState {
+        existing_worktrees: BTreeSet::from(["/wt/run-plan-1".to_string()]),
+        ..LocalAttachState::default()
+    };
+    let decisions = plan_attach(&snapshot, FAKE_HOST_ID, &local, 1_000);
+    assert_eq!(decisions.len(), 1);
+    match &decisions[0] {
+        AttachDecision::Attach(target) => {
+            assert_eq!(target.project_id, "board-p1");
+            assert_eq!(
+                target.project_path.as_deref(),
+                Some("/repo/policy-on-path"),
+                "plan_attach must propagate BoardProject.path into AttachTarget.project_path"
+            );
+        }
+        other => panic!("expected Attach decision, got {other:?}"),
+    }
+
+    let raw_root = temp_dir("attach-live-ncp");
+    let root = fs::canonicalize(&raw_root).unwrap_or(raw_root);
+    let lock_home = root.join("lock");
+    let data_dir = root.join("data");
+    let bin_dir = root.join("bin");
+    let state_root = root.join("state-a");
+    let claude_rec_dir = root.join("rec-claude");
+    let codex_rec_dir = root.join("rec-codex");
+    for d in [
+        &lock_home,
+        &data_dir,
+        &bin_dir,
+        &state_root,
+        &claude_rec_dir,
+        &codex_rec_dir,
+    ] {
+        fs::create_dir_all(d).expect("mkdir attach fixture");
+    }
+
+    let af_bin = bin_dir.join("af");
+    fs::write(&af_bin, FAKE_AF_SOURCE).expect("write fake af");
+    fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
+    let af_state = bin_dir.join("fake-af-state");
+    fs::create_dir_all(af_state.join("runs")).expect("mkdir af state");
+    fs::write(
+        af_state.join("state_root"),
+        state_root.display().to_string(),
+    )
+    .expect("write state_root");
+
+    let write_recorder = |name: &str, out_dir: &Path| -> PathBuf {
+        let p = bin_dir.join(name);
+        let script = format!(
+            "#!/bin/sh\nrm -rf \"{d}\"\nmkdir -p \"{d}\"\ni=0\nfor a in \"$@\"; do\n  printf '%s' \"$a\" > \"{d}/arg_$(printf '%04d' \"$i\")\"\n  i=$((i + 1))\ndone\nexit 0\n",
+            d = out_dir.display()
+        );
+        fs::write(&p, script).expect("write recorder script");
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).expect("chmod recorder");
+        p
+    };
+    let claude_bin = write_recorder("claude", &claude_rec_dir);
+    let codex_bin = write_recorder("codex", &codex_rec_dir);
+
+    fs::write(
+        data_dir.join("tools.lock.json"),
+        json!({
+            "schema": 1,
+            "af": { "path": af_bin.display().to_string() },
+            "providers": {
+                "claude": { "path": claude_bin.display().to_string() },
+                "codex": { "path": codex_bin.display().to_string() }
+            }
+        })
+        .to_string(),
+    )
+    .expect("write tools.lock.json");
+
+    let attach_cfg = AfAttachConfig {
+        poll_interval: Duration::from_secs(300),
+        exit_rewake_delay: Duration::from_secs(300),
+        shutdown_wait_timeout: Duration::from_secs(5),
+        admit_wait_timeout: Duration::from_secs(3),
+        max_log_bytes: 256 * 1024,
+        class_b_off_override: Some(false),
+        ..AfAttachConfig::default()
+    };
+    let server = spawn_server_with_attach_config(
+        Config {
+            port: 0,
+            host: "127.0.0.1".to_string(),
+            token: TEST_TOKEN.to_string(),
+            allowed_origins: Vec::new(),
+            legacy_upstream: None,
+            shadow_log: None,
+            lock_home,
+            data_dir: Some(data_dir),
+            web_dir: None,
+            migrations_dir: Some(migrations_dir()),
+            version: "0.7.10-ncp-attach".to_string(),
+            instance_id: "inst-ncp-attach".to_string(),
+            attach_port: None,
+            headless_host: false,
+            host_mode: HostMode::Normal,
+            resume_cmd: None,
+        },
+        None,
+        Some(attach_cfg),
+    )
+    .await
+    .expect("spawn server with attach config");
+    let port = server.port();
+
+    let (st, created) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({
+            "path": af_state.display().to_string(),
+            "name": "AttachNcpProj",
+            "noCommentPolicy": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pid = created["project"]["id"].as_str().expect("pid").to_string();
+    assert_ne!(pid, "fake");
+
+    let start_fake_run = |origin: &str, provider: &str, exec_args: &[&str]| -> String {
+        let mut args = vec![
+            "start",
+            "--origin",
+            origin,
+            "--host",
+            FAKE_HOST_ID,
+            "--provider",
+            provider,
+        ];
+        for ea in exec_args {
+            args.push("--exec-arg");
+            args.push(ea);
+        }
+        args.push("task");
+        let out = Command::new(&af_bin)
+            .args(&args)
+            .env_remove("AF_HUMAN_SURFACE")
+            .output()
+            .expect("run fake af start");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let first = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .expect("requested json line")
+            .to_string();
+        let val: Value = serde_json::from_str(&first).expect("parse requested json");
+        val["run"].as_str().expect("run id").to_string()
+    };
+
+    let board_turns = |run: &str| -> u64 {
+        let out = Command::new(&af_bin)
+            .args(["status", "--board", "--run", run])
+            .env_remove("AF_HUMAN_SURFACE")
+            .output()
+            .expect("run fake af status");
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        let val: Value = serde_json::from_slice(&out.stdout).expect("parse board json");
+        val["runs"][0]["turns"].as_u64().unwrap_or(0)
+    };
+
+    let read_recorded_args = |dir: &Path| -> Vec<String> {
+        let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+            .expect("read rec dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        entries
+            .into_iter()
+            .map(|p| fs::read_to_string(p).expect("read recorded arg"))
+            .collect()
+    };
+
+    let attach = server.af_attach().expect("attach supervisor");
+
+    let run_claude_on = start_fake_run(
+        "card:ncp-claude-on",
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    let run_codex_on = start_fake_run("card:ncp-codex-on", "codex", &["-a", "never"]);
+    let report_on = attach.tick_once().await;
+    assert_eq!(report_on.attached_runs.len(), 2, "{report_on:?}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(board_turns(&run_claude_on) == 1
+        && board_turns(&run_codex_on) == 1
+        && attach.attach_status().active_runs.is_empty())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ON workers"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let claude_on_args = read_recorded_args(&claude_rec_dir);
+    let append_idx = claude_on_args
+        .iter()
+        .position(|a| a == "--append-system-prompt")
+        .expect("ON attach claude worker must receive --append-system-prompt");
+    assert!(
+        claude_on_args
+            .get(append_idx + 1)
+            .is_some_and(|v| v.contains(NO_COMMENT_POLICY_INSTRUCTION_BLOCK)),
+        "ON attach claude worker missing no-comment policy block: {claude_on_args:?}"
+    );
+    let codex_on_args = read_recorded_args(&codex_rec_dir);
+    assert!(
+        codex_on_args
+            .iter()
+            .any(|a| a.contains(NO_COMMENT_POLICY_INSTRUCTION_BLOCK)),
+        "ON attach codex worker missing no-comment policy block: {codex_on_args:?}"
+    );
+
+    let (st, patched) = send_req(
+        port,
+        "PATCH",
+        &format!("/api/projects/{pid}"),
+        Some(&json!({ "noCommentPolicy": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patched["noCommentPolicy"], json!(false));
+
+    let run_claude_off = start_fake_run(
+        "card:ncp-claude-off",
+        "claude",
+        &["--permission-mode", "auto"],
+    );
+    let run_codex_off = start_fake_run("card:ncp-codex-off", "codex", &["-a", "never"]);
+    let report_off = attach.tick_once().await;
+    assert_eq!(report_off.attached_runs.len(), 2, "{report_off:?}");
+
+    let deadline_off = Instant::now() + Duration::from_secs(10);
+    while !(board_turns(&run_claude_off) == 1
+        && board_turns(&run_codex_off) == 1
+        && attach.attach_status().active_runs.is_empty())
+    {
+        assert!(
+            Instant::now() < deadline_off,
+            "timed out waiting for OFF workers"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let claude_off_args = read_recorded_args(&claude_rec_dir);
+    assert!(
+        !claude_off_args
+            .iter()
+            .any(|a| a.contains(NO_COMMENT_POLICY_SECTION_HEADER)),
+        "OFF attach claude worker must omit no-comment policy block: {claude_off_args:?}"
+    );
+    let codex_off_args = read_recorded_args(&codex_rec_dir);
+    assert!(
+        !codex_off_args
+            .iter()
+            .any(|a| a.contains(NO_COMMENT_POLICY_SECTION_HEADER)),
+        "OFF attach codex worker must omit no-comment policy block: {codex_off_args:?}"
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn http_diff_marks_truncated_for_untracked_caps_and_patch_truncated_and_handles_monorepo_subdir()
+ {
+    let root = temp_dir("http-trunc-subdir");
+    let (port, state, srv_task) = spawn_test_server(&root).await;
+    let db = state.db.as_ref().expect("db");
+
+    let many_repo = root.join("many-untracked");
+    init_git_repo(&many_repo);
+    fs::write(many_repo.join("README.md"), "# base\n").expect("write readme");
+    run_git_ok(&many_repo, &["add", "."]);
+    run_git_ok(&many_repo, &["commit", "-m", "base"]);
+    for i in 0..50 {
+        fs::write(
+            many_repo.join(format!("u_{i:02}.txt")),
+            format!("item {i}\n"),
+        )
+        .expect("write untracked txt");
+    }
+    fs::write(
+        many_repo.join("z_extra.rs"),
+        "pub fn extra() {\n    // comment past 50 untracked files\n}\n",
+    )
+    .expect("write 51st rs");
+
+    let (st, many_proj) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({
+            "path": many_repo.display().to_string(),
+            "name": "ManyUntrackedOn",
+            "noCommentPolicy": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let many_pid = many_proj["project"]["id"]
+        .as_str()
+        .expect("many pid")
+        .to_string();
+    seed_session_with_history(
+        db,
+        "sess-many-untracked",
+        Some(&many_pid),
+        &many_repo,
+        "turn-many",
+        &json!({ "truncated": false, "files": [] }),
+    );
+
+    let (st, many_resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-many-untracked/diff",
+        Some(&json!({ "kind": "uncommitted" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(many_resp["commentPolicy"]["checked"], json!(true));
+    assert_eq!(
+        many_resp["commentPolicy"]["truncated"],
+        json!(true),
+        "exceeding MAX_UNTRACKED_DIFF_FILES with an extra supported-language file must set truncated: {many_resp}"
+    );
+    assert_eq!(many_resp["commentPolicy"]["partialContext"], json!(false));
+    assert_eq!(many_resp["commentPolicy"]["totalCount"], json!(0));
+
+    fs::remove_file(many_repo.join("z_extra.rs")).expect("remove 51st rs");
+    fs::write(many_repo.join("z_extra.txt"), "unsupported 51st file\n").expect("write 51st txt");
+    let (st, many_txt_resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-many-untracked/diff",
+        Some(&json!({ "kind": "uncommitted" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(many_txt_resp["commentPolicy"]["truncated"], json!(false));
+
+    let (st, _) = send_req(
+        port,
+        "PATCH",
+        &format!("/api/projects/{many_pid}"),
+        Some(&json!({ "noCommentPolicy": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    fs::write(many_repo.join("z_extra.rs"), "pub fn off_extra() {}\n").expect("restore 51st rs");
+    let (st, many_off_resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-many-untracked/diff",
+        Some(&json!({ "kind": "uncommitted" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(many_off_resp.get("commentPolicy").is_none());
+    assert_eq!(
+        many_off_resp["files"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or_default(),
+        50
+    );
+
+    let oversize_repo = root.join("oversize-untracked");
+    init_git_repo(&oversize_repo);
+    fs::create_dir_all(oversize_repo.join("src")).expect("mkdir oversize src");
+    fs::write(oversize_repo.join("README.md"), "# base\n").expect("write readme");
+    run_git_ok(&oversize_repo, &["add", "."]);
+    run_git_ok(&oversize_repo, &["commit", "-m", "base"]);
+    let mut big_rs = String::from("pub fn big() {}\n");
+    big_rs.push_str(&" ".repeat(256 * 1024 + 64));
+    big_rs.push('\n');
+    fs::write(oversize_repo.join("src/oversize.rs"), &big_rs).expect("write oversize rs");
+
+    let (st, oversize_proj) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({
+            "path": oversize_repo.display().to_string(),
+            "name": "OversizeUntrackedOn",
+            "noCommentPolicy": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let oversize_pid = oversize_proj["project"]["id"]
+        .as_str()
+        .expect("oversize pid")
+        .to_string();
+    seed_session_with_history(
+        db,
+        "sess-oversize-untracked",
+        Some(&oversize_pid),
+        &oversize_repo,
+        "turn-oversize",
+        &json!({ "truncated": false, "files": [] }),
+    );
+
+    let (st, oversize_resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-oversize-untracked/diff",
+        Some(&json!({ "kind": "uncommitted" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(oversize_resp["commentPolicy"]["checked"], json!(true));
+    assert_eq!(
+        oversize_resp["commentPolicy"]["truncated"],
+        json!(true),
+        "untracked supported-language file > MAX_UNTRACKED_DIFF_FILE_BYTES must set truncated: {oversize_resp}"
+    );
+    assert_eq!(
+        oversize_resp["commentPolicy"]["partialContext"],
+        json!(false)
+    );
+    assert_eq!(oversize_resp["commentPolicy"]["totalCount"], json!(0));
+
+    fs::remove_file(oversize_repo.join("src/oversize.rs")).expect("remove oversize rs");
+    fs::write(oversize_repo.join("oversize.txt"), &big_rs).expect("write oversize txt");
+    let (st, oversize_txt_resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-oversize-untracked/diff",
+        Some(&json!({ "kind": "uncommitted" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        oversize_txt_resp["commentPolicy"]["truncated"],
+        json!(false)
+    );
+
+    let applied_patch_trunc_evidence = json!({
+        "truncated": false,
+        "files": [
+            {
+                "path": "src/lib.rs",
+                "action": "edit",
+                "state": "applied",
+                "patch": "@@ -1,2 +1,3 @@\n pub fn kept() {}\n+// recorded violation\n",
+                "patchTruncated": false
+            },
+            {
+                "path": "src/big.rs",
+                "action": "edit",
+                "state": "applied",
+                "patch": "@@ -1,2 +1,3 @@\n pub fn big() {}\n+// truncated file\n",
+                "patchTruncated": true
+            }
+        ]
+    });
+    let failed_patch_trunc_evidence = json!({
+        "truncated": false,
+        "files": [
+            {
+                "path": "src/lib.rs",
+                "action": "edit",
+                "state": "applied",
+                "patch": "@@ -1,2 +1,3 @@\n pub fn kept() {}\n+// recorded violation\n",
+                "patchTruncated": false
+            },
+            {
+                "path": "src/failed.rs",
+                "action": "edit",
+                "state": "failed",
+                "patch": "@@ -1,2 +1,3 @@\n pub fn fail() {}\n",
+                "patchTruncated": true
+            }
+        ]
+    });
+    seed_session_with_history(
+        db,
+        "sess-hist-patch-trunc",
+        Some(&oversize_pid),
+        &oversize_repo,
+        "turn-patch-trunc",
+        &applied_patch_trunc_evidence,
+    );
+    seed_session_with_history(
+        db,
+        "sess-hist-failed-trunc",
+        Some(&oversize_pid),
+        &oversize_repo,
+        "turn-failed-trunc",
+        &failed_patch_trunc_evidence,
+    );
+
+    let (st, patch_trunc_resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-hist-patch-trunc/diff",
+        Some(&json!({ "kind": "session" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(patch_trunc_resp["commentPolicy"]["checked"], json!(true));
+    assert_eq!(
+        patch_trunc_resp["commentPolicy"]["partialContext"],
+        json!(true)
+    );
+    assert_eq!(
+        patch_trunc_resp["commentPolicy"]["truncated"],
+        json!(true),
+        "applied file record with patchTruncated=true must set truncated even when evidence.truncated=false: {patch_trunc_resp}"
+    );
+    assert_eq!(patch_trunc_resp["commentPolicy"]["totalCount"], json!(1));
+    assert_eq!(
+        patch_trunc_resp["commentPolicy"]["violations"][0]["file"],
+        "src/lib.rs"
+    );
+
+    let (st, failed_trunc_resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-hist-failed-trunc/diff",
+        Some(&json!({ "kind": "session" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        failed_trunc_resp["commentPolicy"]["truncated"],
+        json!(false)
+    );
+
+    let mono_repo = root.join("monorepo");
+    init_git_repo(&mono_repo);
+    let api_dir = mono_repo.join("packages/api");
+    fs::create_dir_all(api_dir.join("src")).expect("mkdir api src");
+    fs::write(
+        api_dir.join("src/lib.rs"),
+        "// pre-existing monorepo comment\npub fn api() -> i32 {\n    1\n}\n",
+    )
+    .expect("write mono lib.rs");
+    run_git_ok(&mono_repo, &["add", "."]);
+    run_git_ok(&mono_repo, &["commit", "-m", "monorepo base"]);
+
+    fs::write(
+        api_dir.join("src/lib.rs"),
+        "// pre-existing monorepo comment\npub fn api() -> i32 {\n    // new monorepo subdir comment\n    2\n}\n",
+    )
+    .expect("edit mono lib.rs");
+    fs::write(
+        api_dir.join("src/untracked_sub.rs"),
+        "pub fn sub() -> i32 {\n    // untracked subdir comment\n    3\n}\n",
+    )
+    .expect("write untracked subdir rs");
+
+    let (st, mono_proj) = send_req(
+        port,
+        "POST",
+        "/api/projects",
+        Some(&json!({
+            "path": api_dir.display().to_string(),
+            "name": "MonorepoSubdirOn",
+            "noCommentPolicy": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let mono_pid = mono_proj["project"]["id"]
+        .as_str()
+        .expect("mono pid")
+        .to_string();
+    seed_session_with_history(
+        db,
+        "sess-mono-subdir",
+        Some(&mono_pid),
+        &api_dir,
+        "turn-mono",
+        &json!({ "truncated": false, "files": [] }),
+    );
+
+    let (st, mono_resp) = send_req(
+        port,
+        "POST",
+        "/api/sessions/sess-mono-subdir/diff",
+        Some(&json!({ "kind": "uncommitted" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let mono_policy = &mono_resp["commentPolicy"];
+    assert_eq!(mono_policy["checked"], json!(true));
+    assert_eq!(
+        mono_policy["partialContext"],
+        json!(false),
+        "monorepo subdirectory session must resolve tracked diff paths against git toplevel without degrading to partialContext: {mono_policy}"
+    );
+    assert_eq!(mono_policy["truncated"], json!(false));
+    assert_eq!(mono_policy["totalCount"], json!(2), "{mono_policy}");
+    let mono_violations: Vec<(&str, u64)> = mono_policy["violations"]
+        .as_array()
+        .expect("mono violations")
+        .iter()
+        .map(|v| {
+            (
+                v["file"].as_str().expect("file"),
+                v["line"].as_u64().expect("line"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        mono_violations,
+        vec![("packages/api/src/lib.rs", 3), ("src/untracked_sub.rs", 2),]
+    );
+
+    srv_task.abort();
     let _ = fs::remove_dir_all(&root);
 }

@@ -167,13 +167,18 @@ pub fn lint_comments_in_diff_with_files(
             let lexed = lex_source(language, full);
             collect_comment_findings(path, &lexed, &added_lines, &mut findings);
         } else {
-            let synth = file_diff.synthesize_content();
-            if synth.is_empty() {
+            let Some(compact) = file_diff.synthesize_compact_content() else {
                 continue;
-            }
+            };
             used_hunk_fallback = true;
-            let lexed = lex_source(language, &synth);
-            collect_comment_findings(path, &lexed, &added_lines, &mut findings);
+            let lexed = lex_source(language, &compact.content);
+            let start_idx = findings.len();
+            collect_comment_findings(path, &lexed, &compact.added_synthetic_lines, &mut findings);
+            for finding in &mut findings[start_idx..] {
+                if let Some(orig_line) = compact.original_line(finding.line) {
+                    finding.line = orig_line;
+                }
+            }
         }
     }
     findings.sort();

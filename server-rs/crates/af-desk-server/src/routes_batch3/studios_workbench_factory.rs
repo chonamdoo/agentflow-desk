@@ -949,6 +949,7 @@ async fn append_untracked_files_to_diff(
     workdir: &Path,
     diff_text: &mut String,
     files: &mut Vec<Value>,
+    track_policy_truncation: bool,
 ) -> bool {
     let Ok(out) = run_git(
         workdir,
@@ -988,6 +989,9 @@ async fn append_untracked_files_to_diff(
                 continue;
             }
             if added_count >= MAX_UNTRACKED_DIFF_FILES {
+                if !track_policy_truncation {
+                    break;
+                }
                 if af_adr_lint::lexer::Language::from_path(rel_path).is_none() {
                     continue;
                 }
@@ -1009,8 +1013,10 @@ async fn append_untracked_files_to_diff(
             }
             added_count += 1;
             seen.insert(rel_path.to_string());
-            let (patch, additions, binary) = if meta.len() as usize > MAX_UNTRACKED_DIFF_FILE_BYTES {
-                if af_adr_lint::lexer::Language::from_path(rel_path).is_some() {
+            let (patch, additions, binary) = if meta.len() > MAX_UNTRACKED_DIFF_FILE_BYTES as u64 {
+                if track_policy_truncation
+                    && af_adr_lint::lexer::Language::from_path(rel_path).is_some()
+                {
                     truncated = true;
                 }
                 (
@@ -1140,10 +1146,7 @@ async fn historical_diff(
                 .into_iter()
                 .flatten()
                 .any(|record| record["state"] == "applied" && record["patchTruncated"] == true);
-        Some(crate::comment_policy::check_historical_diff(
-            &files,
-            input_truncated,
-        ))
+        crate::comment_policy::check_historical_diff(&files, input_truncated).await
     } else {
         None
     };
@@ -1296,11 +1299,6 @@ async fn handle_workbench(
                 .filter(|o| o.status.success())
                 .map(|o| parse_numstat_files(&String::from_utf8_lossy(&o.stdout), &diff_text))
                 .unwrap_or_default();
-            let untracked_truncated = if include_untracked {
-                append_untracked_files_to_diff(&workdir, &mut diff_text, &mut files).await
-            } else {
-                false
-            };
             let no_comment_policy = if let Some(pid) = session.project_id.clone() {
                 run_db(ctx.db, move |db| {
                     Ok(db
@@ -1313,15 +1311,24 @@ async fn handle_workbench(
             } else {
                 false
             };
-            let comment_policy = if no_comment_policy {
-                Some(
-                    crate::comment_policy::check_worktree_diff(
-                        &workdir,
-                        &diff_text,
-                        untracked_truncated,
-                    )
-                    .await,
+            let untracked_truncated = if include_untracked {
+                append_untracked_files_to_diff(
+                    &workdir,
+                    &mut diff_text,
+                    &mut files,
+                    no_comment_policy,
                 )
+                .await
+            } else {
+                false
+            };
+            let comment_policy = if no_comment_policy {
+                crate::comment_policy::check_worktree_diff(
+                    &workdir,
+                    &diff_text,
+                    untracked_truncated,
+                )
+                .await
             } else {
                 None
             };

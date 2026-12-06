@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Component, Path};
+use std::io::{ErrorKind, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use af_adr_lint::diff::{FileStatus, parse_unified_diff};
 use af_adr_lint::lexer::Language;
 use af_adr_lint::{CommentFinding, lint_comments_in_diff_with_files};
-use af_skill_bundle::fs_no_follow::read_opened_regular_no_follow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -55,14 +56,21 @@ impl Default for WorktreeReadLimits {
     }
 }
 
+async fn run_blocking_policy_check<F>(task: F) -> Option<CommentPolicyReport>
+where
+    F: FnOnce() -> CommentPolicyReport + Send + 'static,
+{
+    tokio::task::spawn_blocking(task).await.ok()
+}
+
 pub async fn check_worktree_diff(
     workdir: &Path,
     diff_text: &str,
     input_truncated: bool,
-) -> CommentPolicyReport {
+) -> Option<CommentPolicyReport> {
     let workdir_owned = workdir.to_path_buf();
     let diff_owned = diff_text.to_string();
-    match tokio::task::spawn_blocking(move || {
+    run_blocking_policy_check(move || {
         check_worktree_diff_with_limits(
             &workdir_owned,
             &diff_owned,
@@ -71,16 +79,6 @@ pub async fn check_worktree_diff(
         )
     })
     .await
-    {
-        Ok(report) => report,
-        Err(_) => CommentPolicyReport {
-            checked: true,
-            violations: Vec::new(),
-            total_count: 0,
-            truncated: true,
-            partial_context: true,
-        },
-    }
 }
 
 pub fn check_worktree_diff_with_limits(
@@ -99,8 +97,15 @@ pub fn check_worktree_diff_with_limits(
     )
 }
 
-pub fn check_historical_diff(files: &[Value], input_truncated: bool) -> CommentPolicyReport {
-    check_historical_diff_with_cap(files, input_truncated, MAX_COMMENT_POLICY_VIOLATIONS)
+pub async fn check_historical_diff(
+    files: &[Value],
+    input_truncated: bool,
+) -> Option<CommentPolicyReport> {
+    let files_owned = files.to_vec();
+    run_blocking_policy_check(move || {
+        check_historical_diff_with_cap(&files_owned, input_truncated, MAX_COMMENT_POLICY_VIOLATIONS)
+    })
+    .await
 }
 
 pub fn check_historical_diff_with_cap(
@@ -146,35 +151,77 @@ fn build_report(
     }
 }
 
+fn sanitize_historical_path(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn header_is_dev_null(rest: &str) -> bool {
+    rest.split('\t').next().unwrap_or(rest).trim() == "/dev/null"
+}
+
+fn extract_historical_hunk_body(patch: &str) -> Option<(bool, &str)> {
+    let mut old_is_dev_null = false;
+    let mut offset = 0usize;
+    for segment in patch.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        if line.starts_with("@@ ") {
+            return Some((old_is_dev_null, &patch[offset..]));
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            if header_is_dev_null(rest) {
+                old_is_dev_null = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("+++ ") {
+            if header_is_dev_null(rest) {
+                return None;
+            }
+        } else if line.starts_with("new file mode ") {
+            old_is_dev_null = true;
+        } else if line.starts_with("deleted file mode ")
+            || line == "GIT binary patch"
+            || (line.starts_with("Binary files ") && line.ends_with(" differ"))
+        {
+            return None;
+        }
+        offset += segment.len();
+    }
+    None
+}
+
 fn build_historical_unified_diff(files: &[Value]) -> String {
     let mut out = String::new();
     for entry in files {
         if entry["binary"] == true || entry["change"].as_str() == Some("delete") {
             continue;
         }
-        let Some(path) = entry["path"].as_str().filter(|p| !p.is_empty()) else {
+        let Some(raw_path) = entry["path"].as_str() else {
             continue;
         };
-        if Language::from_path(path).is_none() {
+        let path = sanitize_historical_path(raw_path);
+        if path.is_empty() || Language::from_path(&path).is_none() {
             continue;
         }
         let Some(patch) = entry["patch"].as_str().filter(|p| !p.is_empty()) else {
             continue;
         };
+        let Some((old_is_dev_null, hunk_body)) = extract_historical_hunk_body(patch) else {
+            continue;
+        };
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        if patch.starts_with("diff --git ") {
-            out.push_str(patch);
-        } else if patch.starts_with("--- ") {
-            out.push_str(&format!("diff --git a/{path} b/{path}\n"));
-            out.push_str(patch);
+        out.push_str(&format!("diff --git a/{path} b/{path}\n"));
+        if old_is_dev_null {
+            out.push_str("--- /dev/null\n");
         } else {
-            out.push_str(&format!(
-                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
-            ));
-            out.push_str(patch);
+            out.push_str(&format!("--- a/{path}\n"));
         }
+        out.push_str(&format!("+++ b/{path}\n"));
+        out.push_str(hunk_body);
         if !out.ends_with('\n') {
             out.push('\n');
         }
@@ -182,9 +229,40 @@ fn build_historical_unified_diff(files: &[Value]) -> String {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorktreeReadError {
     LimitExceeded,
+    NotFound,
     Unavailable,
+}
+
+fn resolve_git_toplevel(canonical_workdir: &Path) -> Option<PathBuf> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(canonical_workdir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(output.stdout).ok()?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(trimmed).ok()?;
+    let meta = fs::symlink_metadata(&canonical_root).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return None;
+    }
+    if !canonical_workdir.starts_with(&canonical_root) {
+        return None;
+    }
+    Some(canonical_root)
 }
 
 fn load_supported_worktree_files(
@@ -208,6 +286,7 @@ fn load_supported_worktree_files(
     let mut read_attempts = 0usize;
     let mut remaining_bytes = limits.max_total_bytes;
     let mut read_limit_hit = false;
+    let mut primary_root: Option<PathBuf> = None;
 
     for file_diff in &file_diffs {
         if matches!(file_diff.status, FileStatus::Deleted)
@@ -231,12 +310,24 @@ fn load_supported_worktree_files(
         }
         read_attempts += 1;
 
-        match read_safe_worktree_file(
-            &canonical_workdir,
-            path,
-            limits.max_file_bytes,
-            remaining_bytes,
-        ) {
+        let read_root = primary_root.get_or_insert_with(|| {
+            resolve_git_toplevel(&canonical_workdir).unwrap_or_else(|| canonical_workdir.clone())
+        });
+        let primary_result =
+            read_safe_worktree_file(read_root, path, limits.max_file_bytes, remaining_bytes);
+        let read_result = match primary_result {
+            Err(WorktreeReadError::NotFound) if read_root.as_path() != canonical_workdir => {
+                read_safe_worktree_file(
+                    &canonical_workdir,
+                    path,
+                    limits.max_file_bytes,
+                    remaining_bytes,
+                )
+            }
+            other => other,
+        };
+
+        match read_result {
             Ok(content) => {
                 remaining_bytes = remaining_bytes.saturating_sub(content.len() as u64);
                 files.insert(path.to_string(), content);
@@ -244,7 +335,7 @@ fn load_supported_worktree_files(
             Err(WorktreeReadError::LimitExceeded) => {
                 read_limit_hit = true;
             }
-            Err(WorktreeReadError::Unavailable) => {}
+            Err(WorktreeReadError::NotFound | WorktreeReadError::Unavailable) => {}
         }
     }
 
@@ -296,7 +387,13 @@ fn read_safe_worktree_file(
     let last_idx = segments.len() - 1;
     for (idx, seg) in segments.iter().enumerate() {
         cur.push(seg);
-        let meta = fs::symlink_metadata(&cur).map_err(|_| WorktreeReadError::Unavailable)?;
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(WorktreeReadError::NotFound);
+            }
+            Err(_) => return Err(WorktreeReadError::Unavailable),
+        };
         if meta.file_type().is_symlink() {
             return Err(WorktreeReadError::Unavailable);
         }
@@ -314,12 +411,169 @@ fn read_safe_worktree_file(
         }
     }
 
-    let bytes = read_opened_regular_no_follow(&cur, read_limit).map_err(|err| {
-        if err.code() == "file_too_large" {
-            WorktreeReadError::LimitExceeded
-        } else {
-            WorktreeReadError::Unavailable
-        }
-    })?;
+    let bytes = open_and_read_regular_no_follow_nonblock(&cur, read_limit)?;
     String::from_utf8(bytes).map_err(|_| WorktreeReadError::Unavailable)
+}
+
+fn open_and_read_regular_no_follow_nonblock(
+    path: &Path,
+    read_limit: u64,
+) -> Result<Vec<u8>, WorktreeReadError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(WorktreeReadError::NotFound),
+        Err(_) => return Err(WorktreeReadError::Unavailable),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|_| WorktreeReadError::Unavailable)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(WorktreeReadError::Unavailable);
+    }
+    if meta.len() > read_limit {
+        return Err(WorktreeReadError::LimitExceeded);
+    }
+    let mut buf = Vec::new();
+    file.take(read_limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|_| WorktreeReadError::Unavailable)?;
+    if buf.len() as u64 > read_limit {
+        return Err(WorktreeReadError::LimitExceeded);
+    }
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn blocking_join_failure_returns_none_instead_of_fake_clean_report() {
+        let result = run_blocking_policy_check(|| -> CommentPolicyReport {
+            panic!("simulated blocking task panic");
+        })
+        .await;
+        assert!(result.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblock_open_rejects_fifo_immediately_without_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-comment-policy-fifo-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let fifo_path = dir.join("pipe.rs");
+        let status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let started = Instant::now();
+        let err = open_and_read_regular_no_follow_nonblock(&fifo_path, 4096)
+            .expect_err("FIFO must be rejected by nonblocking open + fstat");
+        assert_eq!(err, WorktreeReadError::Unavailable);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "FIFO open must not block"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn historical_diff_sanitizes_control_char_paths_and_synthetic_headers() {
+        let files = vec![
+            json!({
+                "path": "src/lib.rs\r\n",
+                "change": "modify",
+                "binary": false,
+                "patch": "--- original\n+++ modified\n@@ -1,2 +1,3 @@\n pub fn a() {}\n+// synthetic header comment\n"
+            }),
+            json!({
+                "path": "src/new_mod.rs",
+                "change": "add",
+                "binary": false,
+                "patch": "--- /dev/null\t2026-01-01\n+++ new_file\t2026-01-01\n@@ -0,0 +1,2 @@\n+pub fn b() {\n+    // new synthetic header comment\n+}\n"
+            }),
+            json!({
+                "path": "src/deleted.rs",
+                "change": "modify",
+                "binary": false,
+                "patch": "--- a/src/deleted.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-pub fn gone() {}\n-// old comment\n"
+            }),
+            json!({
+                "path": "src/injected.rs\n+++ b/src/evil.txt",
+                "change": "modify",
+                "binary": false,
+                "patch": "@@ -1,1 +1,2 @@\n pub fn c() {}\n+// injected newline path\n"
+            }),
+            json!({
+                "path": "src/forged.rs\n@@ -1,1 +1,1 @@\n+// forged comment\n+++ b/src/clean.rs",
+                "change": "modify",
+                "binary": false,
+                "patch": "@@ -1,1 +1,2 @@\n pub fn ok() {}\n+pub fn clean() {}\n"
+            }),
+        ];
+
+        let report = check_historical_diff_with_cap(&files, false, MAX_COMMENT_POLICY_VIOLATIONS);
+        assert!(report.checked);
+        assert!(report.partial_context);
+        assert!(!report.truncated);
+        assert_eq!(report.total_count, 2, "{report:?}");
+        assert_eq!(report.violations[0].file, "src/lib.rs");
+        assert_eq!(report.violations[0].line, 2);
+        assert_eq!(report.violations[1].file, "src/new_mod.rs");
+        assert_eq!(report.violations[1].line, 2);
+    }
+
+    #[tokio::test]
+    async fn historical_diff_runs_in_spawn_blocking_and_handles_huge_hunk_lines() {
+        let max_line = usize::MAX;
+        let files = vec![
+            json!({
+                "path": "src/huge.rs",
+                "change": "modify",
+                "binary": false,
+                "patch": "@@ -1,1 +50000000,1 @@\n+// huge line comment\n"
+            }),
+            json!({
+                "path": "src/max.rs",
+                "change": "modify",
+                "binary": false,
+                "patch": format!("@@ -1,1 +{max_line},2 @@\n pub fn top() {{}}\n+// max line comment\n")
+            }),
+        ];
+        let started = Instant::now();
+        let report = check_historical_diff(&files, false)
+            .await
+            .expect("historical check report");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "compact synthesis must stay O(hunk_lines)"
+        );
+        assert_eq!(report.total_count, 2, "{report:?}");
+        assert_eq!(report.violations[0].file, "src/huge.rs");
+        assert_eq!(report.violations[0].line, 50_000_000);
+        assert_eq!(report.violations[1].file, "src/max.rs");
+        assert_eq!(report.violations[1].line, usize::MAX);
+    }
 }
