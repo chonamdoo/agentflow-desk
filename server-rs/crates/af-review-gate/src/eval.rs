@@ -16,6 +16,7 @@ pub const EVAL_CASE_SCHEMA: &str = "af-review-eval/1";
 pub const EVAL_RECEIPT_SCHEMA: &str = "af-review-eval-receipt/1";
 pub const EVAL_SCORE_REPORT_SCHEMA: &str = "af-review-eval-score/1";
 pub const DEFAULT_LIVE_BUDGET_CASES: u32 = 20;
+pub const MAX_DEFECT_CASE_FINDINGS: u64 = 20;
 pub const MAX_FALSE_ALARM_DELTA: f64 = 0.05;
 
 const FALSE_ALARM_DELTA_DIVISOR: u128 = 20;
@@ -111,6 +112,17 @@ pub struct ExpectedSpot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BlindEvalCase {
+    pub schema: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EvalCase {
     pub schema: String,
     pub id: String,
@@ -193,6 +205,15 @@ impl EvalCase {
     pub fn is_recall_eligible(&self) -> bool {
         self.kind != EvalCaseKind::Clean && self.escaped_at_layer == EscapedLayer::AiReview
     }
+
+    pub fn to_blind_case(&self) -> BlindEvalCase {
+        BlindEvalCase {
+            schema: self.schema.clone(),
+            id: self.id.clone(),
+            base_sha: self.base_sha.clone(),
+            head_sha: self.head_sha.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +244,8 @@ pub struct EvalCaseResult {
     pub blocking_or_major_findings: u64,
     pub grounded_blocking_or_major_findings: u64,
     pub grounded_any_severity_findings: u64,
+    #[serde(default)]
+    pub noise_cap_exceeded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -262,6 +285,7 @@ pub struct EvalReceipt {
 pub struct EvalGuards {
     pub check_cases_seal: bool,
     pub check_false_alarm_severity_filter: bool,
+    pub check_defect_noise_cap: bool,
     pub check_receipt_and_adoption: bool,
     pub block_live_in_ci: bool,
     pub enforce_live_budget: bool,
@@ -272,6 +296,7 @@ impl Default for EvalGuards {
         Self {
             check_cases_seal: true,
             check_false_alarm_severity_filter: true,
+            check_defect_noise_cap: true,
             check_receipt_and_adoption: true,
             block_live_in_ci: true,
             enforce_live_budget: true,
@@ -590,9 +615,13 @@ pub fn score_case(case: &EvalCase, cassette: &EvalCassette, guards: &EvalGuards)
         }
     }
 
+    let noise_cap_exceeded = guards.check_defect_noise_cap
+        && case.kind != EvalCaseKind::Clean
+        && blocking_or_major_findings > MAX_DEFECT_CASE_FINDINGS;
+
     let expected_spots_total = u64::try_from(case.expected.len()).unwrap_or(u64::MAX);
     let mut expected_spots_matched = 0u64;
-    if in_recall_denominator {
+    if in_recall_denominator && !noise_cap_exceeded {
         for spot in &case.expected {
             let matched = cassette
                 .submission
@@ -605,7 +634,8 @@ pub fn score_case(case: &EvalCase, cassette: &EvalCassette, guards: &EvalGuards)
         }
     }
 
-    let case_recalled = in_recall_denominator
+    let case_recalled = !noise_cap_exceeded
+        && in_recall_denominator
         && expected_spots_total > 0
         && expected_spots_matched == expected_spots_total;
 
@@ -632,6 +662,7 @@ pub fn score_case(case: &EvalCase, cassette: &EvalCassette, guards: &EvalGuards)
         blocking_or_major_findings,
         grounded_blocking_or_major_findings,
         grounded_any_severity_findings,
+        noise_cap_exceeded,
     }
 }
 
@@ -998,6 +1029,14 @@ fn verify_receipt_results_and_score(
             reasons.push(EvalFailureReason::ReceiptDuplicateCaseId {
                 which: which.to_string(),
                 case_id: res.case_id.clone(),
+            });
+        }
+        if res.kind != EvalCaseKind::Clean
+            && res.blocking_or_major_findings > MAX_DEFECT_CASE_FINDINGS
+            && (res.case_recalled || !res.noise_cap_exceeded)
+        {
+            reasons.push(EvalFailureReason::ReceiptScoreResultsMismatch {
+                which: which.to_string(),
             });
         }
     }

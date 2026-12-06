@@ -19,10 +19,10 @@ use af_review_gate::eligibility::{
 use af_review_gate::eval::{
     DEFAULT_LIVE_BUDGET_CASES, EVAL_RECEIPT_SCHEMA, EVAL_SCORE_REPORT_SCHEMA, EvalCase,
     EvalCaseKind, EvalCassette, EvalError, EvalGuards, EvalReceipt, EvalScoreReport,
-    LiveRunRequest, check_eval_config_change, check_live_case_budget, compute_cases_bytes_seal,
-    is_ci_env_blocking, is_safe_case_id, parse_eval_case_json, parse_eval_cassette_json,
-    parse_eval_receipt_json, score_corpus, validate_iso_date, validate_live_run_request,
-    verify_cases_manifest_sha256,
+    LiveRunRequest, MAX_DEFECT_CASE_FINDINGS, check_eval_config_change, check_live_case_budget,
+    compute_cases_bytes_seal, is_ci_env_blocking, is_safe_case_id, parse_eval_case_json,
+    parse_eval_cassette_json, parse_eval_receipt_json, score_corpus, validate_iso_date,
+    validate_live_run_request, verify_cases_manifest_sha256,
 };
 use af_review_gate::git_io::{
     LoadedBasePolicy, load_blob_bytes_at_ref, load_git_diff_and_paths, load_policy_from_base_blob,
@@ -1228,7 +1228,24 @@ fn cmd_eval_score(args: &[String]) -> ExitCode {
         results,
         score,
     };
-    write_json_output(&report, out_path.as_ref())
+    let noise_capped: Vec<&str> = report
+        .results
+        .iter()
+        .filter(|r| r.noise_cap_exceeded)
+        .map(|r| r.case_id.as_str())
+        .collect();
+    let write_code = write_json_output(&report, out_path.as_ref());
+    if write_code != ExitCode::SUCCESS {
+        return write_code;
+    }
+    if !noise_capped.is_empty() {
+        eprintln!(
+            "af-review-gate eval score: defect noise cap ({MAX_DEFECT_CASE_FINDINGS}) exceeded on case(s): {}",
+            noise_capped.join(", ")
+        );
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_eval_check(args: &[String]) -> ExitCode {
@@ -1759,17 +1776,33 @@ fn cmd_eval_run(args: &[String]) -> ExitCode {
         None
     };
 
+    let blind_dir = match BlindCaseTempDir::new() {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("af-review-gate eval run: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
     let mut budget_used = 0u32;
     let mut cassettes = Vec::with_capacity(cases_with_paths.len());
 
-    for ((case_path, case), hunks) in cases_with_paths.iter().zip(case_hunks.into_iter()) {
+    for ((_, case), hunks) in cases_with_paths.iter().zip(case_hunks.into_iter()) {
         if let Err(err) = check_live_case_budget(budget_used, budget_limit, total_cases, &guards) {
             eprintln!("af-review-gate eval run: {err}");
             return ExitCode::from(6);
         }
 
+        let blind_case_path = match write_blind_case_file(blind_dir.path(), case) {
+            Ok(path) => path,
+            Err(err) => {
+                eprintln!("af-review-gate eval run: {err}");
+                return ExitCode::from(2);
+            }
+        };
+
         let output = match Command::new(&runner_cmd)
-            .arg(case_path)
+            .arg(&blind_case_path)
             .arg(&config_path)
             .output()
         {
@@ -1807,6 +1840,8 @@ fn cmd_eval_run(args: &[String]) -> ExitCode {
         cassettes.push(cassette);
     }
 
+    drop(blind_dir);
+
     let cases: Vec<EvalCase> = cases_with_paths.into_iter().map(|(_, c)| c).collect();
     let (results, score) = match score_corpus(&cases, &cassettes, None, &guards) {
         Ok(scored) => scored,
@@ -1826,7 +1861,24 @@ fn cmd_eval_run(args: &[String]) -> ExitCode {
         budget_limit,
         run_date,
     };
-    write_json_output(&receipt, out_path.as_ref())
+    let noise_capped: Vec<&str> = receipt
+        .results
+        .iter()
+        .filter(|r| r.noise_cap_exceeded)
+        .map(|r| r.case_id.as_str())
+        .collect();
+    let write_code = write_json_output(&receipt, out_path.as_ref());
+    if write_code != ExitCode::SUCCESS {
+        return write_code;
+    }
+    if !noise_capped.is_empty() {
+        eprintln!(
+            "af-review-gate eval run: defect noise cap ({MAX_DEFECT_CASE_FINDINGS}) exceeded on case(s): {}",
+            noise_capped.join(", ")
+        );
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
 }
 
 fn build_trusted_runner_cassette(
@@ -1902,6 +1954,51 @@ fn derive_trusted_case_hunks(
         }
     }
     Ok(hunks)
+}
+
+static BLIND_CASE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct BlindCaseTempDir {
+    path: PathBuf,
+}
+
+impl BlindCaseTempDir {
+    fn new() -> Result<Self, String> {
+        let seq = BLIND_CASE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            env::temp_dir().join(format!("af-review-gate-blind-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).map_err(|err| {
+            format!(
+                "failed to create blind case temp dir {}: {err}",
+                path.display()
+            )
+        })?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for BlindCaseTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn write_blind_case_file(dir: &Path, case: &EvalCase) -> Result<PathBuf, String> {
+    if !is_safe_case_id(&case.id) {
+        return Err(format!("refusing unsafe eval case id '{}'", case.id));
+    }
+    let blind = case.to_blind_case();
+    let serialized = serde_json::to_string_pretty(&blind)
+        .map_err(|err| format!("blind case serialization error: {err}"))?;
+    let dest = dir.join(format!("{}.json", case.id));
+    fs::write(&dest, format!("{serialized}\n"))
+        .map_err(|err| format!("failed to write blind case {}: {err}", dest.display()))?;
+    Ok(dest)
 }
 
 static CASSETTE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);

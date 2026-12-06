@@ -11,11 +11,12 @@ use af_review_gate::eval::{
     AdoptionCheckResult, DEFAULT_LIVE_BUDGET_CASES, EVAL_CASE_SCHEMA, EVAL_RECEIPT_SCHEMA,
     EVAL_SCORE_REPORT_SCHEMA, EscapedLayer, EvalCase, EvalCaseKind, EvalCaseResult, EvalCassette,
     EvalError, EvalFailureReason, EvalGuards, EvalReceipt, EvalScore, EvalScoreReport,
-    ExpectedSpot, LiveRunRequest, aggregate_score, check_adoption_rule, check_eval_config_change,
-    check_eval_receipt, check_eval_receipt_with_cases, check_live_case_budget,
-    compute_cases_bytes_seal, compute_cases_seal, is_ci_env_blocking, is_safe_case_id,
-    parse_eval_case_json, parse_eval_cassette_json, parse_sha256_seal_text, score_case,
-    score_corpus, validate_iso_date, validate_live_run_request, verify_cases_manifest_sha256,
+    ExpectedSpot, LiveRunRequest, MAX_DEFECT_CASE_FINDINGS, aggregate_score, check_adoption_rule,
+    check_eval_config_change, check_eval_receipt, check_eval_receipt_with_cases,
+    check_live_case_budget, compute_cases_bytes_seal, compute_cases_seal, is_ci_env_blocking,
+    is_safe_case_id, parse_eval_case_json, parse_eval_cassette_json, parse_sha256_seal_text,
+    score_case, score_corpus, validate_iso_date, validate_live_run_request,
+    verify_cases_manifest_sha256,
 };
 use af_review_gate::manifest::HunkRange;
 use af_review_gate::metrics::RatioMetric;
@@ -228,6 +229,7 @@ fn make_receipt(
             blocking_or_major_findings: u64::from(hit),
             grounded_blocking_or_major_findings: u64::from(hit),
             grounded_any_severity_findings: u64::from(hit),
+            noise_cap_exceeded: false,
         });
     }
     for idx in 0..fa_den {
@@ -245,6 +247,7 @@ fn make_receipt(
             blocking_or_major_findings: u64::from(alarm),
             grounded_blocking_or_major_findings: u64::from(alarm),
             grounded_any_severity_findings: u64::from(alarm),
+            noise_cap_exceeded: false,
         });
     }
     let score = aggregate_score(&results);
@@ -1312,4 +1315,156 @@ fn class_a_modules_never_import_class_b_eval() {
         );
     }
     assert!(checked >= 12, "expected to audit all Class A src modules");
+}
+
+#[test]
+fn eval_run_live_passes_blind_payload_without_ground_truth() {
+    let tmp = TempDir::new("blind-live");
+    let cases_dir = tmp.path().join("cases");
+    let config_path = tmp.path().join("reviewer-config.json");
+    let captured_path = tmp.path().join("captured-case.json");
+    let mock_runner = tmp.path().join("capture-runner.sh");
+
+    fs::write(&config_path, b"{\"model\":\"mock-local\"}\n").expect("write config");
+    let mut case = sample_defect_case("blind-01", "src/lib.rs", 10, 12);
+    case.fix_sha = Some("deadbeef".to_string());
+    write_sealed_cases_dir(&cases_dir, &[case]);
+
+    let script = format!(
+        "#!/bin/sh\ncp \"$1\" \"{}\"\ncat <<'EOF'\n{{\"reviewer\":{{\"provider\":\"mock\",\"model\":\"local\",\"session\":\"s1\"}},\"head_sha\":\"h1\",\"round\":1,\"verdict\":\"request_changes\",\"coverage\":[],\"findings\":[{{\"severity\":\"blocking\",\"kind\":\"defect\",\"lens\":\"bug\",\"path\":\"src/lib.rs\",\"line\":10,\"side\":\"new\",\"snippet\":null,\"class\":\"logic_bug\",\"message\":\"caught\"}}]}}\nEOF\n",
+        captured_path.display()
+    );
+    fs::write(&mock_runner, script).expect("write capture runner");
+    #[cfg(unix)]
+    {
+        let mut perms = fs::metadata(&mock_runner).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_runner, perms).expect("chmod runner");
+    }
+
+    let out = Command::new(af_review_gate_bin())
+        .env_remove("CI")
+        .args([
+            "eval",
+            "run",
+            "--live",
+            "--config",
+            config_path.to_str().expect("utf8"),
+            "--cases-dir",
+            cases_dir.to_str().expect("utf8"),
+            "--run-date",
+            "2026-12-06",
+            "--runner-cmd",
+            mock_runner.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run live blind");
+    assert_eq!(out.status.code(), Some(0));
+
+    let captured_raw = fs::read_to_string(&captured_path).expect("read captured case");
+    let captured: serde_json::Value =
+        serde_json::from_str(&captured_raw).expect("parse captured json");
+    let obj = captured.as_object().expect("captured json object");
+    assert_eq!(obj.get("id").and_then(|v| v.as_str()), Some("blind-01"));
+    assert_eq!(
+        obj.get("schema").and_then(|v| v.as_str()),
+        Some(EVAL_CASE_SCHEMA)
+    );
+    for forbidden in [
+        "kind",
+        "expected",
+        "escaped_at_layer",
+        "fix_sha",
+        "confirmed_by",
+        "confirmed_at",
+    ] {
+        assert!(
+            !obj.contains_key(forbidden),
+            "blind payload must omit ground-truth key '{forbidden}': {captured_raw}"
+        );
+    }
+
+    let receipt: EvalReceipt = serde_json::from_slice(&out.stdout).expect("parse receipt");
+    assert_eq!(receipt.score.recall.numerator, 1);
+    assert_eq!(receipt.score.recall.denominator, 1);
+}
+
+#[test]
+fn eval_score_rejects_defect_case_finding_bombing_disable_to_fail() {
+    let case = sample_defect_case("bombed-01", "src/lib.rs", 10, 12);
+    let mut hunks = sample_hunks("src/lib.rs", 1, 20);
+    hunks.insert(
+        "src/other.rs".to_string(),
+        vec![HunkRange {
+            new_start: 1,
+            new_count: 80,
+            removed_lines: Vec::new(),
+            new_lines: Vec::new(),
+        }],
+    );
+
+    let mut findings = vec![blocking_finding("src/lib.rs", 10, "expected spot")];
+    for idx in 1..=50u32 {
+        findings.push(blocking_finding("src/other.rs", idx, "bogus flood"));
+    }
+    let bombed_cassette = sample_cassette("bombed-01", findings, true, hunks.clone());
+
+    let enabled = score_case(&case, &bombed_cassette, &EvalGuards::default());
+    assert!(enabled.noise_cap_exceeded);
+    assert!(!enabled.case_recalled);
+    assert_eq!(enabled.expected_spots_matched, 0);
+    assert_eq!(enabled.blocking_or_major_findings, 51);
+
+    let disabled_guards = EvalGuards {
+        check_defect_noise_cap: false,
+        ..EvalGuards::default()
+    };
+    let disabled = score_case(&case, &bombed_cassette, &disabled_guards);
+    assert!(!disabled.noise_cap_exceeded);
+    assert!(disabled.case_recalled);
+    assert_eq!(disabled.expected_spots_matched, 1);
+
+    let at_cap_findings: Vec<Finding> = (1..=u32::try_from(MAX_DEFECT_CASE_FINDINGS).expect("u32"))
+        .map(|idx| {
+            if idx == 1 {
+                blocking_finding("src/lib.rs", 10, "expected spot")
+            } else {
+                blocking_finding("src/other.rs", idx, "within cap")
+            }
+        })
+        .collect();
+    let at_cap_cassette = sample_cassette("bombed-01", at_cap_findings, true, hunks);
+    let at_cap_res = score_case(&case, &at_cap_cassette, &EvalGuards::default());
+    assert!(!at_cap_res.noise_cap_exceeded);
+    assert!(at_cap_res.case_recalled);
+
+    let tmp = TempDir::new("defect-noise-cap");
+    let cases_dir = tmp.path().join("cases");
+    let cassettes_dir = tmp.path().join("cassettes");
+    let out_file = tmp.path().join("score_bombed.json");
+    write_sealed_cases_dir(&cases_dir, &[case]);
+    write_cassettes_dir(&cassettes_dir, &[bombed_cassette]);
+
+    let cli_out = Command::new(af_review_gate_bin())
+        .args([
+            "eval",
+            "score",
+            "--cases-dir",
+            cases_dir.to_str().expect("utf8"),
+            "--cassettes-dir",
+            cassettes_dir.to_str().expect("utf8"),
+            "--out",
+            out_file.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run eval score bombed");
+    assert_eq!(cli_out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&cli_out.stderr).contains("noise cap"));
+
+    let report: EvalScoreReport =
+        serde_json::from_str(&fs::read_to_string(&out_file).expect("read out")).expect("json");
+    assert!(report.results[0].noise_cap_exceeded);
+    assert!(!report.results[0].case_recalled);
+    assert_eq!(report.score.recall.numerator, 0);
+    assert_eq!(report.score.spot_recall.numerator, 0);
 }

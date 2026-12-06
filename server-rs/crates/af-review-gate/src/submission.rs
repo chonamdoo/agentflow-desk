@@ -13,6 +13,108 @@ pub struct ReviewerRef {
     pub session: String,
 }
 
+impl ReviewerRef {
+    pub fn corroboration_key(&self) -> (String, String) {
+        (
+            normalize_provider(&self.provider),
+            normalize_model_family(&self.model),
+        )
+    }
+}
+
+pub fn normalize_provider(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
+pub fn normalize_model_family(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let tail = trimmed
+        .rsplit('/')
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or(trimmed.as_str());
+    let tokens: Vec<&str> = tail
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return String::new();
+    }
+
+    if let Some(canonical) = tokens.iter().find_map(|&tok| match tok {
+        "claude" | "opus" | "sonnet" | "haiku" => Some("claude"),
+        "gpt" => Some("gpt"),
+        "codex" => Some("codex"),
+        "gemini" => Some("gemini"),
+        "llama" => Some("llama"),
+        "qwen" => Some("qwen"),
+        "deepseek" => Some("deepseek"),
+        "mistral" | "codestral" | "mixtral" => Some("mistral"),
+        "grok" => Some("grok"),
+        "o1" | "o3" | "o4" => Some("openai-o"),
+        _ if tok.starts_with("gpt")
+            && tok.len() > 3
+            && tok[3..].bytes().all(|b| b.is_ascii_digit() || b == b'o') =>
+        {
+            Some("gpt")
+        }
+        _ => None,
+    }) {
+        return canonical.to_string();
+    }
+
+    let stripped: Vec<&str> = tokens
+        .iter()
+        .copied()
+        .filter(|tok| !is_model_variant_tag(tok))
+        .collect();
+    if stripped.is_empty() {
+        tokens.join("-")
+    } else {
+        stripped.join("-")
+    }
+}
+
+fn is_model_variant_tag(tok: &str) -> bool {
+    if matches!(
+        tok,
+        "low"
+            | "medium"
+            | "med"
+            | "high"
+            | "xhigh"
+            | "minimal"
+            | "none"
+            | "max"
+            | "fast"
+            | "thinking"
+            | "reasoning"
+            | "effort"
+            | "mini"
+            | "nano"
+            | "pro"
+            | "flash"
+            | "lite"
+            | "turbo"
+            | "preview"
+            | "latest"
+            | "exp"
+            | "experimental"
+            | "standard"
+            | "std"
+            | "plus"
+            | "ultra"
+    ) {
+        return true;
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    tok.starts_with('v') && tok.len() >= 2 && tok[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {

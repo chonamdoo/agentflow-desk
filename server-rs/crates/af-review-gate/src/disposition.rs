@@ -8,8 +8,7 @@ use crate::position::PositionOutcome;
 use crate::rounds::RoundState;
 use crate::submission::{
     Finding, FindingAge, FindingCloser, FindingKind, FindingOutcome, FindingRecord,
-    FindingResponse, FindingState, Lens, ReviewSubmission, ReviewerRef, Severity, Side,
-    compute_finding_id,
+    FindingResponse, FindingState, Lens, ReviewSubmission, Severity, Side, compute_finding_id,
 };
 
 pub fn requires_closer_approval(severity: Severity, lens: Lens) -> bool {
@@ -496,18 +495,18 @@ pub fn corroborate_submissions(
     let mut counts_by_finding_id: BTreeMap<String, u8> = BTreeMap::new();
 
     for (i, sub_i) in submissions.iter().enumerate() {
+        let key_i = sub_i.reviewer.corroboration_key();
         let mut counts = Vec::with_capacity(indexed[i].len());
         for entry_i in &indexed[i] {
             let mut count = 0u8;
             if let (Some(path_i), Some(span_i)) = (entry_i.path.as_deref(), entry_i.span) {
-                let mut matched_reviewers: Vec<&ReviewerRef> = Vec::new();
+                let mut matched_keys: Vec<(String, String)> = Vec::new();
                 for (j, sub_j) in submissions.iter().enumerate() {
-                    if i == j
-                        || sub_j.round != sub_i.round
-                        || sub_j.head_sha != sub_i.head_sha
-                        || sub_j.reviewer == sub_i.reviewer
-                        || matched_reviewers.contains(&&sub_j.reviewer)
-                    {
+                    if i == j || sub_j.round != sub_i.round || sub_j.head_sha != sub_i.head_sha {
+                        continue;
+                    }
+                    let key_j = sub_j.reviewer.corroboration_key();
+                    if key_j == key_i || matched_keys.contains(&key_j) {
                         continue;
                     }
                     let corroborated = indexed[j].iter().any(|entry_j| {
@@ -518,7 +517,7 @@ pub fn corroborate_submissions(
                                 .is_some_and(|span_j| span_i.overlaps(&span_j, line_tolerance))
                     });
                     if corroborated {
-                        matched_reviewers.push(&sub_j.reviewer);
+                        matched_keys.push(key_j);
                         count = count.saturating_add(1);
                     }
                 }
