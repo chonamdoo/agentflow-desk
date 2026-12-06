@@ -3169,6 +3169,11 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
 
     #[tokio::test]
     async fn test_provider_exec_env_clears_parent_env_and_strips_forbidden_spec_env() {
+        assert!(
+            std::env::var_os("CARGO_MANIFEST_DIR").is_some()
+                && std::env::var_os("CARGO_PKG_NAME").is_some(),
+            "cargo test must expose parent CARGO_* env vars for env_clear proof"
+        );
         let dir =
             std::env::temp_dir().join(format!("af-drivers-spec-env-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("dir");

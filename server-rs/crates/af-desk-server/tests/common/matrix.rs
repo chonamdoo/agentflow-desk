@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use af_desk_db::rooms::RoomSendMode as DbRoomSendMode;
 use af_desk_db::settings::normalize_autonomy_level;
+use af_desk_db::write_sessions::WhenBusyMode as DbWhenBusyMode;
 use af_desk_server::bot_chat_runner::BotChatOrigin;
 use af_desk_server::features::af_cli::cli::WorkerAutonomyPreset;
 use af_desk_server::providers::{BotWriteMode, SupportedProvider};
@@ -255,15 +256,19 @@ pub const D2B_SIZES: [usize; 4] = [
 pub const D3B_SIZES: [usize; 2] = [FACTORY_AUTONOMY_MODES.len(), D3bGate::ALL.len()];
 
 pub fn d1_pairwise_rows() -> Vec<D1Row> {
+    let provider_len = SupportedProvider::ALL.len();
+    let role_len = SessionRoleAxis::ALL.len();
+    let trigger_len = SessionTrigger::ALL.len();
+    let when_busy_len = WhenBusyMode::ALL.len();
     let mut rows = Vec::with_capacity(D1Fault::ALL.len() * SessionAutonomy::ALL.len());
     for (f, &fault) in D1Fault::ALL.iter().enumerate() {
         for (a, &autonomy) in SessionAutonomy::ALL.iter().enumerate() {
             rows.push(D1Row {
-                provider: SupportedProvider::ALL[(a + 2 * f) % SupportedProvider::ALL.len()],
-                role: SessionRoleAxis::ALL[(a + usize::from(f >= 2)) % SessionRoleAxis::ALL.len()],
+                provider: SupportedProvider::ALL[(a + (provider_len - 1) * f) % provider_len],
+                role: SessionRoleAxis::ALL[(a + f / role_len) % role_len],
                 autonomy,
-                trigger: SessionTrigger::ALL[(a / 2 + f) % SessionTrigger::ALL.len()],
-                when_busy: WhenBusyMode::ALL[(a + f) % WhenBusyMode::ALL.len()],
+                trigger: SessionTrigger::ALL[(a / trigger_len + f) % trigger_len],
+                when_busy: WhenBusyMode::ALL[(a + f) % when_busy_len],
                 fault,
             });
         }
@@ -287,15 +292,16 @@ pub fn d2a_pairwise_rows() -> Vec<D2aRow> {
 }
 
 pub fn d2b_pairwise_rows() -> Vec<D2bRow> {
-    let room_count = RoomModeAxis::ALL.len();
-    let mut rows = Vec::with_capacity(SupportedProvider::ALL.len() * room_count);
+    let send_len = RoomSendMode::ALL.len();
+    let fault_len = D2bFault::ALL.len();
+    let mut rows = Vec::with_capacity(SupportedProvider::ALL.len() * RoomModeAxis::ALL.len());
     for (p, &provider) in SupportedProvider::ALL.iter().enumerate() {
         for (k, &room_mode) in RoomModeAxis::ALL.iter().enumerate() {
             rows.push(D2bRow {
                 provider,
                 room_mode,
-                send_mode: RoomSendMode::ALL[usize::from((p + 2 * k) % room_count == 0)],
-                fault: D2bFault::ALL[usize::from((p + k) % room_count != 0)],
+                send_mode: RoomSendMode::ALL[(p + k) % send_len],
+                fault: D2bFault::ALL[(p / fault_len + k) % fault_len],
             });
         }
     }
@@ -501,6 +507,7 @@ pub fn verify_production_enum_exhaustiveness() {
     for (o, expected) in origins {
         assert_eq!(BotOriginAxis::from_origin(&o), expected);
     }
+    let mut seen_room_modes = BTreeSet::new();
     for kind in [
         RoomModeKind::Standup,
         RoomModeKind::Coordinator,
@@ -512,7 +519,23 @@ pub fn verify_production_enum_exhaustiveness() {
             RoomModeKind::Pipeline => RoomModeAxis::Pipeline,
         };
         assert_eq!(RoomModeAxis::ALL[axis as usize], axis);
+        assert!(seen_room_modes.insert(axis as usize));
     }
+    assert_eq!(seen_room_modes.len(), RoomModeAxis::ALL.len());
+    for axis in RoomModeAxis::ALL {
+        let prod = match axis {
+            RoomModeAxis::Standup => RoomModeKind::Standup,
+            RoomModeAxis::Coordinator => RoomModeKind::Coordinator,
+            RoomModeAxis::Pipeline => RoomModeKind::Pipeline,
+        };
+        let back = match prod {
+            RoomModeKind::Standup => RoomModeAxis::Standup,
+            RoomModeKind::Coordinator => RoomModeAxis::Coordinator,
+            RoomModeKind::Pipeline => RoomModeAxis::Pipeline,
+        };
+        assert_eq!(back, axis);
+    }
+    let mut seen_room_send_modes = BTreeSet::new();
     for mode in [
         DbRoomSendMode::Default,
         DbRoomSendMode::Steer,
@@ -525,15 +548,57 @@ pub fn verify_production_enum_exhaustiveness() {
         };
         if let Some(axis) = mapped {
             assert_eq!(RoomSendMode::ALL[axis as usize], axis);
+            assert!(seen_room_send_modes.insert(axis as usize));
         }
     }
-    for mode in WhenBusyMode::ALL {
-        let wire = match mode {
-            WhenBusyMode::Queue => "queue",
-            WhenBusyMode::Reject => "reject",
-            WhenBusyMode::Steer => "steer",
-            WhenBusyMode::Interrupt => "interrupt",
+    assert_eq!(seen_room_send_modes.len(), RoomSendMode::ALL.len());
+    for axis in RoomSendMode::ALL {
+        let prod = match axis {
+            RoomSendMode::Steer => DbRoomSendMode::Steer,
+            RoomSendMode::StopAndSend => DbRoomSendMode::StopAndSend,
         };
-        assert!(!wire.is_empty());
+        let back = match prod {
+            DbRoomSendMode::Default => None,
+            DbRoomSendMode::Steer => Some(RoomSendMode::Steer),
+            DbRoomSendMode::StopAndSend => Some(RoomSendMode::StopAndSend),
+        };
+        assert_eq!(back, Some(axis));
     }
+    let mut seen_when_busy_modes = BTreeSet::new();
+    for mode in DbWhenBusyMode::ALL {
+        let axis = match mode {
+            DbWhenBusyMode::Queue => WhenBusyMode::Queue,
+            DbWhenBusyMode::Reject => WhenBusyMode::Reject,
+            DbWhenBusyMode::Steer => WhenBusyMode::Steer,
+            DbWhenBusyMode::Interrupt => WhenBusyMode::Interrupt,
+        };
+        assert_eq!(WhenBusyMode::ALL[axis as usize], axis);
+        assert!(seen_when_busy_modes.insert(axis as usize));
+        assert_eq!(
+            DbWhenBusyMode::from_wire_str(mode.as_wire_str()),
+            Some(mode)
+        );
+    }
+    assert_eq!(seen_when_busy_modes.len(), WhenBusyMode::ALL.len());
+    assert_eq!(DbWhenBusyMode::ALL.len(), WhenBusyMode::ALL.len());
+    for axis in WhenBusyMode::ALL {
+        let prod = match axis {
+            WhenBusyMode::Queue => DbWhenBusyMode::Queue,
+            WhenBusyMode::Reject => DbWhenBusyMode::Reject,
+            WhenBusyMode::Steer => DbWhenBusyMode::Steer,
+            WhenBusyMode::Interrupt => DbWhenBusyMode::Interrupt,
+        };
+        let back = match prod {
+            DbWhenBusyMode::Queue => WhenBusyMode::Queue,
+            DbWhenBusyMode::Reject => WhenBusyMode::Reject,
+            DbWhenBusyMode::Steer => WhenBusyMode::Steer,
+            DbWhenBusyMode::Interrupt => WhenBusyMode::Interrupt,
+        };
+        assert_eq!(back, axis);
+        assert_eq!(
+            DbWhenBusyMode::from_wire_str(prod.as_wire_str()),
+            Some(prod)
+        );
+    }
+    assert_eq!(DbWhenBusyMode::from_wire_str("unknown"), None);
 }

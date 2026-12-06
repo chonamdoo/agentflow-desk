@@ -7,6 +7,37 @@ use crate::read::{get_inbox_item_on_conn, get_session_on_conn};
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenBusyMode {
+    Queue,
+    Reject,
+    Steer,
+    Interrupt,
+}
+
+impl WhenBusyMode {
+    pub const ALL: [Self; 4] = [Self::Queue, Self::Reject, Self::Steer, Self::Interrupt];
+
+    pub fn from_wire_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "queue" => Some(Self::Queue),
+            "reject" => Some(Self::Reject),
+            "steer" => Some(Self::Steer),
+            "interrupt" => Some(Self::Interrupt),
+            _ => None,
+        }
+    }
+
+    pub const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::Queue => "queue",
+            Self::Reject => "reject",
+            Self::Steer => "steer",
+            Self::Interrupt => "interrupt",
+        }
+    }
+}
+
 pub struct RegisterArtifactParams<'a> {
     pub id: &'a str,
     pub kind: &'a str,
@@ -1530,20 +1561,29 @@ impl DeskDb {
 
                 let (should_queue, interrupt_queued) = match act.as_str() {
                     "messages" => {
-                        let when_busy = payload
+                        let when_busy_raw = payload
                             .get("whenBusy")
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_ascii_lowercase);
+                        let when_busy = match when_busy_raw.as_deref() {
+                            None => WhenBusyMode::Queue,
+                            Some(other) => WhenBusyMode::from_wire_str(other).ok_or_else(|| {
+                                DbError::InvalidInput {
+                                    code: "invalid_when_busy",
+                                    message: format!("Invalid whenBusy value: {other}"),
+                                }
+                            })?,
+                        };
                         let has_active_turn: bool = tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued'))",
                             [&sid],
                             |r| r.get(0),
                         )?;
-                        match when_busy.as_deref().unwrap_or("queue") {
-                            "queue" => (has_active_turn, false),
-                            "reject" => {
+                        match when_busy {
+                            WhenBusyMode::Queue => (has_active_turn, false),
+                            WhenBusyMode::Reject => {
                                 if has_active_turn {
                                     return Err(DbError::Conflict {
                                         code: "turn_running",
@@ -1552,14 +1592,8 @@ impl DeskDb {
                                 }
                                 (false, false)
                             }
-                            "steer" => (false, false),
-                            "interrupt" => (false, true),
-                            other => {
-                                return Err(DbError::InvalidInput {
-                                    code: "invalid_when_busy",
-                                    message: format!("Invalid whenBusy value: {other}"),
-                                });
-                            }
+                            WhenBusyMode::Steer => (false, false),
+                            WhenBusyMode::Interrupt => (false, true),
                         }
                     }
                     "steer" => (false, false),
@@ -3659,6 +3693,36 @@ mod tests {
         assert_eq!(snap_int.turns[3].status, "interrupted");
         assert_eq!(snap_int.turns[4].status, "interrupted");
         assert_eq!(snap_int.turns[5].status, "running");
+
+        let invalid_err = db
+            .append_session_turn_message(
+                &sess.id,
+                "messages",
+                &json!({ "text": "bad-mode", "whenBusy": "bogus" }),
+            )
+            .expect_err("unknown whenBusy must return InvalidInput");
+        assert!(matches!(
+            invalid_err,
+            crate::DbError::InvalidInput {
+                code: "invalid_when_busy",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn when_busy_mode_wire_str_roundtrips_all_variants() {
+        use super::WhenBusyMode;
+
+        for mode in WhenBusyMode::ALL {
+            assert_eq!(WhenBusyMode::from_wire_str(mode.as_wire_str()), Some(mode));
+            assert_eq!(
+                WhenBusyMode::from_wire_str(&format!(" {} ", mode.as_wire_str().to_uppercase())),
+                Some(mode)
+            );
+        }
+        assert_eq!(WhenBusyMode::from_wire_str(""), None);
+        assert_eq!(WhenBusyMode::from_wire_str("unknown"), None);
     }
 
     #[test]
