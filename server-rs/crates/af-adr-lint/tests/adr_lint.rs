@@ -1563,6 +1563,14 @@ fn b1_check_adr_ci_fails_closed_under_ci_true_and_strict_when_vitest_missing() {
     sandbox.write("tools/lint-diff.sh", "#!/bin/sh\nexit 0\n");
     sandbox.write("target/release/af-provider-exec", "tiny-bin");
     sandbox.write(
+        "target/release/af-provider-exec-bench",
+        "#!/bin/sh\nexit 0\n",
+    );
+    sandbox.write(
+        "server-rs/target/release/af-desk-tools",
+        "#!/bin/sh\nexit 0\n",
+    );
+    sandbox.write(
         "bin/cargo",
         "#!/bin/sh\nif [ \"$1\" = \"tree\" ]; then echo 'af-provider-exec v0.1.0'; fi\nexit 0\n",
     );
@@ -1580,6 +1588,8 @@ fn b1_check_adr_ci_fails_closed_under_ci_true_and_strict_when_vitest_missing() {
         for rel in [
             "tools/check-adr-ci.sh",
             "tools/lint-diff.sh",
+            "target/release/af-provider-exec-bench",
+            "server-rs/target/release/af-desk-tools",
             "bin/cargo",
             "bin/rustfmt",
             "bin/node",

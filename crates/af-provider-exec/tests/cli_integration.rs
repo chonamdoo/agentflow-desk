@@ -1239,3 +1239,75 @@ fn serde_env_cli(entry: &str) -> std::process::Output {
         .expect("write");
     child.wait_with_output().expect("wait")
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_bench_strict_vs_js_enforces_faster_than_js_and_missing_runtime() {
+    let dir = temp_dir("strict-vs-js");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repo root")
+        .to_path_buf();
+
+    let missing = Command::new(bench_bin_path())
+        .args(["--iterations", "5", "--strict-vs-js", "--repo-root"])
+        .arg(&repo_root)
+        .env("PATH", "/nonexistent-bin-dir")
+        .output()
+        .expect("run strict-vs-js with missing runtimes");
+    assert!(!missing.status.success());
+
+    let fake_bin = dir.join("bin");
+    fs::create_dir_all(&fake_bin).expect("mkdir bin");
+    let expected_digest = sha256::digest_hex(&vec![b'a'; 4096]);
+    let fast_js = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  /bin/sleep 0.05\n  echo 1.0.0\nelse\n  echo '{{\"total_ms\":0.0001,\"digest\":\"{expected_digest}\"}}'\nfi\n"
+    );
+    for prog in ["bun", "node"] {
+        write_executable(&fake_bin.join(prog), fast_js.as_bytes());
+    }
+    let path_env = format!("{}:/bin:/usr/bin", fake_bin.display());
+    let fail_out = Command::new(bench_bin_path())
+        .args(["--iterations", "5", "--strict-vs-js", "--repo-root"])
+        .arg(&repo_root)
+        .env("PATH", &path_env)
+        .output()
+        .expect("run strict-vs-js against faster js");
+    assert!(!fail_out.status.success());
+    let err_json = json::parse(String::from_utf8_lossy(&fail_out.stderr).trim()).expect("err json");
+    assert_eq!(
+        err_json
+            .as_object()
+            .and_then(|m| m.get("code"))
+            .and_then(JsonValue::as_str),
+        Some("bench_regression")
+    );
+
+    let slow_js = format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  /bin/sleep 0.05\n  echo 1.0.0\nelse\n  echo '{{\"total_ms\":99999.0,\"digest\":\"{expected_digest}\"}}'\nfi\n"
+    );
+    for prog in ["bun", "node"] {
+        write_executable(&fake_bin.join(prog), slow_js.as_bytes());
+    }
+    let pass_out = Command::new(bench_bin_path())
+        .args(["--iterations", "5", "--strict-vs-js", "--repo-root"])
+        .arg(&repo_root)
+        .env("PATH", &path_env)
+        .output()
+        .expect("run strict-vs-js against slower js");
+    assert!(
+        pass_out.status.success(),
+        "expected strict-vs-js pass: {}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let pass_json =
+        json::parse(String::from_utf8_lossy(&pass_out.stdout).trim()).expect("pass json");
+    let obj = pass_json.as_object().expect("pass obj");
+    assert_eq!(obj.get("ok"), Some(&JsonValue::Bool(true)));
+    assert!(obj.contains_key("bun"));
+    assert!(obj.contains_key("node"));
+    assert!(obj.contains_key("comparison"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -99,7 +99,7 @@ cargo clippy --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" --workspace --tes
 echo "[stage 5/10] cargo clippy (desk-protocol)"
 cargo clippy --manifest-path "$REPO_ROOT/experiments/desk-gpui/Cargo.toml" -p desk-protocol --tests -- -D warnings
 
-echo "[stage 6/10] af-provider-exec zero-deps, < 512 KiB release binary, and tests"
+echo "[stage 6/10] Gate G1: Rust release sizes, zero-deps, Rust < Bun/Node bench, and server/MCP budgets"
 DEP_TREE="$(cargo tree --manifest-path "$REPO_ROOT/Cargo.toml" -p af-provider-exec --edges normal,build)"
 DEP_LINES="$(printf '%s\n' "$DEP_TREE" | wc -l | tr -d ' ')"
 if [ "$DEP_LINES" -ne 1 ]; then
@@ -108,25 +108,36 @@ if [ "$DEP_LINES" -ne 1 ]; then
   exit 1
 fi
 
-cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p af-provider-exec --release
+cargo build --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p af-provider-exec --bins --release
+cargo build --locked --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-desk-server -p af-leader-mcp -p af-desk-tools -p af-journey-runner --release
 if [ -n "${CARGO_TARGET_DIR:-}" ]; then
   ROOT_TARGET_DIR="$CARGO_TARGET_DIR"
+  SERVER_TARGET_DIR="$CARGO_TARGET_DIR"
 else
   ROOT_TARGET_DIR="$REPO_ROOT/target"
+  SERVER_TARGET_DIR="$REPO_ROOT/server-rs/target"
 fi
-PROVIDER_EXEC_BIN="$ROOT_TARGET_DIR/release/af-provider-exec"
-if [ ! -f "$PROVIDER_EXEC_BIN" ]; then
-  echo "check-adr-ci.sh: missing release binary $PROVIDER_EXEC_BIN" >&2
-  exit 1
-fi
-BIN_SIZE="$(wc -c < "$PROVIDER_EXEC_BIN" | tr -d ' ')"
-echo "[stage 6/10] af-provider-exec release binary size: ${BIN_SIZE} bytes (limit: 524288 bytes)"
-if [ "$BIN_SIZE" -ge 524288 ]; then
-  echo "check-adr-ci.sh: af-provider-exec binary size ${BIN_SIZE} bytes >= 524288 bytes (512 KiB)" >&2
-  exit 1
+PROVIDER_EXEC_BENCH_BIN="$ROOT_TARGET_DIR/release/af-provider-exec-bench"
+DESK_TOOLS_BIN="$SERVER_TARGET_DIR/release/af-desk-tools"
+
+cargo test --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p af-provider-exec
+
+BENCH_ARGS=(--iterations 1000 --strict-vs-js --repo-root "$REPO_ROOT")
+GATE_ARGS=(size-speed-gate --repo-root "$REPO_ROOT" --root-target-dir "$ROOT_TARGET_DIR" --server-target-dir "$SERVER_TARGET_DIR")
+if [ "$STRICT_MODE" -eq 1 ]; then
+  GATE_ARGS+=(--strict)
+else
+  if ! command -v bun >/dev/null 2>&1; then
+    BENCH_ARGS+=(--allow-missing-bun)
+    GATE_ARGS+=(--allow-missing-bun)
+  fi
+  if ! command -v node >/dev/null 2>&1; then
+    BENCH_ARGS+=(--allow-missing-node)
+  fi
 fi
 
-cargo test --manifest-path "$REPO_ROOT/Cargo.toml" -p af-provider-exec
+"$PROVIDER_EXEC_BENCH_BIN" "${BENCH_ARGS[@]}"
+"$DESK_TOOLS_BIN" "${GATE_ARGS[@]}"
 
 echo "[stage 7/10] Rust repo guards & Node af boundary/single-core lints"
 sh "$REPO_ROOT/tools/lint-diff.sh" --repo-root "$REPO_ROOT" --check-repo-guards --repo-guards-base "$BASE_REF"
@@ -177,6 +188,7 @@ if [ -n "$ZERO_PY_FILES" ]; then
   exit 1
 fi
 cargo test --locked --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-desk-tools
+cargo test --locked --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" -p af-journey-runner --lib --bins
 if ! cargo run --locked --manifest-path "$REPO_ROOT/server-rs/Cargo.toml" \
   -p af-desk-tools --bin af-desk-tools -- gen-ts-contracts \
   --out "$REPO_ROOT/app/apps/web/src/generated/contracts" --check; then
