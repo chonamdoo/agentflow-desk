@@ -61,6 +61,7 @@ pub struct ApiStep {
     pub body: Option<Value>,
     pub expect_status: u16,
     pub wait_terminal: Option<String>,
+    pub expect_terminal_status: Option<String>,
     pub wait_invocations: Option<usize>,
     pub expect_json: BTreeMap<String, Value>,
 }
@@ -234,12 +235,23 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 m.as_str(),
                 "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD"
             ) && (a.path.starts_with('/') || a.path.starts_with('$'))
+                && a.wait_invocations.is_none_or(|n| n > 0)
                 && a.wait_terminal
                     .as_deref()
-                    .is_none_or(|w| matches!(w, "session" | "bot" | "room"));
+                    .is_none_or(|w| matches!(w, "session" | "bot" | "room"))
+                && a.expect_terminal_status
+                    .as_deref()
+                    .is_none_or(|e| a.wait_terminal.is_some() && !e.trim().is_empty());
             if !ok {
                 return Err(format!("step '{}' invalid api spec", st.id));
             }
+        }
+        if st
+            .fake_assert
+            .as_ref()
+            .is_some_and(|fa| fa.recording.is_none() && fa.af_recording.is_none())
+        {
+            return Err(format!("step '{}' empty fakeAssert", st.id));
         }
         for w in &st.ws_assert {
             if !clients.contains(w.client.as_str()) || w.event_type.trim().is_empty() {
@@ -328,5 +340,17 @@ mod tests {
         let mut bad_wt = base_doc();
         bad_wt["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "waitTerminal": "invalid"});
         assert!(chk(bad_wt).is_err());
+        let mut empty_fa = base_doc();
+        empty_fa["steps"][0]["fakeAssert"] = json!({});
+        assert!(chk(empty_fa).is_err());
+        let mut zero_wi = base_doc();
+        zero_wi["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "waitInvocations": 0});
+        assert!(chk(zero_wi).is_err());
+        let mut orphan_ets = base_doc();
+        orphan_ets["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "expectTerminalStatus": "failed"});
+        assert!(chk(orphan_ets).is_err());
+        let mut ok_ets = base_doc();
+        ok_ets["steps"][0]["api"] = json!({"method": "POST", "path": "/api/test", "expectStatus": 200, "waitTerminal": "session", "expectTerminalStatus": "failed"});
+        assert!(chk(ok_ets).is_ok());
     }
 }

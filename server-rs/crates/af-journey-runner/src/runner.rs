@@ -219,6 +219,22 @@ fn build_cfg(
     cfg
 }
 
+fn check_terminal_status(
+    step_id: &str,
+    kind: &str,
+    got: &str,
+    want: Option<&str>,
+    default_want: &str,
+) -> Result<(), String> {
+    let expected = want.unwrap_or(default_want);
+    if got != expected {
+        return Err(format!(
+            "{step_id}: {kind} terminal status '{got}' != '{expected}'"
+        ));
+    }
+    Ok(())
+}
+
 pub async fn run_journey_t0(
     spec: &JourneySpec,
     paths: &RunnerPaths,
@@ -251,8 +267,11 @@ pub async fn run_journey_t0(
                 if let Some(target_n) = api.wait_invocations {
                     let deadline = Instant::now() + Duration::from_secs(5);
                     loop {
-                        if sb.read_invocations()?.len() >= target_n {
-                            break;
+                        match sb.read_invocations() {
+                            Ok(recs) if recs.len() >= target_n => break,
+                            Ok(_) => {}
+                            Err(_) if Instant::now() < deadline => {}
+                            Err(e) => return Err(e),
                         }
                         if Instant::now() >= deadline {
                             return Err(format!(
@@ -291,7 +310,29 @@ pub async fn run_journey_t0(
                 match api.wait_terminal.as_deref() {
                     Some("session") => {
                         let sid = resp["sessionId"].as_str().ok_or("missing sessionId")?;
-                        let _ = sb.wait_for_session_terminal(sid).await?;
+                        let snap = sb.wait_for_session_terminal(sid).await?;
+                        let turn_st = snap["turns"]
+                            .as_array()
+                            .and_then(|ts| ts.last())
+                            .and_then(|t| t["status"].as_str())
+                            .unwrap_or("");
+                        let sess_st = snap["session"]["status"].as_str().unwrap_or("");
+                        let want = api.expect_terminal_status.as_deref();
+                        check_terminal_status(
+                            &step.id,
+                            "session turn",
+                            turn_st,
+                            want,
+                            "completed",
+                        )?;
+                        if want.unwrap_or("completed") == "completed"
+                            && matches!(sess_st, "failed" | "error")
+                        {
+                            return Err(format!(
+                                "{}: session terminal status '{sess_st}'",
+                                step.id
+                            ));
+                        }
                     }
                     Some("bot") => {
                         let bid = resp["botId"].as_str().ok_or("missing botId")?;
@@ -301,11 +342,33 @@ pub async fn run_journey_t0(
                         let mid = resp["assistantMessage"]["messageId"]
                             .as_str()
                             .ok_or("missing assistantMessage.messageId")?;
-                        let _ = sb.wait_for_bot_terminal(bid, cid, mid).await?;
+                        let payload = sb.wait_for_bot_terminal(bid, cid, mid).await?;
+                        let phase = payload["messages"]
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter().find(|m| m["messageId"].as_str() == Some(mid))
+                            })
+                            .and_then(|m| m["phase"].as_str())
+                            .unwrap_or("");
+                        check_terminal_status(
+                            &step.id,
+                            "bot",
+                            phase,
+                            api.expect_terminal_status.as_deref(),
+                            "done",
+                        )?;
                     }
                     Some("room") => {
                         let rid = resp["roomId"].as_str().ok_or("missing roomId")?;
-                        let _ = sb.wait_for_room_terminal(rid).await?;
+                        let room = sb.wait_for_room_terminal(rid).await?;
+                        let state = room["state"].as_str().unwrap_or("");
+                        check_terminal_status(
+                            &step.id,
+                            "room",
+                            state,
+                            api.expect_terminal_status.as_deref(),
+                            "COMPLETED",
+                        )?;
                     }
                     _ => {}
                 }

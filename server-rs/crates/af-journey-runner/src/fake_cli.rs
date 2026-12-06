@@ -283,7 +283,7 @@ impl CliCtx<'_> {
                 .append(true)
                 .open(self.dir.join("invocations.jsonl"))
                 .map_err(s)?;
-            writeln!(f, "{line}").map_err(s)?;
+            f.write_all(format!("{line}\n").as_bytes()).map_err(s)?;
             Ok(next)
         })();
         let _ = fs::remove_dir(&lock);
@@ -474,7 +474,7 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
                     );
                 }
                 let sid = resume.as_deref().unwrap_or("agy-s-1");
-                json!({"sessionId":sid,"modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan"}]},"configOptions":[{"id":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}]})
+                json!({"sessionId":sid,"modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan"}]},"configOptions":[{"id":"model","options":[{"value":"gemini-2.5-pro"},{"value":"gemini-4-neon"}]},{"id":"thought_level","options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}]})
             }
             "session/set_model" => {
                 let mv = p["modelId"].as_str().unwrap_or("default");
@@ -574,7 +574,7 @@ fn record_af_invocation(dir: &Path, mut rec: AfInvocationRecord) -> Result<(), S
             .append(true)
             .open(dir.join("af-invocations.jsonl"))
             .map_err(s)?;
-        writeln!(f, "{line}").map_err(s)
+        f.write_all(format!("{line}\n").as_bytes()).map_err(s)
     })();
     let _ = fs::remove_dir(&lock);
     res
