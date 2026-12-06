@@ -369,12 +369,26 @@ pub struct BoardPrEntry {
     pub merged: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardCapacity {
+    pub max_live_runs: u32,
+    pub counted: u32,
+}
+
+impl BoardCapacity {
+    pub fn is_full(self) -> bool {
+        self.counted >= self.max_live_runs
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardSnapshot {
     pub runs: Vec<BoardRunEntry>,
     pub requests: Vec<BoardRequestEntry>,
     pub prs: Vec<BoardPrEntry>,
     pub on_hold: bool,
+    #[serde(default)]
+    pub capacity: Option<BoardCapacity>,
 }
 
 impl BoardSnapshot {
@@ -418,6 +432,58 @@ impl BoardSnapshot {
         let Some(entry) = self.find_run(run, origin, request_id) else {
             return BoardRunObservation::NotFound;
         };
+        self.observe_entry(entry)
+    }
+
+    pub fn observe_unfinished_by_origin(&self, origin: &str) -> BoardRunObservation {
+        let entry = self
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.origin.as_deref() == Some(origin) && e.is_unfinished())
+            .max_by_key(|(idx, _)| *idx)
+            .map(|(_, e)| e);
+        match entry {
+            Some(found) => self.observe_entry(found),
+            None => BoardRunObservation::NotFound,
+        }
+    }
+
+    pub fn observe_done_by_origin(&self, origin: &str) -> BoardRunObservation {
+        let entry = self
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.origin.as_deref() == Some(origin) && e.is_done())
+            .max_by_key(|(idx, _)| *idx)
+            .map(|(_, e)| e);
+        match entry {
+            Some(found) => self.observe_entry(found),
+            None => BoardRunObservation::NotFound,
+        }
+    }
+
+    pub fn find_request(&self, request_id: &str) -> Option<&BoardRequestEntry> {
+        self.requests
+            .iter()
+            .find(|req| req.request_id == request_id)
+    }
+
+    pub fn has_other_queued_request(&self, origin: &str, own_request_id: &str) -> bool {
+        self.requests.iter().any(|req| {
+            req.origin.as_deref() == Some(origin)
+                && req.state == "queued"
+                && req.request_id != own_request_id
+        })
+    }
+
+    pub fn has_any_queued_request(&self, origin: &str) -> bool {
+        self.requests
+            .iter()
+            .any(|req| req.origin.as_deref() == Some(origin) && req.state == "queued")
+    }
+
+    fn observe_entry(&self, entry: &BoardRunEntry) -> BoardRunObservation {
         let Some(desired) = entry.desired.as_known() else {
             return BoardRunObservation::Unknown {
                 run: entry.run.clone(),
@@ -577,6 +643,12 @@ pub trait AfPort: Send + Sync {
         project: &'a ProjectRef,
     ) -> PortFuture<'a, Result<BoardSnapshot, PortError>>;
 
+    fn run_done_sha<'a>(
+        &'a self,
+        project: &'a ProjectRef,
+        run: &'a RunId,
+    ) -> PortFuture<'a, Result<DoneSha, PortError>>;
+
     fn cost_since<'a>(
         &'a self,
         project: &'a ProjectRef,
@@ -653,9 +725,9 @@ mod fakes {
     use chrono::{DateTime, FixedOffset, Utc};
 
     use super::{
-        AbortOutcome, AfPort, BoardSnapshot, CostSnapshot, FactoryClock, GithubPort, InboxNotice,
-        InboxPort, IssueSnapshot, PortError, PortFuture, PrSnapshot, ProjectRef, PublishOutcome,
-        RepoRef, RunId, StartOutcome, StartRequest,
+        AbortOutcome, AfPort, BoardSnapshot, CostSnapshot, DoneSha, FactoryClock, GithubPort,
+        InboxNotice, InboxPort, IssueSnapshot, PortError, PortFuture, PrSnapshot, ProjectRef,
+        PublishOutcome, RepoRef, RunId, StartOutcome, StartRequest,
     };
 
     #[derive(Debug, Clone)]
@@ -1017,6 +1089,10 @@ mod fakes {
         Board {
             project_id: String,
         },
+        RunDoneSha {
+            project_id: String,
+            run: RunId,
+        },
         CostSince {
             project_id: String,
             since: Timestamp,
@@ -1043,6 +1119,7 @@ mod fakes {
 
     struct FakeAfState {
         boards: BTreeMap<String, Result<BoardSnapshot, PortError>>,
+        run_done_shas: BTreeMap<String, Result<DoneSha, PortError>>,
         costs: BTreeMap<String, Result<CostSnapshot, PortError>>,
         start_queue: VecDeque<Result<StartOutcome, PortError>>,
         start_by_request_id: BTreeMap<String, RunId>,
@@ -1068,6 +1145,7 @@ mod fakes {
             Self {
                 state: Mutex::new(FakeAfState {
                     boards: BTreeMap::new(),
+                    run_done_shas: BTreeMap::new(),
                     costs: BTreeMap::new(),
                     start_queue: VecDeque::new(),
                     start_by_request_id: BTreeMap::new(),
@@ -1090,6 +1168,14 @@ mod fakes {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.boards.insert(project_id.into(), board);
+        }
+
+        pub fn set_run_done_sha(&self, run: &RunId, done_sha: Result<DoneSha, PortError>) {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.run_done_shas.insert(run.0.clone(), done_sha);
         }
 
         pub fn set_cost(
@@ -1179,6 +1265,28 @@ mod fakes {
                     .get(&project.project_id)
                     .cloned()
                     .unwrap_or_else(|| Ok(BoardSnapshot::default()))
+            })
+        }
+
+        fn run_done_sha<'a>(
+            &'a self,
+            project: &'a ProjectRef,
+            run: &'a RunId,
+        ) -> PortFuture<'a, Result<DoneSha, PortError>> {
+            Box::pin(async move {
+                let mut guard = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.calls.push(AfCallRecord::RunDoneSha {
+                    project_id: project.project_id.clone(),
+                    run: run.clone(),
+                });
+                guard
+                    .run_done_shas
+                    .get(&run.0)
+                    .cloned()
+                    .unwrap_or(Ok(DoneSha::Unknown))
             })
         }
 

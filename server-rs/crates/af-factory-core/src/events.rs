@@ -116,6 +116,9 @@ pub enum ItemEvent {
     StartAccepted {
         run: String,
     },
+    StartDeferred {
+        code: String,
+    },
     StartRefused {
         code: String,
     },
@@ -178,6 +181,7 @@ impl ItemEvent {
             Self::Admitted { .. } => "admitted",
             Self::StartInitiated => "start_initiated",
             Self::StartAccepted { .. } => "start_accepted",
+            Self::StartDeferred { .. } => "start_deferred",
             Self::StartRefused { .. } => "start_refused",
             Self::RunObserved { .. } => "run_observed",
             Self::RunDone { .. } => "run_done",
@@ -212,6 +216,9 @@ pub enum Rejected {
         event: &'static str,
     },
     TransientStartCode {
+        code: String,
+    },
+    NonTransientStartCode {
         code: String,
     },
     EmptyField {
@@ -251,6 +258,9 @@ impl fmt::Display for Rejected {
             }
             Self::TransientStartCode { code } => {
                 write!(f, "transient start refusal '{}' is not an event", code)
+            }
+            Self::NonTransientStartCode { code } => {
+                write!(f, "non-transient start code '{}' cannot defer start", code)
             }
             Self::EmptyField { field } => write!(f, "required field '{}' must not be empty", field),
             Self::DuplicateRequestId => {
@@ -333,6 +343,7 @@ pub fn next(state: &ItemState, event: ItemEvent) -> Result<ItemState, Rejected> 
         } => handle_admitted(state, &by, work_type, &request_id),
         ItemEvent::StartInitiated => handle_start_initiated(state),
         ItemEvent::StartAccepted { run } => handle_start_accepted(state, &run),
+        ItemEvent::StartDeferred { code } => handle_start_deferred(state, &code),
         ItemEvent::StartRefused { code } => handle_start_refused(state, &code),
         ItemEvent::RunObserved { desired, waiting } => handle_run_observed(state, desired, waiting),
         ItemEvent::RunDone { sha } => handle_run_done(state, &sha),
@@ -481,6 +492,29 @@ fn handle_start_accepted(state: &ItemState, run: &str) -> Result<ItemState, Reje
             event: "start_accepted",
         }),
     }
+}
+
+fn handle_start_deferred(state: &ItemState, code: &str) -> Result<ItemState, Rejected> {
+    let trimmed = require_non_empty(code, "code")?;
+    if !is_transient_start_code(&trimmed) {
+        return Err(Rejected::NonTransientStartCode { code: trimmed });
+    }
+    let StageData::Building {
+        request_id,
+        run: None,
+    } = &state.data
+    else {
+        return Err(Rejected::InvalidTransition {
+            stage: state.stage(),
+            event: "start_deferred",
+        });
+    };
+    let mut next_state = state.clone();
+    next_state.data = StageData::Queued {
+        request_id: request_id.clone(),
+        resume_required: false,
+    };
+    Ok(next_state)
 }
 
 fn handle_start_refused(state: &ItemState, code: &str) -> Result<ItemState, Rejected> {
