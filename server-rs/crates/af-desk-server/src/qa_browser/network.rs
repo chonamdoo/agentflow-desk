@@ -1,7 +1,8 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,16 +20,54 @@ pub(super) struct BrowserNetwork {
     task: JoinHandle<()>,
 }
 
+#[derive(Clone)]
+struct PortPolicy {
+    proxy_port: u16,
+    debugging_port: Arc<AtomicU16>,
+    protected_ports: Arc<RwLock<BTreeSet<u16>>>,
+}
+
+impl PortPolicy {
+    fn is_protected(&self, port: u16) -> bool {
+        if port == 0 {
+            return false;
+        }
+        if port == self.proxy_port || port == self.debugging_port.load(Ordering::Relaxed) {
+            return true;
+        }
+        self.protected_ports
+            .read()
+            .map(|guard| guard.contains(&port))
+            .unwrap_or(false)
+    }
+}
+
+pub(super) fn insert_protected_port(ports: &RwLock<BTreeSet<u16>>, port: u16) {
+    if port != 0
+        && let Ok(mut guard) = ports.write()
+    {
+        guard.insert(port);
+    }
+}
+
 impl BrowserNetwork {
+    #[cfg(test)]
     pub async fn bind() -> io::Result<Self> {
+        Self::bind_with_protected_ports(Arc::new(RwLock::new(BTreeSet::new()))).await
+    }
+
+    pub async fn bind_with_protected_ports(
+        protected_ports: Arc<RwLock<BTreeSet<u16>>>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
         let debugging_port = Arc::new(AtomicU16::new(0));
-        let task = tokio::spawn(Self::serve(
-            listener,
-            Arc::clone(&debugging_port),
-            address.port(),
-        ));
+        let policy = PortPolicy {
+            proxy_port: address.port(),
+            debugging_port: Arc::clone(&debugging_port),
+            protected_ports: Arc::clone(&protected_ports),
+        };
+        let task = tokio::spawn(Self::serve(listener, policy));
         Ok(Self {
             address,
             debugging_port,
@@ -44,14 +83,13 @@ impl BrowserNetwork {
         self.debugging_port.store(port, Ordering::Relaxed);
     }
 
-    async fn serve(listener: TcpListener, debugging_port: Arc<AtomicU16>, proxy_port: u16) {
+    async fn serve(listener: TcpListener, policy: PortPolicy) {
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
                 accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                     let Ok((stream, _)) = accepted else { return };
-                    let protected_ports = [proxy_port, debugging_port.load(Ordering::Relaxed)];
-                    connections.spawn(proxy_connection(stream, protected_ports));
+                    connections.spawn(proxy_connection(stream, policy.clone()));
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
             }
@@ -65,10 +103,10 @@ impl Drop for BrowserNetwork {
     }
 }
 
-async fn proxy_connection(mut client: TcpStream, protected_ports: [u16; 2]) -> io::Result<()> {
+async fn proxy_connection(mut client: TcpStream, policy: PortPolicy) -> io::Result<()> {
     let target = tokio::time::timeout(CONNECT_TIMEOUT, async {
         authenticate(&mut client).await?;
-        let result = connect_target(&mut client, protected_ports).await;
+        let result = connect_target(&mut client, &policy).await;
         let code = match &result {
             Ok(_) => 0,
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => 2,
@@ -97,10 +135,7 @@ async fn authenticate(client: &mut TcpStream) -> io::Result<()> {
     client.write_all(&[5, 0]).await
 }
 
-async fn connect_target(
-    client: &mut TcpStream,
-    protected_ports: [u16; 2],
-) -> io::Result<TcpStream> {
+async fn connect_target(client: &mut TcpStream, policy: &PortPolicy) -> io::Result<TcpStream> {
     let mut request = [0; 4];
     client.read_exact(&mut request).await?;
     let [5, 1, 0, address_kind] = request else {
@@ -111,8 +146,7 @@ async fn connect_target(
     let addresses = target.resolve(port).await?;
     if addresses.iter().any(|address| {
         !allowed_ip(address.ip())
-            || (address.ip().to_canonical().is_loopback()
-                && protected_ports.contains(&address.port()))
+            || (address.ip().to_canonical().is_loopback() && policy.is_protected(address.port()))
     }) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -184,6 +218,23 @@ mod tests {
         (stream, reply[1])
     }
 
+    async fn request_domain(proxy: &BrowserNetwork, host: &str, port: u16) -> (TcpStream, u8) {
+        let mut stream = TcpStream::connect(proxy.address).await.unwrap();
+        stream.write_all(&[5, 1, 0]).await.unwrap();
+        let mut greeting = [0; 2];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 0]);
+        let host_bytes = host.as_bytes();
+        let mut req = Vec::with_capacity(7 + host_bytes.len());
+        req.extend_from_slice(&[5, 1, 0, 3, u8::try_from(host_bytes.len()).unwrap()]);
+        req.extend_from_slice(host_bytes);
+        req.extend_from_slice(&port.to_be_bytes());
+        stream.write_all(&req).await.unwrap();
+        let mut reply = [0; 10];
+        stream.read_exact(&mut reply).await.unwrap();
+        (stream, reply[1])
+    }
+
     #[tokio::test]
     async fn proxy_blocks_metadata_and_debugging_but_relays_local_dev_traffic() {
         let proxy = BrowserNetwork::bind().await.unwrap();
@@ -207,5 +258,61 @@ mod tests {
 
         proxy.block_debugging_port(port);
         assert_eq!(request(&proxy, [127, 0, 0, 1], port).await.1, 2);
+    }
+
+    #[tokio::test]
+    async fn proxy_blocks_dynamic_protected_ports_and_ignores_zero() {
+        let main_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let main_port = main_listener.local_addr().unwrap().port();
+        let ssh_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let ssh_port = ssh_listener.local_addr().unwrap().port();
+        let debug_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let debug_port = debug_listener.local_addr().unwrap().port();
+        let dev_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dev_port = dev_listener.local_addr().unwrap().port();
+
+        let shared_ports = Arc::new(RwLock::new(BTreeSet::new()));
+        insert_protected_port(&shared_ports, 0);
+        insert_protected_port(&shared_ports, main_port);
+
+        let proxy = BrowserNetwork::bind_with_protected_ports(Arc::clone(&shared_ports))
+            .await
+            .unwrap();
+        proxy.block_debugging_port(debug_port);
+
+        assert!(!shared_ports.read().unwrap().contains(&0));
+        assert_eq!(request(&proxy, [127, 0, 0, 1], main_port).await.1, 2);
+        assert_eq!(request_domain(&proxy, "localhost", main_port).await.1, 2);
+        assert_eq!(request(&proxy, [127, 0, 0, 1], debug_port).await.1, 2);
+        assert_eq!(
+            request(&proxy, [127, 0, 0, 1], proxy.address.port())
+                .await
+                .1,
+            2
+        );
+
+        let (mut ssh_stream, ssh_status_before) = request(&proxy, [127, 0, 0, 1], ssh_port).await;
+        assert_eq!(ssh_status_before, 0);
+        let (mut ssh_accepted, _) = ssh_listener.accept().await.unwrap();
+        ssh_accepted.write_all(b"pre").await.unwrap();
+        let mut pre_buf = [0; 3];
+        ssh_stream.read_exact(&mut pre_buf).await.unwrap();
+        assert_eq!(&pre_buf, b"pre");
+
+        insert_protected_port(&shared_ports, 0);
+        insert_protected_port(&shared_ports, ssh_port);
+        assert!(!shared_ports.read().unwrap().contains(&0));
+
+        assert_eq!(request(&proxy, [127, 0, 0, 1], ssh_port).await.1, 2);
+        assert_eq!(request_domain(&proxy, "localhost", ssh_port).await.1, 2);
+        assert_eq!(request(&proxy, [127, 0, 0, 1], main_port).await.1, 2);
+
+        let (mut dev_stream, dev_status) = request(&proxy, [127, 0, 0, 1], dev_port).await;
+        assert_eq!(dev_status, 0);
+        let (mut dev_accepted, _) = dev_listener.accept().await.unwrap();
+        dev_accepted.write_all(b"dev").await.unwrap();
+        let mut dev_buf = [0; 3];
+        dev_stream.read_exact(&mut dev_buf).await.unwrap();
+        assert_eq!(&dev_buf, b"dev");
     }
 }

@@ -462,10 +462,12 @@ impl ServerState {
         let mut executed_startup_steps = Vec::new();
         let qa_browser = if upstream.is_none() && startup_plan.allows(StartupStep::StartQaBrowser) {
             executed_startup_steps.push(StartupStep::StartQaBrowser);
-            Some(QaBrowserManager::start(
+            let manager = QaBrowserManager::start(
                 data_dir.as_deref().unwrap_or(&config.lock_home),
                 shutdown_tx.subscribe(),
-            )?)
+            )?;
+            manager.protect_port(bound_port);
+            Some(manager)
         } else {
             None
         };
@@ -504,6 +506,9 @@ impl ServerState {
         let ssh_attach_enabled = config.headless_host
             && matches!(config.host_mode, HostMode::Normal | HostMode::BootHold)
             && config.legacy_upstream.is_none();
+        if ssh_attach_enabled && let Some(manager) = &qa_browser {
+            manager.protect_port(config.effective_attach_port());
+        }
         let ssh_attach = Arc::new(SshAttachManager::new(
             ssh_attach_enabled,
             config.instance_id.clone(),
@@ -697,6 +702,9 @@ impl ServerState {
         state
             .ssh_attach
             .set_listener_handle(bound_port, stop_tx, task);
+        if let Some(manager) = &state.qa_browser {
+            manager.protect_port(bound_port);
+        }
         Ok(())
     }
 

@@ -1,8 +1,10 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use tokio::process::{Child, Command};
@@ -22,8 +24,12 @@ pub(super) struct BrowserProcess {
 }
 
 impl BrowserProcess {
-    pub async fn launch(binary: &Path, profile: PrivateDirectory) -> QaResult<Self> {
-        let network = BrowserNetwork::bind()
+    pub async fn launch(
+        binary: &Path,
+        profile: PrivateDirectory,
+        protected_ports: Arc<RwLock<BTreeSet<u16>>>,
+    ) -> QaResult<Self> {
+        let network = BrowserNetwork::bind_with_protected_ports(protected_ports)
             .await
             .map_err(|_| QaError::browser("Could not start browser network guard"))?;
         let mut command = Command::new(binary);
