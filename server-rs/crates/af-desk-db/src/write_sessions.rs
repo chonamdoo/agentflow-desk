@@ -155,22 +155,60 @@ fn worktree_paths_match(a: &str, b: &str) -> bool {
     }
 }
 
+fn has_parent_dir_component(path: &std::path::Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn is_subdir_canonically_within_worktree(wt: &str, candidate_cwd: &str) -> bool {
+    let cwd_path = std::path::Path::new(candidate_cwd);
+    if !cwd_path.is_absolute() || has_parent_dir_component(cwd_path) {
+        return false;
+    }
+    let Ok(canon_wt) = std::fs::canonicalize(wt) else {
+        return false;
+    };
+    let Ok(canon_cwd) = std::fs::canonicalize(cwd_path) else {
+        return false;
+    };
+    canon_cwd.is_dir() && canon_cwd != canon_wt && canon_cwd.starts_with(&canon_wt)
+}
+
+fn worktree_path_covers_cwd(worktree: &str, cwd: &str) -> bool {
+    if worktree_paths_match(worktree, cwd) {
+        return true;
+    }
+    let (Some(kwt), Some(kc)) = (
+        normalize_worktree_path_key(worktree),
+        normalize_worktree_path_key(cwd),
+    ) else {
+        return false;
+    };
+    let cwd_path = std::path::Path::new(&kc);
+    !has_parent_dir_component(cwd_path) && cwd_path.starts_with(std::path::Path::new(&kwt))
+}
+
 /// Returns `true` when a stored session `cwd` is blank or the relative `"."` placeholder that should defer to the session's project path.
 pub fn is_placeholder_session_cwd(raw: &str) -> bool {
     let trimmed = raw.trim();
     trimmed.is_empty() || trimmed == "."
 }
 
-/// Resolves the effective working directory for a session following `worktree_path -> explicit session cwd -> project path -> "."`.
+/// Resolves the effective working directory for a session, preserving explicit subdirectories canonically inside `worktree_path`.
 pub fn resolve_session_cwd_from_project(
     worktree_path: Option<&str>,
     session_cwd: &str,
     project_path: Option<&str>,
 ) -> String {
+    let trimmed_cwd = session_cwd.trim();
     if let Some(wt) = worktree_path.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_placeholder_session_cwd(trimmed_cwd)
+            && is_subdir_canonically_within_worktree(wt, trimmed_cwd)
+        {
+            return trimmed_cwd.to_string();
+        }
         return wt.to_string();
     }
-    let trimmed_cwd = session_cwd.trim();
     if !is_placeholder_session_cwd(trimmed_cwd) {
         return trimmed_cwd.to_string();
     }
@@ -2793,7 +2831,7 @@ impl DeskDb {
             && source
                 .worktree_path
                 .as_deref()
-                .is_some_and(|wt| worktree_paths_match(wt, &source.cwd))
+                .is_some_and(|wt| worktree_path_covers_cwd(wt, &source.cwd))
         {
             String::new()
         } else {
@@ -4516,5 +4554,103 @@ mod tests {
             db.get_session(&session.id).unwrap().resume_token.as_deref(),
             Some("tok-c3")
         );
+    }
+
+    #[test]
+    fn worktree_preserves_explicit_subdir_and_falls_back_on_outside_or_escape() {
+        let base = std::env::temp_dir().join(format!("af-db-f5a-{}", super::new_uuid()));
+        let wt = base.join("wt");
+        let wt_sub = wt.join("packages/sub");
+        let outside = base.join("outside");
+        let proj_dir = base.join("proj");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let wt_file = wt.join("README.md");
+        std::fs::write(&wt_file, "hi").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, wt.join("link-out")).unwrap();
+
+        let wt_s = wt.to_string_lossy().to_string();
+        let wt_sub_s = wt_sub.to_string_lossy().to_string();
+        let outside_s = outside.to_string_lossy().to_string();
+        let proj_s = proj_dir.to_string_lossy().to_string();
+
+        assert_eq!(
+            super::resolve_session_cwd_from_project(Some(&wt_s), &wt_sub_s, Some(&proj_s)),
+            wt_sub_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(Some(&wt_s), &outside_s, Some(&proj_s)),
+            wt_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(
+                Some(&wt_s),
+                &format!("{wt_s}/packages/../../outside"),
+                Some(&proj_s)
+            ),
+            wt_s
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            super::resolve_session_cwd_from_project(
+                Some(&wt_s),
+                &format!("{wt_s}/link-out"),
+                Some(&proj_s)
+            ),
+            wt_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(
+                Some(&wt_s),
+                &format!("{wt_s}/missing-dir"),
+                Some(&proj_s)
+            ),
+            wt_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(
+                Some(&wt_s),
+                &wt_file.to_string_lossy(),
+                Some(&proj_s)
+            ),
+            wt_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(Some(&wt_s), "packages/sub", Some(&proj_s)),
+            wt_s
+        );
+        assert_eq!(
+            super::resolve_session_cwd_from_project(Some(&wt_s), ".", Some(&proj_s)),
+            wt_s
+        );
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (proj, _) = db
+            .create_project(&json!({ "name": "f5a-proj", "path": proj_s }))
+            .unwrap();
+        let (sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "provider": "codex",
+                "role": "worker",
+                "cwd": wt_sub_s,
+                "worktreePath": wt_s
+            }))
+            .unwrap();
+        assert_eq!(sess.cwd, wt_sub_s);
+        assert_eq!(sess.worktree_path.as_deref(), Some(wt_s.as_str()));
+
+        let (forked_live, _) = db.fork_session(&sess.id, &json!({})).unwrap();
+        assert_eq!(forked_live.cwd, wt_sub_s);
+        assert_eq!(forked_live.worktree_path.as_deref(), Some(wt_s.as_str()));
+
+        db.mark_session_worktree_removed(&sess.id).unwrap();
+        let (forked_removed, _) = db.fork_session(&sess.id, &json!({})).unwrap();
+        assert_eq!(forked_removed.cwd, proj_s);
+        assert_eq!(forked_removed.worktree_path, None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

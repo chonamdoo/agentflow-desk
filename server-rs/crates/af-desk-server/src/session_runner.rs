@@ -2986,7 +2986,11 @@ pub(crate) async fn resolve_effective_session_cwd(
         && session.worktree_removed_at.is_none()
     {
         if Path::new(wt).is_dir() {
-            return Ok(wt.to_string());
+            return Ok(resolve_session_cwd_from_project(
+                Some(wt),
+                &session.cwd,
+                None,
+            ));
         }
         return Err((
             "worktree_missing",
@@ -12219,5 +12223,78 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert!(!committed2);
         assert!(!identity_matches2);
         assert!(db.has_session_account_reseed(&session.id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn resolve_effective_session_cwd_preserves_subdir_inside_worktree_and_falls_back() {
+        let base =
+            std::env::temp_dir().join(format!("af-runner-f5a-{}", af_desk_db::write::new_uuid()));
+        let data_dir = base.join("data");
+        let wt = base.join("wt");
+        let wt_sub = wt.join("packages/sub");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, wt.join("link-out")).unwrap();
+
+        let db = std::sync::Arc::new(
+            af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .unwrap(),
+        );
+        let wt_s = wt.to_string_lossy().to_string();
+        let wt_sub_s = wt_sub.to_string_lossy().to_string();
+
+        let (sub_sess, _) = db
+            .create_session(&json!({
+                "provider": "codex",
+                "role": "worker",
+                "cwd": wt_sub_s,
+                "worktreePath": wt_s
+            }))
+            .unwrap();
+        let resolved_sub = super::resolve_effective_session_cwd(&db, &data_dir, &sub_sess)
+            .await
+            .expect("subdir inside worktree");
+        assert_eq!(resolved_sub, wt_sub_s);
+
+        let mut outside_sess = sub_sess.clone();
+        outside_sess.cwd = outside.to_string_lossy().to_string();
+        assert_eq!(
+            super::resolve_effective_session_cwd(&db, &data_dir, &outside_sess)
+                .await
+                .unwrap(),
+            wt_s
+        );
+
+        let mut traversal_sess = sub_sess.clone();
+        traversal_sess.cwd = format!("{wt_s}/packages/../../outside");
+        assert_eq!(
+            super::resolve_effective_session_cwd(&db, &data_dir, &traversal_sess)
+                .await
+                .unwrap(),
+            wt_s
+        );
+
+        #[cfg(unix)]
+        {
+            let mut symlink_sess = sub_sess.clone();
+            symlink_sess.cwd = format!("{wt_s}/link-out");
+            assert_eq!(
+                super::resolve_effective_session_cwd(&db, &data_dir, &symlink_sess)
+                    .await
+                    .unwrap(),
+                wt_s
+            );
+        }
+
+        std::fs::remove_dir_all(&wt).unwrap();
+        let err = super::resolve_effective_session_cwd(&db, &data_dir, &sub_sess)
+            .await
+            .expect_err("missing worktree must fail closed");
+        assert_eq!(err.0, "worktree_missing");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

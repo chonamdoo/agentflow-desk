@@ -207,8 +207,30 @@ pub fn ensure_isolated_mcp_tmp_dir() -> std::io::Result<PathBuf> {
     fs::canonicalize(&dir)
 }
 
+fn has_git_worktree_marker(dir: &Path) -> bool {
+    let marker = dir.join(".git");
+    let Ok(meta) = fs::metadata(&marker) else {
+        return false;
+    };
+    if meta.is_dir() {
+        return marker.join("HEAD").is_file() || marker.join("objects").is_dir();
+    }
+    if meta.is_file() {
+        return fs::read_to_string(&marker)
+            .map(|content| content.trim_start().starts_with("gitdir:"))
+            .unwrap_or(false);
+    }
+    false
+}
+
 pub fn canonical_workspace_lease_key(cwd: &Path) -> PathBuf {
-    fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+    let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    for ancestor in canonical.ancestors() {
+        if has_git_worktree_marker(ancestor) {
+            return fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+        }
+    }
+    canonical
 }
 
 fn get_or_insert_workspace_lock(cwd: &Path) -> Arc<AsyncMutex<()>> {
@@ -287,10 +309,8 @@ impl StagedReadOnlyAttachments {
         if attachments.is_empty() && extra_readable_dirs.is_empty() {
             return Ok(None);
         }
-        let raw_root = std::env::temp_dir().join(format!(
-            "afdesk-turn-att-{}",
-            af_desk_db::write::new_uuid()
-        ));
+        let raw_root =
+            std::env::temp_dir().join(format!("afdesk-turn-att-{}", af_desk_db::write::new_uuid()));
         create_secure_dir(&raw_root)?;
         let root_dir = fs::canonicalize(&raw_root).unwrap_or(raw_root);
         let mut cleanup_guard = StagedDirCleanupGuard {
@@ -424,10 +444,8 @@ mod tests {
 
     #[test]
     fn sibling_workspaces_stay_outside_data_dir_with_0700_permissions() {
-        let base = std::env::temp_dir().join(format!(
-            "af-ws-iso-{}",
-            af_desk_db::write::new_uuid()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("af-ws-iso-{}", af_desk_db::write::new_uuid()));
         let data_dir = base.join("data");
         fs::create_dir_all(&data_dir).expect("data dir");
 
@@ -460,10 +478,8 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_write_lease_serializes_same_canonical_cwd() {
-        let base = std::env::temp_dir().join(format!(
-            "af-ws-lease-{}",
-            af_desk_db::write::new_uuid()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("af-ws-lease-{}", af_desk_db::write::new_uuid()));
         fs::create_dir_all(&base).expect("dir");
         let lease1 = acquire_workspace_write_lease(&base).await;
         let base_clone = base.clone();
@@ -518,10 +534,8 @@ mod tests {
 
     #[test]
     fn staged_readonly_attachments_copies_outside_data_dir_with_0500_0400_and_cleans_on_drop() {
-        let base = std::env::temp_dir().join(format!(
-            "af-stage-ro-{}",
-            af_desk_db::write::new_uuid()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("af-stage-ro-{}", af_desk_db::write::new_uuid()));
         let data_dir = base.join("data");
         let att_dir = data_dir.join("chat-attachments/bots/b1/conv-b1");
         fs::create_dir_all(&att_dir).expect("att dir");
@@ -559,8 +573,16 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let dir_mode = fs::metadata(&staged_dir).expect("dir meta").permissions().mode() & 0o777;
-            let file_mode = fs::metadata(&staged_png).expect("file meta").permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(&staged_dir)
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            let file_mode = fs::metadata(&staged_png)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(dir_mode, 0o500);
             assert_eq!(file_mode, 0o400);
         }
@@ -631,6 +653,99 @@ mod tests {
 
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("chmod 700");
         create_secure_dir(&base).expect("0700 owned dir must pass");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn workspace_write_lease_normalizes_git_root_and_separates_worktrees() {
+        let base = std::env::temp_dir().join(format!(
+            "afdesk-ws-git-root-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let repo = base.join("repo");
+        let repo_sub = repo.join("packages/sub");
+        let wt1 = base.join("wt1");
+        let wt1_sub = wt1.join("packages/sub");
+        let wt2 = base.join("wt2");
+        let plain = base.join("plain");
+        let plain_sub = plain.join("sub");
+        fs::create_dir_all(&repo_sub).expect("repo sub");
+        fs::create_dir_all(&plain_sub).expect("plain sub");
+
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join("README.md"), "root\n").expect("write root");
+        fs::write(repo_sub.join("mod.txt"), "sub\n").expect("write sub");
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", "wt1", wt1.to_str().expect("wt1")],
+        );
+        run_git(
+            &repo,
+            &["worktree", "add", "-b", "wt2", wt2.to_str().expect("wt2")],
+        );
+
+        #[cfg(unix)]
+        let link_sub = base.join("link-to-sub");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&repo_sub, &link_sub).expect("symlink sub");
+
+        let key_repo = canonical_workspace_lease_key(&repo);
+        let key_repo_sub = canonical_workspace_lease_key(&repo_sub);
+        let key_wt1 = canonical_workspace_lease_key(&wt1);
+        let key_wt1_sub = canonical_workspace_lease_key(&wt1_sub);
+        let key_wt2 = canonical_workspace_lease_key(&wt2);
+        let key_plain = canonical_workspace_lease_key(&plain);
+        let key_plain_sub = canonical_workspace_lease_key(&plain_sub);
+
+        assert_eq!(key_repo, key_repo_sub);
+        #[cfg(unix)]
+        assert_eq!(key_repo, canonical_workspace_lease_key(&link_sub));
+        assert_eq!(key_wt1, key_wt1_sub);
+        assert_ne!(key_repo, key_wt1);
+        assert_ne!(key_repo, key_wt2);
+        assert_ne!(key_wt1, key_wt2);
+        assert_ne!(key_plain, key_plain_sub);
+
+        let repo_lease = acquire_workspace_write_lease(&repo).await;
+        let wt1_outcome = acquire_workspace_write_lease_cancellable(
+            &wt1_sub,
+            None,
+            Duration::from_millis(50),
+            || {},
+        )
+        .await;
+        assert!(matches!(wt1_outcome, LeaseAcquireOutcome::Acquired(_)));
+
+        let sub_acquired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sub_acquired_c = Arc::clone(&sub_acquired);
+        let repo_sub_c = repo_sub.clone();
+        let sub_waiter = tokio::spawn(async move {
+            let _lease = acquire_workspace_write_lease(&repo_sub_c).await;
+            sub_acquired_c.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!sub_acquired.load(std::sync::atomic::Ordering::SeqCst));
+        drop(repo_lease);
+        sub_waiter.await.expect("sub waiter");
+        assert!(sub_acquired.load(std::sync::atomic::Ordering::SeqCst));
 
         let _ = fs::remove_dir_all(&base);
     }
