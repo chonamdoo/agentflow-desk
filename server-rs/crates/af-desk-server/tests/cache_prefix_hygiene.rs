@@ -86,6 +86,7 @@ fn room_role_prompt_is_byte_identical_across_consecutive_hops_and_budget_lives_a
         standup_next_index: 0,
         pending_pipeline_index: 0,
         active_chain_id: Some("chain-1".to_string()),
+        taint: 0,
         active_chain_tokens_used: 0,
         active_chain_token_budget: 50_000,
         members: members.clone(),

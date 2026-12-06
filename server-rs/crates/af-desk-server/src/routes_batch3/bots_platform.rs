@@ -846,10 +846,14 @@ fn is_owner_room_message(body: &Value) -> bool {
         .or_else(|| body.get("authorBotId"))
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
-    let origin_is_owner = body
-        .get("originClass")
-        .and_then(Value::as_str)
-        .is_none_or(|s| s == "owner");
+    let origin_is_owner = match body.get("originClass") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed.is_empty() || trimmed.eq_ignore_ascii_case("owner")
+        }
+        Some(_) => false,
+    };
     let handoff = body.get("handoff").and_then(Value::as_bool) == Some(true);
     let auto_run = body.get("autoRun").and_then(Value::as_bool).unwrap_or(true);
     !has_bot_sender && origin_is_owner && !handoff && auto_run
@@ -6007,5 +6011,34 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn is_owner_room_message_rejects_non_string_origin_class() {
+        assert!(is_owner_room_message(&json!({ "content": "hi" })));
+        assert!(is_owner_room_message(
+            &json!({ "originClass": null, "content": "hi" })
+        ));
+        assert!(is_owner_room_message(
+            &json!({ "originClass": "", "content": "hi" })
+        ));
+        assert!(is_owner_room_message(
+            &json!({ "originClass": "OWNER", "content": "hi" })
+        ));
+        assert!(!is_owner_room_message(
+            &json!({ "originClass": "guest", "content": "hi" })
+        ));
+        assert!(!is_owner_room_message(
+            &json!({ "originClass": 123, "content": "hi" })
+        ));
+        assert!(!is_owner_room_message(
+            &json!({ "originClass": true, "content": "hi" })
+        ));
+        assert!(!is_owner_room_message(
+            &json!({ "originClass": {}, "content": "hi" })
+        ));
+        assert!(!is_owner_room_message(
+            &json!({ "originClass": [], "content": "hi" })
+        ));
     }
 }
