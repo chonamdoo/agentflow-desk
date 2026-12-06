@@ -37,30 +37,16 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
             true,
         ),
     ];
-    render_view(
+    view(
         fx,
-        Some(settings(true)),
-        false,
-        None,
-        state_with(
-            true,
-            &props,
-            &["변경 후 gallery-gate와 clippy를 함께 통과시킵니다."],
-        ),
+        Some((true, false, None)),
+        &props,
+        &["변경 후 gallery-gate와 clippy를 함께 통과시킵니다."],
     )
 }
 
 fn empty(fx: &mut FixtureCx) -> GalleryView {
-    render_view(
-        fx,
-        None,
-        false,
-        None,
-        SelfImprovementProjectState {
-            project_id: "proj-demo".into(),
-            ..Default::default()
-        },
-    )
+    view(fx, None, &[], &[])
 }
 
 fn dense(fx: &mut FixtureCx) -> GalleryView {
@@ -91,13 +77,7 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
         "테마 토큰이 있는 자리에는 raw px 값을 쓰지 않습니다.",
         "리뷰 라운드는 최대 3회 안에서 수렴시킵니다.",
     ];
-    render_view(
-        fx,
-        Some(settings(true)),
-        false,
-        None,
-        state_with(true, &props, &lessons),
-    )
+    view(fx, Some((true, false, None)), &props, &lessons)
 }
 
 fn blocked(fx: &mut FixtureCx) -> GalleryView {
@@ -106,12 +86,15 @@ fn blocked(fx: &mut FixtureCx) -> GalleryView {
         "관측 모델 정보가 비어 있어 확인 대기로 표시된 초안입니다.",
         false,
     )];
-    render_view(
+    view(
         fx,
-        Some(settings(false)),
-        true,
-        Some("설정 저장에 실패했습니다: 서버 연결이 끊어졌습니다."),
-        state_with(false, &props, &[]),
+        Some((
+            false,
+            true,
+            Some("설정 저장에 실패했습니다: 서버 연결이 끊어졌습니다."),
+        )),
+        &props,
+        &[],
     )
 }
 
@@ -124,70 +107,52 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
     let lessons = [
         "긴 교훈 문장이 있을 때도 잊기 버튼과 한 줄에 겹치지 않고 안전하게 줄바꿈되는지 확인합니다.",
     ];
-    render_view(
-        fx,
-        Some(settings(true)),
-        false,
-        None,
-        state_with(true, &props, &lessons),
-    )
+    view(fx, Some((true, false, None)), &props, &lessons)
 }
 
-fn settings(capture: bool) -> SelfImprovementSettings {
-    SelfImprovementSettings {
+fn view(
+    fx: &mut FixtureCx,
+    cfg: Option<(bool, bool, Option<&'static str>)>,
+    props: &[(&str, &str, bool)],
+    lessons: &[&str],
+) -> GalleryView {
+    let (capture, busy, error) = cfg.unwrap_or((false, false, None));
+    let settings = cfg.map(|_| SelfImprovementSettings {
         enabled: true,
         capture_review_lessons: capture,
         proposal_mode: "draft_only".into(),
-    }
-}
-
-fn state_with(
-    capture: bool,
-    props: &[(&str, &str, bool)],
-    lessons: &[&str],
-) -> SelfImprovementProjectState {
-    let proposals = props
-        .iter()
-        .enumerate()
-        .map(|(i, (kind, text, ok))| SelfImprovementProposal {
-            id: format!("p-{i}"),
-            project_id: "proj-demo".into(),
-            kind: (*kind).into(),
-            status: "proposed".into(),
-            lesson: (*text).into(),
-            remove_when: "5회 연속 통과".into(),
-            model_observed: ok.then(|| "claude".into()),
-            review_status: if *ok { "confirmed" } else { "inconclusive" }.into(),
-            ..Default::default()
-        })
-        .collect();
-    let lessons = lessons
-        .iter()
-        .enumerate()
-        .map(|(i, text)| SelfImprovementLesson {
-            id: format!("l-{i}"),
-            project_id: "proj-demo".into(),
-            key: format!("l-{i}"),
-            text: (*text).into(),
-            ..Default::default()
-        })
-        .collect();
-    SelfImprovementProjectState {
+    });
+    let state = SelfImprovementProjectState {
         project_id: "proj-demo".into(),
-        settings: settings(capture),
-        proposals,
-        lessons,
+        settings: settings.clone().unwrap_or_default(),
+        proposals: props
+            .iter()
+            .enumerate()
+            .map(|(i, (kind, text, ok))| SelfImprovementProposal {
+                id: format!("p-{i}"),
+                project_id: "proj-demo".into(),
+                kind: (*kind).into(),
+                status: "proposed".into(),
+                lesson: (*text).into(),
+                remove_when: "5회 연속 통과".into(),
+                model_observed: ok.then(|| "claude".into()),
+                review_status: if *ok { "confirmed" } else { "inconclusive" }.into(),
+                ..Default::default()
+            })
+            .collect(),
+        lessons: lessons
+            .iter()
+            .enumerate()
+            .map(|(i, text)| SelfImprovementLesson {
+                id: format!("l-{i}"),
+                project_id: "proj-demo".into(),
+                key: format!("l-{i}"),
+                text: (*text).into(),
+                ..Default::default()
+            })
+            .collect(),
         ..Default::default()
-    }
-}
-
-fn render_view(
-    fx: &mut FixtureCx,
-    settings: Option<SelfImprovementSettings>,
-    busy: bool,
-    error: Option<&'static str>,
-    state: SelfImprovementProjectState,
-) -> GalleryView {
+    };
     let (theme, palette, scroll) = (
         fx.theme,
         ThemePalette::for_mode(fx.theme),

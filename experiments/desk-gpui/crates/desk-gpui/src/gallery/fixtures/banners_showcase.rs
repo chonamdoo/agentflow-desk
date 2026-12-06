@@ -18,17 +18,21 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(BannersShowcase, SOURCES;
     "typical", Typical, typical, || sv(&["다시 붙기", "▶ 재개", "접수됨", REMOTE_LOCAL_ONLY_BADGE]), None;
     "blocked", Blocked, blocked, || sv(&["같은 대상으로 다시 누르기", "다시 시도"]), None;
     "busy", Busy, busy, || sv(&["받는 중", "요청 중", "취소 중 · 저장 확인 대기"]), None;
-    "long-text", LongText, long_text, || sv(&["접수 여부 미확인", "다시 붙기"]), None;
+    "long-text", LongText, long_text, || sv(&["접수 여부 미확인", "다시 붙기", "홈 화면 실행과 저장소는 원격 VM(vm-very-long-destination-host-01.tailnet.ts.net)에서 돕니다. Mac 로컬 전용 기능은 비활성입니다."]), None;
 );
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
     let c = conn("14:22:08", "SSH 포워드 응답 지연");
-    let h = host(HostMode::BootHold, true, false, None, None);
+    let h = HostModeState {
+        mode: HostMode::BootHold,
+        can_resume: true,
+        ..Default::default()
+    };
     let a = abort(
         "card-abort-ok",
-        "run-101",
+        run("run-101"),
         RequestBanner::Accepted {
-            target: run_target("run-101"),
+            target: run("run-101"),
         },
     );
     stack_view(fx, "gallery-banners-typical", move |p| {
@@ -48,23 +52,19 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn blocked(fx: &mut FixtureCx) -> GalleryView {
-    let h = host(
-        HostMode::Quarantine,
-        false,
-        false,
-        None,
-        Some("볼륨 마운트 검증에 실패했습니다."),
-    );
-    let target = req_target("req-403");
-    let a = PinnedAbortEntry {
-        card_key: "card-abort-rejected".into(),
-        pinned_target: target.clone(),
-        banner: RequestBanner::Rejected {
-            target,
+    let h = HostModeState {
+        mode: HostMode::Quarantine,
+        reason: Some("볼륨 마운트 검증에 실패했습니다.".into()),
+        ..Default::default()
+    };
+    let a = abort(
+        "card-abort-rejected",
+        req("req-403"),
+        RequestBanner::Rejected {
+            target: req("req-403"),
             exit_code: 42,
         },
-        want_cancel: false,
-    };
+    );
     let prog = RemoteAttachProgress::forward_failed(
         "vm-prod-01",
         Some(14327),
@@ -86,21 +86,25 @@ fn blocked(fx: &mut FixtureCx) -> GalleryView {
 }
 
 fn busy(fx: &mut FixtureCx) -> GalleryView {
-    let h = host(HostMode::Adopting, false, true, None, None);
+    let h = HostModeState {
+        mode: HostMode::Adopting,
+        resume_in_flight: true,
+        ..Default::default()
+    };
     let r = abort(
         "card-abort-req",
-        "run-202",
+        run("run-202"),
         RequestBanner::Requesting {
-            target: run_target("run-202"),
+            target: run("run-202"),
             started_at_ms: 1_000,
             deadline_ms: 13_000,
         },
     );
     let d = abort(
         "card-abort-pending",
-        "run-203",
+        run("run-203"),
         RequestBanner::AbortingPendingDurability {
-            target: run_target("run-203"),
+            target: run("run-203"),
         },
     );
     let mut prog = RemoteAttachProgress::connecting("vm-staging-02");
@@ -122,23 +126,20 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
         "09:15:42",
         "매우긴원격터널종료사유-네트워크인터페이스변경및재협상시간초과-확인필요",
     );
-    let h = host(
-        HostMode::BootHold,
-        true,
-        false,
-        Some("재개 요청 응답 시간 초과: 원격 호스트 상태를 확인하세요."),
-        None,
-    );
-    let target = req_target("req-unknown-01");
-    let a = PinnedAbortEntry {
-        card_key: "card-abort-unknown".into(),
-        pinned_target: target.clone(),
-        banner: RequestBanner::Unknown {
-            target,
+    let h = HostModeState {
+        mode: HostMode::BootHold,
+        can_resume: true,
+        resume_error: Some("재개 요청 응답 시간 초과: 원격 호스트 상태를 확인하세요.".into()),
+        ..Default::default()
+    };
+    let a = abort(
+        "card-abort-unknown",
+        req("req-unknown-01"),
+        RequestBanner::Unknown {
+            target: req("req-unknown-01"),
             board_shows_no_marker: true,
         },
-        want_cancel: true,
-    };
+    );
     stack_view(fx, "gallery-banners-long", move |p| {
         vec![
             render_disconnect_banner(&c, p, || {}),
@@ -147,7 +148,7 @@ fn long_text(fx: &mut FixtureCx) -> GalleryView {
             Some(render_vm_runtime_notice(
                 "홈 화면",
                 "vm-very-long-destination-host-01.tailnet.ts.net",
-                HostMode::BootHold,
+                HostMode::Normal,
                 p,
             )),
         ]
@@ -159,38 +160,44 @@ fn stack_view(
     id: &'static str,
     build: impl Fn(&'static ThemePalette) -> Vec<Option<Div>> + 'static,
 ) -> GalleryView {
-    let theme = fx.theme;
-    let palette = ThemePalette::for_mode(theme);
-    let scroll = ScrollHandle::new();
+    let (theme, palette, scroll) = (
+        fx.theme,
+        ThemePalette::for_mode(fx.theme),
+        ScrollHandle::new(),
+    );
     Box::new(move || {
-        let stack = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U))
-            .children(build(palette).into_iter().flatten());
-        centered_scroll(id, &scroll, theme, stack)
+        centered_scroll(
+            id,
+            &scroll,
+            theme,
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S3U))
+                .children(build(palette).into_iter().flatten()),
+        )
     })
 }
 
-fn run_target(run: &str) -> AbortTarget {
+fn run(r: &str) -> AbortTarget {
     AbortTarget::Run {
         project: "proj-demo".into(),
-        run: run.into(),
+        run: r.into(),
     }
 }
 
-fn req_target(id: &str) -> AbortTarget {
+fn req(id: &str) -> AbortTarget {
     AbortTarget::Request {
         project: "proj-demo".into(),
         request_id: id.into(),
     }
 }
 
-fn abort(key: &str, run: &str, banner: RequestBanner) -> PinnedAbortEntry {
+fn abort(key: &str, pinned_target: AbortTarget, banner: RequestBanner) -> PinnedAbortEntry {
     PinnedAbortEntry {
         card_key: key.into(),
-        pinned_target: run_target(run),
+        pinned_target,
         banner,
         want_cancel: true,
     }
@@ -202,22 +209,5 @@ fn conn(hms: &str, reason: &str) -> ConnectionHealth {
         last_connected_at_hms: hms.into(),
         disconnect_reason: Some(reason.into()),
         ..Default::default()
-    }
-}
-
-fn host(
-    mode: HostMode,
-    can_resume: bool,
-    resume_in_flight: bool,
-    resume_error: Option<&str>,
-    reason: Option<&str>,
-) -> HostModeState {
-    HostModeState {
-        mode,
-        headless_host: true,
-        can_resume,
-        resume_in_flight,
-        resume_error: resume_error.map(str::to_string),
-        reason: reason.map(str::to_string),
     }
 }

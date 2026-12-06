@@ -1,4 +1,8 @@
-use gpui::{Div, FontWeight, ParentElement, ScrollHandle, Styled, div, px, rgb};
+use std::sync::Arc;
+
+use gpui::{
+    Div, FontWeight, Image, ImageFormat, ParentElement, ScrollHandle, Styled, div, px, rgb,
+};
 
 use super::{card_panel, centered_scroll, gallery_entries, sv};
 use crate::bot_avatars::{
@@ -8,11 +12,19 @@ use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::{ThemePalette, space, type_scale};
 
 const SOURCES: &[&str] = &["bot_avatars.rs"];
+const PNG_1X1: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0bIDATx\x9cc`\x00\x02\x00\x00\x05\x00\x01z^\xab?\x00\x00\x00\x00IEND\xaeB`\x82";
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(BotAvatars, SOURCES;
-    "typical", Typical, typical, || sv(&["봇 아바타 프리셋", "그룹 아바타 (2인)", "그룹 아바타 (3인)"]), None;
+    "typical", Typical, typical, || sv(&["봇 아바타 프리셋", "커스텀 아바타", "그룹 아바타 (2인)", "그룹 아바타 (3인)"]), None;
     "dense", Dense, dense, || sv(&["상태 배지 · 크기 조합", "그룹 아바타 모음"]), None;
 );
+
+fn custom_avatar() -> Av {
+    Av::Custom(Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        PNG_1X1.to_vec(),
+    )))
+}
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
     let (theme, pal, scroll) = (
@@ -21,10 +33,18 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         ScrollHandle::new(),
     );
     Box::new(move || {
-        let presets =
-            row().children((0..pal.agents.len()).map(|i| av(i, Some(pal.done), space::S7U, pal)));
+        let custom = custom_avatar();
+        let presets = row()
+            .children(
+                (0..pal.agents.len()).map(|i| av(&Av::Preset(i), Some(pal.done), space::S7U, pal)),
+            )
+            .child(labelled(
+                pal,
+                "커스텀 아바타",
+                av(&custom, Some(pal.running), space::S7U, pal),
+            ));
         let (two, three) = (
-            [Av::Preset(0), Av::Preset(1)],
+            [Av::Preset(0), custom.clone()],
             [Av::Preset(2), Av::Preset(3), Av::Preset(4)],
         );
         let groups = row()
@@ -66,15 +86,21 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
         None,
     ];
     Box::new(move || {
+        let custom = custom_avatar();
         let mut matrix = row();
         for (i, pip) in pips.iter().enumerate() {
             for &sz in &sizes {
-                matrix = matrix.child(av(i % pal.agents.len(), *pip, sz, pal));
+                let item = if i == pips.len() - 1 {
+                    custom.clone()
+                } else {
+                    Av::Preset(i % pal.agents.len())
+                };
+                matrix = matrix.child(av(&item, *pip, sz, pal));
             }
         }
         let (empty, one, two, three): ([Av; 0], _, _, _) = (
             [],
-            [Av::Preset(5)],
+            [custom],
             [Av::Preset(0), Av::Preset(2)],
             [Av::Preset(1), Av::Preset(4), Av::Preset(6)],
         );
@@ -103,8 +129,8 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
     })
 }
 
-fn av(idx: usize, pip: Option<u32>, sz: f32, pal: &'static ThemePalette) -> Div {
-    render_resolved_bot_avatar(&Av::Preset(idx), pal, pip, sz, pal.surface_card)
+fn av(avatar: &Av, pip: Option<u32>, sz: f32, pal: &'static ThemePalette) -> Div {
+    render_resolved_bot_avatar(avatar, pal, pip, sz, pal.surface_card)
 }
 
 fn grp(members: &[Av], pip: Option<u32>, sz: f32, pal: &'static ThemePalette) -> Div {
