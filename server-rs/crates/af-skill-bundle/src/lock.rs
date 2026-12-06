@@ -486,6 +486,8 @@ pub fn verify_base_lock_immutability(
                 || cur_rel.tree != base_rel.tree
                 || cur_rel.body != base_rel.body
                 || cur_rel.tool_policy != base_rel.tool_policy
+                || cur_rel.license != base_rel.license
+                || cur_rel.provenance != base_rel.provenance
             {
                 return Err(SkillBundleError::rejected(
                     "release_rewritten",
