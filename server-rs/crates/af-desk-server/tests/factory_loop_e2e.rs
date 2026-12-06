@@ -1,24 +1,32 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
+use af_desk_db::factory::FactoryItemStateRow;
 use af_desk_server::boot_hold::StartupStep;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::event_hub::Batch4State;
+use af_desk_server::factory::af_port::AfInvokerPort;
 use af_desk_server::factory::loop_task::{
     DEFAULT_INTAKE_INTERVAL_SECS, DEFAULT_VIEWER_LOGIN_TTL_SECS, FactoryLoopConfig, FactoryPorts,
-    FactorySupervisor, FactoryWorkerStatus, PassTrigger,
+    FactorySupervisor, FactoryWorkerStatus, PassReport, PassTrigger,
 };
 use af_desk_server::factory::ports::{
-    FakeAf, FakeClock, FakeGithub, FakeInbox, GithubCall, IssueSnapshot, IssueState, RepoRef,
+    AfCallRecord, BoardRunDesired, BoardRunEntry, BoardSnapshot, DoneSha, FakeAf, FakeClock,
+    FakeGithub, FakeInbox, GithubCall, IssueSnapshot, IssueState, PortError, PublishOutcome,
+    RepoRef, RunId,
 };
 use af_desk_server::routes_wave0::HostRuntimeState;
 use af_desk_server::server::{RunningServer, spawn_server, spawn_server_with_factory_ports};
-use af_factory_core::{LoopPhase, StopReason, Timestamp};
+use af_factory_core::{
+    AbortCause, HeldPreviousStage, HeldReason, ItemEvent, ItemStage, ItemState, LoopPhase, PrRef,
+    StageData, StopReason, Timestamp, TrustKind, VerifySubstage, WaitingKind, WorkType,
+};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -230,8 +238,8 @@ async fn intake_t7_untrusted_author_ignored_until_admitted_and_trusted_queued() 
         .expect("intake pass");
     assert_eq!(report.intaken_queued, 2);
     assert_eq!(report.intaken_ignored, 1);
-    assert_eq!(report.worker, FactoryWorkerStatus::build_disabled());
-    assert!(af.calls().is_empty());
+    assert_eq!(report.builds_started, 1);
+    assert_eq!(report.worker, FactoryWorkerStatus::attached());
 
     let (st, state) = http_req(
         srv.port(),
@@ -242,8 +250,8 @@ async fn intake_t7_untrusted_author_ignored_until_admitted_and_trusted_queued() 
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(state["worker"]["attached"], false);
-    assert_eq!(state["worker"]["reason"], "build_disabled");
+    assert_eq!(state["worker"]["attached"], true);
+    assert_eq!(state["worker"]["reason"], "");
 
     let items = state["items"].as_array().expect("items");
     assert_eq!(items.len(), 3);
@@ -252,7 +260,7 @@ async fn intake_t7_untrusted_author_ignored_until_admitted_and_trusted_queued() 
         .iter()
         .find(|i| i["workKey"] == "issue:acme/demo#101")
         .expect("issue 101");
-    assert_eq!(i101["stage"], "queued");
+    assert_eq!(i101["stage"], "building");
     assert_eq!(i101["item"]["trust"], "trusted");
     assert_eq!(i101["item"]["title"], "Fix parser crash");
 
@@ -312,7 +320,16 @@ async fn intake_t7_untrusted_author_ignored_until_admitted_and_trusted_queued() 
         .expect("updated 103");
     assert_eq!(updated_103["stage"], "queued");
     assert_eq!(updated_103["item"]["trust"], "admitted");
-    assert!(af.calls().is_empty());
+    assert_eq!(
+        af.calls()
+            .iter()
+            .filter(|c| matches!(
+                c,
+                af_desk_server::factory::ports::AfCallRecord::Start { .. }
+            ))
+            .count(),
+        1
+    );
 
     let db_events = srv
         .state()
@@ -387,7 +404,16 @@ async fn intake_t8_duplicate_issue_and_title_edit_keeps_single_item() {
     assert_eq!(pass2.intaken_queued, 0);
     assert_eq!(pass2.intaken_ignored, 0);
     assert_eq!(pass2.duplicates_skipped, 1);
-    assert!(af.calls().is_empty());
+    assert_eq!(
+        af.calls()
+            .iter()
+            .filter(|c| matches!(
+                c,
+                af_desk_server::factory::ports::AfCallRecord::Start { .. }
+            ))
+            .count(),
+        1
+    );
 
     let (st, state) = http_req(
         srv.port(),
@@ -401,7 +427,7 @@ async fn intake_t8_duplicate_issue_and_title_edit_keeps_single_item() {
     let items = state["items"].as_array().expect("items");
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["workKey"], "issue:acme/demo#201");
-    assert_eq!(items[0]["stage"], "queued");
+    assert_eq!(items[0]["stage"], "building");
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -652,9 +678,9 @@ async fn intake_h5_gh_unauthenticated_reports_worker_reason_without_intake() {
         .run_pass(&pid, PassTrigger::Tick)
         .await
         .expect("auth recovered pass");
-    assert_eq!(pass2.worker, FactoryWorkerStatus::build_disabled());
+    assert_eq!(pass2.worker, FactoryWorkerStatus::attached());
     assert_eq!(pass2.intaken_queued, 1);
-    assert!(af.calls().is_empty());
+    assert_eq!(pass2.builds_started, 1);
 
     let (st, recovered_state) = http_req(
         srv.port(),
@@ -667,7 +693,7 @@ async fn intake_h5_gh_unauthenticated_reports_worker_reason_without_intake() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
         recovered_state["worker"],
-        json!({ "attached": false, "reason": "build_disabled" })
+        json!({ "attached": true, "reason": "" })
     );
     assert_eq!(recovered_state["items"].as_array().expect("items").len(), 1);
 
@@ -736,10 +762,10 @@ async fn intake_steps_3_4_8_10_batch_limit_new_day_digest_and_closed_issue_clean
     }
     assert!(saw_loop_updated);
 
-    let mut closed_501 = issue(501, "maintainer", "Fix issue #501", base_ts + 501);
-    closed_501.state = IssueState::Closed;
-    closed_501.updated_at = base_ts + 90_000;
-    gh.upsert_issue(&repo_ref, closed_501);
+    let mut closed_502 = issue(502, "maintainer", "Fix issue #502", base_ts + 502);
+    closed_502.state = IssueState::Closed;
+    closed_502.updated_at = base_ts + 90_000;
+    gh.upsert_issue(&repo_ref, closed_502);
     clock.advance(90_000);
 
     let p2 = sup
@@ -749,7 +775,6 @@ async fn intake_steps_3_4_8_10_batch_limit_new_day_digest_and_closed_issue_clean
     assert!(p2.rolled_new_day);
     assert_eq!(p2.cleanup_events, 1);
     assert_eq!(p2.intaken_queued, 1);
-    assert!(af.calls().is_empty());
 
     let (st, state) = http_req(
         srv.port(),
@@ -762,11 +787,11 @@ async fn intake_steps_3_4_8_10_batch_limit_new_day_digest_and_closed_issue_clean
     assert_eq!(st, StatusCode::OK);
     let items = state["items"].as_array().expect("items");
     assert_eq!(items.len(), 4);
-    let i501 = items
+    let i502 = items
         .iter()
-        .find(|i| i["workKey"] == "issue:acme/demo#501")
-        .expect("501");
-    assert_eq!(i501["stage"], "rejected");
+        .find(|i| i["workKey"] == "issue:acme/demo#502")
+        .expect("502");
+    assert_eq!(i502["stage"], "rejected");
     assert_eq!(state["digests"].as_array().expect("digests").len(), 1);
 
     srv.shutdown().await;
@@ -820,7 +845,7 @@ async fn intake_tick_route_wakes_background_supervisor_task() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(tick["worker"]["attached"], false);
+    assert!(tick["worker"]["attached"].is_boolean());
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut found = false;
@@ -838,8 +863,7 @@ async fn intake_tick_route_wakes_background_supervisor_task() {
         let has_issue = state["items"]
             .as_array()
             .is_some_and(|items| items.iter().any(|i| i["workKey"] == "issue:acme/demo#601"));
-        if has_issue && state["worker"] == json!({ "attached": false, "reason": "build_disabled" })
-        {
+        if has_issue && state["worker"] == json!({ "attached": true, "reason": "" }) {
             final_worker = state["worker"].clone();
             found = true;
             break;
@@ -850,11 +874,7 @@ async fn intake_tick_route_wakes_background_supervisor_task() {
         found,
         "background supervisor task must intake issue #601 after tick"
     );
-    assert_eq!(
-        final_worker,
-        json!({ "attached": false, "reason": "build_disabled" })
-    );
-    assert!(af.calls().is_empty());
+    assert_eq!(final_worker, json!({ "attached": true, "reason": "" }));
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
@@ -1007,4 +1027,465 @@ async fn intake_restart_tick_preserves_gh_unauthenticated_and_manual_delete_stop
 
     srv2.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+fn s6_loop_cfg() -> FactoryLoopConfig {
+    FactoryLoopConfig {
+        pass_interval: Duration::from_secs(60),
+        intake_interval_secs: DEFAULT_INTAKE_INTERVAL_SECS,
+        viewer_login_ttl_secs: DEFAULT_VIEWER_LOGIN_TTL_SECS,
+        spawn_background_tasks: false,
+    }
+}
+
+struct BuildEnv {
+    root: PathBuf,
+    srv: RunningServer,
+    pid: String,
+    token: String,
+    gh: Arc<FakeGithub>,
+    af: Arc<FakeAf>,
+    clock: Arc<FakeClock>,
+    repo: RepoRef,
+}
+
+impl BuildEnv {
+    async fn new(label: &str, limits: Value) -> Self {
+        let af = Arc::new(FakeAf::new());
+        Self::with_af(label, af.clone(), af, limits).await
+    }
+
+    async fn with_af(
+        label: &str,
+        af_port: Arc<dyn af_desk_server::factory::ports::AfPort>,
+        af_fake: Arc<FakeAf>,
+        limits: Value,
+    ) -> Self {
+        let root = unique_temp_dir(label);
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
+        let token = format!("factory-s6-{label}-token-0123456789");
+        let (gh, clock) = (
+            Arc::new(FakeGithub::new("maintainer")),
+            Arc::new(FakeClock::new(1_764_892_800)),
+        );
+        let ports = FactoryPorts {
+            github: gh.clone(),
+            af: af_port,
+            clock: clock.clone(),
+            inbox: Arc::new(FakeInbox::new()),
+        };
+        let srv = spawn_server_with_factory_ports(
+            test_config(&root, &token, HostMode::Normal),
+            ports,
+            s6_loop_cfg(),
+        )
+        .await
+        .expect("spawn");
+        let pid = setup_factory_project(&srv, &token, &repo_dir, limits).await;
+        Self {
+            root,
+            srv,
+            pid,
+            token,
+            gh,
+            af: af_fake,
+            clock,
+            repo: RepoRef::parse("acme/demo").expect("repo"),
+        }
+    }
+
+    fn db(&self) -> Arc<DeskDb> {
+        self.srv.state().db.clone().expect("db")
+    }
+
+    async fn pass(&self) -> PassReport {
+        self.srv
+            .factory_supervisor()
+            .expect("sup")
+            .run_pass(&self.pid, PassTrigger::Tick)
+            .await
+            .expect("pass")
+    }
+
+    async fn boot_hold_pass(&self) -> PassReport {
+        let (_tx, rx) = watch::channel(false);
+        let ports = FactoryPorts {
+            github: self.gh.clone(),
+            af: self.af.clone(),
+            clock: self.clock.clone(),
+            inbox: Arc::new(FakeInbox::new()),
+        };
+        let mode = HostRuntimeState::new(HostMode::BootHold).mode_handle();
+        let sup = FactorySupervisor::new(
+            self.db(),
+            self.root.join("data"),
+            mode,
+            Arc::new(Batch4State::default()),
+            ports,
+            s6_loop_cfg(),
+            rx,
+        );
+        sup.run_pass(&self.pid, PassTrigger::Tick)
+            .await
+            .expect("bh")
+    }
+
+    async fn post_ok(&self, path: &str, body: Value) -> Value {
+        let (st, v) = http_req(self.srv.port(), &self.token, Method::POST, path, Some(body)).await;
+        assert_eq!(st, StatusCode::OK, "POST {path} -> {v}");
+        v
+    }
+
+    fn set_runs(&self, runs: Vec<BoardRunEntry>) {
+        self.af.set_board(
+            &self.pid,
+            Ok(BoardSnapshot {
+                runs,
+                ..BoardSnapshot::default()
+            }),
+        );
+    }
+
+    fn seed(&self, num: u64, data: StageData, req: &str) {
+        let snap = issue(num, "maintainer", &format!("Seeded #{num}"), 1_764_892_810);
+        let state = ItemState {
+            id: format!("item-{num}"),
+            issue: snap.to_issue_ref(&self.repo),
+            work_type: Some(WorkType::Bug),
+            trust: Some(TrustKind::Trusted),
+            last_request_id: Some(req.to_string()),
+            protected_touched: false,
+            retry_count: 0,
+            data,
+        };
+        let ev = ItemEvent::IssueSeen {
+            trusted: true,
+            work_type: WorkType::Bug,
+            request_id: Some(req.to_string()),
+        };
+        self.db()
+            .insert_factory_item_from_issue(&self.pid, &state, &ev, "2025-12-05T00:00:00Z")
+            .expect("seed");
+    }
+
+    fn item(&self, num: u64) -> FactoryItemStateRow {
+        let key = format!("issue:acme/demo#{num}");
+        self.db()
+            .find_factory_item_state_by_work_key(&self.pid, &key)
+            .expect("q")
+            .expect("exists")
+    }
+
+    async fn finish(self) {
+        self.srv.shutdown().await;
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn board_run(run: &str, num: u64, desired: BoardRunDesired) -> BoardRunEntry {
+    let card = match desired {
+        BoardRunDesired::Done => "DONE",
+        _ => "IDLE",
+    };
+    BoardRunEntry {
+        run: RunId::new(run),
+        origin: Some(format!("issue:{num}")),
+        request_id: None,
+        desired,
+        waiting: WaitingKind::None,
+        card_state: card.to_string(),
+        done_sha: DoneSha::Unknown,
+    }
+}
+
+#[tokio::test]
+async fn build_t1_trusted_issue_starts_verifies_run_done_and_publishes_pr() {
+    let root = unique_temp_dir("build-t1");
+    let home = root.join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+    let (st_file, log_file) = (root.join("mode.txt"), root.join("af.log"));
+    let (sha, host_id) = ("a".repeat(40), "0194f3a8-0000-7000-8000-0000000000ab");
+    fs::write(&st_file, "empty").expect("state");
+    let af_bin = root.join("fake-af-s6.sh");
+    let script = format!(
+        "#!/bin/sh\nset -eu\n\
+         line=$(printf '%s ' \"$@\" | tr '\\n' ' ')\n\
+         printf '%s|%s\\n' \"${{AF_HUMAN_SURFACE-unset}}\" \"$line\" >> '{log}'\n\
+         case \"$1\" in\n\
+           host) printf '{host_id}\\n' ;;\n\
+           status)\n\
+             if [ \"${{2-}}\" = \"--board\" ]; then\n\
+               m=$(cat '{st}')\n\
+               if [ \"$m\" = \"live\" ]; then\n\
+                 printf '{{\"schema\":\"af-board/1\",\"runs\":[{{\"run\":\"run-s6-701\",\"origin\":\"issue:701\",\"desired\":\"live\",\"waiting\":{{\"kind\":\"none\"}},\"card_state\":\"IDLE\"}}],\"requests\":[],\"prs\":[]}}\\n'\n\
+               elif [ \"$m\" = \"done\" ]; then\n\
+                 printf '{{\"schema\":\"af-board/1\",\"runs\":[{{\"run\":\"run-s6-701\",\"origin\":\"issue:701\",\"desired\":\"done\",\"waiting\":{{\"kind\":\"none\"}},\"card_state\":\"DONE\"}}],\"requests\":[],\"prs\":[]}}\\n'\n\
+               else\n\
+                 printf '{{\"schema\":\"af-board/1\",\"runs\":[],\"requests\":[],\"prs\":[]}}\\n'\n\
+               fi\n\
+             else\n\
+               printf '{{\"summary\":{{\"schema\":1,\"run\":\"run-s6-701\",\"outcome\":\"done\",\"sha\":\"{sha}\"}}}}\\n'\n\
+             fi ;;\n\
+           start) printf 'live' > '{st}'; printf '{{\"run\":\"run-s6-701\"}}\\n' ;;\n\
+           publish) printf '{{\"url\":\"https://github.com/acme/demo/pull/77\",\"number\":77,\"sha\":\"{sha}\"}}\\n' ;;\n\
+           *) exit 99 ;;\n\
+         esac\n",
+        log = log_file.display(),
+        st = st_file.display(),
+    );
+    fs::write(&af_bin, script).expect("write af");
+    fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let lock = json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } });
+    fs::write(home.join("tools.lock.json"), lock.to_string()).expect("lock");
+
+    let af_port = Arc::new(AfInvokerPort::new(home).with_state_root(root.join("af-state")));
+    let env = BuildEnv::with_af(
+        "build-t1-env",
+        af_port,
+        Arc::new(FakeAf::new()),
+        json!({ "dailyBudgetUsd": 20.0 }),
+    )
+    .await;
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(701, "maintainer", "Fix flaky build", 1_764_892_810),
+    );
+
+    let p1 = env.pass().await;
+    assert_eq!((p1.builds_started, p1.published_prs), (1, 0));
+    let req_id = env.item(701).state.last_request_id.clone().expect("req");
+    assert_eq!(env.item(701).state.live_build_run(), Some("run-s6-701"));
+
+    let p2 = env.pass().await;
+    assert_eq!((p2.runs_completed, p2.published_prs), (0, 0));
+
+    fs::write(&st_file, "done").expect("flip done");
+    let p3 = env.pass().await;
+    assert_eq!((p3.runs_completed, p3.published_prs), (1, 1));
+    assert!(matches!(
+        env.item(701).state.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            pr: Some(PrRef { number: 77, .. }),
+            ..
+        }
+    ));
+
+    let raw = fs::read_to_string(&log_file).expect("log");
+    let lines: Vec<&str> = raw.lines().collect();
+    for line in &lines {
+        let (surface, cmd) = line.split_once('|').expect("fmt");
+        assert_eq!(surface, "unset");
+        let verb = cmd.split_whitespace().next().expect("verb");
+        assert!(matches!(
+            verb,
+            "host" | "status" | "start" | "publish" | "abort" | "cost"
+        ));
+    }
+    let start = lines.iter().find(|l| l.contains("|start ")).expect("start");
+    assert!(
+        start.contains("--origin issue:701")
+            && start.contains(&format!("--request-id {req_id}"))
+            && start.contains(&format!("--host {host_id}"))
+    );
+    let s_idx = lines
+        .iter()
+        .position(|l| l.contains("|status --run run-s6-701 --summary"))
+        .expect("summary");
+    let p_idx = lines
+        .iter()
+        .position(|l| l.contains("|publish "))
+        .expect("pub");
+    assert!(s_idx < p_idx);
+
+    env.finish().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn build_i3_unverified_or_live_run_never_advances_or_publishes() {
+    let env = BuildEnv::new("build-i3", json!({ "dailyBudgetUsd": 20.0 })).await;
+    env.gh.upsert_issue(
+        &env.repo,
+        issue(702, "maintainer", "Run done gate", 1_764_892_810),
+    );
+    assert_eq!(env.pass().await.builds_started, 1);
+    let run = env
+        .item(702)
+        .state
+        .live_build_run()
+        .expect("run")
+        .to_string();
+    let run_id = RunId::new(&run);
+
+    let has_pub = |af: &FakeAf| {
+        af.calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Publish { .. }))
+    };
+    env.set_runs(vec![board_run(&run, 702, BoardRunDesired::Live)]);
+    assert_eq!(env.pass().await.runs_completed, 0);
+    assert!(!has_pub(&env.af));
+
+    env.set_runs(vec![board_run(&run, 702, BoardRunDesired::Done)]);
+    env.af.set_run_done_sha(&run_id, Ok(DoneSha::Unknown));
+    assert_eq!(env.pass().await.runs_completed, 0);
+    assert!(!has_pub(&env.af));
+
+    env.af
+        .set_run_done_sha(&run_id, Err(PortError::ParseError("bad".to_string())));
+    assert_eq!(env.pass().await.runs_completed, 0);
+    assert_eq!(env.item(702).state.stage(), ItemStage::Building);
+    assert!(!has_pub(&env.af));
+
+    let sha = "b".repeat(40);
+    env.af.set_run_done_sha(&run_id, Ok(DoneSha::known(&sha)));
+    let pr = PrRef {
+        number: 78,
+        url: "https://github.com/acme/demo/pull/78".to_string(),
+        head_sha: sha,
+    };
+    env.af
+        .set_publish(&run_id, Ok(PublishOutcome::Opened { pr }));
+    let p = env.pass().await;
+    assert_eq!((p.runs_completed, p.published_prs), (1, 1));
+    assert!(has_pub(&env.af));
+    assert_eq!(env.item(702).state.stage(), ItemStage::Verifying);
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn build_i6_m07_gate_precedence_and_kill_switch_abort_resume() {
+    let env = BuildEnv::new(
+        "build-i6",
+        json!({ "dailyBudgetUsd": 20.0, "maxConcurrentBuilds": 2 }),
+    )
+    .await;
+    let sha = "f".repeat(40);
+    env.seed(
+        730,
+        StageData::Building {
+            request_id: "req-730".to_string(),
+            run: Some("run-live".to_string()),
+        },
+        "req-730",
+    );
+    let prev = HeldPreviousStage::Building {
+        request_id: "req-731".to_string(),
+        run: Some("run-held".to_string()),
+        run_confirmed_absent: false,
+    };
+    env.seed(
+        731,
+        StageData::Held {
+            reason: HeldReason::IssueClosed,
+            previous: Box::new(prev),
+        },
+        "req-731",
+    );
+    env.seed(
+        732,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            run: "run-pr".to_string(),
+            done_sha: sha.clone(),
+            pr: Some(PrRef {
+                number: 95,
+                url: "https://github.com/acme/demo/pull/95".to_string(),
+                head_sha: sha,
+            }),
+            gates: None,
+            ci_wait_since: None,
+        },
+        "req-732",
+    );
+    env.set_runs(vec![
+        board_run("run-live", 730, BoardRunDesired::Live),
+        board_run("run-held", 731, BoardRunDesired::Live),
+    ]);
+
+    let ks_rev = env
+        .post_ok("/api/factory/kill-switch", json!({ "active": true }))
+        .await["revision"]
+        .as_u64()
+        .expect("rev");
+    env.post_ok("/api/bots/estop", json!({ "enabled": true }))
+        .await;
+    assert_eq!(env.pass().await.stop_reason, Some(StopReason::Estop));
+    assert!(env.af.calls().is_empty());
+    assert_eq!(
+        env.boot_hold_pass().await.stop_reason,
+        Some(StopReason::BootHold)
+    );
+    assert!(env.af.calls().is_empty());
+
+    env.post_ok("/api/bots/estop", json!({ "enabled": false }))
+        .await;
+    let r_ks = env.pass().await;
+    assert_eq!(
+        (r_ks.stop_reason, r_ks.aborted_runs),
+        (Some(StopReason::GlobalKillSwitch), 2)
+    );
+    let aborts: Vec<(String, AbortCause)> = env
+        .af
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            AfCallRecord::Abort { run, cause, .. } => Some((run.0, cause)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        aborts,
+        vec![
+            ("run-live".to_string(), AbortCause::User),
+            ("run-held".to_string(), AbortCause::User),
+        ]
+    );
+    assert!(matches!(
+        env.item(730).state.data,
+        StageData::Queued {
+            resume_required: true,
+            ..
+        }
+    ));
+    assert!(
+        matches!(env.item(731).state.data, StageData::Held { reason: HeldReason::IssueClosed, ref previous } if matches!(previous.as_ref(), HeldPreviousStage::Building { run: None, run_confirmed_absent: true, .. }))
+    );
+    assert_eq!(env.item(732).state.stage(), ItemStage::Verifying);
+
+    env.post_ok(
+        "/api/factory/kill-switch",
+        json!({ "active": false, "expectedRevision": ks_rev }),
+    )
+    .await;
+    env.af.clear_calls();
+    env.set_runs(vec![]);
+    assert_eq!(env.pass().await.builds_started, 0);
+    assert!(
+        !env.af
+            .calls()
+            .iter()
+            .any(|c| matches!(c, AfCallRecord::Start { .. }))
+    );
+
+    env.post_ok(
+        &format!("/api/projects/{}/factory/resume", env.pid),
+        json!({}),
+    )
+    .await;
+    assert_eq!(env.pass().await.builds_started, 1);
+    let starts: Vec<String> = env
+        .af
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            AfCallRecord::Start { request, .. } => Some(request.request_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 1);
+    assert_ne!(starts[0], "req-730");
+    env.finish().await;
 }

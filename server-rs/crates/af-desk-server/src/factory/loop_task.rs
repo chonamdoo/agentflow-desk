@@ -12,9 +12,11 @@ use af_desk_db::settings::try_read_settings_json;
 use af_desk_db::write::new_uuid;
 use af_desk_db::{DbError, DeskDb};
 use af_factory_core::{
-    AutonomyMode, FactoryLimits, InboxKind, ItemEvent, ItemStage, ItemState, LocalDay, LoopPhase,
-    LoopState, PauseReason, RunDesired, RunEndOutcome, StageData, StopReason, Timestamp, WorkType,
-    admit_issue, classify_by_labels, is_issue_eligible_for_intake, is_trusted_author,
+    AutonomyMode, Effect, FactoryLimits, HeldPreviousStage, HeldReason, InboxKind, ItemEvent,
+    ItemStage, ItemState, LocalDay, LoopPhase, LoopState, Observations, PauseReason, PrRef,
+    RunDesired, RunEndOutcome, StageData, StopReason, Timestamp, VerifySubstage, WaitingKind,
+    WorkType, admit_issue, classify_by_labels, is_issue_eligible_for_intake,
+    is_transient_start_code, is_trusted_author, plan as plan_factory_effects, sort_queued_items,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -24,14 +26,16 @@ use tokio::task::JoinHandle;
 
 use crate::config::HostMode;
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::factory::af_port::is_valid_commit_sha;
 use crate::factory::ports::{
-    AfPort, BoardRunObservation, FactoryClock, GithubPort, InboxNotice, InboxPort, IssueSnapshot,
-    IssueState, PortError, PortFuture, PrSnapshot, PrState, ProjectRef, RepoRef, RunId,
+    AbortOutcome, AfPort, BoardCapacity, BoardRunObservation, BoardSnapshot, DoneSha, FactoryClock,
+    GithubPort, InboxNotice, InboxPort, IssueSnapshot, IssueState, PortError, PortFuture,
+    PrSnapshot, PrState, ProjectRef, RepoRef, RunId, StartOutcome, StartRequest,
 };
+use crate::features::af_cli::attach::AfAttachSupervisor;
 use crate::routes_batch1::run_db;
 use crate::routes_wave0::HostModeHandle;
 
-pub const FACTORY_WORKER_BUILD_DISABLED_REASON: &str = "build_disabled";
 pub const FACTORY_WORKER_GH_UNAUTHENTICATED_REASON: &str = "gh_unauthenticated";
 pub const FACTORY_WORKER_DETACHED_REASON: &str = "no_autonomous_worker_attached";
 pub const AFDESK_FACTORY_PASS_MS_ENV: &str = "AFDESK_FACTORY_PASS_MS";
@@ -48,10 +52,10 @@ pub struct FactoryWorkerStatus {
 }
 
 impl FactoryWorkerStatus {
-    pub fn build_disabled() -> Self {
+    pub fn attached() -> Self {
         Self {
-            attached: false,
-            reason: FACTORY_WORKER_BUILD_DISABLED_REASON.to_string(),
+            attached: true,
+            reason: String::new(),
         }
     }
 
@@ -160,6 +164,11 @@ pub struct PassReport {
     pub intaken_ignored: usize,
     pub duplicates_skipped: usize,
     pub cleanup_events: usize,
+    pub builds_started: usize,
+    pub runs_adopted: usize,
+    pub runs_completed: usize,
+    pub published_prs: usize,
+    pub aborted_runs: usize,
     pub rolled_new_day: bool,
     pub gh_calls_attempted: bool,
 }
@@ -184,8 +193,78 @@ struct PassProgress {
     intaken_ignored: usize,
     duplicates_skipped: usize,
     cleanup_events: usize,
+    builds_started: usize,
+    runs_adopted: usize,
+    runs_completed: usize,
+    published_prs: usize,
+    aborted_runs: usize,
     rolled_new_day: bool,
     gh_calls_attempted: bool,
+}
+
+#[derive(Clone, Copy)]
+enum GhRepoState<'a> {
+    Unconfigured,
+    Unavailable,
+    Ready(&'a RepoRef),
+}
+
+struct PassWorkCtx<'a> {
+    project_id: &'a str,
+    project: &'a ProjectRecord,
+    project_ref: &'a ProjectRef,
+    entry: &'a ProjectWorkerHandle,
+    worker: &'a FactoryWorkerStatus,
+    limits: &'a FactoryLimits,
+    now: Timestamp,
+    now_rfc3339: &'a str,
+    gh_repo: GhRepoState<'a>,
+    observed_issues: &'a BTreeMap<u64, IssueSnapshot>,
+    loop_state: &'a mut LoopState,
+    progress: &'a mut PassProgress,
+    last_error: &'a mut Option<String>,
+    board_dirty: &'a mut bool,
+}
+
+enum StartCallResult {
+    Stopped(PassReport),
+    Continued,
+    StopStartingMore,
+}
+
+enum IssueBodyResolution {
+    Ready(Option<String>),
+    Closed,
+    StopStartingMore,
+    Stopped(PassReport),
+}
+
+impl PassProgress {
+    fn into_report(
+        self,
+        project_id: &str,
+        phase: LoopPhase,
+        stop_reason: Option<StopReason>,
+        worker: FactoryWorkerStatus,
+    ) -> PassReport {
+        PassReport {
+            project_id: project_id.to_string(),
+            phase,
+            stop_reason,
+            worker,
+            intaken_queued: self.intaken_queued,
+            intaken_ignored: self.intaken_ignored,
+            duplicates_skipped: self.duplicates_skipped,
+            cleanup_events: self.cleanup_events,
+            builds_started: self.builds_started,
+            runs_adopted: self.runs_adopted,
+            runs_completed: self.runs_completed,
+            published_prs: self.published_prs,
+            aborted_runs: self.aborted_runs,
+            rolled_new_day: self.rolled_new_day,
+            gh_calls_attempted: self.gh_calls_attempted,
+        }
+    }
 }
 
 fn record_error(slot: &mut Option<String>, message: String) {
@@ -225,6 +304,7 @@ struct ProjectWorkerHandle {
     stop_tx: watch::Sender<bool>,
     pass_lock: Arc<tokio::sync::Mutex<()>>,
     worker_status: Arc<Mutex<Option<FactoryWorkerStatus>>>,
+    publish_failures: Mutex<HashMap<String, u8>>,
     task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -238,8 +318,26 @@ impl ProjectWorkerHandle {
             stop_tx,
             pass_lock: Arc::new(tokio::sync::Mutex::new(())),
             worker_status: Arc::new(Mutex::new(None)),
+            publish_failures: Mutex::new(HashMap::new()),
             task: Mutex::new(None),
         }
+    }
+
+    fn record_publish_failure(&self, item_id: &str) -> u8 {
+        let mut guard = self
+            .publish_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let count = guard.entry(item_id.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+
+    fn clear_publish_failures(&self, item_id: &str) {
+        self.publish_failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(item_id);
     }
 }
 
@@ -250,6 +348,7 @@ pub struct FactorySupervisor {
     realtime: Arc<Batch4State>,
     ports: FactoryPorts,
     config: FactoryLoopConfig,
+    attach_supervisor: Mutex<Option<Arc<AfAttachSupervisor>>>,
     global_kill_switch: AtomicBool,
     viewer_login_cache: Mutex<Option<CachedViewerLogin>>,
     local_shutdown_tx: watch::Sender<bool>,
@@ -276,6 +375,7 @@ impl FactorySupervisor {
             realtime,
             ports,
             config,
+            attach_supervisor: Mutex::new(None),
             global_kill_switch: AtomicBool::new(false),
             viewer_login_cache: Mutex::new(None),
             local_shutdown_tx,
@@ -283,6 +383,40 @@ impl FactorySupervisor {
             projects: Mutex::new(HashMap::new()),
             reconciler_task: Mutex::new(None),
         })
+    }
+
+    pub fn set_attach_supervisor(&self, attach: Option<Arc<AfAttachSupervisor>>) {
+        *self
+            .attach_supervisor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = attach;
+    }
+
+    fn attach_supervisor(&self) -> Option<Arc<AfAttachSupervisor>> {
+        self.attach_supervisor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn resolve_worker_status(&self) -> FactoryWorkerStatus {
+        let Some(attach) = self.attach_supervisor() else {
+            return FactoryWorkerStatus::attached();
+        };
+        let st = attach.attach_status();
+        match (st.running, st.reason) {
+            (true, None) => FactoryWorkerStatus::attached(),
+            (_, reason) => FactoryWorkerStatus {
+                attached: false,
+                reason: reason.unwrap_or_else(|| FACTORY_WORKER_DETACHED_REASON.to_string()),
+            },
+        }
+    }
+
+    fn notify_attach_start(&self, repo_path: &Path) {
+        if let Some(attach) = self.attach_supervisor() {
+            attach.notify_start(Some(repo_path), None);
+        }
     }
 
     pub fn clock_now(&self) -> Timestamp {
@@ -836,7 +970,37 @@ impl FactorySupervisor {
         let mut factory_enabled_at =
             parse_optional_timestamp(existing_loop_obj.get("factoryEnabledAt"));
 
+        let project_ref = ProjectRef::new(&project.id, &project.path);
+
         if let Some(stop_reason) = loop_state.gate_stop_reason() {
+            let mut progress = PassProgress::default();
+            if matches!(
+                stop_reason,
+                StopReason::GlobalKillSwitch | StopReason::ProjectKillSwitch
+            ) {
+                let empty_issues = BTreeMap::new();
+                let mut err_slot = None;
+                let mut dirty = false;
+                let mut abort_ctx = PassWorkCtx {
+                    project_id,
+                    project: &project,
+                    project_ref: &project_ref,
+                    entry: &entry,
+                    worker: &worker,
+                    limits: &limits,
+                    now,
+                    now_rfc3339: &now_rfc3339,
+                    gh_repo: GhRepoState::Unconfigured,
+                    observed_issues: &empty_issues,
+                    loop_state: &mut loop_state,
+                    progress: &mut progress,
+                    last_error: &mut err_slot,
+                    board_dirty: &mut dirty,
+                };
+                self.abort_unpublished_builds_under_kill_switch(&mut abort_ctx, &mut items)
+                    .await?;
+            }
+            recompute_loop_counts(&mut loop_state, &items);
             let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
             let phase = loop_state.compute_phase(&core_items, &limits);
             let mut next_loop = Map::new();
@@ -858,18 +1022,7 @@ impl FactorySupervisor {
             if let Some(existing_w) = persisted_worker {
                 self.set_worker_status(&entry, &existing_w);
             }
-            return Ok(PassReport {
-                project_id: project_id.to_string(),
-                phase,
-                stop_reason: Some(stop_reason),
-                worker,
-                intaken_queued: 0,
-                intaken_ignored: 0,
-                duplicates_skipped: 0,
-                cleanup_events: 0,
-                rolled_new_day: false,
-                gh_calls_attempted: false,
-            });
+            return Ok(progress.into_report(project_id, phase, Some(stop_reason), worker));
         }
 
         if factory_enabled_at.is_none() {
@@ -881,11 +1034,12 @@ impl FactorySupervisor {
         let mut progress = PassProgress::default();
         let mut viewer_login: Option<String> = None;
         let mut last_gh_error: Option<String> = None;
+        let healthy_worker = self.resolve_worker_status();
 
         if repo.is_some() {
             if let Some(cached) = self.cached_viewer_login(now) {
                 viewer_login = Some(cached);
-                worker = FactoryWorkerStatus::build_disabled();
+                worker = healthy_worker;
             } else {
                 if let Some(report) = self
                     .check_mid_pass_or_stop(project_id, &entry, &worker, &now_rfc3339, progress)
@@ -901,7 +1055,7 @@ impl FactorySupervisor {
                     Ok(login) => {
                         self.store_viewer_login(&login, now);
                         viewer_login = Some(login);
-                        worker = FactoryWorkerStatus::build_disabled();
+                        worker = healthy_worker;
                     }
                     Err(err @ (PortError::GhUnauthenticated(_) | PortError::GhNotFound)) => {
                         return self
@@ -925,12 +1079,12 @@ impl FactorySupervisor {
                     }
                     Err(err) => {
                         record_error(&mut last_gh_error, err.to_string());
-                        worker = FactoryWorkerStatus::build_disabled();
+                        worker = healthy_worker;
                     }
                 }
             }
         } else {
-            worker = FactoryWorkerStatus::build_disabled();
+            worker = healthy_worker;
         }
 
         let has_active_run_item = items.iter().any(|row| {
@@ -939,8 +1093,7 @@ impl FactorySupervisor {
                 ItemStage::Building | ItemStage::Verifying | ItemStage::Ready | ItemStage::Held
             )
         });
-        let project_ref = ProjectRef::new(&project.id, &project.path);
-        let board_snapshot = if has_active_run_item {
+        let mut board_snapshot = if has_active_run_item {
             if let Some(report) = self
                 .check_mid_pass_or_stop(project_id, &entry, &worker, &now_rfc3339, progress)
                 .await?
@@ -1154,7 +1307,7 @@ impl FactorySupervisor {
             loop_state.current_day = today;
         }
 
-        for row in &items {
+        for row in &mut items {
             if row.state.is_terminal() {
                 continue;
             }
@@ -1188,8 +1341,10 @@ impl FactorySupervisor {
                     .await?
                 {
                     Some(updated) => {
+                        entry.clear_publish_failures(&row.id);
                         current_rev = updated.rev;
-                        current_state = updated.state;
+                        current_state = updated.state.clone();
+                        *row = updated;
                         progress.cleanup_events = progress.cleanup_events.saturating_add(1);
                     }
                     None => continue,
@@ -1221,8 +1376,10 @@ impl FactorySupervisor {
                     .await?
                 {
                     Some(updated) => {
+                        entry.clear_publish_failures(&row.id);
                         current_rev = updated.rev;
-                        current_state = updated.state;
+                        current_state = updated.state.clone();
+                        *row = updated;
                         progress.cleanup_events = progress.cleanup_events.saturating_add(1);
                     }
                     None => continue,
@@ -1252,11 +1409,8 @@ impl FactorySupervisor {
                     {
                         return Ok(report);
                     }
-                    let outcome = board
-                        .find_run(Some(&RunId::new(board_run.run.clone())), None, None)
-                        .filter(|entry| entry.card_state.eq_ignore_ascii_case("failed"))
-                        .map_or(RunEndOutcome::Aborted, |_| RunEndOutcome::Failed);
-                    if self
+                    let outcome = aborted_outcome_for_run(board, &RunId::new(board_run.run));
+                    if let Some(updated) = self
                         .apply_event_or_skip(
                             project_id,
                             &row.id,
@@ -1268,11 +1422,49 @@ impl FactorySupervisor {
                             &now_rfc3339,
                         )
                         .await?
-                        .is_some()
                     {
+                        entry.clear_publish_failures(&row.id);
+                        *row = updated;
                         progress.cleanup_events = progress.cleanup_events.saturating_add(1);
                     }
                 }
+            }
+        }
+
+        recompute_loop_counts(&mut loop_state, &items);
+        let mut board_dirty = false;
+        let mut start_throttled = false;
+
+        let gh_repo = match (repo.as_ref(), viewer_login.as_ref()) {
+            (None, _) => GhRepoState::Unconfigured,
+            (Some(_), None) => GhRepoState::Unavailable,
+            (Some(repo_ref), Some(_)) => GhRepoState::Ready(repo_ref),
+        };
+
+        if let Some(board) = board_snapshot.as_ref() {
+            let mut work_ctx = PassWorkCtx {
+                project_id,
+                project: &project,
+                project_ref: &project_ref,
+                entry: &entry,
+                worker: &worker,
+                limits: &limits,
+                now,
+                now_rfc3339: &now_rfc3339,
+                gh_repo,
+                observed_issues: &observed_issues,
+                loop_state: &mut loop_state,
+                progress: &mut progress,
+                last_error: &mut last_gh_error,
+                board_dirty: &mut board_dirty,
+            };
+            match self
+                .process_active_board_items(&mut work_ctx, &mut items, board)
+                .await?
+            {
+                StartCallResult::Stopped(report) => return Ok(report),
+                StartCallResult::Continued => {}
+                StartCallResult::StopStartingMore => start_throttled = true,
             }
         }
 
@@ -1347,6 +1539,44 @@ impl FactorySupervisor {
             }
         }
 
+        if progress.intaken_queued > 0 || progress.intaken_ignored > 0 {
+            let pid_reload = project_id.to_string();
+            items = run_db(&self.db, move |db| db.list_factory_item_states(&pid_reload))
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        recompute_loop_counts(&mut loop_state, &items);
+
+        {
+            let mut work_ctx = PassWorkCtx {
+                project_id,
+                project: &project,
+                project_ref: &project_ref,
+                entry: &entry,
+                worker: &worker,
+                limits: &limits,
+                now,
+                now_rfc3339: &now_rfc3339,
+                gh_repo,
+                observed_issues: &observed_issues,
+                loop_state: &mut loop_state,
+                progress: &mut progress,
+                last_error: &mut last_gh_error,
+                board_dirty: &mut board_dirty,
+            };
+            if let Some(report) = self
+                .process_queued_slots(
+                    &mut work_ctx,
+                    &mut items,
+                    &mut board_snapshot,
+                    start_throttled,
+                )
+                .await?
+            {
+                return Ok(report);
+            }
+        }
+
         if let Some(report) = self
             .check_mid_pass_or_stop(project_id, &entry, &worker, &now_rfc3339, progress)
             .await?
@@ -1370,7 +1600,7 @@ impl FactorySupervisor {
                 mode,
                 loop_state: &loop_state,
                 worker: &worker,
-                reason: Some(worker.reason.as_str()),
+                reason: (!worker.reason.is_empty()).then_some(worker.reason.as_str()),
                 last_pass_at: &now_rfc3339,
                 last_intake_at,
                 last_issue_sync_at,
@@ -1387,18 +1617,702 @@ impl FactorySupervisor {
             .await?;
         self.set_worker_status(&entry, &worker);
 
-        Ok(PassReport {
-            project_id: project_id.to_string(),
-            phase,
-            stop_reason: None,
-            worker,
-            intaken_queued: progress.intaken_queued,
-            intaken_ignored: progress.intaken_ignored,
-            duplicates_skipped: progress.duplicates_skipped,
-            cleanup_events: progress.cleanup_events,
-            rolled_new_day: progress.rolled_new_day,
-            gh_calls_attempted: progress.gh_calls_attempted,
+        Ok(progress.into_report(project_id, phase, None, worker))
+    }
+
+    async fn mid_pass_stop(&self, ctx: &PassWorkCtx<'_>) -> Result<Option<PassReport>, String> {
+        self.check_mid_pass_or_stop(
+            ctx.project_id,
+            ctx.entry,
+            ctx.worker,
+            ctx.now_rfc3339,
+            *ctx.progress,
+        )
+        .await
+    }
+
+    async fn apply_row_event(
+        &self,
+        ctx: &PassWorkCtx<'_>,
+        row: &mut FactoryItemStateRow,
+        event: ItemEvent,
+    ) -> Result<bool, String> {
+        if let Some(updated) = self
+            .apply_event_or_skip(ctx.project_id, &row.id, row.rev, event, ctx.now_rfc3339)
+            .await?
+        {
+            *row = updated;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn check_kill_switch_abort_gate(
+        &self,
+        project_id: &str,
+        entry: &ProjectWorkerHandle,
+    ) -> Result<bool, String> {
+        Ok(matches!(
+            self.recheck_mid_pass_gate(project_id, entry).await?,
+            MidPassGate::Stopped(StopReason::GlobalKillSwitch | StopReason::ProjectKillSwitch)
+        ))
+    }
+
+    async fn abort_unpublished_builds_under_kill_switch(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        items: &mut [FactoryItemStateRow],
+    ) -> Result<(), String> {
+        if !items.iter().any(|r| r.state.is_unpublished_build())
+            || !self
+                .check_kill_switch_abort_gate(ctx.project_id, ctx.entry)
+                .await?
+        {
+            return Ok(());
+        }
+        let Ok(board) = self
+            .await_cancellable(ctx.entry, self.ports.af.board(ctx.project_ref))
+            .await?
+        else {
+            return Ok(());
+        };
+        for row in items.iter_mut().filter(|r| r.state.is_unpublished_build()) {
+            let obs_raw = match row.state.live_build_run() {
+                Some(run) => board.observe_run(Some(&RunId::new(run)), None, None),
+                None => observe_board_for_unattached(
+                    &board,
+                    &row.state.origin(),
+                    row.state.last_request_id.as_deref(),
+                    false,
+                ),
+            };
+            if obs_raw.is_unknown() {
+                continue;
+            }
+            let board_run = obs_raw.known().cloned();
+            let obs = Observations {
+                now: ctx.now,
+                board_run: board_run.clone(),
+                ..Observations::default()
+            };
+            let planned = plan_factory_effects(&row.state, ctx.loop_state, ctx.limits, &obs)
+                .into_iter()
+                .find_map(|e| match e {
+                    Effect::AfAbort { run, cause, .. } => Some((run, cause)),
+                    _ => None,
+                });
+            let (should_mark, aborted_live) = if let Some((run, cause)) = planned {
+                if !board_run
+                    .as_ref()
+                    .is_some_and(|br| br.is_live() && br.pr_url.is_none())
+                {
+                    continue;
+                }
+                if !self
+                    .check_kill_switch_abort_gate(ctx.project_id, ctx.entry)
+                    .await?
+                {
+                    break;
+                }
+                let res = self
+                    .await_cancellable(
+                        ctx.entry,
+                        self.ports
+                            .af
+                            .abort(ctx.project_ref, &RunId::new(run), cause),
+                    )
+                    .await?;
+                (
+                    matches!(
+                        res,
+                        Ok(AbortOutcome::Converged | AbortOutcome::AcceptedPending)
+                    ),
+                    true,
+                )
+            } else if row.state.has_unconfirmed_build_run()
+                && board_run.is_none()
+                && !board.has_any_queued_request(&row.state.origin())
+            {
+                if !self
+                    .check_kill_switch_abort_gate(ctx.project_id, ctx.entry)
+                    .await?
+                {
+                    break;
+                }
+                (true, false)
+            } else {
+                (false, false)
+            };
+            if should_mark
+                && self
+                    .apply_row_event(
+                        ctx,
+                        row,
+                        ItemEvent::KillSwitchAborted {
+                            next_request_id: new_uuid(),
+                        },
+                    )
+                    .await?
+                && aborted_live
+            {
+                ctx.progress.aborted_runs = ctx.progress.aborted_runs.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    async fn process_active_board_items(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        items: &mut [FactoryItemStateRow],
+        board: &BoardSnapshot,
+    ) -> Result<StartCallResult, String> {
+        for idx in 0..items.len() {
+            if matches!(
+                items[idx].state.data,
+                StageData::Verifying {
+                    substage: VerifySubstage::Publish,
+                    ..
+                }
+            ) {
+                if let Some(report) = self
+                    .process_verifying_publish(ctx, &mut items[idx], board)
+                    .await?
+                {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                recompute_loop_counts(ctx.loop_state, items);
+            }
+        }
+        for idx in 0..items.len() {
+            if matches!(
+                items[idx].state.data,
+                StageData::Building { run: Some(_), .. }
+                    | StageData::Held {
+                        reason: HeldReason::NeedsHuman,
+                        ..
+                    }
+            ) {
+                if let Some(report) = self
+                    .process_attached_build_run(ctx, &mut items[idx], board)
+                    .await?
+                {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                recompute_loop_counts(ctx.loop_state, items);
+            }
+        }
+        let mut throttled = false;
+        for idx in 0..items.len() {
+            if matches!(items[idx].state.data, StageData::Building { run: None, .. }) {
+                match self
+                    .process_unattached_or_queued(ctx, &mut items[idx], board, throttled)
+                    .await?
+                {
+                    StartCallResult::Stopped(report) => {
+                        return Ok(StartCallResult::Stopped(report));
+                    }
+                    StartCallResult::Continued => {}
+                    StartCallResult::StopStartingMore => throttled = true,
+                }
+                recompute_loop_counts(ctx.loop_state, items);
+            }
+        }
+        Ok(if throttled {
+            StartCallResult::StopStartingMore
+        } else {
+            StartCallResult::Continued
         })
+    }
+
+    async fn process_verifying_publish(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        row: &mut FactoryItemStateRow,
+        board: &BoardSnapshot,
+    ) -> Result<Option<PassReport>, String> {
+        let StageData::Verifying {
+            substage: VerifySubstage::Publish,
+            run,
+            ..
+        } = &row.state.data
+        else {
+            return Ok(None);
+        };
+        let run_id = RunId::new(run.clone());
+        if let Some(pr) = board.pr_for_run(&run_id) {
+            if let Some(report) = self.mid_pass_stop(ctx).await? {
+                return Ok(Some(report));
+            }
+            let event = ItemEvent::Published {
+                pr: PrRef {
+                    number: pr.number,
+                    url: pr.url.clone(),
+                    head_sha: pr.sha.clone(),
+                },
+            };
+            if self.apply_row_event(ctx, row, event).await? {
+                ctx.entry.clear_publish_failures(&row.id);
+                ctx.progress.runs_adopted = ctx.progress.runs_adopted.saturating_add(1);
+            }
+            return Ok(None);
+        }
+
+        let BoardRunObservation::Known(board_run) = board.observe_run(Some(&run_id), None, None)
+        else {
+            return Ok(None);
+        };
+        if board_run.desired != RunDesired::Done || board_run.pr_url.is_some() {
+            return Ok(None);
+        }
+        let obs = Observations {
+            now: ctx.now,
+            board_run: Some(board_run),
+            ..Observations::default()
+        };
+        let Some(target_run) = plan_factory_effects(&row.state, ctx.loop_state, ctx.limits, &obs)
+            .into_iter()
+            .find_map(|e| match e {
+                Effect::AfPublish { run, .. } => Some(run),
+                _ => None,
+            })
+        else {
+            return Ok(None);
+        };
+        if let Some(report) = self.mid_pass_stop(ctx).await? {
+            return Ok(Some(report));
+        }
+
+        match self
+            .await_cancellable(
+                ctx.entry,
+                self.ports
+                    .af
+                    .publish(ctx.project_ref, &RunId::new(target_run)),
+            )
+            .await?
+        {
+            Ok(outcome) => {
+                *ctx.board_dirty = true;
+                ctx.entry.clear_publish_failures(&row.id);
+                let event = ItemEvent::Published {
+                    pr: outcome.pr().clone(),
+                };
+                if self.apply_row_event(ctx, row, event).await? {
+                    ctx.progress.published_prs = ctx.progress.published_prs.saturating_add(1);
+                }
+            }
+            Err(err) => {
+                record_error(ctx.last_error, err.to_string());
+                if ctx.entry.record_publish_failure(&row.id)
+                    >= af_factory_core::PUBLISH_MAX_ATTEMPTS
+                {
+                    if let Some(report) = self.mid_pass_stop(ctx).await? {
+                        return Ok(Some(report));
+                    }
+                    if self
+                        .apply_row_event(ctx, row, ItemEvent::PublishFailed)
+                        .await?
+                    {
+                        ctx.entry.clear_publish_failures(&row.id);
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn process_attached_build_run(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        row: &mut FactoryItemStateRow,
+        board: &BoardSnapshot,
+    ) -> Result<Option<PassReport>, String> {
+        let (run_str, is_needs_human) = match &row.state.data {
+            StageData::Building { run: Some(run), .. } => (run.clone(), false),
+            StageData::Held {
+                reason: HeldReason::NeedsHuman,
+                previous,
+            } => match previous.as_ref() {
+                HeldPreviousStage::Building { run: Some(run), .. } => (run.clone(), true),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let run_id = RunId::new(run_str);
+        let BoardRunObservation::Known(board_run) = board.observe_run(Some(&run_id), None, None)
+        else {
+            return Ok(None);
+        };
+        match board_run.desired {
+            RunDesired::Done => {
+                let verified_sha = if let Some(sha) = board_run
+                    .done_sha
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| is_valid_commit_sha(s))
+                {
+                    sha.to_string()
+                } else {
+                    if let Some(report) = self.mid_pass_stop(ctx).await? {
+                        return Ok(Some(report));
+                    }
+                    match self
+                        .await_cancellable(
+                            ctx.entry,
+                            self.ports.af.run_done_sha(ctx.project_ref, &run_id),
+                        )
+                        .await?
+                    {
+                        Ok(DoneSha::Known { sha }) if is_valid_commit_sha(&sha) => sha,
+                        Ok(_) => return Ok(None),
+                        Err(err) => {
+                            record_error(ctx.last_error, err.to_string());
+                            return Ok(None);
+                        }
+                    }
+                };
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(Some(report));
+                }
+                if self
+                    .apply_row_event(ctx, row, ItemEvent::RunDone { sha: verified_sha })
+                    .await?
+                {
+                    ctx.progress.runs_completed = ctx.progress.runs_completed.saturating_add(1);
+                    return self.process_verifying_publish(ctx, row, board).await;
+                }
+            }
+            RunDesired::Aborted => {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(Some(report));
+                }
+                let event = ItemEvent::RunEnded {
+                    outcome: aborted_outcome_for_run(board, &run_id),
+                    code: None,
+                };
+                if self.apply_row_event(ctx, row, event).await? {
+                    ctx.progress.cleanup_events = ctx.progress.cleanup_events.saturating_add(1);
+                }
+            }
+            RunDesired::Live | RunDesired::Paused | RunDesired::Held => {
+                if is_needs_human != (board_run.waiting == WaitingKind::Human) {
+                    if let Some(report) = self.mid_pass_stop(ctx).await? {
+                        return Ok(Some(report));
+                    }
+                    let event = ItemEvent::RunObserved {
+                        desired: board_run.desired,
+                        waiting: board_run.waiting,
+                    };
+                    let _ = self.apply_row_event(ctx, row, event).await?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    async fn process_unattached_or_queued(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        row: &mut FactoryItemStateRow,
+        board: &BoardSnapshot,
+        start_throttled: bool,
+    ) -> Result<StartCallResult, String> {
+        let (req_id, is_queued) = match &row.state.data {
+            StageData::Queued {
+                request_id,
+                resume_required: false,
+            } => (request_id.clone(), true),
+            StageData::Building {
+                request_id,
+                run: None,
+            } => (request_id.clone(), false),
+            _ => return Ok(StartCallResult::Continued),
+        };
+        let origin = row.state.origin();
+
+        match observe_board_for_unattached(
+            board,
+            &origin,
+            Some(&req_id),
+            row.state.retry_count == 0,
+        ) {
+            BoardRunObservation::Unknown { .. } => return Ok(StartCallResult::Continued),
+            BoardRunObservation::Known(board_run) => {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                if self
+                    .apply_row_event(ctx, row, ItemEvent::StartAccepted { run: board_run.run })
+                    .await?
+                {
+                    ctx.progress.runs_adopted = ctx.progress.runs_adopted.saturating_add(1);
+                    if let Some(report) = self.process_attached_build_run(ctx, row, board).await? {
+                        return Ok(StartCallResult::Stopped(report));
+                    }
+                }
+                return Ok(StartCallResult::Continued);
+            }
+            BoardRunObservation::NotFound => {}
+        }
+
+        if let Some(req) = board.find_request(&req_id)
+            && req.state == "cancelled"
+        {
+            if let Some(report) = self.mid_pass_stop(ctx).await? {
+                return Ok(StartCallResult::Stopped(report));
+            }
+            if let Some(code) = req
+                .refused
+                .as_deref()
+                .filter(|c| !is_transient_start_code(c))
+            {
+                let _ = self
+                    .apply_row_event(
+                        ctx,
+                        row,
+                        ItemEvent::StartRefused {
+                            code: code.to_string(),
+                        },
+                    )
+                    .await?;
+            } else if !is_queued
+                || self
+                    .apply_row_event(ctx, row, ItemEvent::StartInitiated)
+                    .await?
+            {
+                let event = ItemEvent::RunEnded {
+                    outcome: RunEndOutcome::Aborted,
+                    code: Some("start_cancelled".to_string()),
+                };
+                let _ = self.apply_row_event(ctx, row, event).await?;
+            }
+            return Ok(StartCallResult::Continued);
+        }
+
+        if !ctx.worker.attached {
+            return Ok(StartCallResult::StopStartingMore);
+        }
+
+        if start_throttled || board.has_other_queued_request(&origin, &req_id) {
+            return Ok(StartCallResult::Continued);
+        }
+        if board.on_hold || board.capacity.is_some_and(BoardCapacity::is_full) {
+            if !is_queued {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                let code = if board.on_hold {
+                    "on_hold"
+                } else {
+                    "at_capacity"
+                };
+                let _ = self
+                    .apply_row_event(
+                        ctx,
+                        row,
+                        ItemEvent::StartDeferred {
+                            code: code.to_string(),
+                        },
+                    )
+                    .await?;
+            }
+            return Ok(StartCallResult::StopStartingMore);
+        }
+
+        let Some((planned_origin, planned_req_id, planned_title)) =
+            find_planned_start(&row.state, ctx)
+        else {
+            return Ok(StartCallResult::Continued);
+        };
+        let issue_body = match self
+            .resolve_issue_body_before_start(ctx, row.state.issue.number)
+            .await?
+        {
+            IssueBodyResolution::Ready(body) => body,
+            IssueBodyResolution::Closed => {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                if self
+                    .apply_row_event(ctx, row, ItemEvent::IssueClosedObserved)
+                    .await?
+                {
+                    ctx.entry.clear_publish_failures(&row.id);
+                    ctx.progress.cleanup_events = ctx.progress.cleanup_events.saturating_add(1);
+                }
+                return Ok(StartCallResult::Continued);
+            }
+            IssueBodyResolution::StopStartingMore => return Ok(StartCallResult::StopStartingMore),
+            IssueBodyResolution::Stopped(report) => return Ok(StartCallResult::Stopped(report)),
+        };
+        if is_queued {
+            if let Some(report) = self.mid_pass_stop(ctx).await? {
+                return Ok(StartCallResult::Stopped(report));
+            }
+            if !self
+                .apply_row_event(ctx, row, ItemEvent::StartInitiated)
+                .await?
+            {
+                return Ok(StartCallResult::Continued);
+            }
+        }
+        let req = StartRequest {
+            request_id: planned_req_id,
+            origin: planned_origin,
+            title: planned_title,
+            issue_body,
+            provider: af_coding_provider(ctx.project.default_provider.as_deref()),
+            composition: None,
+        };
+        self.invoke_af_start_for_initiated_row(ctx, row, req).await
+    }
+
+    async fn resolve_issue_body_before_start(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        issue_number: u64,
+    ) -> Result<IssueBodyResolution, String> {
+        if let Some(snap) = ctx.observed_issues.get(&issue_number) {
+            if snap.state == IssueState::Closed {
+                return Ok(IssueBodyResolution::Closed);
+            }
+            return Ok(IssueBodyResolution::Ready(Some(snap.body.clone())));
+        }
+        let repo_ref = match ctx.gh_repo {
+            GhRepoState::Unconfigured => return Ok(IssueBodyResolution::Ready(None)),
+            GhRepoState::Unavailable => return Ok(IssueBodyResolution::StopStartingMore),
+            GhRepoState::Ready(repo_ref) => repo_ref,
+        };
+        if let Some(report) = self.mid_pass_stop(ctx).await? {
+            return Ok(IssueBodyResolution::Stopped(report));
+        }
+        ctx.progress.gh_calls_attempted = true;
+        match self
+            .await_cancellable(ctx.entry, self.ports.github.issue(repo_ref, issue_number))
+            .await?
+        {
+            Ok(snap) if snap.state == IssueState::Closed => Ok(IssueBodyResolution::Closed),
+            Ok(snap) => Ok(IssueBodyResolution::Ready(Some(snap.body))),
+            Err(err @ (PortError::GhUnauthenticated(_) | PortError::GhNotFound)) => {
+                self.clear_viewer_login_cache();
+                record_error(ctx.last_error, err.to_string());
+                Ok(IssueBodyResolution::StopStartingMore)
+            }
+            Err(PortError::NotFound(_)) => Ok(IssueBodyResolution::Ready(None)),
+            Err(err) => {
+                record_error(ctx.last_error, err.to_string());
+                Ok(IssueBodyResolution::StopStartingMore)
+            }
+        }
+    }
+
+    async fn invoke_af_start_for_initiated_row(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        row: &mut FactoryItemStateRow,
+        req: StartRequest,
+    ) -> Result<StartCallResult, String> {
+        if let Some(report) = self.mid_pass_stop(ctx).await? {
+            return Ok(StartCallResult::Stopped(report));
+        }
+        match self
+            .await_cancellable(ctx.entry, self.ports.af.start(ctx.project_ref, req))
+            .await?
+        {
+            Ok(StartOutcome::Accepted { run }) => {
+                *ctx.board_dirty = true;
+                if self
+                    .apply_row_event(ctx, row, ItemEvent::StartAccepted { run: run.0 })
+                    .await?
+                {
+                    ctx.progress.builds_started = ctx.progress.builds_started.saturating_add(1);
+                }
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                self.notify_attach_start(&ctx.project_ref.repo_path);
+                Ok(StartCallResult::Continued)
+            }
+            Ok(StartOutcome::Transient { code }) => {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                let _ = self
+                    .apply_row_event(ctx, row, ItemEvent::StartDeferred { code })
+                    .await?;
+                Ok(StartCallResult::StopStartingMore)
+            }
+            Ok(StartOutcome::Refused { code }) => {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(StartCallResult::Stopped(report));
+                }
+                let _ = self
+                    .apply_row_event(ctx, row, ItemEvent::StartRefused { code })
+                    .await?;
+                Ok(StartCallResult::Continued)
+            }
+            Err(err) => {
+                record_error(ctx.last_error, err.to_string());
+                Ok(StartCallResult::StopStartingMore)
+            }
+        }
+    }
+
+    async fn process_queued_slots(
+        &self,
+        ctx: &mut PassWorkCtx<'_>,
+        items: &mut [FactoryItemStateRow],
+        board_snapshot: &mut Option<BoardSnapshot>,
+        mut start_throttled: bool,
+    ) -> Result<Option<PassReport>, String> {
+        if ctx.loop_state.effective_pause_reason(ctx.limits).is_some() {
+            return Ok(None);
+        }
+        let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
+        let queued_ids: Vec<String> = sort_queued_items(&core_items)
+            .into_iter()
+            .map(|item| item.id.clone())
+            .collect();
+        for item_id in queued_ids {
+            let Some(idx) = items.iter().position(|r| r.id == item_id) else {
+                continue;
+            };
+            let has_slot = !start_throttled
+                && ctx.loop_state.active_builds < ctx.limits.max_concurrent_builds
+                && ctx.loop_state.open_prs < ctx.limits.max_open_prs;
+            if board_snapshot.is_none() || (*ctx.board_dirty && has_slot) {
+                if let Some(report) = self.mid_pass_stop(ctx).await? {
+                    return Ok(Some(report));
+                }
+                match self
+                    .await_cancellable(ctx.entry, self.ports.af.board(ctx.project_ref))
+                    .await?
+                {
+                    Ok(snap) => {
+                        *board_snapshot = Some(snap);
+                        *ctx.board_dirty = false;
+                    }
+                    Err(err) => {
+                        record_error(ctx.last_error, err.to_string());
+                        break;
+                    }
+                }
+            }
+            let Some(board) = board_snapshot.as_ref() else {
+                break;
+            };
+            match self
+                .process_unattached_or_queued(ctx, &mut items[idx], board, start_throttled)
+                .await?
+            {
+                StartCallResult::Stopped(report) => return Ok(Some(report)),
+                StartCallResult::Continued => {}
+                StartCallResult::StopStartingMore => start_throttled = true,
+            }
+            recompute_loop_counts(ctx.loop_state, items);
+        }
+        Ok(None)
     }
 
     async fn check_mid_pass_or_stop(
@@ -1424,18 +2338,12 @@ impl FactorySupervisor {
                 );
                 self.persist_loop_summary(project_id, LoopPhase::Stopped, Value::Object(next_loop))
                     .await?;
-                Ok(Some(PassReport {
-                    project_id: project_id.to_string(),
-                    phase: LoopPhase::Stopped,
-                    stop_reason: Some(stop_reason),
-                    worker: worker.clone(),
-                    intaken_queued: progress.intaken_queued,
-                    intaken_ignored: progress.intaken_ignored,
-                    duplicates_skipped: progress.duplicates_skipped,
-                    cleanup_events: progress.cleanup_events,
-                    rolled_new_day: progress.rolled_new_day,
-                    gh_calls_attempted: progress.gh_calls_attempted,
-                }))
+                Ok(Some(progress.into_report(
+                    project_id,
+                    LoopPhase::Stopped,
+                    Some(stop_reason),
+                    worker.clone(),
+                )))
             }
         }
     }
@@ -1479,18 +2387,9 @@ impl FactorySupervisor {
         self.persist_loop_summary(ctx.project_id, phase, Value::Object(next_loop))
             .await?;
         self.set_worker_status(ctx.entry, &worker);
-        Ok(PassReport {
-            project_id: ctx.project_id.to_string(),
-            phase,
-            stop_reason: None,
-            worker,
-            intaken_queued: ctx.progress.intaken_queued,
-            intaken_ignored: ctx.progress.intaken_ignored,
-            duplicates_skipped: ctx.progress.duplicates_skipped,
-            cleanup_events: ctx.progress.cleanup_events,
-            rolled_new_day: ctx.progress.rolled_new_day,
-            gh_calls_attempted: ctx.progress.gh_calls_attempted,
-        })
+        Ok(ctx
+            .progress
+            .into_report(ctx.project_id, phase, None, worker))
     }
 
     async fn apply_event_or_skip(
@@ -1717,6 +2616,72 @@ fn format_timestamp_rfc3339(ts: Timestamp) -> String {
         .to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
+fn find_planned_start(
+    state: &ItemState,
+    ctx: &PassWorkCtx<'_>,
+) -> Option<(String, String, String)> {
+    let obs = Observations {
+        now: ctx.now,
+        board_run: None,
+        ..Observations::default()
+    };
+    plan_factory_effects(state, ctx.loop_state, ctx.limits, &obs)
+        .into_iter()
+        .find_map(|eff| match eff {
+            Effect::AfStart {
+                origin,
+                request_id,
+                title,
+                ..
+            } => Some((origin, request_id, title)),
+            _ => None,
+        })
+}
+
+fn aborted_outcome_for_run(board: &BoardSnapshot, run_id: &RunId) -> RunEndOutcome {
+    board
+        .find_run(Some(run_id), None, None)
+        .filter(|entry| entry.card_state.eq_ignore_ascii_case("failed"))
+        .map_or(RunEndOutcome::Aborted, |_| RunEndOutcome::Failed)
+}
+
+fn observe_board_for_unattached(
+    board: &BoardSnapshot,
+    origin: &str,
+    request_id: Option<&str>,
+    allow_done_origin: bool,
+) -> BoardRunObservation {
+    if let Some(req_id) = request_id {
+        let by_req = board.observe_run(None, None, Some(req_id));
+        if !matches!(by_req, BoardRunObservation::NotFound) {
+            return by_req;
+        }
+    }
+    let by_unfinished = board.observe_unfinished_by_origin(origin);
+    if !matches!(by_unfinished, BoardRunObservation::NotFound) {
+        return by_unfinished;
+    }
+    if allow_done_origin {
+        return board.observe_done_by_origin(origin);
+    }
+    BoardRunObservation::NotFound
+}
+
+fn af_coding_provider(raw: Option<&str>) -> Option<String> {
+    let provider = crate::providers::SupportedProvider::from_id(raw?).ok()?;
+    provider
+        .descriptor()
+        .capabilities
+        .af_coding_delegation
+        .then(|| provider.id().to_string())
+}
+
+fn recompute_loop_counts(loop_state: &mut LoopState, items: &[FactoryItemStateRow]) {
+    let core_items: Vec<ItemState> = items.iter().map(|r| r.state.clone()).collect();
+    loop_state.active_builds = count_active_builds(&core_items);
+    loop_state.open_prs = count_open_prs(&core_items);
+}
+
 fn count_active_builds(items: &[ItemState]) -> u32 {
     let count = items
         .iter()
@@ -1798,11 +2763,13 @@ fn write_common_loop_fields(dst: &mut Map<String, Value>, patch: LoopSummaryPatc
     );
     dst.insert("worker".to_string(), patch.worker.to_json());
     dst.insert("executed".to_string(), Value::Bool(false));
-    if let Some(reason) = patch.reason {
-        dst.insert("reason".to_string(), Value::String(reason.to_string()));
-    } else {
-        dst.remove("reason");
-    }
+    dst.insert(
+        "reason".to_string(),
+        patch
+            .reason
+            .filter(|r| !r.is_empty())
+            .map_or(Value::Null, |r| Value::String(r.to_string())),
+    );
     match sticky_pause_reason(patch.loop_state.paused_reason) {
         Some(reason) => {
             dst.insert(
@@ -2395,7 +3362,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_pass_step8_enforces_batch_limit_eligibility_and_never_calls_af_start() {
+    async fn run_pass_step8_enforces_batch_limit_eligibility_and_starts_one_build() {
         let base_ts = 1_764_892_800;
         let h = setup_harness(
             "step8-batch",
@@ -2429,9 +3396,9 @@ mod tests {
             .run_pass(&h.project_id, PassTrigger::Tick)
             .await
             .expect("pass 1");
-        assert_eq!(r1.worker, FactoryWorkerStatus::build_disabled());
+        assert_eq!(r1.worker, FactoryWorkerStatus::attached());
         assert_eq!(r1.intaken_queued + r1.intaken_ignored, 3);
-        assert!(h.af.calls().is_empty());
+        assert_eq!(r1.builds_started, 1);
 
         h.clock.advance(360);
         let r2 = h
@@ -2441,7 +3408,7 @@ mod tests {
             .expect("pass 2");
         assert_eq!(r2.duplicates_skipped, 3);
         assert_eq!(r2.intaken_queued + r2.intaken_ignored, 2);
-        assert!(h.af.calls().is_empty());
+        assert_eq!(r2.builds_started, 0);
 
         let items = h.db.list_factory_item_states(&h.project_id).expect("items");
         assert_eq!(items.len(), 5);
@@ -2451,13 +3418,19 @@ mod tests {
             .find(|row| row.state.issue.number == 2)
             .expect("item 2");
         assert_eq!(item2.state.work_type, Some(WorkType::Docs));
-        assert_eq!(item2.state.stage(), ItemStage::Queued);
+        assert_eq!(item2.state.stage(), ItemStage::Building);
         let item5 = items
             .iter()
             .find(|row| row.state.issue.number == 5)
             .expect("item 5");
         assert_eq!(item5.state.stage(), ItemStage::Ignored);
         assert_eq!(item5.state.trust, None);
+        let start_calls: Vec<_> =
+            h.af.calls()
+                .into_iter()
+                .filter(|c| matches!(c, AfCallRecord::Start { .. }))
+                .collect();
+        assert_eq!(start_calls.len(), 1);
     }
 
     #[test]
@@ -2485,16 +3458,16 @@ mod tests {
     }
 
     #[test]
-    fn build_disabled_keeps_attached_false_and_untracked_project_is_detached() {
+    fn attached_worker_reports_empty_reason_and_untracked_project_is_detached() {
         let h = setup_harness(
             "worker-default",
             HostMode::Normal,
             FakeGithub::new("maintainer"),
             1_764_892_800,
         );
-        let bd = FactoryWorkerStatus::build_disabled();
-        assert!(!bd.attached);
-        assert_eq!(bd.reason, FACTORY_WORKER_BUILD_DISABLED_REASON);
+        let attached = FactoryWorkerStatus::attached();
+        assert!(attached.attached);
+        assert!(attached.reason.is_empty());
         assert_eq!(
             h.supervisor.worker_status_for_project("not-in-supervisor"),
             FactoryWorkerStatus::detached()
@@ -3134,8 +4107,9 @@ mod tests {
             .run_pass(&h.project_id, PassTrigger::Tick)
             .await
             .expect("resumed pass");
-        assert_eq!(r_resumed.phase, LoopPhase::Idle);
+        assert_eq!(r_resumed.phase, LoopPhase::Building);
         assert_eq!(r_resumed.intaken_queued, 1);
+        assert_eq!(r_resumed.builds_started, 1);
         let st_resumed =
             h.db.get_factory_project_state(&h.project_id)
                 .expect("resumed state");
@@ -3226,7 +4200,7 @@ mod tests {
             .run_pass(&h.project_id, PassTrigger::Tick)
             .await
             .expect("pass 1");
-        assert_eq!(r1.worker, FactoryWorkerStatus::build_disabled());
+        assert_eq!(r1.worker, FactoryWorkerStatus::attached());
 
         h.gh.clear_calls();
         h.gh.set_list_issues_error(Some(PortError::GhUnauthenticated(
@@ -3252,7 +4226,7 @@ mod tests {
             .run_pass(&h.project_id, PassTrigger::Tick)
             .await
             .expect("pass 3 recovered");
-        assert_eq!(r3.worker, FactoryWorkerStatus::build_disabled());
+        assert_eq!(r3.worker, FactoryWorkerStatus::attached());
         assert!(
             h.gh.calls()
                 .iter()
@@ -3785,5 +4759,273 @@ mod tests {
                 .filter(|c| matches!(c, GithubCall::ListIssues { .. }))
                 .count();
         assert_eq!(list_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn r2_queued_item_outside_observed_issues_fetches_issue_body_and_skips_closed() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "r2-issue-body-fallback",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let _ = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("prime lastIntakeAt");
+
+        let mut open_snap = sample_issue(401, "maintainer", "Queued outside window", base_ts - 500);
+        open_snap.updated_at = base_ts - 500;
+        open_snap.body = "Detailed body from github.issue fallback".to_string();
+        h.gh.upsert_issue(&h.repo_ref, open_snap.clone());
+
+        let q401 = admit_issue(
+            "q-401",
+            open_snap.to_issue_ref(&h.repo_ref),
+            true,
+            WorkType::Bug,
+            Some("req-401".to_string()),
+        )
+        .expect("admit 401");
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &q401,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-401".to_string()),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .expect("insert 401");
+
+        h.gh.clear_calls();
+        h.af.clear_calls();
+        h.clock.advance(120);
+        let r1 = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Scheduled)
+            .await
+            .expect("pass with open fallback");
+        assert_eq!(r1.builds_started, 1);
+        assert!(
+            h.gh.calls()
+                .iter()
+                .any(|c| matches!(c, GithubCall::Issue { number: 401, .. }))
+        );
+        let starts: Vec<_> =
+            h.af.calls()
+                .into_iter()
+                .filter_map(|c| match c {
+                    AfCallRecord::Start { request, .. } => Some(request),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            starts[0].issue_body.as_deref(),
+            Some("Detailed body from github.issue fallback")
+        );
+
+        let h2 = setup_harness(
+            "r2-issue-closed-fallback",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let _ = h2
+            .supervisor
+            .run_pass(&h2.project_id, PassTrigger::Tick)
+            .await
+            .expect("prime h2");
+        let mut closed_snap =
+            sample_issue(402, "maintainer", "Closed outside window", base_ts - 500);
+        closed_snap.updated_at = base_ts - 500;
+        closed_snap.state = IssueState::Closed;
+        h2.gh.upsert_issue(&h2.repo_ref, closed_snap.clone());
+        let q402 = admit_issue(
+            "q-402",
+            closed_snap.to_issue_ref(&h2.repo_ref),
+            true,
+            WorkType::Bug,
+            Some("req-402".to_string()),
+        )
+        .expect("admit 402");
+        h2.db
+            .insert_factory_item_from_issue(
+                &h2.project_id,
+                &q402,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-402".to_string()),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .expect("insert 402");
+        h2.gh.clear_calls();
+        h2.af.clear_calls();
+        h2.clock.advance(120);
+        let r2 = h2
+            .supervisor
+            .run_pass(&h2.project_id, PassTrigger::Scheduled)
+            .await
+            .expect("pass with closed fallback");
+        assert_eq!(r2.builds_started, 0);
+        assert_eq!(r2.cleanup_events, 1);
+        assert!(
+            h2.gh
+                .calls()
+                .iter()
+                .any(|c| matches!(c, GithubCall::Issue { number: 402, .. }))
+        );
+        assert!(
+            !h2.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+        let row402 = h2
+            .db
+            .get_factory_item_state(&h2.project_id, "q-402")
+            .expect("get 402")
+            .expect("402 exists");
+        assert_eq!(row402.state.stage(), ItemStage::Rejected);
+
+        let mut open403 = sample_issue(403, "maintainer", "Open for unauth test", base_ts - 500);
+        open403.updated_at = base_ts - 500;
+        h2.gh.upsert_issue(&h2.repo_ref, open403.clone());
+        let q403 = admit_issue(
+            "q-403",
+            open403.to_issue_ref(&h2.repo_ref),
+            true,
+            WorkType::Bug,
+            Some("req-403".to_string()),
+        )
+        .expect("admit 403");
+        h2.db
+            .insert_factory_item_from_issue(
+                &h2.project_id,
+                &q403,
+                &ItemEvent::IssueSeen {
+                    trusted: true,
+                    work_type: WorkType::Bug,
+                    request_id: Some("req-403".to_string()),
+                },
+                "2025-12-05T00:00:00Z",
+            )
+            .expect("insert 403");
+        h2.gh.set_issue_error(Some(PortError::GhUnauthenticated(
+            "token expired".to_string(),
+        )));
+        h2.gh.clear_calls();
+        h2.af.clear_calls();
+        h2.clock.advance(10);
+        let r3 = h2
+            .supervisor
+            .run_pass(&h2.project_id, PassTrigger::Scheduled)
+            .await
+            .expect("pass with unauth issue error");
+        assert_eq!(r3.builds_started, 0);
+        assert!(
+            !h2.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+        assert!(h2.supervisor.cached_viewer_login(h2.clock.now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn r3_transient_viewer_login_error_blocks_start_instead_of_none_issue_body() {
+        let base_ts = 1_764_892_800;
+        let gh = FakeGithub::new("maintainer");
+        gh.set_viewer_login(Err(PortError::CommandFailed {
+            code: Some(1),
+            message: "transient network error".to_string(),
+        }));
+        let h = setup_harness("r3-viewer-transient", HostMode::Normal, gh, base_ts);
+        let snap = sample_issue(404, "maintainer", "Queued during transient gh", base_ts);
+        let q404 = admit_issue(
+            "q-404",
+            snap.to_issue_ref(&h.repo_ref),
+            true,
+            WorkType::Bug,
+            Some("req-404".to_string()),
+        )
+        .expect("admit 404");
+        h.db.insert_factory_item_from_issue(
+            &h.project_id,
+            &q404,
+            &ItemEvent::IssueSeen {
+                trusted: true,
+                work_type: WorkType::Bug,
+                request_id: Some("req-404".to_string()),
+            },
+            "2025-12-05T00:00:00Z",
+        )
+        .expect("insert 404");
+
+        let r = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("pass with transient viewer_login failure");
+        assert_eq!(r.builds_started, 0);
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+        let row404 =
+            h.db.get_factory_item_state(&h.project_id, "q-404")
+                .expect("get 404")
+                .expect("404 exists");
+        assert_eq!(row404.state.stage(), ItemStage::Queued);
+    }
+
+    #[tokio::test]
+    async fn r2_detached_worker_never_initiates_or_starts_queued_item() {
+        let base_ts = 1_764_892_800;
+        let h = setup_harness(
+            "r2-detached-worker-gate",
+            HostMode::Normal,
+            FakeGithub::new("maintainer"),
+            base_ts,
+        );
+        let (_shutdown_tx, shutdown_rx) = watch::channel(true);
+        let detached_attach = AfAttachSupervisor::new(
+            h.root.join("home"),
+            HostRuntimeState::new(HostMode::Normal).mode_handle(),
+            None,
+            shutdown_rx,
+            crate::features::af_cli::attach::AfAttachConfig::default(),
+        );
+        h.supervisor.set_attach_supervisor(Some(detached_attach));
+        h.gh.upsert_issue(
+            &h.repo_ref,
+            sample_issue(501, "maintainer", "Blocked while detached", base_ts + 10),
+        );
+
+        let r = h
+            .supervisor
+            .run_pass(&h.project_id, PassTrigger::Tick)
+            .await
+            .expect("pass while detached");
+        assert!(!r.worker.attached);
+        assert_eq!(r.intaken_queued, 1);
+        assert_eq!(r.builds_started, 0);
+        assert!(
+            !h.af
+                .calls()
+                .iter()
+                .any(|c| matches!(c, AfCallRecord::Start { .. }))
+        );
+        let items = h.db.list_factory_item_states(&h.project_id).expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state.stage(), ItemStage::Queued);
     }
 }
