@@ -98,6 +98,12 @@ screens! {
         frame: Center,
         required: [Typical, Blocked],
     },
+    HealthStudio => {
+        key: "health.studio",
+        entries: fixtures::health_studio::ENTRIES,
+        frame: Center,
+        required: [Typical, Empty, LongText, Blocked],
+    },
     DecisionCardRoom => {
         key: "decision.room-card",
         entries: fixtures::decision_cards::ROOM_ENTRIES,
@@ -287,7 +293,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
     Bots => [BotsChat, DecisionCardRoom, DecisionCardChoice],
     Connections => [],
     Schedule => [],
-    HealthStudio => [],
+    HealthStudio => [HealthStudio],
     Reports => [],
     Automations => [],
     FactoryIncidents => [FactoryAutonomy],

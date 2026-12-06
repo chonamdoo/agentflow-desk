@@ -53,6 +53,12 @@ pub struct SkillHealthEntryDto {
     pub active_bots: Vec<String>,
     pub healthy_bots: usize,
     pub failing_bots: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "activationCount"
+    )]
+    pub sample_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
