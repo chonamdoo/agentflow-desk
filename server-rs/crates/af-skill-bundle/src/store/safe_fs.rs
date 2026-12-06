@@ -6,7 +6,6 @@ use std::time::SystemTime;
 #[cfg(unix)]
 const RACY_WINDOW: Duration = Duration::from_secs(2);
 
-/// Identity and change markers of an opened file: (dev, ino, len, mtime, ctime) on Unix; length only elsewhere, where nothing is ever trusted from the cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     #[cfg(unix)]
@@ -61,7 +60,6 @@ impl FileStamp {
     }
 }
 
-/// Kind of a directory entry as reported without following links.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum ItemKind {
@@ -71,7 +69,6 @@ pub(crate) enum ItemKind {
     Other,
 }
 
-/// One entry of a held directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DirItem {
     pub(crate) name: String,
@@ -107,7 +104,6 @@ mod unix {
         }
     }
 
-    /// A directory held open by descriptor without following symlinks; every operation below it is relative to that descriptor, so no path can be swapped underneath it.
     pub(crate) struct HeldDir {
         fd: rustix::fd::OwnedFd,
     }
@@ -223,7 +219,6 @@ mod unsupported {
         )
     }
 
-    /// Placeholder for platforms without descriptor-relative reads: every operation refuses, so `release add` fails closed.
     pub(crate) struct HeldDir;
 
     impl HeldDir {
