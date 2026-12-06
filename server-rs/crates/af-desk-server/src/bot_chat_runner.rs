@@ -1723,9 +1723,7 @@ impl BotUsageAttribution {
             Some(base) => {
                 if pass_turn_id == base || pass_turn_id.starts_with(&format!("{base}:")) {
                     pass_turn_id.to_string()
-                } else if let Some(suffix) = pass_turn_id.rsplit_once(':').and_then(|(_, s)| {
-                    matches!(s, "pass1" | "pass2" | "synthesis" | "failover").then_some(s)
-                }) {
+                } else if let Some(suffix) = extract_usage_turn_suffix(pass_turn_id) {
                     format!("{base}:{suffix}")
                 } else {
                     base.to_string()
@@ -1734,6 +1732,39 @@ impl BotUsageAttribution {
             None => pass_turn_id.to_string(),
         };
         (thread_id, turn_id)
+    }
+}
+
+fn extract_usage_turn_suffix(pass_turn_id: &str) -> Option<&str> {
+    let failover_start = if let Some((head, tail)) = pass_turn_id.rsplit_once(":failover:")
+        && !tail.is_empty()
+        && tail.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(head.len() + 1)
+    } else {
+        pass_turn_id
+            .strip_suffix(":failover")
+            .map(|head| head.len() + 1)
+    };
+    if let Some(start) = failover_start {
+        let head = &pass_turn_id[..start - 1];
+        if let Some((prefix, phase)) = head.rsplit_once(':')
+            && matches!(phase, "pass1" | "pass2" | "synthesis")
+        {
+            return Some(&pass_turn_id[prefix.len() + 1..]);
+        }
+        return Some(&pass_turn_id[start..]);
+    }
+    pass_turn_id
+        .rsplit_once(':')
+        .and_then(|(_, s)| matches!(s, "pass1" | "pass2" | "synthesis").then_some(s))
+}
+
+fn format_failover_turn_id(base_turn_id: &str, attempt_idx: usize) -> String {
+    if attempt_idx == 0 {
+        format!("{base_turn_id}:failover")
+    } else {
+        format!("{base_turn_id}:failover:{attempt_idx}")
     }
 }
 
@@ -3329,6 +3360,44 @@ struct ResolvedSubagentSlot {
 }
 
 #[derive(Clone, Debug, Default)]
+struct TurnFailoverHistory {
+    attempted_accounts: Vec<String>,
+    attempted_subscription_providers: Vec<String>,
+}
+
+impl TurnFailoverHistory {
+    fn record(&mut self, provider: &str, account_id: Option<&str>, auth_mode: Option<&str>) {
+        if let Some(id) = account_id.map(str::trim).filter(|s| !s.is_empty())
+            && !self
+                .attempted_accounts
+                .iter()
+                .any(|existing| existing == id)
+        {
+            self.attempted_accounts.push(id.to_string());
+        }
+        if auth_mode != Some("api_key") {
+            let norm = normalize_provider_id(&provider.to_ascii_lowercase()).to_string();
+            if !norm.is_empty()
+                && !self
+                    .attempted_subscription_providers
+                    .iter()
+                    .any(|existing| existing == &norm)
+            {
+                self.attempted_subscription_providers.push(norm);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FailoverOriginEndpoint {
+    provider: String,
+    account_id: Option<String>,
+    model: Option<String>,
+    resets_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
 struct SubagentPoolResolution {
     slots: Vec<ResolvedSubagentSlot>,
     failover_candidates: Vec<ResolvedSubagentSlot>,
@@ -3340,14 +3409,16 @@ struct SubagentPoolResolution {
     max_concurrency: u8,
     failover_on_limit: bool,
     primary_limited: bool,
+    primary_resets_at: Option<String>,
     effective_primary_account_id: Option<String>,
     default_account_by_provider: BTreeMap<String, String>,
+    turn_history: TurnFailoverHistory,
 }
 
-struct FailoverCursor<'a> {
-    from_provider: &'a str,
-    from_account_id: Option<&'a str>,
-    effective_from: Option<&'a str>,
+struct FailoverCursor {
+    from_provider: String,
+    from_account_id: Option<String>,
+    effective_from: Option<String>,
     attempted: Vec<String>,
     attempted_providers: Vec<String>,
 }
@@ -3379,44 +3450,54 @@ impl SubagentPoolResolution {
             .cloned()
     }
 
-    fn begin_failover<'a>(
-        &'a self,
-        from_provider: &'a str,
-        from_account_id: Option<&'a str>,
-        effective_from: Option<&'a str>,
-    ) -> FailoverCursor<'a> {
-        FailoverCursor {
-            from_provider,
-            from_account_id,
-            effective_from,
-            attempted: effective_from
-                .map(|id| vec![id.to_string()])
-                .unwrap_or_default(),
-            attempted_providers: vec![
-                normalize_provider_id(&from_provider.to_ascii_lowercase()).to_string(),
-            ],
-        }
-    }
-
-    fn auth_mode(&self, candidate: &ResolvedSubagentSlot) -> Option<&str> {
-        candidate
-            .account_id
-            .as_deref()
+    fn account_auth_mode(&self, account_id: Option<&str>) -> Option<&str> {
+        account_id
             .and_then(|id| self.account_auth_modes.get(id))
             .map(String::as_str)
     }
 
-    fn candidate_allowed(
-        &self,
-        cursor: &FailoverCursor<'_>,
-        candidate: &ResolvedSubagentSlot,
-    ) -> bool {
+    fn begin_failover(
+        &mut self,
+        from_provider: &str,
+        from_account_id: Option<&str>,
+        effective_from: Option<&str>,
+    ) -> FailoverCursor {
+        let mut attempted = self.turn_history.attempted_accounts.clone();
+        let mut attempted_providers = self.turn_history.attempted_subscription_providers.clone();
+        let auth_mode = self.account_auth_mode(effective_from).map(str::to_string);
+        self.turn_history
+            .record(from_provider, effective_from, auth_mode.as_deref());
+        if let Some(id) = effective_from.map(str::trim).filter(|s| !s.is_empty())
+            && !attempted.iter().any(|existing| existing == id)
+        {
+            attempted.push(id.to_string());
+        }
+        if auth_mode.as_deref() != Some("api_key") {
+            let norm = normalize_provider_id(&from_provider.to_ascii_lowercase()).to_string();
+            if !norm.is_empty() && !attempted_providers.iter().any(|existing| existing == &norm) {
+                attempted_providers.push(norm);
+            }
+        }
+        FailoverCursor {
+            from_provider: from_provider.to_string(),
+            from_account_id: from_account_id.map(str::to_string),
+            effective_from: effective_from.map(str::to_string),
+            attempted,
+            attempted_providers,
+        }
+    }
+
+    fn auth_mode(&self, candidate: &ResolvedSubagentSlot) -> Option<&str> {
+        self.account_auth_mode(candidate.account_id.as_deref())
+    }
+
+    fn candidate_allowed(&self, cursor: &FailoverCursor, candidate: &ResolvedSubagentSlot) -> bool {
         crate::account_failover::is_bot_failover_candidate_allowed(
             &crate::account_failover::BotFailoverGateQuery {
                 settings: &self.account_failover,
-                from_provider: cursor.from_provider,
-                from_account_id: cursor.from_account_id,
-                effective_from_account_id: cursor.effective_from,
+                from_provider: &cursor.from_provider,
+                from_account_id: cursor.from_account_id.as_deref(),
+                effective_from_account_id: cursor.effective_from.as_deref(),
                 candidate_provider: &candidate.harness,
                 candidate_account_id: candidate.account_id.as_deref(),
                 candidate_auth_mode: self.auth_mode(candidate),
@@ -3428,17 +3509,25 @@ impl SubagentPoolResolution {
     }
 
     fn claim_candidate(
-        &self,
-        cursor: &mut FailoverCursor<'_>,
+        &mut self,
+        cursor: &mut FailoverCursor,
         candidate: &ResolvedSubagentSlot,
     ) -> bool {
         if !self.candidate_allowed(cursor, candidate) {
             return false;
         }
-        if let Some(ref cid) = candidate.account_id {
+        let auth_mode = self.auth_mode(candidate).map(str::to_string);
+        self.turn_history.record(
+            &candidate.harness,
+            candidate.account_id.as_deref(),
+            auth_mode.as_deref(),
+        );
+        if let Some(ref cid) = candidate.account_id
+            && !cursor.attempted.iter().any(|ex| ex == cid)
+        {
             cursor.attempted.push(cid.clone());
         }
-        if self.auth_mode(candidate) != Some("api_key") {
+        if auth_mode.as_deref() != Some("api_key") {
             let p = normalize_provider_id(&candidate.harness.to_ascii_lowercase()).to_string();
             if !cursor.attempted_providers.iter().any(|ex| ex == &p) {
                 cursor.attempted_providers.push(p);
@@ -3461,7 +3550,7 @@ impl SubagentPoolResolution {
         }
     }
 
-    fn eligible_candidates(&self, cursor: &FailoverCursor<'_>) -> Vec<ResolvedSubagentSlot> {
+    fn eligible_candidates(&self, cursor: &FailoverCursor) -> Vec<ResolvedSubagentSlot> {
         let norm_from =
             normalize_provider_id(&cursor.from_provider.to_ascii_lowercase()).to_string();
         let same = self
@@ -3912,6 +4001,28 @@ fn resolve_subagent_pool_on_db(
         effective_primary_account.as_deref(),
         now_ms,
     );
+    let primary_resets_at = primary_limited
+        .then(|| {
+            crate::account_failover::account_rate_limit_resets_at(
+                &windows,
+                primary_provider,
+                effective_primary_account.as_deref(),
+                now_ms,
+            )
+        })
+        .flatten();
+    let mut turn_history = TurnFailoverHistory::default();
+    if primary_limited {
+        let primary_auth_mode = effective_primary_account
+            .as_deref()
+            .and_then(|id| account_auth_modes.get(id))
+            .map(String::as_str);
+        turn_history.record(
+            primary_provider,
+            effective_primary_account.as_deref(),
+            primary_auth_mode,
+        );
+    }
 
     Ok(SubagentPoolResolution {
         slots,
@@ -3924,8 +4035,10 @@ fn resolve_subagent_pool_on_db(
         max_concurrency: config.max_concurrency.clamp(1, SUBAGENT_MAX_SLOTS as u8),
         failover_on_limit: config.failover_on_limit,
         primary_limited,
+        primary_resets_at,
         effective_primary_account_id: effective_primary_account,
         default_account_by_provider,
+        turn_history,
     })
 }
 
@@ -3949,6 +4062,7 @@ fn is_rate_limit_turn_error(err: &CliTurnError) -> bool {
             | "invalid_api_key"
             | "login_required"
             | "unauthorized"
+            | "cancelled"
             | "turn_cancelled"
             | "estop_active"
             | "bot_not_active"
@@ -4522,17 +4636,64 @@ struct PassExecRequest<'a> {
     resume_token: Option<&'a str>,
     instructions: &'a TurnInstructions,
     tool_profile: ToolProfile,
-    subagent_roster: Option<&'a [ResolvedSubagentSlot]>,
+    include_subagent_roster: bool,
     phase: &'static str,
     label: &'a str,
     pass_context: BotTurnContext,
+    proactive_from: Option<&'a FailoverOriginEndpoint>,
+}
+
+async fn finalize_proactive_success(
+    runtime: &BotChatRuntime,
+    turn: &BotChatTurn,
+    pool: &SubagentPoolResolution,
+    origin: &FailoverOriginEndpoint,
+    active_cli: &BotCliTurn,
+    used_model: Option<&str>,
+) -> Value {
+    set_bot_account_rate_limit(
+        &runtime.db,
+        &active_cli.provider,
+        active_cli.account_id.as_deref(),
+        None,
+        false,
+    )
+    .await;
+    let failover_event = build_failover_tool_event(
+        &origin.provider,
+        origin.model.as_deref(),
+        origin.account_id.as_deref(),
+        &active_cli.provider,
+        used_model,
+        active_cli.account_id.as_deref(),
+        Some(pool),
+    );
+    emit_bot_failover_realtime_event(
+        runtime,
+        turn,
+        pool,
+        (
+            &origin.provider,
+            origin.account_id.as_deref(),
+            origin.model.as_deref(),
+        ),
+        Some((
+            &active_cli.provider,
+            active_cli.account_id.as_deref(),
+            used_model,
+        )),
+        "usage_limit_reached",
+        origin.resets_at.as_deref(),
+    )
+    .await;
+    failover_event
 }
 
 async fn run_pass_with_failover(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     primary_cli: &BotCliTurn,
-    pool: &SubagentPoolResolution,
+    pool: &mut SubagentPoolResolution,
     cancel: Option<&mut oneshot::Receiver<()>>,
     req: PassExecRequest<'_>,
 ) -> Result<PassOutputWithFailover, CliTurnError> {
@@ -4545,7 +4706,7 @@ async fn run_pass_with_failover_and_evidence(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     primary_cli: &BotCliTurn,
-    pool: &SubagentPoolResolution,
+    pool: &mut SubagentPoolResolution,
     mut cancel: Option<&mut oneshot::Receiver<()>>,
     req: PassExecRequest<'_>,
 ) -> Result<PassOutputWithFailover, (CliTurnError, TurnExecutionEvidence)> {
@@ -4563,13 +4724,27 @@ async fn run_pass_with_failover_and_evidence(
                 pass_context: req.pass_context,
             },
             req.tool_profile,
-            req.subagent_roster,
+            req.include_subagent_roster.then_some(pool.slots.as_slice()),
             |signal| emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal),
         )
         .await;
 
     let (mut first_err, mut first_evidence) = match first_attempt {
         Ok(output) => {
+            let failover_event = match req.proactive_from {
+                Some(origin) => Some(
+                    finalize_proactive_success(
+                        runtime,
+                        turn,
+                        pool,
+                        origin,
+                        primary_cli,
+                        primary_cli.model.as_deref(),
+                    )
+                    .await,
+                ),
+                None => None,
+            };
             return Ok(PassOutputWithFailover {
                 text: output.text,
                 resume_token: output.resume_token,
@@ -4578,7 +4753,7 @@ async fn run_pass_with_failover_and_evidence(
                 used_provider: primary_cli.provider.clone(),
                 used_model: primary_cli.model.clone(),
                 used_account_id: primary_cli.account_id.clone(),
-                failover_event: None,
+                failover_event,
                 failover_cli: None,
             });
         }
@@ -4614,7 +4789,7 @@ async fn run_pass_with_failover_and_evidence(
                     pass_context: req.pass_context,
                 },
                 req.tool_profile,
-                req.subagent_roster,
+                req.include_subagent_roster.then_some(pool.slots.as_slice()),
                 (Some(None), retry_context.as_deref()),
                 |signal| {
                     emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
@@ -4623,6 +4798,13 @@ async fn run_pass_with_failover_and_evidence(
             .await;
         match retry_attempt {
             Ok(output) => {
+                let failover_event = match req.proactive_from {
+                    Some(origin) => Some(
+                        finalize_proactive_success(runtime, turn, pool, origin, primary_cli, None)
+                            .await,
+                    ),
+                    None => None,
+                };
                 return Ok(PassOutputWithFailover {
                     text: output.text,
                     resume_token: output.resume_token,
@@ -4631,7 +4813,7 @@ async fn run_pass_with_failover_and_evidence(
                     used_provider: primary_cli.provider.clone(),
                     used_model: None,
                     used_account_id: primary_cli.account_id.clone(),
-                    failover_event: None,
+                    failover_event,
                     failover_cli: None,
                 });
             }
@@ -4679,7 +4861,7 @@ async fn run_pass_with_failover_and_evidence(
                         pass_context: req.pass_context,
                     },
                     req.tool_profile,
-                    req.subagent_roster,
+                    req.include_subagent_roster.then_some(pool.slots.as_slice()),
                     (
                         Some(Some(fallback_model.as_str())),
                         retry_context.as_deref(),
@@ -4691,6 +4873,20 @@ async fn run_pass_with_failover_and_evidence(
                 .await;
             match fallback_attempt {
                 Ok(output) => {
+                    let failover_event = match req.proactive_from {
+                        Some(origin) => Some(
+                            finalize_proactive_success(
+                                runtime,
+                                turn,
+                                pool,
+                                origin,
+                                primary_cli,
+                                Some(fallback_model.as_str()),
+                            )
+                            .await,
+                        ),
+                        None => None,
+                    };
                     return Ok(PassOutputWithFailover {
                         text: output.text,
                         resume_token: output.resume_token,
@@ -4699,7 +4895,7 @@ async fn run_pass_with_failover_and_evidence(
                         used_provider: primary_cli.provider.clone(),
                         used_model: Some(fallback_model),
                         used_account_id: primary_cli.account_id.clone(),
-                        failover_event: None,
+                        failover_event,
                         failover_cli: None,
                     });
                 }
@@ -4723,12 +4919,13 @@ async fn run_pass_with_failover_and_evidence(
         None
     };
 
-    let effective_failed_account =
-        pool.effective_account_id(&primary_cli.provider, primary_cli.account_id.as_deref());
+    let effective_failed_account = pool
+        .effective_account_id(&primary_cli.provider, primary_cli.account_id.as_deref())
+        .map(str::to_string);
     let mut cursor = pool.begin_failover(
         &primary_cli.provider,
         primary_cli.account_id.as_deref(),
-        effective_failed_account,
+        effective_failed_account.as_deref(),
     );
     let primary_resets_at = crate::account_failover::extract_reset_hint(
         first_err.resets_at.as_deref(),
@@ -4737,20 +4934,35 @@ async fn run_pass_with_failover_and_evidence(
     set_bot_account_rate_limit(
         &runtime.db,
         &primary_cli.provider,
-        effective_failed_account,
+        effective_failed_account.as_deref(),
         primary_resets_at.as_deref(),
         true,
     )
     .await;
-    let from_ep = (
-        primary_cli.provider.as_str(),
-        effective_failed_account,
-        primary_cli.model.as_deref(),
-    );
+    let event_from_ep = match req.proactive_from {
+        Some(origin) => (
+            origin.provider.as_str(),
+            origin.account_id.as_deref(),
+            origin.model.as_deref(),
+        ),
+        None => (
+            primary_cli.provider.as_str(),
+            effective_failed_account.as_deref(),
+            primary_cli.model.as_deref(),
+        ),
+    };
+    let event_resets_at = req
+        .proactive_from
+        .and_then(|o| o.resets_at.as_deref())
+        .or(primary_resets_at.as_deref());
     let candidates = pool.eligible_candidates(&cursor);
-    let mut earliest_resets_at = primary_resets_at.clone();
+    let mut earliest_resets_at = crate::account_failover::earliest_rfc3339(
+        req.proactive_from.and_then(|o| o.resets_at.as_deref()),
+        primary_resets_at.as_deref(),
+    );
     let mut last_err = (first_err, first_evidence);
     let mut tried_same_provider = false;
+    let mut attempt_idx = 0usize;
     for candidate in &candidates {
         if !pool.claim_candidate(&mut cursor, candidate) {
             continue;
@@ -4774,7 +4986,8 @@ async fn run_pass_with_failover_and_evidence(
         if backup_cli.provider == primary_cli.provider {
             tried_same_provider = true;
         }
-        let failover_turn_id = format!("{}:failover", req.turn_id);
+        let failover_turn_id = format_failover_turn_id(req.turn_id, attempt_idx);
+        attempt_idx += 1;
         let backup_attempt = backup_cli
             .run_pass_output_with_evidence(
                 BotPassCancel::for_turn(runtime, turn, cancel.as_deref_mut()),
@@ -4788,7 +5001,7 @@ async fn run_pass_with_failover_and_evidence(
                     pass_context: req.pass_context,
                 },
                 req.tool_profile,
-                req.subagent_roster,
+                req.include_subagent_roster.then_some(pool.slots.as_slice()),
                 |signal| {
                     emit_bot_progress(runtime, turn, &turn.trace, req.phase, req.label, signal)
                 },
@@ -4805,9 +5018,9 @@ async fn run_pass_with_failover_and_evidence(
                 )
                 .await;
                 let failover_event = build_failover_tool_event(
-                    &primary_cli.provider,
-                    primary_cli.model.as_deref(),
-                    effective_failed_account,
+                    event_from_ep.0,
+                    event_from_ep.2,
+                    event_from_ep.1,
                     &backup_cli.provider,
                     backup_cli.model.as_deref(),
                     backup_cli.account_id.as_deref(),
@@ -4817,14 +5030,14 @@ async fn run_pass_with_failover_and_evidence(
                     runtime,
                     turn,
                     pool,
-                    from_ep,
+                    event_from_ep,
                     Some((
                         &backup_cli.provider,
                         backup_cli.account_id.as_deref(),
                         backup_cli.model.as_deref(),
                     )),
                     "usage_limit_reached",
-                    primary_resets_at.as_deref(),
+                    event_resets_at,
                 )
                 .await;
                 return Ok(PassOutputWithFailover {
@@ -4864,18 +5077,23 @@ async fn run_pass_with_failover_and_evidence(
             }
         }
     }
+    let proactive_same_provider = req.proactive_from.is_some_and(|origin| {
+        normalize_provider_id(&origin.provider.to_ascii_lowercase())
+            == normalize_provider_id(&primary_cli.provider.to_ascii_lowercase())
+    });
     if tried_same_provider
+        || proactive_same_provider
         || (!pool.class_b_disabled
             && pool
                 .account_failover
-                .policy_for(&primary_cli.provider)
+                .policy_for(event_from_ep.0)
                 .is_some_and(|p| p.auto_switch_on_limit && !p.backup_account_ids.is_empty()))
     {
         emit_bot_failover_realtime_event(
             runtime,
             turn,
             pool,
-            from_ep,
+            event_from_ep,
             None,
             "all_exhausted",
             earliest_resets_at.as_deref(),
@@ -4903,7 +5121,7 @@ struct SingleSubagentTaskRequest {
 async fn run_single_subagent_task(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
-    pool: &SubagentPoolResolution,
+    pool: &mut SubagentPoolResolution,
     req: SingleSubagentTaskRequest,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Result<SubagentTaskOutcome, CliTurnError> {
@@ -5025,17 +5243,25 @@ async fn run_single_subagent_task(
                     &err.message,
                 );
                 let mut retried = Err(err);
-                let eff = pool.effective_account_id(&used_provider, used_account.as_deref());
+                let eff = pool
+                    .effective_account_id(&used_provider, used_account.as_deref())
+                    .map(str::to_string);
                 set_bot_account_rate_limit(
                     &runtime.db,
                     &used_provider,
-                    eff,
+                    eff.as_deref(),
                     first_reset.as_deref(),
                     true,
                 )
                 .await;
-                let from_ep = (used_provider.as_str(), eff, used_model.as_deref());
-                let mut cursor = pool.begin_failover(&used_provider, used_account.as_deref(), eff);
+                let from_ep = (
+                    used_provider.as_str(),
+                    eff.as_deref(),
+                    used_model.as_deref(),
+                );
+                let mut cursor =
+                    pool.begin_failover(&used_provider, used_account.as_deref(), eff.as_deref());
+                let mut attempt_idx = 0usize;
                 for candidate in pool.eligible_candidates(&cursor) {
                     if !pool.claim_candidate(&mut cursor, &candidate) {
                         continue;
@@ -5057,7 +5283,8 @@ async fn run_single_subagent_task(
                         continue;
                     };
                     backup_cli.subagent_pending = Some(pending_registry.clone());
-                    let failover_turn_id = format!("{sub_turn_id}:failover");
+                    let failover_turn_id = format_failover_turn_id(&sub_turn_id, attempt_idx);
+                    attempt_idx += 1;
                     let backup_res = backup_cli
                         .run_cancellable_pass(
                             BotPassCancel::for_turn(runtime, turn, Some(cancel_rx)),
@@ -5227,7 +5454,7 @@ async fn run_subagent_fanout_and_synthesis(
     runtime: &BotChatRuntime,
     turn: &BotChatTurn,
     primary_cli: &BotCliTurn,
-    pool: &SubagentPoolResolution,
+    pool: &mut SubagentPoolResolution,
     req: SubagentFanoutRequest<'_>,
     mut cancel: Option<&mut oneshot::Receiver<()>>,
     tool_events: &mut Vec<Value>,
@@ -5244,7 +5471,7 @@ async fn run_subagent_fanout_and_synthesis(
         let sem = Arc::clone(&sem);
         let rt = runtime.clone();
         let turn_owned = turn.clone_for_subagent();
-        let pool_owned = pool.clone();
+        let mut pool_owned = pool.clone();
         let base_instructions = primary_cli.instructions.clone();
         let skill_events = primary_cli.skill_events.clone();
         let registry = pending_registry.clone();
@@ -5266,7 +5493,7 @@ async fn run_subagent_fanout_and_synthesis(
             let outcome = run_single_subagent_task(
                 &rt,
                 &turn_owned,
-                &pool_owned,
+                &mut pool_owned,
                 SingleSubagentTaskRequest {
                     task_call,
                     task_seq: idx,
@@ -5367,10 +5594,11 @@ async fn run_subagent_fanout_and_synthesis(
             resume_token: None,
             instructions: req.base_instructions,
             tool_profile: primary_cli.tool_profile,
-            subagent_roster: None,
+            include_subagent_roster: false,
             phase: "synthesis",
             label: &synthesis_label,
             pass_context: BotTurnContext::Subagent,
+            proactive_from: None,
         },
     )
     .await?;
@@ -5504,14 +5732,21 @@ async fn run_bot_passes(
         pool.failover_on_limit = false;
     }
 
+    let mut proactive_from: Option<FailoverOriginEndpoint> = None;
     if pool.primary_limited && pool.failover_on_limit {
         let effective_primary = pool
             .effective_primary_account_id
-            .as_deref()
-            .or(cli.account_id.as_deref());
-        let cursor =
-            pool.begin_failover(&cli.provider, cli.account_id.as_deref(), effective_primary);
+            .clone()
+            .or_else(|| cli.account_id.clone());
+        let mut cursor = pool.begin_failover(
+            &cli.provider,
+            cli.account_id.as_deref(),
+            effective_primary.as_deref(),
+        );
         for candidate in pool.eligible_candidates(&cursor) {
+            if !pool.claim_candidate(&mut cursor, &candidate) {
+                continue;
+            }
             let Ok(backup_cli) = resolve_cli_for_slot(
                 runtime,
                 turn,
@@ -5528,29 +5763,12 @@ async fn run_bot_passes(
             else {
                 continue;
             };
-            tool_events.push(build_failover_tool_event(
-                &cli.provider,
-                cli.model.as_deref(),
-                effective_primary,
-                &backup_cli.provider,
-                backup_cli.model.as_deref(),
-                backup_cli.account_id.as_deref(),
-                Some(&pool),
-            ));
-            emit_bot_failover_realtime_event(
-                runtime,
-                turn,
-                &pool,
-                (&cli.provider, effective_primary, cli.model.as_deref()),
-                Some((
-                    &backup_cli.provider,
-                    backup_cli.account_id.as_deref(),
-                    backup_cli.model.as_deref(),
-                )),
-                "usage_limit_reached",
-                None,
-            )
-            .await;
+            proactive_from = Some(FailoverOriginEndpoint {
+                provider: cli.provider.clone(),
+                account_id: effective_primary,
+                model: cli.model.clone(),
+                resets_at: pool.primary_resets_at.clone(),
+            });
             cli = backup_cli;
             break;
         }
@@ -5678,7 +5896,7 @@ async fn run_bot_passes(
             runtime,
             turn,
             &cli,
-            &pool,
+            &mut pool,
             cancel.as_deref_mut(),
             PassExecRequest {
                 thread_id: &turn.conversation_id,
@@ -5687,10 +5905,11 @@ async fn run_bot_passes(
                 resume_token: active_resume_token.as_deref(),
                 instructions: &base_instructions,
                 tool_profile: cli.tool_profile,
-                subagent_roster: Some(&pool.slots),
+                include_subagent_roster: true,
                 phase: "single",
                 label: &single_label,
                 pass_context: turn.origin.turn_context(),
+                proactive_from: proactive_from.as_ref(),
             },
         )
         .await;
@@ -5735,7 +5954,7 @@ async fn run_bot_passes(
                         runtime,
                         turn,
                         &cli,
-                        &pool,
+                        &mut pool,
                         cancel.as_deref_mut(),
                         PassExecRequest {
                             thread_id: &turn.conversation_id,
@@ -5744,10 +5963,11 @@ async fn run_bot_passes(
                             resume_token: None,
                             instructions: &base_instructions,
                             tool_profile: cli.tool_profile,
-                            subagent_roster: Some(&pool.slots),
+                            include_subagent_roster: true,
                             phase: "single",
                             label: &single_label,
                             pass_context: turn.origin.turn_context(),
+                            proactive_from: proactive_from.as_ref(),
                         },
                     )
                     .await?
@@ -5766,7 +5986,7 @@ async fn run_bot_passes(
                 runtime,
                 turn,
                 active_cli,
-                &pool,
+                &mut pool,
                 SubagentFanoutRequest {
                     tasks,
                     original_prompt: &turn.prompt,
@@ -5842,7 +6062,7 @@ async fn run_bot_passes(
         runtime,
         turn,
         &cli,
-        &pool,
+        &mut pool,
         cancel.as_deref_mut(),
         PassExecRequest {
             thread_id: &turn.conversation_id,
@@ -5851,10 +6071,11 @@ async fn run_bot_passes(
             resume_token: None,
             instructions: &rewrite_instructions,
             tool_profile: ToolProfile::NoTools,
-            subagent_roster: None,
+            include_subagent_roster: false,
             phase: "pass1",
             label: &pass1_label,
             pass_context: BotTurnContext::DeepDrillPass1,
+            proactive_from: proactive_from.as_ref(),
         },
     )
     .await?;
@@ -5893,7 +6114,7 @@ async fn run_bot_passes(
         runtime,
         turn,
         &cli,
-        &pool,
+        &mut pool,
         cancel.as_deref_mut(),
         PassExecRequest {
             thread_id: &turn.conversation_id,
@@ -5902,10 +6123,11 @@ async fn run_bot_passes(
             resume_token: None,
             instructions: &base_pass2_instructions,
             tool_profile: cli.tool_profile,
-            subagent_roster: Some(&pool.slots),
+            include_subagent_roster: true,
             phase: "pass2",
             label: &pass2_label,
             pass_context: BotTurnContext::DeepDrillPass2,
+            proactive_from: None,
         },
     )
     .await?;
@@ -5919,7 +6141,7 @@ async fn run_bot_passes(
             runtime,
             turn,
             active_cli,
-            &pool,
+            &mut pool,
             SubagentFanoutRequest {
                 tasks,
                 original_prompt: &rewritten,
@@ -7277,6 +7499,118 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
                 "unexpected match for: {non_limit}"
             );
         }
+        for excluded_code in [
+            "auth_required",
+            "invalid_api_key",
+            "login_required",
+            "unauthorized",
+            "cancelled",
+            "turn_cancelled",
+            "estop_active",
+            "bot_not_active",
+        ] {
+            let err = CliTurnError::new(excluded_code, "HTTP 429 rate limit exceeded");
+            assert!(
+                !is_rate_limit_turn_error(&err),
+                "excluded code {excluded_code} must never trigger failover"
+            );
+        }
+    }
+
+    #[test]
+    fn failover_turn_id_indexing_and_usage_target_resolution_preserve_distinct_rows() {
+        assert_eq!(format_failover_turn_id("msg-1", 0), "msg-1:failover");
+        assert_eq!(format_failover_turn_id("msg-1", 1), "msg-1:failover:1");
+        assert_eq!(
+            format_failover_turn_id("msg-1:pass2", 2),
+            "msg-1:pass2:failover:2"
+        );
+
+        let attr = BotUsageAttribution {
+            session_id: "sess-1".to_string(),
+            project_id: None,
+            thread_id_override: Some("thr-override".to_string()),
+            turn_id_override: Some("sess-turn-1".to_string()),
+            role: "bot:b1".to_string(),
+            source: "bot".to_string(),
+        };
+        assert_eq!(
+            attr.resolve_target_ids("conv-1", "msg-1:failover"),
+            (
+                "thr-override".to_string(),
+                "sess-turn-1:failover".to_string()
+            )
+        );
+        assert_eq!(
+            attr.resolve_target_ids("conv-1", "msg-1:failover:1"),
+            (
+                "thr-override".to_string(),
+                "sess-turn-1:failover:1".to_string()
+            )
+        );
+        assert_eq!(
+            attr.resolve_target_ids("conv-1", "msg-1:pass2:failover:2"),
+            (
+                "thr-override".to_string(),
+                "sess-turn-1:pass2:failover:2".to_string()
+            )
+        );
+        assert_eq!(
+            attr.resolve_target_ids("conv-1", "msg-1:synthesis:failover"),
+            (
+                "thr-override".to_string(),
+                "sess-turn-1:synthesis:failover".to_string()
+            )
+        );
+        assert_eq!(
+            attr.resolve_target_ids("conv-1", "msg-1:failover:notanumber"),
+            ("thr-override".to_string(), "sess-turn-1".to_string())
+        );
+    }
+
+    #[test]
+    fn turn_failover_history_blocks_cross_phase_reentry_into_opt_in_off_provider() {
+        let slot = |idx: usize, harness: &str, account_id: &str| ResolvedSubagentSlot {
+            slot: idx,
+            harness: harness.to_string(),
+            model: None,
+            account_id: Some(account_id.to_string()),
+            role: None,
+            effort: None,
+            profile_dir: None,
+        };
+        let mut pool = SubagentPoolResolution {
+            failover_candidates: vec![
+                slot(0, "codex", "acc-x1"),
+                slot(1, "claude", "acc-c2"),
+                slot(2, "codex", "acc-x2"),
+            ],
+            account_auth_modes: BTreeMap::from([
+                ("acc-c1".to_string(), "subscription_cli".to_string()),
+                ("acc-c2".to_string(), "subscription_cli".to_string()),
+                ("acc-x1".to_string(), "subscription_cli".to_string()),
+                ("acc-x2".to_string(), "subscription_cli".to_string()),
+            ]),
+            failover_on_limit: true,
+            ..SubagentPoolResolution::empty()
+        };
+
+        let mut phase1_cursor = pool.begin_failover("claude", Some("acc-c1"), Some("acc-c1"));
+        let phase1_candidates = pool.eligible_candidates(&phase1_cursor);
+        assert_eq!(
+            phase1_candidates
+                .iter()
+                .map(|c| c.account_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("acc-x1"), Some("acc-x2")]
+        );
+        assert!(pool.claim_candidate(&mut phase1_cursor, &phase1_candidates[0]));
+
+        let phase2_cursor = pool.begin_failover("codex", Some("acc-x1"), Some("acc-x1"));
+        assert!(
+            pool.eligible_candidates(&phase2_cursor).is_empty(),
+            "cross-phase failover must not bounce back to claude acc-c2 or codex acc-x2 when opt-in is off"
+        );
     }
 
     #[test]

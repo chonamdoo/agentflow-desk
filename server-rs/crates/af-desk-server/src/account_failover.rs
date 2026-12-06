@@ -80,6 +80,26 @@ pub fn is_account_rate_limited(
     })
 }
 
+pub fn account_rate_limit_resets_at(
+    windows: &[RateLimitWindowRecord],
+    provider: &str,
+    account_id: Option<&str>,
+    now_ms: i64,
+) -> Option<String> {
+    let norm = norm_provider(provider);
+    let target = normalized_window_account_id(&norm, account_id);
+    let mut earliest: Option<String> = None;
+    for w in windows {
+        if normalize_provider_id(&w.provider.to_ascii_lowercase()) == norm
+            && w.account_id == target
+            && is_window_unexpired_limited(w, now_ms)
+        {
+            earliest = earliest_rfc3339(earliest.as_deref(), w.resets_at.as_deref());
+        }
+    }
+    earliest
+}
+
 pub fn is_bot_failover_candidate_allowed(q: &BotFailoverGateQuery<'_>) -> bool {
     let (norm_from, norm_cand) = (
         norm_provider(q.from_provider),
@@ -186,10 +206,15 @@ pub fn build_failover_event_payload(input: &FailoverEventInput<'_>) -> Value {
             let reset = non_empty(input.resets_at)
                 .map(|r| format!(" (기존 계정 초기화 예정: {r})"))
                 .unwrap_or_default();
+            let to_target = if norm_provider(&input.from.provider) != norm_provider(&to.provider) {
+                format!("{}의 {to_name} 계정으로", to.provider)
+            } else {
+                format!("{to_name} 계정으로")
+            };
             (
                 FAILOVER_TOAST_TITLE.to_string(),
                 format!(
-                    "{}의 {from_name} 계정이 사용 한도에 도달해 {to_name} 계정으로 이어서 실행합니다.{reset} 설정에서 자동 전환을 끌 수 있습니다.",
+                    "{}의 {from_name} 계정이 사용 한도에 도달해 {to_target} 이어서 실행합니다.{reset} 설정에서 자동 전환을 끌 수 있습니다.",
                     input.from.provider
                 ),
             )
@@ -233,5 +258,350 @@ fn same_account_ref(from: Option<&str>, cand: Option<&str>, eff: Option<&str>) -
         (Some(a), Some(b), _) => a == b,
         (None, None, _) => true,
         (Some(a), None, e) | (None, Some(a), e) => e == Some(a),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use af_desk_db::settings::ProviderAccountFailoverPolicy;
+
+    use super::*;
+
+    fn mk_window(
+        provider: &str,
+        account_id: &str,
+        window_id: &str,
+        status: &str,
+        resets_at: Option<&str>,
+        observed_at: &str,
+        stale: bool,
+    ) -> RateLimitWindowRecord {
+        RateLimitWindowRecord {
+            account_id: account_id.to_string(),
+            account_label: None,
+            provider: provider.to_string(),
+            window_id: window_id.to_string(),
+            label: window_id.to_string(),
+            status: status.to_string(),
+            used_percent: Some(100.0),
+            used_percent_at: None,
+            resets_at: resets_at.map(str::to_string),
+            observed_at: observed_at.to_string(),
+            stale,
+            session_id: None,
+        }
+    }
+
+    #[test]
+    fn bot_failover_gate_enforces_opt_in_allowlist_class_b_and_cross_hop_history() {
+        let settings_off = AccountFailoverSettingsData::default();
+        let default_off = BotFailoverGateQuery {
+            settings: &settings_off,
+            from_provider: "claude",
+            from_account_id: Some("acc-c1"),
+            effective_from_account_id: Some("acc-c1"),
+            candidate_provider: "claude",
+            candidate_account_id: Some("acc-c2"),
+            candidate_auth_mode: Some("subscription_cli"),
+            attempted_account_ids: &[],
+            attempted_subscription_providers: &[],
+            class_b_disabled: false,
+        };
+        assert!(!is_bot_failover_candidate_allowed(&default_off));
+
+        let cross_provider = BotFailoverGateQuery {
+            candidate_provider: "codex",
+            candidate_account_id: Some("acc-x1"),
+            class_b_disabled: true,
+            ..default_off
+        };
+        assert!(is_bot_failover_candidate_allowed(&cross_provider));
+
+        let attempted_providers = vec!["claude".to_string()];
+        let cross_hop_bounce_off = BotFailoverGateQuery {
+            from_provider: "codex",
+            from_account_id: Some("acc-x1"),
+            effective_from_account_id: Some("acc-x1"),
+            candidate_provider: "claude",
+            candidate_account_id: Some("acc-c2"),
+            attempted_subscription_providers: &attempted_providers,
+            ..default_off
+        };
+        assert!(!is_bot_failover_candidate_allowed(&cross_hop_bounce_off));
+
+        let api_key_same_provider = BotFailoverGateQuery {
+            candidate_auth_mode: Some("api_key"),
+            ..default_off
+        };
+        assert!(is_bot_failover_candidate_allowed(&api_key_same_provider));
+
+        let settings_on = AccountFailoverSettingsData {
+            claude: ProviderAccountFailoverPolicy {
+                auto_switch_on_limit: true,
+                backup_account_ids: vec!["acc-c3".to_string()],
+            },
+            ..AccountFailoverSettingsData::default()
+        };
+        let opted_in_unlisted = BotFailoverGateQuery {
+            settings: &settings_on,
+            ..default_off
+        };
+        assert!(!is_bot_failover_candidate_allowed(&opted_in_unlisted));
+
+        let opted_in_listed = BotFailoverGateQuery {
+            settings: &settings_on,
+            candidate_account_id: Some("acc-c3"),
+            ..default_off
+        };
+        assert!(is_bot_failover_candidate_allowed(&opted_in_listed));
+
+        let opted_in_class_b_off = BotFailoverGateQuery {
+            class_b_disabled: true,
+            ..opted_in_listed
+        };
+        assert!(!is_bot_failover_candidate_allowed(&opted_in_class_b_off));
+
+        let implicit_same_account = BotFailoverGateQuery {
+            from_account_id: None,
+            effective_from_account_id: Some("acc-c3"),
+            ..opted_in_listed
+        };
+        assert!(!is_bot_failover_candidate_allowed(&implicit_same_account));
+
+        let already_attempted = vec!["acc-c3".to_string()];
+        let re_attempted = BotFailoverGateQuery {
+            attempted_account_ids: &already_attempted,
+            ..opted_in_listed
+        };
+        assert!(!is_bot_failover_candidate_allowed(&re_attempted));
+
+        let cross_hop_bounce_opted_in = BotFailoverGateQuery {
+            settings: &settings_on,
+            from_provider: "codex",
+            from_account_id: Some("acc-x1"),
+            effective_from_account_id: Some("acc-x1"),
+            candidate_provider: "claude",
+            candidate_account_id: Some("acc-c3"),
+            attempted_subscription_providers: &attempted_providers,
+            ..default_off
+        };
+        assert!(is_bot_failover_candidate_allowed(
+            &cross_hop_bounce_opted_in
+        ));
+    }
+
+    #[test]
+    fn window_unexpired_limited_handles_rfc3339_ttl_and_stale() {
+        let now_ms = DateTime::parse_from_rfc3339("2026-12-06T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+
+        assert!(is_window_unexpired_limited(
+            &mk_window(
+                "claude",
+                "acc-c1",
+                "5h",
+                "limited",
+                Some("2026-12-06T12:30:00Z"),
+                "2026-12-06T10:00:00Z",
+                false,
+            ),
+            now_ms
+        ));
+        assert!(!is_window_unexpired_limited(
+            &mk_window(
+                "claude",
+                "acc-c1",
+                "account",
+                "limited",
+                Some("2026-12-06T11:59:59Z"),
+                "2026-12-06T11:59:00Z",
+                false,
+            ),
+            now_ms
+        ));
+        assert!(!is_window_unexpired_limited(
+            &mk_window(
+                "claude",
+                "acc-c1",
+                "5h",
+                "limited",
+                Some("2026-12-06T13:00:00Z"),
+                "2026-12-06T11:55:00Z",
+                true,
+            ),
+            now_ms
+        ));
+        assert!(!is_window_unexpired_limited(
+            &mk_window(
+                "claude",
+                "acc-c1",
+                "5h",
+                "ok",
+                Some("2026-12-06T13:00:00Z"),
+                "2026-12-06T11:55:00Z",
+                false,
+            ),
+            now_ms
+        ));
+        assert!(is_window_unexpired_limited(
+            &mk_window(
+                "claude",
+                "acc-c1",
+                "account",
+                "limited",
+                None,
+                "2026-12-06T11:50:00Z",
+                false,
+            ),
+            now_ms
+        ));
+        assert!(!is_window_unexpired_limited(
+            &mk_window(
+                "claude",
+                "acc-c1",
+                "account",
+                "limited",
+                None,
+                "2026-12-06T11:44:59Z",
+                false,
+            ),
+            now_ms
+        ));
+        assert!(!is_window_unexpired_limited(
+            &mk_window(
+                "claude",
+                "acc-c1",
+                "5h",
+                "limited",
+                None,
+                "2026-12-06T11:59:00Z",
+                false,
+            ),
+            now_ms
+        ));
+
+        let windows = vec![
+            mk_window(
+                "claude",
+                "acc-c1",
+                "weekly",
+                "limited",
+                Some("2026-12-07T00:00:00Z"),
+                "2026-12-06T11:55:00Z",
+                false,
+            ),
+            mk_window(
+                "claude",
+                "acc-c1",
+                "5h",
+                "limited",
+                Some("2026-12-06T13:00:00Z"),
+                "2026-12-06T11:55:00Z",
+                false,
+            ),
+        ];
+        assert_eq!(
+            account_rate_limit_resets_at(&windows, "claude", Some("acc-c1"), now_ms).as_deref(),
+            Some("2026-12-06T13:00:00Z")
+        );
+    }
+
+    #[test]
+    fn earliest_rfc3339_compares_timestamps_and_falls_back_gracefully() {
+        assert_eq!(
+            earliest_rfc3339(Some("2026-12-06T14:00:00Z"), Some("2026-12-06T13:00:00Z")).as_deref(),
+            Some("2026-12-06T13:00:00Z")
+        );
+        assert_eq!(
+            earliest_rfc3339(
+                Some("2026-12-06T21:00:00+09:00"),
+                Some("2026-12-06T13:00:00Z")
+            )
+            .as_deref(),
+            Some("2026-12-06T21:00:00+09:00")
+        );
+        assert_eq!(
+            earliest_rfc3339(Some("invalid-ts"), Some("2026-12-06T13:00:00Z")).as_deref(),
+            Some("2026-12-06T13:00:00Z")
+        );
+        assert_eq!(
+            earliest_rfc3339(Some("3am"), Some("4am")).as_deref(),
+            Some("3am")
+        );
+        assert_eq!(earliest_rfc3339(Some("  "), None), None);
+    }
+
+    #[test]
+    fn build_failover_event_payload_formats_same_provider_cross_provider_and_exhausted_copy() {
+        let from_claude = FailoverEndpointMeta {
+            provider: "claude".to_string(),
+            account_id: Some("acc-c1".to_string()),
+            account_label: Some("claude-1".to_string()),
+            model: Some("claude-sonnet-5-5".to_string()),
+        };
+        let to_claude = FailoverEndpointMeta {
+            provider: "claude".to_string(),
+            account_id: Some("acc-c2".to_string()),
+            account_label: Some("claude-2".to_string()),
+            model: Some("claude-sonnet-5-5".to_string()),
+        };
+        let to_codex = FailoverEndpointMeta {
+            provider: "codex".to_string(),
+            account_id: Some("acc-x1".to_string()),
+            account_label: Some("codex-1".to_string()),
+            model: Some("gpt-6.2".to_string()),
+        };
+
+        let same_payload = build_failover_event_payload(&FailoverEventInput {
+            scope: "bot",
+            reason: "usage_limit_reached",
+            from: &from_claude,
+            to: Some(&to_claude),
+            resets_at: Some("2099-01-01T00:00:00Z"),
+            target_id: "bot-1",
+            project_id: None,
+        });
+        assert_eq!(same_payload["title"], FAILOVER_TOAST_TITLE);
+        let same_body = same_payload["body"].as_str().unwrap();
+        assert!(same_body.contains(
+            "claude의 claude-1 계정이 사용 한도에 도달해 claude-2 계정으로 이어서 실행합니다."
+        ));
+        assert!(same_body.contains("2099-01-01T00:00:00Z"));
+        assert!(!same_body.contains("claude의 claude-2"));
+
+        let cross_payload = build_failover_event_payload(&FailoverEventInput {
+            scope: "bot",
+            reason: "usage_limit_reached",
+            from: &from_claude,
+            to: Some(&to_codex),
+            resets_at: None,
+            target_id: "bot-1",
+            project_id: Some("proj-1"),
+        });
+        let cross_body = cross_payload["body"].as_str().unwrap();
+        assert!(cross_body.contains("claude의 claude-1 계정이 사용 한도에 도달해 codex의 codex-1 계정으로 이어서 실행합니다."));
+        assert_eq!(cross_payload["projectId"], "proj-1");
+
+        let exhausted_payload = build_failover_event_payload(&FailoverEventInput {
+            scope: "bot",
+            reason: "all_exhausted",
+            from: &from_claude,
+            to: None,
+            resets_at: Some("2099-01-01T00:00:00Z"),
+            target_id: "bot-exhaust",
+            project_id: None,
+        });
+        assert!(exhausted_payload["to"].is_null());
+        assert_eq!(
+            exhausted_payload["title"],
+            "claude 백업 계정이 모두 사용 한도에 도달했습니다"
+        );
+        assert!(
+            exhausted_payload["body"]
+                .as_str()
+                .unwrap()
+                .contains("2099-01-01T00:00:00Z")
+        );
     }
 }

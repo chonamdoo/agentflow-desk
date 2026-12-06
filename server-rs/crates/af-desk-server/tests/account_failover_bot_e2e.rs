@@ -359,6 +359,12 @@ async fn b1_settings_api_validates_per_provider_failover_and_isolates_legacy_glo
             "{err}"
         );
     }
+    let (st, after_bad) = fx.api(Method::GET, "/api/settings", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        after_bad["providers"]["accountFailover"],
+        patched["providers"]["accountFailover"]
+    );
 }
 
 #[tokio::test]
@@ -445,13 +451,32 @@ async fn b5_b6_bot_gate_default_off_opt_in_exhaustion_auth_and_zero_config_tampe
         fx.hits(&["claude-acc-c2.log", "claude-acc-c3.log"]),
         vec![before_exh[0] + 1, before_exh[1] + 1]
     );
-    assert!(fx.events().iter().any(|ev| {
-        ev.event_type == "provider.failover"
-            && ev.payload["targetId"] == "bot-exhaust"
-            && ev.payload["reason"] == "all_exhausted"
+    let exhaust_events: Vec<_> = fx
+        .events()
+        .into_iter()
+        .filter(|ev| {
+            ev.event_type == "provider.failover" && ev.payload["targetId"] == "bot-exhaust"
+        })
+        .collect();
+    assert!(
+        !exhaust_events
+            .iter()
+            .any(|ev| ev.payload["reason"] == "usage_limit_reached"),
+        "bot-exhaust must emit zero usage_limit_reached events: {exhaust_events:?}"
+    );
+    assert!(exhaust_events.iter().any(|ev| {
+        ev.payload["reason"] == "all_exhausted"
+            && ev.payload["from"]["accountId"] == "acc-c1"
             && ev.payload["to"].is_null()
             && ev.payload["resetsAt"] == "2099-01-01T00:00:00Z"
     }));
+    let exhaust_msg = exh["messages"].as_array().unwrap().last().unwrap();
+    assert!(
+        !exhaust_msg["toolEvents"]
+            .as_array()
+            .is_some_and(|evs| evs.iter().any(|ev| ev["kind"] == "failover")),
+        "bot-exhaust must not emit premature failover tool event: {exhaust_msg}"
+    );
 
     assert_eq!(
         profiles_before,
@@ -475,4 +500,324 @@ async fn class_b_off_disables_same_provider_bot_backup_rotation() {
     let res = fx.send_bot("bot-b-off", "hit limit with B off", 2).await;
     assert!(last_content(&res).starts_with("실행 실패"));
     assert_eq!(fx.log_hits("claude-acc-c2.log"), 0);
+}
+
+#[tokio::test]
+async fn allowlist_enforces_backup_account_ids_empty_list_and_explicit_order() {
+    let fx = ChildFixture::start("allowlist", &[]).await;
+    fx.install_fake_clis(&fx.sub("none-lim"), &fx.sub("none-auth"));
+    fx.patch_settings(json!({"providers":{"disabled":["codex","agy"]}}))
+        .await;
+    for (id, label) in [
+        ("acc-c1", "claude-1"),
+        ("acc-c2", "claude-2"),
+        ("acc-c3", "claude-3"),
+        ("acc-c4", "claude-4"),
+    ] {
+        fx.create_account(id, "claude", label, false).await;
+    }
+
+    fx.patch_settings(json!({"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":true,"backupAccountIds":[]}}}})).await;
+    fx.create_bot("bot-empty-list", "claude", "acc-c1").await;
+    let empty_res = fx.send_bot("bot-empty-list", "empty allowlist", 2).await;
+    assert!(last_content(&empty_res).starts_with("실행 실패"));
+    assert_eq!(
+        fx.hits(&[
+            "claude-acc-c2.log",
+            "claude-acc-c3.log",
+            "claude-acc-c4.log"
+        ]),
+        vec![0, 0, 0]
+    );
+
+    fx.patch_settings(json!({"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":true,"backupAccountIds":["acc-c3"]}}}})).await;
+    fx.create_bot("bot-only-c3", "claude", "acc-c1").await;
+    let c3_res = fx.send_bot("bot-only-c3", "allowlist c3 only", 2).await;
+    assert_eq!(last_content(&c3_res), "claude-acc-c3-ok");
+    assert_eq!(
+        fx.hits(&[
+            "claude-acc-c2.log",
+            "claude-acc-c3.log",
+            "claude-acc-c4.log"
+        ]),
+        vec![0, 1, 0]
+    );
+
+    fx.patch_settings(json!({"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":true,"backupAccountIds":["acc-c4","acc-c2"]}}}})).await;
+    fx.create_bot("bot-order-c4-c2", "claude", "acc-c1").await;
+    let ord_res = fx.send_bot("bot-order-c4-c2", "explicit order", 2).await;
+    assert_eq!(last_content(&ord_res), "claude-acc-c4-ok");
+    assert_eq!(
+        fx.hits(&[
+            "claude-acc-c2.log",
+            "claude-acc-c3.log",
+            "claude-acc-c4.log"
+        ]),
+        vec![0, 1, 1]
+    );
+}
+
+#[tokio::test]
+async fn reactive_same_provider_failover_on_fresh_primary_with_opt_in() {
+    let fx = ChildFixture::start("reactive-opt-in", &[]).await;
+    fx.install_fake_clis(&fx.sub("none-lim"), &fx.sub("none-auth"));
+    fx.patch_settings(json!({"providers":{"disabled":["codex","agy"]}}))
+        .await;
+    fx.create_account("acc-c1", "claude", "claude-1", false)
+        .await;
+    fx.create_account("acc-c2", "claude", "claude-2", false)
+        .await;
+    fx.patch_settings(json!({"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":true,"backupAccountIds":["acc-c2"]}}}})).await;
+    fx.create_bot("bot-reactive", "claude", "acc-c1").await;
+
+    let chat = fx.send_bot("bot-reactive", "fresh reactive hit", 2).await;
+    let last = chat["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["content"], "claude-acc-c2-ok", "{chat}");
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![1, 1]
+    );
+    assert!(last["toolEvents"].as_array().unwrap().iter().any(|ev| {
+        ev["kind"] == "failover"
+            && ev["fromAccountId"] == "acc-c1"
+            && ev["accountId"] == "acc-c2"
+            && ev["summary"] == "claude(claude-1) 한도 도달로 claude-2 계정으로 자동 전환"
+    }));
+    assert!(fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover"
+            && ev.payload["targetId"] == "bot-reactive"
+            && ev.payload["reason"] == "usage_limit_reached"
+            && ev.payload["from"]["accountId"] == "acc-c1"
+            && ev.payload["to"]["accountId"] == "acc-c2"
+            && ev.payload["resetsAt"] == "2099-01-01T00:00:00Z"
+    }));
+}
+
+#[tokio::test]
+async fn cross_phase_proactive_to_reactive_failover_blocks_opt_in_off_provider_reentry() {
+    let fx = ChildFixture::start("cross-phase-guard", &[]).await;
+    fx.install_fake_clis(&fx.sub("none-lim"), &fx.sub("none-auth"));
+    for (id, kind, label) in [
+        ("acc-c1", "claude", "claude-1"),
+        ("acc-c2", "claude", "claude-2"),
+        ("acc-x1", "codex", "codex-1"),
+        ("acc-x2", "codex", "codex-2"),
+    ] {
+        fx.create_account(id, kind, label, false).await;
+    }
+
+    fx.patch_settings(json!({"providers":{"disabled":["codex","agy"]}}))
+        .await;
+    fx.create_bot("bot-seed-limit", "claude", "acc-c1").await;
+    let seed = fx.send_bot("bot-seed-limit", "seed c1 limit", 2).await;
+    assert!(last_content(&seed).starts_with("실행 실패"));
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![1, 0]
+    );
+
+    fx.patch_settings(json!({"providers":{"disabled":["agy"]}}))
+        .await;
+    fx.create_bot("bot-cross-phase", "claude", "acc-c1").await;
+    let res = fx
+        .send_bot("bot-cross-phase", "proactive codex then reactive 429", 2)
+        .await;
+    assert!(last_content(&res).starts_with("실행 실패"), "{res}");
+    assert_eq!(
+        fx.hits(&[
+            "claude-acc-c1.log",
+            "claude-acc-c2.log",
+            "codex-acc-x1.log",
+            "codex-acc-x2.log"
+        ]),
+        vec![1, 0, 1, 0]
+    );
+    assert!(!fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover"
+            && ev.payload["targetId"] == "bot-cross-phase"
+            && ev.payload["reason"] == "usage_limit_reached"
+    }));
+    let last = res["messages"].as_array().unwrap().last().unwrap();
+    assert!(
+        !last["toolEvents"]
+            .as_array()
+            .is_some_and(|evs| evs.iter().any(|ev| ev["kind"] == "failover")),
+        "failed proactive switch must not emit failover tool event: {last}"
+    );
+}
+
+#[tokio::test]
+async fn deep_drill_cross_phase_failover_blocks_opt_in_off_reentry_and_formats_cross_provider_copy()
+{
+    let fx = ChildFixture::start("deep-drill-guard", &[]).await;
+    let logs = fx.sub("cli-logs");
+    let bin = fx.sub("bin");
+    let l = logs.display();
+    write_exec(
+        &bin.join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nid=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\nprintf '%s\\n' \"$id\" >> \"{l}/claude-$id.log\"\nif [ \"$id\" = \"acc-c1\" ]; then printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'; exit 0; fi\nprintf '{{\"type\":\"result\",\"result\":\"claude-%s-ok\",\"session_id\":\"s-%s\"}}\\n' \"$id\" \"$id\"\n"
+        ),
+    );
+    write_exec(
+        &bin.join("codex"),
+        &format!(
+            "#!/bin/sh\nset -eu\nid=$(basename \"${{CODEX_HOME:-default}}\")\nlog=\"{l}/codex-$id.log\"\nprintf '%s\\n' \"$id\" >> \"$log\"\ncount=$(wc -l < \"$log\" | tr -d ' ')\nif [ \"$count\" -eq 1 ]; then\n  printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"t-p1\"}}'\n  printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"m1\",\"type\":\"agent_message\",\"text\":\"<rewritten_prompt>execute pass2</rewritten_prompt>\"}}}}'\n  exit 0\nfi\necho \"HTTP 429 Too Many Requests · resets 2099-01-01T00:00:00Z\" >&2\nexit 1\n"
+        ),
+    );
+    for (id, kind, label) in [
+        ("acc-c1", "claude", "claude-1"),
+        ("acc-c2", "claude", "claude-2"),
+        ("acc-x1", "codex", "codex-1"),
+    ] {
+        fx.create_account(id, kind, label, false).await;
+    }
+    fx.patch_settings(json!({"providers":{"disabled":["agy"]}}))
+        .await;
+    let (st, bot) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-deep-guard",
+                "slug": "bot-deep-guard",
+                "displayName": "bot-deep-guard",
+                "agentHarness": "claude",
+                "accountId": "acc-c1",
+                "executionMode": "rewrite_and_execute",
+                "subagentConfig": {"mode":"auto","maxConcurrency":2,"failoverOnLimit":true,"subAgents":[]}
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+
+    let res = fx.send_bot("bot-deep-guard", "deep drill guard", 2).await;
+    assert!(last_content(&res).contains("실행 실패"), "{res}");
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log", "codex-acc-x1.log"]),
+        vec![1, 0, 2]
+    );
+    assert!(fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover"
+            && ev.payload["targetId"] == "bot-deep-guard"
+            && ev.payload["reason"] == "usage_limit_reached"
+            && ev.payload["from"]["provider"] == "claude"
+            && ev.payload["to"]["provider"] == "codex"
+            && ev.payload["body"]
+                .as_str()
+                .is_some_and(|b| b.contains("codex의 codex-1 계정으로"))
+    }));
+}
+
+#[tokio::test]
+async fn subagent_task_respects_same_provider_opt_in_gate() {
+    let fx = ChildFixture::start("subagent-opt-in", &[]).await;
+    let logs = fx.sub("cli-logs");
+    let bin = fx.sub("bin");
+    let l = logs.display();
+    write_exec(
+        &bin.join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nid=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\nprintf '%s\\n' \"$id\" >> \"{l}/claude-$id.log\"\nif [ \"$id\" = \"acc-c1\" ] || [ \"$id\" = \"acc-c3\" ]; then printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'; exit 0; fi\nprintf '{{\"type\":\"result\",\"result\":\"claude-%s-sub-ok\",\"session_id\":\"s-%s\"}}\\n' \"$id\" \"$id\"\n"
+        ),
+    );
+    write_exec(
+        &bin.join("codex"),
+        &format!(
+            "#!/bin/sh\nset -eu\nid=$(basename \"${{CODEX_HOME:-default}}\")\nprintf '%s\\n' \"$id\" >> \"{l}/codex-$id.log\"\nfor arg do last=$arg; done\nif printf '%s' \"$last\" | grep -q 'max_depth=1'; then\n  echo \"subagent_codex_blocked\" >&2\n  exit 1\nfi\nif printf '%s' \"$last\" | grep -q '하위 에이전트 분석 결과'; then\n  printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"t-syn\"}}'\n  printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"ms\",\"type\":\"agent_message\",\"text\":\"synth-ok\"}}}}'\n  exit 0\nfi\nprintf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"t-plan\"}}'\nprintf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"mp\",\"type\":\"agent_message\",\"text\":\"<subagent_plan>{{\\\"tasks\\\":[{{\\\"slot\\\":0,\\\"task\\\":\\\"sub work\\\"}}]}}</subagent_plan>\"}}}}'\n"
+        ),
+    );
+    for (id, kind, label) in [
+        ("acc-x1", "codex", "codex-1"),
+        ("acc-c1", "claude", "claude-1"),
+        ("acc-c2", "claude", "claude-2"),
+        ("acc-c3", "claude", "claude-3"),
+    ] {
+        fx.create_account(id, kind, label, false).await;
+    }
+    fx.patch_settings(json!({"providers":{"disabled":["agy"]}}))
+        .await;
+
+    let (st, bot_off) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-sub-off",
+                "slug": "bot-sub-off",
+                "displayName": "bot-sub-off",
+                "agentHarness": "codex",
+                "accountId": "acc-x1",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 1,
+                    "failoverOnLimit": true,
+                    "subAgents": [{"harness": "claude", "accountId": "acc-c1", "role": "worker"}]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_off}");
+
+    let off_chat = fx.send_bot("bot-sub-off", "delegate off", 2).await;
+    assert_eq!(last_content(&off_chat), "synth-ok", "{off_chat}");
+    assert_eq!(
+        fx.hits(&[
+            "claude-acc-c1.log",
+            "claude-acc-c2.log",
+            "claude-acc-c3.log"
+        ]),
+        vec![1, 0, 0]
+    );
+    let off_last = off_chat["messages"].as_array().unwrap().last().unwrap();
+    assert!(off_last["toolEvents"].as_array().unwrap().iter().any(|ev| {
+        ev["kind"] == "subagent" && ev["status"] == "error" && ev["accountId"] == "acc-c1"
+    }));
+
+    fx.patch_settings(json!({"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":true,"backupAccountIds":["acc-c2"]}}}})).await;
+    let (st, bot_on) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-sub-on",
+                "slug": "bot-sub-on",
+                "displayName": "bot-sub-on",
+                "agentHarness": "codex",
+                "accountId": "acc-x1",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 1,
+                    "failoverOnLimit": true,
+                    "subAgents": [{"harness": "claude", "accountId": "acc-c3", "role": "worker"}]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_on}");
+
+    let on_chat = fx.send_bot("bot-sub-on", "delegate on", 2).await;
+    assert_eq!(last_content(&on_chat), "synth-ok", "{on_chat}");
+    assert_eq!(
+        fx.hits(&[
+            "claude-acc-c1.log",
+            "claude-acc-c2.log",
+            "claude-acc-c3.log"
+        ]),
+        vec![1, 1, 1]
+    );
+    let on_last = on_chat["messages"].as_array().unwrap().last().unwrap();
+    assert!(on_last["toolEvents"].as_array().unwrap().iter().any(|ev| {
+        ev["kind"] == "subagent"
+            && ev["status"] == "done"
+            && ev["accountId"] == "acc-c2"
+            && ev["failover"]["fromAccountId"] == "acc-c3"
+    }));
+    assert!(fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover"
+            && ev.payload["targetId"] == "bot-sub-on"
+            && ev.payload["reason"] == "usage_limit_reached"
+            && ev.payload["from"]["accountId"] == "acc-c3"
+            && ev.payload["to"]["accountId"] == "acc-c2"
+    }));
 }
