@@ -60,6 +60,51 @@ private final class StubAccountFailoverRepo: AccountFailoverRepository, @uncheck
     }
 }
 
+#if os(macOS)
+@MainActor
+@Observable
+private final class SettingsHostModel {
+    var connection: ConnectionStore
+    var accountFailover: AccountFailoverStore
+    var onPair: () -> Void
+    var onOpenUsage: () -> Void
+    var onOpenResultCodes: () -> Void
+
+    init(
+        connection: ConnectionStore,
+        accountFailover: AccountFailoverStore,
+        onPair: @escaping () -> Void,
+        onOpenUsage: @escaping () -> Void,
+        onOpenResultCodes: @escaping () -> Void
+    ) {
+        self.connection = connection
+        self.accountFailover = accountFailover
+        self.onPair = onPair
+        self.onOpenUsage = onOpenUsage
+        self.onOpenResultCodes = onOpenResultCodes
+    }
+}
+
+private struct SettingsHostView: View {
+    let model: SettingsHostModel
+    let bots: BotsStore
+
+    var body: some View {
+        SettingsView(
+            connection: model.connection,
+            bots: bots,
+            accountFailover: model.accountFailover,
+            onOpenUsage: model.onOpenUsage,
+            onOpenIncidents: {},
+            onOpenCapabilities: {},
+            onOpenResultCodes: model.onOpenResultCodes,
+            onOpenDesignReference: { _ in },
+            onPair: model.onPair
+        )
+    }
+}
+#endif
+
 final class SettingsObservationSlicingTests: XCTestCase {
     @MainActor
     private func makeStores() throws -> (ConnectionStore, BotsStore, AccountFailoverStore) {
@@ -390,5 +435,228 @@ final class SettingsObservationSlicingTests: XCTestCase {
         let diagSliceA = SettingsDiagnosticsSlice(state: ConnectionState())
         let diagSliceB = SettingsDiagnosticsSlice(state: ConnectionState(isCheckingHealth: true))
         XCTAssertEqual(diagSliceA, diagSliceB)
+    }
+
+    @MainActor
+    func testHiddenGatesDoNotInjectPhantomVStackSpacingWhenDisconnectedOrMcpEmpty() throws {
+        #if os(macOS)
+        let disconnected = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let emptyBots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { _, _ in }
+        let failover = AppStores.makeAccountFailoverStore(accountFailoverRepo: StubAccountFailoverRepo())
+
+        let baselineVStack = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            Color.clear.frame(height: 20)
+            Color.clear.frame(height: 20)
+        }
+        .frame(width: 390)
+        let gatedVStack = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            Color.clear.frame(height: 20)
+            SettingsDeviceListGate(connection: disconnected)
+            SettingsDisconnectGate(connection: disconnected)
+            SettingsAccountFailoverGate(connection: disconnected, accountFailover: failover)
+            SettingsMcpContainer(bots: emptyBots, fallbackInstalls: [])
+            Color.clear.frame(height: 20)
+        }
+        .frame(width: 390)
+
+        let baselineSize = NSHostingController(rootView: baselineVStack)
+            .sizeThatFits(in: CGSize(width: 390, height: 400))
+        let gatedSize = NSHostingController(rootView: gatedVStack)
+            .sizeThatFits(in: CGSize(width: 390, height: 400))
+        XCTAssertEqual(baselineSize.height, 52, accuracy: 0.5)
+        XCTAssertEqual(gatedSize.height, baselineSize.height, accuracy: 0.5)
+
+        let settingsWithoutFailover = SettingsView(
+            connection: disconnected,
+            bots: emptyBots,
+            accountFailover: nil,
+            onOpenUsage: {},
+            onOpenIncidents: {},
+            onOpenCapabilities: {},
+            onOpenResultCodes: {},
+            onOpenDesignReference: { _ in },
+            onPair: {}
+        )
+        .frame(width: 390)
+        let settingsWithFailover = SettingsView(
+            connection: disconnected,
+            bots: emptyBots,
+            accountFailover: failover,
+            onOpenUsage: {},
+            onOpenIncidents: {},
+            onOpenCapabilities: {},
+            onOpenResultCodes: {},
+            onOpenDesignReference: { _ in },
+            onPair: {}
+        )
+        .frame(width: 390)
+
+        let sizeWithout = NSHostingController(rootView: settingsWithoutFailover)
+            .sizeThatFits(in: CGSize(width: 390, height: 1400))
+        let sizeWith = NSHostingController(rootView: settingsWithFailover)
+            .sizeThatFits(in: CGSize(width: 390, height: 1400))
+        XCTAssertEqual(sizeWith.height, sizeWithout.height, accuracy: 0.5)
+        #endif
+    }
+
+    @MainActor
+    func testSettingsEquatableWrappersTrackStoreIdentityAndDispatchLatestClosures() throws {
+        #if os(macOS)
+        final class ActionBox: @unchecked Sendable {
+            var actions: [String: @MainActor () -> Void] = [:]
+        }
+
+        var invocations: [String] = []
+        let disconnectedConn = ConnectionStore(initialState: ConnectionState(), reducer: ConnectionReducer()) { _, _ in }
+        let failoverA = AppStores.makeAccountFailoverStore(accountFailoverRepo: StubAccountFailoverRepo())
+        let bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { _, _ in }
+
+        let model = SettingsHostModel(
+            connection: disconnectedConn,
+            accountFailover: failoverA,
+            onPair: { invocations.append("pair-v1") },
+            onOpenUsage: { invocations.append("usage-v1") },
+            onOpenResultCodes: { invocations.append("codes-v1") }
+        )
+
+        let counter = SettingsBodyEvalCounter()
+        let actionBox = ActionBox()
+        let settingsObserver = SettingsBodyObserver(
+            onEvaluate: { counter.record($0) },
+            onCaptureAction: { key, fn in
+                DispatchQueue.main.async {
+                    actionBox.actions[key] = fn
+                }
+            }
+        )
+        let failoverObserver = AccountFailoverBodyObserver { counter.record("failover:\($0)") }
+        let rootView = SettingsHostView(model: model, bots: bots)
+            .environment(\.settingsBodyObserver, settingsObserver)
+            .environment(\.accountFailoverBodyObserver, failoverObserver)
+            .frame(width: 390)
+
+        let controller = NSHostingController(rootView: rootView)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 390, height: 1400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        window.makeKeyAndOrderFront(nil)
+        controller.view.frame = NSRect(x: 0, y: 0, width: 390, height: 1400)
+        window.layoutIfNeeded()
+        window.displayIfNeeded()
+        pumpRunLoop(controller: controller, window: window)
+
+        let baseline = counter.snapshot()
+        let pairV1 = try XCTUnwrap(actionBox.actions["pair"])
+        let usageV1 = try XCTUnwrap(actionBox.actions["usage"])
+        let codesV1 = try XCTUnwrap(actionBox.actions["result-codes"])
+
+        model.onPair = { invocations.append("pair-v2") }
+        model.onOpenUsage = { invocations.append("usage-v2") }
+        model.onOpenResultCodes = { invocations.append("codes-v2") }
+        pumpRunLoop(controller: controller, window: window)
+
+        let afterClosureUpdate = counter.snapshot()
+        XCTAssertEqual(afterClosureUpdate["connection"], baseline["connection"])
+        XCTAssertEqual(afterClosureUpdate["browse"], baseline["browse"])
+        XCTAssertEqual(afterClosureUpdate["diagnostics"], baseline["diagnostics"])
+
+        pairV1()
+        usageV1()
+        codesV1()
+        XCTAssertEqual(invocations, ["pair-v2", "usage-v2", "codes-v2"])
+
+        let (connectedA, _, _) = try makeStores()
+        model.connection = connectedA
+        pumpRunLoop(controller: controller, window: window)
+        let afterConnectA = counter.snapshot()
+        XCTAssertEqual(afterConnectA["device-list"], 1)
+        XCTAssertEqual(afterConnectA["failover:header"], 1)
+
+        let (connectedB, _, failoverB) = try makeStores()
+        model.connection = connectedB
+        model.accountFailover = failoverB
+        pumpRunLoop(controller: controller, window: window)
+        let beforeNewStoreMutation = counter.snapshot()
+
+        connectedA.send(.devicesLoaded(DeviceDirectory(
+            devices: [PairedDevice(id: "dev-stale", label: "Stale", lastSeenAt: nil, isCurrent: true, scope: "mobile:standard", biometricKeyRegistered: true)],
+            push: ServerPushStatus(apns: false, fcm: false)
+        )))
+        failoverA.send(.setAutoSwitch(provider: .claude, enabled: true))
+        pumpRunLoop(controller: controller, window: window)
+        XCTAssertEqual(counter.value(for: "device-list"), beforeNewStoreMutation["device-list"])
+        XCTAssertEqual(counter.value(for: "failover:provider:claude"), beforeNewStoreMutation["failover:provider:claude"])
+
+        connectedB.send(.devicesLoaded(DeviceDirectory(
+            devices: [PairedDevice(id: "dev-new", label: "New Store Device", lastSeenAt: nil, isCurrent: true, scope: "mobile:standard", biometricKeyRegistered: true)],
+            push: ServerPushStatus(apns: false, fcm: false)
+        )))
+        failoverB.send(.setAutoSwitch(provider: .codex, enabled: true))
+        pumpRunLoop(controller: controller, window: window)
+        XCTAssertGreaterThan(counter.value(for: "device-list"), beforeNewStoreMutation["device-list", default: 0])
+        XCTAssertGreaterThan(counter.value(for: "failover:provider:codex"), beforeNewStoreMutation["failover:provider:codex", default: 0])
+
+        window.close()
+        #endif
+    }
+
+    @MainActor
+    func testSettingsConnectorsContainerPrefersAuthoritativeNilStoreErrorOverFallback() throws {
+        let botsWithNilError = BotsStore(
+            initialState: BotsState(connectors: [], connectorsError: nil),
+            reducer: BotsReducer()
+        ) { _, _ in }
+
+        let authoritativeSlice = SettingsConnectorsContainer.resolveSlice(
+            bots: botsWithNilError,
+            fallbackConnectors: [],
+            fallbackError: "stale fallback error"
+        )
+        XCTAssertNil(authoritativeSlice.errorMessage)
+
+        let fallbackSlice = SettingsConnectorsContainer.resolveSlice(
+            bots: nil,
+            fallbackConnectors: [],
+            fallbackError: "authoritative fallback error"
+        )
+        XCTAssertEqual(fallbackSlice.errorMessage, "authoritative fallback error")
+
+        #if os(macOS)
+        let longError = String(repeating: "긴 연결 오류 메시지 ", count: 20)
+        let baselineSize = NSHostingController(
+            rootView: SettingsConnectorsContainer(
+                bots: botsWithNilError,
+                fallbackConnectors: [],
+                fallbackError: nil
+            )
+            .frame(width: 390)
+        ).sizeThatFits(in: CGSize(width: 390, height: 1000))
+
+        let authoritativeSize = NSHostingController(
+            rootView: SettingsConnectorsContainer(
+                bots: botsWithNilError,
+                fallbackConnectors: [],
+                fallbackError: longError
+            )
+            .frame(width: 390)
+        ).sizeThatFits(in: CGSize(width: 390, height: 1000))
+
+        let fallbackSize = NSHostingController(
+            rootView: SettingsConnectorsContainer(
+                bots: nil,
+                fallbackConnectors: [],
+                fallbackError: longError
+            )
+            .frame(width: 390)
+        ).sizeThatFits(in: CGSize(width: 390, height: 1000))
+
+        XCTAssertEqual(authoritativeSize.height, baselineSize.height, accuracy: 0.5)
+        XCTAssertGreaterThan(fallbackSize.height, baselineSize.height + 15)
+        #endif
     }
 }

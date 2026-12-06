@@ -10,10 +10,16 @@ import LocalAuthentication
 struct SettingsBodyObserver: Sendable, Equatable {
     let id: UUID
     let onEvaluate: @Sendable (String) -> Void
+    let onCaptureAction: (@Sendable (String, @escaping @MainActor () -> Void) -> Void)?
 
-    init(id: UUID = UUID(), onEvaluate: @escaping @Sendable (String) -> Void) {
+    init(
+        id: UUID = UUID(),
+        onEvaluate: @escaping @Sendable (String) -> Void,
+        onCaptureAction: (@Sendable (String, @escaping @MainActor () -> Void) -> Void)? = nil
+    ) {
         self.id = id
         self.onEvaluate = onEvaluate
+        self.onCaptureAction = onCaptureAction
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -206,6 +212,7 @@ public struct SettingsView: View {
     private let onOpenResultCodes: () -> Void
     private let onOpenDesignReference: (DesignReference) -> Void
     private let onPair: () -> Void
+    @State private var actionRelay: SettingsActionRelay
 
     public init(
         connection: ConnectionStore,
@@ -237,6 +244,18 @@ public struct SettingsView: View {
         self.onOpenResultCodes = onOpenResultCodes
         self.onOpenDesignReference = onOpenDesignReference
         self.onPair = onPair
+        self._actionRelay = State(
+            initialValue: SettingsActionRelay(
+                onOpenQa: onOpenQa,
+                onOpenHealthStudio: onOpenHealthStudio,
+                onOpenUsage: onOpenUsage,
+                onOpenIncidents: onOpenIncidents,
+                onOpenCapabilities: onOpenCapabilities,
+                onOpenResultCodes: onOpenResultCodes,
+                onOpenDesignReference: onOpenDesignReference,
+                onPair: onPair
+            )
+        )
     }
 
     /// 등록됨 only when the Desk itself reports this phone's key as registered.
@@ -253,12 +272,22 @@ public struct SettingsView: View {
         #if DEBUG
         let _ = bodyObserver?.onEvaluate("settings-root")
         #endif
+        let _ = {
+            actionRelay.onOpenQa = onOpenQa
+            actionRelay.onOpenHealthStudio = onOpenHealthStudio
+            actionRelay.onOpenUsage = onOpenUsage
+            actionRelay.onOpenIncidents = onOpenIncidents
+            actionRelay.onOpenCapabilities = onOpenCapabilities
+            actionRelay.onOpenResultCodes = onOpenResultCodes
+            actionRelay.onOpenDesignReference = onOpenDesignReference
+            actionRelay.onPair = onPair
+        }()
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 SettingsThisDeviceContainer(connection: connection)
                 SettingsConnectionSectionHeaderView().equatable().id("settings-connection-header")
-                SettingsConnectionStatusContainer(connection: connection, onPair: onPair)
+                SettingsConnectionStatusContainer(connection: connection, actions: actionRelay)
                 SettingsDeviceListGate(connection: connection)
                 SettingsDisconnectGate(connection: connection)
                 if let accountFailover {
@@ -267,11 +296,7 @@ public struct SettingsView: View {
                 SettingsBrowseSectionView(
                     hasQa: onOpenQa != nil,
                     hasHealthStudio: onOpenHealthStudio != nil,
-                    onOpenQa: onOpenQa,
-                    onOpenHealthStudio: onOpenHealthStudio,
-                    onOpenUsage: onOpenUsage,
-                    onOpenIncidents: onOpenIncidents,
-                    onOpenCapabilities: onOpenCapabilities
+                    actions: actionRelay
                 )
                 .equatable()
                 .id("settings-browse")
@@ -284,8 +309,7 @@ public struct SettingsView: View {
                 SettingsDesktopOnlySectionView().equatable().id("settings-desktop-only")
                 SettingsDiagnosticsContainer(
                     connection: connection,
-                    onOpenResultCodes: onOpenResultCodes,
-                    onOpenDesignReference: onOpenDesignReference
+                    actions: actionRelay
                 )
                 SettingsAboutSectionView(versionString: Self.versionString).equatable().id("settings-about")
             }
@@ -302,6 +326,38 @@ public struct SettingsView: View {
 
     private static var versionString: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "dev"
+    }
+}
+
+@MainActor
+private final class SettingsActionRelay {
+    var onOpenQa: (() -> Void)?
+    var onOpenHealthStudio: (() -> Void)?
+    var onOpenUsage: () -> Void
+    var onOpenIncidents: () -> Void
+    var onOpenCapabilities: () -> Void
+    var onOpenResultCodes: () -> Void
+    var onOpenDesignReference: (DesignReference) -> Void
+    var onPair: () -> Void
+
+    init(
+        onOpenQa: (() -> Void)?,
+        onOpenHealthStudio: (() -> Void)?,
+        onOpenUsage: @escaping () -> Void,
+        onOpenIncidents: @escaping () -> Void,
+        onOpenCapabilities: @escaping () -> Void,
+        onOpenResultCodes: @escaping () -> Void,
+        onOpenDesignReference: @escaping (DesignReference) -> Void,
+        onPair: @escaping () -> Void
+    ) {
+        self.onOpenQa = onOpenQa
+        self.onOpenHealthStudio = onOpenHealthStudio
+        self.onOpenUsage = onOpenUsage
+        self.onOpenIncidents = onOpenIncidents
+        self.onOpenCapabilities = onOpenCapabilities
+        self.onOpenResultCodes = onOpenResultCodes
+        self.onOpenDesignReference = onOpenDesignReference
+        self.onPair = onPair
     }
 }
 
@@ -466,10 +522,10 @@ private struct SettingsConnectionSectionHeaderView: View, Equatable {
 
 private struct SettingsConnectionStatusContainer: View {
     let connection: ConnectionStore
-    let onPair: () -> Void
+    let actions: SettingsActionRelay
 
     var body: some View {
-        SettingsConnectionStatusView(slice: SettingsConnectionSlice(state: connection.state), onPair: onPair)
+        SettingsConnectionStatusView(slice: SettingsConnectionSlice(state: connection.state), actions: actions)
             .equatable()
             .id("settings-connection-status")
     }
@@ -477,14 +533,14 @@ private struct SettingsConnectionStatusContainer: View {
 
 private struct SettingsConnectionStatusView: View, Equatable {
     let slice: SettingsConnectionSlice
-    let onPair: () -> Void
+    let actions: SettingsActionRelay
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice
+        lhs.slice == rhs.slice && ObjectIdentifier(lhs.actions) == ObjectIdentifier(rhs.actions)
     }
 
     var body: some View {
-        SettingsConnectionStatusContent(slice: slice, onPair: onPair)
+        SettingsConnectionStatusContent(slice: slice, actions: actions)
     }
 }
 
@@ -494,11 +550,12 @@ private struct SettingsConnectionStatusContent: View {
     @Environment(\.settingsBodyObserver) private var bodyObserver
     #endif
     let slice: SettingsConnectionSlice
-    let onPair: () -> Void
+    let actions: SettingsActionRelay
 
     var body: some View {
         #if DEBUG
         let _ = bodyObserver?.onEvaluate("connection")
+        let _ = bodyObserver?.onCaptureAction?("pair") { actions.onPair() }
         #endif
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         if slice.isConnected, let profileLabel = slice.profileLabel, let scopeLabelKo = slice.scopeLabelKo {
@@ -525,62 +582,57 @@ private struct SettingsConnectionStatusContent: View {
                 title: "연결된 Desk가 없습니다",
                 detail: "기기를 연결하면 호스트와 권한이 여기에 나옵니다.",
                 actionTitle: "기기 연결",
-                action: onPair
+                action: { actions.onPair() }
             )
         }
     }
 }
 
-private struct SettingsDeviceListGate: View {
+struct SettingsDeviceListGate: View {
     let connection: ConnectionStore
 
     var body: some View {
-        SettingsDeviceListGateView(isConnected: connection.state.activeProfile != nil, connection: connection)
-            .equatable()
-            .id("settings-device-list-gate")
+        if connection.state.activeProfile != nil {
+            SettingsDeviceListGateView(connection: connection)
+                .equatable()
+                .id("settings-device-list-gate")
+        }
     }
 }
 
 private struct SettingsDeviceListGateView: View, Equatable {
-    let isConnected: Bool
     let connection: ConnectionStore
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.isConnected == rhs.isConnected
+        ObjectIdentifier(lhs.connection) == ObjectIdentifier(rhs.connection)
     }
 
     var body: some View {
-        if isConnected {
-            DeviceListSection(connection: connection)
-        }
+        DeviceListSection(connection: connection)
     }
 }
 
-private struct SettingsDisconnectGate: View {
+struct SettingsDisconnectGate: View {
     let connection: ConnectionStore
 
     var body: some View {
-        SettingsDisconnectGateView(
-            isConnected: connection.state.activeProfile != nil,
-            onDisconnect: { connection.send(.disconnectThisDevice) }
-        )
-        .equatable()
-        .id("settings-disconnect-gate")
+        if connection.state.activeProfile != nil {
+            SettingsDisconnectGateView(connection: connection)
+                .equatable()
+                .id("settings-disconnect-gate")
+        }
     }
 }
 
 private struct SettingsDisconnectGateView: View, Equatable {
-    let isConnected: Bool
-    let onDisconnect: () -> Void
+    let connection: ConnectionStore
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.isConnected == rhs.isConnected
+        ObjectIdentifier(lhs.connection) == ObjectIdentifier(rhs.connection)
     }
 
     var body: some View {
-        if isConnected {
-            SettingsDisconnectContent(onDisconnect: onDisconnect)
-        }
+        SettingsDisconnectContent(onDisconnect: { connection.send(.disconnectThisDevice) })
     }
 }
 
@@ -604,55 +656,47 @@ private struct SettingsDisconnectContent: View {
     }
 }
 
-private struct SettingsAccountFailoverGate: View {
+struct SettingsAccountFailoverGate: View {
     let connection: ConnectionStore
     let accountFailover: AccountFailoverStore
 
     var body: some View {
-        SettingsAccountFailoverGateView(
-            isConnected: connection.state.activeProfile != nil,
-            store: accountFailover
-        )
-        .equatable()
-        .id("settings-failover-gate")
+        if connection.state.activeProfile != nil {
+            SettingsAccountFailoverGateView(store: accountFailover)
+                .equatable()
+                .id("settings-failover-gate")
+        }
     }
 }
 
 private struct SettingsAccountFailoverGateView: View, Equatable {
-    let isConnected: Bool
     let store: AccountFailoverStore
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.isConnected == rhs.isConnected
+        ObjectIdentifier(lhs.store) == ObjectIdentifier(rhs.store)
     }
 
     var body: some View {
-        if isConnected {
-            AccountFailoverSettingsContainer(store: store)
-        }
+        AccountFailoverSettingsContainer(store: store)
     }
 }
 
 private struct SettingsBrowseSectionView: View, Equatable {
     let hasQa: Bool
     let hasHealthStudio: Bool
-    let onOpenQa: (() -> Void)?
-    let onOpenHealthStudio: (() -> Void)?
-    let onOpenUsage: () -> Void
-    let onOpenIncidents: () -> Void
-    let onOpenCapabilities: () -> Void
+    let actions: SettingsActionRelay
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.hasQa == rhs.hasQa && lhs.hasHealthStudio == rhs.hasHealthStudio
+        lhs.hasQa == rhs.hasQa
+            && lhs.hasHealthStudio == rhs.hasHealthStudio
+            && ObjectIdentifier(lhs.actions) == ObjectIdentifier(rhs.actions)
     }
 
     var body: some View {
         SettingsBrowseSectionContent(
-            onOpenQa: onOpenQa,
-            onOpenHealthStudio: onOpenHealthStudio,
-            onOpenUsage: onOpenUsage,
-            onOpenIncidents: onOpenIncidents,
-            onOpenCapabilities: onOpenCapabilities
+            hasQa: hasQa,
+            hasHealthStudio: hasHealthStudio,
+            actions: actions
         )
     }
 }
@@ -661,41 +705,52 @@ private struct SettingsBrowseSectionContent: View {
     #if DEBUG
     @Environment(\.settingsBodyObserver) private var bodyObserver
     #endif
-    let onOpenQa: (() -> Void)?
-    let onOpenHealthStudio: (() -> Void)?
-    let onOpenUsage: () -> Void
-    let onOpenIncidents: () -> Void
-    let onOpenCapabilities: () -> Void
+    let hasQa: Bool
+    let hasHealthStudio: Bool
+    let actions: SettingsActionRelay
 
     var body: some View {
         #if DEBUG
         let _ = bodyObserver?.onEvaluate("browse")
+        let _ = bodyObserver?.onCaptureAction?("usage") { actions.onOpenUsage() }
         #endif
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             SectionHeading(text: "보기")
-            if let onOpenQa {
-                SettingsNavRow(title: "모바일 QA", subtitle: "요청 조회·승인·플랫폼별 결과", action: onOpenQa)
+            if hasQa {
+                SettingsNavRow(title: "모바일 QA", subtitle: "요청 조회·승인·플랫폼별 결과") {
+                    actions.onOpenQa?()
+                }
             }
-            if let onOpenHealthStudio {
-                SettingsNavRow(title: "봇·스킬 운영 점검", subtitle: "실행 상태, 문제 재현, 스킬 자동 개선", action: onOpenHealthStudio)
-                    .accessibilityIdentifier("settings-open-health-studio")
+            if hasHealthStudio {
+                SettingsNavRow(title: "봇·스킬 운영 점검", subtitle: "실행 상태, 문제 재현, 스킬 자동 개선") {
+                    actions.onOpenHealthStudio?()
+                }
+                .accessibilityIdentifier("settings-open-health-studio")
             }
-            SettingsNavRow(title: "사용량", subtitle: "읽기 전용", action: onOpenUsage)
-            SettingsNavRow(title: "장애 접수", subtitle: "초안 읽기", action: onOpenIncidents)
-            SettingsNavRow(title: "모바일 능력 경계", subtitle: "Face ID가 붙으면 열리는 것과 막힌 것", action: onOpenCapabilities)
+            SettingsNavRow(title: "사용량", subtitle: "읽기 전용") {
+                actions.onOpenUsage()
+            }
+            SettingsNavRow(title: "장애 접수", subtitle: "초안 읽기") {
+                actions.onOpenIncidents()
+            }
+            SettingsNavRow(title: "모바일 능력 경계", subtitle: "Face ID가 붙으면 열리는 것과 막힌 것") {
+                actions.onOpenCapabilities()
+            }
         }
     }
 }
 
-private struct SettingsMcpContainer: View {
+struct SettingsMcpContainer: View {
     let bots: BotsStore?
     let fallbackInstalls: [McpInstallSummary]
 
     var body: some View {
-        let installs = bots?.state.mcpInstalls ?? fallbackInstalls
-        SettingsMcpSectionView(slice: SettingsMcpSlice(installs: installs))
-            .equatable()
-            .id("settings-mcp")
+        let installs = if let bots { bots.state.mcpInstalls } else { fallbackInstalls }
+        if !installs.isEmpty {
+            SettingsMcpSectionView(slice: SettingsMcpSlice(installs: installs))
+                .equatable()
+                .id("settings-mcp")
+        }
     }
 }
 
@@ -776,16 +831,35 @@ private struct McpInstallRowContent: View {
     }
 }
 
-private struct SettingsConnectorsContainer: View {
+struct SettingsConnectorsContainer: View {
     let bots: BotsStore?
     let fallbackConnectors: [ConnectorHealthSummary]
     let fallbackError: String?
 
+    static func resolveSlice(
+        bots: BotsStore?,
+        fallbackConnectors: [ConnectorHealthSummary],
+        fallbackError: String?
+    ) -> SettingsConnectorsSlice {
+        if let bots {
+            return SettingsConnectorsSlice(
+                connectors: bots.state.connectors,
+                errorMessage: bots.state.connectorsError
+            )
+        }
+        return SettingsConnectorsSlice(
+            connectors: fallbackConnectors,
+            errorMessage: fallbackError
+        )
+    }
+
     var body: some View {
-        let connectors = bots?.state.connectors ?? fallbackConnectors
-        let errorMessage = bots?.state.connectorsError ?? fallbackError
         SettingsConnectorsSectionView(
-            slice: SettingsConnectorsSlice(connectors: connectors, errorMessage: errorMessage)
+            slice: Self.resolveSlice(
+                bots: bots,
+                fallbackConnectors: fallbackConnectors,
+                fallbackError: fallbackError
+            )
         )
         .equatable()
         .id("settings-connectors")
@@ -975,14 +1049,12 @@ private struct SettingsDesktopOnlySectionContent: View {
 
 private struct SettingsDiagnosticsContainer: View {
     let connection: ConnectionStore
-    let onOpenResultCodes: () -> Void
-    let onOpenDesignReference: (DesignReference) -> Void
+    let actions: SettingsActionRelay
 
     var body: some View {
         SettingsDiagnosticsSectionView(
             slice: SettingsDiagnosticsSlice(state: connection.state),
-            onOpenResultCodes: onOpenResultCodes,
-            onOpenDesignReference: onOpenDesignReference
+            actions: actions
         )
         .equatable()
         .id("settings-diagnostics")
@@ -991,18 +1063,16 @@ private struct SettingsDiagnosticsContainer: View {
 
 private struct SettingsDiagnosticsSectionView: View, Equatable {
     let slice: SettingsDiagnosticsSlice
-    let onOpenResultCodes: () -> Void
-    let onOpenDesignReference: (DesignReference) -> Void
+    let actions: SettingsActionRelay
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice
+        lhs.slice == rhs.slice && ObjectIdentifier(lhs.actions) == ObjectIdentifier(rhs.actions)
     }
 
     var body: some View {
         SettingsDiagnosticsSectionContent(
             slice: slice,
-            onOpenResultCodes: onOpenResultCodes,
-            onOpenDesignReference: onOpenDesignReference
+            actions: actions
         )
     }
 }
@@ -1013,13 +1083,13 @@ private struct SettingsDiagnosticsSectionContent: View {
     @Environment(\.settingsBodyObserver) private var bodyObserver
     #endif
     let slice: SettingsDiagnosticsSlice
-    let onOpenResultCodes: () -> Void
-    let onOpenDesignReference: (DesignReference) -> Void
+    let actions: SettingsActionRelay
     @State private var diagnosticsExpanded = false
 
     var body: some View {
         #if DEBUG
         let _ = bodyObserver?.onEvaluate("diagnostics")
+        let _ = bodyObserver?.onCaptureAction?("result-codes") { actions.onOpenResultCodes() }
         #endif
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         DisclosureGroup(isExpanded: $diagnosticsExpanded) {
@@ -1030,10 +1100,12 @@ private struct SettingsDiagnosticsSectionContent: View {
                         ("전송 경로", transportDisplayLabel)
                     ])
                 }
-                SettingsNavRow(title: "결과 코드", subtitle: "종료 코드 0·1·2·3·4·75·78 안내", action: onOpenResultCodes)
+                SettingsNavRow(title: "결과 코드", subtitle: "종료 코드 0·1·2·3·4·75·78 안내") {
+                    actions.onOpenResultCodes()
+                }
                 ForEach([DesignReference.statusBadges, .botCharacters, .workingCard, .tabNavigation, .tokens], id: \.self) { reference in
                     SettingsNavRow(title: reference.title, subtitle: "화면에 쓰는 실제 컴포넌트") {
-                        onOpenDesignReference(reference)
+                        actions.onOpenDesignReference(reference)
                     }
                 }
             }
