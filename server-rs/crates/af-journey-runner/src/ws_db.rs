@@ -27,8 +27,8 @@ impl WsClientPool {
                 .as_str()
                 .into_client_request()
                 .map_err(|e| e.to_string())?;
-            let hdr = auth.parse().map_err(|_| "bad auth")?;
-            req.headers_mut().insert("authorization", hdr);
+            req.headers_mut()
+                .insert("authorization", auth.parse().map_err(|_| "bad auth")?);
             let (mut ws, _) = tokio_tungstenite::connect_async(req)
                 .await
                 .map_err(|e| format!("ws {name}: {e}"))?;
@@ -37,8 +37,8 @@ impl WsClientPool {
                 .map_err(|_| format!("ws hello timeout {name}"))?
                 .ok_or_else(|| format!("ws closed {name}"))?
                 .map_err(|e| format!("ws hello err {name}: {e}"))?;
-            let txt = hello.to_text().map_err(|e| e.to_string())?;
-            let val: Value = serde_json::from_str(txt).map_err(|e| e.to_string())?;
+            let val: Value = serde_json::from_str(hello.to_text().map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
             if val["type"] != "hello" {
                 return Err(format!("expected ws hello for {name}, got {val}"));
             }
@@ -63,6 +63,12 @@ impl WsClientPool {
             clients.insert(name.clone(), rx);
         }
         Ok(Self { clients, tasks })
+    }
+
+    pub fn drain(&mut self) {
+        for rx in self.clients.values_mut() {
+            while rx.try_recv().is_ok() {}
+        }
     }
 
     pub async fn wait_for_event(
@@ -122,13 +128,11 @@ pub fn check_db_assert(db_path: &Path, assert: &DbAssert) -> Result<u64, String>
                     continue;
                 }
                 Value::Bool(b) => SqlValue::Integer(i64::from(*b)),
-                Value::Number(n) => {
-                    let v = n
-                        .as_i64()
-                        .map(SqlValue::Integer)
-                        .or_else(|| n.as_f64().map(SqlValue::Real));
-                    v.ok_or("bad number")?
-                }
+                Value::Number(n) => n
+                    .as_i64()
+                    .map(SqlValue::Integer)
+                    .or_else(|| n.as_f64().map(SqlValue::Real))
+                    .ok_or("bad num")?,
                 Value::String(s) => SqlValue::Text(s.clone()),
                 _ => return Err(format!("unsupported dbAssert value: {val}")),
             };
@@ -141,19 +145,14 @@ pub fn check_db_assert(db_path: &Path, assert: &DbAssert) -> Result<u64, String>
         .query_row(&sql, iter, |r| r.get::<_, i64>(0))
         .map_err(|e| format!("{sql}: {e}"))?;
     let count = u64::try_from(row).unwrap_or(0);
-    if count < assert.min_rows {
-        return Err(format!(
-            "db '{}' expected >= {}, got {count}",
-            assert.table, assert.min_rows
-        ));
+    let (tbl, min) = (&assert.table, assert.min_rows);
+    if count < min {
+        return Err(format!("db '{tbl}' expected >= {min}, got {count}"));
     }
     if let Some(max) = assert.max_rows
         && count > max
     {
-        return Err(format!(
-            "db '{}' expected <= {max}, got {count}",
-            assert.table
-        ));
+        return Err(format!("db '{tbl}' expected <= {max}, got {count}"));
     }
     Ok(count)
 }

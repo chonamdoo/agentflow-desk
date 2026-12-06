@@ -59,7 +59,7 @@ impl LocalSitesHarness {
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
-                        _ = stop.changed() => if *stop.borrow() { break; },
+                        res = stop.changed() => if res.is_err() || *stop.borrow() { break; },
                         acc = l.accept() => {
                             let Ok((stream, _)) = acc else { break; };
                             let s = Arc::clone(&st);

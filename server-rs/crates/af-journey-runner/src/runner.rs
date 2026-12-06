@@ -9,17 +9,14 @@ use serde_json::{Value, json};
 use crate::fake_cli::InvocationRecord;
 use crate::local_sites::LocalSitesHarness;
 use crate::sandbox::{OutOfProcessSandbox, RunnerPaths, SANDBOX_TOKEN, SandboxLaunchConfig};
+use crate::schema::LocalSiteKind::{self, LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures};
 use crate::schema::{
-    FakeProviderSpec, JourneySpec, JourneyTier, LocalSiteKind, RecordingAssert,
-    SUPPORTED_PROVIDERS, SiteAssert, StepTier,
+    FakeProviderSpec, JourneySpec, JourneyTier, RecordingAssert, SUPPORTED_PROVIDERS, SiteAssert,
+    StepTier,
 };
 use crate::ws_db::{WsClientPool, check_db_assert};
 
-const ALL_SITES: [LocalSiteKind; 3] = [
-    LocalSiteKind::LocalFakeBlog,
-    LocalSiteKind::LocalFakeEditor,
-    LocalSiteKind::LocalResearchFixtures,
-];
+const ALL_SITES: [LocalSiteKind; 3] = [LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,12 +64,11 @@ fn check_recording(
             .last()
             .ok_or_else(|| format!("{step}: no invocations"))?,
     };
-    let eqs = [
+    for (k, w, g) in [
         ("provider", e.provider.as_deref(), Some(r.provider.as_str())),
         ("model", e.model.as_deref(), r.model.as_deref()),
         ("effort", e.effort.as_deref(), r.effort.as_deref()),
-    ];
-    for (k, w, g) in eqs {
+    ] {
         if w.is_some_and(|x| g != Some(x)) {
             return Err(format!("{step}: {k} {w:?} != {g:?}"));
         }
@@ -85,18 +81,18 @@ fn check_recording(
         return Err(format!("{step}: accountEnvKey '{acct}'"));
     }
     let instr = r.instructions_text.as_deref().unwrap_or("");
-    let checks = [
+    let miss = |ns: &[String], h: &str, want: bool| {
+        ns.iter()
+            .map(|n| subst_str(n, vars))
+            .find(|s| h.contains(s) != want)
+    };
+    for (lbl, hay, ns, want) in [
         ("instructions", instr, &e.instructions_contains, true),
         ("instructions", instr, &e.instructions_not_contains, false),
-        ("prompt", r.prompt_text.as_str(), &e.prompt_contains, true),
-    ];
-    for (lbl, hay, ns, want) in checks {
-        if let Some(bad) = ns
-            .iter()
-            .map(|n| subst_str(n, vars))
-            .find(|s| hay.contains(s) != want)
-        {
-            return Err(format!("{step}: {lbl} mismatch '{bad}'"));
+        ("prompt", &r.prompt_text, &e.prompt_contains, true),
+    ] {
+        if let Some(b) = miss(ns, hay, want) {
+            return Err(format!("{step}: {lbl} '{b}'"));
         }
     }
     if e.resume_token_present
@@ -104,19 +100,16 @@ fn check_recording(
     {
         return Err(format!("{step}: resumeToken {:?}", r.resume_token));
     }
+    let has_any = |hs: &[String], needle: &str| hs.iter().any(|x| x.contains(needle));
     if let Some(f) = e
         .sandbox_flags_contains
         .iter()
-        .find(|f| !r.sandbox_flags.iter().any(|x| x.contains(*f)))
+        .find(|f| !has_any(&r.sandbox_flags, f))
     {
         return Err(format!("{step}: missing flag '{f}'"));
     }
-    if let Some(d) = e
-        .readable_dirs_contains
-        .iter()
-        .map(|d| subst_str(d, vars))
-        .find(|s| !r.readable_dirs.iter().any(|x| x.contains(s)))
-    {
+    let mut d_it = e.readable_dirs_contains.iter().map(|d| subst_str(d, vars));
+    if let Some(d) = d_it.find(|s| !has_any(&r.readable_dirs, s)) {
         return Err(format!("{step}: missing dir '{d}'"));
     }
     Ok(())
@@ -188,6 +181,7 @@ pub async fn run_journey_t0(
             executed += 1;
             let mut last = Value::Null;
             if let Some(api) = &step.api {
+                ws.drain();
                 let m = Method::from_str(&api.method.to_ascii_uppercase())
                     .map_err(|e| e.to_string())?;
                 let path = subst_str(&api.path, &vars);
@@ -199,12 +193,11 @@ pub async fn run_journey_t0(
                 } else {
                     sb.request(m, &path, body).await?
                 };
-                if st.as_u16() != api.expect_status {
+                let code = st.as_u16();
+                if code != api.expect_status {
                     return Err(format!(
-                        "{}: status {} != {}",
-                        step.id,
-                        st.as_u16(),
-                        api.expect_status
+                        "{}: status {code} != {}",
+                        step.id, api.expect_status
                     ));
                 }
                 for (ptr, want) in &api.expect_json {
@@ -223,7 +216,7 @@ pub async fn run_journey_t0(
                 let s = last
                     .pointer(ptr)
                     .and_then(Value::as_str)
-                    .ok_or("save pointer not string")?;
+                    .ok_or("save not string")?;
                 vars.insert(format!("VAR_{}", k.to_ascii_uppercase()), s.into());
             }
             for w in &step.ws_assert {
@@ -234,7 +227,12 @@ pub async fn run_journey_t0(
                 check_recording(&step.id, &sb.read_invocations()?, &fa.recording, &vars)?;
             }
             for db in &step.db_assert {
-                check_db_assert(&sb.db_path(), db)?;
+                let mut res_db = db.clone();
+                res_db
+                    .where_eq
+                    .values_mut()
+                    .for_each(|v| *v = subst_val(v, &vars));
+                check_db_assert(&sb.db_path(), &res_db)?;
             }
             if let Some(sa) = &step.site_assert {
                 check_site(&step.id, &sites, sa)?;
@@ -254,6 +252,16 @@ pub async fn run_journey_t0(
     })
 }
 
+fn spawn_stdin_eof() -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let (mut b, mut i) = ([0u8; 64], std::io::stdin());
+        while i.read(&mut b).unwrap_or(0) > 0 {}
+        let _ = tx.send(());
+    });
+    rx
+}
+
 pub async fn serve_for_l2(
     spec: Option<&JourneySpec>,
     paths: &RunnerPaths,
@@ -265,26 +273,32 @@ pub async fn serve_for_l2(
     let repos: BTreeMap<_, _> = sb
         .repos
         .iter()
-        .map(|(k, v)| (k.clone(), v.display().to_string()))
+        .map(|(k, v)| (k, v.display().to_string()))
         .collect();
     let (db_p, inv_p) = (
         sb.db_path().display().to_string(),
         sb.invocations_path().display().to_string(),
     );
     let ready = json!({"ready": true, "serverUrl": sb.base_url, "port": sb.port, "token": SANDBOX_TOKEN, "dbPath": db_p, "invocationsPath": inv_p, "sites": sites.urls, "repos": repos});
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| e.to_string())?;
     let mut out = std::io::stdout().lock();
     writeln!(out, "{ready}")
         .and_then(|()| out.flush())
         .map_err(|e| e.to_string())?;
     drop(out);
+    #[cfg(unix)]
+    let wait_term = async {
+        let _ = sigterm.recv().await;
+    };
+    #[cfg(not(unix))]
+    let wait_term = std::future::pending::<()>();
     if exit_with_stdin {
-        let eof = tokio::task::spawn_blocking(|| {
-            let (mut b, mut i) = ([0u8; 64], std::io::stdin());
-            while i.read(&mut b).unwrap_or(0) > 0 {}
-        });
-        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = eof => {} }
+        let eof = spawn_stdin_eof();
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = wait_term => {}, _ = eof => {} }
     } else {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = wait_term => {} }
     }
     sites.shutdown();
     sb.shutdown().await;

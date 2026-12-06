@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -150,10 +151,21 @@ pub fn is_valid_sql_ident(name: &str) -> bool {
     h && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-fn valid_repo(n: &str) -> bool {
+fn is_valid_label(n: &str) -> bool {
     !n.is_empty()
         && n.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_normal_rel_path(rel: &str) -> bool {
+    if rel.is_empty() || rel.ends_with('/') || rel.contains('\\') {
+        return false;
+    }
+    let path = Path::new(rel);
+    let mut comps = path.components().peekable();
+    !path.is_absolute()
+        && comps.peek().is_some()
+        && comps.all(|c| matches!(c, Component::Normal(_)))
 }
 
 pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
@@ -166,20 +178,20 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
         "feature" | "usecase" | "regression" | "smoke"
     );
     let ci_ok = matches!(s.ci_bucket.as_str(), "ci1" | "ci2" | "nightly" | "live");
-    if !cat_ok || !ci_ok || s.id.trim().is_empty() || s.title.trim().is_empty() {
+    if !cat_ok || !ci_ok || !is_valid_label(&s.id) || s.title.trim().is_empty() {
         return Err("invalid journey metadata".into());
     }
     if s.tiers.is_empty() || s.steps.is_empty() {
         return Err("tiers and steps must be non-empty".into());
     }
     if s.max_live_turns > MAX_LIVE_TURNS_LIMIT {
-        return Err(format!(
-            "maxLiveTurns {} > {MAX_LIVE_TURNS_LIMIT}",
-            s.max_live_turns
-        ));
+        return Err(format!("maxLiveTurns {}", s.max_live_turns));
     }
-    if s.fixtures.git_repos.iter().any(|r| !valid_repo(&r.name)) {
-        return Err("invalid gitRepo name".into());
+    let bad_repo = |r: &GitRepoFixture| {
+        !is_valid_label(&r.name) || r.initial_files.keys().any(|k| !is_normal_rel_path(k))
+    };
+    if s.fixtures.git_repos.iter().any(bad_repo) {
+        return Err("invalid gitRepo fixture".into());
     }
     let provs = &s.fixtures.fake_providers;
     if provs
@@ -214,10 +226,14 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
                 return Err(format!("step '{}' invalid wsAssert", st.id));
             }
         }
-        for d in &st.db_assert {
-            if !is_valid_sql_ident(&d.table) || !d.where_eq.keys().all(|c| is_valid_sql_ident(c)) {
-                return Err(format!("step '{}' invalid dbAssert", st.id));
-            }
+        let bad_db = |d: &DbAssert| {
+            !is_valid_sql_ident(&d.table)
+                || !d.where_eq.keys().all(|c| is_valid_sql_ident(c))
+                || (d.min_rows == 0 && d.max_rows.is_none())
+                || d.max_rows.is_some_and(|m| m < d.min_rows)
+        };
+        if st.db_assert.iter().any(bad_db) {
+            return Err(format!("step '{}' invalid dbAssert", st.id));
         }
     }
     Ok(s)
@@ -229,15 +245,7 @@ pub fn validate_schema_document(raw: &str) -> Result<Value, String> {
         .get("required")
         .and_then(Value::as_array)
         .ok_or("missing required")?;
-    for k in [
-        "schemaVersion",
-        "id",
-        "title",
-        "category",
-        "ciBucket",
-        "tiers",
-        "steps",
-    ] {
+    for k in "schemaVersion id title category ciBucket tiers steps".split(' ') {
         if !req.iter().any(|v| v.as_str() == Some(k)) {
             return Err(format!("schema missing required '{k}'"));
         }
@@ -252,4 +260,45 @@ pub fn validate_schema_document(raw: &str) -> Result<Value, String> {
         return Err("schema maxLiveTurns.maximum must be <= 6".into());
     }
     Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base_doc() -> Value {
+        json!({
+            "schemaVersion": 1, "id": "S99-valid", "title": "t", "category": "smoke",
+            "ciBucket": "ci1", "tiers": ["T0_fake"], "maxLiveTurns": 0,
+            "fixtures": { "gitRepos": [{ "name": "main", "initialFiles": { "src/a.txt": "x" } }] },
+            "steps": [{ "id": "s1", "tier": "T0", "actor": "a", "intent": "i", "dbAssert": [{ "table": "turns", "minRows": 1 }] }]
+        })
+    }
+
+    #[test]
+    fn rejects_non_label_id_bad_initial_files_and_bad_db_bounds() {
+        let chk = |d: Value| parse_and_validate_journey(&d.to_string());
+        assert!(chk(base_doc()).is_ok());
+        for id in ["", "../escape", "a/b", "bad id", "a.b"] {
+            let mut d = base_doc();
+            d["id"] = json!(id);
+            assert!(chk(d).is_err(), "{id}");
+        }
+        for p in " . .. ../escape a/../b ./a /etc/passwd dir/ a\\b".split(' ') {
+            let mut d = base_doc();
+            d["fixtures"]["gitRepos"][0]["initialFiles"] = json!({ p: "x" });
+            assert!(chk(d).is_err(), "{p}");
+        }
+        let db0 = json!({"table": "turns", "minRows": 0});
+        let db_inv = json!({"table": "turns", "minRows": 2, "maxRows": 1});
+        for db in [db0, db_inv] {
+            let mut d = base_doc();
+            d["steps"][0]["dbAssert"][0] = db;
+            assert!(chk(d).is_err());
+        }
+        let mut z = base_doc();
+        z["steps"][0]["dbAssert"][0] = json!({"table": "turns", "minRows": 0, "maxRows": 0});
+        assert!(chk(z).is_ok());
+    }
 }
