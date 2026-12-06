@@ -209,7 +209,7 @@ pub struct RoomBotTurnCommit {
     pub next: RoomTurnNext,
 }
 
-fn sanitize_room_workspace_segment(raw: &str, fallback: &str) -> String {
+pub(crate) fn sanitize_isolated_workspace_segment(raw: &str, fallback: &str) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -230,7 +230,11 @@ fn sanitize_room_workspace_segment(raw: &str, fallback: &str) -> String {
     format!("{cleaned}-{suffix}")
 }
 
-pub fn resolve_room_workspace_path(data_dir: &Path, room_id: &str) -> PathBuf {
+pub(crate) fn resolve_isolated_workspace_path(
+    data_dir: &Path,
+    kind: &str,
+    scope_id: &str,
+) -> PathBuf {
     let resolved = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
     let name = resolved
         .file_name()
@@ -243,9 +247,13 @@ pub fn resolve_room_workspace_path(data_dir: &Path, room_id: &str) -> PathBuf {
         None => std::env::temp_dir().join(format!("{name}-workspaces")),
     };
     let target = root
-        .join("rooms")
-        .join(sanitize_room_workspace_segment(room_id, "default"));
+        .join(sanitize_isolated_workspace_segment(kind, "misc"))
+        .join(sanitize_isolated_workspace_segment(scope_id, "default"));
     fs::canonicalize(&target).unwrap_or(target)
+}
+
+pub fn resolve_room_workspace_path(data_dir: &Path, room_id: &str) -> PathBuf {
+    resolve_isolated_workspace_path(data_dir, "rooms", room_id)
 }
 
 pub fn room_workspace_label(workspace_path: &Path, fallback: &str) -> String {

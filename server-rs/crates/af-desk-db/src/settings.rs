@@ -796,10 +796,13 @@ pub fn resolve_session_body_with_enabled_provider(
         json!({})
     };
     let resolved_account_id = resolve_session_account_id(db, &chosen, body);
+    let is_pm_role = role.trim().eq_ignore_ascii_case("pm");
     let explicit_autonomy = normalize_autonomy_level(body.get("autonomy").and_then(Value::as_str));
     let unattended = is_unattended_session_input(body);
     let (resolved_autonomy, autonomy_explicit) = if let Some(explicit) = explicit_autonomy {
         (explicit, true)
+    } else if is_pm_role {
+        ("read_only", false)
     } else if unattended {
         ("supervised", false)
     } else {
@@ -1568,7 +1571,7 @@ mod tests {
         let human_settings_full = resolve_session_body_with_enabled_provider(
             &db,
             &dir,
-            "pm",
+            "worker",
             Some(&proj.id),
             None,
             &json!({ "provider": "claude" }),
@@ -1577,6 +1580,20 @@ mod tests {
         assert_eq!(human_settings_full["autonomy"], json!("full"));
         assert_eq!(
             human_settings_full["startMeta"]["autonomyExplicit"],
+            json!(false)
+        );
+        let pm_stays_read_only = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "pm",
+            Some(&proj.id),
+            None,
+            &json!({ "provider": "claude" }),
+        )
+        .expect("pm stays read_only under full global setting");
+        assert_eq!(pm_stays_read_only["autonomy"], json!("read_only"));
+        assert_eq!(
+            pm_stays_read_only["startMeta"]["autonomyExplicit"],
             json!(false)
         );
 

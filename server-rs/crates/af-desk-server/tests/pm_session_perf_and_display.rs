@@ -1182,15 +1182,17 @@ printf '{"type":"result","subtype":"success","session_id":"cli-auto-cwd-1","resu
     assert_eq!(detail["turns"][0]["status"].as_str(), Some("completed"));
 
     let logged = fs::read_to_string(&harness.calls_log).expect("read calls log");
-    let canonical_repo = fs::canonicalize(&harness.repo_dir).expect("canonical repo");
+    let expected_leader =
+        af_desk_db::resolve_leader_project_workspace_path(&harness.data_dir, &project.id);
+    let canonical_leader = fs::canonicalize(&expected_leader).expect("canonical leader");
     let logged_pwd = logged
         .lines()
         .find_map(|line| line.strip_prefix("PWD="))
         .expect("logged PWD line");
     assert_eq!(
         fs::canonicalize(logged_pwd).expect("canonical logged pwd"),
-        canonical_repo,
-        "legacy cwd='.' PM session must spawn Claude inside project.path, got log:\n{logged}"
+        canonical_leader,
+        "legacy cwd='.' PM session must spawn Claude inside per-project leader dir, got log:\n{logged}"
     );
 
     let logged_args: Vec<&str> = logged
@@ -1200,14 +1202,20 @@ printf '{"type":"result","subtype":"success","session_id":"cli-auto-cwd-1","resu
     assert!(
         logged_args
             .windows(2)
-            .any(|w| w == ["--permission-mode", "auto"]),
-        "default auto autonomy must pass --permission-mode auto to Claude, got: {logged_args:?}"
+            .any(|w| w == ["--permission-mode", "dontAsk"]),
+        "PM ReadOnlyExplorer session must pass --permission-mode dontAsk to Claude, got: {logged_args:?}"
     );
     assert!(
-        !logged_args
+        logged_args
             .windows(2)
-            .any(|w| w == ["--permission-mode", "acceptEdits"]),
-        "Claude headless default auto autonomy must not fall back to acceptEdits: {logged_args:?}"
+            .any(|w| w[0] == "--add-dir" && w[1] == harness.repo_dir.display().to_string()),
+        "PM session outside checkout must pass project.path via --add-dir: {logged_args:?}"
+    );
+    assert!(
+        !logged_args.windows(2).any(
+            |w| w == ["--permission-mode", "auto"] || w == ["--permission-mode", "acceptEdits"]
+        ),
+        "PM ReadOnlyExplorer must never receive auto/acceptEdits: {logged_args:?}"
     );
     let system_prompt = logged_args
         .windows(2)
@@ -1259,7 +1267,7 @@ printf '{"type":"result","subtype":"success","session_id":"cli-sup-1","result":"
     let (session, _) = db
         .create_session(&json!({
             "projectId": project.id,
-            "role": "pm",
+            "role": "worker",
             "provider": "claude",
             "autonomy": "supervised",
             "cwd": harness.repo_dir.display().to_string(),
@@ -1392,7 +1400,7 @@ printf '{"type":"result","subtype":"success","session_id":"cli-fb-1","result":"f
     let (session, _) = db
         .create_session(&json!({
             "projectId": project.id,
-            "role": "pm",
+            "role": "worker",
             "provider": "claude",
             "cwd": harness.repo_dir.display().to_string(),
         }))

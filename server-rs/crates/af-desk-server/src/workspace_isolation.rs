@@ -126,6 +126,21 @@ fn verify_secure_dir_metadata(meta: &fs::Metadata) -> std::io::Result<()> {
     Ok(())
 }
 
+fn create_secure_dir_with_mode(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
+    }
+}
+
 fn create_secure_dir(path: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -134,8 +149,11 @@ fn create_secure_dir(path: &Path) -> std::io::Result<()> {
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(path)?;
-            set_dir_mode_0700(path)?;
+            match create_secure_dir_with_mode(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
             let meta = fs::symlink_metadata(path)?;
             verify_secure_dir_metadata(&meta)?;
             Ok(())
@@ -201,6 +219,13 @@ pub fn ensure_scratch_session_workspace_dir(
     session_id: &str,
 ) -> std::io::Result<PathBuf> {
     ensure_isolated_workspace_dir(data_dir, "scratch", session_id)
+}
+
+pub fn ensure_leader_project_workspace_dir(
+    data_dir: &Path,
+    project_id: &str,
+) -> std::io::Result<PathBuf> {
+    ensure_isolated_workspace_dir(data_dir, "leaders", project_id)
 }
 
 pub fn ensure_isolated_mcp_tmp_dir() -> std::io::Result<PathBuf> {
@@ -469,9 +494,11 @@ mod tests {
         let room_dir = ensure_room_workspace_dir(&data_dir, "room-1").expect("room dir");
         let scratch_dir =
             ensure_scratch_session_workspace_dir(&data_dir, "sess-1").expect("scratch dir");
+        let leader_dir =
+            ensure_leader_project_workspace_dir(&data_dir, "proj-1").expect("leader dir");
         let canon_data = fs::canonicalize(&data_dir).expect("canon data");
 
-        for dir in [&bot_dir, &room_dir, &scratch_dir] {
+        for dir in [&bot_dir, &room_dir, &scratch_dir, &leader_dir] {
             assert!(dir.is_dir());
             assert!(!dir.starts_with(&canon_data));
             assert_ne!(dir, &canon_data);
@@ -485,6 +512,7 @@ mod tests {
         assert!(bot_dir.ends_with("bots/bot-1"));
         assert!(room_dir.ends_with("rooms/room-1"));
         assert!(scratch_dir.ends_with("scratch/sess-1"));
+        assert!(leader_dir.ends_with("leaders/proj-1"));
 
         let mcp_tmp = ensure_isolated_mcp_tmp_dir().expect("mcp tmp");
         assert!(!mcp_tmp.starts_with(&canon_data));
@@ -669,6 +697,39 @@ mod tests {
 
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("chmod 700");
         create_secure_dir(&base).expect("0700 owned dir must pass");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_secure_dir_creates_nested_dirs_atomically_with_0700_under_concurrency() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "afdesk-ws-atomic-0700-{}",
+            af_desk_db::write::new_uuid()
+        ));
+        let nested_parent = base.join("parent");
+        let nested_leaf = nested_parent.join("leaf");
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let target = nested_leaf.clone();
+            handles.push(std::thread::spawn(move || create_secure_dir(&target)));
+        }
+        for handle in handles {
+            handle
+                .join()
+                .expect("thread join")
+                .expect("create_secure_dir");
+        }
+
+        for dir in [&base, &nested_parent, &nested_leaf] {
+            let meta = fs::symlink_metadata(dir).expect("symlink_metadata");
+            assert!(meta.file_type().is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -125,6 +125,9 @@ pub fn resolve_effective_session_autonomy(
     {
         return session.autonomy.clone();
     }
+    if tool_profile_for_session_role(&session.role) == ToolProfile::ReadOnlyExplorer {
+        return "read_only".to_string();
+    }
     normalize_autonomy_level(project_autonomy)
         .or_else(|| normalize_autonomy_level(settings_autonomy_default))
         .or_else(|| normalize_autonomy_level(Some(&session.autonomy)))
@@ -205,7 +208,7 @@ pub(crate) fn effective_tool_profile_for_policy(
 /// Resolves the structural tool profile for a session role.
 pub fn tool_profile_for_session_role(role: &str) -> ToolProfile {
     match role.trim().to_ascii_lowercase().as_str() {
-        "orchestrator" | "explorer" | "researcher" | "readonly" | "read-only" => {
+        "orchestrator" | "pm" | "explorer" | "researcher" | "readonly" | "read-only" => {
             ToolProfile::ReadOnlyExplorer
         }
         _ => ToolProfile::WriteWorker,
@@ -2957,11 +2960,74 @@ fn is_unsafe_unscoped_session_cwd(raw: &str) -> bool {
         .is_some_and(|home| Path::new(trimmed) == home.as_path())
 }
 
+fn normalize_session_path_str(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() && !raw.trim().is_empty() {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn normalized_session_path_eq(a: &str, b: &str) -> bool {
+    let na = normalize_session_path_str(a);
+    let nb = normalize_session_path_str(b);
+    !na.is_empty() && na == nb
+}
+
 pub(crate) async fn resolve_effective_session_cwd(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     session: &SessionRecord,
 ) -> Result<String, (&'static str, String)> {
+    if session.role.trim().eq_ignore_ascii_case("pm") {
+        let Some(pid) = session
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        else {
+            let scratch = crate::workspace_isolation::ensure_scratch_session_workspace_dir(
+                data_dir,
+                &session.id,
+            )
+            .map_err(|err| {
+                (
+                    "invalid_session_cwd",
+                    format!(
+                        "Cannot prepare scratch workspace for session {}: {err}",
+                        session.id
+                    ),
+                )
+            })?;
+            return Ok(scratch.to_string_lossy().to_string());
+        };
+        let pid_lookup = pid.clone();
+        let project = run_db(db, move |d| d.get_project(&pid_lookup))
+            .await
+            .map_err(|_| {
+                (
+                    "invalid_session_cwd",
+                    format!("Cannot resolve workspace directory for project {pid}"),
+                )
+            })?;
+        if project.archived_at.is_some() || is_placeholder_session_cwd(&project.path) {
+            return Err((
+                "invalid_session_cwd",
+                format!("Project {pid} has no active workspace directory"),
+            ));
+        }
+        let leader_dir =
+            crate::workspace_isolation::ensure_leader_project_workspace_dir(data_dir, &pid)
+                .map_err(|err| {
+                    (
+                        "invalid_session_cwd",
+                        format!("Cannot prepare leader workspace for project {pid}: {err}"),
+                    )
+                })?;
+        return Ok(leader_dir.to_string_lossy().to_string());
+    }
     let raw_worktree = session
         .worktree_path
         .as_deref()
@@ -3039,9 +3105,63 @@ pub(crate) async fn resolve_effective_session_cwd(
     ))
 }
 
+pub(crate) async fn resolve_session_read_workspace_dir(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    session: &SessionRecord,
+) -> Result<String, (&'static str, String)> {
+    let raw_worktree = session
+        .worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(wt) = raw_worktree
+        && session.worktree_removed_at.is_none()
+    {
+        if Path::new(wt).is_dir() {
+            return Ok(wt.to_string());
+        }
+        return Err((
+            "worktree_missing",
+            format!("Session worktree directory is missing: {wt}"),
+        ));
+    }
+    if session.role.trim().eq_ignore_ascii_case("pm")
+        && let Some(pid) = session
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    {
+        let pid_lookup = pid.clone();
+        let project = run_db(db, move |d| d.get_project(&pid_lookup))
+            .await
+            .map_err(|_| {
+                (
+                    "invalid_session_cwd",
+                    format!("Cannot resolve workspace directory for project {pid}"),
+                )
+            })?;
+        if project.archived_at.is_some() || is_placeholder_session_cwd(&project.path) {
+            return Err((
+                "invalid_session_cwd",
+                format!("Project {pid} has no active workspace directory"),
+            ));
+        }
+        return Ok(resolve_session_cwd_from_project(
+            None,
+            "",
+            Some(&project.path),
+        ));
+    }
+    resolve_effective_session_cwd(db, data_dir, session).await
+}
+
 #[derive(Debug, Default)]
 struct SessionProjectMetadata {
     project_name: Option<String>,
+    project_path: Option<PathBuf>,
     instructions_dir: Option<PathBuf>,
     skill_scan_dir: Option<PathBuf>,
     no_comment_policy: bool,
@@ -3173,6 +3293,7 @@ async fn resolve_session_project_metadata(
     else {
         return SessionProjectMetadata {
             project_name: None,
+            project_path: None,
             instructions_dir: cwd_fallback,
             skill_scan_dir: explicit_cwd_dir,
             no_comment_policy: false,
@@ -3181,12 +3302,16 @@ async fn resolve_session_project_metadata(
     let Ok(project) = run_db(db, move |d| d.get_project(&pid)).await else {
         return SessionProjectMetadata {
             project_name: None,
+            project_path: None,
             instructions_dir: cwd_fallback,
             skill_scan_dir: explicit_cwd_dir,
             no_comment_policy: false,
         };
     };
     let proj_path = PathBuf::from(&project.path);
+    let project_path = (project.archived_at.is_none()
+        && !is_placeholder_session_cwd(&project.path))
+    .then(|| proj_path.clone());
     let clean_proj_root = normalize_non_traversing_path(&project.path);
     let clean_worktree_root = worktree_path
         .and_then(normalize_non_traversing_path)
@@ -3211,6 +3336,7 @@ async fn resolve_session_project_metadata(
     let skill_scan_dir = bounded_cwd_dir.or(Some(proj_path));
     SessionProjectMetadata {
         project_name: Some(project.name),
+        project_path,
         instructions_dir,
         skill_scan_dir,
         no_comment_policy: project.no_comment_policy,
@@ -3745,6 +3871,7 @@ pub struct PreparedSessionTurnContext {
     pub loaded_receipt: Vec<LoadedSkillReceiptEntry>,
     pub persist_loaded_receipt: bool,
     pub turn_context_delivery: Option<PendingTurnContextDelivery>,
+    pub project_path: Option<PathBuf>,
 }
 
 impl PreparedSessionTurnContext {
@@ -3822,6 +3949,7 @@ async fn prepare_session_turn_context_with_options(
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
             turn_context_delivery: None,
+            project_path: None,
         };
     };
     let inst_policy = official.descriptor().instructions;
@@ -3832,7 +3960,26 @@ async fn prepare_session_turn_context_with_options(
         .is_some_and(|s| !s.is_empty());
     let role_lower = session.role.trim().to_ascii_lowercase();
     let project_meta = if role_lower == "orchestrator" {
-        SessionProjectMetadata::default()
+        let project_path = match session
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(pid) => {
+                let pid_owned = pid.to_string();
+                run_db(db, move |d| d.get_project(&pid_owned))
+                    .await
+                    .ok()
+                    .filter(|p| p.archived_at.is_none() && !is_placeholder_session_cwd(&p.path))
+                    .map(|p| PathBuf::from(p.path))
+            }
+            None => None,
+        };
+        SessionProjectMetadata {
+            project_path,
+            ..SessionProjectMetadata::default()
+        }
     } else {
         resolve_session_project_metadata(
             db,
@@ -3892,10 +4039,14 @@ async fn prepare_session_turn_context_with_options(
     let base_instructions = if inst_policy.channel.resolves_role_context(has_resume) {
         let (role_prompt, project_dir, inject_no_comment_policy) = match role_lower.as_str() {
             "pm" => {
+                let pm_workspace_display = project_meta
+                    .project_path
+                    .as_deref()
+                    .map(|p| p.to_string_lossy().into_owned());
                 let role = build_role_system_prompt(&RolePromptContext {
                     role: "pm",
                     project_name: project_meta.project_name.as_deref(),
-                    cwd,
+                    cwd: pm_workspace_display.as_deref().unwrap_or(cwd),
                 });
                 (
                     role,
@@ -3917,16 +4068,28 @@ async fn prepare_session_turn_context_with_options(
                 project_meta.no_comment_policy,
             ),
         };
-        let shared_instructions = EffectiveInstructions::load_for_project(
-            data_dir,
-            project_dir.as_deref(),
-            inject_no_comment_policy,
-        );
+        let running_outside_project = project_dir
+            .as_deref()
+            .is_some_and(|dir| !normalized_session_path_eq(cwd, &dir.to_string_lossy()));
+        let shared_instructions = if role_lower == "pm" && running_outside_project {
+            EffectiveInstructions::load_for_project_outside_checkout(
+                data_dir,
+                project_dir.as_deref(),
+                inject_no_comment_policy,
+            )
+        } else {
+            EffectiveInstructions::load_for_project(
+                data_dir,
+                project_dir.as_deref(),
+                inject_no_comment_policy,
+            )
+        };
         TurnInstructions::compose(role_prompt, shared_instructions)
     } else {
         TurnInstructions::empty()
     };
 
+    let project_path = project_meta.project_path;
     let Some(injection) = auto_injection else {
         return PreparedSessionTurnContext {
             instructions: base_instructions,
@@ -3934,6 +4097,7 @@ async fn prepare_session_turn_context_with_options(
             loaded_receipt: Vec::new(),
             persist_loaded_receipt: false,
             turn_context_delivery,
+            project_path,
         };
     };
 
@@ -3966,6 +4130,7 @@ async fn prepare_session_turn_context_with_options(
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
+            project_path,
         };
     }
 
@@ -3976,6 +4141,7 @@ async fn prepare_session_turn_context_with_options(
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
+            project_path,
         }
     } else {
         let needs_full_reinjection = turn_requires_full_resumed_skill_reinjection(
@@ -4001,6 +4167,7 @@ async fn prepare_session_turn_context_with_options(
             loaded_receipt: injection.loaded_receipt,
             persist_loaded_receipt: fingerprint_changed,
             turn_context_delivery,
+            project_path,
         }
     }
 }
@@ -4757,11 +4924,20 @@ async fn run_session_bot_handoff(
     let thread_id = turn.thread_id.to_string();
     let turn_id = turn.turn_id.to_string();
     let parent_invocation_id = turn.invocation_id.to_string();
-    let cwd = PathBuf::from(
-        resolve_effective_session_cwd(&runtime.db, &runtime.data_dir, turn.session)
-            .await
-            .map_err(|(code, message)| CliTurnError::new(code, message))?,
-    );
+    let cwd_str = resolve_effective_session_cwd(&runtime.db, &runtime.data_dir, turn.session)
+        .await
+        .map_err(|(code, message)| CliTurnError::new(code, message))?;
+    let cwd = PathBuf::from(&cwd_str);
+    let project_read_dir =
+        if is_bound_project && turn.session.role.trim().eq_ignore_ascii_case("pm") {
+            let read_dir =
+                resolve_session_read_workspace_dir(&runtime.db, &runtime.data_dir, turn.session)
+                    .await
+                    .map_err(|(code, message)| CliTurnError::new(code, message))?;
+            (!worktree_path_covers_cwd(&read_dir, &cwd_str)).then(|| PathBuf::from(read_dir))
+        } else {
+            None
+        };
     let body = json!({
         "content": task,
         "clientMessageId": format!("session-{}-{}", turn.session.id, turn.turn_id),
@@ -4795,6 +4971,7 @@ async fn run_session_bot_handoff(
                 thread_id,
                 turn_id,
                 cwd,
+                project_read_dir,
                 is_bound_project,
                 session_permission,
                 plan_mode,
@@ -5617,6 +5794,7 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
 
         let prepared_turn =
             prepare_session_turn_context(&db, &data_dir, &session, &preferred_cwd, &prompt).await;
+        let prepared_project_path = prepared_turn.project_path.clone();
         let mut persist_loaded_receipt = prepared_turn.persist_loaded_receipt;
         let mut loaded_receipt = prepared_turn.loaded_receipt;
         let instructions = prepared_turn.instructions;
@@ -5701,10 +5879,20 @@ pub fn spawn_session_turn(mut params: SpawnTurnParams) {
             session.account_id.as_deref(),
             session.model.clone(),
         );
-        let extra_readable_dirs: Vec<PathBuf> =
+        let mut extra_readable_dirs: Vec<PathBuf> =
             crate::chat_attachments::session_attachments_dir_if_exists(&data_dir, &session.id)
                 .into_iter()
                 .collect();
+        if (permission.profile() == ToolProfile::ReadOnlyExplorer
+            || is_pm_or_orchestrator_role(&session.role))
+            && let Some(project_dir) = prepared_project_path.as_ref()
+            && !normalized_session_path_eq(&preferred_cwd, &project_dir.to_string_lossy())
+            && !extra_readable_dirs
+                .iter()
+                .any(|existing| existing == project_dir)
+        {
+            extra_readable_dirs.push(project_dir.clone());
+        }
         let launched_transport = match provider.try_launch(&TurnRequest {
             prompt: &effective_prompt,
             resume_token: session.resume_token.as_deref(),
@@ -8456,7 +8644,7 @@ done
         );
         assert_eq!(
             super::tool_profile_for_session_role("pm"),
-            ToolProfile::WriteWorker
+            ToolProfile::ReadOnlyExplorer
         );
         assert_eq!(
             super::tool_profile_for_session_role("worker"),
@@ -10400,7 +10588,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let (supervised_sess, _) = db
             .create_session(&json!({
                 "provider": "claude",
-                "role": "pm",
+                "role": "worker",
                 "autonomy": "supervised",
                 "cwd": dir.display().to_string()
             }))
@@ -10413,7 +10601,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let (auto_sess, _) = db
             .create_session(&json!({
                 "provider": "codex",
-                "role": "pm",
+                "role": "worker",
                 "autonomy": "auto",
                 "cwd": dir.display().to_string()
             }))
@@ -10426,7 +10614,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let (full_sess, _) = db
             .create_session(&json!({
                 "provider": "claude",
-                "role": "pm",
+                "role": "worker",
                 "autonomy": "full",
                 "cwd": dir.display().to_string()
             }))
@@ -10434,6 +10622,21 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert_eq!(
             resolve_turn_permission_policy(&full_sess, ToolProfile::WriteWorker),
             TurnPermissionPolicy::FullBypass
+        );
+
+        let (pm_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "pm",
+                "autonomy": "full",
+                "cwd": dir.display().to_string()
+            }))
+            .expect("pm session");
+        let pm_profile = super::effective_session_tool_profile(&pm_sess);
+        assert_eq!(pm_profile, ToolProfile::ReadOnlyExplorer);
+        assert_eq!(
+            resolve_turn_permission_policy(&pm_sess, pm_profile),
+            TurnPermissionPolicy::ReadOnly
         );
 
         let claude_auto = build_cli_turn_invocation(&CliTurnInvocationInput {
@@ -10734,7 +10937,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .create_session(&json!({
                 "projectId": proj.id,
                 "provider": "claude",
-                "role": "pm",
+                "role": "worker",
                 "cwd": project_dir.display().to_string(),
             }))
             .expect("create omitted human session")
@@ -11045,6 +11248,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .create_session(&json!({
                 "projectId": proj.id,
                 "provider": "claude",
+                "role": "worker",
                 "autonomy": "supervised",
                 "cwd": project_dir.display().to_string(),
             }))
@@ -11063,6 +11267,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .create_session(&json!({
                 "projectId": proj.id,
                 "provider": "claude",
+                "role": "worker",
                 "startedBy": { "kind": "cron" },
                 "cwd": project_dir.display().to_string(),
             }))
@@ -11665,7 +11870,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .create_session(&json!({
                 "projectId": proj.id,
                 "provider": "claude",
-                "role": "pm",
+                "role": "worker",
                 "cwd": dir.display().to_string(),
             }))
             .expect("session");

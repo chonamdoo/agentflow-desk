@@ -820,6 +820,23 @@ pub fn load_effective_instructions_with_options(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
 ) -> Option<String> {
+    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, false)
+}
+
+pub fn load_effective_instructions_outside_checkout(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    no_comment_policy: bool,
+) -> Option<String> {
+    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, true)
+}
+
+fn load_effective_instructions_inner(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    no_comment_policy: bool,
+    include_repo_instruction_files: bool,
+) -> Option<String> {
     let mut sections = Vec::new();
     let (_, style_prompt) = load_active_response_style(data_dir);
     if let Some(style) = style_prompt {
@@ -846,6 +863,27 @@ pub fn load_effective_instructions_with_options(
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 sections.push(format!("[Project Instructions]\n{trimmed}"));
+            }
+        }
+        if include_repo_instruction_files {
+            let agents_text =
+                read_regular_utf8_guarded(&proj_dir.join("AGENTS.md"), Some(proj_dir))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            if let Some(ref agents) = agents_text {
+                sections.push(format!("[Project AGENTS.md]\n{agents}"));
+            }
+            let claude_text =
+                read_regular_utf8_guarded(&proj_dir.join("CLAUDE.md"), Some(proj_dir))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            if let Some(claude) = claude_text {
+                let delegates_to_agents = agents_text
+                    .as_deref()
+                    .is_some_and(|agents| claude == "@AGENTS.md" || claude == agents);
+                if !delegates_to_agents {
+                    sections.push(format!("[Project CLAUDE.md]\n{claude}"));
+                }
             }
         }
     }
@@ -2278,6 +2316,55 @@ mod tests {
             load_effective_instructions(&data_dir, Some(&project_dir)),
             None
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_effective_instructions_outside_checkout_includes_non_symlink_agents_and_claude_md() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("outside-checkout-inst");
+        let data_dir = root.join("data");
+        let project_dir = root.join("project");
+        let outside = root.join("secret.md");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(project_dir.join(".agent-flow")).unwrap();
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"responseStyle":{"preset":"none","customText":""}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project_instructions_path(&project_dir),
+            "AF project instruction.",
+        )
+        .unwrap();
+        fs::write(project_dir.join("AGENTS.md"), "Repo AGENTS sentinel rule.").unwrap();
+        fs::write(project_dir.join("CLAUDE.md"), "Repo CLAUDE sentinel rule.").unwrap();
+
+        let loaded =
+            load_effective_instructions_outside_checkout(&data_dir, Some(&project_dir), false)
+                .expect("outside checkout instructions");
+        assert!(loaded.contains("[Project Instructions]\nAF project instruction."));
+        assert!(loaded.contains("[Project AGENTS.md]\nRepo AGENTS sentinel rule."));
+        assert!(loaded.contains("[Project CLAUDE.md]\nRepo CLAUDE sentinel rule."));
+
+        fs::write(project_dir.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+        let deduped =
+            load_effective_instructions_outside_checkout(&data_dir, Some(&project_dir), false)
+                .expect("deduped");
+        assert!(deduped.contains("[Project AGENTS.md]\nRepo AGENTS sentinel rule."));
+        assert!(!deduped.contains("[Project CLAUDE.md]"));
+
+        fs::write(&outside, "SYMLINK_SECRET").unwrap();
+        fs::remove_file(project_dir.join("CLAUDE.md")).unwrap();
+        symlink(&outside, project_dir.join("CLAUDE.md")).unwrap();
+        let no_sym =
+            load_effective_instructions_outside_checkout(&data_dir, Some(&project_dir), false)
+                .expect("symlink ignored");
+        assert!(!no_sym.contains("SYMLINK_SECRET"));
 
         let _ = fs::remove_dir_all(&root);
     }
