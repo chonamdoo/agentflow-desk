@@ -826,13 +826,7 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
     if matches!(phase, PH_PASS1 | PH_PASS2 | PH_SYNTHESIS) {
         match s[I_SUBSTEP] {
             SUB_READY => {
-                let mut ok_base = *s;
-                if ok_base[I_PROACTIVE_PEND] == 1 {
-                    ok_base[I_NOTICE_EMITTED] = 1;
-                    ok_base[I_TARGET_EXEC_OK] = 1;
-                    ok_base[I_PROACTIVE_PEND] = 0;
-                }
-                transition_after_parent_pass_ok(&mut out, &ok_base, cfg);
+                transition_after_parent_pass_ok(&mut out, s, cfg);
 
                 if phase == PH_PASS1 && s[I_DEEP] == 0 && s[I_RESEEDED] == 0 {
                     let mut reseed = *s;
@@ -882,11 +876,7 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
                 step_failover_loop(&mut out, s, false, cfg);
             }
             SUB_BACKUP_RUN => {
-                let mut ok_base = *s;
-                ok_base[I_NOTICE_EMITTED] = 1;
-                ok_base[I_TARGET_EXEC_OK] = 1;
-                ok_base[I_PROACTIVE_PEND] = 0;
-                transition_after_parent_pass_ok(&mut out, &ok_base, cfg);
+                transition_after_parent_pass_ok(&mut out, s, cfg);
 
                 let mut rl = *s;
                 rl[I_SUBSTEP] = SUB_FAILOVER;
@@ -960,10 +950,7 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
                 step_failover_loop(&mut out, s, true, cfg);
             }
             SUB_BACKUP_RUN => {
-                let mut ok_mid = *s;
-                ok_mid[I_NOTICE_EMITTED] = 1;
-                ok_mid[I_TARGET_EXEC_OK] = 1;
-                let ok_syn = enter_synthesis_from_subagent(&ok_mid, cfg);
+                let ok_syn = enter_synthesis_from_subagent(s, cfg);
                 out.push(Step {
                     label: format!("env:SubagentBackupOk(acc={})->Synthesis", s[I_SUB_ACC]),
                     kind: StepKind::Env,

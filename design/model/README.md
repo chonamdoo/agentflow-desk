@@ -11,6 +11,10 @@
 - `factory_loop_output.txt`: `factory_loop_model`의 출력이다.
 - `src/bin/failover_model.rs`: 복수 계정 페일오버 안 B 상태 기계(`F1`–`F7`, 4개 교차 단계 전이, 변이 15개)다(`SPEC/CONTRACTS.md` §26.7, `ADR-0028`, #322).
 - `failover_output.txt`: `failover_model`의 출력이다.
+- `src/bin/resume_reseed_model.rs`: 1:1 봇 `--resume` 선행 삭제(pre-clear)·에포크 펜스·`TurnOrderRegistry` 직렬화·재시드 프로토콜 모델(`V1`–`V7`, 변이 8개)이다.
+- `src/bin/stream_fanout_model.rs`: 실시간 스트림 팬아웃(구독-선행 리플레이·페이지 배출·Lagged 복구), 단조 `estop_epoch`, `TerminalProgressGate`, 유한 봇 세마포어 4개 상태 기계(변이 16개)다.
+- `coverage.tsv`: 전체 9개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
+- `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
 
 ## 실행
 
@@ -26,6 +30,9 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin factory_loop_m
 diff /tmp/fl.txt design/model/factory_loop_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin failover_model > /tmp/fo.txt; echo "rc=$?"
 diff /tmp/fo.txt design/model/failover_output.txt && echo SAME
+cargo run --release --manifest-path design/model/Cargo.toml --bin resume_reseed_model
+cargo run --release --manifest-path design/model/Cargo.toml --bin stream_fanout_model
+cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
 ## 무엇을 보는가
@@ -184,7 +191,7 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin failover_mode
 
 | 모델 동작 / 불변식 | 대응 코드 파일 및 함수 (`20a66f477`) |
 |---|---|
-| `F1` 교차 단계 1 (`proactive` → `single`/`pass1`·`single:reseed`) `TurnFailoverHistory` 보존 | `bot_chat_runner.rs`: `TurnFailoverHistory::record`, `SubagentPoolResolution::begin_failover`, `claim_candidate`, `resolve_subagent_pool_on_db`, `run_bot_passes` (`PH_PROACTIVE` → `run_pass_with_failover_and_evidence` / `single:reseed`) |
+| `F1` 교차 단계 1 (`proactive` → `single`/`pass1`·`single:reseed`) `TurnFailoverHistory` 보존 | `bot_chat_runner.rs`: `TurnFailoverHistory::record`, `SubagentPoolResolution::begin_failover`, `claim_candidate`, `resolve_subagent_pool_on_db`, `run_bot_passes` (`pool.primary_limited` (`bot_chat_runner.rs:5734`) → `run_pass_with_failover_and_evidence` / `single:reseed`) |
 | `F1` 교차 단계 2 (`pass1` → `pass2`) `TurnFailoverHistory` 보존 | `bot_chat_runner.rs`: `run_bot_passes` (`pass1` `&mut pool` → `pass2` `&mut pool`), `SubagentPoolResolution::begin_failover` |
 | `F1`·`F7` 교차 단계 3 (메인 → `subagent`) `TurnFailoverHistory`·정책 상속 | `bot_chat_runner.rs`: `run_subagent_fanout_and_synthesis` (`pool.clone()`), `run_single_subagent_task` (`pool.begin_failover`, `eligible_candidates`, `claim_candidate`) |
 | `F1` 교차 단계 4 (팬아웃 → `synthesis`) `TurnFailoverHistory` 보존 | `bot_chat_runner.rs`: `run_subagent_fanout_and_synthesis` (`run_pass_with_failover(..., phase: "synthesis")`) |
@@ -195,6 +202,65 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin failover_mode
 | `F6` 홉 상한 및 백업 소진 시 무루프 즉시 중단 | `bot_chat_runner.rs`: `eligible_candidates`, `run_pass_with_failover_and_evidence` (`all_exhausted` 즉시 `Err` 반환), `run_single_subagent_task` |
 | `F7` 하위 에이전트 페일오버 이력·정책 상속 | `bot_chat_runner.rs`: `run_subagent_fanout_and_synthesis` (`let mut pool_owned = pool.clone()`), `run_single_subagent_task`; `account_failover_bot_e2e.rs`: `subagent_task_respects_same_provider_opt_in_gate` |
 | 실제 코드 반례 재현 시험(`#322` R1 B1) | `bot_chat_runner.rs`: `turn_failover_history_blocks_cross_phase_reentry_into_opt_in_off_provider`; `account_failover_bot_e2e.rs`: `cross_phase_proactive_to_reactive_failover_blocks_opt_in_off_provider_reentry`, `deep_drill_cross_phase_failover_blocks_opt_in_off_reentry_and_formats_cross_provider_copy` |
+
+## 1:1 봇 재시드 모델 (`src/bin/resume_reseed_model.rs`)
+
+1:1 봇 대화의 선행 삭제(pre-clear) fail-safe `--resume` 재시드 프로토콜(`V1`–`V7`, 변이 8개)을 검증한다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin resume_reseed_model
+cargo test --manifest-path design/model/Cargo.toml --bin resume_reseed_model
+```
+
+| 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
+|---|---|---|---|---|---|
+| 1 | `consume_bot_conversation_resume_token` 선행 삭제, 완료 시에만 토큰 회전, `resume_epoch` 펜스, `TurnOrderRegistry` 직렬화, 바인딩 해시 검증, 무부작용 단일 재시도, `estop` 차단 | 6,032 | 24,094 | V1 V2 V3 V4 V5 V6 V7 (반례 0, 순환 0) | 8 / 8 |
+
+## 실시간 스트림 팬아웃 모델 (`src/bin/stream_fanout_model.rs`)
+
+실시간 SSE/WS 스트림 팬아웃, 단조 `estop_epoch`, `TerminalProgressGate`, 유한 봇 세마포어 4개 상태 기계(변이 16개)를 검증한다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin stream_fanout_model
+```
+
+| 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
+|---|---|---|---|---|---|
+| 1 | Subscribe-before-replay + 페이지 배출 + Lagged 복구 + 클라이언트 중복 제거 + 스냅샷 커서 비선진 | 221 | 386 | F1 F2 F3 F4 (반례 0, 순환 0) | 5 / 5 |
+| 2 | 단조 `estop_epoch` (동일 ms 이중 토글 펜스·원자적 커밋 펜스) | 73 | 94 | E1 E2 (반례 0, 순환 0) | 3 / 3 |
+| 3 | `TerminalProgressGate` (종결 전/후 에페메랄 하트비트 역전 차단·종결 이벤트 보장) | 38 | 94 | T1 T2 T3 T4 (반례 0, 순환 0) | 3 / 3 |
+| 4 | Bounded Bot Semaphore (동시성 상한·완료/취소/실패 시 허가증 무누출·이중 해제 방지) | 279 | 840 | B1 B2 B3 B4 (반례 0, 순환 0) | 5 / 5 |
+
+## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
+
+`design/model/coverage.tsv`가 저장소의 모든 9개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
+
+```sh
+cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
+cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --strict
+cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
+```
+
+| 모델 | `sync_commit` | 로컬 커버 파일 (요약) | 핵심 함수 / 심볼 | 외부 경계 (`external_repo:`) | 현재 상태 (`1837b60db`) |
+|---|---|---|---|---|---|
+| `abort_model` | `1837b60db` | `features/af_cli/cli.rs`, `tests/af_abort_target.rs` | `pinned_target_argv`, `build_af_op_argv` | `external_repo:agentFlow/crates/af-cli/src/{control,lifecycle,review,scope}.rs`, `af-sandbox/src/supervise.rs` | 동기화됨 |
+| `gates_model` | `1837b60db` | `boot_hold.rs`, `features/af_cli/cli.rs`, `tests/host_boot_hold_and_adopt.rs` | `is_boot_hold_blocked_autonomy_mode`, `is_boot_hold_blocked_start_path`, `hold_mode_flag` | `external_repo:agentFlow/crates/af-cli/src/{control,lifecycle,scope}.rs` | 동기화됨 |
+| `qa_lease_model` | `1837b60db` | `af-desk-db/src/qa_nodes_leases.rs`, `af-qa-node/src/{journal,runner}.rs`, `tests/qa_node_lease_and_room_dedup.rs` | `claim_qa_job`, `start_qa_job_lease`, `report_qa_attempt_with_evidence`, `JobJournal::reserve_exclusive`, `QaNodeRunner::recover_stale_journals` | 없음 | 동기화됨 |
+| `custom_workflow_model` | `1837b60db` | `features/af_cli/compositions.rs`, `tests/batch2_control_crud.rs` | `CUSTOM_WORKFLOW_CAPABILITY`, `read_kit_and_active_runs`, `run_decl_check_on_file`, `handle_put` | `external_repo:agentFlow/crates/af-cli/src/{start,lifecycle}.rs` | 동기화됨 |
+| `review_gate_model` | `1837b60db` | `af-review-gate/src/{rounds,judge,submission,disposition,breaker,position,tier,eligibility,policy,conform}.rs`, `tests/review_gate.rs` | `apply_round_event`, `MAX_REVIEW_ROUNDS`, `evaluate_breaker`, `ModelOracle` | 없음 | 동기화됨 |
+| `factory_loop_model` | `54a03444d` | `af-factory-core/src/{state,events,plan,checks,limits,metrics}.rs`, `factory/loop_task.rs`, `tests/state_machine_and_plan.rs` | `events::next`, `handle_start_deferred`, `handle_run_done`, `plan::plan` | 없음 | **인지된 드리프트** (`1837b60db`까지): `724324576`(`StartDeferred`)·`e51325882`(`loop_task.rs`) 반영 후속 모델 갱신 대기 |
+| `failover_model` | `20a66f477` | `af-desk-db/src/settings.rs`, `account_failover.rs`, `bot_chat_runner.rs`, `tests/account_failover_bot_e2e.rs` | `is_bot_failover_candidate_allowed`, `TurnFailoverHistory::record`, `run_bot_passes` | 없음 | 동기화됨 |
+| `resume_reseed_model` | `1837b60db` | `af-desk-db/src/write_bots.rs`, `af-desk-db/tests/bot_resume_reseed.rs`, `bot_chat_runner.rs`, `turn_order.rs`, `tests/bot_resume_reseed_e2e.rs` | `consume_bot_conversation_resume_token`, `complete_bot_chat_message_and_rotate_resume`, `TurnOrderRegistry` | 없음 | 동기화됨 |
+| `stream_fanout_model` | `1837b60db` | `event_hub.rs`, `realtime/{sse_streams,ws_hub}.rs`, `af-desk-db/src/write_bots.rs`, `bot_chat_runner.rs`, `tests/stream_drain_resilience.rs` | `Batch4State::subscribe`, `handle_ag_ui_stream`, `TerminalProgressGate`, `set_estop`, `shared_bot_turn_semaphore` | 없음 | 동기화됨 |
+
+## Rust 모델(pstack) 작성·유지 절차
+
+1. **실제 코드 먼저 확인**: 새 모델을 만들거나 기존 모델을 고칠 때는 추정하지 않고 대응하는 실제 Rust 파일·함수·분기 조건을 먼저 읽는다.
+2. **커버리지 기록과 `sync_commit` 갱신**: 모델이 다루는 로컬 파일·함수를 `design/model/coverage.tsv`와 이 `README.md`에 함께 적고, 외부 저장소(`agentFlow`) 코드는 `external_repo:` 접두사로 경계를 명시한다. `sync_commit`은 모델과 실제 코드가 일치함을 확인한 커밋 SHA로 기록한다.
+3. **성질 비약화 및 변이 검증**: 안전성·활성 성질을 약하게 만들거나 skip하지 않는다. 새 가드를 추가하면 해당 가드를 끄는 변이(mutation)를 함께 넣어 기대한 반례가 실제로 검출되는지 확인한다.
+4. **반례의 실제 코드 재현**: 모델 탐색에서 반례가 나오면 곧바로 버그로 단정하지 않고, 먼저 실제 코드에 대한 재현 테스트로 리플레이해 진짜 결함인지 모델 추상화 오차인지 판별한다.
+5. **드리프트 점검**: 커버 대상 파일을 변경한 뒤에는 `cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift`를 실행한다. `"verification drift vs. code change"`가 출력되면 변경 diff를 검토해 모델을 갱신(또는 불변식 유지 확인)하고 전수 탐색·변이 검증을 다시 통과시킨 뒤 `sync_commit`을 올린다.
+6. **`AGENTS.md` §5 불변**: 중단 절차를 바꿀 때는 코드보다 먼저 `design/model/src/bin/abort_model.rs`를 고치고 `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model`로 반례 0을 확인하는 규칙을 그대로 유지한다.
 
 ## 설계가 바뀔 때
 
