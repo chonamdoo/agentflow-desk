@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
+use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -16,8 +17,8 @@ use crate::local_sites::LocalSitesHarness;
 use crate::sandbox::{OutOfProcessSandbox, RunnerPaths, SANDBOX_TOKEN, SandboxLaunchConfig};
 use crate::schema::LocalSiteKind::{self, LocalFakeBlog, LocalFakeEditor, LocalResearchFixtures};
 use crate::schema::{
-    AfRecordingAssert, FakeControl, FakeProviderSpec, GhRecordingAssert, JourneySpec, JourneyTier,
-    RecordingAssert, SUPPORTED_PROVIDERS, SiteAssert, StepTier,
+    AfRecordingAssert, FakeControl, FakeProviderSpec, FileAssert, GhRecordingAssert, JourneySpec,
+    JourneyTier, RecordingAssert, SUPPORTED_PROVIDERS, SiteAssert, StepTier,
 };
 use crate::ws_db::{WsClientPool, check_db_assert};
 
@@ -51,7 +52,8 @@ fn subst_val(
             if let Some(key) = s.strip_prefix('$')
                 && !key.contains('$')
                 && let Some(jv) = jvars.get(key)
-                && (jv.is_number() || jv.is_boolean())
+                && !jv.is_string()
+                && !jv.is_null()
             {
                 return jv.clone();
             }
@@ -127,16 +129,43 @@ fn check_recording(
         return Err(format!("{step}: resumeToken {:?}", r.resume_token));
     }
     let has_any = |hs: &[String], needle: &str| hs.iter().any(|x| x.contains(needle));
-    if let Some(f) = e
-        .sandbox_flags_contains
-        .iter()
-        .find(|f| !has_any(&r.sandbox_flags, f))
-    {
-        return Err(format!("{step}: missing flag '{f}'"));
+    for f in &e.sandbox_flags_contains {
+        let exp = subst_str(f, vars);
+        if !has_any(&r.sandbox_flags, &exp) {
+            return Err(format!("{step}: missing flag '{exp}'"));
+        }
+    }
+    for f in &e.sandbox_flags_not_contains {
+        let bad = subst_str(f, vars);
+        if has_any(&r.sandbox_flags, &bad) {
+            return Err(format!("{step}: forbidden flag '{bad}'"));
+        }
     }
     let mut d_it = e.readable_dirs_contains.iter().map(|d| subst_str(d, vars));
     if let Some(d) = d_it.find(|s| !has_any(&r.readable_dirs, s)) {
         return Err(format!("{step}: missing dir '{d}'"));
+    }
+    let cwd = r.cwd.as_deref().unwrap_or("");
+    for needle in &e.cwd_contains {
+        let exp = subst_str(needle, vars);
+        if !cwd.contains(&exp) {
+            return Err(format!("{step}: cwd '{cwd}' missing '{exp}'"));
+        }
+    }
+    for needle in &e.cwd_not_contains {
+        let bad = subst_str(needle, vars);
+        if cwd.contains(&bad) {
+            return Err(format!("{step}: cwd '{cwd}' contained forbidden '{bad}'"));
+        }
+    }
+    for tool in &e.mcp_calls_contains {
+        let exp = subst_str(tool, vars);
+        if !r.mcp_calls.iter().any(|c| c == &exp) {
+            return Err(format!(
+                "{step}: missing mcp call '{exp}' in {:?}",
+                r.mcp_calls
+            ));
+        }
     }
     Ok(())
 }
@@ -418,6 +447,9 @@ fn apply_fake_control(
     } else {
         None
     };
+    if let Some(trf) = &fc.touch_repo_file {
+        sb.write_repo_file(&trf.repo, &trf.rel_path, &trf.content)?;
+    }
     if committed_sha.is_some() || fc.af_board_mode.is_some() {
         update_af_board_state(&fake_dir, |board| {
             if let Some(sha) = &committed_sha {
@@ -490,6 +522,96 @@ fn check_site(step: &str, sites: &LocalSitesHarness, sa: &SiteAssert) -> Result<
     Ok(())
 }
 
+fn check_file_assert_in_root(
+    step: &str,
+    sb_root: &Path,
+    raw: &str,
+    fa: &FileAssert,
+    vars: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let canon_root =
+        std::fs::canonicalize(sb_root).map_err(|e| format!("{step}: canon root: {e}"))?;
+    let p = std::path::PathBuf::from(raw);
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{step}: fileAssert parent traversal '{raw}'"));
+    }
+    let rel = if !p.is_absolute() {
+        p
+    } else if let Ok(r) = p.strip_prefix(sb_root) {
+        r.to_path_buf()
+    } else if let Ok(r) = p.strip_prefix(&canon_root) {
+        r.to_path_buf()
+    } else {
+        return Err(format!("{step}: fileAssert outside sandbox '{raw}'"));
+    };
+    let mut comps = rel.components().peekable();
+    if comps.peek().is_none() || !comps.all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return Err(format!("{step}: invalid fileAssert path '{raw}'"));
+    }
+    let mut cur = canon_root.clone();
+    for comp in rel.components() {
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("{step}: symlink blocked in fileAssert '{raw}'"));
+                }
+                if !std::fs::canonicalize(&cur)
+                    .map_err(|e| format!("{step}: canon '{}': {e}", cur.display()))?
+                    .starts_with(&canon_root)
+                {
+                    return Err(format!("{step}: path escapes sandbox '{raw}'"));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if fa.exists {
+                    return Err(format!("{step}: fileAssert '{}' missing", cur.display()));
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(format!("{step}: stat '{}': {err}", cur.display())),
+        }
+    }
+    if !fa.exists {
+        return Err(format!(
+            "{step}: fileAssert '{}' unexpectedly exists",
+            cur.display()
+        ));
+    }
+    let meta = std::fs::symlink_metadata(&cur)
+        .map_err(|e| format!("{step}: stat '{}': {e}", cur.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{step}: fileAssert '{}' is not a file", raw));
+    }
+    let body = std::fs::read_to_string(&cur)
+        .map_err(|e| format!("{step}: read '{}': {e}", cur.display()))?;
+    for n in &fa.contains {
+        let exp = subst_str(n, vars);
+        if !body.contains(&exp) {
+            return Err(format!("{step}: file '{}' missing '{exp}'", raw));
+        }
+    }
+    for n in &fa.not_contains {
+        let bad = subst_str(n, vars);
+        if body.contains(&bad) {
+            return Err(format!("{step}: file '{}' contained '{bad}'", raw));
+        }
+    }
+    Ok(())
+}
+
+fn check_file_assert(
+    step: &str,
+    sb: &OutOfProcessSandbox,
+    fa: &FileAssert,
+    vars: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let raw = subst_str(&fa.path, vars);
+    check_file_assert_in_root(step, &sb.root, &raw, fa, vars)
+}
+
 fn build_cfg(
     label: String,
     spec: Option<&JourneySpec>,
@@ -515,6 +637,7 @@ fn build_cfg(
         cfg.fake_gh_prs = s.fixtures.fake_gh_prs.clone();
         cfg.seed_profile_dirs = s.fixtures.seed_profile_dirs.clone();
         cfg.git_repos = s.fixtures.git_repos.clone();
+        cfg.stage_skills = s.fixtures.stage_skills.clone();
     }
     cfg
 }
@@ -542,7 +665,8 @@ pub async fn run_journey_t0(
     if !spec.tiers.contains(&JourneyTier::T0Fake) {
         return Err(format!("journey '{}' does not support T0_fake", spec.id));
     }
-    let sites = LocalSitesHarness::start(&spec.fixtures.local_sites).await?;
+    let sites =
+        LocalSitesHarness::start(&spec.fixtures.local_sites, paths.fixtures_dir.clone()).await?;
     let mut sb =
         OutOfProcessSandbox::start(build_cfg(spec.id.to_ascii_lowercase(), Some(spec), paths))
             .await?;
@@ -555,8 +679,54 @@ pub async fn run_journey_t0(
         );
     }
     vars.insert("DATA_DIR".into(), sb.path("data").display().to_string());
-    let mut ws = WsClientPool::connect_all(sb.port, &spec.clients).await?;
+    vars.insert(
+        "WS_ROOT".into(),
+        sb.path("data-workspaces").display().to_string(),
+    );
+    vars.insert("SANDBOX_HOME".into(), sb.path("home").display().to_string());
+    let canon_root = std::fs::canonicalize(&sb.root).unwrap_or_else(|_| sb.root.clone());
+    vars.insert(
+        "CANON_DATA_DIR".into(),
+        canon_root.join("data").display().to_string(),
+    );
+    vars.insert(
+        "CANON_SANDBOX_HOME".into(),
+        canon_root.join("home").display().to_string(),
+    );
+    if let Some(main_repo) = sb.repos.get("main") {
+        let canon_repo =
+            std::fs::canonicalize(main_repo).unwrap_or_else(|_| main_repo.to_path_buf());
+        vars.insert("CANON_REPO_MAIN".into(), canon_repo.display().to_string());
+    }
     let mut jvars = BTreeMap::new();
+    for (id, info) in &sb.staged_skills {
+        let key = id.to_ascii_uppercase().replace('-', "_");
+        vars.insert(format!("SKILL_DIR_{key}"), info.dir.display().to_string());
+        vars.insert(format!("SKILL_TREE_SHA_{key}"), info.tree_sha256.clone());
+        vars.insert(
+            format!("SKILL_INSTR_BYTES_{key}"),
+            info.instructions_bytes.to_string(),
+        );
+        jvars.insert(
+            format!("SKILL_INSTR_BYTES_{key}"),
+            json!(info.instructions_bytes),
+        );
+        jvars.insert(format!("SKILL_MANIFEST_{key}"), info.manifest.clone());
+        if let Some(bind) = &info.script_binding_sha256 {
+            vars.insert(format!("SKILL_SCRIPT_BIND_{key}"), bind.clone());
+        }
+    }
+    if !spec.fixtures.fake_script.is_empty() {
+        let val = subst_val(
+            &serde_json::to_value(&spec.fixtures.fake_script).map_err(|e| e.to_string())?,
+            &vars,
+            &jvars,
+        );
+        let bytes = serde_json::to_vec(&val).map_err(|e| e.to_string())?;
+        atomic_write_bytes(&sb.path("fake/fake-script.json"), &bytes)?;
+    }
+    let mut ws = WsClientPool::connect_all(sb.port, &spec.clients).await?;
+    let mut site_cookies: BTreeMap<String, String> = BTreeMap::new();
     let mut executed = 0usize;
 
     let res = async {
@@ -614,9 +784,25 @@ pub async fn run_journey_t0(
                     .map(|ms| Instant::now() + Duration::from_millis(ms));
                 let resp = loop {
                     let (st, resp) = if path.starts_with("http://") {
-                        sb.request_url(m.clone(), &path, body.clone(), false)
+                        let origin = url::Url::parse(&path)
+                            .ok()
+                            .map(|u| {
+                                format!(
+                                    "{}:{}",
+                                    u.host_str().unwrap_or(""),
+                                    u.port_or_known_default().unwrap_or(80)
+                                )
+                            })
+                            .unwrap_or_default();
+                        let ck = site_cookies.get(&origin).map(String::as_str);
+                        let (st, new_ck, resp) = sb
+                            .request_url_with_cookie(m.clone(), &path, ck, body.clone())
                             .await
-                            .map_err(|e| format!("{}: {e:?}", step.id))?
+                            .map_err(|e| format!("{}: {e:?}", step.id))?;
+                        if let Some(c) = new_ck {
+                            site_cookies.insert(origin, c);
+                        }
+                        (st, resp)
                     } else {
                         sb.request(m.clone(), &path, body.clone()).await?
                     };
@@ -709,6 +895,22 @@ pub async fn run_journey_t0(
                         let min_at = resp["updatedAt"].as_str().unwrap_or("");
                         sb.wait_for_factory_tick(pid, min_at).await?;
                     }
+                    Some("botRun") => {
+                        let bid = resp["botId"]
+                            .as_str()
+                            .or_else(|| vars.get("VAR_BOT_ID").map(String::as_str))
+                            .ok_or("missing botId")?;
+                        let rid = resp["runId"].as_str().ok_or("missing runId")?;
+                        let run = sb.wait_for_bot_run_terminal(bid, rid).await?;
+                        let state = run["state"].as_str().unwrap_or("");
+                        check_terminal_status(
+                            &step.id,
+                            "botRun",
+                            state,
+                            api.expect_terminal_status.as_deref(),
+                            "DONE",
+                        )?;
+                    }
                     _ => {}
                 }
                 last = resp;
@@ -753,6 +955,9 @@ pub async fn run_journey_t0(
             if let Some(sa) = &step.site_assert {
                 check_site(&step.id, &sites, sa)?;
             }
+            for fa in &step.file_assert {
+                check_file_assert(&step.id, &sb, fa, &vars)?;
+            }
         }
         Ok::<_, String>(sb.read_invocations()?.len())
     }
@@ -784,7 +989,7 @@ pub async fn serve_for_l2(
     exit_with_stdin: bool,
 ) -> Result<(), String> {
     let kinds = spec.map_or_else(|| ALL_SITES.to_vec(), |s| s.fixtures.local_sites.clone());
-    let sites = LocalSitesHarness::start(&kinds).await?;
+    let sites = LocalSitesHarness::start(&kinds, paths.fixtures_dir.clone()).await?;
     let sb = OutOfProcessSandbox::start(build_cfg("serve-l2".into(), spec, paths)).await?;
     let repos: BTreeMap<_, _> = sb
         .repos
@@ -879,5 +1084,63 @@ mod tests {
             Some("proj-99")
         );
         assert_eq!(extract_project_id_from_path("/api/factory/overview"), None);
+    }
+
+    #[test]
+    fn file_assert_rejects_ancestor_and_leaf_symlinks() {
+        let base = std::env::temp_dir().join(format!("af-file-assert-{}", std::process::id()));
+        let sb_root = base.join("sandbox");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(sb_root.join("data")).expect("sb");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::fs::write(outside.join("secret.txt"), "HOST_SECRET\n").expect("secret");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, sb_root.join("data/link-dir")).expect("sym dir");
+            std::os::unix::fs::symlink(
+                outside.join("secret.txt"),
+                sb_root.join("data/leaf-link.txt"),
+            )
+            .expect("sym leaf");
+        }
+        let vars = BTreeMap::new();
+        let read_fa = FileAssert {
+            path: "data/link-dir/secret.txt".into(),
+            exists: true,
+            contains: vec!["HOST_SECRET".into()],
+            not_contains: vec![],
+        };
+        assert!(check_file_assert_in_root("t1", &sb_root, &read_fa.path, &read_fa, &vars).is_err());
+        let absent_dir_fa = FileAssert {
+            path: "data/link-dir/secret.txt".into(),
+            exists: false,
+            contains: vec![],
+            not_contains: vec![],
+        };
+        assert!(
+            check_file_assert_in_root("t2", &sb_root, &absent_dir_fa.path, &absent_dir_fa, &vars)
+                .is_err()
+        );
+        let absent_leaf_fa = FileAssert {
+            path: "data/leaf-link.txt".into(),
+            exists: false,
+            contains: vec![],
+            not_contains: vec![],
+        };
+        assert!(
+            check_file_assert_in_root("t3", &sb_root, &absent_leaf_fa.path, &absent_leaf_fa, &vars)
+                .is_err()
+        );
+        let ok_absent = FileAssert {
+            path: "data/missing.txt".into(),
+            exists: false,
+            contains: vec![],
+            not_contains: vec![],
+        };
+        assert!(
+            check_file_assert_in_root("t4", &sb_root, &ok_absent.path, &ok_absent, &vars).is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

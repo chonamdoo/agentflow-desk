@@ -1,0 +1,239 @@
+{
+  "schemaVersion": 1,
+  "id": "U05-multi-bot-pipeline",
+  "title": "그룹 룸 다중 봇 파이프라인: Claude → Codex → AGY 순차 핸드오프·replyTarget·advance·모델 기록 검증",
+  "category": "usecase",
+  "ciBucket": "ci2",
+  "tiers": ["T0_fake"],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [{ "name": "main", "initialFiles": { "README.md": "# u5 pipeline\n" } }],
+    "localSites": [],
+    "fakeProviders": { "claude": { "mode": "ok" }, "codex": { "mode": "ok" }, "agy": { "mode": "ok" } },
+    "fakeScript": [
+      {
+        "provider": "claude",
+        "promptContains": "U5_PIPELINE_SEED",
+        "action": "ok",
+        "responseText": "U5_WRITER_OUT: Initial article drafted.\n<handoff to=\"u5-editor\" brief=\"U5_STAGE_1_DRAFT: Polish structure and clarity\"/>"
+      },
+      {
+        "provider": "codex",
+        "promptContains": "U5_WRITER_OUT",
+        "action": "ok",
+        "responseText": "U5_EDITOR_OUT: Structure refined and ready for publishing."
+      },
+      {
+        "provider": "agy",
+        "promptContains": "U5_STAGE3_PUBLISH",
+        "action": "ok",
+        "responseText": "U5_PUBLISHER_OUT: Final checklist and metadata complete."
+      }
+    ]
+  },
+  "clients": ["clientA", "clientB"],
+  "steps": [
+    {
+      "id": "u5-create-writer",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "1단계 작성 봇(Claude)을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "u5-writer",
+          "slug": "u5-writer",
+          "displayName": "U5 Writer",
+          "role": "writer",
+          "agentHarness": "claude",
+          "model": "claude-sonnet-4-6",
+          "instructionsMd": "Draft content and hand off to u5-editor."
+        }
+      }
+    },
+    {
+      "id": "u5-create-editor",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "2단계 편집 봇(Codex)을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "u5-editor",
+          "slug": "u5-editor",
+          "displayName": "U5 Editor",
+          "role": "editor",
+          "agentHarness": "codex",
+          "model": "gpt-5.4",
+          "instructionsMd": "Edit draft and hand off to u5-publisher."
+        }
+      }
+    },
+    {
+      "id": "u5-create-publisher",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "3단계 게시 준비 봇(AGY)을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "u5-publisher",
+          "slug": "u5-publisher",
+          "displayName": "U5 Publisher",
+          "role": "publisher",
+          "agentHarness": "agy",
+          "model": "gemini-2.5-pro",
+          "writeMode": "workspace_write",
+          "instructionsMd": "Finalize publication checklist."
+        }
+      }
+    },
+    {
+      "id": "u5-create-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "3프로바이더 순차 파이프라인 그룹 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "u5-pipe-room",
+          "name": "U5 Sequential Pipeline",
+          "mode": "coordinator",
+          "coordinatorBotId": "u5-writer",
+          "members": ["u5-writer", "u5-editor", "u5-publisher"],
+          "autoRun": false
+        }
+      }
+    },
+    {
+      "id": "u5-reject-invalid-reply-target",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "비멤버 replyTarget 지정 시 400 invalid_reply_target을 반환함을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/u5-pipe-room/messages",
+        "expectStatus": 400,
+        "body": { "content": "invalid target", "replyTarget": { "mode": "bot", "botId": "u5-outsider" } },
+        "expectJson": { "/error/code": "invalid_reply_target" }
+      }
+    },
+    {
+      "id": "u5-seed-pipeline-message",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "autoRun=false로 파이프라인 시작 메시지를 적재한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/u5-pipe-room/messages",
+        "expectStatus": 200,
+        "body": {
+          "content": "U5_PIPELINE_SEED launch checklist",
+          "autoRun": false
+        },
+        "expectJson": { "/state": "TURN_ACTIVE" }
+      }
+    },
+    {
+      "id": "u5-advance-pipeline",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "advance로 Claude → Codex 순차 핸드오프를 실행해 완료한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/u5-pipe-room/advance",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {}
+      },
+      "wsAssert": [{ "client": "clientB", "eventType": "room.completed", "withinMs": 5000, "payloadEq": { "roomId": "u5-pipe-room" } }],
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 2,
+          "provider": "codex",
+          "model": "gpt-5.4",
+          "promptContains": ["U5_WRITER_OUT"]
+        }
+      }
+    },
+    {
+      "id": "u5-verify-stage1-handoff",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "1단계 Claude 모델과 u5-editor로의 핸드오프 기록을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/bots/rooms/u5-pipe-room/messages",
+        "expectStatus": 200,
+        "expectArrayAny": {
+          "/messages": { "senderBotId": "u5-writer", "handoffTo": "u5-editor" }
+        }
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 1,
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "promptContains": ["U5_PIPELINE_SEED"]
+        }
+      }
+    },
+    {
+      "id": "u5-stage3-reply-target-agy",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "3단계 AGY 게시 봇을 replyTarget mode=bot으로 실행해 이전 산출물 수신과 모델 기록을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/u5-pipe-room/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "U5_STAGE3_PUBLISH finalize publication checklist",
+          "replyTarget": { "mode": "bot", "botId": "u5-publisher" }
+        }
+      },
+      "wsAssert": [{ "client": "clientB", "eventType": "room.completed", "withinMs": 5000, "payloadEq": { "roomId": "u5-pipe-room" } }],
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 3,
+          "provider": "agy",
+          "model": "gemini-2.5-pro",
+          "promptContains": ["U5_WRITER_OUT", "U5_EDITOR_OUT", "U5_STAGE3_PUBLISH"]
+        }
+      }
+    },
+    {
+      "id": "u5-reply-target-direct-editor",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "replyTarget mode=bot으로 특정 멤버(u5-editor)만 단독 응답함을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/u5-pipe-room/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "U5_DIRECT_EDITOR_CHECK quick typo pass",
+          "replyTarget": { "mode": "bot", "botId": "u5-editor" }
+        }
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 4,
+          "provider": "codex",
+          "model": "gpt-5.4",
+          "promptContains": ["U5_DIRECT_EDITOR_CHECK"]
+        }
+      }
+    }
+  ]
+}

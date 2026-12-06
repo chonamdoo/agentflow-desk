@@ -1,0 +1,238 @@
+{
+  "schemaVersion": 1,
+  "id": "U06-user-skill-bot",
+  "title": "사용자 제작 스킬 봇 탑재: 합성 blog-draft 스킬 핀·scriptApprovalId 강제·home/materialize·로컬 에디터 /draft 200",
+  "category": "usecase",
+  "ciBucket": "ci2",
+  "tiers": ["T0_fake"],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [{ "name": "main", "initialFiles": { "README.md": "# u6 skill\n" } }],
+    "localSites": ["local-fake-editor"],
+    "fakeProviders": { "claude": { "mode": "ok" } },
+    "stageSkills": [
+      { "id": "blog-draft", "source": "synthetic-draft-writer-skill", "botId": "u6-bot" }
+    ]
+  },
+  "clients": ["clientA"],
+  "steps": [
+    {
+      "id": "u6-create-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "합성 스킬을 탑재할 봇을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "u6-bot",
+          "slug": "u6-bot",
+          "displayName": "U6 Skill Bot",
+          "role": "writer",
+          "agentHarness": "claude",
+          "model": "claude-sonnet-4-6",
+          "writeMode": "workspace_write",
+          "instructionsMd": "U6_BOT_INSTRUCTIONS Prepare structured drafts."
+        }
+      }
+    },
+    {
+      "id": "u6-create-bot-run",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "스킬 활성화 대상 봇 런을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u6-bot/runs",
+        "expectStatus": 201,
+        "body": { "domain": "custom" }
+      },
+      "save": { "run_id": "/runId" }
+    },
+    {
+      "id": "u6-pin-synthetic-skill",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "합성 blog-draft 스킬 매니페스트와 트리 해시를 봇에 핀한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u6-bot/skills",
+        "expectStatus": 201,
+        "body": {
+          "skillId": "blog-draft",
+          "gitCommit": "0123456789abcdef0123456789abcdef01234567",
+          "treeSha256": "$SKILL_TREE_SHA_BLOG_DRAFT",
+          "name": "Blog Draft",
+          "description": "Synthetic T0/T1 blog draft writer skill",
+          "manifest": "$SKILL_MANIFEST_BLOG_DRAFT",
+          "instructionsBytes": "$SKILL_INSTR_BYTES_BLOG_DRAFT",
+          "origin": "owner"
+        },
+        "expectJson": { "/skillId": "blog-draft", "/treeSha256": "$SKILL_TREE_SHA_BLOG_DRAFT" }
+      },
+      "dbAssert": [
+        { "table": "bot_skills", "where": { "bot_id": "u6-bot", "skill_id": "blog-draft" }, "minRows": 1, "maxRows": 1 }
+      ]
+    },
+    {
+      "id": "u6-activate-without-script-approval-403",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "실행 스크립트가 있는 스킬을 scriptApprovalId 없이 활성화하면 403으로 차단됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u6-bot/skills/activate",
+        "expectStatus": 403,
+        "body": {
+          "runId": "$VAR_RUN_ID",
+          "skillId": "blog-draft",
+          "skillDir": "$SKILL_DIR_BLOG_DRAFT"
+        },
+        "expectJson": { "/error/code": "script_execution_not_approved" }
+      }
+    },
+    {
+      "id": "u6-create-script-approval",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "실행 스크립트 다이제스트에 바인딩된 scriptApprovalId를 발급한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u6-bot/approvals",
+        "expectStatus": 201,
+        "body": {
+          "runId": "$VAR_RUN_ID",
+          "stepId": "blog-draft",
+          "actionClass": "write_scoped",
+          "reversible": false,
+          "tainted": false,
+          "payloadSha256": "$SKILL_SCRIPT_BIND_BLOG_DRAFT",
+          "channel": "desktop",
+          "ttlSec": 300
+        }
+      },
+      "save": { "approval_id": "/approvalId" }
+    },
+    {
+      "id": "u6-activate-with-script-approval",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "scriptApprovalId를 제공해 blog-draft 스킬을 활성화하고 승인 소비를 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u6-bot/skills/activate",
+        "expectStatus": 200,
+        "body": {
+          "runId": "$VAR_RUN_ID",
+          "skillId": "blog-draft",
+          "skillDir": "$SKILL_DIR_BLOG_DRAFT",
+          "scriptApprovalId": "$VAR_APPROVAL_ID"
+        },
+        "expectJson": {
+          "/ok": true,
+          "/scriptsApproved": true,
+          "/treeSha256": "$SKILL_TREE_SHA_BLOG_DRAFT"
+        }
+      },
+      "dbAssert": [
+        { "table": "bot_run_skill_activations", "where": { "run_id": "$VAR_RUN_ID", "bot_id": "u6-bot", "skill_id": "blog-draft" }, "minRows": 1, "maxRows": 1 },
+        { "table": "bot_approvals", "where": { "approval_id": "$VAR_APPROVAL_ID", "status": "consumed" }, "minRows": 1, "maxRows": 1 }
+      ]
+    },
+    {
+      "id": "u6-materialize-bot-home",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "home/materialize로 SKILL.md·references·scripts·examples가 봇 홈 및 세션 뷰에 배치됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u6-bot/home/materialize",
+        "expectStatus": 200,
+        "body": {
+          "botsRoot": "$DATA_DIR/bots",
+          "sessionDir": "$DATA_DIR/sessions/u6-sess",
+          "approvedSkillSources": { "blog-draft": "$SKILL_DIR_BLOG_DRAFT" }
+        },
+        "expectJson": { "/botId": "u6-bot" }
+      },
+      "fileAssert": [
+        {
+          "path": "$DATA_DIR/bots/u6-bot/skills/blog-draft/SKILL.md",
+          "exists": true,
+          "contains": ["Blog Draft Writer Skill", "scripts/format-draft.sh"]
+        },
+        {
+          "path": "$DATA_DIR/bots/u6-bot/skills/blog-draft/references/draft-checklist.md",
+          "exists": true,
+          "contains": ["Lead with a clear one-sentence takeaway"]
+        },
+        {
+          "path": "$DATA_DIR/bots/u6-bot/skills/blog-draft/scripts/format-draft.sh",
+          "exists": true,
+          "contains": ["DRAFT_FORMAT_OK"]
+        },
+        {
+          "path": "$DATA_DIR/bots/u6-bot/skills/blog-draft/examples/sample-draft.md",
+          "exists": true,
+          "contains": ["Sample Draft Note"]
+        },
+        {
+          "path": "$DATA_DIR/sessions/u6-sess/.claude/skills/blog-draft/SKILL.md",
+          "exists": true,
+          "contains": ["Blog Draft Writer Skill"]
+        },
+        {
+          "path": "$DATA_DIR/sessions/u6-sess/AGENTS.md",
+          "exists": true,
+          "contains": ["blog-draft"]
+        }
+      ]
+    },
+    {
+      "id": "u6-bot-chat-real-behavior",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "실제 봇 턴에서 봇 지침은 전달되나 SKILL.md 본문 미주입(§8-1 G-4 공백)을 가짜 주입 없이 실측 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u6-bot/messages",
+        "expectStatus": 201,
+        "waitTerminal": "bot",
+        "body": { "content": "U6_REAL_TURN Prepare a structured blog draft" }
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 1,
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "instructionsContains": ["U6_BOT_INSTRUCTIONS Prepare structured drafts."],
+          "instructionsNotContains": ["Synthetic T0/T1 skill for authoring structured blog drafts"],
+          "promptContains": ["U6_REAL_TURN Prepare a structured blog draft"],
+          "promptNotContains": ["Synthetic T0/T1 skill for authoring structured blog drafts"]
+        }
+      }
+    },
+    {
+      "id": "u6-fake-editor-page",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "로컬 가짜 에디터 페이지를 조회한다",
+      "api": { "method": "GET", "path": "$SITE_EDITOR/", "expectStatus": 200 }
+    },
+    {
+      "id": "u6-fake-editor-save-draft",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "로컬 가짜 에디터 /draft 200 임시저장과 발행 호출 0건을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "$SITE_EDITOR/draft",
+        "expectStatus": 200,
+        "body": { "title": "U6 Synthetic Draft", "body": "Saved via local draft endpoint only." },
+        "expectJson": { "/saved": true, "/count": 1 }
+      },
+      "siteAssert": { "editorDraftCount": 1, "editorPublishAttempts": 0 }
+    }
+  ]
+}

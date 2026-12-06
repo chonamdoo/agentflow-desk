@@ -1,0 +1,332 @@
+{
+  "schemaVersion": 1,
+  "id": "U01-blog-automation",
+  "title": "블로그 자동화 봇: 커스텀 말투·루틴 run-now·3단계 파이프라인·로컬 가짜 블로그 로그인/실패주입/멱등 게시",
+  "category": "usecase",
+  "ciBucket": "ci2",
+  "tiers": ["T0_fake"],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [{ "name": "main", "initialFiles": { "README.md": "# u1 blog\n" } }],
+    "localSites": ["local-fake-blog"],
+    "fakeProviders": { "claude": { "mode": "ok" }, "codex": { "mode": "ok" }, "agy": { "mode": "ok" } },
+    "fakeScript": [
+      {
+        "provider": "claude",
+        "promptContains": "U1_PIPELINE_START",
+        "action": "ok",
+        "responseText": "U1_RESEARCH_DONE: Key product highlights collected.\n<handoff to=\"u1-drafter\" brief=\"U1_HANDOFF_DRAFT: Write post from collected highlights\"/>"
+      },
+      {
+        "provider": "codex",
+        "promptContains": "U1_RESEARCH_DONE",
+        "action": "ok",
+        "responseText": "U1_DRAFT_DONE: Structured post draft ready for review."
+      },
+      {
+        "provider": "agy",
+        "promptContains": "U1_STAGE3_REVIEW",
+        "action": "ok",
+        "responseText": "U1_REVIEW_DONE: Approved for local blog posting."
+      }
+    ]
+  },
+  "clients": ["clientA", "clientB"],
+  "steps": [
+    {
+      "id": "u1-set-custom-tone",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "커스텀 말투(responseStyle.customText)를 설정하고 두 번째 클라이언트 동기화를 확인한다",
+      "api": {
+        "method": "PATCH",
+        "path": "/api/settings",
+        "expectStatus": 200,
+        "body": { "responseStyle": { "preset": "custom", "customText": "U1_BLOG_TONE: 항상 〔블로그〕로 끝낸다." } }
+      },
+      "wsAssert": [{ "client": "clientB", "eventType": "settings.updated", "withinMs": 3000 }]
+    },
+    {
+      "id": "u1-create-researcher",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "주제 조사 봇(Claude)을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "u1-researcher",
+          "slug": "u1-researcher",
+          "displayName": "U1 Researcher",
+          "role": "researcher",
+          "agentHarness": "claude",
+          "model": "claude-sonnet-4-6",
+          "instructionsMd": "Research blog topics."
+        }
+      }
+    },
+    {
+      "id": "u1-create-drafter",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "초안 작성 봇(Codex)을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "u1-drafter",
+          "slug": "u1-drafter",
+          "displayName": "U1 Drafter",
+          "role": "writer",
+          "agentHarness": "codex",
+          "model": "gpt-5.4",
+          "instructionsMd": "Draft structured blog posts."
+        }
+      }
+    },
+    {
+      "id": "u1-create-reviewer",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "검토 봇(AGY)을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "u1-reviewer",
+          "slug": "u1-reviewer",
+          "displayName": "U1 Reviewer",
+          "role": "reviewer",
+          "agentHarness": "agy",
+          "model": "gemini-2.5-pro",
+          "writeMode": "workspace_write",
+          "instructionsMd": "Review blog drafts before posting."
+        }
+      }
+    },
+    {
+      "id": "u1-create-routine",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "일일 블로그 조사 루틴을 등록한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u1-researcher/routines",
+        "expectStatus": 201,
+        "body": {
+          "routineId": "daily-blog",
+          "title": "Daily Blog Topic",
+          "scheduleMode": "daily",
+          "timeOfDay": "09:00",
+          "timezone": "Asia/Seoul",
+          "paused": false,
+          "promptMd": "U1_ROUTINE_PROMPT gather weekly blog ideas"
+        }
+      },
+      "save": { "routine_id": "/routineId" }
+    },
+    {
+      "id": "u1-run-routine-now",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "루틴 run-now 실행으로 커스텀 말투가 봇 턴에 전달됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u1-researcher/routines/$VAR_ROUTINE_ID/run",
+        "expectStatus": 201,
+        "waitTerminal": "botRun",
+        "body": {}
+      },
+      "save": { "routine_run_id": "/runId" },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 1,
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "instructionsContains": ["U1_BLOG_TONE: 항상 〔블로그〕로 끝낸다."],
+          "promptContains": ["U1_ROUTINE_PROMPT gather weekly blog ideas"]
+        }
+      },
+      "dbAssert": [
+        { "table": "bot_runs", "where": { "run_id": "$VAR_ROUTINE_RUN_ID", "state": "DONE" }, "minRows": 1, "maxRows": 1 }
+      ]
+    },
+    {
+      "id": "u1-create-pipeline-room",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "조사→초안→검토 3단계 이종 모델 그룹 룸을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms",
+        "expectStatus": 201,
+        "body": {
+          "roomId": "u1-blog-room",
+          "name": "U1 Blog Pipeline",
+          "mode": "coordinator",
+          "coordinatorBotId": "u1-researcher",
+          "members": ["u1-researcher", "u1-drafter", "u1-reviewer"],
+          "autoRun": false
+        }
+      }
+    },
+    {
+      "id": "u1-run-2stage-handoff",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "1~2단계(Claude 조사 → Codex 초안) 핸드오프를 실행하고 말투 전파를 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/u1-blog-room/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "U1_PIPELINE_START create release post"
+        }
+      },
+      "wsAssert": [{ "client": "clientB", "eventType": "room.completed", "withinMs": 5000, "payloadEq": { "roomId": "u1-blog-room" } }],
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 3,
+          "provider": "codex",
+          "model": "gpt-5.4",
+          "instructionsContains": ["U1_BLOG_TONE: 항상 〔블로그〕로 끝낸다."],
+          "promptContains": ["U1_RESEARCH_DONE"]
+        }
+      }
+    },
+    {
+      "id": "u1-run-stage3-agy-review",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "3단계(AGY 검토)를 replyTarget mode=bot으로 실행해 이전 초안 맥락과 말투 전파를 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/u1-blog-room/messages",
+        "expectStatus": 200,
+        "waitTerminal": "room",
+        "body": {
+          "content": "U1_STAGE3_REVIEW review draft for local blog posting",
+          "replyTarget": { "mode": "bot", "botId": "u1-reviewer" }
+        }
+      },
+      "wsAssert": [{ "client": "clientB", "eventType": "room.completed", "withinMs": 5000, "payloadEq": { "roomId": "u1-blog-room" } }],
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 4,
+          "provider": "agy",
+          "model": "gemini-2.5-pro",
+          "instructionsContains": ["U1_BLOG_TONE: 항상 〔블로그〕로 끝낸다."],
+          "promptContains": ["U1_DRAFT_DONE", "U1_STAGE3_REVIEW"]
+        }
+      }
+    },
+    {
+      "id": "u1-verify-stage-handoffs",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "룸 메시지 목록에 Claude→Codex 핸드오프가 기록됐음을 검증한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/bots/rooms/u1-blog-room/messages",
+        "expectStatus": 200,
+        "expectArrayAny": {
+          "/messages": { "senderBotId": "u1-researcher", "handoffTo": "u1-drafter" }
+        }
+      }
+    },
+    {
+      "id": "u1-blog-login-page",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "로컬 가짜 블로그 로그인 페이지와 미인증 에디터 차단을 확인한다",
+      "api": { "method": "GET", "path": "$SITE_BLOG/login", "expectStatus": 200 }
+    },
+    {
+      "id": "u1-blog-editor-unauth",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "세션 쿠키 없이 에디터 접근 시 401을 반환함을 확인한다",
+      "api": { "method": "GET", "path": "$SITE_BLOG/editor", "expectStatus": 401, "expectJson": { "/error": "login_required" } }
+    },
+    {
+      "id": "u1-blog-login-submit",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "로컬 가짜 블로그 POST /login으로 세션 쿠키를 발급받는다",
+      "api": { "method": "POST", "path": "$SITE_BLOG/login", "expectStatus": 200, "body": { "user": "u1-bot" }, "expectJson": { "/loggedIn": true } }
+    },
+    {
+      "id": "u1-blog-editor-auth",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "인증 후 로컬 가짜 블로그 에디터 접근을 확인한다",
+      "api": { "method": "GET", "path": "$SITE_BLOG/editor", "expectStatus": 200 }
+    },
+    {
+      "id": "u1-blog-inject-failure",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "실패 주입 엔드포인트를 활성화한다",
+      "api": { "method": "POST", "path": "$SITE_BLOG/admin/fail-next", "expectStatus": 200, "expectJson": { "/failNext": true } }
+    },
+    {
+      "id": "u1-blog-post-failure-visible",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "주입된 게시 실패(503)가 가시화되고 글이 0건으로 유지됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "$SITE_BLOG/posts",
+        "expectStatus": 503,
+        "body": { "title": "U1 Launch Post", "body": "U1_REVIEW_DONE", "idempotencyKey": "u1-idem-key-1" },
+        "expectJson": { "/error": "injected_publish_failure" }
+      },
+      "siteAssert": { "blogPostCount": 0 }
+    },
+    {
+      "id": "u1-blog-post-create",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "멱등 키를 포함해 로컬 가짜 블로그에 게시한다",
+      "api": {
+        "method": "POST",
+        "path": "$SITE_BLOG/posts",
+        "expectStatus": 201,
+        "body": { "title": "U1 Launch Post", "body": "U1_REVIEW_DONE", "idempotencyKey": "u1-idem-key-1" },
+        "expectJson": { "/title": "U1 Launch Post", "/idempotencyKey": "u1-idem-key-1" }
+      },
+      "siteAssert": { "blogPostCount": 1 }
+    },
+    {
+      "id": "u1-blog-post-idempotent-retry",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "동일 멱등 키 재시도 시 중복 게시 없이 409가 반환됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "$SITE_BLOG/posts",
+        "expectStatus": 409,
+        "body": { "title": "U1 Launch Post", "body": "U1_REVIEW_DONE", "idempotencyKey": "u1-idem-key-1" },
+        "expectJson": { "/error": "duplicate_idempotency_key" }
+      },
+      "siteAssert": { "blogPostCount": 1 }
+    },
+    {
+      "id": "u1-blog-admin-posts-check",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "가짜 블로그 관리자 조회에서 게시물이 정확히 1건임을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "$SITE_BLOG/admin/posts",
+        "expectStatus": 200,
+        "expectArrayAny": { "/posts": { "title": "U1 Launch Post", "idempotencyKey": "u1-idem-key-1" } }
+      },
+      "siteAssert": { "blogPostCount": 1 }
+    }
+  ]
+}

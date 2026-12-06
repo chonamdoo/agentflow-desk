@@ -20,11 +20,12 @@
         "fakeGh": { "type": "boolean" },
         "fakeGhIssues": { "type": "array", "items": { "type": "object" } },
         "fakeGhPrs": { "type": "array", "items": { "type": "object" } },
-        "seedProfileDirs": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+        "seedProfileDirs": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "stageSkills": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["id", "source"], "properties": { "id": { "type": "string", "minLength": 1 }, "source": { "type": "string", "minLength": 1 }, "botId": { "type": "string", "minLength": 1 } } } }
       }
     },
     "clients": { "type": "array", "items": { "type": "string", "minLength": 1 } },
-    "steps": { "type": "array", "minItems": 1, "items": { "type": "object", "additionalProperties": false, "required": ["id", "tier", "actor", "intent"], "properties": { "id": { "type": "string", "minLength": 1 }, "tier": { "enum": ["T0", "T1", "both"] }, "actor": { "type": "string", "minLength": 1 }, "intent": { "type": "string", "minLength": 1 }, "api": { "type": "object" }, "ui": { "type": "object" }, "wsAssert": { "type": "array" }, "wsAction": { "type": "object" }, "fakeControl": { "type": "object" }, "serverControl": { "type": "object" }, "profileAssert": { "type": "object" }, "fakeAssert": { "type": "object" }, "liveAssert": { "type": "object" }, "dbAssert": { "type": "array" }, "siteAssert": { "type": "object" }, "save": { "type": "object", "additionalProperties": { "type": "string" } }, "saveWs": { "type": "object", "additionalProperties": { "type": "string" } } } } }
+    "steps": { "type": "array", "minItems": 1, "items": { "type": "object", "additionalProperties": false, "required": ["id", "tier", "actor", "intent"], "properties": { "id": { "type": "string", "minLength": 1 }, "tier": { "enum": ["T0", "T1", "both"] }, "actor": { "type": "string", "minLength": 1 }, "intent": { "type": "string", "minLength": 1 }, "api": { "type": "object" }, "ui": { "type": "object" }, "wsAssert": { "type": "array" }, "wsAction": { "type": "object" }, "fakeControl": { "type": "object" }, "serverControl": { "type": "object" }, "profileAssert": { "type": "object" }, "fakeAssert": { "type": "object" }, "liveAssert": { "type": "object" }, "dbAssert": { "type": "array" }, "siteAssert": { "type": "object" }, "localSiteAssert": { "type": "object" }, "fileAssert": { "type": "array" }, "save": { "type": "object", "additionalProperties": { "type": "string" } }, "saveWs": { "type": "object", "additionalProperties": { "type": "string" } } } } }
   },
   "$defs": { "fakeProvider": { "type": "object", "additionalProperties": false, "properties": { "mode": { "enum": ["ok", "fail_exit_17", "fail_429_rate_limit", "write_workspace_file"] }, "responseText": { "type": "string" } } } }
 }

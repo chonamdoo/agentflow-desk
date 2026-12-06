@@ -1,13 +1,17 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, ErrorKind, Stdout, Write};
+use std::io::{BufRead, ErrorKind, Read, Stdout, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use url::Host;
+
+use crate::sandbox::validate_loopback_url;
 
 pub const SUPPORTED_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
 
@@ -32,6 +36,14 @@ pub struct FakeProviderSpec {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+pub struct FakeMcpCall {
+    pub server: Option<String>,
+    pub tool: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
 pub struct FakeScriptRule {
     pub provider: Option<String>,
     pub seq: Option<u64>,
@@ -42,6 +54,8 @@ pub struct FakeScriptRule {
     pub file_path: Option<String>,
     pub file_content: Option<String>,
     pub delay_ms: Option<u64>,
+    pub fetch_urls: Vec<String>,
+    pub mcp_calls: Vec<FakeMcpCall>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +81,8 @@ pub struct InvocationRecord {
     pub sandbox_flags: Vec<String>,
     pub readable_dirs: Vec<String>,
     pub mcp_targets: Vec<String>,
+    pub cwd: Option<String>,
+    pub mcp_calls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -285,41 +301,178 @@ fn rel_acct(provider: &str, sandbox_root: &str) -> Option<String> {
     })
 }
 
+fn record_cwd(sandbox_root: &str) -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    let canon_cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+    let canon_root = fs::canonicalize(sandbox_root).unwrap_or_else(|_| PathBuf::from(sandbox_root));
+    Some(match canon_cwd.strip_prefix(&canon_root) {
+        Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+        Err(_) => canon_cwd.to_string_lossy().into_owned(),
+    })
+}
+
+fn decode_chunked(mut raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") else {
+            return Err("invalid chunked header".into());
+        };
+        let sz_str = std::str::from_utf8(&raw[..pos]).map_err(s)?;
+        let hex = sz_str.split(';').next().unwrap_or("").trim();
+        let len = usize::from_str_radix(hex, 16).map_err(s)?;
+        raw = &raw[pos + 2..];
+        if len == 0 {
+            break;
+        }
+        if raw.len() < len + 2 {
+            return Err("truncated chunk".into());
+        }
+        out.extend_from_slice(&raw[..len]);
+        raw = &raw[len + 2..];
+    }
+    Ok(out)
+}
+
+fn sync_loopback_http(
+    method: &str,
+    raw_url: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+) -> Result<(u16, String), String> {
+    let u = validate_loopback_url(raw_url).map_err(|e| format!("{raw_url}: {e:?}"))?;
+    let host = u.host_str().unwrap_or("127.0.0.1");
+    let port = u.port_or_known_default().unwrap_or(80);
+    let mut sock = match u.host() {
+        Some(Host::Ipv4(ip)) => TcpStream::connect(SocketAddr::from((ip, port))).map_err(s)?,
+        Some(Host::Ipv6(ip)) => TcpStream::connect(SocketAddr::from((ip, port))).map_err(s)?,
+        Some(Host::Domain(_)) => TcpStream::connect(("localhost", port)).map_err(s)?,
+        None => return Err(format!("missing host: {raw_url}")),
+    };
+    sock.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(s)?;
+    sock.set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(s)?;
+    let uri = u
+        .query()
+        .map_or_else(|| u.path().to_string(), |q| format!("{}?{q}", u.path()));
+    let mut req = format!(
+        "{method} {uri} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    sock.write_all(req.as_bytes()).map_err(s)?;
+    if !body.is_empty() {
+        sock.write_all(body).map_err(s)?;
+    }
+    let mut resp_bytes = Vec::new();
+    sock.read_to_end(&mut resp_bytes).map_err(s)?;
+    let sep = resp_bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed http response")?;
+    let head = String::from_utf8_lossy(&resp_bytes[..sep]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or("missing status")?;
+    let raw_body = &resp_bytes[sep + 4..];
+    let chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
+    let body_bytes = if chunked {
+        decode_chunked(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((status, String::from_utf8_lossy(&body_bytes).into_owned()))
+}
+
+fn call_mcp_tool(
+    endpoints: &BTreeMap<String, (String, Option<String>)>,
+    call: &FakeMcpCall,
+) -> Result<String, String> {
+    let srv = call.server.as_deref().unwrap_or("afdesk_ro");
+    let (url, token) = endpoints
+        .get(srv)
+        .ok_or_else(|| format!("missing mcp endpoint '{srv}'"))?;
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": call.tool,
+            "arguments": call.arguments
+        }
+    });
+    let body = serde_json::to_vec(&payload).map_err(s)?;
+    let mut hdrs = vec![
+        ("Content-Type", "application/json".to_string()),
+        ("MCP-Protocol-Version", "2025-11-25".to_string()),
+    ];
+    if let Some(tok) = token {
+        hdrs.push(("Authorization", format!("Bearer {tok}")));
+    }
+    let (status, resp_txt) = sync_loopback_http("POST", url, &hdrs, &body)?;
+    if status != 200 {
+        return Err(format!("mcp {} status {status}: {resp_txt}", call.tool));
+    }
+    let resp: Value = serde_json::from_str(&resp_txt).map_err(s)?;
+    if !resp["error"].is_null() || resp["result"]["isError"] == Value::Bool(true) {
+        return Err(format!("mcp {} rpc error: {resp_txt}", call.tool));
+    }
+    Ok(call.tool.clone())
+}
+
+fn extract_claude_mcp_endpoints(paths: &[String]) -> BTreeMap<String, (String, Option<String>)> {
+    let mut out = BTreeMap::new();
+    for p in paths {
+        let Ok(raw) = fs::read_to_string(p) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(map) = val["mcpServers"].as_object() else {
+            continue;
+        };
+        for (name, cfg) in map {
+            let Some(url) = cfg["url"].as_str() else {
+                continue;
+            };
+            let token = cfg["headers"]["Authorization"]
+                .as_str()
+                .and_then(|h| h.strip_prefix("Bearer "))
+                .map(str::to_string);
+            out.insert(name.clone(), (url.to_string(), token));
+        }
+    }
+    out
+}
+
 impl CliCtx<'_> {
-    fn record(&self, mut rec: InvocationRecord) -> Result<(u64, FakeAction, String, u64), String> {
-        let lock = self.dir.join("seq.lock");
-        let mut locked = false;
-        for _ in 0..400 {
-            if fs::create_dir(&lock).is_ok() {
-                locked = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        if !locked {
-            return Err("timed out acquiring seq.lock".into());
-        }
-        let seq_res = (|| -> Result<u64, String> {
+    fn record(
+        &self,
+        mut rec: InvocationRecord,
+        mcp_endpoints: &BTreeMap<String, (String, Option<String>)>,
+    ) -> Result<(u64, FakeAction, String, u64), String> {
+        let seq = with_dir_lock(self.dir, "seq.lock", || {
             let sf = self.dir.join("seq.txt");
             let prev = fs::read_to_string(&sf).ok();
             let next = prev.and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0) + 1;
             fs::write(&sf, next.to_string()).map_err(s)?;
-            rec.seq = next;
-            rec.ts_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            let line = serde_json::to_string(&rec).map_err(s)?;
-            let mut f = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.dir.join("invocations.jsonl"))
-                .map_err(s)?;
-            f.write_all(format!("{line}\n").as_bytes()).map_err(s)?;
             Ok(next)
-        })();
-        let _ = fs::remove_dir(&lock);
-        let seq = seq_res?;
+        })?;
+        rec.seq = seq;
+        rec.ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
         let matched = self.rules.iter().find(|r| {
             r.provider.as_deref().is_none_or(|p| p == rec.provider)
                 && r.seq.is_none_or(|n| n == seq)
@@ -333,7 +486,7 @@ impl CliCtx<'_> {
                 })
         });
         let ok_msg = || "journey fake ok".to_string();
-        let (act, reply, delay_ms) = match matched {
+        let (act, mut reply, delay_ms) = match matched {
             Some(r) => (
                 r.action,
                 r.response_text.clone().unwrap_or_else(ok_msg),
@@ -347,17 +500,43 @@ impl CliCtx<'_> {
                 (sp.map_or(FakeAction::Ok, |x| x.mode), txt, 0)
             }
         };
+        let mut fetched_chunks = Vec::new();
+        if let Some(r) = matched {
+            for url in &r.fetch_urls {
+                let (st, body) = sync_loopback_http("GET", url, &[], &[])?;
+                if !(200..300).contains(&st) {
+                    return Err(format!("fetch {url} status {st}"));
+                }
+                fetched_chunks.push(body);
+            }
+            for call in &r.mcp_calls {
+                rec.mcp_calls.push(call_mcp_tool(mcp_endpoints, call)?);
+            }
+        }
+        let fetched = fetched_chunks.join("\n");
+        if !fetched.is_empty() {
+            reply = reply.replace("$FETCHED_CONTENT", &fetched);
+        }
+        with_dir_lock(self.dir, "inv.lock", || {
+            let line = serde_json::to_string(&rec).map_err(s)?;
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.dir.join("invocations.jsonl"))
+                .map_err(s)?;
+            f.write_all(format!("{line}\n").as_bytes()).map_err(s)
+        })?;
         if let Some(r) = matched
             && r.action == FakeAction::WriteWorkspaceFile
         {
             let cwd = std::env::current_dir().map_err(s)?;
             let rel = r.file_path.as_deref().ok_or("missing filePath")?;
-            write_workspace_file_confined(
-                Path::new(&self.cfg.sandbox_root),
-                &cwd,
-                rel,
-                r.file_content.as_deref().unwrap_or(""),
-            )?;
+            let content = r
+                .file_content
+                .as_deref()
+                .unwrap_or("")
+                .replace("$FETCHED_CONTENT", &fetched);
+            write_workspace_file_confined(Path::new(&self.cfg.sandbox_root), &cwd, rel, &content)?;
         }
         Ok((seq, act, reply, delay_ms))
     }
@@ -416,9 +595,11 @@ fn emit(codex: bool, seq: u64, act: FakeAction, reply: &str) -> Result<i32, Stri
 
 fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     let mut flags = Vec::new();
-    for f in ["--permission-mode", "--allowedTools"] {
+    for f in ["--tools", "--permission-mode", "--allowedTools"] {
         flags.extend(fvals(args, f).into_iter().map(|v| format!("{f}={v}")));
     }
+    let mcp_targets = fvals(args, "--mcp-config");
+    let mcp_endpoints = extract_claude_mcp_endpoints(&mcp_targets);
     let rec = InvocationRecord {
         provider: "claude".into(),
         model: fval(args, "--model"),
@@ -429,10 +610,11 @@ fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         resume_token: fval(args, "--resume"),
         sandbox_flags: flags,
         readable_dirs: fvals(args, "--add-dir"),
-        mcp_targets: fvals(args, "--mcp-config"),
+        mcp_targets,
+        cwd: record_cwd(&ctx.cfg.sandbox_root),
         ..InvocationRecord::default()
     };
-    let (seq, act, reply, delay_ms) = ctx.record(rec)?;
+    let (seq, act, reply, delay_ms) = ctx.record(rec, &mcp_endpoints)?;
     if delay_ms > 0 {
         thread::sleep(Duration::from_millis(delay_ms));
     }
@@ -465,6 +647,44 @@ fn run_codex_app_server() -> Result<i32, String> {
     Ok(0)
 }
 
+struct CodexMcpEndpoints {
+    urls: Vec<String>,
+    endpoints: BTreeMap<String, (String, Option<String>)>,
+}
+
+fn extract_codex_mcp_endpoints(
+    cv: &[String],
+    env_get: impl Fn(&str) -> Option<String>,
+) -> CodexMcpEndpoints {
+    let mut token_vars = BTreeMap::new();
+    for v in cv {
+        if let Some((k, var_raw)) = v.split_once(".bearer_token_env_var=")
+            && let Some(name) = k.strip_prefix("mcp_servers.")
+        {
+            let var_name = var_raw.trim_matches('"').to_string();
+            if !var_name.is_empty() {
+                token_vars.insert(name.to_string(), var_name);
+            }
+        }
+    }
+    let mut urls = Vec::new();
+    let mut endpoints = BTreeMap::new();
+    for v in cv {
+        if let Some((k, u)) = v.split_once(".url=") {
+            let url = u.trim_matches('"').to_string();
+            urls.push(url.clone());
+            if let Some(name) = k.strip_prefix("mcp_servers.") {
+                let token = token_vars
+                    .get(name)
+                    .filter(|var_name| crate::sandbox::is_allowed_child_env_key(var_name))
+                    .and_then(|var_name| env_get(var_name));
+                endpoints.insert(name.to_string(), (url, token));
+            }
+        }
+    }
+    CodexMcpEndpoints { urls, endpoints }
+}
+
 fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     if args.first().map(String::as_str) == Some("app-server") {
         return run_codex_app_server();
@@ -474,13 +694,10 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         .iter()
         .find_map(|v| v.strip_prefix("model_reasoning_effort="))
         .map(|e| e.trim_matches('"').into());
-    let mcp = cv
-        .iter()
-        .filter_map(|v| {
-            v.split_once(".url=")
-                .map(|(_, u)| u.trim_matches('"').into())
-        })
-        .collect();
+    let CodexMcpEndpoints {
+        urls: mcp,
+        endpoints: mcp_endpoints,
+    } = extract_codex_mcp_endpoints(&cv, |k| std::env::var(k).ok());
     let keep = |a: &&String| matches!(a.as_str(), "--search" | "--json" | "--skip-git-repo-check");
     let mut flags: Vec<String> = args.iter().filter(keep).cloned().collect();
     for f in ["-i", "--sandbox", "--enable"] {
@@ -498,9 +715,10 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         sandbox_flags: flags,
         readable_dirs: fvals(args, "--add-dir"),
         mcp_targets: mcp,
+        cwd: record_cwd(&ctx.cfg.sandbox_root),
         ..InvocationRecord::default()
     };
-    let (seq, act, reply, delay_ms) = ctx.record(rec)?;
+    let (seq, act, reply, delay_ms) = ctx.record(rec, &mcp_endpoints)?;
     if delay_ms > 0 {
         thread::sleep(Duration::from_millis(delay_ms));
     }
@@ -516,6 +734,7 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
     let flags: Vec<String> = args.iter().filter(|a| *a == "--sandbox").cloned().collect();
     let dirs = fvals(args, "--add-dir");
     let (mut model, mut effort, mut resume, mut mcp) = (None, None, None, Vec::new());
+    let mut mcp_endpoints = BTreeMap::new();
     let (stdin, mut out) = (std::io::stdin(), std::io::stdout());
     for line in stdin.lock().lines() {
         let Ok(msg) = serde_json::from_str::<Value>(line.map_err(s)?.trim()) else {
@@ -543,10 +762,27 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
                     resume = p["sessionId"].as_str().map(String::from);
                 }
                 if let Some(arr) = p["mcpServers"].as_array() {
-                    mcp.extend(
-                        arr.iter()
-                            .filter_map(|x| x["url"].as_str().map(String::from)),
-                    );
+                    for x in arr {
+                        let Some(url) = x["url"].as_str().map(String::from) else {
+                            continue;
+                        };
+                        mcp.push(url.clone());
+                        if let Some(name) = x["name"].as_str() {
+                            let tok = x["headers"]
+                                .as_array()
+                                .and_then(|hs| {
+                                    hs.iter().find(|h| {
+                                        h["name"].as_str().is_some_and(|n| {
+                                            n.eq_ignore_ascii_case("authorization")
+                                        })
+                                    })
+                                })
+                                .and_then(|h| h["value"].as_str())
+                                .and_then(|v| v.strip_prefix("Bearer "))
+                                .map(str::to_string);
+                            mcp_endpoints.insert(name.to_string(), (url, tok));
+                        }
+                    }
                 }
                 let sid = resume.as_deref().unwrap_or("agy-s-1");
                 json!({"sessionId":sid,"modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"},{"id":"plan","name":"Plan"}]},"configOptions":[{"id":"model","options":[{"value":"gemini-2.5-pro"},{"value":"gemini-4-neon"}]},{"id":"thought_level","options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}]})
@@ -599,9 +835,10 @@ fn run_agy(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
                     sandbox_flags: turn_flags,
                     readable_dirs: dirs.clone(),
                     mcp_targets: mcp.clone(),
+                    cwd: record_cwd(&ctx.cfg.sandbox_root),
                     ..InvocationRecord::default()
                 };
-                let (_, act, reply, delay_ms) = ctx.record(rec)?;
+                let (_, act, reply, delay_ms) = ctx.record(rec, &mcp_endpoints)?;
                 if delay_ms > 0 {
                     thread::sleep(Duration::from_millis(delay_ms));
                 }
@@ -1286,5 +1523,37 @@ mod tests {
         assert_eq!(recs[1].command, "start");
         assert_eq!(recs[1].provider.as_deref(), Some("claude"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_mcp_endpoints_scope_tokens_by_declared_bearer_token_env_var() {
+        let cv: Vec<String> = [
+            "mcp_servers.afdesk_ro.url=\"http://127.0.0.1:4100/mcp\"",
+            "mcp_servers.afdesk_ro.bearer_token_env_var=\"AFDESK_RO_TOKEN\"",
+            "mcp_servers.unconfigured.url=\"http://127.0.0.1:4101/mcp\"",
+            "mcp_servers.forbidden.url=\"http://127.0.0.1:4102/mcp\"",
+            "mcp_servers.forbidden.bearer_token_env_var=\"ANTHROPIC_API_KEY\"",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let CodexMcpEndpoints { urls, endpoints } = extract_codex_mcp_endpoints(&cv, |k| match k {
+            "AFDESK_RO_TOKEN" => Some("ro-secret".into()),
+            "ANTHROPIC_API_KEY" => Some("paid-secret".into()),
+            _ => None,
+        });
+        assert_eq!(urls.len(), 3);
+        assert_eq!(
+            endpoints.get("afdesk_ro"),
+            Some(&("http://127.0.0.1:4100/mcp".into(), Some("ro-secret".into())))
+        );
+        assert_eq!(
+            endpoints.get("unconfigured"),
+            Some(&("http://127.0.0.1:4101/mcp".into(), None))
+        );
+        assert_eq!(
+            endpoints.get("forbidden"),
+            Some(&("http://127.0.0.1:4102/mcp".into(), None))
+        );
     }
 }

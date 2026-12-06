@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 1,
+  "id": "U04-research-report",
+  "title": "리서치·보고서 봇: 로컬 정적 HTML 3페이지 탐색 + BotWorkspaceWrite 격리 보고서 작성 및 외부 경로 차단",
+  "category": "usecase",
+  "ciBucket": "ci2",
+  "tiers": ["T0_fake"],
+  "maxLiveTurns": 0,
+  "fixtures": {
+    "gitRepos": [{ "name": "main", "initialFiles": { "README.md": "# u4 research\n" } }],
+    "localSites": ["local-research-fixtures"],
+    "fakeProviders": { "claude": { "mode": "ok" } },
+    "fakeScript": [
+      {
+        "provider": "claude",
+        "promptContains": "U4_RESEARCH_TASK",
+        "action": "write_workspace_file",
+        "fetchUrls": [
+          "$SITE_RESEARCH/page-1",
+          "$SITE_RESEARCH/page-2",
+          "$SITE_RESEARCH/page-3"
+        ],
+        "filePath": "report.md",
+        "fileContent": "# U4 Research Report\n\n$FETCHED_CONTENT\n",
+        "responseText": "U4_REPORT_SAVED: report.md written inside isolated BotWorkspaceWrite directory."
+      }
+    ]
+  },
+  "clients": ["clientA"],
+  "steps": [
+    {
+      "id": "u4-create-research-bot",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "workspace_write 모드의 리서치 봇을 생성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots",
+        "expectStatus": 201,
+        "body": {
+          "botId": "u4-researcher",
+          "slug": "u4-researcher",
+          "displayName": "U4 Researcher",
+          "role": "researcher",
+          "agentHarness": "claude",
+          "model": "claude-sonnet-4-6",
+          "writeMode": "workspace_write",
+          "instructionsMd": "Fetch local research pages and write report.md inside the isolated bot workspace."
+        }
+      },
+      "dbAssert": [
+        { "table": "bots", "where": { "bot_id": "u4-researcher", "state": "active" }, "minRows": 1, "maxRows": 1 }
+      ]
+    },
+    {
+      "id": "u4-run-research-turn",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "로컬 정적 HTML 3페이지를 조회하고 격리 작업공간(data-workspaces/bots/u4-researcher)에 report.md를 작성한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u4-researcher/messages",
+        "expectStatus": 201,
+        "waitTerminal": "bot",
+        "body": {
+          "content": "U4_RESEARCH_TASK read $SITE_RESEARCH/page-1 $SITE_RESEARCH/page-2 $SITE_RESEARCH/page-3 and write report.md"
+        }
+      },
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 1,
+          "provider": "claude",
+          "model": "claude-sonnet-4-6",
+          "cwdContains": ["data-workspaces/bots/u4-researcher"],
+          "cwdNotContains": ["data/", "home/", "repos/"],
+          "sandboxFlagsContains": [
+            "--permission-mode=dontAsk",
+            "--tools=Read,Edit,Write,Glob,Grep,WebSearch,WebFetch",
+            "data-workspaces/bots/u4-researcher/**",
+            "WebFetch"
+          ],
+          "sandboxFlagsNotContains": [
+            "$DATA_DIR/",
+            "$SANDBOX_HOME/",
+            "$REPO_MAIN/",
+            "$CANON_DATA_DIR/",
+            "$CANON_SANDBOX_HOME/",
+            "$CANON_REPO_MAIN/"
+          ]
+        }
+      },
+      "fileAssert": [
+        {
+          "path": "$WS_ROOT/bots/u4-researcher/report.md",
+          "exists": true,
+          "contains": [
+            "FACT-ALPHA-101",
+            "FACT-BETA-202",
+            "FACT-GAMMA-303",
+            "Runtime Isolation Notes",
+            "WorkspaceWriteLease",
+            "External attachments are staged read-only"
+          ]
+        },
+        { "path": "$DATA_DIR/report.md", "exists": false },
+        { "path": "$SANDBOX_HOME/report.md", "exists": false },
+        { "path": "$REPO_MAIN/report.md", "exists": false }
+      ]
+    },
+    {
+      "id": "u4-block-home-escape",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "$HOME 외부 경로 쓰기 시도가 403 path_escape로 차단됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u4-researcher/home/materialize",
+        "expectStatus": 403,
+        "body": { "botsRoot": "$SANDBOX_HOME/escape-bots" },
+        "expectJson": { "/error/code": "path_escape" }
+      }
+    },
+    {
+      "id": "u4-block-datadir-not-bots",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "bots 루트 바깥의 $DATA_DIR 경로가 403 path_escape로 차단됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u4-researcher/home/materialize",
+        "expectStatus": 403,
+        "body": { "botsRoot": "$DATA_DIR/not-bots" },
+        "expectJson": { "/error/code": "path_escape" }
+      }
+    },
+    {
+      "id": "u4-block-sessiondir-escape",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "유효한 botsRoot와 함께 전달된 sessionDir 역참조가 403 path_escape로 차단됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/u4-researcher/home/materialize",
+        "expectStatus": 403,
+        "body": {
+          "botsRoot": "$DATA_DIR/bots",
+          "sessionDir": "$DATA_DIR/sessions/../../escape"
+        },
+        "expectJson": { "/error/code": "path_escape" }
+      }
+    }
+  ]
+}
