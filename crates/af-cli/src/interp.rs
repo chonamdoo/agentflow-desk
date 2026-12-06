@@ -1779,9 +1779,31 @@ fn copy_dir(root: &Path) -> String {
         .into_owned()
 }
 
+pub fn b_off_enabled() -> bool {
+    b_off_enabled_values(
+        std::env::var("AFDESK_B_OFF").ok().as_deref(),
+        std::env::var("AF_B_OFF").ok().as_deref(),
+    )
+}
+
+fn b_off_enabled_values(afdesk: Option<&str>, af: Option<&str>) -> bool {
+    afdesk.is_some_and(|v| v.trim() == "1") || af.is_some_and(|v| v.trim() == "1")
+}
+
 /// The render bytes of the active invocation from the bundle copy; `root`
 /// is the run directory (`<common>/agent-flow/runs/<run>`).
 pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option<render::Render> {
+    render_now_with_mode(dir, run, state, root, false)
+}
+
+pub fn render_now_with_mode(
+    dir: &RunDir,
+    run: &str,
+    state: &State,
+    root: &Path,
+    mcp_capable: bool,
+) -> Option<render::Render> {
+    let use_mcp = mcp_capable && !b_off_enabled();
     let exp = state.graph()?;
     let inv = state.active()?;
     let node = exp.node(&inv.path)?;
@@ -1811,14 +1833,31 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
     type Inject = Vec<(String, String, Vec<u8>)>;
     let mut bodies: Vec<(String, String, Vec<u8>, String, String, Inject)> = Vec::new();
     let mut indexed: Vec<(String, Vec<af_core::record::InjectFile>)> = Vec::new();
+    let mut mcp_indexed: Vec<(String, String, Vec<af_core::record::InjectFile>)> = Vec::new();
     for (name, sha, _, _) in &placed {
-        // Never an empty or altered body under the pinned digest.
-        let body = dir
-            .read_in("bundle", &format!("skill-{name}.md"))
+        if use_mcp && (!af_decl::schema::is_name(name) || !crate::skill_mcp::is_hex_sha256(sha)) {
+            return None;
+        }
+        let body = if use_mcp {
+            dir.read_in_bounded(
+                "bundle",
+                &format!("skill-{name}.md"),
+                crate::skill_mcp::SKILL_TOTAL_MAX_BYTES,
+            )
             .ok()
             .flatten()
-            .filter(|b| sha256_hex(b) == *sha)?;
+            .filter(|b| sha256_hex(b) == *sha)?
+        } else {
+            dir.read_in("bundle", &format!("skill-{name}.md"))
+                .ok()
+                .flatten()
+                .filter(|b| sha256_hex(b) == *sha)?
+        };
         let pin = bundle.skills.get(name);
+        if use_mcp && pin.is_some_and(|p| body.len() as u64 != p.bytes) {
+            return None;
+        }
+        let mandatory = pin.is_some_and(|p| p.required_read || p.locked);
         let cause = pin
             .and_then(|p| {
                 p.attached_to
@@ -1830,22 +1869,40 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
         let tier = pin.map_or_else(|| "kit".to_owned(), |p| p.tier.clone());
         // §33.9: every pinned inject file, from its bundle copy, under its pin.
         let mut inject = Vec::new();
+        let mut seen_paths = std::collections::BTreeSet::new();
+        seen_paths.insert("SKILL.md".to_owned());
         for (k, file) in pin
             .map(|p| p.inject.as_slice())
             .unwrap_or_default()
             .iter()
             .enumerate()
         {
-            let bytes = dir
-                .read_in("bundle", &inject_copy(name, k))
+            if use_mcp
+                && (crate::skill_mcp::validate_rel_path(&file.path).is_err()
+                    || !seen_paths.insert(file.path.clone())
+                    || !crate::skill_mcp::is_hex_sha256(&file.sha256))
+            {
+                return None;
+            }
+            let bytes = if use_mcp {
+                dir.read_in_bounded(
+                    "bundle",
+                    &inject_copy(name, k),
+                    crate::skill_mcp::SKILL_TOTAL_MAX_BYTES,
+                )
                 .ok()
                 .flatten()
-                .filter(|b| sha256_hex(b) == file.sha256)?;
+                .filter(|b| sha256_hex(b) == file.sha256 && b.len() as u64 == file.bytes)?
+            } else {
+                dir.read_in("bundle", &inject_copy(name, k))
+                    .ok()
+                    .flatten()
+                    .filter(|b| sha256_hex(b) == file.sha256)?
+            };
             inject.push((file.path.clone(), file.sha256.clone(), bytes));
         }
-        // §32.x `feat/1b-skill-index`: an index node names the pinned
-        // directory copy — every file of it must be its pin, or no render.
-        if bundle.skills_form.get(&inv.path).map(String::as_str) == Some("index") {
+        let is_index_node = bundle.skills_form.get(&inv.path).map(String::as_str) == Some("index");
+        if is_index_node {
             let same = |rel: &str, want: &str| {
                 read_tree_copy(dir, name, rel)
                     .ok()
@@ -1859,10 +1916,42 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
             if companions.iter().any(|f| !same(&f.path, &f.sha256)) {
                 return None;
             }
-            if let Some((_, slot)) = indexed.iter_mut().find(|(k, _)| k == name) {
-                *slot = companions;
+            if !use_mcp {
+                if let Some((_, slot)) = indexed.iter_mut().find(|(k, _)| k == name) {
+                    *slot = companions;
+                } else {
+                    indexed.push((name.clone(), companions));
+                }
+            }
+        }
+        if use_mcp && !mandatory {
+            let desc = crate::skill_mcp::verified_skill_description(&body, name).ok()?;
+            let mut companions = Vec::new();
+            let mut total_bytes = body.len() as u64;
+            for (_, _, b) in &inject {
+                total_bytes = total_bytes.saturating_add(b.len() as u64);
+            }
+            for f in pin.map(|p| p.files.as_slice()).unwrap_or_default() {
+                if crate::skill_mcp::validate_rel_path(&f.path).is_err()
+                    || !crate::skill_mcp::is_hex_sha256(&f.sha256)
+                {
+                    return None;
+                }
+                if seen_paths.insert(f.path.clone()) {
+                    total_bytes = total_bytes.saturating_add(f.bytes);
+                    companions.push(f.clone());
+                }
+            }
+            if seen_paths.len() > crate::skill_mcp::SKILL_MAX_FILES
+                || total_bytes > crate::skill_mcp::SKILL_TOTAL_MAX_BYTES as u64
+            {
+                return None;
+            }
+            if let Some((_, dslot, fslot)) = mcp_indexed.iter_mut().find(|(k, _, _)| k == name) {
+                *dslot = desc;
+                *fslot = companions;
             } else {
-                indexed.push((name.clone(), companions));
+                mcp_indexed.push((name.clone(), desc, companions));
             }
         }
         bodies.push((name.clone(), sha.clone(), body, cause, tier, inject));
@@ -1872,30 +1961,39 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
         .join("skills")
         .to_string_lossy()
         .into_owned();
-    let skills = bodies
-        .iter()
-        .map(|(name, sha, body, cause, tier, inject)| SkillBody {
-            name,
-            sha256: sha,
-            body,
-            cause,
-            tier,
-            inject: inject
-                .iter()
-                .map(|(path, sha, bytes)| (path.as_str(), sha.as_str(), bytes.as_slice()))
-                .collect(),
-            index: indexed
-                .iter()
-                .find(|(k, _)| k == name)
-                .map(|(_, files)| render::SkillIndex {
-                    dir: skills_dir.as_str(),
-                    files: files
-                        .iter()
-                        .map(|f| (f.path.as_str(), f.sha256.as_str(), f.bytes))
-                        .collect(),
+    let skills =
+        bodies
+            .iter()
+            .map(|(name, sha, body, cause, tier, inject)| SkillBody {
+                name,
+                sha256: sha,
+                body,
+                cause,
+                tier,
+                inject: inject
+                    .iter()
+                    .map(|(path, sha, bytes)| (path.as_str(), sha.as_str(), bytes.as_slice()))
+                    .collect(),
+                index: indexed.iter().find(|(k, _)| k == name).map(|(_, files)| {
+                    render::SkillIndex {
+                        dir: skills_dir.as_str(),
+                        files: files
+                            .iter()
+                            .map(|f| (f.path.as_str(), f.sha256.as_str(), f.bytes))
+                            .collect(),
+                    }
                 }),
-        })
-        .collect();
+                mcp_index: mcp_indexed.iter().find(|(k, _, _)| k == name).map(
+                    |(_, desc, files)| render::SkillMcpIndex {
+                        description: desc.as_str(),
+                        files: files
+                            .iter()
+                            .map(|f| (f.path.as_str(), f.sha256.as_str(), f.bytes))
+                            .collect(),
+                    },
+                ),
+            })
+            .collect();
     let mut exp_files: Vec<(String, String, Option<u64>)> = Vec::new();
     let exp_dir = root.join("bundle").join("experience");
     if let Ok(entries) = std::fs::read_dir(&exp_dir) {
@@ -2709,5 +2807,15 @@ mod member_tests {
         });
         let decoded: af_core::record::RenderEmitted = serde_json::from_value(payload).unwrap();
         assert_eq!(decoded.skipped_skills, skipped);
+    }
+
+    #[test]
+    fn b_off_gate_recognizes_afdesk_and_af_env_values() {
+        assert!(!b_off_enabled_values(None, None));
+        assert!(!b_off_enabled_values(Some("0"), Some("0")));
+        assert!(b_off_enabled_values(Some("1"), None));
+        assert!(b_off_enabled_values(Some(" 1 "), None));
+        assert!(b_off_enabled_values(None, Some("1")));
+        assert!(b_off_enabled_values(Some("0"), Some("1")));
     }
 }

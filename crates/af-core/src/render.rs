@@ -98,6 +98,7 @@ pub fn inject_block(skill: &str, path: &str, sha256: &str, body: &[u8]) -> Optio
     Some(out)
 }
 
+#[derive(Clone)]
 pub struct SkillBody<'a> {
     pub name: &'a str,
     pub sha256: &'a str,
@@ -110,10 +111,87 @@ pub struct SkillBody<'a> {
     /// `Some` on an index node (§32.x `feat/1b-skill-index`): the skill's
     /// pinned files are named, not carried.
     pub index: Option<SkillIndex<'a>>,
+    pub mcp_index: Option<SkillMcpIndex<'a>>,
+}
+
+#[derive(Clone)]
+pub struct SkillMcpIndex<'a> {
+    pub description: &'a str,
+    pub files: Vec<(&'a str, &'a str, u64)>,
+}
+
+pub const SKILL_MCP_INDEX_RULE: &str = "Attached skills (pinned on-demand MCP catalog for `<<<skill-mcp …>>>` entries; mandatory skills remain inline below). Call `skills_get` (or SEP-2640 `skills/get` + `resources/read`) only when the task matches a `<<<skill-mcp …>>>` skill's description.\n";
+
+pub const SKILL_MCP_DESCRIPTION_MAX_BYTES: usize = 512;
+
+fn is_valid_skill_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_sha256_hex(sha: &str) -> bool {
+    sha.len() == 64
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn is_safe_rel_path(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && !rel.contains('\0')
+        && !rel.chars().any(char::is_control)
+        && rel
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && crate::secret::secret_shaped(rel).is_none()
+}
+
+pub fn sanitize_mcp_description(raw: &str) -> String {
+    if crate::secret::secret_shaped(raw).is_some() {
+        return LINE_WITHHELD.to_owned();
+    }
+    let one_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if crate::secret::secret_shaped(&one_line).is_some() {
+        return LINE_WITHHELD.to_owned();
+    }
+    let escaped = block_body(&control_escape(&one_line));
+    if escaped.len() <= SKILL_MCP_DESCRIPTION_MAX_BYTES {
+        return escaped;
+    }
+    let mut end = SKILL_MCP_DESCRIPTION_MAX_BYTES;
+    while !escaped.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &escaped[..end])
+}
+
+pub fn skill_mcp_index_block(skill: &SkillBody<'_>, mcp: &SkillMcpIndex<'_>) -> String {
+    let desc = sanitize_mcp_description(mcp.description);
+    let mut out = format!(
+        "<<<skill-mcp {} {} {}>>>\n",
+        skill.name,
+        skill.sha256.get(..12).unwrap_or(skill.sha256),
+        skill.body.len()
+    );
+    if !desc.is_empty() {
+        out.push_str(&format!("description: {desc}\n"));
+    }
+    for (path, _, body) in &skill.inject {
+        out.push_str(&format!("inject {path} {}\n", body.len()));
+    }
+    for (path, _, bytes) in &mcp.files {
+        out.push_str(&format!("file {path} {bytes}\n"));
+    }
+    out
 }
 
 /// An index-form skill: where the pinned directory copies are and which
 /// companion files it holds (`(path, sha256, bytes)`).
+#[derive(Clone)]
 pub struct SkillIndex<'a> {
     /// The absolute directory `bundle/skills/` holding `<name>/…` (suffix only).
     pub dir: &'a str,
@@ -150,6 +228,7 @@ pub type HandoffExcerpt = (u64, String, Vec<(&'static str, String)>);
 
 /// #111 P3: the validated plan as the caller read it from its run-dir copy
 /// against the ledger digest (`plan.proposed.plan_digest`).
+#[derive(Clone)]
 pub struct PlanCopy {
     pub rev: u64,
     /// The absolute path of `runs/<run>/plan/<rev>.json`.
@@ -1205,10 +1284,25 @@ fn stable_prefix(
     }
     if !skills.is_empty() {
         prefix.push_str("\n## Skills\n");
+        if skills.iter().any(|s| s.mcp_index.is_some()) {
+            prefix.push_str(SKILL_MCP_INDEX_RULE);
+        }
         if skills.iter().any(|s| s.index.is_some()) {
             prefix.push_str(SKILL_INDEX_RULE);
         }
         for skill in skills {
+            if let Some(mcp) = &skill.mcp_index {
+                if skill.index.is_some()
+                    || !is_valid_skill_name(skill.name)
+                    || !is_valid_sha256_hex(skill.sha256)
+                    || skill.inject.iter().any(|(p, _, _)| !is_safe_rel_path(p))
+                    || mcp.files.iter().any(|(p, _, _)| !is_safe_rel_path(p))
+                {
+                    return None;
+                }
+                prefix.push_str(&skill_mcp_index_block(skill, mcp));
+                continue;
+            }
             if let Some(index) = &skill.index {
                 prefix.push_str(&skill_index_block(skill, &index.files));
                 continue;
@@ -1828,6 +1922,129 @@ mod tests {
             "{} < {}",
             floor.headroom_needed,
             REWORK_REASONS_MAX + USER_DECISIONS_MAX + worst - below
+        );
+    }
+
+    #[test]
+    fn mcp_index_renders_mandatory_inline_and_lazy_compact_index_without_body() {
+        let mandatory_body = b"---\nname: core-rules\ndescription: Must stay inline.\n---\nMANDATORY-INLINE-BODY-TOKEN\n";
+        let lazy_body = b"---\nname: -lazy--skill-\ndescription: Use when\n  checking <tags> & rules.\n---\nLAZY-BODY-SHOULD-NOT-APPEAR\n";
+        let inject_body = b"LAZY-INJECT-SHOULD-NOT-APPEAR\n";
+        let sha_m = "a".repeat(64);
+        let sha_l = "b".repeat(64);
+        let skills = vec![
+            SkillBody {
+                name: "core-rules",
+                sha256: &sha_m,
+                body: mandatory_body,
+                cause: "team",
+                tier: "kit",
+                inject: Vec::new(),
+                index: None,
+                mcp_index: None,
+            },
+            SkillBody {
+                name: "-lazy--skill-",
+                sha256: &sha_l,
+                body: lazy_body,
+                cause: "team",
+                tier: "project",
+                inject: vec![("extra.md", &sha_l, inject_body)],
+                index: None,
+                mcp_index: Some(SkillMcpIndex {
+                    description: "Use when\n  checking <tags> & rules.",
+                    files: vec![("references/guide.md", &sha_l, 512)],
+                }),
+            },
+        ];
+        let prefix = stable_prefix(
+            "work",
+            Kind::AgentStep,
+            None,
+            &skills,
+            None,
+            None,
+            Subagents::ReadOnly,
+        )
+        .expect("mcp prefix");
+        assert!(prefix.contains(SKILL_MCP_INDEX_RULE));
+        assert!(prefix.contains("MANDATORY-INLINE-BODY-TOKEN"));
+        assert!(prefix.contains("<<<skill core-rules "));
+        assert!(prefix.contains("<<<end skill core-rules "));
+        assert!(prefix.contains(&format!(
+            "<<<skill-mcp -lazy--skill- {} {}>>>\n",
+            &sha_l[..12],
+            lazy_body.len()
+        )));
+        assert!(prefix.contains("description: Use when checking &lt;tags&gt; &amp; rules.\n"));
+        assert!(prefix.contains(&format!("inject extra.md {}\n", inject_body.len())));
+        assert!(prefix.contains("file references/guide.md 512\n"));
+        assert!(!prefix.contains("LAZY-BODY-SHOULD-NOT-APPEAR"));
+        assert!(!prefix.contains("LAZY-INJECT-SHOULD-NOT-APPEAR"));
+        assert!(!prefix.contains(SKILL_INDEX_RULE));
+    }
+
+    #[test]
+    fn mcp_index_sanitizes_secrets_long_descriptions_and_fails_closed_on_unsafe_inputs() {
+        let secret = sanitize_mcp_description("export API_TOKEN=abcdefgh12345678");
+        assert_eq!(secret, LINE_WITHHELD);
+
+        let long = "w".repeat(SKILL_MCP_DESCRIPTION_MAX_BYTES + 100);
+        let capped = sanitize_mcp_description(&long);
+        assert!(capped.ends_with('…'));
+        assert!(capped.len() <= SKILL_MCP_DESCRIPTION_MAX_BYTES + '…'.len_utf8());
+
+        let sha = "c".repeat(64);
+        let bad_name = vec![SkillBody {
+            name: "Bad_Name",
+            sha256: &sha,
+            body: b"x",
+            cause: "team",
+            tier: "kit",
+            inject: Vec::new(),
+            index: None,
+            mcp_index: Some(SkillMcpIndex {
+                description: "ok",
+                files: Vec::new(),
+            }),
+        }];
+        assert!(
+            stable_prefix(
+                "work",
+                Kind::AgentStep,
+                None,
+                &bad_name,
+                None,
+                None,
+                Subagents::ReadOnly
+            )
+            .is_none()
+        );
+
+        let bad_rel = vec![SkillBody {
+            name: "good-name",
+            sha256: &sha,
+            body: b"x",
+            cause: "team",
+            tier: "kit",
+            inject: Vec::new(),
+            index: None,
+            mcp_index: Some(SkillMcpIndex {
+                description: "ok",
+                files: vec![("../escape.md", &sha, 10)],
+            }),
+        }];
+        assert!(
+            stable_prefix(
+                "work",
+                Kind::AgentStep,
+                None,
+                &bad_rel,
+                None,
+                None,
+                Subagents::ReadOnly
+            )
+            .is_none()
         );
     }
 }

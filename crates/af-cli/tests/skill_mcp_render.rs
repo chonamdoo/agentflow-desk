@@ -1,0 +1,571 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use af_core::ledger::sha256_hex;
+use af_core::render::{LINE_WITHHELD, SKILL_INDEX_RULE, SKILL_MCP_INDEX_RULE};
+use serde_json::{Value, json};
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+struct Output {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+struct Fixture {
+    root: PathBuf,
+    leader: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+}
+
+impl Fixture {
+    fn new(label: &str) -> Self {
+        let root = loop {
+            let index = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("af-{label}-{}-{index}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => break path.canonicalize().unwrap(),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let home = root.join("home");
+        let state = root.join("state");
+        let leader = root.join("leader");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&leader).unwrap();
+        let f = Self {
+            root,
+            leader,
+            home,
+            state,
+        };
+        f.git(&f.leader, &["init", "-q", "-b", "main"]);
+        fs::write(f.leader.join("README.md"), "base\n").unwrap();
+        f.git(&f.leader, &["add", "README.md"]);
+        f.git(
+            &f.leader,
+            &[
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ],
+        );
+        f
+    }
+
+    fn common(&self) -> PathBuf {
+        self.leader.join(".git")
+    }
+
+    fn git(&self, cwd: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &self.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    fn run_bin(
+        &self,
+        bin: &Path,
+        args: &[&str],
+        cwd: &Path,
+        stdin_bytes: Option<&[u8]>,
+        extra_env: &[(&str, &str)],
+    ) -> Output {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &self.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("AGENT_FLOW_STATE_ROOT", &self.state)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_bytes.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(bytes) = stdin_bytes {
+            let mut sin = child.stdin.take().unwrap();
+            sin.write_all(bytes).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        Output {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    fn af(&self, args: &[&str], cwd: &Path, extra_env: &[(&str, &str)]) -> Output {
+        self.run_bin(
+            Path::new(env!("CARGO_BIN_EXE_af")),
+            args,
+            cwd,
+            None,
+            extra_env,
+        )
+    }
+
+    fn hook(&self, name: &str, host: &str, payload: &Value, cwd: &Path) -> Output {
+        let bytes = serde_json::to_vec(payload).unwrap();
+        self.run_bin(
+            &self.common().join("agent-flow/kit/bin/af"),
+            &["hook", name, "--host", host],
+            cwd,
+            Some(&bytes),
+            &[],
+        )
+    }
+
+    fn install(&self, extra_args: &[&str]) {
+        let mut args = vec!["install"];
+        args.extend_from_slice(extra_args);
+        let out = self.af(&args, &self.leader, &[("AF_HUMAN_SURFACE", "1")]);
+        assert_eq!(out.code, 0, "install: {}\n{}", out.stdout, out.stderr);
+    }
+
+    fn start_run(&self, spec_body: &str) -> (String, PathBuf) {
+        let spec = self.root.join("spec.md");
+        fs::write(&spec, spec_body).unwrap();
+        let started = self.af(
+            &[
+                "start",
+                "--composition",
+                "core-stage1",
+                "--spec",
+                spec.to_str().unwrap(),
+            ],
+            &self.leader,
+            &[("AF_HUMAN_SURFACE", "1")],
+        );
+        assert_eq!(
+            started.code, 0,
+            "start: {}\n{}",
+            started.stdout, started.stderr
+        );
+        let first_line = started.stdout.lines().next().unwrap();
+        let parsed: Value = serde_json::from_str(first_line).unwrap();
+        let run = parsed["run"].as_str().unwrap().to_owned();
+        let ws_path = PathBuf::from(parsed["ws"]["path"].as_str().unwrap());
+        (run, ws_path)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn advance_to_work(fixture: &Fixture, run: &str, ws_path: &Path, criteria: &[&str]) -> Output {
+    if ws_path.join(".agent-flow/spec.md").is_file() {
+        fixture.git(ws_path, &["add", "-f", "--", ".agent-flow/spec.md"]);
+        fixture.git(
+            ws_path,
+            &[
+                "-c",
+                "user.name=worker",
+                "-c",
+                "user.email=worker@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "spec",
+            ],
+        );
+    }
+    let step1 = fixture.af(
+        &["continue", "--run", run],
+        ws_path,
+        &[("AF_HUMAN_SURFACE", "1")],
+    );
+    assert_eq!(step1.code, 0, "{}\n{}", step1.stdout, step1.stderr);
+    let scratch = ws_path.join(".agent-flow-scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let plan_file = scratch.join("plan.json");
+    let plan = json!({
+        "schema": 1,
+        "spec_rev": 1,
+        "tasks": [{
+            "task_id": "t1",
+            "title": "implement criteria",
+            "criteria": criteria,
+            "write_scope": ["**"]
+        }]
+    });
+    fs::write(&plan_file, serde_json::to_vec(&plan).unwrap()).unwrap();
+    let submit = fixture.af(
+        &["plan", "submit", plan_file.to_str().unwrap(), "--run", run],
+        ws_path,
+        &[("AF_HUMAN_SURFACE", "1")],
+    );
+    assert_eq!(submit.code, 0, "{}\n{}", submit.stdout, submit.stderr);
+    let _ = fs::remove_file(&plan_file);
+    let step2 = fixture.af(
+        &["continue", "--run", run],
+        ws_path,
+        &[("AF_HUMAN_SURFACE", "1")],
+    );
+    assert_eq!(step2.code, 0, "{}\n{}", step2.stdout, step2.stderr);
+    step2
+}
+
+fn bind_and_extract_token(
+    fixture: &Fixture,
+    run: &str,
+    ws_path: &Path,
+    cont_stdout: &str,
+) -> String {
+    let payload = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "session_id": "sess-mcp-render-e2e",
+        "tool_use_id": "toolu_bind_render",
+        "cwd": ws_path.to_string_lossy(),
+        "tool_input": {"command": format!("af continue --run {run}")},
+        "tool_response": {
+            "stdout": cont_stdout,
+            "stderr": "",
+            "interrupted": false,
+            "isImage": false
+        }
+    });
+    let bound = fixture.hook("bind-host-worktree", "claude", &payload, ws_path);
+    assert_eq!(bound.code, 0, "{}\n{}", bound.stdout, bound.stderr);
+    let parsed: Value = serde_json::from_str(&bound.stdout).unwrap();
+    let ctx = parsed["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    ctx.lines()
+        .find_map(|l| l.strip_prefix("AF_ATTEMPT_TOKEN="))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn write_skill(
+    root: &Path,
+    name: &str,
+    body: &str,
+    manifest: Option<&str>,
+    files: &[(&str, &str)],
+) {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("SKILL.md"), body).unwrap();
+    if let Some(m) = manifest {
+        fs::write(dir.join("manifest.yaml"), m).unwrap();
+    }
+    for (rel, content) in files {
+        let p = dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(p, content).unwrap();
+    }
+}
+
+fn setup_mixed_catalog(
+    fixture: &Fixture,
+    filler_repeat: usize,
+) -> (String, String, String, String) {
+    let skills_root = fixture.leader.join(".agent-flow/project-skills");
+    let mandatory_req_body =
+        "---\nname: core-mandatory\ndescription: Must stay inline.\n---\nMANDATORY-REQ-BODY-9001\n";
+    let mandatory_locked_body = "---\nname: core-locked\ndescription: Locked must stay inline.\n---\nMANDATORY-LOCKED-BODY-9002\n";
+    let lazy_body_filler = "LAZY-FILLER-LINE ".repeat(filler_repeat);
+    let lazy_edge_body = format!(
+        "---\nname: -lazy--edge-\ndescription: |\n  Use when auditing\n  <edge> & rules.\n---\nLAZY-EDGE-BODY-9003\n{lazy_body_filler}\n"
+    );
+    let lazy_inject = "LAZY-EDGE-INJECT-9004\n";
+    let lazy_companion = "LAZY-EDGE-COMPANION-9005\n";
+    let secret_desc_body = "---\nname: secret-desc\ndescription: export API_TOKEN=abcdefgh12345678\n---\nLAZY-SECRET-BODY-9006\n";
+
+    write_skill(
+        &skills_root,
+        "core-mandatory",
+        mandatory_req_body,
+        Some("name: core-mandatory\nrequired_read: true\n"),
+        &[],
+    );
+    write_skill(
+        &skills_root,
+        "core-locked",
+        mandatory_locked_body,
+        None,
+        &[],
+    );
+    write_skill(
+        &skills_root,
+        "-lazy--edge-",
+        &lazy_edge_body,
+        Some("name: -lazy--edge-\ninject: [SKILL.md, extra.md]\n"),
+        &[
+            ("extra.md", lazy_inject),
+            ("references/guide.md", lazy_companion),
+        ],
+    );
+    write_skill(&skills_root, "secret-desc", secret_desc_body, None, &[]);
+
+    let team_yaml = "schema: 1\nskills:\n  - { name: core-mandatory, source: repo, path: .agent-flow/project-skills/core-mandatory }\n  - { name: core-locked, source: repo, path: .agent-flow/project-skills/core-locked, lock: true }\n  - { name: -lazy--edge-, source: repo, path: .agent-flow/project-skills/-lazy--edge- }\n  - { name: secret-desc, source: repo, path: .agent-flow/project-skills/secret-desc }\nattach:\n  core-stage1@1:\n    work: [core-mandatory, core-locked, -lazy--edge-, secret-desc]\n";
+    fs::write(fixture.leader.join(".agent-flow/team.yaml"), team_yaml).unwrap();
+
+    fixture.git(&fixture.leader, &["add", ".agent-flow"]);
+    fixture.git(
+        &fixture.leader,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "add mixed skills",
+        ],
+    );
+    fixture.install(&["--hosts", "claude"]);
+
+    let (run, ws_path) = fixture.start_run("- S1: checks render modes (verify: manual)\n");
+    let cont = advance_to_work(fixture, &run, &ws_path, &["S1"]);
+    let token = bind_and_extract_token(fixture, &run, &ws_path, &cont.stdout);
+    (
+        run,
+        token,
+        sha256_hex(lazy_edge_body.as_bytes()),
+        lazy_edge_body,
+    )
+}
+
+#[test]
+fn render_mcp_index_vs_byte_identical_fallback_and_b_off_gate() {
+    let fixture = Fixture::new("mcp-render-mixed");
+    let (run, token, lazy_sha, lazy_edge_body) = setup_mixed_catalog(&fixture, 320);
+
+    let unauthed = fixture.af(
+        &["render", "--task", "t1", "--run", &run, "--mcp"],
+        &fixture.leader,
+        &[],
+    );
+    assert_eq!(unauthed.code, 0);
+    assert!(unauthed.stdout.is_empty());
+
+    let default_render = fixture.af(
+        &["render", "--task", "t1", "--run", &run],
+        &fixture.leader,
+        &[("AF_ATTEMPT_TOKEN", &token)],
+    );
+    assert_eq!(default_render.code, 0, "{}", default_render.stderr);
+
+    let boff_afdesk = fixture.af(
+        &["render", "--task", "t1", "--run", &run, "--mcp"],
+        &fixture.leader,
+        &[("AF_ATTEMPT_TOKEN", &token), ("AFDESK_B_OFF", "1")],
+    );
+    assert_eq!(boff_afdesk.code, 0, "{}", boff_afdesk.stderr);
+    assert_eq!(
+        boff_afdesk.stdout, default_render.stdout,
+        "AFDESK_B_OFF=1 must be byte-identical to default render"
+    );
+
+    let boff_af = fixture.af(
+        &["render", "--task", "t1", "--run", &run, "--mcp"],
+        &fixture.leader,
+        &[("AF_ATTEMPT_TOKEN", &token), ("AF_B_OFF", "1")],
+    );
+    assert_eq!(boff_af.code, 0, "{}", boff_af.stderr);
+    assert_eq!(
+        boff_af.stdout, default_render.stdout,
+        "AF_B_OFF=1 must be byte-identical to default render"
+    );
+
+    assert!(default_render.stdout.contains(SKILL_INDEX_RULE));
+    assert!(
+        default_render
+            .stdout
+            .contains("<<<skill-index -lazy--edge- ")
+    );
+    assert!(default_render.stdout.contains("skill files: "));
+    assert!(!default_render.stdout.contains(SKILL_MCP_INDEX_RULE));
+
+    let mcp_render = fixture.af(
+        &["render", "--task", "t1", "--run", &run, "--mcp"],
+        &fixture.leader,
+        &[("AF_ATTEMPT_TOKEN", &token)],
+    );
+    assert_eq!(mcp_render.code, 0, "{}", mcp_render.stderr);
+
+    let (prefix, suffix) = mcp_render
+        .stdout
+        .split_once("\n---\n\n## Run state\n")
+        .expect("two-layer separator");
+    assert!(prefix.contains(SKILL_MCP_INDEX_RULE));
+    assert!(!prefix.contains(SKILL_INDEX_RULE));
+
+    assert!(prefix.contains("<<<skill core-mandatory "));
+    assert!(prefix.contains("MANDATORY-REQ-BODY-9001"));
+    assert!(prefix.contains("<<<end skill core-mandatory "));
+    assert!(prefix.contains("<<<skill core-locked "));
+    assert!(prefix.contains("MANDATORY-LOCKED-BODY-9002"));
+    assert!(prefix.contains("<<<end skill core-locked "));
+
+    assert!(prefix.contains(&format!(
+        "<<<skill-mcp -lazy--edge- {} {}>>>\n",
+        &lazy_sha[..12],
+        lazy_edge_body.len()
+    )));
+    assert!(prefix.contains("description: Use when auditing &lt;edge&gt; &amp; rules.\n"));
+    assert!(prefix.contains("inject extra.md 22\n"));
+    assert!(prefix.contains("file references/guide.md 25\n"));
+
+    assert!(!mcp_render.stdout.contains("LAZY-EDGE-BODY-9003"));
+    assert!(!mcp_render.stdout.contains("LAZY-EDGE-INJECT-9004"));
+    assert!(!mcp_render.stdout.contains("LAZY-EDGE-COMPANION-9005"));
+    assert!(!mcp_render.stdout.contains("LAZY-SECRET-BODY-9006"));
+    assert!(!mcp_render.stdout.contains("abcdefgh12345678"));
+    assert!(prefix.contains(&format!("description: {LINE_WITHHELD}\n")));
+
+    assert!(!suffix.contains("skill files:"));
+    assert!(!suffix.contains("· read "));
+    assert!(suffix.contains("- -lazy--edge- tier project cause attached:team delivery offered\n"));
+    assert!(
+        suffix.contains("- core-mandatory tier project cause attached:team delivery offered\n")
+    );
+    assert!(!prefix.contains(&run));
+
+    let fixture_inline = Fixture::new("mcp-render-inline-fallback");
+    let (run_inline, token_inline, _, _) = setup_mixed_catalog(&fixture_inline, 10);
+    let fallback_inline = fixture_inline.af(
+        &["render", "--task", "t1", "--run", &run_inline],
+        &fixture_inline.leader,
+        &[("AF_ATTEMPT_TOKEN", &token_inline)],
+    );
+    assert_eq!(fallback_inline.code, 0);
+    assert!(fallback_inline.stdout.contains("<<<skill -lazy--edge- "));
+    assert!(fallback_inline.stdout.contains("LAZY-EDGE-BODY-9003"));
+    assert!(fallback_inline.stdout.contains("LAZY-EDGE-INJECT-9004"));
+    assert!(fallback_inline.stdout.contains("LAZY-SECRET-BODY-9006"));
+
+    let mcp_inline = fixture_inline.af(
+        &["render", "--task", "t1", "--run", &run_inline, "--mcp"],
+        &fixture_inline.leader,
+        &[("AF_ATTEMPT_TOKEN", &token_inline)],
+    );
+    assert_eq!(mcp_inline.code, 0);
+    assert!(
+        mcp_inline.stdout.len() < fallback_inline.stdout.len(),
+        "mcp {} >= fallback {}",
+        mcp_inline.stdout.len(),
+        fallback_inline.stdout.len()
+    );
+    assert!(!mcp_inline.stdout.contains("LAZY-EDGE-BODY-9003"));
+    assert!(mcp_inline.stdout.contains("MANDATORY-REQ-BODY-9001"));
+    assert!(mcp_inline.stdout.contains("MANDATORY-LOCKED-BODY-9002"));
+
+    let (mcp_prefix, _) = mcp_render
+        .stdout
+        .split_once("\n---\n\n## Run state\n")
+        .unwrap();
+    let (inline_prefix, _) = mcp_inline
+        .stdout
+        .split_once("\n---\n\n## Run state\n")
+        .unwrap();
+    assert_ne!(mcp_prefix, inline_prefix);
+
+    let fixture_cache = Fixture::new("mcp-render-cache-stable");
+    let (run_cache, token_cache, _, _) = setup_mixed_catalog(&fixture_cache, 320);
+    let mcp_cache = fixture_cache.af(
+        &["render", "--task", "t1", "--run", &run_cache, "--mcp"],
+        &fixture_cache.leader,
+        &[("AF_ATTEMPT_TOKEN", &token_cache)],
+    );
+    assert_eq!(mcp_cache.code, 0);
+    let (cache_prefix, _) = mcp_cache
+        .stdout
+        .split_once("\n---\n\n## Run state\n")
+        .unwrap();
+    assert_eq!(
+        mcp_prefix, cache_prefix,
+        "P3 prefix must be cache-stable across runs"
+    );
+
+    let reviewer_claude = af_review::launch::argv(
+        &af_review::launch::Reviewer {
+            provider: "claude".to_owned(),
+            model: None,
+            effort: None,
+        },
+        "/c",
+        "/p",
+        "/s",
+    );
+    assert!(!reviewer_claude.iter().any(|a| a.contains("mcp")));
+    let reviewer_codex = af_review::launch::argv(
+        &af_review::launch::Reviewer {
+            provider: "codex".to_owned(),
+            model: None,
+            effort: None,
+        },
+        "/c",
+        "/p",
+        "/s",
+    );
+    assert!(!reviewer_codex.iter().any(|a| a.contains("mcp")));
+}
+
+#[test]
+fn render_mcp_fails_closed_when_bundle_copy_is_tampered() {
+    let fixture = Fixture::new("mcp-render-tamper");
+    let (run, token, _, _) = setup_mixed_catalog(&fixture, 10);
+
+    let copy = fixture
+        .common()
+        .join("agent-flow/runs")
+        .join(&run)
+        .join("bundle/skill--lazy--edge-.md");
+    fs::write(
+        &copy,
+        "---\nname: other-name\ndescription: spoofed\n---\nSPOOF\n",
+    )
+    .unwrap();
+
+    let mcp_tampered = fixture.af(
+        &["render", "--task", "t1", "--run", &run, "--mcp"],
+        &fixture.leader,
+        &[("AF_ATTEMPT_TOKEN", &token)],
+    );
+    assert_eq!(mcp_tampered.code, 0);
+    assert!(
+        mcp_tampered.stdout.is_empty(),
+        "tampered bundle copy must fail closed with empty render, got: {}",
+        mcp_tampered.stdout
+    );
+    assert!(!mcp_tampered.stdout.contains("SPOOF"));
+}

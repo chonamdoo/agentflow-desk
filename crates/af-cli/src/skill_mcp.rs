@@ -15,8 +15,8 @@ use crate::{VERSION, lifecycle, principal, runsel};
 
 const MANIFEST_MAX_BYTES: usize = 1024 * 1024;
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
-const SKILL_TOTAL_MAX_BYTES: usize = 16 * 1024 * 1024;
-const SKILL_MAX_FILES: usize = 512;
+pub(crate) const SKILL_TOTAL_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const SKILL_MAX_FILES: usize = 512;
 const URI_MAX_BYTES: usize = 2048;
 const PROTOCOL_2026: &str = "2026-07-28";
 const PROTOCOL_FALLBACK: &str = "2025-03-26";
@@ -219,13 +219,13 @@ pub fn parse(args: &[String]) -> Result<Opts, String> {
     Ok(Opts { source })
 }
 
-fn is_hex_sha256(s: &str) -> bool {
+pub(crate) fn is_hex_sha256(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn validate_rel_path(rel: &str) -> Result<(), String> {
+pub(crate) fn validate_rel_path(rel: &str) -> Result<(), String> {
     if rel.is_empty()
         || rel.starts_with('/')
         || rel.contains('\\')
@@ -425,6 +425,15 @@ fn parse_verbatim_frontmatter(
 
     let desc = validate_frontmatter_map(&mut map, expected_name, fallback_desc)?;
     Ok((map, desc))
+}
+
+pub(crate) fn verified_skill_description(
+    raw: &[u8],
+    expected_name: &str,
+) -> Result<String, String> {
+    let text = std::str::from_utf8(raw).map_err(|_| "SKILL.md is not valid UTF-8".to_owned())?;
+    let (_, desc) = parse_verbatim_frontmatter(text, expected_name, "")?;
+    Ok(desc)
 }
 
 fn fallback_frontmatter(name: &str, desc: &str) -> Map<String, Value> {

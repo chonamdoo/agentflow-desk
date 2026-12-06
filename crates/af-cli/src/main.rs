@@ -151,7 +151,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af policy override <key> <value> --worktree <int-<run>|path> [--run <uuidv7>] \
                      | af decision answer (<id> | --id <id>) --worktree <int-<run>|path> [--run <uuidv7>] (--option <n> [--text <answer> | --if-unanswered] | --text <answer> | --text-stdin) \
                      | af review show [--seq <n>] [--run <uuidv7>|--worktree int-<run>] \
-                     | af handoff schema | af render --task <id> [--run <uuidv7>|--worktree int-<run>] \
+                     | af handoff schema | af render --task <id> [--run <uuidv7>|--worktree int-<run>] [--mcp] \
                      | af hook <name> [--host <host>] \
                      | af host normalize|capabilities --host <claude|codex|omp|pi|agy|generic> \
                      | af host collect --host <h> [--exit-code N|--signal N] \

@@ -28,11 +28,13 @@ type Outcome = Result<(String, u8), (String, u8)>;
 pub struct RenderOpts {
     pub select: Select,
     pub task: String,
+    pub mcp: bool,
 }
 
 pub fn parse(args: &[&str]) -> Option<RenderOpts> {
     let mut select = Select::default();
     let mut task = None;
+    let mut mcp = false;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -52,6 +54,9 @@ pub fn parse(args: &[&str]) -> Option<RenderOpts> {
                 select.worktree = Some((*args.get(i + 1)?).to_owned());
                 i += 1;
             }
+            "--mcp" if !mcp => {
+                mcp = true;
+            }
             _ => return None,
         }
         i += 1;
@@ -59,6 +64,7 @@ pub fn parse(args: &[&str]) -> Option<RenderOpts> {
     Some(RenderOpts {
         select,
         task: task?,
+        mcp,
     })
 }
 
@@ -116,7 +122,7 @@ pub fn run(opts: &RenderOpts) -> Outcome {
         ));
     }
     let root = w.common.join("agent-flow").join("runs").join(&run);
-    match reconstruct(&dir, &run, &records, &opts.task, &root) {
+    match reconstruct_with_mode(&dir, &run, &records, &opts.task, &root, opts.mcp) {
         Ok(Some(bytes)) => Ok((bytes, 0)),
         Ok(None) => Ok((String::new(), 0)),
         Err(Unreproducible) => {
@@ -180,6 +186,18 @@ pub fn reconstruct(
     task: &str,
     root: &std::path::Path,
 ) -> Result<Option<String>, Unreproducible> {
+    reconstruct_with_mode(dir, run, records, task, root, false)
+}
+
+pub fn reconstruct_with_mode(
+    dir: &crate::store::RunDir,
+    run: &str,
+    records: &[Record],
+    task: &str,
+    root: &std::path::Path,
+    mcp_capable: bool,
+) -> Result<Option<String>, Unreproducible> {
+    let use_mcp = mcp_capable && !interp::b_off_enabled();
     let attempt = latest_attempt(records, task).map(|a| a.attempt);
     // That attempt's render — of that task too: in a graph with a fan_out
     // another task's attempt can carry the same number (unit brief O9).
@@ -196,11 +214,12 @@ pub fn reconstruct(
         None => records.to_vec(),
     };
     let state = fold(&prefix);
-    // Nothing renders at all (no active node, a bundle copy missing or
-    // changed — §33.3): nothing is handed over, never the stored bytes.
-    let Some(render) = interp::render_now(dir, run, &state, root) else {
+    let Some(render) = interp::render_now_with_mode(dir, run, &state, root, use_mcp) else {
         return Ok(None);
     };
+    if use_mcp {
+        return Ok(Some(render.bytes()));
+    }
     let Some((_, e)) = &emitted else {
         return Ok(Some(render.bytes()));
     };
@@ -325,4 +344,22 @@ pub fn show(opts: &ShowOpts) -> Outcome {
         ));
     }
     Ok((out, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_render_accepts_optional_mcp_and_rejects_duplicate() {
+        let plain = parse(&["--task", "t1"]).expect("plain render opts");
+        assert!(!plain.mcp);
+        assert_eq!(plain.task, "t1");
+
+        let with_mcp = parse(&["--task", "t1", "--mcp"]).expect("mcp render opts");
+        assert!(with_mcp.mcp);
+        assert_eq!(with_mcp.task, "t1");
+
+        assert!(parse(&["--task", "t1", "--mcp", "--mcp"]).is_none());
+    }
 }

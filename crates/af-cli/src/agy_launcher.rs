@@ -477,6 +477,49 @@ fn safe_peer_detail(label: &str, raw: &str) -> String {
     format!("{label}: {clean}")
 }
 
+pub fn acp_mcp_capable(mcp_attached: bool) -> bool {
+    let b_off = std::env::var("AFDESK_B_OFF")
+        .ok()
+        .is_some_and(|v| v.trim() == "1")
+        || std::env::var("AF_B_OFF")
+            .ok()
+            .is_some_and(|v| v.trim() == "1");
+    mcp_attached && !b_off
+}
+
+pub fn acp_render_text(
+    state: &af_core::next::State,
+    inputs: &af_core::render::Inputs<'_>,
+    mcp_attached: bool,
+) -> Option<String> {
+    if acp_mcp_capable(mcp_attached) {
+        return af_core::render::render(state, inputs).map(|r| r.bytes());
+    }
+    let fallback_skills: Vec<af_core::render::SkillBody<'_>> = inputs
+        .skills
+        .iter()
+        .cloned()
+        .map(|mut s| {
+            s.mcp_index = None;
+            s
+        })
+        .collect();
+    let fallback_inputs = af_core::render::Inputs {
+        run: inputs.run,
+        prompt: inputs.prompt,
+        skills: fallback_skills,
+        gates: inputs.gates.clone(),
+        files: inputs.files.clone(),
+        plan: inputs.plan.clone(),
+        handoff: inputs.handoff.clone(),
+        delivery: inputs.delivery,
+        copy_dir: inputs.copy_dir,
+        copies: inputs.copies.clone(),
+        receipts: inputs.receipts.clone(),
+    };
+    af_core::render::render(state, &fallback_inputs).map(|r| r.bytes())
+}
+
 pub fn launch_managed(
     config: &AcpSessionConfig,
     boundary: &Ctx<'_>,
@@ -1360,5 +1403,17 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","usag
         assert_eq!(fs::read_to_string(&settings).unwrap(), "{}\n");
         assert_eq!(fs::read_to_string(ws.join("allowed.txt")).unwrap(), "ok\n");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acp_mcp_capable_requires_attachment_and_respects_b_off() {
+        assert!(!acp_mcp_capable(false));
+        let expected = !(std::env::var("AFDESK_B_OFF")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+            || std::env::var("AF_B_OFF")
+                .ok()
+                .is_some_and(|v| v.trim() == "1"));
+        assert_eq!(acp_mcp_capable(true), expected);
     }
 }
