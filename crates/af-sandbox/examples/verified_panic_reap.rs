@@ -1,7 +1,10 @@
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_sandbox::supervise::{
     self, LeafCleanupStatus, Limits, PostCleanupReason, StdioMode, still_running,
@@ -9,8 +12,10 @@ use af_sandbox::supervise::{
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 
+#[cfg(target_os = "macos")]
 struct TempDirGuard(PathBuf);
 
+#[cfg(target_os = "macos")]
 impl TempDirGuard {
     fn new() -> Self {
         let nanos = SystemTime::now()
@@ -26,6 +31,7 @@ impl TempDirGuard {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -95,16 +101,52 @@ fn run_verified_panic(
     limits: Limits,
     admitted: Arc<Mutex<Option<(u32, u64)>>>,
 ) -> std::io::Result<supervise::Outcome> {
+    let keeper_slot = Arc::new(Mutex::new(None::<af_sandbox::groups::GroupKeeperIdentity>));
     let hook_admitted = Arc::clone(&admitted);
+    let hook_keeper = Arc::clone(&keeper_slot);
     let mut hook = |_reason: PostCleanupReason| -> std::io::Result<LeafCleanupStatus> {
         kill_and_wait_zombie(&hook_admitted);
+        if let Some(keeper) = *hook_keeper.lock().unwrap() {
+            let _ = af_sandbox::groups::signal_verified_pid(
+                keeper.pid,
+                keeper.start_time,
+                Signal::KILL,
+                Instant::now() + Duration::from_secs(3),
+            );
+        }
         panic!("intentional verified post-cleanup hook panic");
     };
     let opts = supervise::GroupAdmission::new(StdioMode::Pipe).with_post_cleanup(&mut hook);
-    supervise::run_admitted_in_group(cmd, limits, opts, &mut |id| {
+    let res = supervise::run_admitted_in_group(cmd, limits, opts, &mut |id| {
         *admitted.lock().unwrap() = Some((id.pid, id.start_time));
+        *keeper_slot.lock().unwrap() = id.group_keeper;
         Ok(())
-    })
+    });
+    if let Some(keeper) = *keeper_slot.lock().unwrap() {
+        if still_running(keeper.pid, keeper.start_time) {
+            let _ = af_sandbox::groups::signal_verified_pid(
+                keeper.pid,
+                keeper.start_time,
+                Signal::KILL,
+                Instant::now() + Duration::from_secs(3),
+            );
+        }
+        if let Ok(raw) = i32::try_from(keeper.pid)
+            && let Some(pid) = Pid::from_raw(raw)
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match waitpid(Some(pid), WaitOptions::NOHANG) {
+                    Ok(Some(_)) | Err(Errno::CHILD) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    res
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
