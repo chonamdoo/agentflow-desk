@@ -870,7 +870,15 @@ impl<'a> PendingAllocation<'a> {
 }
 
 pub(crate) fn managed_mcp_capable(mcp_attached: bool) -> bool {
-    mcp_attached && !interp::b_off_enabled()
+    managed_mcp_capable_values(
+        mcp_attached,
+        std::env::var("AFDESK_B_OFF").ok().as_deref(),
+        std::env::var("AF_B_OFF").ok().as_deref(),
+    )
+}
+
+fn managed_mcp_capable_values(mcp_attached: bool, afdesk: Option<&str>, af: Option<&str>) -> bool {
+    af_core::render::mcp_capable_from_values(mcp_attached, afdesk, af)
 }
 
 fn launch(
@@ -4701,9 +4709,20 @@ mod tests {
 
     #[test]
     fn managed_mcp_capable_requires_attachment_and_respects_b_off() {
-        use super::{interp, managed_mcp_capable};
+        use super::{managed_mcp_capable, managed_mcp_capable_values};
 
         assert!(!managed_mcp_capable(false));
-        assert_eq!(managed_mcp_capable(true), !interp::b_off_enabled());
+        assert!(!managed_mcp_capable_values(false, None, None));
+        assert!(managed_mcp_capable_values(true, None, None));
+        assert!(!managed_mcp_capable_values(true, Some("1"), None));
+        assert!(!managed_mcp_capable_values(true, Some(" 1 "), None));
+        assert!(!managed_mcp_capable_values(true, None, Some("1")));
+        assert!(!managed_mcp_capable_values(true, Some("0"), Some(" 1 ")));
+        assert!(managed_mcp_capable_values(true, Some("0"), Some("0")));
+        assert!(managed_mcp_capable_values(
+            true,
+            Some("true"),
+            Some("false")
+        ));
     }
 }

@@ -478,46 +478,15 @@ fn safe_peer_detail(label: &str, raw: &str) -> String {
 }
 
 pub fn acp_mcp_capable(mcp_attached: bool) -> bool {
-    let b_off = std::env::var("AFDESK_B_OFF")
-        .ok()
-        .is_some_and(|v| v.trim() == "1")
-        || std::env::var("AF_B_OFF")
-            .ok()
-            .is_some_and(|v| v.trim() == "1");
-    mcp_attached && !b_off
+    acp_mcp_capable_values(
+        mcp_attached,
+        std::env::var("AFDESK_B_OFF").ok().as_deref(),
+        std::env::var("AF_B_OFF").ok().as_deref(),
+    )
 }
 
-pub fn acp_render_text(
-    state: &af_core::next::State,
-    inputs: &af_core::render::Inputs<'_>,
-    mcp_attached: bool,
-) -> Option<String> {
-    if acp_mcp_capable(mcp_attached) {
-        return af_core::render::render(state, inputs).map(|r| r.bytes());
-    }
-    let fallback_skills: Vec<af_core::render::SkillBody<'_>> = inputs
-        .skills
-        .iter()
-        .cloned()
-        .map(|mut s| {
-            s.mcp_index = None;
-            s
-        })
-        .collect();
-    let fallback_inputs = af_core::render::Inputs {
-        run: inputs.run,
-        prompt: inputs.prompt,
-        skills: fallback_skills,
-        gates: inputs.gates.clone(),
-        files: inputs.files.clone(),
-        plan: inputs.plan.clone(),
-        handoff: inputs.handoff.clone(),
-        delivery: inputs.delivery,
-        copy_dir: inputs.copy_dir,
-        copies: inputs.copies.clone(),
-        receipts: inputs.receipts.clone(),
-    };
-    af_core::render::render(state, &fallback_inputs).map(|r| r.bytes())
+fn acp_mcp_capable_values(mcp_attached: bool, afdesk: Option<&str>, af: Option<&str>) -> bool {
+    af_core::render::mcp_capable_from_values(mcp_attached, afdesk, af)
 }
 
 pub fn launch_managed(
@@ -1408,12 +1377,13 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","usag
     #[test]
     fn acp_mcp_capable_requires_attachment_and_respects_b_off() {
         assert!(!acp_mcp_capable(false));
-        let expected = !(std::env::var("AFDESK_B_OFF")
-            .ok()
-            .is_some_and(|v| v.trim() == "1")
-            || std::env::var("AF_B_OFF")
-                .ok()
-                .is_some_and(|v| v.trim() == "1"));
-        assert_eq!(acp_mcp_capable(true), expected);
+        assert!(!acp_mcp_capable_values(false, None, None));
+        assert!(acp_mcp_capable_values(true, None, None));
+        assert!(!acp_mcp_capable_values(true, Some("1"), None));
+        assert!(!acp_mcp_capable_values(true, Some(" 1 "), None));
+        assert!(!acp_mcp_capable_values(true, None, Some("1")));
+        assert!(!acp_mcp_capable_values(true, Some("0"), Some(" 1 ")));
+        assert!(acp_mcp_capable_values(true, Some("0"), Some("0")));
+        assert!(acp_mcp_capable_values(true, Some("true"), Some("false")));
     }
 }

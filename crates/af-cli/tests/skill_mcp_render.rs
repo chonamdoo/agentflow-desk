@@ -569,3 +569,156 @@ fn render_mcp_fails_closed_when_bundle_copy_is_tampered() {
     );
     assert!(!mcp_tampered.stdout.contains("SPOOF"));
 }
+
+#[test]
+fn render_mcp_rejects_tampered_non_skill_snapshot_and_enforces_max_tokens() {
+    let fixture = Fixture::new("mcp-render-tamper-snapshot");
+    let (run, token, _, _) = setup_mixed_catalog(&fixture, 10);
+
+    let ok_before = fixture.af(
+        &["render", "--task", "t1", "--run", &run, "--mcp"],
+        &fixture.leader,
+        &[("AF_ATTEMPT_TOKEN", &token)],
+    );
+    assert_eq!(ok_before.code, 0);
+    assert!(!ok_before.stdout.is_empty());
+
+    let exp_dir = fixture
+        .common()
+        .join("agent-flow/runs")
+        .join(&run)
+        .join("bundle/experience/tamper");
+    fs::create_dir_all(&exp_dir).unwrap();
+    fs::write(exp_dir.join("INDEX.md"), "INJECTED-EXPERIENCE-INDEX\n").unwrap();
+
+    let rejected = fixture.af(
+        &["render", "--task", "t1", "--run", &run, "--mcp"],
+        &fixture.leader,
+        &[("AF_ATTEMPT_TOKEN", &token)],
+    );
+    assert_eq!(rejected.code, 0);
+    assert!(
+        rejected.stdout.is_empty(),
+        "tampered experience snapshot must not render under --mcp: {}",
+        rejected.stdout
+    );
+    assert!(
+        rejected.stderr.contains("render unavailable"),
+        "expected UNREPRODUCIBLE stderr, got: {}",
+        rejected.stderr
+    );
+    assert!(!rejected.stdout.contains("INJECTED-EXPERIENCE-INDEX"));
+
+    let fixture_budget = Fixture::new("mcp-render-index-budget");
+    let skills_root = fixture_budget.leader.join(".agent-flow/project-skills");
+    let huge_m1 = format!(
+        "---\nname: core-huge-m1\ndescription: Huge mandatory skill 1.\n---\n{}\n",
+        "HUGE-MANDATORY-1--- ".repeat(1100)
+    );
+    let huge_m2 = format!(
+        "---\nname: core-huge-m2\ndescription: Huge mandatory skill 2.\n---\n{}\n",
+        "HUGE-MANDATORY-2--- ".repeat(1100)
+    );
+    let lazy_large = format!(
+        "---\nname: lazy-large\ndescription: Large lazy skill.\n---\n{}\n",
+        "LAZY-LARGE-LINE ".repeat(320)
+    );
+    write_skill(
+        &skills_root,
+        "core-huge-m1",
+        &huge_m1,
+        Some("name: core-huge-m1\nrequired_read: true\n"),
+        &[],
+    );
+    write_skill(
+        &skills_root,
+        "core-huge-m2",
+        &huge_m2,
+        Some("name: core-huge-m2\nrequired_read: true\n"),
+        &[],
+    );
+    write_skill(&skills_root, "lazy-large", &lazy_large, None, &[]);
+    let team_yaml = "schema: 1\nskills:\n  - { name: core-huge-m1, source: repo, path: .agent-flow/project-skills/core-huge-m1 }\n  - { name: core-huge-m2, source: repo, path: .agent-flow/project-skills/core-huge-m2 }\n  - { name: lazy-large, source: repo, path: .agent-flow/project-skills/lazy-large }\nattach:\n  core-stage1@1:\n    work: [core-huge-m1, core-huge-m2, lazy-large]\n";
+    fs::write(
+        fixture_budget.leader.join(".agent-flow/team.yaml"),
+        team_yaml,
+    )
+    .unwrap();
+    fixture_budget.git(&fixture_budget.leader, &["add", ".agent-flow"]);
+    fixture_budget.git(
+        &fixture_budget.leader,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "add budget skills",
+        ],
+    );
+    fixture_budget.install(&["--hosts", "claude"]);
+    let (budget_run, ws_path) =
+        fixture_budget.start_run("- S1: checks mcp max_tokens on index node (verify: manual)\n");
+    let cont = advance_to_work(&fixture_budget, &budget_run, &ws_path, &["S1"]);
+    let budget_token = bind_and_extract_token(&fixture_budget, &budget_run, &ws_path, &cont.stdout);
+
+    let baseline = fixture_budget.af(
+        &["render", "--task", "t1", "--run", &budget_run],
+        &fixture_budget.leader,
+        &[("AF_ATTEMPT_TOKEN", &budget_token)],
+    );
+    assert_eq!(baseline.code, 0, "{}", baseline.stderr);
+    assert!(baseline.stdout.contains("<<<skill-index core-huge-m1 "));
+
+    let over_budget = fixture_budget.af(
+        &["render", "--task", "t1", "--run", &budget_run, "--mcp"],
+        &fixture_budget.leader,
+        &[("AF_ATTEMPT_TOKEN", &budget_token)],
+    );
+    assert_eq!(
+        over_budget.code, 2,
+        "expected rc=2 render_overflow, got {}: {}\n{}",
+        over_budget.code, over_budget.stdout, over_budget.stderr
+    );
+    assert!(over_budget.stdout.is_empty());
+    assert!(
+        over_budget.stderr.contains("render_overflow"),
+        "expected render_overflow in stderr, got: {}",
+        over_budget.stderr
+    );
+}
+
+#[test]
+fn render_mcp_fails_closed_when_index_companion_is_tampered() {
+    let fixture = Fixture::new("mcp-render-index-companion");
+    let (run, token, _, _) = setup_mixed_catalog(&fixture, 320);
+
+    let ok_before = fixture.af(
+        &["render", "--task", "t1", "--run", &run, "--mcp"],
+        &fixture.leader,
+        &[("AF_ATTEMPT_TOKEN", &token)],
+    );
+    assert_eq!(ok_before.code, 0);
+    assert!(!ok_before.stdout.is_empty());
+
+    let companion = fixture
+        .common()
+        .join("agent-flow/runs")
+        .join(&run)
+        .join("bundle/skills/-lazy--edge-/references/guide.md");
+    fs::write(&companion, "TAMPERED-COMPANION-BYTES\n").unwrap();
+
+    let tampered = fixture.af(
+        &["render", "--task", "t1", "--run", &run, "--mcp"],
+        &fixture.leader,
+        &[("AF_ATTEMPT_TOKEN", &token)],
+    );
+    assert_eq!(tampered.code, 0);
+    assert!(
+        tampered.stdout.is_empty(),
+        "tampered index companion must fail closed: {}",
+        tampered.stdout
+    );
+}

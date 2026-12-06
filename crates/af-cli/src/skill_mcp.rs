@@ -226,14 +226,7 @@ pub(crate) fn is_hex_sha256(s: &str) -> bool {
 }
 
 pub(crate) fn validate_rel_path(rel: &str) -> Result<(), String> {
-    if rel.is_empty()
-        || rel.starts_with('/')
-        || rel.contains('\\')
-        || rel.contains('\0')
-        || rel
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
+    if !af_core::render::is_safe_rel_path_syntax(rel) {
         return Err(format!("unsafe relative skill file path {rel:?}"));
     }
     Ok(())

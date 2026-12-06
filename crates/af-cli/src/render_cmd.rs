@@ -78,6 +78,15 @@ fn latest_attempt<'a>(
     })
 }
 
+fn render_overflow_err(run: &str) -> (String, u8) {
+    (
+        format!(
+            "run {run} is blocked by render_overflow: the render is not delivered (`af status`; recovery: `af policy override render.max_tokens`)"
+        ),
+        2,
+    )
+}
+
 pub fn run(opts: &RenderOpts) -> Outcome {
     let w = lifecycle::here()?;
     let views = runsel::all(&w.leader, &w.common);
@@ -109,21 +118,27 @@ pub fn run(opts: &RenderOpts) -> Outcome {
         eprintln!("{}", withheld("render", &run, &records));
         return Ok((String::new(), 0));
     }
+    let full_state = fold(&records);
     // Blocked means blocked on the reconstruction path too (§8.3·§14.2:
     // never truncated, never delivered over the budget; v2.10.14).
-    if let af_core::Decision::Blocked(af_core::Blocked::RenderOverflow { .. }) =
-        fold(&records).decide()
+    if let af_core::Decision::Blocked(af_core::Blocked::RenderOverflow { .. }) = full_state.decide()
     {
-        return Err((
-            format!(
-                "run {run} is blocked by render_overflow: the render is not delivered (`af status`; recovery: `af policy override render.max_tokens`)"
-            ),
-            2,
-        ));
+        return Err(render_overflow_err(&run));
     }
     let root = w.common.join("agent-flow").join("runs").join(&run);
+    let use_mcp = opts.mcp && !interp::b_off_enabled();
     match reconstruct_with_mode(&dir, &run, &records, &opts.task, &root, opts.mcp) {
-        Ok(Some(bytes)) => Ok((bytes, 0)),
+        Ok(Some(bytes)) => {
+            if use_mcp
+                && let Some(max) = full_state
+                    .policy()
+                    .and_then(|p| full_state.effective("render.max_tokens", &p.limits))
+                && af_core::render::est_tokens(bytes.len()) > max
+            {
+                return Err(render_overflow_err(&run));
+            }
+            Ok((bytes, 0))
+        }
         Ok(None) => Ok((String::new(), 0)),
         Err(Unreproducible) => {
             eprintln!("{UNREPRODUCIBLE}");
@@ -214,12 +229,23 @@ pub fn reconstruct_with_mode(
         None => records.to_vec(),
     };
     let state = fold(&prefix);
-    let Some(render) = interp::render_now_with_mode(dir, run, &state, root, use_mcp) else {
-        return Ok(None);
-    };
     if use_mcp {
+        if let Some((_, e)) = &emitted {
+            let Some(baseline) = interp::render_now_with_mode(dir, run, &state, root, false) else {
+                return Err(Unreproducible);
+            };
+            if baseline.digest() != e.render_digest {
+                return Err(Unreproducible);
+            }
+        }
+        let Some(render) = interp::render_now_with_mode(dir, run, &state, root, true) else {
+            return Ok(None);
+        };
         return Ok(Some(render.bytes()));
     }
+    let Some(render) = interp::render_now_with_mode(dir, run, &state, root, false) else {
+        return Ok(None);
+    };
     let Some((_, e)) = &emitted else {
         return Ok(Some(render.bytes()));
     };

@@ -1601,12 +1601,27 @@ pub fn skill_copies_state(dir: &RunDir, records: &[Record]) -> BundleState {
 }
 
 /// `bundle/skills/<name>/<path>` (§32.x `feat/1b-skill-index`).
-pub fn read_tree_copy(dir: &RunDir, name: &str, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+fn tree_copy_target<'a>(name: &str, path: &'a str) -> (String, &'a str) {
     let sub = format!("bundle/skills/{name}");
     match path.rsplit_once('/') {
-        Some((d, f)) => dir.read_in(&format!("{sub}/{d}"), f),
-        None => dir.read_in(&sub, path),
+        Some((d, f)) => (format!("{sub}/{d}"), f),
+        None => (sub, path),
     }
+}
+
+pub fn read_tree_copy(dir: &RunDir, name: &str, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+    let (sub, file) = tree_copy_target(name, path);
+    dir.read_in(&sub, file)
+}
+
+fn read_tree_copy_bounded(
+    dir: &RunDir,
+    name: &str,
+    path: &str,
+    max_bytes: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let (sub, file) = tree_copy_target(name, path);
+    dir.read_in_bounded(&sub, file, max_bytes)
 }
 
 /// The bundle copy of the `k`-th (0-based) inject file of skill `name`
@@ -1787,7 +1802,7 @@ pub fn b_off_enabled() -> bool {
 }
 
 fn b_off_enabled_values(afdesk: Option<&str>, af: Option<&str>) -> bool {
-    afdesk.is_some_and(|v| v.trim() == "1") || af.is_some_and(|v| v.trim() == "1")
+    af_core::render::b_off_values(afdesk, af)
 }
 
 /// The render bytes of the active invocation from the bundle copy; `root`
@@ -1854,8 +1869,11 @@ pub fn render_now_with_mode(
                 .filter(|b| sha256_hex(b) == *sha)?
         };
         let pin = bundle.skills.get(name);
-        if use_mcp && pin.is_some_and(|p| body.len() as u64 != p.bytes) {
-            return None;
+        if use_mcp {
+            let p = pin?;
+            if p.sha256 != *sha || body.len() as u64 != p.bytes {
+                return None;
+            }
         }
         let mandatory = pin.is_some_and(|p| p.required_read || p.locked);
         let cause = pin
@@ -1903,17 +1921,33 @@ pub fn render_now_with_mode(
         }
         let is_index_node = bundle.skills_form.get(&inv.path).map(String::as_str) == Some("index");
         if is_index_node {
-            let same = |rel: &str, want: &str| {
-                read_tree_copy(dir, name, rel)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|b| sha256_hex(&b) == want)
+            let same = |rel: &str, want: &str, want_bytes: Option<u64>| {
+                let read = if use_mcp {
+                    if crate::skill_mcp::validate_rel_path(rel).is_err()
+                        || !crate::skill_mcp::is_hex_sha256(want)
+                    {
+                        return false;
+                    }
+                    read_tree_copy_bounded(dir, name, rel, crate::skill_mcp::SKILL_TOTAL_MAX_BYTES)
+                } else {
+                    read_tree_copy(dir, name, rel)
+                };
+                read.ok().flatten().is_some_and(|b| {
+                    sha256_hex(&b) == want && want_bytes.is_none_or(|n| b.len() as u64 == n)
+                })
             };
-            if !same("SKILL.md", sha) || inject.iter().any(|(p, sha, _)| !same(p, sha)) {
+            if !same("SKILL.md", sha, use_mcp.then_some(body.len() as u64))
+                || inject
+                    .iter()
+                    .any(|(p, sha, bytes)| !same(p, sha, use_mcp.then_some(bytes.len() as u64)))
+            {
                 return None;
             }
             let companions = pin.map(|p| p.files.clone()).unwrap_or_default();
-            if companions.iter().any(|f| !same(&f.path, &f.sha256)) {
+            if companions
+                .iter()
+                .any(|f| !same(&f.path, &f.sha256, use_mcp.then_some(f.bytes)))
+            {
                 return None;
             }
             if !use_mcp {
@@ -2813,9 +2847,188 @@ mod member_tests {
     fn b_off_gate_recognizes_afdesk_and_af_env_values() {
         assert!(!b_off_enabled_values(None, None));
         assert!(!b_off_enabled_values(Some("0"), Some("0")));
+        assert!(!b_off_enabled_values(Some("true"), Some("false")));
         assert!(b_off_enabled_values(Some("1"), None));
         assert!(b_off_enabled_values(Some(" 1 "), None));
         assert!(b_off_enabled_values(None, Some("1")));
         assert!(b_off_enabled_values(Some("0"), Some("1")));
+    }
+
+    #[test]
+    fn render_now_with_mode_mcp_fails_closed_on_missing_pin_sha_mismatch_and_invalid_index_companion()
+     {
+        let tmp = std::env::temp_dir().join(format!("af-interp-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("agent-flow")).unwrap();
+        let run = "0192f3a4-5b6c-7001-8000-000000000099";
+        let dir = RunDir::create(&tmp, run).unwrap();
+        let lock = dir.lock().unwrap();
+
+        let skill_body = b"---\nname: alpha-skill\ndescription: Alpha desc\n---\nALPHA BODY\n";
+        let skill_sha = sha256_hex(skill_body);
+        let comp_body = b"COMPANION\n";
+        let comp_sha = sha256_hex(comp_body);
+        let prompt_bytes = b"work prompt\n";
+        let prompt_sha = sha256_hex(prompt_bytes);
+
+        dir.write_in(&lock, "bundle", "skill-alpha-skill.md", skill_body)
+            .unwrap();
+        dir.write_in(&lock, "bundle/skills/alpha-skill", "SKILL.md", skill_body)
+            .unwrap();
+        dir.write_in(
+            &lock,
+            "bundle/skills/alpha-skill/references",
+            "guide.md",
+            comp_body,
+        )
+        .unwrap();
+        dir.write_in(&lock, "bundle/prompts", "work.md", prompt_bytes)
+            .unwrap();
+        drop(lock);
+
+        let root = tmp.join("agent-flow").join("runs").join(run);
+        let digest = af_core::graph::expand(&af_core::graph::core_stage1()).digest();
+        let make_state = |skills_val: Value, placement_sha: &str| {
+            let bundle_payload = json!({
+                "graph": {
+                    "id": "core-stage1",
+                    "version": 1,
+                    "digest_source": "d",
+                    "digest_expanded": digest,
+                    "treatment_digest": "d",
+                    "subgraphs": {},
+                    "node_types": {},
+                    "prompts": {"prompts/work.md": prompt_sha},
+                    "loader_format": "1",
+                    "source": null,
+                    "eval_status": "candidate",
+                    "selected_by": "explicit"
+                },
+                "team": null,
+                "skills": skills_val,
+                "skills_placements": {
+                    "work": [["alpha-skill", placement_sha, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", null]]
+                },
+                "skills_form": {"work": "index"},
+                "profile": {
+                    "stacks": [],
+                    "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                    "detect_rules_digest": "d",
+                    "stacks_declaration_digest": "d",
+                    "effective_digest": "d"
+                }
+            });
+            let actor: af_core::record::Actor =
+                serde_json::from_value(json!({"kind": "controller"})).unwrap();
+            let make_rec = |seq: u64, kind: &str, payload: Payload| -> Record {
+                Record {
+                    seq,
+                    ts: "2026-01-01T00:00:00Z".into(),
+                    kind: kind.into(),
+                    task: None,
+                    attempt: None,
+                    actor: actor.clone(),
+                    payload,
+                    hash: format!("h{seq}"),
+                }
+            };
+            let records = vec![
+                make_rec(
+                    1,
+                    "run.created",
+                    Payload::RunCreated(
+                        serde_json::from_value(json!({
+                            "kit_version": VERSION,
+                            "render_format": "two-layer/8",
+                            "pricing_digest": "d",
+                            "prompt_protocol_digest": "d",
+                            "providers": [],
+                            "host_compat": {"host": "claude", "registered": true, "roles": []},
+                            "enforcement": "none",
+                            "integration_base_oid": "a",
+                            "cost": {"coverage": "c"},
+                            "security_digest": "S"
+                        }))
+                        .unwrap(),
+                    ),
+                ),
+                make_rec(
+                    2,
+                    "bundle.pinned",
+                    Payload::BundlePinned(serde_json::from_value(bundle_payload).unwrap()),
+                ),
+                make_rec(
+                    3,
+                    "node.entered",
+                    Payload::NodeEntered(
+                        serde_json::from_value(json!({
+                            "invocation": "work#1",
+                            "path": "work",
+                            "kind": "agent_step",
+                            "scope": "task",
+                            "cause": "start",
+                            "inputs": {}
+                        }))
+                        .unwrap(),
+                    ),
+                ),
+            ];
+            fold(&records)
+        };
+
+        let valid_pin = |comp_path: &str, comp_bytes: u64, pin_sha: &str| {
+            json!({
+                "alpha-skill": {
+                    "sha256": pin_sha,
+                    "tier": "project",
+                    "bytes": skill_body.len(),
+                    "inject": [],
+                    "available": [],
+                    "source": {"kind": "repo"},
+                    "eval_status": "candidate",
+                    "shadows": [],
+                    "host_delivery": "offered",
+                    "attached_to": [{"path": "work", "cause": "attached:team"}],
+                    "locked": false,
+                    "shadowable": false,
+                    "required_read": false,
+                    "files": [{"path": comp_path, "sha256": comp_sha, "bytes": comp_bytes}]
+                }
+            })
+        };
+
+        let valid_state = make_state(
+            valid_pin("references/guide.md", comp_body.len() as u64, &skill_sha),
+            &skill_sha,
+        );
+        assert!(render_now_with_mode(&dir, run, &valid_state, &root, true).is_some());
+
+        let missing_pin_state = make_state(json!({}), &skill_sha);
+        assert!(render_now_with_mode(&dir, run, &missing_pin_state, &root, true).is_none());
+
+        let other_sha = "f".repeat(64);
+        let mismatched_pin_sha = make_state(
+            valid_pin("references/guide.md", comp_body.len() as u64, &other_sha),
+            &skill_sha,
+        );
+        assert!(render_now_with_mode(&dir, run, &mismatched_pin_sha, &root, true).is_none());
+
+        let bad_comp_path = make_state(
+            valid_pin("references/<bad>.md", comp_body.len() as u64, &skill_sha),
+            &skill_sha,
+        );
+        assert!(render_now_with_mode(&dir, run, &bad_comp_path, &root, true).is_none());
+
+        let bad_comp_len = make_state(
+            valid_pin(
+                "references/guide.md",
+                comp_body.len() as u64 + 1,
+                &skill_sha,
+            ),
+            &skill_sha,
+        );
+        assert!(render_now_with_mode(&dir, run, &bad_comp_len, &root, true).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

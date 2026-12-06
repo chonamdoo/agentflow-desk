@@ -138,16 +138,35 @@ fn is_valid_sha256_hex(sha: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn is_safe_rel_path(rel: &str) -> bool {
+pub fn b_off_values(afdesk: Option<&str>, af: Option<&str>) -> bool {
+    afdesk.is_some_and(|v| v.trim() == "1") || af.is_some_and(|v| v.trim() == "1")
+}
+
+pub fn mcp_capable_from_values(mcp_attached: bool, afdesk: Option<&str>, af: Option<&str>) -> bool {
+    mcp_attached && !b_off_values(afdesk, af)
+}
+
+pub fn is_safe_rel_path_syntax(rel: &str) -> bool {
     !rel.is_empty()
         && !rel.starts_with('/')
         && !rel.contains('\\')
         && !rel.contains('\0')
-        && !rel.chars().any(char::is_control)
+        && !rel.chars().any(is_unsafe_rel_char)
         && rel
             .split('/')
             .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
-        && crate::secret::secret_shaped(rel).is_none()
+}
+
+fn is_unsafe_rel_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '<' | '>' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn is_safe_rel_path(rel: &str) -> bool {
+    is_safe_rel_path_syntax(rel) && crate::secret::secret_shaped(rel).is_none()
 }
 
 pub fn sanitize_mcp_description(raw: &str) -> String {
@@ -162,11 +181,17 @@ pub fn sanitize_mcp_description(raw: &str) -> String {
     if escaped.len() <= SKILL_MCP_DESCRIPTION_MAX_BYTES {
         return escaped;
     }
-    let mut end = SKILL_MCP_DESCRIPTION_MAX_BYTES;
-    while !escaped.is_char_boundary(end) {
-        end -= 1;
+    let budget = SKILL_MCP_DESCRIPTION_MAX_BYTES - '…'.len_utf8();
+    let mut part = String::new();
+    for c in one_line.chars() {
+        let piece = block_body(&control_escape(c.encode_utf8(&mut [0u8; 4])));
+        if part.len() + piece.len() > budget {
+            break;
+        }
+        part.push_str(&piece);
     }
-    format!("{}…", &escaped[..end])
+    part.push('…');
+    part
 }
 
 pub fn skill_mcp_index_block(skill: &SkillBody<'_>, mcp: &SkillMcpIndex<'_>) -> String {
@@ -1992,9 +2017,65 @@ mod tests {
         let long = "w".repeat(SKILL_MCP_DESCRIPTION_MAX_BYTES + 100);
         let capped = sanitize_mcp_description(&long);
         assert!(capped.ends_with('…'));
-        assert!(capped.len() <= SKILL_MCP_DESCRIPTION_MAX_BYTES + '…'.len_utf8());
+        assert!(capped.len() <= SKILL_MCP_DESCRIPTION_MAX_BYTES);
+
+        let entity_boundary = format!("{}<tail", "a".repeat(SKILL_MCP_DESCRIPTION_MAX_BYTES - 4));
+        let entity_capped = sanitize_mcp_description(&entity_boundary);
+        assert!(entity_capped.ends_with('…'));
+        assert!(entity_capped.len() <= SKILL_MCP_DESCRIPTION_MAX_BYTES);
+        assert!(!entity_capped.ends_with("&l…"));
+        assert!(!entity_capped.contains("&l"));
+
+        let ctrl_boundary = format!(
+            "{}\u{0007}tail",
+            "a".repeat(SKILL_MCP_DESCRIPTION_MAX_BYTES - 4)
+        );
+        let ctrl_capped = sanitize_mcp_description(&ctrl_boundary);
+        assert!(ctrl_capped.ends_with('…'));
+        assert!(ctrl_capped.len() <= SKILL_MCP_DESCRIPTION_MAX_BYTES);
+        assert!(!ctrl_capped.contains("\\u{"));
+
+        let multibyte = "가".repeat(200);
+        let multi_capped = sanitize_mcp_description(&multibyte);
+        assert!(multi_capped.ends_with('…'));
+        assert!(multi_capped.len() <= SKILL_MCP_DESCRIPTION_MAX_BYTES);
 
         let sha = "c".repeat(64);
+        for unsafe_rel in [
+            "../escape.md",
+            "references/<tag>.md",
+            "references/a\u{2028}<<<end>>>.md",
+            "references/a\u{2029}b.md",
+            "references/a\u{202e}b.md",
+            "references/a\u{2066}b.md",
+        ] {
+            assert!(!is_safe_rel_path_syntax(unsafe_rel));
+            let bad_rel = vec![SkillBody {
+                name: "good-name",
+                sha256: &sha,
+                body: b"x",
+                cause: "team",
+                tier: "kit",
+                inject: Vec::new(),
+                index: None,
+                mcp_index: Some(SkillMcpIndex {
+                    description: "ok",
+                    files: vec![(unsafe_rel, &sha, 10)],
+                }),
+            }];
+            assert!(
+                stable_prefix(
+                    "work",
+                    Kind::AgentStep,
+                    None,
+                    &bad_rel,
+                    None,
+                    None,
+                    Subagents::ReadOnly
+                )
+                .is_none()
+            );
+        }
         let bad_name = vec![SkillBody {
             name: "Bad_Name",
             sha256: &sha,
@@ -2014,32 +2095,6 @@ mod tests {
                 Kind::AgentStep,
                 None,
                 &bad_name,
-                None,
-                None,
-                Subagents::ReadOnly
-            )
-            .is_none()
-        );
-
-        let bad_rel = vec![SkillBody {
-            name: "good-name",
-            sha256: &sha,
-            body: b"x",
-            cause: "team",
-            tier: "kit",
-            inject: Vec::new(),
-            index: None,
-            mcp_index: Some(SkillMcpIndex {
-                description: "ok",
-                files: vec![("../escape.md", &sha, 10)],
-            }),
-        }];
-        assert!(
-            stable_prefix(
-                "work",
-                Kind::AgentStep,
-                None,
-                &bad_rel,
                 None,
                 None,
                 Subagents::ReadOnly
