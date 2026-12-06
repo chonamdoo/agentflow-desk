@@ -168,6 +168,50 @@ pub fn compare_stable_first(left: &str, right: &str) -> std::cmp::Ordering {
         .then_with(|| compare_semver(left, right))
 }
 
+pub fn migrate_purged_skills_for_bot(
+    db: &af_desk_db::DeskDb,
+    bots_root: &Path,
+    bot_id: &str,
+) -> Result<usize, String> {
+    let releases = af_skill_bundle::registry::reviewed_releases().map_err(|e| e.to_string())?;
+    let existing = db.list_bot_skills(bot_id).map_err(|e| e.to_string())?;
+    let mut migrated = 0usize;
+    for skill in &existing {
+        let Some(skill_id) = skill.get("skillId").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(tree) = skill.get("treeSha256").and_then(Value::as_str) else {
+            continue;
+        };
+        let on_purged = releases.iter().any(|r| {
+            r.id == skill_id
+                && r.release.revoked
+                && r.release.purged
+                && r.release.tree.sha256 == tree
+        });
+        if !on_purged {
+            continue;
+        }
+        let Some(successor) = releases
+            .iter()
+            .filter(|r| r.id == skill_id && !r.release.revoked && !r.release.purged)
+            .max_by(|a, b| compare_stable_first(&a.release.version, &b.release.version))
+        else {
+            continue;
+        };
+        db.install_bot_skill_release(
+            bot_id,
+            bots_root,
+            skill_id,
+            &successor.release.version,
+            &successor.release.tree.sha256,
+        )
+        .map_err(|e| e.to_string())?;
+        migrated += 1;
+    }
+    Ok(migrated)
+}
+
 pub fn backfill_default_bot_skills_on_boot(
     db: &af_desk_db::DeskDb,
     data_dir: &Path,
@@ -195,6 +239,12 @@ pub fn backfill_default_bot_skills_on_boot(
             Ok(false) => {}
             Err(err) => {
                 eprintln!("Default bot skill backfill warning for bot {bot_id}: {err}");
+            }
+        }
+        match migrate_purged_skills_for_bot(db, &bots_root, bot_id) {
+            Ok(count) => equipped += count,
+            Err(err) => {
+                eprintln!("Purged bot skill backfill warning for bot {bot_id}: {err}");
             }
         }
     }

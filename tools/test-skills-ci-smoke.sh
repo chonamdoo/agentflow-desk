@@ -99,7 +99,7 @@ metadata:
 Verify ALTER TABLE statements avoid full table locks.
 EOF
 
-echo "==> [smoke 1/10] Clean multi-version fixture runs tier1 on ALL releases and keeps tier2 disabled even with OPENAI_API_KEY"
+echo "==> [smoke 1/16] Clean multi-version fixture runs tier1 on ALL releases and keeps tier2 disabled even with OPENAI_API_KEY"
 : > "${STUB_LOG}"
 OUT_1="${TMP_DIR}/smoke1.out"
 PATH="${STUB_BIN}:${PATH}" \
@@ -134,7 +134,7 @@ if grep -qE "^(doctor|similarity-check)\|" "${STUB_LOG}"; then
   exit 1
 fi
 
-echo "==> [smoke 2/10] Opting in with --enable-tier2-embeddings stages ONLY highest SemVer (1.10.0, not 1.9.0) for similarity-check"
+echo "==> [smoke 2/16] Opting in with --enable-tier2-embeddings stages ONLY highest SemVer (1.10.0, not 1.9.0) for similarity-check"
 : > "${STUB_LOG}"
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
@@ -165,7 +165,7 @@ mkdir -p "${DUP_ROOT}/alpha-copy/1.0.0"
 sed 's/^name: alpha-check$/name: alpha-copy/' "${CLEAN_ROOT}/alpha-check/1.10.0/SKILL.md" \
   > "${DUP_ROOT}/alpha-copy/1.0.0/SKILL.md"
 
-echo "==> [smoke 3/10] Duplicate/overlapping skill fixture must fail with exit 1"
+echo "==> [smoke 3/16] Duplicate/overlapping skill fixture must fail with exit 1"
 set +e
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
@@ -195,7 +195,7 @@ cat > "${BAD_MCP}" <<'EOF'
 }
 EOF
 
-echo "==> [smoke 4/10] Colliding MCP server tool fixture must fail with exit 1"
+echo "==> [smoke 4/16] Colliding MCP server tool fixture must fail with exit 1"
 set +e
 PATH="${STUB_BIN}:${PATH}" \
   AF_SKILLEVALUATOR_STUB_LOG="${STUB_LOG}" \
@@ -217,7 +217,7 @@ MPUD='.skills[] | select(.id == "multi-platform-ui-design") | .releases[]'
 UNREVOKED_BASE="${TMP_DIR}/unrevoked-base.lock.json"
 jq "(${MPUD} | select(.version == \"1.0.0\") | .revoked) = false" "${REPO_LOCK}" > "${UNREVOKED_BASE}"
 
-echo "==> [smoke 5/10] Revoked multi-platform-ui-design@1.0.0, unchanged since the base lock, skips tier1 but stays in the overlap release set"
+echo "==> [smoke 5/16] Revoked multi-platform-ui-design@1.0.0, unchanged since the base lock, skips tier1 but stays in the overlap release set"
 : > "${STUB_LOG}"
 OUT_5="${TMP_DIR}/smoke5.out"
 PATH="${STUB_BIN}:${PATH}" \
@@ -272,22 +272,22 @@ expect_ci_exit_1() {
 
 UNREVOKED_LOCK="${TMP_DIR}/unrevoked.lock.json"
 cp "${UNREVOKED_BASE}" "${UNREVOKED_LOCK}"
-echo "==> [smoke 6/10] Unrevoking multi-platform-ui-design@1.0.0 against the base lock must fail with exit 1"
+echo "==> [smoke 6/16] Unrevoking multi-platform-ui-design@1.0.0 against the base lock must fail with exit 1"
 expect_ci_exit_1 "unrevoked release" release_unrevoked --skills-lock "${UNREVOKED_LOCK}" --base-lock "${REPO_LOCK}"
 
 BORN_LOCK="${TMP_DIR}/born-revoked.lock.json"
 BORN_BASE="${TMP_DIR}/born-revoked-base.lock.json"
 jq "(${MPUD} | select(.version == \"1.0.1\") | .revoked) = true" "${REPO_LOCK}" > "${BORN_LOCK}"
 jq '(.skills[] | select(.id == "multi-platform-ui-design") | .releases) |= map(select(.version != "1.0.1"))' "${REPO_LOCK}" > "${BORN_BASE}"
-echo "==> [smoke 7/10] A release added already revoked must fail with exit 1"
+echo "==> [smoke 7/16] A release added already revoked must fail with exit 1"
 expect_ci_exit_1 "born-revoked release" release_born_revoked --skills-lock "${BORN_LOCK}" --base-lock "${BORN_BASE}"
 
 MODIFIED_BASE="${TMP_DIR}/modified-base.lock.json"
 jq "(${MPUD} | select(.version == \"1.0.0\")) |= (.revoked = false | .tree.sha256 = \"$(printf '0%.0s' {1..64})\")" "${REPO_LOCK}" > "${MODIFIED_BASE}"
-echo "==> [smoke 8/10] Revoking and modifying a release in one change must fail with exit 1"
+echo "==> [smoke 8/16] Revoking and modifying a release in one change must fail with exit 1"
 expect_ci_exit_1 "revoked and modified release" release_rewritten --base-lock "${MODIFIED_BASE}"
 
-echo "==> [smoke 9/10] A base ref that resolves to HEAD counts as no base, so tier1 also runs on revoked releases"
+echo "==> [smoke 9/16] A base ref that resolves to HEAD counts as no base, so tier1 also runs on revoked releases"
 : > "${STUB_LOG}"
 OUT_9="${TMP_DIR}/smoke9.out"
 PATH="${STUB_BIN}:${PATH}" \
@@ -310,7 +310,7 @@ grep -q "^tier1|multi-platform-ui-design@1.0.0|" "${STUB_LOG}" || {
   exit 1
 }
 
-echo "==> [smoke 10/10] A workflow_dispatch run uses HEAD^1 as the base ref, so the revoked release unchanged there skips tier1"
+echo "==> [smoke 10/16] A workflow_dispatch run uses HEAD^1 as the base ref, so the revoked release unchanged there skips tier1"
 : > "${STUB_LOG}"
 OUT_10="${TMP_DIR}/smoke10.out"
 PATH="${STUB_BIN}:${PATH}" \
@@ -332,5 +332,54 @@ if grep -q "^tier1|multi-platform-ui-design@1.0.0|" "${STUB_LOG}"; then
   cat "${STUB_LOG}" >&2
   exit 1
 fi
+
+SECAUD='.skills[] | select(.id == "security-audit") | .releases[]'
+
+UNPURGED_LOCK="${TMP_DIR}/unpurged.lock.json"
+jq "(${SECAUD} | select(.version == \"1.0.0\") | .purged) = false" "${REPO_LOCK}" > "${UNPURGED_LOCK}"
+echo "==> [smoke 11/16] Unpurging security-audit@1.0.0 against the base lock must fail with exit 1"
+expect_ci_exit_1 "unpurged release" release_unpurged --skills-lock "${UNPURGED_LOCK}" --base-lock "${REPO_LOCK}"
+
+NO_SUCC_LOCK="${TMP_DIR}/no-successor.lock.json"
+jq "(${SECAUD} | select(.version == \"1.1.0\") | .revoked) = true" "${REPO_LOCK}" > "${NO_SUCC_LOCK}"
+echo "==> [smoke 12/16] A purged release without an active non-revoked successor must fail with exit 1"
+expect_ci_exit_1 "purged without active successor" purged_without_active_successor --skills-lock "${NO_SUCC_LOCK}" --base-lock "${REPO_LOCK}"
+
+BORN_PURGED_LOCK="${TMP_DIR}/born-purged.lock.json"
+jq '(.skills[] | select(.id == "security-audit") | .releases) |= (. + [(.[1] | .version = "1.2.0" | .source.path = "skills/desk/security-audit/1.2.0" | .revoked = true | .purged = true)])' "${REPO_LOCK}" > "${BORN_PURGED_LOCK}"
+echo "==> [smoke 13/16] A new release added already purged must fail with release_born_purged"
+expect_ci_exit_1 "born-purged release" release_born_purged --skills-lock "${BORN_PURGED_LOCK}" --base-lock "${REPO_LOCK}"
+
+PURGED_UNREVOKED_LOCK="${TMP_DIR}/purged-unrevoked.lock.json"
+jq "(${SECAUD} | select(.version == \"1.0.0\") | .revoked) = false" "${REPO_LOCK}" > "${PURGED_UNREVOKED_LOCK}"
+echo "==> [smoke 14/16] A purged release without revoked=true must fail with purged_requires_revoked"
+expect_ci_exit_1 "purged without revoked" purged_requires_revoked --skills-lock "${PURGED_UNREVOKED_LOCK}" --base-lock "${REPO_LOCK}"
+
+PURGED_REWRITTEN_BASE="${TMP_DIR}/purged-rewritten-base.lock.json"
+jq "(${SECAUD} | select(.version == \"1.0.0\") | .tree.sha256) = \"$(printf '0%.0s' {1..64})\"" "${REPO_LOCK}" > "${PURGED_REWRITTEN_BASE}"
+echo "==> [smoke 15/16] Modifying immutable digests on a purged release must fail with release_rewritten"
+expect_ci_exit_1 "purged release rewritten" release_rewritten --skills-lock "${REPO_LOCK}" --base-lock "${PURGED_REWRITTEN_BASE}"
+
+AF_SKILLS_BIN="${TARGET_DIR}/debug/af-skills"
+STALE_PURGED_REPO="${TMP_DIR}/stale-purged-repo"
+mkdir -p "${STALE_PURGED_REPO}"
+cp -R "${REPO_ROOT}/skills" "${STALE_PURGED_REPO}/skills"
+mkdir -p "${STALE_PURGED_REPO}/skills/desk/security-audit/1.0.0"
+printf 'stale\n' > "${STALE_PURGED_REPO}/skills/desk/security-audit/1.0.0/SKILL.md"
+echo "==> [smoke 16/16] A purged release directory still present on disk must fail af-skills verify with purged_release_present_on_disk"
+OUT_16="${TMP_DIR}/smoke16.out"
+set +e
+"${AF_SKILLS_BIN}" verify --repo-root "${STALE_PURGED_REPO}" --lock "${REPO_LOCK}" --base-lock "${REPO_LOCK}" > "${OUT_16}" 2>&1
+EC_16=$?
+set -e
+cat "${OUT_16}"
+if [[ "${EC_16}" -ne 1 ]]; then
+  echo "ERROR: expected exit code 1 for purged directory present on disk, got ${EC_16}" >&2
+  exit 1
+fi
+grep -q "^purged_release_present_on_disk: " "${OUT_16}" || {
+  echo "ERROR: expected purged_release_present_on_disk in smoke 16 output" >&2
+  exit 1
+}
 
 echo "PASS: check-skills-ci.sh smoke tests succeeded."

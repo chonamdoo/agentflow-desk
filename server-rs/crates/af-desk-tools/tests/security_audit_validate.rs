@@ -24,11 +24,6 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn cjs_script() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../skills/desk/security-audit/1.0.0/scripts/validate-coverage-ledger.cjs")
-}
-
 fn run_rust(args: &[&str]) -> Output {
     Command::new(BIN).args(args).output().expect("run rust")
 }
@@ -52,14 +47,6 @@ fn assert_file_parity(tag: &str, file: &Path, ok: bool, out: &str, expect_errs: 
             Some(no) => assert!(!r_err.contains(no), "{tag}: forbid `{no}`:\n{r_err}"),
             None => assert!(r_err.contains(raw), "{tag}: missing `{raw}`:\n{r_err}"),
         }
-    }
-    let script = cjs_script();
-    if script.is_file()
-        && let Ok(node) = Command::new("node").arg(&script).arg(file).output()
-    {
-        assert_eq!(rust.status.code(), node.status.code(), "{tag}: code");
-        assert_eq!(r_out, String::from_utf8_lossy(&node.stdout), "{tag}: out");
-        assert_eq!(r_err, String::from_utf8_lossy(&node.stderr), "{tag}: err");
     }
 }
 

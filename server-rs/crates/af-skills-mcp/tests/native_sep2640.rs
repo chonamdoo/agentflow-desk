@@ -162,7 +162,7 @@ fn list_get_read_are_spec_shaped_and_bytes_match_advertised_digest() {
             .iter()
             .find(|r| {
                 r["uri"]
-                    == "skill://desk/releases/1.0.0/security-audit/references/report-schema.json"
+                    == "skill://desk/releases/1.1.0/security-audit/references/report-schema.json"
             })
             .expect("json companion listed in resources/list");
         assert_eq!(listed_schema["mimeType"], "application/json");

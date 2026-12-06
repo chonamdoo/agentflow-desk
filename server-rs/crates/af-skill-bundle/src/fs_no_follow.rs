@@ -203,6 +203,79 @@ pub fn read_desk_skill_tree_no_follow(
     read_desk_skill_dir_tree_no_follow(&target)
 }
 
+pub fn assert_desk_skill_dir_absent_no_follow(
+    repo_root: &Path,
+    rel_dir: &str,
+) -> Result<(), SkillBundleError> {
+    if rel_dir.is_empty()
+        || rel_dir.starts_with('/')
+        || rel_dir.contains('\\')
+        || rel_dir.contains('\0')
+    {
+        return Err(SkillBundleError::rejected(
+            "path_escape",
+            format!("Unsafe relative directory: {rel_dir}"),
+        ));
+    }
+    let root_meta = fs::symlink_metadata(repo_root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(SkillBundleError::rejected(
+            "symlink_rejected",
+            format!(
+                "Base directory is invalid or a symlink: {}",
+                repo_root.display()
+            ),
+        ));
+    }
+    let segments: Vec<&str> = rel_dir.split('/').collect();
+    for seg in &segments {
+        let forbidden = FORBIDDEN_PATH_SEGMENTS
+            .iter()
+            .any(|f| seg.eq_ignore_ascii_case(f));
+        if seg.is_empty() || *seg == "." || *seg == ".." || forbidden {
+            return Err(SkillBundleError::rejected(
+                "path_escape",
+                format!("Forbidden path segment '{seg}' in {rel_dir}"),
+            ));
+        }
+    }
+    let mut cur = repo_root.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        let is_last = idx + 1 == segments.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_last {
+                    return Err(SkillBundleError::rejected(
+                        "purged_release_present_on_disk",
+                        format!(
+                            "Purged release path must not exist on disk: {}",
+                            cur.display()
+                        ),
+                    ));
+                }
+                if meta.file_type().is_symlink() {
+                    return Err(SkillBundleError::rejected(
+                        "symlink_rejected",
+                        format!("Symlink rejected at path segment: {}", cur.display()),
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(SkillBundleError::rejected(
+                        "not_a_directory",
+                        format!("Path segment is not a directory: {}", cur.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 /// Walks an existing relative directory path under `base`, refusing symlinks at every segment.
 pub fn walk_existing_dir_no_follow(
     base: &Path,
@@ -486,11 +559,13 @@ pub fn read_opened_regular_no_follow(
 }
 
 fn is_macos_root_alias(cur: &Path) -> bool {
-    cfg!(target_os = "macos")
-        && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc"))
+    cfg!(target_os = "macos") && matches!(cur.to_str(), Some("/var" | "/tmp" | "/etc"))
 }
 
-fn verify_path_components_no_symlink(path: &Path, create_parents: bool) -> Result<(), SkillBundleError> {
+fn verify_path_components_no_symlink(
+    path: &Path,
+    create_parents: bool,
+) -> Result<(), SkillBundleError> {
     let mut cur = PathBuf::new();
     let components: Vec<Component<'_>> = path.components().collect();
     if components.is_empty() {
@@ -510,7 +585,10 @@ fn verify_path_components_no_symlink(path: &Path, create_parents: bool) -> Resul
             other => cur.push(other.as_os_str()),
         }
         let is_last = idx + 1 == components.len();
-        if matches!(comp, Component::RootDir | Component::Prefix(_) | Component::CurDir) {
+        if matches!(
+            comp,
+            Component::RootDir | Component::Prefix(_) | Component::CurDir
+        ) {
             continue;
         }
         match fs::symlink_metadata(&cur) {

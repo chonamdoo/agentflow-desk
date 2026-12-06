@@ -133,6 +133,49 @@ fn verify_regular_file_no_symlinks(repo_root: &Path, rel_from_root: &str) -> Pat
     cur
 }
 
+fn verify_dir_absent_no_symlinks(repo_root: &Path, rel_from_root: &str) {
+    let root_meta = fs::symlink_metadata(repo_root).expect("stat repo_root");
+    assert!(
+        !root_meta.file_type().is_symlink() && root_meta.file_type().is_dir(),
+        "Repository root is a symlink or not a directory: {}",
+        repo_root.display()
+    );
+    let segments: Vec<&str> = rel_from_root.split('/').collect();
+    let mut cur = repo_root.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        let is_last = idx + 1 == segments.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                assert!(
+                    !is_last,
+                    "Purged release directory must not exist on disk in build.rs: {}",
+                    cur.display()
+                );
+                assert!(
+                    !meta.file_type().is_symlink(),
+                    "Symlink rejected in build.rs at: {}",
+                    cur.display()
+                );
+                assert!(
+                    meta.file_type().is_dir(),
+                    "Expected directory in build.rs at: {}",
+                    cur.display()
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = cur.parent()
+                    && parent.is_dir()
+                {
+                    println!("cargo:rerun-if-changed={}", parent.display());
+                }
+                return;
+            }
+            Err(err) => panic!("Failed to stat {}: {err}", cur.display()),
+        }
+    }
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.join("../../..");
@@ -150,6 +193,14 @@ fn main() {
         let id = entry["id"].as_str().expect("skill id");
         assert_valid_skill_id(id);
         let releases = entry["releases"].as_array().expect("releases array");
+        let has_active_release = releases.iter().any(|rel| {
+            let revoked = rel["revoked"].as_bool().expect("release revoked");
+            let purged = rel
+                .get("purged")
+                .map(|v| v.as_bool().expect("release purged"))
+                .unwrap_or(false);
+            !revoked && !purged
+        });
         for release in releases {
             let version = release["version"].as_str().expect("release version");
             assert_valid_version(version);
@@ -159,7 +210,28 @@ fn main() {
                 source_path, expected_source_path,
                 "Release {id}@{version} source.path must equal {expected_source_path}"
             );
+            let revoked = release["revoked"].as_bool().expect("release revoked");
+            let purged = release
+                .get("purged")
+                .map(|v| v.as_bool().expect("release purged"))
+                .unwrap_or(false);
             let files = release["files"].as_array().expect("files array");
+            if purged {
+                assert!(
+                    revoked,
+                    "Purged release {id}@{version} must also be revoked in skills.lock.json"
+                );
+                assert!(
+                    has_active_release,
+                    "Purged release {id}@{version} requires an active non-revoked successor in skills.lock.json"
+                );
+                for file in files {
+                    let rel_path = file["relPath"].as_str().expect("relPath");
+                    assert_valid_rel_path(rel_path);
+                }
+                verify_dir_absent_no_symlinks(&repo_root, source_path);
+                continue;
+            }
 
             let mut file_entries = String::new();
             for file in files {

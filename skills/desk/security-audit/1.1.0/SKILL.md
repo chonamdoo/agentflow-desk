@@ -3,7 +3,7 @@ name: security-audit
 description: "Use when answering security questions, performing focused vulnerability reviews, or running explicit full codebase security audits and structured finding verification."
 license: MIT
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
   author: "agentflow-desk"
 ---
 
@@ -176,7 +176,7 @@ In full audit mode, follow all six phases in order:
 1. **Reconnaissance** — map the source, trust boundaries, local build paths, companion selections, prior evidence, and initial deterministic coverage ledger with [references/RECONNAISSANCE.md](references/RECONNAISSANCE.md).
 2. **Coverage-led hunting waves** — assign isolated hunters from the ledger and collect structured candidate results with [references/HUNTING.md](references/HUNTING.md), [references/ATTACK-CLASSES.md](references/ATTACK-CLASSES.md), and the selected domain companions.
 3. **Candidate validation** — consolidate fingerprints and give every candidate to a fresh source verifier as defined in [references/VALIDATION-AND-REPORTING.md](references/VALIDATION-AND-REPORTING.md).
-4. **Structured output** — write all final `confirmed`, `needs_validation`, and `rejected` records to `<output-dir>/findings.json`; validate it with `references/report-schema.json` and `scripts/validate-findings.cjs`, and validate the coverage claim with `scripts/validate-coverage-ledger.cjs`.
+4. **Structured output** — write all final `confirmed`, `needs_validation`, and `rejected` records to `<output-dir>/findings.json`; validate it with `references/report-schema.json` using `af-security-audit-validate findings <output-dir>/findings.json`, and validate the coverage claim using `af-security-audit-validate coverage-ledger <output-dir>/coverage-ledger.json`.
 5. **Independent record verification** — use fresh agents to verify final source claims and reconcile corrections or state changes.
 6. **Target-neutral report** — derive `<output-dir>/REPORT.md`, `<output-dir>/FINDINGS-DETAIL.md`, and `<output-dir>/NEEDS-VALIDATION.md` from the final records, with no live-probe instructions.
 

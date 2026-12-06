@@ -93,6 +93,7 @@ fn two_skill_wire(mode: ProtocolMode, page_size: usize) -> SkillsWireState {
             upstream: None,
         },
         revoked: false,
+        purged: false,
     };
     let synth_lock = SkillLock {
         schema: 1,
@@ -166,6 +167,7 @@ fn multi_version_wire(mode: ProtocolMode) -> SkillsWireState {
             upstream: None,
         },
         revoked: false,
+        purged: false,
     };
     let synth_lock = SkillLock {
         schema: 1,

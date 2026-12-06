@@ -13,7 +13,10 @@ use af_skill_bundle::qa_summary::{
     QaVerdict, assert_safe_qa_request_id, build_qa_request_summary, compute_qa_overall_verdict,
     render_qa_summary, select_latest_attempts_by_platform,
 };
-use af_skill_bundle::registry::{build_reviewed_registry_with, reviewed_releases};
+use af_skill_bundle::registry::{
+    build_reviewed_registry_with, build_reviewed_registry_with_files, embedded_bytes_for_release,
+    find_reviewed_release, reviewed_releases,
+};
 use af_skill_bundle::skill_md::parse_desk_skill_md;
 use af_skill_bundle::tree::{compute_desk_tree_v1, sha256_lower_hex};
 use serde_json::Value;
@@ -83,6 +86,28 @@ fn embedded_reviewed_registry_matches_repo_lock_exactly() {
     let store = af_skill_bundle::store::SkillStore::new(store_tmp.join("store"));
     for entry in &lock.skills {
         for rel in &entry.releases {
+            if rel.purged {
+                assert!(
+                    fs::symlink_metadata(root.join(&rel.source.path)).is_err(),
+                    "purged release {}@{} must be absent on disk",
+                    entry.id,
+                    rel.version
+                );
+                assert_eq!(
+                    embedded_bytes_for_release(&entry.id, &rel.version),
+                    0,
+                    "purged release {}@{} must embed 0 bytes",
+                    entry.id,
+                    rel.version
+                );
+                continue;
+            }
+            assert!(
+                embedded_bytes_for_release(&entry.id, &rel.version) > 0,
+                "active release {}@{} must embed bytes",
+                entry.id,
+                rel.version
+            );
             let staged_dir = stage_root.join(&entry.id);
             copy_dir_recursive(&root.join(&rel.source.path), &staged_dir);
             store
@@ -555,6 +580,7 @@ fn multi_file_lock_and_publish_gate_negative_cases_fail_closed() {
             upstream: None,
         },
         revoked: false,
+        purged: false,
     };
     assert_eq!(
         verify_release_files(
@@ -604,6 +630,7 @@ fn multi_file_lock_and_publish_gate_negative_cases_fail_closed() {
             upstream: None,
         },
         revoked: false,
+        purged: false,
     };
     assert_eq!(
         verify_release_files("big-test", &big_release, &[("SKILL.md", big_md.as_bytes())])
@@ -839,4 +866,196 @@ fn qa_summary_v1_through_v11_matrix() {
     for forbidden_key in ["projectId", "afRun", "afRequestId", "cardKey", "artifacts"] {
         assert!(!obj.contains_key(forbidden_key));
     }
+}
+
+fn security_audit_release_mut<'a>(lock: &'a mut SkillLock, version: &str) -> &'a mut SkillRelease {
+    lock.skills
+        .iter_mut()
+        .find(|s| s.id == "security-audit")
+        .and_then(|s| s.releases.iter_mut().find(|r| r.version == version))
+        .expect("security-audit release")
+}
+
+#[test]
+fn purged_requires_revoked_and_active_successor() {
+    let lock = read_skill_lock_file(&repo_root().join("skills/skills.lock.json")).expect("lock");
+    let mut unrevoked_purged = lock.clone();
+    security_audit_release_mut(&mut unrevoked_purged, "1.0.0").revoked = false;
+    let raw = serde_json::to_string(&unrevoked_purged).expect("json");
+    let err = parse_skill_lock_str(&raw).unwrap_err();
+    assert_eq!(err.code(), "purged_requires_revoked");
+
+    let mut no_successor = lock.clone();
+    no_successor
+        .skills
+        .iter_mut()
+        .find(|s| s.id == "security-audit")
+        .expect("security-audit")
+        .releases
+        .retain(|r| r.version == "1.0.0");
+    let err_no_succ =
+        parse_skill_lock_str(&serde_json::to_string(&no_successor).expect("json")).unwrap_err();
+    assert_eq!(err_no_succ.code(), "purged_without_active_successor");
+
+    let mut revoked_successor = lock.clone();
+    security_audit_release_mut(&mut revoked_successor, "1.1.0").revoked = true;
+    let err_rev_succ =
+        parse_skill_lock_str(&serde_json::to_string(&revoked_successor).expect("json"))
+            .unwrap_err();
+    assert_eq!(err_rev_succ.code(), "purged_without_active_successor");
+}
+
+#[test]
+fn base_lock_purged_transitions_are_one_way_and_immutable() {
+    let current = read_skill_lock_file(&repo_root().join("skills/skills.lock.json")).expect("lock");
+    let mut pre_purge_base = current.clone();
+    {
+        let r = security_audit_release_mut(&mut pre_purge_base, "1.0.0");
+        r.revoked = false;
+        r.purged = false;
+    }
+    pre_purge_base
+        .skills
+        .iter_mut()
+        .find(|s| s.id == "security-audit")
+        .expect("security-audit")
+        .releases
+        .retain(|r| r.version == "1.0.0");
+
+    verify_base_lock_immutability(&current, &pre_purge_base)
+        .expect("false->true purge with active successor allowed");
+    verify_base_lock_immutability(&current, &current).expect("purged kept purged");
+
+    let mut unpurged = current.clone();
+    security_audit_release_mut(&mut unpurged, "1.0.0").purged = false;
+    let err_unpurged = verify_base_lock_immutability(&unpurged, &current).unwrap_err();
+    assert_eq!(err_unpurged.code(), "release_unpurged");
+
+    let mut born_purged = current.clone();
+    {
+        let r = security_audit_release_mut(&mut born_purged, "1.1.0");
+        r.revoked = true;
+        r.purged = true;
+    }
+    let err_born = verify_base_lock_immutability(&born_purged, &pre_purge_base).unwrap_err();
+    assert_eq!(err_born.code(), "release_born_purged");
+
+    let mut rewritten_tree = current.clone();
+    security_audit_release_mut(&mut rewritten_tree, "1.0.0")
+        .tree
+        .sha256 = "0".repeat(64);
+    assert_eq!(
+        verify_base_lock_immutability(&rewritten_tree, &current)
+            .unwrap_err()
+            .code(),
+        "release_rewritten"
+    );
+
+    let mut rewritten_commit = current.clone();
+    security_audit_release_mut(&mut rewritten_commit, "1.0.0")
+        .source
+        .base_commit = "1".repeat(40);
+    assert_eq!(
+        verify_base_lock_immutability(&rewritten_commit, &current)
+            .unwrap_err()
+            .code(),
+        "release_rewritten"
+    );
+
+    let mut removed_purged = current.clone();
+    removed_purged
+        .skills
+        .iter_mut()
+        .find(|s| s.id == "security-audit")
+        .expect("security-audit")
+        .releases
+        .retain(|r| r.version != "1.0.0");
+    assert_eq!(
+        verify_base_lock_immutability(&removed_purged, &current)
+            .unwrap_err()
+            .code(),
+        "release_rewritten"
+    );
+}
+
+#[test]
+fn verify_lock_against_repo_requires_purged_release_dir_absent() {
+    let root = repo_root();
+    let lock = read_skill_lock_file(&root.join("skills/skills.lock.json")).expect("lock");
+    let tmp = temp_dir("purged-present");
+    copy_dir_recursive(&root.join("skills"), &tmp.join("skills"));
+    verify_lock_against_repo(&tmp, &lock, Some(&lock)).expect("absent purged dir passes");
+
+    let stale_dir = tmp.join("skills/desk/security-audit/1.0.0");
+    fs::create_dir_all(&stale_dir).expect("mkdir stale dir");
+    let err_dir = verify_lock_against_repo(&tmp, &lock, Some(&lock)).unwrap_err();
+    assert_eq!(err_dir.code(), "purged_release_present_on_disk");
+
+    fs::remove_dir_all(&stale_dir).expect("rm stale dir");
+    fs::write(&stale_dir, b"leftover").expect("write stale file");
+    let err_file = verify_lock_against_repo(&tmp, &lock, Some(&lock)).unwrap_err();
+    assert_eq!(err_file.code(), "purged_release_present_on_disk");
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(&stale_dir).expect("rm stale file");
+        std::os::unix::fs::symlink(tmp.join("skills/desk/security-audit/1.1.0"), &stale_dir)
+            .expect("symlink stale");
+        let err_sym = verify_lock_against_repo(&tmp, &lock, Some(&lock)).unwrap_err();
+        assert_eq!(err_sym.code(), "purged_release_present_on_disk");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn purged_release_embeds_zero_bytes_and_rejects_embedded_payload() {
+    let purged = find_reviewed_release("security-audit", "1.0.0")
+        .expect("reviewed releases")
+        .expect("security-audit@1.0.0 tombstone");
+    assert!(purged.release.revoked);
+    assert!(purged.release.purged);
+    assert!(purged.raw_skill_md.is_empty());
+    assert!(purged.files.is_empty());
+    assert_eq!(embedded_bytes_for_release("security-audit", "1.0.0"), 0);
+
+    let live = find_reviewed_release("security-audit", "1.1.0")
+        .expect("reviewed releases")
+        .expect("security-audit@1.1.0 live");
+    assert!(!live.release.revoked);
+    assert!(!live.release.purged);
+    assert!(!live.raw_skill_md.is_empty());
+    assert!(!live.files.is_empty());
+    assert!(embedded_bytes_for_release("security-audit", "1.1.0") > 0);
+    assert!(
+        live.files
+            .iter()
+            .all(|(rel, _)| !rel.ends_with(".cjs") && !rel.starts_with("scripts/"))
+    );
+
+    let lock = read_skill_lock_file(&repo_root().join("skills/skills.lock.json")).expect("lock");
+    let sec_only = SkillLock {
+        schema: 1,
+        skills: vec![
+            lock.skills
+                .iter()
+                .find(|s| s.id == "security-audit")
+                .expect("security-audit")
+                .clone(),
+        ],
+    };
+    let err_non_empty = build_reviewed_registry_with_files(&sec_only, |id, ver| match (id, ver) {
+        ("security-audit", "1.0.0") => Some(&[("SKILL.md", b"stale" as &[u8])]),
+        _ => None,
+    })
+    .unwrap_err();
+    assert_eq!(err_non_empty.code(), "purged_release_embedded");
+
+    let err_empty_slice =
+        build_reviewed_registry_with_files(&sec_only, |id, ver| match (id, ver) {
+            ("security-audit", "1.0.0") => Some(&[]),
+            _ => None,
+        })
+        .unwrap_err();
+    assert_eq!(err_empty_slice.code(), "purged_release_embedded");
 }

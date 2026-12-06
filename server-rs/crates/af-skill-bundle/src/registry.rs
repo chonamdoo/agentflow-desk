@@ -1,8 +1,12 @@
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
+
+use serde_json::Map;
 
 use crate::SkillBundleError;
 use crate::lock::{
-    SkillLock, SkillRelease, parse_skill_lock_str, verify_release_bytes, verify_release_files,
+    SkillLock, SkillRelease, parse_skill_lock_str, validate_release_metadata, verify_release_bytes,
+    verify_release_files,
 };
 use crate::skill_md::ParsedDeskSkillMd;
 use crate::store::SKILL_MD;
@@ -24,6 +28,20 @@ pub struct ReviewedRelease {
 
 static REVIEWED_RELEASES: OnceLock<Result<Vec<ReviewedRelease>, String>> = OnceLock::new();
 
+fn purged_tombstone_parsed(skill_id: &str, release: &SkillRelease) -> ParsedDeskSkillMd {
+    ParsedDeskSkillMd {
+        name: skill_id.to_string(),
+        description: String::new(),
+        license: release.license.clone(),
+        version: release.version.clone(),
+        metadata: BTreeMap::new(),
+        raw_frontmatter: Map::new(),
+        instructions_md: String::new(),
+        body_sha256: release.body.sha256.clone(),
+        body_bytes: usize::try_from(release.body.bytes).unwrap_or(0),
+    }
+}
+
 /// Builds and verifies reviewed single-file releases against custom bytes (used by tamper/revocation tests).
 pub fn build_reviewed_registry_with(
     lock: &SkillLock,
@@ -32,6 +50,27 @@ pub fn build_reviewed_registry_with(
     let mut out = Vec::new();
     for entry in &lock.skills {
         for release in &entry.releases {
+            if release.purged {
+                validate_release_metadata(&entry.id, release)?;
+                if bytes_for(&entry.id, &release.version).is_some() {
+                    return Err(SkillBundleError::rejected(
+                        "purged_release_embedded",
+                        format!(
+                            "Purged release {}@{} must embed 0 bytes",
+                            entry.id, release.version
+                        ),
+                    ));
+                }
+                out.push(ReviewedRelease {
+                    id: entry.id.clone(),
+                    tier: entry.tier.clone(),
+                    release: release.clone(),
+                    raw_skill_md: b"",
+                    files: Vec::new(),
+                    parsed: purged_tombstone_parsed(&entry.id, release),
+                });
+                continue;
+            }
             let raw = bytes_for(&entry.id, &release.version).ok_or_else(|| {
                 SkillBundleError::rejected(
                     "missing_embedded_release",
@@ -63,6 +102,27 @@ pub fn build_reviewed_registry_with_files(
     let mut out = Vec::new();
     for entry in &lock.skills {
         for release in &entry.releases {
+            if release.purged {
+                validate_release_metadata(&entry.id, release)?;
+                if files_for(&entry.id, &release.version).is_some() {
+                    return Err(SkillBundleError::rejected(
+                        "purged_release_embedded",
+                        format!(
+                            "Purged release {}@{} must embed 0 bytes",
+                            entry.id, release.version
+                        ),
+                    ));
+                }
+                out.push(ReviewedRelease {
+                    id: entry.id.clone(),
+                    tier: entry.tier.clone(),
+                    release: release.clone(),
+                    raw_skill_md: b"",
+                    files: Vec::new(),
+                    parsed: purged_tombstone_parsed(&entry.id, release),
+                });
+                continue;
+            }
             let files = files_for(&entry.id, &release.version).ok_or_else(|| {
                 SkillBundleError::rejected(
                     "missing_embedded_release",
@@ -133,4 +193,10 @@ pub fn find_reviewed_release_by_tree(
     Ok(releases
         .iter()
         .find(|r| r.release.tree.sha256 == tree_sha256))
+}
+
+pub fn embedded_bytes_for_release(skill_id: &str, version: &str) -> usize {
+    embedded_files_for(skill_id, version)
+        .map(|files| files.iter().map(|(_, bytes)| bytes.len()).sum())
+        .unwrap_or(0)
 }
