@@ -112,6 +112,7 @@ pub struct SkillBody<'a> {
     /// pinned files are named, not carried.
     pub index: Option<SkillIndex<'a>>,
     pub mcp_index: Option<SkillMcpIndex<'a>>,
+    pub required_read_dir: Option<&'a str>,
 }
 
 #[derive(Clone)]
@@ -121,6 +122,8 @@ pub struct SkillMcpIndex<'a> {
 }
 
 pub const SKILL_MCP_INDEX_RULE: &str = "Attached skills (pinned on-demand MCP catalog for `<<<skill-mcp …>>>` entries; mandatory skills remain inline below). Call `skills_get` (or SEP-2640 `skills/get` + `resources/read`) only when the task matches a `<<<skill-mcp …>>>` skill's description.\n";
+
+pub const SKILL_MCP_REQUIRED_READ_RULE: &str = "Required index-mode skills (paths under the last `## Skills`): even though mandatory skill content is shown inline below, read each listed `SKILL.md` and `inject` file in full before `af continue` so the controller records `skill.read`.\n";
 
 pub const SKILL_MCP_DESCRIPTION_MAX_BYTES: usize = 512;
 
@@ -1312,10 +1315,23 @@ fn stable_prefix(
         if skills.iter().any(|s| s.mcp_index.is_some()) {
             prefix.push_str(SKILL_MCP_INDEX_RULE);
         }
+        if skills.iter().any(|s| s.required_read_dir.is_some()) {
+            prefix.push_str(SKILL_MCP_REQUIRED_READ_RULE);
+        }
         if skills.iter().any(|s| s.index.is_some()) {
             prefix.push_str(SKILL_INDEX_RULE);
         }
         for skill in skills {
+            if let Some(dir) = skill.required_read_dir
+                && (dir.is_empty()
+                    || skill.index.is_some()
+                    || skill.mcp_index.is_some()
+                    || !is_valid_skill_name(skill.name)
+                    || !is_valid_sha256_hex(skill.sha256)
+                    || skill.inject.iter().any(|(p, _, _)| !is_safe_rel_path(p)))
+            {
+                return None;
+            }
             if let Some(mcp) = &skill.mcp_index {
                 if skill.index.is_some()
                     || !is_valid_skill_name(skill.name)
@@ -1714,15 +1730,27 @@ pub fn render(state: &State, inputs: &Inputs<'_>) -> Option<Render> {
     // §32.x `feat/1b-skill-index`: the pinned paths stay inline even when a
     // host hands the prefix over as a file — the directory once, then each
     // skill's files relative to it.
-    if let Some(index) = inputs.skills.iter().find_map(|s| s.index.as_ref()) {
-        suffix.push_str(&format!("skill files: {}/\n", index.dir));
+    let mut skill_dir: Option<&str> = None;
+    for dir in inputs
+        .skills
+        .iter()
+        .filter_map(|s| s.index.as_ref().map(|i| i.dir).or(s.required_read_dir))
+    {
+        match skill_dir {
+            None => skill_dir = Some(dir),
+            Some(prev) if prev == dir => {}
+            Some(_) => return None,
+        }
+    }
+    if let Some(dir) = skill_dir {
+        suffix.push_str(&format!("skill files: {dir}/\n"));
     }
     for skill in &inputs.skills {
         suffix.push_str(&format!(
             "- {} tier {} cause {} delivery {}",
             skill.name, skill.tier, skill.cause, inputs.delivery
         ));
-        if skill.index.is_some() {
+        if skill.index.is_some() || skill.required_read_dir.is_some() {
             suffix.push_str(&format!(" · read {}/SKILL.md", skill.name));
             for (path, _, _) in &skill.inject {
                 suffix.push_str(&format!(" {}/{path}", skill.name));
@@ -1967,6 +1995,7 @@ mod tests {
                 inject: Vec::new(),
                 index: None,
                 mcp_index: None,
+                required_read_dir: None,
             },
             SkillBody {
                 name: "-lazy--skill-",
@@ -1980,6 +2009,7 @@ mod tests {
                     description: "Use when\n  checking <tags> & rules.",
                     files: vec![("references/guide.md", &sha_l, 512)],
                 }),
+                required_read_dir: None,
             },
         ];
         let prefix = stable_prefix(
@@ -2062,6 +2092,7 @@ mod tests {
                     description: "ok",
                     files: vec![(unsafe_rel, &sha, 10)],
                 }),
+                required_read_dir: None,
             }];
             assert!(
                 stable_prefix(
@@ -2088,6 +2119,7 @@ mod tests {
                 description: "ok",
                 files: Vec::new(),
             }),
+            required_read_dir: None,
         }];
         assert!(
             stable_prefix(
@@ -2101,5 +2133,331 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    fn work_state_for_render_test() -> State {
+        let digest = crate::graph::expand(&crate::graph::core_stage1()).digest();
+        let actor: crate::record::Actor =
+            serde_json::from_value(serde_json::json!({"kind": "controller"})).unwrap();
+        let make_rec = |seq: u64, kind: &str, payload: Payload| -> Record {
+            Record {
+                seq,
+                ts: "2026-01-01T00:00:00Z".into(),
+                kind: kind.into(),
+                task: None,
+                attempt: None,
+                actor: actor.clone(),
+                payload,
+                hash: format!("h{seq}"),
+            }
+        };
+        let bundle = serde_json::json!({
+            "graph": {
+                "id": "core-stage1",
+                "version": 1,
+                "digest_source": "d",
+                "digest_expanded": digest,
+                "treatment_digest": "d",
+                "subgraphs": {},
+                "node_types": {},
+                "prompts": {},
+                "loader_format": "1",
+                "source": null,
+                "eval_status": "candidate",
+                "selected_by": "explicit"
+            },
+            "team": null,
+            "skills": {},
+            "skills_placements": {},
+            "skills_form": {},
+            "profile": {
+                "stacks": [],
+                "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                "detect_rules_digest": "d",
+                "stacks_declaration_digest": "d",
+                "effective_digest": "d"
+            }
+        });
+        let records = vec![
+            make_rec(
+                1,
+                "run.created",
+                Payload::RunCreated(
+                    serde_json::from_value(serde_json::json!({
+                        "kit_version": "test",
+                        "render_format": RENDER_FORMAT,
+                        "pricing_digest": "d",
+                        "prompt_protocol_digest": "d",
+                        "providers": [],
+                        "host_compat": {"host": "claude", "registered": true, "roles": []},
+                        "enforcement": "none",
+                        "integration_base_oid": "a",
+                        "cost": {"coverage": "c"},
+                        "security_digest": "S"
+                    }))
+                    .unwrap(),
+                ),
+            ),
+            make_rec(
+                2,
+                "bundle.pinned",
+                Payload::BundlePinned(serde_json::from_value(bundle).unwrap()),
+            ),
+            make_rec(
+                3,
+                "node.entered",
+                Payload::NodeEntered(
+                    serde_json::from_value(serde_json::json!({
+                        "invocation": "work#1",
+                        "path": "work",
+                        "kind": "agent_step",
+                        "scope": "run",
+                        "cause": "start",
+                        "inputs": {}
+                    }))
+                    .unwrap(),
+                ),
+            ),
+        ];
+        crate::next::fold(&records)
+    }
+
+    fn test_inputs<'a>(skills: Vec<SkillBody<'a>>) -> Inputs<'a> {
+        Inputs {
+            run: "0192f3a4-5b6c-7000-8000-000000000001",
+            prompt: None,
+            skills,
+            gates: Vec::new(),
+            files: Vec::new(),
+            plan: None,
+            handoff: None,
+            delivery: "offered",
+            copy_dir: "/tmp/run-x/render",
+            copies: Vec::new(),
+            receipts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn required_read_dir_emits_rule_inline_body_and_s6_paths_without_leaking_dir() {
+        let state = work_state_for_render_test();
+        let sha_r = "a".repeat(64);
+        let sha_i = "b".repeat(64);
+        let sha_l = "c".repeat(64);
+        let skill_dir = "/tmp/run-x/bundle/skills";
+        let inputs = test_inputs(vec![
+            SkillBody {
+                name: "core-req",
+                sha256: &sha_r,
+                body: b"---\nname: core-req\n---\nREQ-BODY\n",
+                cause: "team",
+                tier: "project",
+                inject: vec![("req-inject.md", &sha_i, b"REQ-INJECT\n")],
+                index: None,
+                mcp_index: None,
+                required_read_dir: Some(skill_dir),
+            },
+            SkillBody {
+                name: "lazy-opt",
+                sha256: &sha_l,
+                body: b"---\nname: lazy-opt\ndescription: Lazy\n---\nLAZY-BODY\n",
+                cause: "team",
+                tier: "project",
+                inject: Vec::new(),
+                index: None,
+                mcp_index: Some(SkillMcpIndex {
+                    description: "Lazy",
+                    files: vec![("references/guide.md", &sha_l, 25)],
+                }),
+                required_read_dir: None,
+            },
+        ]);
+        let rendered = render(&state, &inputs).expect("render");
+        let idx_rule_pos = rendered
+            .prefix
+            .find(SKILL_MCP_INDEX_RULE)
+            .expect("mcp index rule");
+        let req_rule_pos = rendered
+            .prefix
+            .find(SKILL_MCP_REQUIRED_READ_RULE)
+            .expect("required read rule");
+        assert!(idx_rule_pos < req_rule_pos);
+        assert!(rendered.prefix.contains("<<<skill core-req "));
+        assert!(rendered.prefix.contains("REQ-BODY\n"));
+        assert!(
+            rendered
+                .prefix
+                .contains("<<<inject core-req/req-inject.md ")
+        );
+        assert!(rendered.prefix.contains("REQ-INJECT\n"));
+        assert!(rendered.prefix.contains("<<<end skill core-req "));
+        assert!(rendered.prefix.contains("<<<skill-mcp lazy-opt "));
+        assert!(!rendered.prefix.contains(skill_dir));
+        assert!(!rendered.prefix.contains("skill files:"));
+        assert!(
+            rendered
+                .suffix
+                .contains(&format!("skill files: {skill_dir}/\n"))
+        );
+        assert!(rendered.suffix.contains(
+            "- core-req tier project cause team delivery offered · read core-req/SKILL.md core-req/req-inject.md\n"
+        ));
+        assert!(
+            rendered
+                .suffix
+                .contains("- lazy-opt tier project cause team delivery offered\n")
+        );
+        assert!(!rendered.suffix.contains("· read lazy-opt"));
+    }
+
+    #[test]
+    fn required_read_dir_fails_closed_on_contradictions_empty_or_inconsistent_dirs() {
+        let state = work_state_for_render_test();
+        let sha = "a".repeat(64);
+        let invalid_cases = vec![
+            SkillBody {
+                name: "bad-mcp",
+                sha256: &sha,
+                body: b"body\n",
+                cause: "team",
+                tier: "project",
+                inject: Vec::new(),
+                index: None,
+                mcp_index: Some(SkillMcpIndex {
+                    description: "ok",
+                    files: Vec::new(),
+                }),
+                required_read_dir: Some("/dir-a"),
+            },
+            SkillBody {
+                name: "bad-index",
+                sha256: &sha,
+                body: b"body\n",
+                cause: "team",
+                tier: "project",
+                inject: Vec::new(),
+                index: Some(SkillIndex {
+                    dir: "/dir-a",
+                    files: Vec::new(),
+                }),
+                mcp_index: None,
+                required_read_dir: Some("/dir-a"),
+            },
+            SkillBody {
+                name: "empty-dir",
+                sha256: &sha,
+                body: b"body\n",
+                cause: "team",
+                tier: "project",
+                inject: Vec::new(),
+                index: None,
+                mcp_index: None,
+                required_read_dir: Some(""),
+            },
+            SkillBody {
+                name: "Bad_Name",
+                sha256: &sha,
+                body: b"body\n",
+                cause: "team",
+                tier: "project",
+                inject: Vec::new(),
+                index: None,
+                mcp_index: None,
+                required_read_dir: Some("/dir-a"),
+            },
+            SkillBody {
+                name: "bad-sha",
+                sha256: "not-a-sha",
+                body: b"body\n",
+                cause: "team",
+                tier: "project",
+                inject: Vec::new(),
+                index: None,
+                mcp_index: None,
+                required_read_dir: Some("/dir-a"),
+            },
+            SkillBody {
+                name: "bad-inject",
+                sha256: &sha,
+                body: b"body\n",
+                cause: "team",
+                tier: "project",
+                inject: vec![("../escape.md", &sha, b"x")],
+                index: None,
+                mcp_index: None,
+                required_read_dir: Some("/dir-a"),
+            },
+        ];
+        for skill in invalid_cases {
+            let one = vec![skill];
+            assert!(
+                stable_prefix(
+                    "work",
+                    Kind::AgentStep,
+                    None,
+                    &one,
+                    None,
+                    None,
+                    Subagents::ReadOnly
+                )
+                .is_none()
+            );
+            assert!(render(&state, &test_inputs(one)).is_none());
+        }
+
+        let two_req_dirs = vec![
+            SkillBody {
+                name: "skill-one",
+                sha256: &sha,
+                body: b"body\n",
+                cause: "team",
+                tier: "project",
+                inject: Vec::new(),
+                index: None,
+                mcp_index: None,
+                required_read_dir: Some("/dir-a"),
+            },
+            SkillBody {
+                name: "skill-two",
+                sha256: &sha,
+                body: b"body\n",
+                cause: "team",
+                tier: "project",
+                inject: Vec::new(),
+                index: None,
+                mcp_index: None,
+                required_read_dir: Some("/dir-b"),
+            },
+        ];
+        assert!(render(&state, &test_inputs(two_req_dirs)).is_none());
+
+        let mixed_idx_and_req_dirs = vec![
+            SkillBody {
+                name: "skill-one",
+                sha256: &sha,
+                body: b"body\n",
+                cause: "team",
+                tier: "project",
+                inject: Vec::new(),
+                index: Some(SkillIndex {
+                    dir: "/dir-a",
+                    files: Vec::new(),
+                }),
+                mcp_index: None,
+                required_read_dir: None,
+            },
+            SkillBody {
+                name: "skill-two",
+                sha256: &sha,
+                body: b"body\n",
+                cause: "team",
+                tier: "project",
+                inject: Vec::new(),
+                index: None,
+                mcp_index: None,
+                required_read_dir: Some("/dir-b"),
+            },
+        ];
+        assert!(render(&state, &test_inputs(mixed_idx_and_req_dirs)).is_none());
     }
 }

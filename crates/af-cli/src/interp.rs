@@ -1849,6 +1849,8 @@ pub fn render_now_with_mode(
     let mut bodies: Vec<(String, String, Vec<u8>, String, String, Inject)> = Vec::new();
     let mut indexed: Vec<(String, Vec<af_core::record::InjectFile>)> = Vec::new();
     let mut mcp_indexed: Vec<(String, String, Vec<af_core::record::InjectFile>)> = Vec::new();
+    let mut required_read_names: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     for (name, sha, _, _) in &placed {
         if use_mcp && (!af_decl::schema::is_name(name) || !crate::skill_mcp::is_hex_sha256(sha)) {
             return None;
@@ -1956,6 +1958,8 @@ pub fn render_now_with_mode(
                 } else {
                     indexed.push((name.clone(), companions));
                 }
+            } else if mandatory {
+                required_read_names.insert(name.clone());
             }
         }
         if use_mcp && !mandatory {
@@ -2026,6 +2030,9 @@ pub fn render_now_with_mode(
                             .collect(),
                     },
                 ),
+                required_read_dir: required_read_names
+                    .contains(name)
+                    .then_some(skills_dir.as_str()),
             })
             .collect();
     let mut exp_files: Vec<(String, String, Option<u64>)> = Vec::new();

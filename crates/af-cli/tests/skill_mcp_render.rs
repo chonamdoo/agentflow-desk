@@ -5,7 +5,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use af_core::ledger::sha256_hex;
-use af_core::render::{LINE_WITHHELD, SKILL_INDEX_RULE, SKILL_MCP_INDEX_RULE};
+use af_core::render::{
+    LINE_WITHHELD, SKILL_INDEX_RULE, SKILL_MCP_INDEX_RULE, SKILL_MCP_REQUIRED_READ_RULE,
+};
 use serde_json::{Value, json};
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
@@ -312,15 +314,15 @@ fn setup_mixed_catalog(
         &skills_root,
         "core-mandatory",
         mandatory_req_body,
-        Some("name: core-mandatory\nrequired_read: true\n"),
-        &[],
+        Some("name: core-mandatory\nrequired_read: true\ninject: [req-inject.md]\n"),
+        &[("req-inject.md", "MANDATORY-REQ-INJECT-9007\n")],
     );
     write_skill(
         &skills_root,
         "core-locked",
         mandatory_locked_body,
-        None,
-        &[],
+        Some("name: core-locked\ninject: [locked-inject.md]\n"),
+        &[("locked-inject.md", "MANDATORY-LOCKED-INJECT-9008\n")],
     );
     write_skill(
         &skills_root,
@@ -427,13 +429,18 @@ fn render_mcp_index_vs_byte_identical_fallback_and_b_off_gate() {
         .split_once("\n---\n\n## Run state\n")
         .expect("two-layer separator");
     assert!(prefix.contains(SKILL_MCP_INDEX_RULE));
+    assert!(prefix.contains(SKILL_MCP_REQUIRED_READ_RULE));
     assert!(!prefix.contains(SKILL_INDEX_RULE));
 
     assert!(prefix.contains("<<<skill core-mandatory "));
     assert!(prefix.contains("MANDATORY-REQ-BODY-9001"));
+    assert!(prefix.contains("<<<inject core-mandatory/req-inject.md "));
+    assert!(prefix.contains("MANDATORY-REQ-INJECT-9007"));
     assert!(prefix.contains("<<<end skill core-mandatory "));
     assert!(prefix.contains("<<<skill core-locked "));
     assert!(prefix.contains("MANDATORY-LOCKED-BODY-9002"));
+    assert!(prefix.contains("<<<inject core-locked/locked-inject.md "));
+    assert!(prefix.contains("MANDATORY-LOCKED-INJECT-9008"));
     assert!(prefix.contains("<<<end skill core-locked "));
 
     assert!(prefix.contains(&format!(
@@ -452,13 +459,26 @@ fn render_mcp_index_vs_byte_identical_fallback_and_b_off_gate() {
     assert!(!mcp_render.stdout.contains("abcdefgh12345678"));
     assert!(prefix.contains(&format!("description: {LINE_WITHHELD}\n")));
 
-    assert!(!suffix.contains("skill files:"));
-    assert!(!suffix.contains("· read "));
+    let expected_skills_dir = fixture
+        .common()
+        .join("agent-flow/runs")
+        .join(&run)
+        .join("bundle/skills");
+    assert!(suffix.contains(&format!(
+        "skill files: {}/\n",
+        expected_skills_dir.display()
+    )));
+    assert!(suffix.contains(
+        "- core-mandatory tier project cause attached:team delivery offered · read core-mandatory/SKILL.md core-mandatory/req-inject.md\n"
+    ));
+    assert!(suffix.contains(
+        "- core-locked tier project cause attached:team delivery offered · read core-locked/SKILL.md core-locked/locked-inject.md\n"
+    ));
+    assert!(!suffix.contains("· read -lazy--edge-"));
+    assert!(!suffix.contains("· read secret-desc"));
     assert!(suffix.contains("- -lazy--edge- tier project cause attached:team delivery offered\n"));
-    assert!(
-        suffix.contains("- core-mandatory tier project cause attached:team delivery offered\n")
-    );
     assert!(!prefix.contains(&run));
+    assert!(!prefix.contains(&expected_skills_dir.to_string_lossy().into_owned()));
 
     let fixture_inline = Fixture::new("mcp-render-inline-fallback");
     let (run_inline, token_inline, _, _) = setup_mixed_catalog(&fixture_inline, 10);
@@ -487,7 +507,60 @@ fn render_mcp_index_vs_byte_identical_fallback_and_b_off_gate() {
     );
     assert!(!mcp_inline.stdout.contains("LAZY-EDGE-BODY-9003"));
     assert!(mcp_inline.stdout.contains("MANDATORY-REQ-BODY-9001"));
+    assert!(mcp_inline.stdout.contains("MANDATORY-REQ-INJECT-9007"));
     assert!(mcp_inline.stdout.contains("MANDATORY-LOCKED-BODY-9002"));
+    assert!(mcp_inline.stdout.contains("MANDATORY-LOCKED-INJECT-9008"));
+    assert!(!mcp_inline.stdout.contains(SKILL_MCP_REQUIRED_READ_RULE));
+    assert!(!mcp_inline.stdout.contains("skill files:"));
+    assert!(!mcp_inline.stdout.contains("· read "));
+
+    let fixture_lazy = Fixture::new("mcp-render-lazy-only-index");
+    let lazy_skills_root = fixture_lazy.leader.join(".agent-flow/project-skills");
+    let lazy_only_body = format!(
+        "---\nname: -lazy--edge-\ndescription: Lazy only skill.\n---\nLAZY-ONLY-9009\n{}\n",
+        "LAZY-ONLY-FILLER ".repeat(320)
+    );
+    write_skill(
+        &lazy_skills_root,
+        "-lazy--edge-",
+        &lazy_only_body,
+        None,
+        &[],
+    );
+    fs::write(
+        fixture_lazy.leader.join(".agent-flow/team.yaml"),
+        "schema: 1\nskills:\n  - { name: -lazy--edge-, source: repo, path: .agent-flow/project-skills/-lazy--edge- }\nattach:\n  core-stage1@1:\n    work: [-lazy--edge-]\n",
+    )
+    .unwrap();
+    fixture_lazy.git(&fixture_lazy.leader, &["add", ".agent-flow"]);
+    fixture_lazy.git(
+        &fixture_lazy.leader,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "add lazy-only skill",
+        ],
+    );
+    fixture_lazy.install(&["--hosts", "claude"]);
+    let (lazy_run, lazy_ws) =
+        fixture_lazy.start_run("- S1: lazy-only index check (verify: manual)\n");
+    let lazy_cont = advance_to_work(&fixture_lazy, &lazy_run, &lazy_ws, &["S1"]);
+    let lazy_token = bind_and_extract_token(&fixture_lazy, &lazy_run, &lazy_ws, &lazy_cont.stdout);
+    let lazy_mcp = fixture_lazy.af(
+        &["render", "--task", "t1", "--run", &lazy_run, "--mcp"],
+        &fixture_lazy.leader,
+        &[("AF_ATTEMPT_TOKEN", &lazy_token)],
+    );
+    assert_eq!(lazy_mcp.code, 0, "{}", lazy_mcp.stderr);
+    assert!(lazy_mcp.stdout.contains(SKILL_MCP_INDEX_RULE));
+    assert!(!lazy_mcp.stdout.contains(SKILL_MCP_REQUIRED_READ_RULE));
+    assert!(!lazy_mcp.stdout.contains("skill files:"));
+    assert!(!lazy_mcp.stdout.contains("· read "));
 
     let (mcp_prefix, _) = mcp_render
         .stdout
@@ -721,4 +794,332 @@ fn render_mcp_fails_closed_when_index_companion_is_tampered() {
         "tampered index companion must fail closed: {}",
         tampered.stdout
     );
+}
+
+#[test]
+fn render_mcp_index_mandatory_reads_clear_skill_read_pending_gate_and_render_stays_readonly() {
+    let fixture = Fixture::new("mcp-render-skill-read-gate");
+    let skills_root = fixture.leader.join(".agent-flow/project-skills");
+    let mandatory_req_body =
+        "---\nname: core-mandatory\ndescription: Must stay inline.\n---\nMANDATORY-REQ-BODY-E2E\n";
+    let mandatory_req_inject = "MANDATORY-REQ-INJECT-E2E\n";
+    let mandatory_locked_body = "---\nname: core-locked\ndescription: Locked must stay inline.\n---\nMANDATORY-LOCKED-BODY-E2E\n";
+    let mandatory_locked_inject = "MANDATORY-LOCKED-INJECT-E2E\n";
+    let lazy_edge_body = format!(
+        "---\nname: -lazy--edge-\ndescription: Lazy edge skill.\n---\nLAZY-EDGE-BODY-E2E\n{}\n",
+        "LAZY-FILLER-LINE ".repeat(320)
+    );
+    write_skill(
+        &skills_root,
+        "core-mandatory",
+        mandatory_req_body,
+        Some("name: core-mandatory\nrequired_read: true\ninject: [req-inject.md]\n"),
+        &[("req-inject.md", mandatory_req_inject)],
+    );
+    write_skill(
+        &skills_root,
+        "core-locked",
+        mandatory_locked_body,
+        Some("name: core-locked\ninject: [locked-inject.md]\n"),
+        &[("locked-inject.md", mandatory_locked_inject)],
+    );
+    write_skill(
+        &skills_root,
+        "-lazy--edge-",
+        &lazy_edge_body,
+        Some("name: -lazy--edge-\ninject: [SKILL.md, extra.md]\n"),
+        &[
+            ("extra.md", "LAZY-EDGE-INJECT-E2E\n"),
+            ("references/guide.md", "LAZY-EDGE-COMPANION-E2E\n"),
+        ],
+    );
+    let team_yaml = "schema: 1\nskills:\n  - { name: core-mandatory, source: repo, path: .agent-flow/project-skills/core-mandatory }\n  - { name: core-locked, source: repo, path: .agent-flow/project-skills/core-locked, lock: true }\n  - { name: -lazy--edge-, source: repo, path: .agent-flow/project-skills/-lazy--edge- }\nattach:\n  core-stage1@1:\n    work: [core-mandatory, core-locked, -lazy--edge-]\n";
+    fs::write(fixture.leader.join(".agent-flow/team.yaml"), team_yaml).unwrap();
+    fixture.git(&fixture.leader, &["add", ".agent-flow"]);
+    fixture.git(
+        &fixture.leader,
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "add e2e gate skills",
+        ],
+    );
+    fixture.install(&["--hosts", "claude"]);
+
+    let (run, ws_path) =
+        fixture.start_run("- S1: clears skill_read_pending via public cli (verify: manual)\n");
+    let cont = advance_to_work(&fixture, &run, &ws_path, &["S1"]);
+    let token = bind_and_extract_token(&fixture, &run, &ws_path, &cont.stdout);
+
+    let ledger_path = fixture
+        .common()
+        .join("agent-flow/runs")
+        .join(&run)
+        .join("ledger.jsonl");
+    let ledger_before = fs::read(&ledger_path).unwrap();
+    let reads_spool = ws_path.join(".agent-flow-scratch/reads.jsonl");
+    assert!(!reads_spool.exists());
+
+    let mcp_render = fixture.af(
+        &["render", "--task", "t1", "--run", &run, "--mcp"],
+        &fixture.leader,
+        &[("AF_ATTEMPT_TOKEN", &token)],
+    );
+    assert_eq!(mcp_render.code, 0, "{}", mcp_render.stderr);
+    assert_eq!(
+        fs::read(&ledger_path).unwrap(),
+        ledger_before,
+        "af render --mcp must stay read-only"
+    );
+    assert!(
+        !reads_spool.exists(),
+        "af render --mcp must not write reads.jsonl"
+    );
+
+    let (prefix, suffix) = mcp_render
+        .stdout
+        .split_once("\n---\n\n## Run state\n")
+        .expect("two-layer separator");
+    assert!(prefix.contains(SKILL_MCP_REQUIRED_READ_RULE));
+    assert!(prefix.contains("MANDATORY-REQ-BODY-E2E"));
+    assert!(prefix.contains("MANDATORY-REQ-INJECT-E2E"));
+    assert!(prefix.contains("MANDATORY-LOCKED-BODY-E2E"));
+    assert!(prefix.contains("MANDATORY-LOCKED-INJECT-E2E"));
+    assert!(!prefix.contains("LAZY-EDGE-BODY-E2E"));
+
+    let skill_dir = suffix
+        .lines()
+        .find_map(|l| l.strip_prefix("skill files: ")?.strip_suffix('/'))
+        .map(PathBuf::from)
+        .expect("S6 skill files dir");
+    assert!(!prefix.contains(&skill_dir.to_string_lossy().into_owned()));
+
+    let mut read_rels: Vec<String> = Vec::new();
+    for line in suffix.lines() {
+        if let Some((_, rhs)) = line.split_once(" · read ") {
+            for rel in rhs.split_whitespace() {
+                assert!(
+                    !rel.contains("-lazy--edge-"),
+                    "unexpected lazy read path: {rel}"
+                );
+                read_rels.push(rel.to_owned());
+            }
+        }
+    }
+    assert_eq!(
+        read_rels,
+        vec![
+            "core-mandatory/SKILL.md",
+            "core-mandatory/req-inject.md",
+            "core-locked/SKILL.md",
+            "core-locked/locked-inject.md",
+        ]
+    );
+
+    let run_state_line = suffix
+        .lines()
+        .find(|l| l.starts_with("run ") && l.contains("node work (executing)"))
+        .expect("S1 run state line");
+    let tokens: Vec<&str> = run_state_line.split(" · ").collect();
+    let inv_id = tokens
+        .iter()
+        .find_map(|t| t.strip_prefix("invocation "))
+        .unwrap()
+        .trim();
+    let spec_rev: u64 = tokens
+        .iter()
+        .find_map(|t| t.strip_prefix("spec rev "))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let plan_rev: u64 = tokens
+        .iter()
+        .find_map(|t| t.strip_prefix("plan rev "))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let attempt: u64 = tokens
+        .iter()
+        .find_map(|t| t.strip_prefix("attempt "))
+        .and_then(|a| a.split('/').nth(1))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    fs::write(ws_path.join("work.txt"), "implemented\n").unwrap();
+    fixture.git(&ws_path, &["add", "work.txt"]);
+    fixture.git(
+        &ws_path,
+        &[
+            "-c",
+            "user.name=worker",
+            "-c",
+            "user.email=worker@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "implement S1",
+        ],
+    );
+    let head_sha_out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&ws_path)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", &fixture.home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(head_sha_out.status.success());
+    let head_sha = String::from_utf8_lossy(&head_sha_out.stdout)
+        .trim()
+        .to_owned();
+    let handoff = json!({
+        "schema": 1,
+        "binding": {
+            "invocation": inv_id,
+            "attempt": attempt,
+            "spec_rev": spec_rev,
+            "plan_rev": plan_rev,
+            "sha": head_sha
+        },
+        "objective": "implement S1",
+        "non_goals": [],
+        "decisions": [],
+        "remaining_criteria": [],
+        "blockers": [],
+        "evidence_refs": [],
+        "uncommitted_diff_digest": null,
+        "open_decisions": []
+    });
+    fs::write(
+        ws_path.join(".agent-flow-scratch/handoff.json"),
+        serde_json::to_vec(&handoff).unwrap(),
+    )
+    .unwrap();
+
+    let status_json_of = |stdout: &str| -> Value {
+        let raw = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("status_json: "))
+            .unwrap_or_else(|| panic!("missing status_json line in: {stdout}"));
+        serde_json::from_str(raw).unwrap()
+    };
+
+    let cont_blocked = fixture.af(&["continue", "--run", &run], &ws_path, &[]);
+    assert_eq!(
+        cont_blocked.code, 0,
+        "{}\n{}",
+        cont_blocked.stdout, cont_blocked.stderr
+    );
+    let status_all = fixture.af(&["status", "--run", &run], &ws_path, &[]);
+    assert_eq!(status_all.code, 0, "{}", status_all.stderr);
+    let status_json = status_json_of(&status_all.stdout);
+    assert_eq!(status_json["reason"], "skill_read_pending", "{status_json}");
+    let detail = status_json["detail"].as_str().unwrap();
+    for rel in &read_rels {
+        assert!(detail.contains(rel), "missing {rel} in {detail}");
+    }
+
+    let post_read = |rel: &str, tool_id: &str| {
+        let abs = skill_dir.join(rel);
+        let text = fs::read_to_string(&abs).unwrap();
+        let lines = text.matches('\n').count() + 1;
+        let payload = json!({
+            "session_id": "sess-mcp-render-e2e",
+            "cwd": ws_path.to_string_lossy(),
+            "tool_name": "Read",
+            "hook_event_name": "PostToolUse",
+            "tool_use_id": tool_id,
+            "tool_input": { "file_path": abs.to_string_lossy() },
+            "tool_response": {
+                "type": "text",
+                "file": {
+                    "filePath": abs.to_string_lossy(),
+                    "content": text,
+                    "startLine": 1,
+                    "numLines": lines,
+                    "totalLines": lines
+                }
+            }
+        });
+        let spooled = fixture.hook("spool-command-run", "claude", &payload, &ws_path);
+        assert_eq!(spooled.code, 0, "{}\n{}", spooled.stdout, spooled.stderr);
+    };
+
+    post_read(&read_rels[0], "toolu_read_0");
+    let cont_partial = fixture.af(&["continue", "--run", &run], &ws_path, &[]);
+    assert_eq!(
+        cont_partial.code, 0,
+        "{}\n{}",
+        cont_partial.stdout, cont_partial.stderr
+    );
+    let status_partial = fixture.af(&["status", "--run", &run], &ws_path, &[]);
+    assert_eq!(status_partial.code, 0);
+    let partial_json = status_json_of(&status_partial.stdout);
+    assert_eq!(
+        partial_json["reason"], "skill_read_pending",
+        "{partial_json}"
+    );
+    let partial_detail = partial_json["detail"].as_str().unwrap();
+    assert!(!partial_detail.contains(&read_rels[0]));
+    for rel in &read_rels[1..] {
+        assert!(
+            partial_detail.contains(rel),
+            "missing remaining {rel} in {partial_detail}"
+        );
+    }
+
+    for (idx, rel) in read_rels[1..].iter().enumerate() {
+        post_read(rel, &format!("toolu_read_{}", idx + 1));
+    }
+    let cont_cleared = fixture.af(&["continue", "--run", &run], &ws_path, &[]);
+    assert!(
+        matches!(cont_cleared.code, 0 | 2),
+        "unexpected continue exit {}: {}\n{}",
+        cont_cleared.code,
+        cont_cleared.stdout,
+        cont_cleared.stderr
+    );
+    let status_cleared = fixture.af(&["status", "--run", &run], &ws_path, &[]);
+    assert_eq!(status_cleared.code, 0);
+    let cleared_json = status_json_of(&status_cleared.stdout);
+    assert_ne!(
+        cleared_json["reason"], "skill_read_pending",
+        "{cleared_json}"
+    );
+
+    let ledger_text = fs::read_to_string(&ledger_path).unwrap();
+    let skill_reads: Vec<Value> = ledger_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|r| r["type"] == "skill.read")
+        .map(|r| r["payload"].clone())
+        .collect();
+    assert_eq!(skill_reads.len(), 4, "{skill_reads:?}");
+    for sr in &skill_reads {
+        assert_eq!(sr["coverage"], "full");
+        assert_ne!(sr["skill"], "-lazy--edge-");
+    }
+    let recorded_paths: Vec<String> = skill_reads
+        .iter()
+        .map(|sr| {
+            format!(
+                "{}/{}",
+                sr["skill"].as_str().unwrap(),
+                sr["file"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(recorded_paths, read_rels);
 }
