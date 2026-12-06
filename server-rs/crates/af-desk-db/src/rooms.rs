@@ -2090,6 +2090,60 @@ impl DeskDb {
         })
     }
 
+    pub fn merge_p4_room_owner_card_triangulation(
+        &self,
+        room_id: &str,
+        card_id: &str,
+        triangulation: &Value,
+    ) -> Result<Option<Value>, DbError> {
+        if !triangulation.is_object() {
+            return Err(DbError::InvalidInput {
+                code: "invalid_triangulation_payload",
+                message: "triangulation payload must be a JSON object".to_string(),
+            });
+        }
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let room = load_room_row(tx, room_id)?;
+                let rec = load_owner_card_by_id(tx, room_id, card_id)?;
+                if room.state == "ARCHIVED"
+                    || rec.kind != "action_proposal"
+                    || rec.status != "pending"
+                    || rec.expires_at.is_some_and(|exp| now >= exp)
+                {
+                    return Ok(None);
+                }
+                let mut map = rec
+                    .evidence_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                map.insert("triangulation".into(), triangulation.clone());
+                let merged_json = serde_json::to_string(&Value::Object(map))?;
+                let changed = tx.execute(
+                    "UPDATE p4_room_owner_cards SET evidence_json = ?1
+                     WHERE room_id = ?2 AND card_id = ?3 AND status = 'pending'",
+                    params![merged_json, room_id, card_id],
+                )?;
+                if changed != 1 {
+                    return Ok(None);
+                }
+                let card_json =
+                    serialize_owner_card(&load_owner_card_by_id(tx, room_id, card_id)?, now);
+                append_event_on_conn(
+                    tx,
+                    None,
+                    "room.card_updated",
+                    &json!({ "roomId": room_id, "cardId": card_id, "card": card_json }),
+                )?;
+                emit_room_updated_event_tx(tx, room_id)?;
+                Ok(Some(card_json))
+            })
+        })
+    }
+
     /// Atomically settles a pending `action_proposal` card enforcing idempotency (409) and TTL (410).
     pub fn settle_p4_room_owner_card(
         &self,
@@ -4624,5 +4678,96 @@ mod tests {
             .get_p4_room_owner_card("room-ev-1", empty_id)
             .expect("reload empty ev card");
         assert_eq!(reloaded_empty["evidenceJson"].as_str(), Some("{}"));
+    }
+
+    #[test]
+    fn merge_owner_card_triangulation_updates_only_pending_cards_and_emits_card_updated() {
+        let db = test_db();
+        db.create_bot(&json!({ "id": "b1", "slug": "b1", "displayName": "B1" }))
+            .expect("bot");
+        let rm = json!({ "roomId": "r1", "name": "R1", "mode": "coordinator", "members": ["b1"] });
+        db.create_or_upsert_p4_room(&rm).expect("room");
+        let ev = r#"{"recommendation":{"optionId":"opt-1","reason":"Backed","evidence":[{"kind":"file_line","path":"src/lib.rs","line":10}]}}"#;
+        let opts = r#"[{"optionId":"opt-1","actionKind":"start_coding_new_branch","label":"Go"}]"#;
+        let mk = |r: &str, e: &str, exp: i64| -> String {
+            let it = RoomActionProposalInsert {
+                reason: r.into(),
+                prompt: None,
+                options_json: opts.into(),
+                evidence_json: Some(e.into()),
+                expires_at: Some(exp),
+            };
+            let c = db
+                .create_p4_room_action_proposal_card("r1", None, Some("b1"), &it)
+                .expect("c");
+            c["cardId"].as_str().expect("id").into()
+        };
+        let pid = mk("Pending", ev, now_millis() + 60_000);
+        let tri = json!({ "mode": "auto", "independence": "cross_provider", "votes": [], "outcome": "split", "evidenceCheck": { "verified": [], "failed": [] } });
+        assert!(matches!(
+            db.merge_p4_room_owner_card_triangulation("r1", &pid, &json!("bad")),
+            Err(DbError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            db.merge_p4_room_owner_card_triangulation("r1", &pid, &json!([])),
+            Err(DbError::InvalidInput { .. })
+        ));
+        let up = db
+            .merge_p4_room_owner_card_triangulation("r1", &pid, &tri)
+            .expect("m")
+            .expect("u");
+        assert_eq!(
+            (up["status"].as_str(), up["optionsJson"].as_str()),
+            (Some("pending"), Some(opts))
+        );
+        let m: Value = serde_json::from_str(up["evidenceJson"].as_str().expect("ev")).expect("j");
+        assert_eq!(m["recommendation"]["optionId"], "opt-1");
+        assert_eq!(m["triangulation"]["outcome"], "split");
+        let sql = "SELECT COUNT(*) FROM events WHERE type = 'room.card_updated'";
+        let cnt = || {
+            db.with_conn(|c| {
+                c.query_row(sql, [], |r| r.get::<_, i64>(0))
+                    .map_err(DbError::from)
+            })
+            .expect("n")
+        };
+        assert_eq!(cnt(), 1);
+        let _ = db
+            .settle_p4_room_owner_card(
+                "r1",
+                &pid,
+                "committed",
+                "start_coding_new_branch",
+                Some("x"),
+            )
+            .expect("s");
+        assert!(
+            db.merge_p4_room_owner_card_triangulation("r1", &pid, &tri)
+                .expect("p")
+                .is_none()
+        );
+        let did = mk("Dismissed", ev, now_millis() + 60_000);
+        let _ = db
+            .settle_p4_room_owner_card("r1", &did, "dismissed", "dismiss", None)
+            .expect("d");
+        assert!(
+            db.merge_p4_room_owner_card_triangulation("r1", &did, &tri)
+                .expect("dis")
+                .is_none()
+        );
+        let eid = mk("Expired", "{}", now_millis() - 1_000);
+        assert!(
+            db.merge_p4_room_owner_card_triangulation("r1", &eid, &tri)
+                .expect("e")
+                .is_none()
+        );
+        let aid = mk("Archived", ev, now_millis() + 60_000);
+        let _ = db.archive_p4_room("r1", &json!({})).expect("archive");
+        assert!(
+            db.merge_p4_room_owner_card_triangulation("r1", &aid, &tri)
+                .expect("arch")
+                .is_none()
+        );
+        assert_eq!(cnt(), 1);
     }
 }

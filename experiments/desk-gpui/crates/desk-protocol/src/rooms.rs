@@ -8,7 +8,7 @@ use url::Url;
 use crate::bots::null_as_default;
 use crate::client::{DeskClient, decode_json_response};
 use crate::decision_evidence::{
-    CardEvidence, EvidenceClaim, OptionClaims, normalize_stored_decision,
+    CardEvidence, CardTriangulation, EvidenceClaim, OptionClaims, normalize_stored_decision,
     parse_card_evidence_from_container, parse_claims_lossy,
 };
 use crate::error::DeskError;
@@ -1071,6 +1071,15 @@ pub struct CommitRoomCardRequest {
     pub params: Option<Value>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RoomCardTriangulateResult {
+    pub room_id: String,
+    pub card_id: String,
+    pub card: Option<RoomOwnerCard>,
+    pub triangulation: Option<CardTriangulation>,
+}
+
 /// Decoded response from `POST /bots/rooms/:id/cards/:cardId/commit`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoomCardCommitResult {
@@ -1581,6 +1590,23 @@ impl DeskClient {
             )
             .await?;
         Ok(RoomCardCommitResult::from_value(raw))
+    }
+
+    pub async fn triangulate_room_card(
+        &self,
+        room_id: &str,
+        card_id: &str,
+    ) -> Result<RoomCardTriangulateResult, DeskError> {
+        let safe_card_id = validate_path_segment(card_id, "card_id")?;
+        let body = serde_json::json!({});
+        self.send_room_request(
+            Method::POST,
+            Some(room_id),
+            &["cards", safe_card_id, "triangulate"],
+            None,
+            Some(&body),
+        )
+        .await
     }
 
     /// Calls `POST /api/rooms/:roomId/archive`.

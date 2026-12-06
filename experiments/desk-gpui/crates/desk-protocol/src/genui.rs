@@ -9,8 +9,8 @@ use url::Url;
 use crate::a2ui::{A2UiActionPayload, validate_and_classify_a2ui_surface};
 use crate::client::{DeskClient, decode_json_response};
 use crate::decision_evidence::{
-    CardEvidence, EvidenceClaim, OptionClaims, deserialize_claims_lossy, filter_stored_claims_only,
-    normalize_genui_container_in_place, normalize_stored_decision,
+    CardEvidence, CardTriangulation, EvidenceClaim, OptionClaims, deserialize_claims_lossy,
+    filter_stored_claims_only, normalize_genui_container_in_place, normalize_stored_decision,
     parse_block_claims_from_container, parse_card_evidence_from_container, parse_claims_lossy,
 };
 use crate::error::DeskError;
@@ -1613,6 +1613,15 @@ pub fn parse_bot_genui_ws_event(event: &Value) -> Option<BotGenUiWsEvent> {
     Some(parsed)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BotGenUiTriangulateResult {
+    pub bot_id: String,
+    pub block_id: String,
+    pub block: Option<GenUiBlock>,
+    pub triangulation: Option<CardTriangulation>,
+}
+
 #[derive(Deserialize)]
 struct GenUiBlocksEnvelope {
     #[serde(default, deserialize_with = "null_as_default")]
@@ -1666,6 +1675,20 @@ impl DeskClient {
             "api/bots/{encoded_bot}/genui/{encoded_block}/submit"
         ))?;
         let body = GenUiSubmitBody { values };
+        self.genui_send_json(Method::POST, url, Some(&body)).await
+    }
+
+    pub async fn triangulate_bot_genui(
+        &self,
+        bot_id: &str,
+        block_id: &str,
+    ) -> Result<BotGenUiTriangulateResult, DeskError> {
+        let encoded_bot = encode_validated_segment(bot_id, "bot_id")?;
+        let encoded_block = encode_validated_segment(block_id, "block_id")?;
+        let url = self.genui_url(&format!(
+            "api/bots/{encoded_bot}/genui/{encoded_block}/triangulate"
+        ))?;
+        let body = serde_json::json!({});
         self.genui_send_json(Method::POST, url, Some(&body)).await
     }
 

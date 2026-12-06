@@ -1094,10 +1094,12 @@ fn classify_bot_envelope_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNotice> 
                 event_type: ty.to_string(),
             });
         }
-        "bot.routine.created" | "bot.routine.updated" | "bot.routine.deleted"
+        "bot.routine.created"
+        | "bot.routine.updated"
+        | "bot.routine.deleted"
         | "bot.run.created" => {
-            let routine_id = extract_non_empty_str(payload, &["routineId", "routine_id"])
-                .or_else(|| {
+            let routine_id =
+                extract_non_empty_str(payload, &["routineId", "routine_id"]).or_else(|| {
                     payload
                         .get("routine")
                         .and_then(|r| extract_non_empty_str(r, &["routineId", "id"]))
@@ -1201,12 +1203,14 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
                 .collect()
         }
         ty if ty.starts_with("automation.") => {
-            let automation_id = extract_non_empty_str(payload, &["automationId", "automation_id", "id"])
-                .or_else(|| {
-                    payload
-                        .get("automation")
-                        .and_then(|a| extract_non_empty_str(a, &["id"]))
-                });
+            let automation_id =
+                extract_non_empty_str(payload, &["automationId", "automation_id", "id"]).or_else(
+                    || {
+                        payload
+                            .get("automation")
+                            .and_then(|a| extract_non_empty_str(a, &["id"]))
+                    },
+                );
             vec![RealtimeNotice::AutomationsUpdated {
                 automation_id,
                 event_type: ty.to_string(),
@@ -1219,12 +1223,14 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
             event_type: ty.to_string(),
         }],
         ty if ty.starts_with("connector.") => {
-            let connector_id = extract_non_empty_str(payload, &["connectorId", "connector_id", "id"])
-                .or_else(|| {
-                    payload
-                        .get("connector")
-                        .and_then(|c| extract_non_empty_str(c, &["id"]))
-                });
+            let connector_id =
+                extract_non_empty_str(payload, &["connectorId", "connector_id", "id"]).or_else(
+                    || {
+                        payload
+                            .get("connector")
+                            .and_then(|c| extract_non_empty_str(c, &["id"]))
+                    },
+                );
             vec![RealtimeNotice::ConnectorsUpdated {
                 connector_id,
                 event_type: ty.to_string(),
@@ -1280,7 +1286,7 @@ fn parse_room_event(event_type: &str, payload: &Value) -> Option<RealtimeNotice>
         }
         "room.updated" | "room.completed" | "room.halted" | "room.halted_loop"
         | "room.halted_budget" | "room.created" | "room.archived" | "room.card_created"
-        | "room.card_settled" => {
+        | "room.card_updated" | "room.card_settled" => {
             let room_id = extract_non_empty_str(payload, &["roomId", "room_id"])?;
             let state = extract_non_empty_str(payload, &["state"]).or_else(|| match event_type {
                 "room.completed" => Some("COMPLETED".to_string()),
@@ -1332,13 +1338,14 @@ fn parse_room_event(event_type: &str, payload: &Value) -> Option<RealtimeNotice>
 
 fn parse_session_turn_progress(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
     let payload = &raw.payload;
-    let session_id = extract_non_empty_str(payload, &["sessionId", "session_id"]).or_else(|| {
-        raw.session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    })?;
+    let session_id =
+        extract_non_empty_str(payload, &["sessionId", "session_id"]).or_else(|| {
+            raw.session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })?;
     let turn_id = extract_non_empty_str(payload, &["turnId", "turn_id"])?;
     let label = extract_non_empty_str(payload, &["label"])?;
     let phase = extract_non_empty_str(payload, &["phase"]);
@@ -1361,8 +1368,7 @@ fn parse_qa_or_host_event(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
             let p = &raw.payload;
             let request_id = p.get("requestId").and_then(Value::as_str)?.to_string();
             let af_run = p.get("afRun").and_then(Value::as_str)?.to_string();
-            let platform: QaPlatform =
-                serde_json::from_value(p.get("platform")?.clone()).ok()?;
+            let platform: QaPlatform = serde_json::from_value(p.get("platform")?.clone()).ok()?;
             let attempt = p.get("attempt").and_then(Value::as_u64)? as u32;
             let status: QaVerdict = serde_json::from_value(p.get("status")?.clone()).ok()?;
             Some(RealtimeNotice::QaResult {
@@ -1372,10 +1378,7 @@ fn parse_qa_or_host_event(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 af_run,
-                card_key: p
-                    .get("cardKey")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                card_key: p.get("cardKey").and_then(Value::as_str).map(str::to_string),
                 platform,
                 attempt,
                 status,
@@ -1401,15 +1404,11 @@ fn parse_qa_or_host_event(raw: &RawEventEnvelope) -> Option<RealtimeNotice> {
                     .get("deviceId")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                action: p
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                action: p.get("action").and_then(Value::as_str).map(str::to_string),
             })
         }
         "host.mode_changed" => {
-            let mode: HostMode =
-                serde_json::from_value(raw.payload.get("mode")?.clone()).ok()?;
+            let mode: HostMode = serde_json::from_value(raw.payload.get("mode")?.clone()).ok()?;
             let instance_id = raw
                 .payload
                 .get("instanceId")
@@ -1456,16 +1455,18 @@ mod tests {
         };
         assert_eq!(
             classify_realtime_event_notices(&raw),
-            vec![RealtimeNotice::ProviderLimitReached(ProviderLimitReachedNotice {
-                session_id: "session-1".into(),
-                project_id: None,
-                provider: "provider-a".into(),
-                model: Some("large".into()),
-                role: "orchestrator".into(),
-                message: "사용 한도에 도달했습니다.".into(),
-                resets_at: Some("2026-11-30T00:00:00Z".into()),
-                last_prompt: "이어 주세요.\n두 번째 줄".into(),
-            })]
+            vec![RealtimeNotice::ProviderLimitReached(
+                ProviderLimitReachedNotice {
+                    session_id: "session-1".into(),
+                    project_id: None,
+                    provider: "provider-a".into(),
+                    model: Some("large".into()),
+                    role: "orchestrator".into(),
+                    message: "사용 한도에 도달했습니다.".into(),
+                    resets_at: Some("2026-11-30T00:00:00Z".into()),
+                    last_prompt: "이어 주세요.\n두 번째 줄".into(),
+                }
+            )]
         );
         raw.payload["lastPrompt"] = Value::Null;
         assert!(classify_realtime_event_notices(&raw).is_empty());
@@ -1832,7 +1833,12 @@ mod tests {
                 if b == "bot-1" && event_type == "bot.approval.approved"
         ));
 
-        for ev_type in ["room.card_created", "room.card_settled", "room.halted_budget"] {
+        for ev_type in [
+            "room.card_created",
+            "room.card_updated",
+            "room.card_settled",
+            "room.halted_budget",
+        ] {
             let room_env = RawEventEnvelope {
                 seq: 302,
                 session_id: None,

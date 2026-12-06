@@ -35,6 +35,7 @@ agy가 실행하는 패스 가운데 아래 경우에만 서버를 연다. 나�
 | --- | --- |
 | 하위 에이전트 슬롯이 있는 봇의 single 패스, 딥 드릴 pass2 | `delegate_subagents` |
 | 조정자 룸·파이프라인 룸의 봇 턴(사용자가 봇을 직접 멘션한 턴은 제외) | `room_route` |
+| 결정 카드 삼각검증(`dc2`) 2차 확인 턴(`agy` 확인자 선택 시) | `submit_triangulation_vote` |
 
 하위 에이전트 종합 패스, 딥 드릴 pass1, 스탠드업 룸, 직접 멘션 턴에는 라우팅 도구를 주지 않는다. 이 패스들이 원래 쓰던 다른 도구 정책은 바꾸지 않는다.
 
@@ -76,6 +77,7 @@ agy가 실행하는 패스 가운데 아래 경우에만 서버를 연다. 나�
 | `delegate_subagents` | 2.1 표 | `tasks[{slot, task}]` 1~3개, `slot`은 목록 안의 번호를 JSON 정수 표기로 | 기존 `run_subagent_fanout_and_synthesis` 실행 |
 | `room_route`(조정자 모드) | 조정자 룸 | `action`: `handoff`·`ask_owner` | 지정 봇으로 넘기거나 사용자 확인을 기다린다. 호출이 없으면 기존처럼 조정자의 답으로 끝난다. |
 | `room_route`(파이프라인 모드) | 파이프라인 룸 | `action`: `handoff`·`complete`·`ask_owner`, 또는 `summary` 하나만 보내는 호출 | 넘기기·조기 종료·사용자 확인 대기. 호출이 없으면 기존처럼 다음 순서 봇으로 간다. |
+| `submit_triangulation_vote` | 결정 카드 삼각검증 2차 확인 턴 | `optionId`(카드 옵션 id 중 하나), `reason`(문자열), `evidenceRefs[]`(문자열 배열), `additionalProperties: false` | 제안자 추천과 비교해 `agree`·`split`·`abstain`을 기록한다. 호출이 없거나 인자·턴이 실패하면 `abstain`으로 종결한다. |
 
 `room_route`의 필수 인자는 다음과 같다.
 
@@ -88,6 +90,7 @@ agy가 실행하는 패스 가운데 아래 경우에만 서버를 연다. 나�
 
 - `room_route`의 모든 인자는 문자열이어야 한다. 명시적 `null`도 거절한다. `action`과 `to`는 앞뒤 공백까지 포함해 허용 목록의 값과 정확히 같아야 한다. `to`는 어떤 `action`과 함께 와도 참여 봇 id 목록 안에 있어야 한다.
 - `delegate_subagents`의 `slot`은 `1`처럼 JSON 정수 표기만 받는다. `1.0` 같은 소수 표기는 `isError`로 거절해 같은 턴에서 다시 부르게 한다. serde_json은 소수 표기를 f64로 읽어 `1.0000000000000001`과 `1.0`을 구분하지 못하므로, 소수 표기를 받으면 실제 소수를 반올림해 다른 슬롯을 실행할 수 있다.
+- `submit_triangulation_vote`는 평평한 객체(`required: ["optionId", "reason", "evidenceRefs"]`, `additionalProperties: false`)로 정의한다. `optionId`는 카드의 허용 옵션 id와 정확히 같아야 하고 `reason`은 비어 있지 않은 문자열, `evidenceRefs`는 문자열 배열이어야 한다. `agy` 2차 확인 턴은 응답 본문의 태그를 해석하지 않고 이 도구 호출로만 투표를 받는다.
 - 도구 스키마는 평평한 객체로 둔다. agy가 Gemini 함수 선언으로 바꿀 때 `oneOf`·조건부 필수를 다루는지 확인하지 않았기 때문이다(확인 안 함). 그래서 조정자 모드는 `required: ["action"]`, 파이프라인 모드는 `minProperties: 1`만 스키마로 표현하고, action별 필수 인자는 인자 설명과 서버 검사로 지킨다. 검사에 걸린 호출은 결정을 쓰지 않으므로 agy가 다시 호출할 수 있다.
 
 룸 결정에는 필수 인자가 있어서 늘 화면에 보일 글이 있다. 룸에서 agy가 본문 없이 도구만 호출하면 `summary` → `brief` → `reason` 순서로 첫 값을 룸 메시지로 쓴다. 본문이 있으면 본문을 쓴다. 봇의 위임 결정이 기록되면 화면 답은 하위 에이전트 종합 패스의 답이고, agy 본문은 쓰지 않는다.

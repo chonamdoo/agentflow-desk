@@ -28,15 +28,16 @@ use url::{Host, Url};
 use crate::auth::tokens_equal;
 use crate::decision_evidence::{
     CardEvidence, DECISION_EVIDENCE_GUIDANCE, EvidenceClaim, EvidenceNormalizationSummary,
-    EvidenceStrictness, MAX_CLAIMS_PER_LIST, MAX_OPTIONS_JSON_BYTES, evidence_claim_schema,
-    evidence_rejected_card, normalize_room_evidence_agent_input, recommendation_schema,
-    unverified_list_schema,
+    EvidenceStrictness, MAX_CLAIMS_PER_LIST, MAX_OPTIONS_JSON_BYTES,
+    MAX_RECOMMENDATION_REASON_CHARS, evidence_claim_schema, evidence_rejected_card,
+    normalize_room_evidence_agent_input, recommendation_schema, unverified_list_schema,
 };
 
 pub(crate) const ROUTING_SERVER_NAME: &str = "afdesk";
 pub(crate) const DELEGATE_SUBAGENTS_TOOL: &str = "delegate_subagents";
 pub(crate) const ROOM_ROUTE_TOOL: &str = "room_route";
 pub(crate) const PROPOSE_NEXT_ACTIONS_TOOL: &str = "propose_next_actions";
+pub(crate) const SUBMIT_TRIANGULATION_VOTE_TOOL: &str = "submit_triangulation_vote";
 pub(crate) const GITHUB_READ_REPO_ACTIVITY_TOOL: &str = "github_read_repo_activity";
 pub(crate) const WEB_FETCH_READONLY_TOOL: &str = "web_fetch_readonly";
 
@@ -61,6 +62,8 @@ const DEFAULT_ACTION_PROPOSAL_TTL_SECS: i64 = 86_400;
 const MIN_ACTION_PROPOSAL_TTL_SECS: i64 = 60;
 const MAX_ACTION_PROPOSAL_TTL_SECS: i64 = 604_800;
 const MAX_ACTION_PROPOSAL_OPTIONS: usize = 6;
+pub(crate) const MAX_TRIANGULATION_EVIDENCE_REFS: usize = 16;
+pub(crate) const MAX_TRIANGULATION_REF_CHARS: usize = 512;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const PROTOCOL_VERSIONS: [&str; 2] = ["2025-06-18", "2025-11-25"];
@@ -84,6 +87,7 @@ const TURN_NOT_STARTED: &str = "This turn has not started yet. The call was not 
 pub enum RoutingToolset {
     Subagents { slot_count: usize },
     Room(RoomRouteSpec),
+    Triangulation { option_ids: Vec<String> },
 }
 
 /// Room routing choices and host read-only lookup tools offered on the `afdesk` MCP server.
@@ -135,9 +139,17 @@ pub(crate) struct GithubRepoActivityQuery {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriangulationVoteCall {
+    pub option_id: String,
+    pub reason: String,
+    pub evidence_refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RoutingCall {
     Subagents(Vec<Value>),
     Room(RoomRoute),
+    TriangulationVote(TriangulationVoteCall),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,12 +197,13 @@ impl RoutingToolset {
                 }
                 names
             }
+            Self::Triangulation { .. } => vec![SUBMIT_TRIANGULATION_VOTE_TOOL],
         }
     }
 
     pub(crate) fn lookup_tool_names(&self) -> Vec<&'static str> {
         match self {
-            Self::Subagents { .. } => Vec::new(),
+            Self::Subagents { .. } | Self::Triangulation { .. } => Vec::new(),
             Self::Room(spec) => {
                 if spec.allow_readonly_lookup {
                     vec![GITHUB_READ_REPO_ACTIVITY_TOOL, WEB_FETCH_READONLY_TOOL]
@@ -261,6 +274,9 @@ impl RoutingToolset {
                 }
                 defs
             }
+            Self::Triangulation { option_ids } => {
+                vec![submit_triangulation_vote_tool_definition(option_ids)]
+            }
         }
     }
 
@@ -271,6 +287,10 @@ impl RoutingToolset {
         match self {
             Self::Subagents { slot_count } => validate_subagent_tasks(args, *slot_count),
             Self::Room(spec) => spec.validate(args).map(RoutingCall::Room),
+            Self::Triangulation { option_ids } => {
+                validate_triangulation_vote_args(args, option_ids)
+                    .map(RoutingCall::TriangulationVote)
+            }
         }
     }
 
@@ -282,6 +302,10 @@ impl RoutingToolset {
             ),
             RoutingCall::Room(_) => {
                 "Recorded. Finish your reply to the room now and do not call this tool again."
+                    .to_string()
+            }
+            RoutingCall::TriangulationVote(_) => {
+                "Recorded independent cross-check vote. End your turn now without further output and do not call this tool again."
                     .to_string()
             }
         }
@@ -467,6 +491,86 @@ fn web_fetch_readonly_tool_definition() -> Value {
     })
 }
 
+fn submit_triangulation_vote_tool_definition(option_ids: &[String]) -> Value {
+    let mut opt_schema = json!({ "type": "string", "minLength": 1, "description": "Exact optionId from card options." });
+    let mut seen_ids = HashSet::new();
+    let unique_ids: Vec<&String> = option_ids
+        .iter()
+        .filter(|id| seen_ids.insert(id.as_str()))
+        .collect();
+    if !unique_ids.is_empty() {
+        opt_schema["enum"] = json!(unique_ids);
+    }
+    json!({
+        "name": SUBMIT_TRIANGULATION_VOTE_TOOL,
+        "description": "Submit one independent cross-check vote with optionId, concise reason, and supporting evidenceRefs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "optionId": opt_schema,
+                "reason": { "type": "string", "minLength": 1, "maxLength": MAX_RECOMMENDATION_REASON_CHARS },
+                "evidenceRefs": {
+                    "type": "array",
+                    "maxItems": MAX_TRIANGULATION_EVIDENCE_REFS,
+                    "items": { "type": "string", "minLength": 1, "maxLength": MAX_TRIANGULATION_REF_CHARS },
+                },
+            },
+            "required": ["optionId", "reason", "evidenceRefs"],
+            "additionalProperties": false,
+        },
+    })
+}
+
+pub(crate) fn validate_triangulation_vote_args(
+    args: &Map<String, Value>,
+    allowed: &[String],
+) -> Result<TriangulationVoteCall, String> {
+    let keys = ["optionId", "reason", "evidenceRefs"];
+    reject_unknown_keys(args, &keys, Some(SUBMIT_TRIANGULATION_VOTE_TOOL))?;
+    if allowed.is_empty() {
+        return Err("no allowed options for triangulation vote".into());
+    }
+    let option_id = match args.get("optionId") {
+        Some(Value::String(id)) if allowed.iter().any(|a| a == id) => id.clone(),
+        _ => {
+            return Err(format!(
+                "`optionId` must match one of: {}",
+                allowed.join(", ")
+            ));
+        }
+    };
+    let raw = optional_text(args, "reason")?.ok_or("`reason` is required")?;
+    let clean = redact_clean_text(&raw);
+    let reason = bounded_trimmed_text(&clean, MAX_RECOMMENDATION_REASON_CHARS);
+    if reason.is_empty() {
+        return Err("`reason` must not be empty".into());
+    }
+    let arr = args
+        .get("evidenceRefs")
+        .and_then(Value::as_array)
+        .ok_or("`evidenceRefs` must be an array")?;
+    if arr.len() > MAX_TRIANGULATION_EVIDENCE_REFS {
+        return Err(format!(
+            "`evidenceRefs` max {MAX_TRIANGULATION_EVIDENCE_REFS} items"
+        ));
+    }
+    let (mut evidence_refs, mut seen) = (Vec::with_capacity(arr.len()), HashSet::new());
+    for (i, item) in arr.iter().enumerate() {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("`evidenceRefs[{i}]` must be a string"))?;
+        let cleaned = bounded_trimmed_text(&redact_clean_text(s), MAX_TRIANGULATION_REF_CHARS);
+        if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+            evidence_refs.push(cleaned);
+        }
+    }
+    Ok(TriangulationVoteCall {
+        option_id,
+        reason,
+        evidence_refs,
+    })
+}
+
 /// Returns the canonical MCP server catalog entry for all per-turn routing and read-only room tools.
 pub fn routing_mcp_catalog_entry() -> Value {
     let mut tools = RoutingToolset::Subagents { slot_count: 1 }.tool_definitions();
@@ -481,6 +585,10 @@ pub fn routing_mcp_catalog_entry() -> Value {
         })
         .tool_definitions(),
     );
+    let tri = RoutingToolset::Triangulation {
+        option_ids: vec!["opt-1".into()],
+    };
+    tools.extend(tri.tool_definitions());
     json!({
         "server": ROUTING_SERVER_NAME,
         "tools": tools,
@@ -1599,7 +1707,7 @@ impl RoutingShared {
         }
         let arguments = params.get("arguments").unwrap_or(&Value::Null);
         match name {
-            DELEGATE_SUBAGENTS_TOOL | ROOM_ROUTE_TOOL => {
+            DELEGATE_SUBAGENTS_TOOL | ROOM_ROUTE_TOOL | SUBMIT_TRIANGULATION_VOTE_TOOL => {
                 let call = match self.toolset.validate_routing(arguments) {
                     Ok(call) => call,
                     Err(problem) => return Ok(tool_result(&problem, true)),
@@ -2417,5 +2525,59 @@ mod tests {
         let desc = def["description"].as_str().expect("description");
         assert!(desc.contains(DECISION_EVIDENCE_GUIDANCE));
         walk_schema(&def["inputSchema"], "inputSchema");
+
+        let tri_def = submit_triangulation_vote_tool_definition(&[
+            "opt-1".into(),
+            "opt-2".into(),
+            "opt-1".into(),
+        ]);
+        assert_eq!(tri_def["name"], SUBMIT_TRIANGULATION_VOTE_TOOL);
+        let tri_desc = tri_def["description"].as_str().expect("tri description");
+        assert!(!tri_desc.contains("확신") && !tri_desc.contains("정답"));
+        walk_schema(&tri_def["inputSchema"], "triangulation.inputSchema");
+        assert_eq!(
+            tri_def["inputSchema"]["properties"]["optionId"]["enum"],
+            json!(["opt-1", "opt-2"])
+        );
+        assert_eq!(
+            tri_def["inputSchema"]["required"],
+            json!(["optionId", "reason", "evidenceRefs"])
+        );
+    }
+
+    #[tokio::test]
+    async fn submit_triangulation_vote_mcp_tool_validates_and_records_once() {
+        let t = SUBMIT_TRIANGULATION_VOTE_TOOL;
+        let ids = vec!["opt-1".into(), "opt-2".into()];
+        let srv = RoutingMcpServer::start(RoutingToolset::Triangulation { option_ids: ids })
+            .await
+            .expect("start");
+        assert_eq!(srv.control_tool_names(), vec![t]);
+        assert!(srv.lookup_tool_names().is_empty());
+        assert_eq!(srv.hidden_tool_names(), vec![t]);
+        srv.decision_gate().open();
+        for bad in [
+            json!({ "optionId": "opt-1", "reason": "x", "evidenceRefs": [], "extra": true }),
+            json!({ "optionId": "opt-99", "reason": "x", "evidenceRefs": [] }),
+            json!({ "optionId": "opt-2", "reason": "x", "evidenceRefs": [123] }),
+        ] {
+            assert_eq!(call_named(&srv, t, &bad).await["result"]["isError"], true);
+        }
+        let good = json!({
+            "optionId": "opt-2", "reason": "Evidence favors opt-2",
+            "evidenceRefs": ["file:src/lib.rs:10", "file:src/lib.rs:10"]
+        });
+        assert_eq!(call_named(&srv, t, &good).await["result"]["isError"], false);
+        let dup = json!({ "optionId": "opt-1", "reason": "dup", "evidenceRefs": [] });
+        assert_eq!(call_named(&srv, t, &dup).await["result"]["isError"], true);
+        let exp = TriangulationVoteCall {
+            option_id: "opt-2".into(),
+            reason: "Evidence favors opt-2".into(),
+            evidence_refs: vec!["file:src/lib.rs:10".into()],
+        };
+        assert_eq!(
+            srv.close_and_take(),
+            Some(RoutingCall::TriangulationVote(exp))
+        );
     }
 }
