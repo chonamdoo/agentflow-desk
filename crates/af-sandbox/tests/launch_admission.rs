@@ -335,3 +335,196 @@ fn pre_callback_supervisor_refusal_reports_its_reason_not_ecanceled() {
         "parent refusal reason must win over the child's ECANCELED"
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn verified_post_cleanup_hook_panic_reaps_direct_child() {
+    let _serial = SERIAL.lock().unwrap();
+    let admitted = std::sync::Arc::new(std::sync::Mutex::new(None::<(u32, u64)>));
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("30");
+    let test_limits = Limits {
+        timeout: Duration::from_millis(120),
+        grace: Duration::from_secs(1),
+        output_limit: 4096,
+    };
+
+    let kill_and_wait = |slot: &std::sync::Arc<std::sync::Mutex<Option<(u32, u64)>>>| {
+        let (pid, start_time) = slot.lock().unwrap().expect("admitted child identity");
+        let raw = i32::try_from(pid).unwrap();
+        assert_eq!(unsafe { libc::kill(raw, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while supervise::still_running(pid, start_time) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!supervise::still_running(pid, start_time));
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    #[cfg(target_os = "macos")]
+    let res = {
+        let f = Fixture::new();
+        let root = af_sandbox::cgroup::Root::init(&f.0, None).unwrap();
+        let scope = root.scope("01960000-0000-7000-8000-000000000001").unwrap();
+        let leaf = scope.leaf("worker-1").unwrap();
+        let hook_admitted = std::sync::Arc::clone(&admitted);
+        let mut hook = |_leaf: &af_sandbox::cgroup::Leaf,
+                        _reason: supervise::PostCleanupReason|
+         -> std::io::Result<supervise::LeafCleanupStatus> {
+            kill_and_wait(&hook_admitted);
+            panic!("intentional verified post-cleanup hook panic");
+        };
+        let opts = supervise::LeafAdmission::new(
+            &leaf,
+            supervise::StdioMode::Pipe,
+            false,
+            Duration::from_secs(5),
+        )
+        .with_post_cleanup(&mut hook);
+        supervise::run_admitted_in_leaf(cmd, test_limits, opts, &mut |id| {
+            *admitted.lock().unwrap() = Some((id.pid, id.start_time));
+            Ok(())
+        })
+    };
+
+    #[cfg(target_os = "linux")]
+    let res = {
+        let keeper_slot = std::sync::Arc::new(std::sync::Mutex::new(
+            None::<af_sandbox::groups::GroupKeeperIdentity>,
+        ));
+        let hook_admitted = std::sync::Arc::clone(&admitted);
+        let hook_keeper = std::sync::Arc::clone(&keeper_slot);
+        let mut hook = |_reason: supervise::PostCleanupReason| -> std::io::Result<supervise::LeafCleanupStatus> {
+            kill_and_wait(&hook_admitted);
+            if let Some(keeper) = *hook_keeper.lock().unwrap() {
+                let _ = af_sandbox::groups::signal_verified_pid(
+                    keeper.pid,
+                    keeper.start_time,
+                    rustix::process::Signal::KILL,
+                    Instant::now() + Duration::from_secs(3),
+                );
+            }
+            panic!("intentional verified post-cleanup hook panic");
+        };
+        let opts =
+            supervise::GroupAdmission::new(supervise::StdioMode::Pipe).with_post_cleanup(&mut hook);
+        let outcome = supervise::run_admitted_in_group(cmd, test_limits, opts, &mut |id| {
+            *admitted.lock().unwrap() = Some((id.pid, id.start_time));
+            *keeper_slot.lock().unwrap() = id.group_keeper;
+            Ok(())
+        });
+        if let Some(keeper) = *keeper_slot.lock().unwrap() {
+            if supervise::still_running(keeper.pid, keeper.start_time) {
+                let _ = af_sandbox::groups::signal_verified_pid(
+                    keeper.pid,
+                    keeper.start_time,
+                    rustix::process::Signal::KILL,
+                    Instant::now() + Duration::from_secs(3),
+                );
+            }
+            if let Ok(raw) = i32::try_from(keeper.pid) {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    let mut st: libc::c_int = 0;
+                    let rc = unsafe { libc::waitpid(raw, &mut st, libc::WNOHANG) };
+                    if rc > 0 {
+                        break;
+                    }
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error().raw_os_error();
+                        if err == Some(libc::EINTR) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        outcome
+    };
+
+    let err = res.expect_err("panicking Verified hook must return Err");
+    assert!(
+        err.to_string()
+            .contains("verified post-cleanup hook panicked"),
+        "unexpected error: {err}"
+    );
+    let (pid, start_time) = admitted.lock().unwrap().expect("admitted child identity");
+    assert!(!supervise::still_running(pid, start_time));
+    let mut status: libc::c_int = 0;
+    let raw = i32::try_from(pid).unwrap();
+    let rc = unsafe { libc::waitpid(raw, &mut status, libc::WNOHANG) };
+    assert_eq!(rc, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn release_profile_verified_post_cleanup_hook_panic_reaps_direct_child() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir.join("../..");
+    let manifest_path = workspace_root.join("Cargo.toml");
+    assert!(
+        manifest_path.is_file(),
+        "workspace manifest not found at {}",
+        manifest_path.display()
+    );
+    let target_dir = f.0.join("target");
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let build = Command::new(&cargo)
+        .current_dir(&workspace_root)
+        .env_remove("CARGO_BUILD_TARGET")
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "--offline",
+            "-p",
+            "af-sandbox",
+            "--example",
+            "verified_panic_reap",
+            "--manifest-path",
+        ])
+        .arg(&manifest_path)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "cargo build --release failed: status={:?}\nstdout:\n{}\nstderr:\n{}",
+        build.status,
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let bin = target_dir
+        .join("release")
+        .join("examples")
+        .join("verified_panic_reap");
+    assert!(
+        bin.is_file(),
+        "release example binary missing at {}",
+        bin.display()
+    );
+    let out = Command::new(&bin).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "verified_panic_reap failed: status={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("PASS: caught panic"),
+        "missing PASS marker in stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
