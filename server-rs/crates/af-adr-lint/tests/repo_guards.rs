@@ -792,3 +792,79 @@ fn r2_neon_fixes_asi_for_of_chained_utf8_shell_skipif_and_type_ns() {
     );
     chk_t("type-ns", &[("apps/server/src/type-ns.ts", type_ns)], "");
 }
+
+#[test]
+fn repo_guards_block_server_rs_to_desk_gpui_deps_across_sections_and_cli() {
+    let repo = TempRepo::new("server-rs-dep-guard");
+    repo.git(&["init", "-b", "main"]);
+    repo.write(
+        "server-rs/Cargo.toml",
+        "[workspace]\nmembers = [\"crates/af-desk-server\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n",
+    );
+    repo.write(
+        "server-rs/crates/af-desk-server/Cargo.toml",
+        "[package]\nname = \"af-desk-server\"\n[lints]\nworkspace = true\n",
+    );
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+
+    let root = repo.path().to_str().expect("utf8 path");
+    let clean = run_cli(&[
+        "--repo-root",
+        root,
+        "--check-repo-guards",
+        "--repo-guards-base",
+        "main",
+    ]);
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+
+    let cases = [
+        "[dependencies]\ndesk-protocol = { path = \"../../../experiments/desk-gpui/crates/desk-protocol\" }\n",
+        "[dev-dependencies]\ndesk-protocol = { path = \"../../../experiments/desk-gpui/crates/desk-protocol\" }\n",
+        "[build-dependencies]\nalias = { package = \"desk-gpui\", version = \"0.1\" }\n",
+        "[target.'cfg(unix)'.dev-dependencies]\nproto = { path = \"../../../experiments/desk-gpui/crates/desk-protocol\" }\n",
+    ];
+    for body in cases {
+        repo.write(
+            "server-rs/crates/af-desk-server/Cargo.toml",
+            &format!("[package]\nname = \"af-desk-server\"\n[lints]\nworkspace = true\n{body}"),
+        );
+        let cfg = RepoGuardConfig::new(repo.path().to_path_buf(), "main".to_string(), false);
+        let mut enabled_v = Vec::new();
+        check_repo_guards(&cfg, &mut enabled_v).expect("enabled check");
+        assert!(
+            has(&enabled_v, R::NoServerRsToDeskGpuiDep),
+            "expected guard violation for:\n{body}"
+        );
+
+        let mut disabled_cfg = cfg;
+        disabled_cfg.rules = RepoGuardRules::all().without(R::NoServerRsToDeskGpuiDep);
+        let mut disabled_v = Vec::new();
+        check_repo_guards(&disabled_cfg, &mut disabled_v).expect("disabled check");
+        assert!(!has(&disabled_v, R::NoServerRsToDeskGpuiDep));
+    }
+
+    let ws_bad = "[workspace]\nmembers = [\"crates/af-desk-server\"]\n[workspace.lints.rust]\nunsafe_code = \"forbid\"\n[workspace.dependencies]\ndesk-protocol = { path = \"../experiments/desk-gpui/crates/desk-protocol\" }\n";
+    repo.write("server-rs/Cargo.toml", ws_bad);
+    repo.write(
+        "server-rs/crates/af-desk-server/Cargo.toml",
+        "[package]\nname = \"af-desk-server\"\n[lints]\nworkspace = true\n",
+    );
+    let fail = run_cli(&[
+        "--repo-root",
+        root,
+        "--check-repo-guards",
+        "--repo-guards-base",
+        "main",
+    ]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&fail.stderr).contains("no-server-rs-to-desk-gpui-dep"),
+        "{}",
+        String::from_utf8_lossy(&fail.stderr)
+    );
+}

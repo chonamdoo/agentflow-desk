@@ -1,14 +1,25 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::Violation;
+use crate::repo_guards::{RepoGuardRule, walk_dir_skipping};
 use crate::text::{first_added_in_span, split_top_level};
 
 const WORKSPACE_MANIFESTS: [&str; 3] = [
     "Cargo.toml",
     "server-rs/Cargo.toml",
     "experiments/desk-gpui/Cargo.toml",
+];
+const BASELINE_DESK_GPUI_CRATES: [&str; 2] = ["desk-gpui", "desk-protocol"];
+const MANIFEST_WALK_SKIP: &[&str] = &[
+    "target",
+    ".git",
+    "node_modules",
+    "dist",
+    "release",
+    "release-test",
+    ".stage",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +100,20 @@ pub fn check_cargo_toml_diff(
         }
     }
 
+    if is_server_rs_manifest_rel(rel_path) {
+        let forbidden = baseline_forbidden_crates();
+        let manifest_rel_dir = Path::new(rel_path).parent().unwrap_or(Path::new(""));
+        check_manifest_entries_for_forbidden_deps(
+            rel_path,
+            None,
+            manifest_rel_dir,
+            &parsed,
+            &forbidden,
+            Some(added_lines),
+            violations,
+        );
+    }
+
     for section in &parsed.sections {
         if !added_lines.contains(&section.line) {
             continue;
@@ -135,6 +160,313 @@ pub fn check_all_manifests(repo_root: &Path, violations: &mut Vec<Violation>) {
             path: "Cargo.toml".to_string(),
             line: 1,
             message: "no workspace Cargo.toml found under repository root".to_string(),
+        });
+    }
+
+    check_server_rs_no_desk_gpui_deps(repo_root, violations);
+}
+
+pub fn check_server_rs_no_desk_gpui_deps(repo_root: &Path, violations: &mut Vec<Violation>) {
+    let server_rs_dir = repo_root.join("server-rs");
+    if !server_rs_dir.is_dir() {
+        return;
+    }
+
+    let forbidden = collect_desk_gpui_crates(repo_root);
+    let mut files = Vec::new();
+    if let Err(err) = walk_dir_skipping(&server_rs_dir, repo_root, MANIFEST_WALK_SKIP, &mut files) {
+        violations.push(Violation {
+            rule: RepoGuardRule::NoServerRsToDeskGpuiDep.as_str(),
+            path: "server-rs/Cargo.toml".to_string(),
+            line: 1,
+            message: err,
+        });
+        return;
+    }
+
+    for (full_path, rel_path) in files {
+        if Path::new(&rel_path).file_name().and_then(|n| n.to_str()) != Some("Cargo.toml") {
+            continue;
+        }
+        let content = match fs::read_to_string(&full_path) {
+            Ok(c) => c,
+            Err(err) => {
+                violations.push(Violation {
+                    rule: RepoGuardRule::NoServerRsToDeskGpuiDep.as_str(),
+                    path: rel_path,
+                    line: 1,
+                    message: format!("failed to read Cargo manifest: {err}"),
+                });
+                continue;
+            }
+        };
+        let parsed = parse_toml(&content);
+        let manifest_dir = full_path.parent().unwrap_or(repo_root);
+        let manifest_rel_dir = Path::new(&rel_path).parent().unwrap_or(Path::new(""));
+        check_manifest_entries_for_forbidden_deps(
+            &rel_path,
+            Some((repo_root, manifest_dir)),
+            manifest_rel_dir,
+            &parsed,
+            &forbidden,
+            None,
+            violations,
+        );
+    }
+}
+
+fn is_server_rs_manifest_rel(rel_path: &str) -> bool {
+    rel_path == "server-rs/Cargo.toml"
+        || (rel_path.starts_with("server-rs/") && rel_path.ends_with("/Cargo.toml"))
+}
+
+fn normalize_crate_name(name: &str) -> String {
+    name.trim().replace('_', "-")
+}
+
+fn baseline_forbidden_crates() -> BTreeSet<String> {
+    BASELINE_DESK_GPUI_CRATES
+        .iter()
+        .map(|s| normalize_crate_name(s))
+        .collect()
+}
+
+fn collect_desk_gpui_crates(repo_root: &Path) -> BTreeSet<String> {
+    let mut forbidden = baseline_forbidden_crates();
+    let desk_gpui_root = repo_root.join("experiments/desk-gpui");
+    if !desk_gpui_root.is_dir() {
+        return forbidden;
+    }
+    let mut files = Vec::new();
+    if walk_dir_skipping(&desk_gpui_root, repo_root, MANIFEST_WALK_SKIP, &mut files).is_err() {
+        return forbidden;
+    }
+    for (full_path, rel_path) in files {
+        if Path::new(&rel_path).file_name().and_then(|n| n.to_str()) != Some("Cargo.toml") {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&full_path) else {
+            continue;
+        };
+        let parsed = parse_toml(&content);
+        for entry in &parsed.entries {
+            if entry.path.as_slice() == ["package", "name"]
+                && let TomlVal::Str(pkg) = &entry.value
+            {
+                let norm = normalize_crate_name(pkg);
+                if !norm.is_empty() {
+                    forbidden.insert(norm);
+                }
+            }
+        }
+    }
+    forbidden
+}
+
+fn extract_dep_ref(path: &[String]) -> Option<(&str, &[String])> {
+    let first = path.first().map(String::as_str)?;
+    match first {
+        "dependencies" | "dev-dependencies" | "build-dependencies" if path.len() >= 2 => {
+            Some((path[1].as_str(), &path[2..]))
+        }
+        "target"
+            if path.len() >= 4
+                && matches!(
+                    path[2].as_str(),
+                    "dependencies" | "dev-dependencies" | "build-dependencies"
+                ) =>
+        {
+            Some((path[3].as_str(), &path[4..]))
+        }
+        "workspace"
+            if path.len() >= 3
+                && matches!(
+                    path[1].as_str(),
+                    "dependencies" | "dev-dependencies" | "build-dependencies"
+                ) =>
+        {
+            Some((path[2].as_str(), &path[3..]))
+        }
+        "patch" if path.len() >= 3 => Some((path[2].as_str(), &path[3..])),
+        _ => None,
+    }
+}
+
+fn normalize_lexical_components(path: &Path) -> Vec<String> {
+    let mut stack: Vec<String> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if stack.last().is_some_and(|s| s != "..") {
+                    stack.pop();
+                } else {
+                    stack.push("..".to_string());
+                }
+            }
+            Component::Normal(part) => stack.push(part.to_string_lossy().into_owned()),
+            Component::Prefix(_) | Component::RootDir => {}
+        }
+    }
+    stack
+}
+
+fn is_forbidden_dep_path(
+    repo_root: Option<&Path>,
+    manifest_dir: Option<&Path>,
+    manifest_rel_dir: &Path,
+    raw_dep_path: &str,
+) -> bool {
+    let dep_path = Path::new(raw_dep_path);
+    if !dep_path.is_absolute() {
+        let joined_rel = manifest_rel_dir.join(dep_path);
+        let comps = normalize_lexical_components(&joined_rel);
+        if comps.len() >= 2 && comps[0] == "experiments" && comps[1] == "desk-gpui" {
+            return true;
+        }
+    }
+    if let (Some(root), Some(mdir)) = (repo_root, manifest_dir) {
+        let forbidden_root = root.join("experiments/desk-gpui");
+        let resolved_abs = if dep_path.is_absolute() {
+            dep_path.to_path_buf()
+        } else {
+            mdir.join(dep_path)
+        };
+        if let (Ok(canon_root), Ok(canon_target)) = (
+            fs::canonicalize(&forbidden_root),
+            fs::canonicalize(&resolved_abs),
+        ) && canon_target.starts_with(&canon_root)
+        {
+            return true;
+        }
+        let abs_joined = normalize_lexical_path(&resolved_abs);
+        let abs_forbidden = normalize_lexical_path(&forbidden_root);
+        if abs_joined.starts_with(&abs_forbidden) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(stack.last(), Some(Component::Normal(_))) {
+                    stack.pop();
+                } else if !matches!(
+                    stack.last(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    stack.push(comp);
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                stack.push(comp);
+            }
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+fn check_manifest_entries_for_forbidden_deps(
+    rel_path: &str,
+    abs_dirs: Option<(&Path, &Path)>,
+    manifest_rel_dir: &Path,
+    parsed: &ParsedToml,
+    forbidden_crates: &BTreeSet<String>,
+    added_lines: Option<&BTreeSet<usize>>,
+    violations: &mut Vec<Violation>,
+) {
+    let (repo_root, manifest_dir) = match abs_dirs {
+        Some((r, m)) => (Some(r), Some(m)),
+        None => (None, None),
+    };
+    let mut reported: BTreeMap<(usize, String), String> = BTreeMap::new();
+
+    for section in &parsed.sections {
+        if added_lines.is_some_and(|lines| !lines.contains(&section.line)) {
+            continue;
+        }
+        if let Some((dep_key, rest)) = extract_dep_ref(&section.path)
+            && rest.is_empty()
+            && forbidden_crates.contains(&normalize_crate_name(dep_key))
+        {
+            reported.insert(
+                (section.line, dep_key.to_string()),
+                format!(
+                    "server-rs manifest must not depend on experiments/desk-gpui crate '{dep_key}' (section [{}])",
+                    section.path.join(".")
+                ),
+            );
+        }
+    }
+
+    for entry in &parsed.entries {
+        let line_no = match added_lines {
+            Some(lines) => {
+                let Some(line) = first_added_in_span(entry.start_line, entry.end_line, lines)
+                else {
+                    continue;
+                };
+                line
+            }
+            None => entry.start_line,
+        };
+        let Some((dep_key, rest)) = extract_dep_ref(&entry.path) else {
+            continue;
+        };
+
+        if forbidden_crates.contains(&normalize_crate_name(dep_key)) {
+            reported
+                .entry((line_no, dep_key.to_string()))
+                .or_insert_with(|| {
+                    format!(
+                        "server-rs manifest must not depend on experiments/desk-gpui crate '{dep_key}' ({})",
+                        entry.path.join(".")
+                    )
+                });
+        }
+
+        if rest == ["package"]
+            && let TomlVal::Str(pkg_name) = &entry.value
+            && forbidden_crates.contains(&normalize_crate_name(pkg_name))
+        {
+            reported.insert(
+                (line_no, dep_key.to_string()),
+                format!(
+                    "server-rs manifest must not alias experiments/desk-gpui crate '{pkg_name}' via {dep_key}.package ({})",
+                    entry.path.join(".")
+                ),
+            );
+        }
+
+        if rest == ["path"]
+            && let TomlVal::Str(raw_dep_path) = &entry.value
+            && is_forbidden_dep_path(repo_root, manifest_dir, manifest_rel_dir, raw_dep_path)
+        {
+            reported.insert(
+                (line_no, dep_key.to_string()),
+                format!(
+                    "server-rs manifest must not depend on experiments/desk-gpui path '{raw_dep_path}' ({})",
+                    entry.path.join(".")
+                ),
+            );
+        }
+    }
+
+    for ((line, _dep_key), message) in reported {
+        violations.push(Violation {
+            rule: RepoGuardRule::NoServerRsToDeskGpuiDep.as_str(),
+            path: rel_path.to_string(),
+            line,
+            message,
         });
     }
 }
@@ -418,6 +750,7 @@ fn collect_value_entries(
     if raw_val.starts_with('{') && raw_val.ends_with('}') && raw_val.len() >= 2 {
         let inner = &raw_val[1..raw_val.len() - 1];
         let mut saw_level = false;
+        let before = out.len();
         for item in split_top_level(inner, b',') {
             let item = item.trim();
             if item.is_empty() {
@@ -433,7 +766,7 @@ fn collect_value_entries(
                 collect_value_entries(&child_path, v.trim(), start_line, end_line, out);
             }
         }
-        if !saw_level && is_unsafe_code_level_path(base_path) {
+        if (!saw_level && is_unsafe_code_level_path(base_path)) || out.len() == before {
             out.push(TomlEntry {
                 path: base_path.to_vec(),
                 value: TomlVal::Other(raw_val.to_string()),

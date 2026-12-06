@@ -30,10 +30,11 @@ pub enum RepoGuardRule {
     NoFocusedTest,
     NoUnreasonedTestSkip,
     NoLowValueComments,
+    NoServerRsToDeskGpuiDep,
 }
 
 impl RepoGuardRule {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::NoStaticExtensionImport,
         Self::NoInspirationNames,
         Self::NoPrimaryUiForbiddenTokens,
@@ -50,6 +51,7 @@ impl RepoGuardRule {
         Self::NoFocusedTest,
         Self::NoUnreasonedTestSkip,
         Self::NoLowValueComments,
+        Self::NoServerRsToDeskGpuiDep,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -70,6 +72,7 @@ impl RepoGuardRule {
             Self::NoFocusedTest => "no-focused-test",
             Self::NoUnreasonedTestSkip => "no-unreasoned-test-skip",
             Self::NoLowValueComments => "no-low-value-comments",
+            Self::NoServerRsToDeskGpuiDep => "no-server-rs-to-desk-gpui-dep",
         }
     }
 }
@@ -218,6 +221,13 @@ pub fn check_repo_guards(
         &config.rules,
         violations,
     )?;
+
+    if config
+        .rules
+        .is_enabled(RepoGuardRule::NoServerRsToDeskGpuiDep)
+    {
+        crate::manifests::check_server_rs_no_desk_gpui_deps(&config.repo_root, violations);
+    }
     Ok(())
 }
 
