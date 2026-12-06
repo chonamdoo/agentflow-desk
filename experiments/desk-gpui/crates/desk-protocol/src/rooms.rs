@@ -452,11 +452,39 @@ impl RoomOwnerCard {
 
     /// Returns `true` when `evidenceJson` is present and non-null (distinguishing Q3 `"{}"` from legacy `NULL`).
     pub fn has_evidence_envelope(&self) -> bool {
-        self.evidence_json.as_ref().is_some_and(|v| match v {
-            Value::Null => false,
-            Value::String(s) => !s.trim().is_empty(),
-            _ => true,
-        })
+        let Some(raw) = self.evidence_json.as_ref() else {
+            return false;
+        };
+        let decoded = match raw {
+            Value::Null => return false,
+            Value::String(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return false;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(val) => val,
+                    Err(_) => return false,
+                }
+            }
+            other => other.clone(),
+        };
+        let Some(map) = decoded.as_object() else {
+            return false;
+        };
+        if map.is_empty() {
+            return true;
+        }
+        if map.contains_key("recommendation")
+            || map.contains_key("unverified")
+            || map.contains_key("unverifiedOverflow")
+        {
+            return true;
+        }
+        if map.contains_key("triangulation") {
+            return parse_card_evidence_from_container(map).has_renderable_triangulation();
+        }
+        false
     }
 
     /// Parses structured next-action options paired with `Stored`-validated option claims.
@@ -484,19 +512,15 @@ impl RoomOwnerCard {
 
     /// Parses `Stored`-validated per-option claims keyed by `optionId`.
     pub fn parsed_option_claims(&self) -> BTreeMap<String, OptionClaims> {
-        self.parsed_action_options_with_claims()
-            .into_iter()
-            .map(|entry| {
-                (
-                    entry.option.option_id,
-                    OptionClaims {
-                        impact: entry.impact,
-                        pros: entry.pros,
-                        cons: entry.cons,
-                    },
-                )
-            })
-            .collect()
+        let mut map = BTreeMap::new();
+        for entry in self.parsed_action_options_with_claims() {
+            map.entry(entry.option.option_id).or_insert(OptionClaims {
+                impact: entry.impact,
+                pros: entry.pros,
+                cons: entry.cons,
+            });
+        }
+        map
     }
 
     /// Parses card-level `evidenceJson` and applies the `Stored` render guard across option claims and evidence.
@@ -2232,6 +2256,92 @@ mod tests {
                 .and_then(|v| v.get("branchName"))
                 .and_then(Value::as_str),
             Some("feat/fallback-branch")
+        );
+    }
+
+    #[test]
+    fn duplicate_option_ids_preserve_first_wins_and_envelope_classifies_legacy_cases() {
+        let dup_card: RoomOwnerCard = serde_json::from_value(serde_json::json!({
+            "cardId": "card-dup",
+            "kind": "action_proposal",
+            "roomId": "room-1",
+            "reason": "dup",
+            "status": "pending",
+            "optionsJson": serde_json::to_string(&serde_json::json!([
+                {
+                    "optionId": "dup",
+                    "actionKind": "start_coding_new_branch",
+                    "label": "첫째",
+                    "pros": [{ "text": "첫째 장점", "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 1 }] }]
+                },
+                {
+                    "optionId": "dup",
+                    "actionKind": "save_research_artifact",
+                    "label": "둘째",
+                    "cons": [{ "text": "둘째 단점", "evidence": [{ "kind": "file_line", "path": "src/b.rs", "line": 2 }] }]
+                }
+            ])).expect("opts"),
+            "evidenceJson": "{}"
+        }))
+        .expect("dup card");
+        let claims = dup_card.parsed_option_claims();
+        assert_eq!(claims["dup"].pros.len(), 1);
+        assert_eq!(claims["dup"].pros[0].text, "첫째 장점");
+        assert!(claims["dup"].cons.is_empty());
+
+        let mk_env = |ev_json: Value| -> RoomCardEvidenceState {
+            let card: RoomOwnerCard = serde_json::from_value(serde_json::json!({
+                "cardId": "card-env",
+                "kind": "action_proposal",
+                "roomId": "room-1",
+                "reason": "env",
+                "status": "pending",
+                "optionsJson": r#"[{"optionId":"opt-1","actionKind":"dismiss","label":"닫기"}]"#,
+                "evidenceJson": ev_json
+            }))
+            .expect("env card");
+            card.evidence_state()
+        };
+        assert_eq!(
+            mk_env(serde_json::json!("{}")),
+            RoomCardEvidenceState::MissingEvidence
+        );
+        assert_eq!(mk_env(Value::Null), RoomCardEvidenceState::Legacy);
+        assert_eq!(
+            mk_env(serde_json::json!("   ")),
+            RoomCardEvidenceState::Legacy
+        );
+        assert_eq!(
+            mk_env(serde_json::json!("{broken")),
+            RoomCardEvidenceState::Legacy
+        );
+        assert_eq!(
+            mk_env(serde_json::json!(r#"{"futureFeature":true}"#)),
+            RoomCardEvidenceState::Legacy
+        );
+        assert_eq!(
+            mk_env(serde_json::json!(
+                r#"{"triangulation":{"mode":"off","outcome":"agree"}}"#
+            )),
+            RoomCardEvidenceState::Legacy
+        );
+        assert_eq!(
+            mk_env(serde_json::json!(
+                r#"{"triangulation":{"mode":"AUTO","outcome":"agree"}}"#
+            )),
+            RoomCardEvidenceState::Legacy
+        );
+        assert_eq!(
+            mk_env(serde_json::json!(
+                r#"{"triangulation":{"mode":"auto","outcome":" agree "}}"#
+            )),
+            RoomCardEvidenceState::Legacy
+        );
+        assert_eq!(
+            mk_env(serde_json::json!(
+                r#"{"triangulation":{"mode":"auto","outcome":"agree"}}"#
+            )),
+            RoomCardEvidenceState::Present
         );
     }
 }

@@ -307,43 +307,55 @@ impl CardTriangulation {
             .flatten()
     }
 
-    fn active_votes(&self) -> Vec<&TriangulationVote> {
-        self.votes
-            .iter()
-            .filter(|v| {
-                !v.source.trim().is_empty()
-                    || !v.option_id.trim().is_empty()
-                    || !v.reason.trim().is_empty()
-                    || v.evidence_refs.iter().any(|s| !s.trim().is_empty())
-            })
-            .take(MAX_TRIANGULATION_VOTES)
-            .collect()
+    fn split_vote_pair(&self) -> Option<[&TriangulationVote; 2]> {
+        if !self.is_renderable() || self.parsed_outcome() != Some(TriangulationOutcome::Split) {
+            return None;
+        }
+        let mut filtered: Vec<&TriangulationVote> = Vec::with_capacity(MAX_TRIANGULATION_VOTES);
+        let mut has_proposer = false;
+        let mut has_verifier = false;
+        for vote in &self.votes {
+            if filtered.len() >= MAX_TRIANGULATION_VOTES {
+                break;
+            }
+            if vote.option_id.trim().is_empty() {
+                continue;
+            }
+            if vote.source == "proposer" {
+                if has_proposer {
+                    continue;
+                }
+                has_proposer = true;
+            } else {
+                if has_verifier {
+                    continue;
+                }
+                has_verifier = true;
+            }
+            filtered.push(vote);
+        }
+        if filtered.len() != MAX_TRIANGULATION_VOTES {
+            return None;
+        }
+        let first_id = filtered[0].option_id.trim();
+        let second_id = filtered[1].option_id.trim();
+        if first_id == second_id {
+            return None;
+        }
+        Some([filtered[0], filtered[1]])
     }
 
     pub fn split_option_ids(&self) -> Vec<&str> {
-        if !self.is_renderable() || self.parsed_outcome() != Some(TriangulationOutcome::Split) {
+        let Some([first, second]) = self.split_vote_pair() else {
             return Vec::new();
-        }
-        let mut out = Vec::new();
-        for id in self.active_votes().into_iter().map(|v| v.option_id.trim()) {
-            if !id.is_empty() && !out.contains(&id) {
-                out.push(id);
-            }
-        }
-        if out.len() < 2 {
-            return Vec::new();
-        }
-        out
+        };
+        vec![first.option_id.trim(), second.option_id.trim()]
     }
 
     pub fn split_diff_evidence_refs(&self) -> Vec<&str> {
-        if !self.is_renderable() || self.parsed_outcome() != Some(TriangulationOutcome::Split) {
+        let Some(votes) = self.split_vote_pair() else {
             return Vec::new();
-        }
-        let votes = self.active_votes();
-        if votes.len() < 2 {
-            return Vec::new();
-        }
+        };
         let ref_sets: Vec<HashSet<&str>> = votes
             .iter()
             .map(|v| {
@@ -484,7 +496,15 @@ pub fn parse_claims_lossy(value: Option<&Value>) -> Vec<EvidenceClaim> {
         .filter_map(|item| {
             let obj = item.as_object()?;
             let text = obj.get("text").and_then(Value::as_str)?.to_string();
-            let evidence = parse_evidence_items_lossy(obj.get("evidence"));
+            let raw_ev = obj.get("evidence");
+            let mut evidence = parse_evidence_items_lossy(raw_ev);
+            if evidence.is_empty()
+                && raw_ev
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+            {
+                evidence.push(EvidenceItem::default());
+            }
             Some(EvidenceClaim { text, evidence })
         })
         .collect()
@@ -661,7 +681,15 @@ pub fn validate_readonly_web_url(raw: &str) -> Result<Url, String> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only http and https URLs are allowed".to_string());
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    let after_scheme = trimmed
+        .split_once(':')
+        .map(|(_, rest)| rest.trim_start_matches(['/', '\\']))
+        .unwrap_or("");
+    let raw_authority = after_scheme
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if raw_authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Credentials in URL are not allowed".to_string());
     }
     let Some(host) = parsed.host() else {
@@ -1259,12 +1287,57 @@ pub fn normalize_room_evidence_agent_input(
     })
 }
 
-fn container_has_any_evidence_field(container: &Map<String, Value>) -> bool {
+fn non_empty_str_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn is_optionless_genui_block(root: &Map<String, Value>) -> bool {
+    let content_obj = root.get("content").and_then(Value::as_object);
+    let raw_kind = non_empty_str_field(root, "kind")
+        .or_else(|| non_empty_str_field(root, "componentType"))
+        .or_else(|| content_obj.and_then(|c| non_empty_str_field(c, "kind")))
+        .or_else(|| content_obj.and_then(|c| non_empty_str_field(c, "componentType")));
+    raw_kind.is_some_and(|k| k.eq_ignore_ascii_case("form"))
+}
+
+fn resolve_genui_options_key(
+    container: &Map<String, Value>,
+    allow_options: bool,
+) -> Option<&'static str> {
+    if !allow_options {
+        return None;
+    }
+    if container
+        .get("options")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .is_some()
+    {
+        Some("options")
+    } else if container
+        .get("items")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .is_some()
+    {
+        Some("items")
+    } else {
+        None
+    }
+}
+
+fn container_has_any_evidence_field(container: &Map<String, Value>, allow_options: bool) -> bool {
     if EVIDENCE_TOP_LEVEL_KEYS
         .iter()
         .any(|k| container.contains_key(*k))
     {
         return true;
+    }
+    if !allow_options {
+        return container.contains_key("options");
     }
     for key in ["options", "items"] {
         if let Some(Value::Array(opts)) = container.get(key) {
@@ -1282,17 +1355,25 @@ fn container_has_any_evidence_field(container: &Map<String, Value>) -> bool {
     false
 }
 
-fn strip_genui_container_evidence(container: &mut Map<String, Value>, record_rejected: bool) {
+fn strip_genui_container_evidence(
+    container: &mut Map<String, Value>,
+    allow_options: bool,
+    record_rejected: bool,
+) {
     for key in EVIDENCE_TOP_LEVEL_KEYS {
         container.remove(key);
     }
-    for key in ["options", "items"] {
-        if let Some(Value::Array(opts)) = container.get_mut(key) {
-            for opt in opts {
-                if let Some(obj) = opt.as_object_mut() {
-                    obj.remove("impact");
-                    obj.remove("pros");
-                    obj.remove("cons");
+    if !allow_options {
+        container.remove("options");
+    } else {
+        for key in ["options", "items"] {
+            if let Some(Value::Array(opts)) = container.get_mut(key) {
+                for opt in opts {
+                    if let Some(obj) = opt.as_object_mut() {
+                        obj.remove("impact");
+                        obj.remove("pros");
+                        obj.remove("cons");
+                    }
                 }
             }
         }
@@ -1307,16 +1388,11 @@ fn strip_genui_container_evidence(container: &mut Map<String, Value>, record_rej
 
 fn try_normalize_genui_container_agent_input(
     container: &Map<String, Value>,
+    allow_options: bool,
 ) -> Result<NormalizedDecisionEvidence, String> {
     reject_host_only_top_level_keys(container)?;
 
-    let options_key = if container.get("options").is_some_and(Value::is_array) {
-        Some("options")
-    } else if container.get("items").is_some_and(Value::is_array) {
-        Some("items")
-    } else {
-        None
-    };
+    let options_key = resolve_genui_options_key(container, allow_options);
 
     let mut summary = EvidenceNormalizationSummary::default();
     let mut claim_moved = Vec::new();
@@ -1453,15 +1529,10 @@ fn serialized_block_evidence_bytes(
 fn apply_normalized_to_genui_container(
     container: &mut Map<String, Value>,
     normalized: &NormalizedDecisionEvidence,
+    allow_options: bool,
 ) {
-    strip_genui_container_evidence(container, false);
-    let options_key = if container.get("options").is_some_and(Value::is_array) {
-        Some("options")
-    } else if container.get("items").is_some_and(Value::is_array) {
-        Some("items")
-    } else {
-        None
-    };
+    strip_genui_container_evidence(container, allow_options, false);
+    let options_key = resolve_genui_options_key(container, allow_options);
     if let Some(opt_key) = options_key
         && let Some(Value::Array(opts)) = container.get_mut(opt_key)
     {
@@ -1521,12 +1592,21 @@ fn apply_normalized_to_genui_container(
 }
 
 pub fn normalize_genui_container_in_place(container: &mut Map<String, Value>) {
-    if !container_has_any_evidence_field(container) {
+    normalize_genui_container_in_place_with_options(container, true);
+}
+
+pub(crate) fn normalize_genui_container_in_place_with_options(
+    container: &mut Map<String, Value>,
+    allow_options: bool,
+) {
+    if !container_has_any_evidence_field(container, allow_options) {
         return;
     }
-    match try_normalize_genui_container_agent_input(container) {
-        Ok(normalized) => apply_normalized_to_genui_container(container, &normalized),
-        Err(_) => strip_genui_container_evidence(container, true),
+    match try_normalize_genui_container_agent_input(container, allow_options) {
+        Ok(normalized) => {
+            apply_normalized_to_genui_container(container, &normalized, allow_options)
+        }
+        Err(_) => strip_genui_container_evidence(container, allow_options, true),
     }
 }
 
@@ -1534,29 +1614,30 @@ pub fn normalize_genui_block_agent_input(block: &mut Value) {
     let Some(root) = block.as_object_mut() else {
         return;
     };
+    let allow_options = !is_optionless_genui_block(root);
     let mut normalized_nested = false;
     if let Some(Value::Object(content)) = root.get_mut("content") {
         if let Some(Value::Object(nested_payload)) = content.get_mut("payload")
-            && container_has_any_evidence_field(nested_payload)
+            && container_has_any_evidence_field(nested_payload, allow_options)
         {
-            normalize_genui_container_in_place(nested_payload);
+            normalize_genui_container_in_place_with_options(nested_payload, allow_options);
             normalized_nested = true;
         }
-        if container_has_any_evidence_field(content) {
-            normalize_genui_container_in_place(content);
+        if container_has_any_evidence_field(content, allow_options) {
+            normalize_genui_container_in_place_with_options(content, allow_options);
             normalized_nested = true;
         }
     }
     if let Some(Value::Object(payload)) = root.get_mut("payload")
-        && container_has_any_evidence_field(payload)
+        && container_has_any_evidence_field(payload, allow_options)
     {
-        normalize_genui_container_in_place(payload);
+        normalize_genui_container_in_place_with_options(payload, allow_options);
         normalized_nested = true;
     }
     if normalized_nested {
-        strip_genui_container_evidence(root, false);
-    } else if container_has_any_evidence_field(root) {
-        normalize_genui_container_in_place(root);
+        strip_genui_container_evidence(root, allow_options, false);
+    } else if container_has_any_evidence_field(root, allow_options) {
+        normalize_genui_container_in_place_with_options(root, allow_options);
     }
 }
 
@@ -2867,5 +2948,329 @@ mod tests {
                 .triangulation,
             None
         );
+    }
+
+    #[test]
+    fn split_diff_evidence_refs_requires_distinct_option_ids_and_proposer_verifier_pair() {
+        let mk_v = |s: &str, o: &str, r: &str| TriangulationVote {
+            source: s.into(),
+            option_id: o.into(),
+            evidence_refs: vec![r.into()],
+            ..Default::default()
+        };
+        let same_option_split = CardTriangulation {
+            mode: "auto".into(),
+            outcome: "split".into(),
+            votes: vec![
+                mk_v("proposer", "opt-1", "file:a.rs:1"),
+                mk_v("provider:codex", "opt-1", "file:b.rs:2"),
+            ],
+            ..Default::default()
+        };
+        assert!(same_option_split.split_option_ids().is_empty());
+        assert!(same_option_split.split_diff_evidence_refs().is_empty());
+
+        let two_proposers = CardTriangulation {
+            mode: "auto".into(),
+            outcome: "split".into(),
+            votes: vec![
+                mk_v("proposer", "opt-1", "file:a.rs:1"),
+                mk_v("proposer", "opt-2", "file:b.rs:2"),
+            ],
+            ..Default::default()
+        };
+        assert!(two_proposers.split_option_ids().is_empty());
+        assert!(two_proposers.split_diff_evidence_refs().is_empty());
+
+        let two_verifiers = CardTriangulation {
+            mode: "auto".into(),
+            outcome: "split".into(),
+            votes: vec![
+                mk_v("provider:codex", "opt-1", "file:a.rs:1"),
+                mk_v("provider:claude", "opt-2", "file:b.rs:2"),
+            ],
+            ..Default::default()
+        };
+        assert!(two_verifiers.split_option_ids().is_empty());
+        assert!(two_verifiers.split_diff_evidence_refs().is_empty());
+
+        let empty_opt_id = CardTriangulation {
+            mode: "auto".into(),
+            outcome: "split".into(),
+            votes: vec![
+                mk_v("proposer", "", "file:a.rs:1"),
+                mk_v("provider:codex", "opt-2", "file:b.rs:2"),
+            ],
+            ..Default::default()
+        };
+        assert!(empty_opt_id.split_option_ids().is_empty());
+        assert!(empty_opt_id.split_diff_evidence_refs().is_empty());
+
+        let dedup_proposer_pair = CardTriangulation {
+            mode: "auto".into(),
+            outcome: "split".into(),
+            votes: vec![
+                mk_v("proposer", "opt-1", "file:a.rs:1"),
+                mk_v("proposer", "opt-3", "file:ignored.rs:9"),
+                mk_v("provider:codex", "opt-2", "file:b.rs:2"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            dedup_proposer_pair.split_option_ids(),
+            vec!["opt-1", "opt-2"]
+        );
+        assert_eq!(
+            dedup_proposer_pair.split_diff_evidence_refs(),
+            vec!["file:a.rs:1", "file:b.rs:2"]
+        );
+    }
+
+    #[test]
+    fn url_empty_at_malformed_line_end_container_precedence_and_optionless_form() {
+        assert!(validate_readonly_web_url("https://@example.com/secret").is_err());
+        assert!(validate_readonly_web_url("https://:@example.com/secret").is_err());
+        assert!(validate_readonly_web_url("https:///@example.com/secret").is_err());
+        assert!(validate_readonly_web_url("https:/@example.com/secret").is_err());
+        assert!(validate_readonly_web_url("https:\\\\@example.com/secret").is_err());
+        assert!(validate_readonly_web_url("https:@example.com/secret").is_err());
+        assert!(validate_readonly_web_url("https://example.com/@handle").is_ok());
+        assert!(validate_readonly_web_url("https:example.com/path?next=foo://@bar").is_ok());
+        assert!(!is_valid_stored_evidence_item(&EvidenceItem {
+            kind: "link".into(),
+            url: Some("https://@example.com/secret".into()),
+            ..Default::default()
+        }));
+
+        for bad_line_end in [json!("bad"), json!(12.5)] {
+            let room_card: RoomOwnerCard = serde_json::from_value(json!({
+                "cardId": "card-line-end",
+                "kind": "action_proposal",
+                "roomId": "room-1",
+                "reason": "lineEnd check",
+                "status": "pending",
+                "optionsJson": serde_json::to_string(&json!([{
+                    "optionId": "opt-1",
+                    "actionKind": "save_research_artifact",
+                    "label": "저장",
+                    "impact": [{
+                        "text": "잘못된 끝줄",
+                        "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 10, "lineEnd": bad_line_end }]
+                    }]
+                }])).expect("opts"),
+                "evidenceJson": "{}"
+            }))
+            .expect("card");
+            assert!(
+                room_card.parsed_action_options_with_claims()[0]
+                    .impact
+                    .is_empty()
+            );
+            let ev = room_card.parsed_evidence();
+            assert_eq!(ev.unverified.len(), 1);
+            assert_eq!(ev.unverified[0].code.as_deref(), Some("invalid_evidence"));
+        }
+
+        let fallback_choice: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "blk-empty-content-opts",
+            "kind": "choice_list",
+            "title": "폴백",
+            "content": {
+                "options": [],
+                "payload": {
+                    "options": [{
+                        "id": "opt-a",
+                        "title": "중첩 폴백 옵션",
+                        "pros": [{
+                            "text": "중첩 장점",
+                            "evidence": [{ "kind": "file_line", "path": "src/b.rs", "line": 8 }]
+                        }]
+                    }]
+                }
+            }
+        }))
+        .expect("fallback choice");
+        let fallback_opts = fallback_choice.options();
+        assert_eq!(fallback_opts.len(), 1);
+        assert_eq!(fallback_opts[0].id, "opt-a");
+        assert_eq!(fallback_opts[0].pros.len(), 1);
+
+        let root_form: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "blk-root-form",
+            "kind": "form",
+            "title": "루트 폼",
+            "fields": [{ "id": "f1", "label": "항목" }],
+            "impact": [{
+                "text": "폼 영향 범위",
+                "evidence": [{ "kind": "file_line", "path": "src/form.rs", "line": 3 }]
+            }],
+            "recommendation": {
+                "optionId": "opt-1",
+                "reason": "옵션 없는 폼 추천",
+                "evidence": [{ "kind": "file_line", "path": "src/form.rs", "line": 3 }]
+            }
+        }))
+        .expect("root form");
+        assert_eq!(root_form.fields().len(), 1);
+        assert_eq!(root_form.block_claims().impact.len(), 1);
+        let root_form_ev = root_form.decision_evidence();
+        assert!(root_form_ev.recommendation.is_none());
+        assert_eq!(
+            root_form_ev.unverified[0].code.as_deref(),
+            Some("option_mismatch")
+        );
+
+        let smuggled_form: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "blk-smuggled-form",
+            "kind": "form",
+            "title": "밀수 옵션 폼",
+            "payload": {
+                "fields": [{ "id": "f1", "label": "항목" }],
+                "options": [{ "id": "opt-1", "title": "밀수 옵션" }],
+                "recommendation": {
+                    "optionId": "opt-1",
+                    "reason": "밀수 옵션 추천",
+                    "evidence": [{ "kind": "file_line", "path": "src/form.rs", "line": 5 }]
+                }
+            }
+        }))
+        .expect("smuggled form");
+        assert!(smuggled_form.options().is_empty());
+        let smuggled_ev = smuggled_form.decision_evidence();
+        assert!(smuggled_ev.recommendation.is_none());
+        assert_eq!(
+            smuggled_ev.unverified[0].code.as_deref(),
+            Some("option_mismatch")
+        );
+
+        let mut agent_form = json!({
+            "blockId": "blk-agent-form",
+            "kind": "form",
+            "title": "에이전트 폼",
+            "options": [{ "id": "smuggled", "title": "외부 밀수" }],
+            "payload": {
+                "fields": [{ "id": "f1", "label": "항목" }],
+                "options": [{ "id": "opt-1", "title": "내부 밀수" }],
+                "recommendation": {
+                    "optionId": "opt-1",
+                    "reason": "밀수 추천",
+                    "evidence": [{ "kind": "file_line", "path": "src/form.rs", "line": 5 }]
+                }
+            }
+        });
+        normalize_genui_block_agent_input(&mut agent_form);
+        assert!(agent_form.get("options").is_none());
+        assert!(agent_form["payload"].get("options").is_none());
+        assert!(agent_form["payload"].get("recommendation").is_none());
+        assert_eq!(
+            agent_form["payload"]["unverified"][0]["code"],
+            "option_mismatch"
+        );
+    }
+
+    #[test]
+    fn optionless_form_kind_fallback_and_empty_options_items_parity() {
+        for mut case in [
+            json!({
+                "blockId": "blk-empty-kind-root",
+                "kind": "",
+                "componentType": "form",
+                "title": "빈 kind 폴백 폼",
+                "content": {
+                    "fields": [{ "id": "f1", "label": "항목" }],
+                    "options": [{ "id": "opt-1", "title": "밀수" }],
+                    "recommendation": {
+                        "optionId": "opt-1",
+                        "reason": "밀수 추천",
+                        "evidence": [{ "kind": "file_line", "path": "src/f.rs", "line": 5 }]
+                    }
+                }
+            }),
+            json!({
+                "blockId": "blk-null-kind-root",
+                "kind": Value::Null,
+                "componentType": "form",
+                "title": "null kind 폴백 폼",
+                "content": {
+                    "fields": [{ "id": "f1", "label": "항목" }],
+                    "options": [{ "id": "opt-1", "title": "밀수" }],
+                    "recommendation": {
+                        "optionId": "opt-1",
+                        "reason": "밀수 추천",
+                        "evidence": [{ "kind": "file_line", "path": "src/f.rs", "line": 5 }]
+                    }
+                }
+            }),
+            json!({
+                "blockId": "blk-empty-kind-content",
+                "kind": "",
+                "title": "content 폴백 폼",
+                "content": {
+                    "kind": "",
+                    "componentType": "form",
+                    "fields": [{ "id": "f1", "label": "항목" }],
+                    "options": [{ "id": "opt-1", "title": "밀수" }],
+                    "recommendation": {
+                        "optionId": "opt-1",
+                        "reason": "밀수 추천",
+                        "evidence": [{ "kind": "file_line", "path": "src/f.rs", "line": 5 }]
+                    }
+                }
+            }),
+            json!({
+                "blockId": "blk-null-kind-content",
+                "title": "content null kind 폴백 폼",
+                "content": {
+                    "kind": Value::Null,
+                    "componentType": "form",
+                    "fields": [{ "id": "f1", "label": "항목" }],
+                    "options": [{ "id": "opt-1", "title": "밀수" }],
+                    "recommendation": {
+                        "optionId": "opt-1",
+                        "reason": "밀수 추천",
+                        "evidence": [{ "kind": "file_line", "path": "src/f.rs", "line": 5 }]
+                    }
+                }
+            }),
+        ] {
+            normalize_genui_block_agent_input(&mut case);
+            assert!(case["content"].get("options").is_none());
+            assert!(case["content"].get("recommendation").is_none());
+            assert_eq!(case["content"]["unverified"][0]["code"], "option_mismatch");
+        }
+
+        let mut empty_opts_items = json!({
+            "blockId": "blk-empty-options-items",
+            "kind": "choice_list",
+            "title": "빈 options 후 items 폴백",
+            "payload": {
+                "options": [],
+                "items": [{
+                    "id": "opt-a",
+                    "title": "항목 A",
+                    "pros": [{
+                        "text": "근거 있는 장점",
+                        "evidence": [{ "kind": "measured_value", "metric": "latency", "value": "10ms" }]
+                    }]
+                }],
+                "recommendation": {
+                    "optionId": "opt-a",
+                    "reason": "items 옵션 추천",
+                    "evidence": [{ "kind": "measured_value", "metric": "latency", "value": "10ms" }]
+                }
+            }
+        });
+        normalize_genui_block_agent_input(&mut empty_opts_items);
+        assert_eq!(
+            empty_opts_items["payload"]["items"][0]["pros"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(
+            empty_opts_items["payload"]["recommendation"]["optionId"],
+            "opt-a"
+        );
+        assert!(empty_opts_items["payload"].get("unverified").is_none());
     }
 }

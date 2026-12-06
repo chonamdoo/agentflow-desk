@@ -1033,7 +1033,15 @@ pub(crate) fn validate_readonly_web_url(raw: &str) -> Result<Url, String> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only http and https URLs are allowed".to_string());
     }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    let after_scheme = trimmed
+        .split_once(':')
+        .map(|(_, rest)| rest.trim_start_matches(['/', '\\']))
+        .unwrap_or("");
+    let raw_authority = after_scheme
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if raw_authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Credentials in URL are not allowed".to_string());
     }
     let Some(host) = parsed.host() else {
@@ -2246,6 +2254,12 @@ mod tests {
             "https://node.tailnet.ts.net/",
             "file:///etc/passwd",
             "https://user:pass@example.com/",
+            "https://@example.com/secret",
+            "https://:@example.com/secret",
+            "https:///@example.com/secret",
+            "https:/@example.com/secret",
+            "https:\\\\@example.com/secret",
+            "https:@example.com/secret",
         ] {
             assert!(
                 validate_readonly_web_url(forbidden).is_err(),
@@ -2253,6 +2267,8 @@ mod tests {
             );
         }
         assert!(validate_readonly_web_url("https://example.com/docs").is_ok());
+        assert!(validate_readonly_web_url("https://example.com/@handle").is_ok());
+        assert!(validate_readonly_web_url("https:example.com/path?next=foo://@bar").is_ok());
 
         for bad_gh in [
             json!({ "owner": "../etc", "repo": "demo" }),

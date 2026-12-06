@@ -434,6 +434,78 @@ async fn s26_s27_s28_room_commit_and_genui_post_evidence_normalization_e2e() {
         "evidence_rejected"
     );
 
+    let (st, form_empty_kind_post) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/bots/{bot_id}/genui"),
+        Some(json!({
+            "blockId": "blk-form-empty-kind-fallback",
+            "kind": "",
+            "componentType": "form",
+            "title": "Empty kind form fallback",
+            "content": {
+                "fields": [{ "id": "f1", "label": "Field 1" }],
+                "options": [{ "id": "opt-1", "title": "Smuggled option" }],
+                "recommendation": {
+                    "optionId": "opt-1",
+                    "reason": "Smuggled recommendation",
+                    "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{form_empty_kind_post}");
+    assert!(form_empty_kind_post["content"].get("options").is_none());
+    assert!(
+        form_empty_kind_post["content"]
+            .get("recommendation")
+            .is_none()
+    );
+    assert_eq!(
+        form_empty_kind_post["content"]["unverified"][0]["code"],
+        "option_mismatch"
+    );
+
+    let (st, form_null_content_kind_post) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/bots/{bot_id}/genui"),
+        Some(json!({
+            "blockId": "blk-form-null-content-kind-fallback",
+            "title": "Content null kind form fallback",
+            "content": {
+                "kind": Value::Null,
+                "componentType": "form",
+                "fields": [{ "id": "f1", "label": "Field 1" }],
+                "options": [{ "id": "opt-1", "title": "Smuggled option" }],
+                "recommendation": {
+                    "optionId": "opt-1",
+                    "reason": "Smuggled recommendation",
+                    "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{form_null_content_kind_post}");
+    assert!(
+        form_null_content_kind_post["content"]
+            .get("options")
+            .is_none()
+    );
+    assert!(
+        form_null_content_kind_post["content"]
+            .get("recommendation")
+            .is_none()
+    );
+    assert_eq!(
+        form_null_content_kind_post["content"]["unverified"][0]["code"],
+        "option_mismatch"
+    );
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
