@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use desk_protocol::decision_evidence::EVIDENCE_OUTPUT_DISPLAY_LINES;
 use desk_protocol::{
-    CardEvidence, EvidenceItem, GenUiBlock, GenUiOption, OptionClaims, RoomCardEvidenceState as S,
-    RoomOwnerCard, UnverifiedItem,
+    CardEvidence, EvidenceItem, GenUiBlock, GenUiOption, OptionClaims, RoomActionKind,
+    RoomActionProposalOption, RoomCardEvidenceState as S, RoomOwnerCard, UnverifiedItem,
 };
 use serde::de::DeserializeOwned;
 
@@ -31,7 +31,7 @@ fn formats_all_evidence_kinds_and_rejects_unsafe_urls() {
         ("파일", "src/m.rs:5", None, None),
         ("실측", "MAX_BYTES = 64 KiB", None, None),
         ("링크", "https://example.com/docs", Some("설계 문서"), None),
-        ("future_kind", "확장 메모", None, None),
+        ("future_kind", "", None, Some("확장 메모")),
         ("future_bare", "", None, None),
         ("file_line", "", None, None),
     ];
@@ -90,7 +90,10 @@ fn q3_legacy_vs_empty_object_unverified_and_forbidden_wording() {
     let rec = ev_ok.recommendation.as_ref().expect("rec");
     let rec_view = build_recommendation_view(rec, &labels).expect("r");
     assert_eq!(rec_view.option_label, "기존 프로젝트 새 브랜치로 코딩 시작");
-    assert_eq!(valid_recommended_option_id(&ev_ok, &labels), Some("opt-1"));
+    assert_eq!(
+        valid_recommended_option_id(&ev_ok, &labels).as_deref(),
+        Some("opt-1")
+    );
     assert_eq!(valid_recommended_option_id(&ev_no, &labels), None);
 
     let dup: Vec<GenUiOption> = de(r#"[{"id":"a","title":"첫째"},{"id":"a","title":"둘째"}]"#);
@@ -193,4 +196,101 @@ fn inline_a2ui_normalization_and_genui_choice_form_evidence_render() {
         assert!(render_unverified_section(&ee, &el, pal).is_none());
         assert!(render_genui_evidence_header(&ee, false, &el, pal).is_none());
     }
+}
+
+#[test]
+fn r2_hardening_form_rec_guard_corrupt_evidence_sanitized_ids_and_dismiss_parity() {
+    let form_with_rec: GenUiBlock = de(
+        r#"{"blockId":"blk-fr","kind":"form","title":"설정 입력","content":{"fields":[{"id":"b","label":"브랜치"}],"options":[{"id":"a","title":"안 A"}],"recommendation":{"optionId":"a","reason":"임의 추천","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]}}}"#,
+    );
+    let form_ev = form_with_rec.decision_evidence();
+    let form_claims = form_with_rec.block_claims();
+    let form_ref = GenUiDecisionEvidenceRef {
+        evidence: &form_ev,
+        block_claims: &form_claims,
+    };
+    assert!(!genui_form_has_evidence(form_ref));
+    let form_tri_ev: CardEvidence = de(
+        r#"{"triangulation":{"mode":"auto","independence":"cross_provider","outcome":"agree","votes":[]}}"#,
+    );
+    assert!(!genui_form_has_evidence(GenUiDecisionEvidenceRef {
+        evidence: &form_tri_ev,
+        block_claims: &OptionClaims::default(),
+    }));
+    let rec_a = form_ev.recommendation.as_ref().expect("rec_a");
+    assert!(build_recommendation_view(rec_a, &HashMap::new()).is_none());
+    assert!(
+        build_recommendation_view(rec_a, &HashMap::from([("other".into(), "다른 안".into())]))
+            .is_none()
+    );
+    assert_eq!(valid_recommended_option_id(&form_ev, &HashMap::new()), None);
+
+    let filtered_card: RoomOwnerCard = de(
+        r#"{"cardId":"c-filt","kind":"action_proposal","roomId":"r1","chainId":"ch1","reason":"f","optionsJson":"[{\"optionId\":\"opt-1\",\"actionKind\":\"save_research_artifact\",\"label\":\"저장\"},{\"optionId\":\"opt-2\",\"actionKind\":\"start_coding_new_branch\",\"label\":\"코딩\"}]","evidenceJson":"{\"recommendation\":{\"optionId\":\"opt-2\",\"reason\":\"코딩 추천\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/a.rs\",\"line\":1}]}}"}"#,
+    );
+    let kept_opt: RoomActionProposalOption =
+        de(r#"{"optionId":"opt-1","actionKind":"save_research_artifact","label":"저장"}"#);
+    let filtered_ctx = RoomDecisionEvidenceContext::from_card(
+        &filtered_card,
+        &[(RoomActionKind::SaveResearchArtifact, kept_opt)],
+    );
+    assert_eq!(filtered_ctx.recommended_option_id(), None);
+    let filt_rec = filtered_ctx.evidence.recommendation.as_ref().expect("fr");
+    assert!(build_recommendation_view(filt_rec, &filtered_ctx.labels).is_none());
+
+    for bad_ev in [
+        r#""{broken""#,
+        r#""not-json""#,
+        r#""[]""#,
+        r#""null""#,
+        "123",
+    ] {
+        let raw = format!(
+            r#"{{"cardId":"c-bad","kind":"action_proposal","roomId":"r1","chainId":"ch1","reason":"b","optionsJson":"[]","evidenceJson":{bad_ev}}}"#
+        );
+        let c: RoomOwnerCard = de(&raw);
+        let ctx = RoomDecisionEvidenceContext::from_card(&c, &[]);
+        assert_eq!(ctx.state, S::Legacy, "corrupt {bad_ev} must be Legacy");
+    }
+    for ok_ev in [r#""{}""#, "{}"] {
+        let raw = format!(
+            r#"{{"cardId":"c-ok","kind":"action_proposal","roomId":"r1","chainId":"ch1","reason":"b","optionsJson":"[]","evidenceJson":{ok_ev}}}"#
+        );
+        let c: RoomOwnerCard = de(&raw);
+        let ctx = RoomDecisionEvidenceContext::from_card(&c, &[]);
+        assert_eq!(
+            ctx.state,
+            S::MissingEvidence,
+            "empty {ok_ev} must stay MissingEvidence"
+        );
+    }
+
+    let padded_opts: Vec<GenUiOption> = de(r#"[{"id":" a ","title":"안 A"}]"#);
+    let padded_labels = build_genui_option_labels(&padded_opts);
+    assert_eq!(padded_labels.get("a").map(String::as_str), Some("안 A"));
+    let padded_ev: CardEvidence = de(
+        r#"{"recommendation":{"optionId":"a","reason":"패딩 매칭","evidence":[{"kind":"file_line","path":"src/a.rs","line":1}]}}"#,
+    );
+    assert_eq!(
+        valid_recommended_option_id(&padded_ev, &padded_labels).as_deref(),
+        Some("a")
+    );
+    assert_eq!(
+        sanitize_single_line_text(&padded_opts[0].id),
+        valid_recommended_option_id(&padded_ev, &padded_labels).expect("id")
+    );
+
+    let dismiss_card: RoomOwnerCard = de(
+        r#"{"cardId":"c-dis","kind":"action_proposal","roomId":"r1","chainId":"ch1","reason":"d","optionsJson":"[{\"optionId\":\" opt-dis \",\"actionKind\":\"dismiss\",\"label\":\"닫기\"}]","evidenceJson":"{\"recommendation\":{\"optionId\":\"opt-dis\",\"reason\":\"지금 닫기\",\"evidence\":[{\"kind\":\"file_line\",\"path\":\"src/a.rs\",\"line\":1}]}}"}"#,
+    );
+    let dismiss_opt: RoomActionProposalOption =
+        de(r#"{"optionId":" opt-dis ","actionKind":"dismiss","label":"닫기"}"#);
+    let dismiss_ctx = RoomDecisionEvidenceContext::from_card(
+        &dismiss_card,
+        &[(RoomActionKind::Dismiss, dismiss_opt)],
+    );
+    assert_eq!(
+        dismiss_ctx.recommended_option_id().as_deref(),
+        Some("opt-dis")
+    );
 }

@@ -20,7 +20,7 @@ use crate::evidence_decision_card::{
     GenUiDecisionEvidenceRef, RoomDecisionEvidenceContext, build_genui_option_labels,
     genui_choice_has_evidence, genui_form_has_evidence, render_genui_evidence_header,
     render_option_claims_section, render_recommendation_badge, render_room_evidence_header,
-    render_unverified_section, valid_recommended_option_id,
+    render_unverified_section, sanitize_single_line_text, valid_recommended_option_id,
 };
 
 use crate::theme::{
@@ -1319,7 +1319,8 @@ fn render_choice_list_body(
                 col
             });
 
-        if recommended_option_id == Some(option.id.as_str()) {
+        let opt_key = sanitize_single_line_text(&option.id);
+        if recommended_option_id.as_deref() == Some(opt_key.as_str()) {
             row = row.child(render_recommendation_badge(palette));
         }
 
@@ -2830,7 +2831,8 @@ fn render_room_action_proposal_card_inner(
                     )
                     .child(label_col);
 
-                if !is_dismiss && recommended_option_id == Some(option.option_id.as_str()) {
+                let opt_key = sanitize_single_line_text(&option.option_id);
+                if recommended_option_id.as_deref() == Some(opt_key.as_str()) {
                     row = row.child(render_recommendation_badge(palette));
                 }
 
@@ -2851,7 +2853,7 @@ fn render_room_action_proposal_card_inner(
                         });
                 }
 
-                if let Some(opt_claims) = ev_ctx.option_claims.get(&option.option_id)
+                if let Some(opt_claims) = ev_ctx.option_claims.get(&opt_key)
                     && let Some(claims_el) = render_option_claims_section(opt_claims, palette)
                 {
                     options_col = options_col

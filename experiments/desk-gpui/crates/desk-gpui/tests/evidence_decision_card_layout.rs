@@ -168,6 +168,10 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
     let ev: CardEvidence = de(&format!(
         r#"{{"recommendation":{{"optionId":"opt-1","reason":{rr},"evidence":[{{"kind":"file_line","path":{jp},"line":42}}]}},"unverified":[{{"text":{t},"optionId":"opt-1","field":"impact","origin":"agent"}},{{"text":"형식 오류","optionId":"opt-1","field":"pros","origin":"host","code":"invalid_evidence"}},{{"text":"없는 옵션","field":"recommendation","origin":"host","code":"option_mismatch"}}],"unverifiedOverflow":5}}"#
     ));
+    let spaceless_labels = HashMap::from([(
+        "opt-1".to_string(),
+        "공백없는아주긴한국어옵션이름이좁은화면칩폭을넘지않고안전하게줄여지는지점검".to_string(),
+    )]);
     let want_m = type_scale::LH_XS2 + 2.0 * space::S1U + 2.0;
     let want_b = type_scale::LH_XS2 + 2.0 * space::S0_5U + 2.0;
 
@@ -177,6 +181,8 @@ fn layout_checks(win: &mut Window, cx: &mut App) -> Vec<String> {
         if hdr(S::Legacy, &ee).is_some() {
             chk.out.push(format!("{theme:?}: Legacy must return None"));
         }
+        let u_cjk = render_unverified_section(&ev, &spaceless_labels, p).expect("u_cjk");
+        chk.run_k(&format!("{theme:?}@360/unv-spaceless-cjk"), 360.0, u_cjk, 5);
         for w in [360.0_f32, 600.0, 900.0] {
             let tag = format!("{theme:?}@{w:.0}");
             let m = hdr(S::MissingEvidence, &ee).expect("m");

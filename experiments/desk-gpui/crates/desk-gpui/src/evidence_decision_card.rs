@@ -23,7 +23,7 @@ pub const SECTION_CONS_KO: &str = "단점";
 pub const RECOMMENDATION_BADGE_KO: &str = "추천";
 pub const UNVERIFIED_HEADING_KO: &str = "[미확인]";
 
-const MAX_SOURCE_CHIP_OPTION_CHARS: usize = 28;
+const MAX_SOURCE_CHIP_OPTION_CHARS: usize = 18;
 const MAX_UNKNOWN_KIND_CHIP_CHARS: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,22 +67,49 @@ pub struct RoomDecisionEvidenceContext {
     pub option_claims: BTreeMap<String, OptionClaims>,
 }
 
+fn has_valid_evidence_object(card: &RoomOwnerCard) -> bool {
+    match card.evidence_json.as_ref() {
+        Some(serde_json::Value::Object(_)) => true,
+        Some(serde_json::Value::String(raw)) => serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .is_some_and(|v| v.is_object()),
+        _ => false,
+    }
+}
+
 impl RoomDecisionEvidenceContext {
     pub fn from_card(
         card: &RoomOwnerCard,
         options: &[(RoomActionKind, RoomActionProposalOption)],
     ) -> Self {
-        let state = card.evidence_state();
-        let mut labels = HashMap::new();
-        let (evidence, option_claims) = if state == RoomCardEvidenceState::Present {
-            for (kind, opt) in options {
-                labels
-                    .entry(opt.option_id.clone())
-                    .or_insert_with(|| kind.display_label().to_string());
-            }
-            (card.parsed_evidence(), card.parsed_option_claims())
+        let raw_state = card.evidence_state();
+        let state = if raw_state == RoomCardEvidenceState::MissingEvidence
+            && !has_valid_evidence_object(card)
+        {
+            RoomCardEvidenceState::Legacy
         } else {
-            (CardEvidence::default(), BTreeMap::new())
+            raw_state
+        };
+        let mut labels = HashMap::new();
+        let mut option_claims = BTreeMap::new();
+        let evidence = if state == RoomCardEvidenceState::Present {
+            for (kind, opt) in options {
+                let key = sanitize_single_line_text(&opt.option_id);
+                if !key.is_empty() {
+                    labels
+                        .entry(key)
+                        .or_insert_with(|| kind.display_label().to_string());
+                }
+            }
+            for (raw_id, claims) in card.parsed_option_claims() {
+                let key = sanitize_single_line_text(&raw_id);
+                if !key.is_empty() {
+                    option_claims.entry(key).or_insert(claims);
+                }
+            }
+            card.parsed_evidence()
+        } else {
+            CardEvidence::default()
         };
         Self {
             state,
@@ -92,7 +119,7 @@ impl RoomDecisionEvidenceContext {
         }
     }
 
-    pub fn recommended_option_id(&self) -> Option<&str> {
+    pub fn recommended_option_id(&self) -> Option<String> {
         valid_recommended_option_id(&self.evidence, &self.labels)
     }
 }
@@ -227,7 +254,6 @@ pub fn format_evidence_item(item: &EvidenceItem) -> Option<EvidenceChipView> {
                 return None;
             }
             c.kind_label = trunc(&k, MAX_UNKNOWN_KIND_CHIP_CHARS);
-            c.primary_line = c.note_line.take().unwrap_or_default();
         }
     }
     Some(c)
@@ -256,7 +282,7 @@ pub fn build_recommendation_view(
         .iter()
         .filter_map(format_evidence_item)
         .collect();
-    if id.is_empty() || reason.is_empty() || evidence.is_empty() {
+    if id.is_empty() || reason.is_empty() || evidence.is_empty() || !labels.contains_key(&id) {
         return None;
     }
     Some(RecommendationView {
@@ -266,15 +292,14 @@ pub fn build_recommendation_view(
     })
 }
 
-pub fn valid_recommended_option_id<'a>(
-    evidence: &'a CardEvidence,
+pub fn valid_recommended_option_id(
+    evidence: &CardEvidence,
     labels: &HashMap<String, String>,
-) -> Option<&'a str> {
-    evidence
-        .recommendation
-        .as_ref()
-        .filter(|r| build_recommendation_view(r, labels).is_some())
-        .map(|r| r.option_id.as_str())
+) -> Option<String> {
+    evidence.recommendation.as_ref().and_then(|r| {
+        build_recommendation_view(r, labels)?;
+        Some(sanitize_single_line_text(&r.option_id))
+    })
 }
 
 pub fn format_unverified_row(
@@ -316,7 +341,10 @@ pub fn format_unverified_overflow(overflow: u32) -> Option<String> {
 pub fn build_genui_option_labels(options: &[GenUiOption]) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for o in options {
-        map.entry(o.id.clone()).or_insert_with(|| o.title.clone());
+        let key = sanitize_single_line_text(&o.id);
+        if !key.is_empty() {
+            map.entry(key).or_insert_with(|| o.title.clone());
+        }
     }
     map
 }
@@ -333,7 +361,9 @@ pub fn genui_choice_has_evidence(
 }
 
 pub fn genui_form_has_evidence(ev: GenUiDecisionEvidenceRef<'_>) -> bool {
-    !ev.block_claims.is_empty() || !ev.evidence.is_empty()
+    !ev.block_claims.is_empty()
+        || !ev.evidence.unverified.is_empty()
+        || ev.evidence.unverified_overflow > 0
 }
 
 #[derive(Clone, Copy)]
