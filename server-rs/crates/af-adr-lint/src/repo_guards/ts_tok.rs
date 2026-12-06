@@ -252,12 +252,32 @@ pub fn matching_open(toks: &[JsTok], close: usize) -> Option<usize> {
     None
 }
 
-pub fn is_plain_template(tok: &JsTok, src: &str) -> bool {
+fn has_unescaped_closing_backtick(tok: &JsTok, src: &str) -> bool {
     let b = src.as_bytes();
+    let Some(last) = tok.end.checked_sub(1) else {
+        return false;
+    };
+    if last < tok.offset || b.get(last) != Some(&b'`') {
+        return false;
+    }
+    let mut backslashes = 0usize;
+    let mut k = last;
+    while k > tok.offset && b[k - 1] == b'\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    backslashes.is_multiple_of(2)
+}
+
+pub fn is_template_closing(tok: &JsTok, src: &str) -> bool {
+    has_unescaped_closing_backtick(tok, src)
+}
+
+pub fn is_plain_template(tok: &JsTok, src: &str) -> bool {
     matches!(tok.kind, TokKind::Template(_))
         && tok.offset > 0
-        && b.get(tok.offset - 1) == Some(&b'`')
-        && b.get(tok.end.saturating_sub(1)) == Some(&b'`')
+        && src.as_bytes().get(tok.offset - 1) == Some(&b'`')
+        && has_unescaped_closing_backtick(tok, src)
 }
 
 pub fn split_top_level(slice: &[JsTok], delim: u8) -> Vec<&[JsTok]> {
@@ -499,13 +519,24 @@ pub fn match_require_or_import(rhs: &[JsTok], src: &str) -> Option<String> {
     } else {
         r
     });
-    let c = (matches!(tok_ident(r, 0), Some("require" | "import")) && tok_punct(r, 1, b'('))
-        .then(|| matching_close(r, 1))??;
+    let open = if tok_punct(r, 1, b'(') {
+        Some(1)
+    } else if tok_ident(r, 0) == Some("require")
+        && r.get(1).is_some_and(|x| x.kind == TokKind::OptChain)
+        && tok_punct(r, 2, b'(')
+    {
+        Some(2)
+    } else {
+        None
+    };
+    let c = (matches!(tok_ident(r, 0), Some("require" | "import")) && open.is_some())
+        .then(|| matching_close(r, open?))??;
+    let open = open?;
     let ok = r.get(c + 1).is_none_or(|t| {
         matches!(&t.kind, TokKind::Ident(k) if k == "as" || k == "satisfies")
             || t.kind == TokKind::Punct(b'!')
     });
-    ok.then(|| eval_static_str(&r[2..c], src))?
+    ok.then(|| eval_static_str(&r[open + 1..c], src))?
 }
 
 pub fn for_each_js_import_spec(t: &[JsTok], src: &str, mut cb: impl FnMut(usize, &str)) {
@@ -514,14 +545,26 @@ pub fn for_each_js_import_spec(t: &[JsTok], src: &str, mut cb: impl FnMut(usize,
         let id = (i == 0 || !tok_dot(t, i - 1))
             .then(|| tok_ident(t, i))
             .flatten();
-        if matches!(id, Some("import" | "require")) && tok_punct(t, i + 1, b'(') {
-            if let Some(c) = matching_close(t, i + 1)
-                && let Some(arg0) = split_top_level(&t[i + 2..c], b',').into_iter().next()
+        let call_open = if tok_punct(t, i + 1, b'(') {
+            Some(i + 1)
+        } else if id == Some("require")
+            && t.get(i + 1).is_some_and(|x| x.kind == TokKind::OptChain)
+            && tok_punct(t, i + 2, b'(')
+        {
+            Some(i + 2)
+        } else {
+            None
+        };
+        if matches!(id, Some("import" | "require"))
+            && let Some(open) = call_open
+        {
+            if let Some(c) = matching_close(t, open)
+                && let Some(arg0) = split_top_level(&t[open + 1..c], b',').into_iter().next()
                 && let Some(s) = eval_static_str(arg0, src)
             {
                 cb(t[i].offset, &s);
             }
-            i += 2;
+            i = open + 1;
         } else if id == Some("import")
             && let Some(TokKind::Str(s)) = t.get(i + 1).map(|x| &x.kind)
         {

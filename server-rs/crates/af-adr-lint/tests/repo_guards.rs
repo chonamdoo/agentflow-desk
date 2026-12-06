@@ -15,7 +15,9 @@ use af_adr_lint::repo_guards::anti_slop::{
     find_unreferenced_internal_exports, scan_anti_slop_source,
 };
 use af_adr_lint::repo_guards::bot_walls::{
-    scan_cargo_lock_for_bot_walls, scan_cargo_toml_for_bot_walls, scan_rust_source_for_bot_walls,
+    scan_cargo_lock_for_bot_walls, scan_cargo_toml_for_bot_walls, scan_js_source_for_bot_walls,
+    scan_package_json_for_bot_walls, scan_rust_source_for_bot_walls,
+    scan_web_lockfile_for_bot_walls,
 };
 use af_adr_lint::repo_guards::ts_tok::{for_each_js_import_spec, tokenize_js};
 use af_adr_lint::repo_guards::{
@@ -1103,6 +1105,18 @@ fn bot_walls_surface2_r2_regression_prefilter_escapes_imports_asi_and_templates(
             "js_tpl_trailing",
             "pub fn f() -> &'static str { \"`Object.defineProperty(navigator, ${rest})`\" }\n",
         ),
+        (
+            "raw_rust_self_hex_escape",
+            "pub fn f() -> &'static str { r#\"self[\"\\x6eavigator\"][\"\\x77ebdriver\"] = false\"# }\n",
+        ),
+        (
+            "raw_rust_self_unicode_escape",
+            "pub fn f() -> &'static str { r#\"self[\"\\u006eavigator\"][\"\\u0077ebdriver\"] = false\"# }\n",
+        ),
+        (
+            "raw_rust_self_identity_escape",
+            "pub fn f() -> &'static str { r#\"self[\"nav\\igator\"][\"web\\driver\"] = false\"# }\n",
+        ),
     ];
     for (name, src) in r2_cases {
         let mut hits = Vec::new();
@@ -1196,5 +1210,584 @@ fn bot_walls_enforced_by_repo_guards_base_staged_and_rule_disabling() {
         staged_err.contains("bot-walls-rust-cdp-injection")
             && !staged_err.contains("bot-walls-cargo-deps"),
         "{staged_err}"
+    );
+}
+
+#[test]
+fn bot_walls_surface3_covers_web_manifests_lockfiles_imports_aliases_and_fingerprints() {
+    let bad_pkg = r#"{
+        "dependencies": { "puppeteer-extra-plugin-stealth": "^2.11.2" },
+        "devDependencies": { "alias": "npm:@2captcha/captcha-solver@^1.0.0" },
+        "optionalDependencies": { "gitdep": "https://github.com/org/capsolver.git#main" },
+        "bundledDependencies": ["nopecha"],
+        "overrides": { "anticaptcha": "1.0.0" },
+        "resolutions": { "capsolver-npm": "1.0.0" },
+        "pnpm": { "overrides": { "playwright-stealth": "1.0.0" } }
+    }"#;
+    let mut pv = Vec::new();
+    scan_package_json_for_bot_walls(bad_pkg, "app/package.json", &mut pv);
+    assert_eq!(pv.len(), 7, "{pv:?}");
+    assert!(has(&pv, R::BotWallsWebDeps));
+
+    let mut bad_json = Vec::new();
+    scan_package_json_for_bot_walls("{broken", "app/package.json", &mut bad_json);
+    assert_eq!(bad_json.len(), 1);
+    assert!(has(&bad_json, R::BotWallsWebDeps));
+
+    let dup_pkg =
+        r#"{"dependencies":{"puppeteer-stealth":"1.0.0"},"dependencies":{"serde":"1.0.0"}}"#;
+    let mut dv = Vec::new();
+    scan_package_json_for_bot_walls(dup_pkg, "app/package.json", &mut dv);
+    assert!(dv.is_empty(), "last-wins JSON.parse parity: {dv:?}");
+
+    let pnpm_lock = concat!(
+        "packages:\n",
+        "  2captcha@1.0.0:\n",
+        "  /@2captcha/captcha-solver@1.2.0:\n",
+        "  alias@1.0.0:\n",
+        "    version: npm:capmonster@1.0.0\n",
+        "  spec-alias:\n",
+        "    specifier: npm:nopecha@1.0.0\n",
+    );
+    let mut plv = Vec::new();
+    scan_web_lockfile_for_bot_walls(pnpm_lock, "app/pnpm-lock.yaml", &mut plv);
+    assert_eq!(plv.len(), 4, "{plv:?}");
+
+    let pkg_lock = r#"{"packages":{"node_modules/fingerprint-injector":{"version":"1.0.0"},"node_modules/safe-alias":{"name":"puppeteer-extra-plugin-stealth","version":"2.11.2"}},"dependencies":{"anticaptcha":{"version":"1.0.0"}}}"#;
+    let mut nlv = Vec::new();
+    scan_web_lockfile_for_bot_walls(pkg_lock, "app/package-lock.json", &mut nlv);
+    assert_eq!(nlv.len(), 3, "{nlv:?}");
+
+    let yarn_lock = "\"safe@^1.0.0, deathbycaptcha@^1.0.0\":\n  version \"1.0.0\"\n";
+    let mut ylv = Vec::new();
+    scan_web_lockfile_for_bot_walls(yarn_lock, "app/yarn.lock", &mut ylv);
+    assert_eq!(ylv.len(), 1, "{ylv:?}");
+
+    let js_cases: &[(&str, &str, R)] = &[
+        (
+            "import_esm",
+            "import stealth from 'puppeteer-extra-plugin-stealth';\n",
+            R::BotWallsWebDeps,
+        ),
+        (
+            "reexport",
+            "export * from 'rebrowser-playwright/utils';\n",
+            R::BotWallsWebDeps,
+        ),
+        (
+            "require",
+            "const s = require('capsolver');\n",
+            R::BotWallsWebDeps,
+        ),
+        (
+            "require_opt_chain",
+            "const s = require?.('capsolver');\n",
+            R::BotWallsWebDeps,
+        ),
+        (
+            "require_resolve",
+            "const r = require.resolve('nopecha', { paths: ['.'] });\n",
+            R::BotWallsWebDeps,
+        ),
+        (
+            "require_resolve_opt_chain",
+            "const r = require.resolve?.('nopecha', { paths: ['.'] });\n",
+            R::BotWallsWebDeps,
+        ),
+        (
+            "create_require_concat",
+            "const c = createRequire(import.meta.url)('2cap' + 'tcha');\n",
+            R::BotWallsWebDeps,
+        ),
+        (
+            "create_require_opt_chain",
+            "const c = createRequire(import.meta.url)?.('capsolver');\n",
+            R::BotWallsWebDeps,
+        ),
+        (
+            "dynamic_import_opts",
+            "const d = await import('fingerprint-generator', { with: { type: 'json' } });\n",
+            R::BotWallsWebDeps,
+        ),
+        (
+            "import_backslash_newline",
+            "import \"cap\\\nsolver\";\n",
+            R::BotWallsWebDeps,
+        ),
+        (
+            "import_identity_escape",
+            "import \"cap\\solver\";\n",
+            R::BotWallsWebDeps,
+        ),
+        (
+            "define_property_alias",
+            "const nav = window.navigator;\nObject.defineProperty(nav, 'webdriver', { get: () => false });\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "define_properties_proto",
+            "const proto = Object.getPrototypeOf(navigator);\nObject.defineProperties(proto, { webdriver: { get: () => false } });\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "reflect_set",
+            "Reflect.set(Navigator.prototype, 'webdriver', false);\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_assign",
+            "navigator.webdriver = false;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_logical_and_assign",
+            "navigator.webdriver &&= false;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_logical_or_assign",
+            "navigator.webdriver ||= false;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_nullish_assign",
+            "navigator.webdriver ??= false;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_bit_and_assign",
+            "navigator.webdriver &= 0;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_bit_or_assign",
+            "navigator.webdriver |= 0;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_bit_xor_assign",
+            "navigator.webdriver ^= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_add_assign",
+            "navigator.webdriver += 0;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_sub_assign",
+            "navigator.webdriver -= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_mul_assign",
+            "navigator.webdriver *= 0;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_div_assign",
+            "navigator.webdriver /= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_rem_assign",
+            "navigator.webdriver %= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_pow_assign",
+            "navigator.webdriver **= 0;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_shl_assign",
+            "navigator.webdriver <<= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_shr_assign",
+            "navigator.webdriver >>= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "nav_ushr_assign",
+            "navigator.webdriver >>>= 1;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "paren_lhs_assign",
+            "(navigator.webdriver) = false;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "delete_direct",
+            "delete navigator.webdriver;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "delete_paren",
+            "delete (navigator.webdriver);\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "proxy_window_nav",
+            "new Proxy(window.navigator, {});\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "proxy_paren_window_nav",
+            "new Proxy((window.navigator), {});\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "alias_window_nav_assign",
+            "const n = window.navigator;\nn.webdriver = false;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "opt_chain_bracket_define_property",
+            "Object?.['defineProperty'](navigator, 'webdriver', { value: false });\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "opt_chain_call_define_property",
+            "Object.defineProperty?.(navigator, 'webdriver', { value: false });\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "multi_decl_uninit_typed",
+            "let a: number, nav = window.navigator;\nObject.defineProperty(nav, 'webdriver', { get: () => false });\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "multi_decl_destructured",
+            "const { x } = foo, nav = window.navigator;\nnav.webdriver = false;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "delete_bracket",
+            "delete navigator['webdriver'];\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "proxy_nav",
+            "const p = new Proxy(navigator, {});\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "window_chrome",
+            "window.chrome = { runtime: {} };\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "webgl_param",
+            "WebGLRenderingContext.prototype.getParameter = (x) => x === UNMASKED_VENDOR_WEBGL ? 'Intel' : null;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "audio_buffer",
+            "AudioBuffer.prototype.getChannelData = () => new Float32Array();\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "analyser_node",
+            "AnalyserNode.prototype.getFloatFrequencyData = () => {};\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "permissions_query",
+            "Permissions.prototype.query = () => Promise.resolve({ state: 'granted' });\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "computed_exclude_switches",
+            "const opts = { ['excludeSwitches']: ['enable-automation'] };\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "automation_concat",
+            "const args = ['--disable-blink-features=Automation' + 'Controlled'];\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "automation_backslash_newline",
+            "const args = [\"--disable-blink-features=Automation\\\nControlled\"];\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "automation_identity_escape",
+            "const args = [\"--disable-blink-features=Automation\\Controlled\"];\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "self_backslash_newline",
+            "self[\"nav\\\nigator\"][\"web\\\ndriver\"] = false;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "self_identity_escape",
+            "self[\"nav\\igator\"][\"web\\driver\"] = false;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "self_hex_escape",
+            "self['\\x6eavigator']['\\x77ebdriver'] = false;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "tpl_automation_empty_interp",
+            "const args = [`--disable-blink-features=Automation${\"\"}Controlled`];\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "tpl_nav_split_empty_interp",
+            "const s = `nav${\"\"}igator.webdriver = false`;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "tpl_prop_split_empty_interp",
+            "const s = `navigator.${\"\"}webdriver = false`;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "tpl_both_split_empty_interp",
+            "const s = `nav${\"\"}igator.web${\"\"}driver = false`;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "tpl_escaped_backticks",
+            "const s = `Object.defineProperty(navigator, \\`${x}\\`, { value: false })`;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "tpl_nested_interp",
+            "const tpl = `(() => { ${'Object.defineProperty(navigator, \"webdriver\", { value: false })'} })()`;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "tpl_trailing_interp",
+            "const tpl2 = `Object.defineProperty(navigator, ${rest})`;\n",
+            R::BotWallsWebStealthScript,
+        ),
+        (
+            "str_concat_embedded",
+            "const cat = 'Object.define' + 'Property(navigator, \"webdriver\", { value: false })';\n",
+            R::BotWallsWebStealthScript,
+        ),
+    ];
+    for &(name, src, rule) in js_cases {
+        for ext in ["ts", "tsx", "js", "mjs", "cjs"] {
+            let path = format!("app/apps/web/src/probe.{ext}");
+            let mut jv = Vec::new();
+            scan_js_source_for_bot_walls(src, &path, &RepoGuardRules::all(), &mut jv);
+            assert!(
+                has(&jv, rule),
+                "isolated case {name} missed {rule:?} on {path}: {src:?} (got {jv:?})"
+            );
+        }
+    }
+
+    let clean_js =
+        "import { z } from 'zod';\nexport const App = () => <div>{z.string().parse('ok')}</div>;\n";
+    let mut clean_v = Vec::new();
+    scan_js_source_for_bot_walls(
+        clean_js,
+        "app/apps/web/src/clean.tsx",
+        &RepoGuardRules::all(),
+        &mut clean_v,
+    );
+    assert!(clean_v.is_empty(), "{clean_v:?}");
+}
+
+#[test]
+fn bot_walls_surface3_enforced_by_repo_guards_cli_and_rule_disabling() {
+    let repo = TempRepo::new("bot-walls-surface3-e2e");
+    repo.git(&["init", "-b", "main"]);
+    repo.write(
+        "app/package.json",
+        "{\"name\":\"web\",\"dependencies\":{\"zod\":\"3.0.0\"}}\n",
+    );
+    repo.write("app/pnpm-lock.yaml", "packages:\n  zod@3.0.0:\n");
+    repo.write("app/apps/web/src/index.ts", "export const ok = 1;\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+
+    repo.write(
+        "app/package.json",
+        "{\"name\":\"web\",\"dependencies\":{\"puppeteer-extra-plugin-stealth\":\"1.0.0\"}}\n",
+    );
+    repo.write(
+        "app/apps/web/src/index.ts",
+        "export const run = () => { Object.defineProperty(navigator, 'webdriver', { get: () => false }); };\n",
+    );
+    repo.write(
+        "app/apps/web/e2e/ignore.spec.ts",
+        "import 'puppeteer-extra-plugin-stealth';\nObject.defineProperty(navigator, 'webdriver', { get: () => false });\n",
+    );
+    repo.write(
+        "server-rs/crates/demo/tests/fixture.js",
+        "import 'puppeteer-extra-plugin-stealth';\nnavigator.webdriver = false;\n",
+    );
+    repo.write(
+        "server-rs/crates/demo/tests/package.json",
+        "{\"dependencies\":{\"puppeteer-extra-plugin-stealth\":\"1.0.0\"}}\n",
+    );
+
+    let mut all_v = Vec::new();
+    let cfg = RepoGuardConfig::new(repo.path().to_path_buf(), "main".to_string(), false);
+    check_repo_guards(&cfg, &mut all_v).expect("check_repo_guards");
+    assert!(all_v.iter().all(|v| !v.path.contains("/e2e/")));
+    assert!(
+        all_v.iter().all(|v| !v.path.contains("/tests/")),
+        "Rust test fixtures must not trigger web guards: {all_v:?}"
+    );
+    for rule in [R::BotWallsWebDeps, R::BotWallsWebStealthScript] {
+        assert!(has(&all_v, rule), "missing {rule:?}: {all_v:?}");
+        let mut dis = cfg.clone();
+        dis.rules = RepoGuardRules::all().without(rule);
+        let mut dv = Vec::new();
+        check_repo_guards(&dis, &mut dv).expect("disabled");
+        assert!(!has(&dv, rule), "{rule:?} still fired when disabled");
+    }
+
+    let mut web_only_cfg = cfg.clone();
+    web_only_cfg.rules = RepoGuardRules::all()
+        .without(R::BotWallsCargoDeps)
+        .without(R::BotWallsRustCdpInjection);
+    repo.write("tools/probe.js", "import 'capsolver';\n");
+    let mut web_only_v = Vec::new();
+    check_repo_guards(&web_only_cfg, &mut web_only_v).expect("web-only check");
+    assert!(
+        web_only_v
+            .iter()
+            .any(|v| v.path == "tools/probe.js" && v.rule == R::BotWallsWebDeps.as_str()),
+        "tools/ web scan must be decoupled from Rust/Cargo rules: {web_only_v:?}"
+    );
+
+    let root = repo.path().to_str().expect("utf8");
+    let base_only = run_cli(&["--repo-root", root, "--base", "main"]);
+    assert_eq!(base_only.status.code(), Some(1));
+    let base_err = String::from_utf8_lossy(&base_only.stderr);
+    assert!(
+        base_err.contains("bot-walls-web-deps")
+            && base_err.contains("bot-walls-web-stealth-script"),
+        "{base_err}"
+    );
+
+    repo.git(&["add", "app/apps/web/src/index.ts"]);
+    let staged_only = run_cli(&["--repo-root", root, "--staged"]);
+    assert_eq!(staged_only.status.code(), Some(1));
+    let staged_err = String::from_utf8_lossy(&staged_only.stderr);
+    assert!(
+        staged_err.contains("bot-walls-web-stealth-script")
+            && !staged_err.contains("bot-walls-web-deps"),
+        "{staged_err}"
+    );
+}
+
+#[test]
+fn bot_walls_comparisons_and_opt_generic_calls_are_clean() {
+    let benign_cases = [
+        ("eq", "if (navigator.webdriver == false) {}\n"),
+        ("strict_eq", "if (navigator.webdriver === false) {}\n"),
+        ("neq", "if (navigator.webdriver != true) {}\n"),
+        ("strict_neq", "if (navigator.webdriver !== true) {}\n"),
+        ("lte", "if (navigator.webdriver <= 1) {}\n"),
+        ("gte", "if (navigator.webdriver >= 0) {}\n"),
+        (
+            "proxy_opt_chain_call",
+            "const p = new Proxy(serialize?.(window.navigator), {});\n",
+        ),
+        (
+            "proxy_generic_call",
+            "const p = new Proxy(wrap<Foo>(window.navigator), {});\n",
+        ),
+        (
+            "delete_opt_chain_call",
+            "delete fn?.(navigator.webdriver);\n",
+        ),
+        (
+            "delete_generic_call",
+            "delete fn<Foo>(navigator.webdriver);\n",
+        ),
+        ("delete_paren_call", "delete (fn)(navigator.webdriver);\n"),
+        (
+            "alias_opt_chain_call",
+            "const ua = readUserAgent?.(window.navigator);\nua.webdriver = false;\nnew Proxy(ua, {});\n",
+        ),
+        (
+            "alias_generic_call",
+            "const ua = readUserAgent<string>(window.navigator);\nua.webdriver = false;\nnew Proxy(ua, {});\n",
+        ),
+    ];
+    for (name, src) in benign_cases {
+        for ext in ["ts", "tsx", "js", "mjs", "cjs"] {
+            let path = format!("app/apps/web/src/{name}.{ext}");
+            let mut v = Vec::new();
+            scan_js_source_for_bot_walls(src, &path, &RepoGuardRules::all(), &mut v);
+            assert!(v.is_empty(), "{name} on {path} falsely flagged: {v:?}");
+        }
+    }
+}
+
+#[test]
+fn bot_walls_changed_mode_ignores_test_dir_web_manifests() {
+    let repo = TempRepo::new("bot-walls-test-manifests");
+    repo.git(&["init", "-b", "main"]);
+    repo.write("app/package.json", "{\"name\":\"web\"}\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+
+    repo.write(
+        "server-rs/crates/demo/tests/package.json",
+        "{\"dependencies\":{\"puppeteer-extra-plugin-stealth\":\"1.0.0\"}}\n",
+    );
+    repo.write(
+        "app/apps/web/e2e/package.json",
+        "{\"dependencies\":{\"puppeteer-extra-plugin-stealth\":\"1.0.0\"}}\n",
+    );
+    repo.write(
+        "app/apps/web/tests/pnpm-lock.yaml",
+        "packages:\n  puppeteer-extra-plugin-stealth@1.0.0:\n",
+    );
+    repo.write(
+        "app/apps/web/__tests__/package-lock.json",
+        "{\"packages\":{\"node_modules/puppeteer-extra-plugin-stealth\":{}}}\n",
+    );
+    repo.git(&["add", "."]);
+
+    let root = repo.path().to_str().expect("utf8");
+    for args in [
+        &["--repo-root", root, "--staged"][..],
+        &["--repo-root", root, "--base", "main"][..],
+        &[
+            "--repo-root",
+            root,
+            "--check-repo-guards",
+            "--repo-guards-base",
+            "main",
+        ][..],
+    ] {
+        let out = run_cli(args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    repo.write(
+        "app/package.json",
+        "{\"name\":\"web\",\"dependencies\":{\"puppeteer-extra-plugin-stealth\":\"1.0.0\"}}\n",
+    );
+    repo.git(&["add", "app/package.json"]);
+    let prod_out = run_cli(&["--repo-root", root, "--staged"]);
+    assert_eq!(prod_out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&prod_out.stderr);
+    assert!(err.contains("app/package.json"), "{err}");
+    assert!(
+        !err.contains("/tests/") && !err.contains("/e2e/") && !err.contains("/__tests__/"),
+        "{err}"
     );
 }
