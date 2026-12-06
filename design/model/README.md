@@ -11,9 +11,11 @@
 - `factory_loop_output.txt`: `factory_loop_model`의 출력이다.
 - `src/bin/failover_model.rs`: 복수 계정 페일오버 안 B 상태 기계(`F1`–`F7`, 4개 교차 단계 전이, 변이 15개)다(`SPEC/CONTRACTS.md` §26.7, `ADR-0028`, #322).
 - `failover_output.txt`: `failover_model`의 출력이다.
+- `src/bin/session_failover_model.rs`: 세션 복수 계정 페일오버 상태 기계(`F1`–`F7` + `POST /api/sessions/:id/switch-account`, `AccountChanged` 재시드, 세션 자동 페일오버 루프, `allBackupsLimited`, 변이 17개)다(`SPEC/CONTRACTS.md` §26.7, `ADR-0028`, `s26-7` PR 2b).
+- `session_failover_output.txt`: `session_failover_model`의 출력이다.
 - `src/bin/resume_reseed_model.rs`: 1:1 봇 `--resume` 선행 삭제(pre-clear)·에포크 펜스·`TurnOrderRegistry` 직렬화·재시드 프로토콜 모델(`V1`–`V7`, 변이 8개)이다.
 - `src/bin/stream_fanout_model.rs`: 실시간 스트림 팬아웃(구독-선행 리플레이·페이지 배출·Lagged 복구), 단조 `estop_epoch`, `TerminalProgressGate`, 유한 봇 세마포어 4개 상태 기계(변이 16개)다.
-- `coverage.tsv`: 전체 9개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
+- `coverage.tsv`: 전체 10개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
 
 ## 실행
@@ -203,6 +205,25 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin failover_mode
 | `F7` 하위 에이전트 페일오버 이력·정책 상속 | `bot_chat_runner.rs`: `run_subagent_fanout_and_synthesis` (`let mut pool_owned = pool.clone()`), `run_single_subagent_task`; `account_failover_bot_e2e.rs`: `subagent_task_respects_same_provider_opt_in_gate` |
 | 실제 코드 반례 재현 시험(`#322` R1 B1) | `bot_chat_runner.rs`: `turn_failover_history_blocks_cross_phase_reentry_into_opt_in_off_provider`; `account_failover_bot_e2e.rs`: `cross_phase_proactive_to_reactive_failover_blocks_opt_in_off_provider_reentry`, `deep_drill_cross_phase_failover_blocks_opt_in_off_reentry_and_formats_cross_provider_copy` |
 
+## 세션 복수 계정 페일오버 모델 (`src/bin/session_failover_model.rs`, `s26-7` PR 2b)
+
+세션 수동 전환(`POST /api/sessions/:id/switch-account`), `AccountChanged` 1회 재시드(`--resume` 비우기 및 재시드 소비), 세션 자동 페일오버 루프(`usage_limit_reached`, opt-in 관문, `AFDESK_B_OFF=1`, 쿨다운 기록, 홉 상한), `allBackupsLimited` 종료 및 `provider.failover` 발행 순서 불변식(`F1`–`F7`)을 전수 검증한다. `src/lib.rs`의 탐색기(`explore`, `found`, `report`)를 공유한다.
+
+```sh
+cargo run --release --locked --manifest-path design/model/Cargo.toml --bin session_failover_model > /tmp/sfo.txt; echo "rc=$?"
+diff -u /tmp/sfo.txt design/model/session_failover_output.txt && echo SAME
+cargo test --locked --manifest-path design/model/Cargo.toml --bin session_failover_model
+```
+
+| 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
+|---|---|---|---|---|---|
+| 1 | 세션 복수 계정 페일오버 상태 기계(`switch-account` 수동 전환 허용 목록·opt-in·`AFDESK_B_OFF=1` 관문, `AccountChanged` 1회 재시드·`anchor_floor_position`·동시 전환 identity 가드 및 `--resume` 교차 계정 누수 차단, 자동 페일오버 홉 상한·이력·쿨다운 보존, `allBackupsLimited` 즉시 중단 및 DB 오류·커밋 전 오발행 금지) | 5,877 | 9,398 | F1 F2 F3 F4 F5 F6 F7 (반례 0, 순환 0) | 17 / 17 |
+
+### 커버리지 기록 (`session_failover_model`, `coverage.tsv`)
+
+- 기준 베이스라인(`b60594095`)의 `settings.rs`, `write_sessions.rs`, `account_failover.rs`, `session_runner.rs`, `sessions_inbox_orch.rs`를 `design/model/coverage.tsv`에 등록해 `s26-7-server-b` 병합 시 `check_model_drift`가 변경분을 감지하고 동기화 갱신하도록 연결했다.
+- `a11e6de46` Neon R1 대비 발견된 모델 반례 4종은 각각 `mut_f2_manual_untargeted_ignores_opt_in`·`mut_f2_manual_untargeted_ignores_class_b_off`(`account_failover.rs:490-505` 무지정 `switch-account` opt-in/`AFDESK_B_OFF=1` 우회), `mut_f3_manual_switch_ignores_allowlist`(`account_failover.rs:418,471-505` `backupAccountIds` 허용 목록 우회), `mut_f7_stale_anchor_floor_on_failover`(`session_runner.rs:6674` `anchor_floor_position=0` 중복 재주입), `mut_f7_unconditional_reseed_clear`(`session_runner.rs:6352` 동시 전환 시 identity 미확인 재시드 표지 삭제), `mut_f4_db_error_emits_false_all_limited`(`session_runner.rs:6557` DB 오류 시 거짓 `allBackupsLimited=true` 발행) 변이로 고정했다.
+
 ## 1:1 봇 재시드 모델 (`src/bin/resume_reseed_model.rs`)
 
 1:1 봇 대화의 선행 삭제(pre-clear) fail-safe `--resume` 재시드 프로토콜(`V1`–`V7`, 변이 8개)을 검증한다.
@@ -233,7 +254,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin stream_fanout_
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
-`design/model/coverage.tsv`가 저장소의 모든 9개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
+`design/model/coverage.tsv`가 저장소의 모든 10개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
 
 ```sh
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
@@ -252,6 +273,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `failover_model` | `20a66f477` | `af-desk-db/src/settings.rs`, `account_failover.rs`, `bot_chat_runner.rs`, `tests/account_failover_bot_e2e.rs` | `is_bot_failover_candidate_allowed`, `TurnFailoverHistory::record`, `run_bot_passes` | 없음 | 동기화됨 |
 | `resume_reseed_model` | `1837b60db` | `af-desk-db/src/write_bots.rs`, `af-desk-db/tests/bot_resume_reseed.rs`, `bot_chat_runner.rs`, `turn_order.rs`, `tests/bot_resume_reseed_e2e.rs` | `consume_bot_conversation_resume_token`, `complete_bot_chat_message_and_rotate_resume`, `TurnOrderRegistry` | 없음 | 동기화됨 |
 | `stream_fanout_model` | `1837b60db` | `event_hub.rs`, `realtime/{sse_streams,ws_hub}.rs`, `af-desk-db/src/write_bots.rs`, `bot_chat_runner.rs`, `tests/stream_drain_resilience.rs` | `Batch4State::subscribe`, `handle_ag_ui_stream`, `TerminalProgressGate`, `set_estop`, `shared_bot_turn_semaphore` | 없음 | 동기화됨 |
+| `session_failover_model` | `b60594095` | `af-desk-db/src/settings.rs`, `af-desk-db/src/write_sessions.rs`, `account_failover.rs`, `session_runner.rs`, `routes_batch3/sessions_inbox_orch.rs` | `AccountFailoverSettingsData::is_auto_switch_enabled`, `is_class_b_account_failover_disabled`, `is_account_rate_limited`, `set_account_rate_limit`, `build_failover_event_payload`, `update_session`, `clear_session_resume_token`, `complete_session_turn_with_params`, `resolve_session_resume_decision`, `spawn_session_turn`, `dispatch_session_turn_action` | 없음 | 동기화됨 (`b60594095`) |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
