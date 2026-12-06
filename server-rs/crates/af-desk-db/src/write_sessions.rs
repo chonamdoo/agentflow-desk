@@ -212,7 +212,6 @@ fn resolve_subdir_within_worktree(wt: &str, candidate_cwd: &str) -> Option<Strin
     )
 }
 
-/// Returns `true` when `cwd` matches or resides inside `worktree`, either lexically or canonically on disk.
 pub fn worktree_path_covers_cwd(worktree: &str, cwd: &str) -> bool {
     if worktree_paths_match(worktree, cwd) {
         return true;
@@ -239,7 +238,6 @@ pub fn is_placeholder_session_cwd(raw: &str) -> bool {
     trimmed.is_empty() || trimmed == "."
 }
 
-/// Resolves the effective working directory for a session, preserving explicit subdirectories canonically inside `worktree_path`.
 pub fn resolve_session_cwd_from_project(
     worktree_path: Option<&str>,
     session_cwd: &str,
