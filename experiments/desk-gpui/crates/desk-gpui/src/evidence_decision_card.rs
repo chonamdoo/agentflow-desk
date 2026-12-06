@@ -1,0 +1,637 @@
+use std::collections::{BTreeMap, HashMap};
+
+use desk_protocol::decision_evidence::{
+    EVIDENCE_OUTPUT_DISPLAY_LINES, MAX_EVIDENCE_LINE, validate_file_line_path,
+    validate_readonly_web_url,
+};
+use desk_protocol::{
+    CardEvidence, EvidenceClaim, EvidenceItem, GenUiOption, OptionClaims, Recommendation,
+    RoomActionKind, RoomActionProposalOption, RoomCardEvidenceState, RoomOwnerCard, UnverifiedItem,
+};
+use gpui::{Div, FontWeight, ParentElement, Styled, div, px, rgb, rgba};
+
+use crate::theme::{
+    MONO_FONT_FAMILY, ThemePalette, dashed_unfilled_pill, genui, neutral_chip, radius, space,
+    type_scale, well_surface,
+};
+
+pub const EVIDENCE_PROVENANCE_NOTICE_KO: &str = "에이전트 제시 근거 · 호스트는 형식만 확인";
+pub const ROOM_MISSING_EVIDENCE_NOTICE_KO: &str = "근거 미제시";
+pub const SECTION_IMPACT_KO: &str = "영향 범위";
+pub const SECTION_PROS_KO: &str = "장점";
+pub const SECTION_CONS_KO: &str = "단점";
+pub const RECOMMENDATION_BADGE_KO: &str = "추천";
+pub const UNVERIFIED_HEADING_KO: &str = "[미확인]";
+
+const MAX_SOURCE_CHIP_OPTION_CHARS: usize = 18;
+const MAX_UNKNOWN_KIND_CHIP_CHARS: usize = 24;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceChipView {
+    pub kind_label: String,
+    pub primary_line: String,
+    pub title_line: Option<String>,
+    pub output_lines: Vec<String>,
+    pub note_line: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormattedClaimView {
+    pub text: String,
+    pub evidence: Vec<EvidenceChipView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecommendationView {
+    pub option_label: String,
+    pub reason: String,
+    pub evidence: Vec<EvidenceChipView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnverifiedRowView {
+    pub source_chip: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct GenUiDecisionEvidenceRef<'a> {
+    pub evidence: &'a CardEvidence,
+    pub block_claims: &'a OptionClaims,
+}
+
+pub struct RoomDecisionEvidenceContext {
+    pub state: RoomCardEvidenceState,
+    pub labels: HashMap<String, String>,
+    pub evidence: CardEvidence,
+    pub option_claims: BTreeMap<String, OptionClaims>,
+}
+
+fn has_valid_evidence_object(card: &RoomOwnerCard) -> bool {
+    match card.evidence_json.as_ref() {
+        Some(serde_json::Value::Object(_)) => true,
+        Some(serde_json::Value::String(raw)) => serde_json::from_str::<serde_json::Value>(raw)
+            .ok()
+            .is_some_and(|v| v.is_object()),
+        _ => false,
+    }
+}
+
+impl RoomDecisionEvidenceContext {
+    pub fn from_card(
+        card: &RoomOwnerCard,
+        options: &[(RoomActionKind, RoomActionProposalOption)],
+    ) -> Self {
+        let raw_state = card.evidence_state();
+        let state = if raw_state == RoomCardEvidenceState::MissingEvidence
+            && !has_valid_evidence_object(card)
+        {
+            RoomCardEvidenceState::Legacy
+        } else {
+            raw_state
+        };
+        let mut labels = HashMap::new();
+        let mut option_claims = BTreeMap::new();
+        let evidence = if state == RoomCardEvidenceState::Present {
+            for (kind, opt) in options {
+                let key = sanitize_single_line_text(&opt.option_id);
+                if !key.is_empty() {
+                    labels
+                        .entry(key)
+                        .or_insert_with(|| kind.display_label().to_string());
+                }
+            }
+            for (raw_id, claims) in card.parsed_option_claims() {
+                let key = sanitize_single_line_text(&raw_id);
+                if !key.is_empty() {
+                    option_claims.entry(key).or_insert(claims);
+                }
+            }
+            card.parsed_evidence()
+        } else {
+            CardEvidence::default()
+        };
+        Self {
+            state,
+            labels,
+            evidence,
+            option_claims,
+        }
+    }
+
+    pub fn recommended_option_id(&self) -> Option<String> {
+        valid_recommended_option_id(&self.evidence, &self.labels)
+    }
+}
+
+fn is_hidden(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn clean_chars(raw: &str, nl_space: bool) -> String {
+    raw.chars()
+        .map(|c| {
+            if c == '\t' || (nl_space && matches!(c, '\n' | '\r')) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|&c| !c.is_control() && !is_hidden(c))
+        .collect()
+}
+
+pub fn sanitize_single_line_text(raw: &str) -> String {
+    clean_chars(raw, true).trim().to_string()
+}
+
+pub fn format_command_output_lines(raw: &str) -> Vec<String> {
+    let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = norm
+        .split('\n')
+        .map(|l| clean_chars(l, false).trim_end().to_string())
+        .collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    if lines.len() > EVIDENCE_OUTPUT_DISPLAY_LINES {
+        lines.truncate(EVIDENCE_OUTPUT_DISPLAY_LINES);
+        if let Some(last) = lines.last_mut()
+            && !last.ends_with('…')
+        {
+            last.push('…');
+        }
+    }
+    lines
+}
+
+fn trunc(raw: &str, max: usize) -> String {
+    if raw.chars().count() <= max {
+        return raw.to_string();
+    }
+    format!(
+        "{}…",
+        raw.chars().take(max.saturating_sub(1)).collect::<String>()
+    )
+}
+
+fn opt_clean(v: Option<&String>) -> Option<String> {
+    v.map(|s| sanitize_single_line_text(s))
+        .filter(|s| !s.is_empty())
+}
+
+fn label_for(labels: &HashMap<String, String>, id: String) -> String {
+    opt_clean(labels.get(&id)).unwrap_or(id)
+}
+
+pub fn is_safe_evidence_link_url(raw: &str) -> bool {
+    validate_readonly_web_url(raw).is_ok()
+}
+
+pub fn format_evidence_item(item: &EvidenceItem) -> Option<EvidenceChipView> {
+    let mut c = EvidenceChipView {
+        kind_label: String::new(),
+        primary_line: String::new(),
+        title_line: None,
+        output_lines: Vec::new(),
+        note_line: opt_clean(item.note.as_ref()),
+    };
+    match item.kind.as_str() {
+        "file_line" => {
+            let p = item.path.as_deref().and_then(validate_file_line_path)?;
+            let l = item.line.filter(|n| (1..=MAX_EVIDENCE_LINE).contains(n))?;
+            c.kind_label = "파일".into();
+            c.primary_line = match item.line_end {
+                Some(e) if e > l && e <= MAX_EVIDENCE_LINE => format!("{p}:{l}-{e}"),
+                Some(e) if e == l => format!("{p}:{l}"),
+                Some(_) => return None,
+                None => format!("{p}:{l}"),
+            };
+        }
+        "command_output" => {
+            let cmd = opt_clean(item.command.as_ref())?;
+            let out = item
+                .output
+                .as_deref()
+                .map(format_command_output_lines)
+                .filter(|v| !v.is_empty())?;
+            c.kind_label = "명령".into();
+            c.primary_line = format!("$ {cmd}");
+            c.output_lines = out;
+        }
+        "measured_value" => {
+            let (m, v) = (
+                opt_clean(item.metric.as_ref())?,
+                opt_clean(item.value.as_ref())?,
+            );
+            c.kind_label = "실측".into();
+            c.primary_line = format!("{m} = {v}");
+        }
+        "link" => {
+            let u = item
+                .url
+                .as_deref()
+                .filter(|s| is_safe_evidence_link_url(s))?;
+            c.kind_label = "링크".into();
+            c.primary_line = sanitize_single_line_text(u);
+            c.title_line = opt_clean(item.title.as_ref());
+        }
+        raw => {
+            let k = sanitize_single_line_text(raw);
+            if k.is_empty() {
+                return None;
+            }
+            c.kind_label = trunc(&k, MAX_UNKNOWN_KIND_CHIP_CHARS);
+        }
+    }
+    Some(c)
+}
+
+pub fn format_claims(claims: &[EvidenceClaim]) -> Vec<FormattedClaimView> {
+    claims
+        .iter()
+        .filter_map(|c| {
+            let text = sanitize_single_line_text(&c.text);
+            let evidence: Vec<_> = c.evidence.iter().filter_map(format_evidence_item).collect();
+            (!text.is_empty() && !evidence.is_empty())
+                .then_some(FormattedClaimView { text, evidence })
+        })
+        .collect()
+}
+
+pub fn build_recommendation_view(
+    rec: &Recommendation,
+    labels: &HashMap<String, String>,
+) -> Option<RecommendationView> {
+    let id = sanitize_single_line_text(&rec.option_id);
+    let reason = sanitize_single_line_text(&rec.reason);
+    let evidence: Vec<_> = rec
+        .evidence
+        .iter()
+        .filter_map(format_evidence_item)
+        .collect();
+    if id.is_empty() || reason.is_empty() || evidence.is_empty() || !labels.contains_key(&id) {
+        return None;
+    }
+    Some(RecommendationView {
+        option_label: label_for(labels, id),
+        reason,
+        evidence,
+    })
+}
+
+pub fn valid_recommended_option_id(
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+) -> Option<String> {
+    evidence.recommendation.as_ref().and_then(|r| {
+        build_recommendation_view(r, labels)?;
+        Some(sanitize_single_line_text(&r.option_id))
+    })
+}
+
+pub fn format_unverified_row(
+    item: &UnverifiedItem,
+    labels: &HashMap<String, String>,
+) -> Option<UnverifiedRowView> {
+    let base = sanitize_single_line_text(&item.text);
+    if base.is_empty() {
+        return None;
+    }
+    let opt = opt_clean(item.option_id.as_ref())
+        .map(|id| trunc(&label_for(labels, id), MAX_SOURCE_CHIP_OPTION_CHARS));
+    let fld = match item.field.as_deref() {
+        Some("impact") => Some(SECTION_IMPACT_KO),
+        Some("pros") => Some(SECTION_PROS_KO),
+        Some("cons") => Some(SECTION_CONS_KO),
+        Some("recommendation") => Some(RECOMMENDATION_BADGE_KO),
+        _ => None,
+    };
+    let source_chip = match (opt, fld) {
+        (Some(o), Some(f)) => Some(format!("{o} · {f}")),
+        (Some(o), None) => Some(o),
+        (None, Some(f)) => Some(f.into()),
+        (None, None) => None,
+    };
+    let text = match item.code.as_deref() {
+        Some("invalid_evidence") => format!("{base} (근거 형식 오류)"),
+        Some("option_mismatch") => format!("{base} (추천 대상 옵션 없음)"),
+        Some("evidence_rejected") => format!("{base} (근거 구조 오류로 전체 제외)"),
+        _ => base,
+    };
+    Some(UnverifiedRowView { source_chip, text })
+}
+
+pub fn format_unverified_overflow(overflow: u32) -> Option<String> {
+    (overflow > 0).then(|| format!("외 {overflow}건"))
+}
+
+pub fn build_genui_option_labels(options: &[GenUiOption]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for o in options {
+        let key = sanitize_single_line_text(&o.id);
+        if !key.is_empty() {
+            map.entry(key).or_insert_with(|| o.title.clone());
+        }
+    }
+    map
+}
+
+pub fn genui_choice_has_evidence(
+    options: &[GenUiOption],
+    ev: GenUiDecisionEvidenceRef<'_>,
+) -> bool {
+    !ev.evidence.is_empty()
+        || !ev.block_claims.is_empty()
+        || options
+            .iter()
+            .any(|o| !o.impact.is_empty() || !o.pros.is_empty() || !o.cons.is_empty())
+}
+
+pub fn genui_form_has_evidence(ev: GenUiDecisionEvidenceRef<'_>) -> bool {
+    !ev.block_claims.is_empty()
+        || !ev.evidence.unverified.is_empty()
+        || ev.evidence.unverified_overflow > 0
+}
+
+#[derive(Clone, Copy)]
+enum Tone {
+    Ui,
+    Xs2,
+    Xs3,
+    Mono,
+}
+
+fn col(g: f32) -> Div {
+    div().w_full().flex().flex_col().gap(px(g))
+}
+
+fn wrap_row(g: f32) -> Div {
+    div().w_full().flex().flex_wrap().gap(px(g))
+}
+
+fn well_sm(p: &ThemePalette) -> Div {
+    well_surface(p)
+        .w_full()
+        .px(px(space::S2U))
+        .py(px(space::S1U))
+        .rounded(px(radius::SM))
+}
+
+fn clamp1(el: Div) -> Div {
+    el.overflow_hidden().line_clamp(1).text_ellipsis()
+}
+
+fn tbox(s: String, tone: Tone, c: u32) -> Div {
+    let (fam, sz, lh) = match tone {
+        Tone::Ui => (type_scale::FONT_SANS, type_scale::UI, type_scale::LH_UI),
+        Tone::Xs2 => (type_scale::FONT_SANS, type_scale::XS2, type_scale::LH_XS2),
+        Tone::Xs3 => (type_scale::FONT_SANS, type_scale::XS3, type_scale::LH_XS3),
+        Tone::Mono => (MONO_FONT_FAMILY, type_scale::XS2, type_scale::LH_XS2),
+    };
+    div()
+        .font_family(fam)
+        .text_size(px(sz))
+        .line_height(px(lh))
+        .text_color(rgb(c))
+        .child(s)
+}
+
+fn flex_ui(s: String, c: u32) -> Div {
+    tbox(s, Tone::Ui, c)
+        .flex_1()
+        .min_w(px(space::S9U))
+        .max_w_full()
+}
+
+fn mono(s: String, c: u32) -> Div {
+    clamp1(tbox(s, Tone::Mono, c).w_full())
+}
+
+pub fn render_recommendation_badge(p: &ThemePalette) -> Div {
+    tbox(RECOMMENDATION_BADGE_KO.into(), Tone::Xs2, p.fg)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .px(px(space::S1_5U))
+        .py(px(space::S0_5U))
+        .rounded(px(radius::PILL))
+        .bg(p.tint_bg(p.ember))
+        .border_1()
+        .border_color(p.tint_border(p.ember))
+        .font_weight(FontWeight::SEMIBOLD)
+}
+
+fn render_evidence_chip(chip: &EvidenceChipView, p: &ThemePalette, indented: bool) -> Div {
+    let mut surf = well_sm(p)
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap(px(space::S1_5U))
+        .child(neutral_chip(p, chip.kind_label.clone()));
+    let has_body = chip.title_line.is_some()
+        || !chip.primary_line.is_empty()
+        || !chip.output_lines.is_empty()
+        || chip.note_line.is_some();
+    if has_body {
+        let mut body = div()
+            .flex_1()
+            .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
+            .max_w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(space::S0_5U));
+        if let Some(t) = &chip.title_line {
+            body = body.child(clamp1(tbox(t.clone(), Tone::Xs2, p.fg3).w_full()));
+        }
+        if !chip.primary_line.is_empty() {
+            body = body.child(mono(chip.primary_line.clone(), p.fg2));
+        }
+        if !chip.output_lines.is_empty() {
+            let out = div()
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .children(chip.output_lines.iter().map(|l| mono(l.clone(), p.fg2)));
+            body = body.child(out);
+        }
+        if let Some(n) = &chip.note_line {
+            body = body.child(tbox(n.clone(), Tone::Xs2, p.fg3).w_full());
+        }
+        surf = surf.child(body);
+    }
+    if indented {
+        div().w_full().pl(px(space::S3U)).child(surf)
+    } else {
+        surf
+    }
+}
+
+fn render_recommendation_block(rec: &RecommendationView, p: &ThemePalette) -> Div {
+    let title = clamp1(flex_ui(rec.option_label.clone(), p.fg)).font_weight(FontWeight::SEMIBOLD);
+    let head = wrap_row(space::S1_5U)
+        .items_center()
+        .child(render_recommendation_badge(p))
+        .child(title);
+    let mut block = col(space::S1_5U)
+        .p(px(space::S2_5U))
+        .mb(px(space::S3U))
+        .rounded(px(radius::MD))
+        .bg(p.tint_bg(p.ember))
+        .border_1()
+        .border_color(p.tint_border(p.ember))
+        .child(head)
+        .child(tbox(rec.reason.clone(), Tone::Ui, p.fg).w_full());
+    if !rec.evidence.is_empty() {
+        let ev = col(space::S1U).children(
+            rec.evidence
+                .iter()
+                .map(|c| render_evidence_chip(c, p, false)),
+        );
+        block = block.child(ev);
+    }
+    block
+}
+
+pub fn render_room_evidence_header(
+    state: RoomCardEvidenceState,
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+    p: &ThemePalette,
+) -> Option<Div> {
+    match state {
+        RoomCardEvidenceState::Legacy => None,
+        RoomCardEvidenceState::MissingEvidence => Some(well_sm(p).child(clamp1(
+            tbox(ROOM_MISSING_EVIDENCE_NOTICE_KO.into(), Tone::Xs2, p.fg3).w_full(),
+        ))),
+        RoomCardEvidenceState::Present => render_genui_evidence_header(evidence, true, labels, p),
+    }
+}
+
+pub fn render_genui_evidence_header(
+    evidence: &CardEvidence,
+    has_evidence: bool,
+    labels: &HashMap<String, String>,
+    p: &ThemePalette,
+) -> Option<Div> {
+    if !has_evidence {
+        return None;
+    }
+    let notice = tbox(EVIDENCE_PROVENANCE_NOTICE_KO.into(), Tone::Xs3, p.fg3)
+        .w_full()
+        .mb(px(space::S1U));
+    let mut header = div().w_full().flex().flex_col().child(notice);
+    if let Some(rec) = evidence
+        .recommendation
+        .as_ref()
+        .and_then(|r| build_recommendation_view(r, labels))
+    {
+        header = header.child(render_recommendation_block(&rec, p));
+    }
+    Some(header)
+}
+
+pub fn render_option_claims_section(claims: &OptionClaims, p: &ThemePalette) -> Option<Div> {
+    let groups = [
+        (SECTION_IMPACT_KO, "◇", p.fg3, format_claims(&claims.impact)),
+        (
+            SECTION_PROS_KO,
+            "+",
+            p.diff_add,
+            format_claims(&claims.pros),
+        ),
+        (
+            SECTION_CONS_KO,
+            "−",
+            p.diff_del,
+            format_claims(&claims.cons),
+        ),
+    ];
+    if groups.iter().all(|(_, _, _, list)| list.is_empty()) {
+        return None;
+    }
+    let mut box_el = col(space::S1_5U).mt(px(space::S2U));
+    for (label, glyph, color, list) in &groups {
+        if list.is_empty() {
+            continue;
+        }
+        let heading = tbox((*label).into(), Tone::Xs2, p.fg3)
+            .w_full()
+            .font_weight(FontWeight::SEMIBOLD);
+        let sec = col(space::S1U)
+            .child(heading)
+            .children(list.iter().map(|c| {
+                let g = tbox((*glyph).into(), Tone::Ui, *color)
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::SEMIBOLD);
+                let row = div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(space::S1_5U))
+                    .child(g)
+                    .child(flex_ui(c.text.clone(), p.fg2));
+                col(space::S1U).child(row).children(
+                    c.evidence
+                        .iter()
+                        .map(|ch| render_evidence_chip(ch, p, true)),
+                )
+            }));
+        box_el = box_el.child(sec);
+    }
+    Some(box_el)
+}
+
+pub fn render_unverified_section(
+    evidence: &CardEvidence,
+    labels: &HashMap<String, String>,
+    p: &ThemePalette,
+) -> Option<Div> {
+    let rows: Vec<_> = evidence
+        .unverified
+        .iter()
+        .filter_map(|i| format_unverified_row(i, labels))
+        .collect();
+    let overflow = format_unverified_overflow(evidence.unverified_overflow);
+    if rows.is_empty() && overflow.is_none() {
+        return None;
+    }
+    let head = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .child(dashed_unfilled_pill(p, "?", UNVERIFIED_HEADING_KO));
+    let mut sec = col(space::S1_5U)
+        .mt(px(space::S3U))
+        .pt(px(space::S2_5U))
+        .border_t_1()
+        .border_color(rgba(p.line))
+        .child(head)
+        .children(rows.into_iter().map(|r| {
+            match r.source_chip {
+                Some(src) => wrap_row(space::S1_5U)
+                    .items_start()
+                    .child(neutral_chip(p, src))
+                    .child(flex_ui(r.text, p.fg3)),
+                None => tbox(r.text, Tone::Ui, p.fg3).w_full(),
+            }
+        }));
+    if let Some(line) = overflow {
+        sec = sec.child(tbox(line, Tone::Xs2, p.fg3).w_full());
+    }
+    Some(sec)
+}

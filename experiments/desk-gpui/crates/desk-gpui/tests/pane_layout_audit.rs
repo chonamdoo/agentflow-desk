@@ -21,6 +21,8 @@ mod composer;
 mod connections_pane;
 #[path = "../src/diff_pane.rs"]
 mod diff_pane;
+#[path = "../src/evidence_decision_card.rs"]
+mod evidence_decision_card;
 #[path = "../src/factory_incidents_pane.rs"]
 mod factory_incidents_pane;
 #[path = "../src/genui_view.rs"]

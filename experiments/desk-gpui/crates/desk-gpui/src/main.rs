@@ -18,6 +18,9 @@ mod composer;
 mod connect_wizard_modal;
 mod connections_pane;
 mod diff_pane;
+mod evidence_decision_card;
+#[cfg(test)]
+mod evidence_decision_card_tests;
 mod factory_incidents_pane;
 mod failover_toast;
 mod features;
