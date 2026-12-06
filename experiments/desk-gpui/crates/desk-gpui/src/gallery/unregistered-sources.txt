@@ -10,7 +10,6 @@ composer.rs
 connect_wizard_modal.rs
 connections_pane.rs
 diff_pane.rs
-factory_incidents_pane.rs
 failover_toast.rs
 features/qa/browser_field.rs
 features/qa/browser_frame.rs

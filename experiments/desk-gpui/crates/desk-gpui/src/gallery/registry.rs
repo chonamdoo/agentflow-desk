@@ -86,6 +86,12 @@ screens! {
         frame: Modal,
         required: [Typical, Dense],
     },
+    FactoryAutonomy => {
+        key: "factory.autonomy",
+        entries: fixtures::factory_autonomy::ENTRIES,
+        frame: Center,
+        required: [Typical, Blocked],
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,7 +272,7 @@ navigation_table!(CenterMode, CENTER_MODES, center_mode_screens, {
     HealthStudio => [],
     Reports => [],
     Automations => [],
-    FactoryIncidents => [],
+    FactoryIncidents => [FactoryAutonomy],
     StudiosThink => [],
     Settings => [SettingsGeneral],
     AgentConfig => [],

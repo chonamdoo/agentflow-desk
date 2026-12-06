@@ -37,6 +37,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         default_effort: None,
         autonomy: None,
         autonomy_mode: "assisted".to_string(),
+        factory_limits: None,
         pinned: true,
         sort_order: 0,
         kind: "github".to_string(),

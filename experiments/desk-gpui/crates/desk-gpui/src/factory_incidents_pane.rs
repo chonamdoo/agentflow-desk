@@ -110,6 +110,154 @@ pub const fn autonomy_mode_description_ko(mode: FactoryAutonomyMode) -> &'static
     }
 }
 
+pub const DAILY_BUDGET_LABEL_KO: &str = "일일 예산 (USD)";
+pub const DAILY_BUDGET_HELPER_KO: &str = "하루 동안 공장이 새 작업을 시작할 수 있는 비용 한도예요. 넘으면 새 작업만 멈추고, 다음 자정에 풀려요.";
+pub const DAILY_BUDGET_SAVE_BUTTON_KO: &str = "예산 저장";
+pub const DAILY_BUDGET_GATE_HINT_KO: &str = "공장 모드를 켜려면 일일 예산을 먼저 저장해 주세요.";
+pub const DAILY_BUDGET_REQUIRED_ERROR_KO: &str = "일일 예산이 없어 공장 모드를 켤 수 없어요.";
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DailyBudgetInputState {
+    Empty,
+    Valid(f64),
+    Invalid,
+}
+
+pub fn is_valid_daily_budget_usd(value: f64) -> bool {
+    value.is_finite() && value > 0.0
+}
+
+pub fn parse_daily_budget_input(raw: &str) -> DailyBudgetInputState {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DailyBudgetInputState::Empty;
+    }
+    match trimmed.parse::<f64>() {
+        Ok(value) if is_valid_daily_budget_usd(value) => DailyBudgetInputState::Valid(value),
+        _ => DailyBudgetInputState::Invalid,
+    }
+}
+
+pub fn saved_daily_budget_usd(limits: Option<&Value>) -> Option<f64> {
+    limits
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("dailyBudgetUsd"))
+        .and_then(Value::as_f64)
+        .filter(|&budget| is_valid_daily_budget_usd(budget))
+}
+
+pub fn format_daily_budget_input(budget_usd: Option<f64>) -> String {
+    match budget_usd.filter(|&value| is_valid_daily_budget_usd(value)) {
+        Some(value) => value.to_string(),
+        None => String::new(),
+    }
+}
+
+pub const fn is_factory_autonomy_mode(mode: FactoryAutonomyMode) -> bool {
+    matches!(
+        mode,
+        FactoryAutonomyMode::SoftwareFactory | FactoryAutonomyMode::DarkFactory
+    )
+}
+
+pub const fn can_clear_daily_budget(mode: FactoryAutonomyMode) -> bool {
+    !is_factory_autonomy_mode(mode)
+}
+
+pub fn can_save_daily_budget(
+    input_state: DailyBudgetInputState,
+    mode: FactoryAutonomyMode,
+    busy: bool,
+) -> bool {
+    if busy {
+        return false;
+    }
+    match input_state {
+        DailyBudgetInputState::Valid(_) => true,
+        DailyBudgetInputState::Empty => can_clear_daily_budget(mode),
+        DailyBudgetInputState::Invalid => false,
+    }
+}
+
+pub fn can_submit_daily_budget(
+    input_state: DailyBudgetInputState,
+    mode: Option<FactoryAutonomyMode>,
+    has_loaded_limits: bool,
+    busy: bool,
+) -> bool {
+    let Some(mode) = mode else {
+        return false;
+    };
+    if !has_loaded_limits {
+        return false;
+    }
+    can_save_daily_budget(input_state, mode, busy)
+}
+
+pub fn is_autonomy_mode_button_enabled(
+    mode: FactoryAutonomyMode,
+    saved_daily_budget_usd: Option<f64>,
+    busy: bool,
+) -> bool {
+    if busy {
+        return false;
+    }
+    if is_factory_autonomy_mode(mode) {
+        return saved_daily_budget_usd.is_some_and(is_valid_daily_budget_usd);
+    }
+    true
+}
+
+pub fn build_daily_budget_limits(
+    current_limits: Option<&Value>,
+    daily_budget_usd: Option<f64>,
+) -> Option<Value> {
+    let mut map = current_limits
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    match daily_budget_usd {
+        Some(budget) => {
+            if !is_valid_daily_budget_usd(budget) {
+                return None;
+            }
+            let num = serde_json::Number::from_f64(budget)?;
+            map.insert("dailyBudgetUsd".to_string(), Value::Number(num));
+        }
+        None => {
+            map.remove("dailyBudgetUsd");
+        }
+    }
+    Some(Value::Object(map))
+}
+
+pub fn build_autonomy_payload_with_budget(
+    mode: FactoryAutonomyMode,
+    current_limits: Option<&Value>,
+    daily_budget_usd: Option<f64>,
+) -> Option<Value> {
+    let limits = build_daily_budget_limits(current_limits, daily_budget_usd)?;
+    Some(json!({
+        "mode": mode.as_str(),
+        "limits": limits,
+    }))
+}
+
+pub fn build_autonomy_mode_payload(
+    mode: FactoryAutonomyMode,
+    current_limits: Option<&Value>,
+) -> Value {
+    match current_limits.and_then(Value::as_object) {
+        Some(map) => json!({
+            "mode": mode.as_str(),
+            "limits": Value::Object(map.clone()),
+        }),
+        None => json!({
+            "mode": mode.as_str(),
+        }),
+    }
+}
+
 /// Categorized error kind for actionable Factory workbench banners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactoryErrorKind {
@@ -150,6 +298,20 @@ pub fn format_factory_error(raw: &str) -> FactoryBannerError {
         return FactoryBannerError {
             kind: FactoryErrorKind::VisionRequired,
             message: "자동 실행 모드를 켜려면 먼저 비전 문서를 작성하고 저장해 주세요.".to_string(),
+        };
+    }
+
+    let is_non_409_http_error = lower.contains("http error ") && !lower.contains("http error 409");
+    if !is_non_409_http_error
+        && (parsed_code.as_deref() == Some("daily_budget_required")
+            || (parsed_code.is_none()
+                && (lower.contains("\"daily_budget_required\"")
+                    || lower.contains(" daily_budget_required")
+                    || lower.starts_with("daily_budget_required"))))
+    {
+        return FactoryBannerError {
+            kind: FactoryErrorKind::General,
+            message: DAILY_BUDGET_REQUIRED_ERROR_KO.to_string(),
         };
     }
 
@@ -868,21 +1030,24 @@ enum FiField {
     VisionText,
     IncidentSummary,
     IncidentTarget,
+    DailyBudgetUsd,
 }
 
 fn tab_for_field(field: FiField) -> FactoryIncidentsTab {
     match field {
-        FiField::AdmitWorkKey | FiField::AdmitTitle => FactoryIncidentsTab::Factory,
+        FiField::AdmitWorkKey | FiField::AdmitTitle | FiField::DailyBudgetUsd => {
+            FactoryIncidentsTab::Factory
+        }
         FiField::VisionText => FactoryIncidentsTab::Vision,
         FiField::IncidentSummary | FiField::IncidentTarget => FactoryIncidentsTab::Incidents,
     }
 }
 
 fn normalize_input_text(field: FiField, text: &str) -> String {
-    if field == FiField::VisionText {
-        text.replace("\r\n", "\n").replace('\r', "\n")
-    } else {
-        text.replace("\r\n", " ").replace(['\r', '\n'], " ")
+    match field {
+        FiField::VisionText => text.replace("\r\n", "\n").replace('\r', "\n"),
+        FiField::DailyBudgetUsd => text.replace("\r\n", "").replace(['\r', '\n'], ""),
+        _ => text.replace("\r\n", " ").replace(['\r', '\n'], " "),
     }
 }
 
@@ -1026,8 +1191,11 @@ pub struct FactoryIncidentsPane {
     selected_incident_id: Option<String>,
     factory_stop: Entity<FactoryStopControl>,
     autonomy_mode: Option<String>,
+    factory_limits: Option<Value>,
+    has_snapshot_limits: bool,
     read_generation: u64,
     vision_save_generation: u64,
+    autonomy_mutation_generation: u64,
     loading: bool,
     busy: bool,
     vision_saving: bool,
@@ -1039,11 +1207,13 @@ pub struct FactoryIncidentsPane {
     vision_editor: VisionEditorState,
     incident_summary: ComposerBuffer,
     incident_target: ComposerBuffer,
+    daily_budget_input: ComposerBuffer,
+    daily_budget_dirty: bool,
     active_field: Option<FiField>,
     cursor_blink: CursorBlink,
-    field_bounds: [Option<Bounds<Pixels>>; 5],
-    field_caret_pos: [Option<Point<Pixels>>; 5],
-    field_single_lines: [Option<ShapedLine>; 5],
+    field_bounds: [Option<Bounds<Pixels>>; 6],
+    field_caret_pos: [Option<Point<Pixels>>; 6],
+    field_single_lines: [Option<ShapedLine>; 6],
     vision_wrapped_lines: Vec<WrappedLine>,
     vision_text_origin: Option<Point<Pixels>>,
     main_scroll: ScrollHandle,
@@ -1072,8 +1242,11 @@ impl FactoryIncidentsPane {
             selected_incident_id: None,
             factory_stop,
             autonomy_mode: None,
+            factory_limits: None,
+            has_snapshot_limits: false,
             read_generation: 0,
             vision_save_generation: 0,
+            autonomy_mutation_generation: 0,
             loading: false,
             busy: false,
             vision_saving: false,
@@ -1085,11 +1258,13 @@ impl FactoryIncidentsPane {
             vision_editor: VisionEditorState::new(),
             incident_summary: ComposerBuffer::new(),
             incident_target: ComposerBuffer::new(),
+            daily_budget_input: ComposerBuffer::new(),
+            daily_budget_dirty: false,
             active_field: None,
             cursor_blink: CursorBlink::default(),
-            field_bounds: [None, None, None, None, None],
-            field_caret_pos: [None, None, None, None, None],
-            field_single_lines: [None, None, None, None, None],
+            field_bounds: [None, None, None, None, None, None],
+            field_caret_pos: [None, None, None, None, None, None],
+            field_single_lines: [None, None, None, None, None, None],
             vision_wrapped_lines: Vec::new(),
             vision_text_origin: None,
             main_scroll: ScrollHandle::new(),
@@ -1200,6 +1375,12 @@ impl FactoryIncidentsPane {
             self.vision_editor.clear();
             self.vision_saving = false;
             self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
+            self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+            self.busy = false;
+            self.factory_limits = None;
+            self.has_snapshot_limits = false;
+            self.daily_budget_input.clear();
+            self.daily_budget_dirty = false;
             self.active_field = None;
             self.error_message = None;
             self.status_message = None;
@@ -1229,6 +1410,12 @@ impl FactoryIncidentsPane {
             self.vision_editor.clear();
             self.vision_saving = false;
             self.vision_save_generation = self.vision_save_generation.wrapping_add(1);
+            self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+            self.busy = false;
+            self.factory_limits = None;
+            self.has_snapshot_limits = false;
+            self.daily_budget_input.clear();
+            self.daily_budget_dirty = false;
             self.active_field = None;
             self.error_message = None;
             self.status_message = None;
@@ -1242,6 +1429,72 @@ impl FactoryIncidentsPane {
         } else {
             cx.notify();
         }
+    }
+
+    pub fn sync_snapshot_autonomy(
+        &mut self,
+        autonomy_mode: Option<&str>,
+        factory_limits: Option<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if let Some(mode) = autonomy_mode
+            && self.autonomy_mode.as_deref() != Some(mode)
+        {
+            self.autonomy_mode = Some(mode.to_owned());
+            changed = true;
+        }
+        if !self.has_snapshot_limits || self.factory_limits != factory_limits {
+            self.factory_limits = factory_limits;
+            self.has_snapshot_limits = true;
+            if !self.daily_budget_dirty {
+                let formatted = format_daily_budget_input(self.saved_daily_budget_usd());
+                if self.daily_budget_input.text() != formatted {
+                    set_composer(&mut self.daily_budget_input, &formatted);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn daily_budget_input_text(&self) -> &str {
+        self.daily_budget_input.text()
+    }
+
+    pub fn saved_daily_budget_usd(&self) -> Option<f64> {
+        saved_daily_budget_usd(self.effective_factory_limits())
+    }
+
+    fn effective_factory_limits(&self) -> Option<&Value> {
+        if self.has_snapshot_limits || self.factory_limits.is_some() {
+            return self.factory_limits.as_ref();
+        }
+        self.factory_state
+            .as_ref()
+            .and_then(|s| s.loop_state.as_ref())
+            .and_then(|l| l.loop_data.get("limits"))
+            .filter(|v| v.is_object())
+    }
+
+    fn resolved_autonomy_mode(&self) -> Option<FactoryAutonomyMode> {
+        self.autonomy_mode
+            .as_deref()
+            .and_then(FactoryAutonomyMode::parse)
+            .or_else(|| {
+                self.factory_state
+                    .as_ref()
+                    .and_then(|s| s.loop_state.as_ref())
+                    .and_then(|l| l.loop_data.get("mode"))
+                    .and_then(Value::as_str)
+                    .and_then(FactoryAutonomyMode::parse)
+            })
+    }
+
+    fn has_loaded_limits_context(&self) -> bool {
+        self.has_snapshot_limits || self.factory_limits.is_some() || self.factory_state.is_some()
     }
 
     /// Seeds fixture state for deterministic layout and unit tests.
@@ -1261,6 +1514,10 @@ impl FactoryIncidentsPane {
             .as_ref()
             .and_then(|s| s.drafts.keys().next().cloned());
         self.incidents_store = incidents;
+        if !self.has_snapshot_limits && !self.daily_budget_dirty {
+            let formatted = format_daily_budget_input(self.saved_daily_budget_usd());
+            set_composer(&mut self.daily_budget_input, &formatted);
+        }
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -1310,6 +1567,13 @@ impl FactoryIncidentsPane {
                                     == pane.active_project_id.as_deref() =>
                             {
                                 pane.factory_state = Some(st);
+                                if !pane.has_snapshot_limits && !pane.daily_budget_dirty {
+                                    let formatted =
+                                        format_daily_budget_input(pane.saved_daily_budget_usd());
+                                    if pane.daily_budget_input.text() != formatted {
+                                        set_composer(&mut pane.daily_budget_input, &formatted);
+                                    }
+                                }
                             }
                             Ok(_) => pane.factory_state = None,
                             Err(err) => {
@@ -1343,6 +1607,7 @@ impl FactoryIncidentsPane {
             FiField::VisionText => 2,
             FiField::IncidentSummary => 3,
             FiField::IncidentTarget => 4,
+            FiField::DailyBudgetUsd => 5,
         }
     }
 
@@ -1353,6 +1618,7 @@ impl FactoryIncidentsPane {
             FiField::VisionText => &self.vision_editor.buffer,
             FiField::IncidentSummary => &self.incident_summary,
             FiField::IncidentTarget => &self.incident_target,
+            FiField::DailyBudgetUsd => &self.daily_budget_input,
         }
     }
 
@@ -1363,6 +1629,7 @@ impl FactoryIncidentsPane {
             FiField::VisionText => &mut self.vision_editor.buffer,
             FiField::IncidentSummary => &mut self.incident_summary,
             FiField::IncidentTarget => &mut self.incident_target,
+            FiField::DailyBudgetUsd => &mut self.daily_budget_input,
         }
     }
 
@@ -1435,7 +1702,10 @@ impl FactoryIncidentsPane {
         .detach();
     }
 
-    fn update_autonomy(&mut self, mode: FactoryAutonomyMode, cx: &mut Context<Self>) {
+    pub(crate) fn update_autonomy(&mut self, mode: FactoryAutonomyMode, cx: &mut Context<Self>) {
+        if !is_autonomy_mode_button_enabled(mode, self.saved_daily_budget_usd(), self.busy) {
+            return;
+        }
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1444,12 +1714,16 @@ impl FactoryIncidentsPane {
             return;
         };
         let mode_wire = mode.as_str();
+        let payload = build_autonomy_mode_payload(mode, self.effective_factory_limits());
+        self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+        let mutation_gen = self.autonomy_mutation_generation;
         self.busy = true;
         self.error_message = None;
+        cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
             let res = client
-                .set_project_autonomy(&pid, &json!({ "mode": mode_wire }))
+                .set_project_autonomy(&pid, &payload)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send((pid, res)).await;
@@ -1457,10 +1731,12 @@ impl FactoryIncidentsPane {
         cx.spawn(async move |this, cx| {
             if let Ok((pid, res)) = rx.recv().await {
                 let _ = this.update(cx, |pane, cx| {
-                    pane.busy = false;
-                    if pane.active_project_id.as_deref() != Some(pid.as_str()) {
+                    if pane.autonomy_mutation_generation != mutation_gen
+                        || pane.active_project_id.as_deref() != Some(pid.as_str())
+                    {
                         return;
                     }
+                    pane.busy = false;
                     match res {
                         Ok(_) => {
                             pane.error_message = None;
@@ -1469,6 +1745,89 @@ impl FactoryIncidentsPane {
                                 "실행 방식을 '{}' 모드로 바꿨습니다.",
                                 autonomy_mode_label_ko(mode)
                             ));
+                            pane.reload(cx);
+                        }
+                        Err(err) => pane.record_error(&err, cx),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn save_daily_budget(&mut self, cx: &mut Context<Self>) {
+        let Some(mode) = self.resolved_autonomy_mode() else {
+            return;
+        };
+        let raw_input = self.daily_budget_input_text().to_string();
+        let input_state = parse_daily_budget_input(&raw_input);
+        if !can_submit_daily_budget(
+            input_state,
+            Some(mode),
+            self.has_loaded_limits_context(),
+            self.busy,
+        ) {
+            return;
+        }
+        let next_budget = match input_state {
+            DailyBudgetInputState::Valid(value) => Some(value),
+            DailyBudgetInputState::Empty => None,
+            DailyBudgetInputState::Invalid => return,
+        };
+        let Some(payload) =
+            build_autonomy_payload_with_budget(mode, self.effective_factory_limits(), next_budget)
+        else {
+            return;
+        };
+        let Some(next_limits) = payload.get("limits").cloned() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(pid) = self.active_project_id.clone() else {
+            self.record_error("활성 프로젝트를 먼저 선택해 주세요.", cx);
+            return;
+        };
+        self.autonomy_mutation_generation = self.autonomy_mutation_generation.wrapping_add(1);
+        let mutation_gen = self.autonomy_mutation_generation;
+        self.busy = true;
+        self.error_message = None;
+        cx.notify();
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let res = client
+                .set_project_autonomy(&pid, &payload)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send((pid, res)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((pid, res)) = rx.recv().await {
+                let _ = this.update(cx, |pane, cx| {
+                    if pane.autonomy_mutation_generation != mutation_gen
+                        || pane.active_project_id.as_deref() != Some(pid.as_str())
+                    {
+                        return;
+                    }
+                    pane.busy = false;
+                    match res {
+                        Ok(_) => {
+                            pane.error_message = None;
+                            pane.factory_limits = Some(next_limits);
+                            pane.has_snapshot_limits = true;
+                            if pane.daily_budget_input.text() == raw_input {
+                                pane.daily_budget_dirty = false;
+                                set_composer(
+                                    &mut pane.daily_budget_input,
+                                    &format_daily_budget_input(next_budget),
+                                );
+                            }
+                            pane.status_message = Some(match next_budget {
+                                Some(value) => format!("일일 예산을 ${value}로 저장했습니다."),
+                                None => "일일 예산을 비웠습니다.".to_string(),
+                            });
                             pane.reload(cx);
                         }
                         Err(err) => pane.record_error(&err, cx),
@@ -1993,6 +2352,9 @@ impl FactoryIncidentsPane {
                         let normalized = normalize_input_text(field, &text);
                         self.composer_for_mut(field)
                             .replace_text_in_range(None, &normalized);
+                        if field == FiField::DailyBudgetUsd {
+                            self.daily_budget_dirty = true;
+                        }
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.notify();
                         cx.stop_propagation();
@@ -2013,6 +2375,9 @@ impl FactoryIncidentsPane {
                     if let Some(sel) = self.composer_for(field).selected_text() {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(sel));
                         self.composer_for_mut(field).backspace();
+                        if field == FiField::DailyBudgetUsd {
+                            self.daily_budget_dirty = true;
+                        }
                         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
                         cx.notify();
                         cx.stop_propagation();
@@ -2029,13 +2394,23 @@ impl FactoryIncidentsPane {
         match ks.key.as_str() {
             "backspace" => {
                 buf.backspace();
+                if field == FiField::DailyBudgetUsd {
+                    self.daily_budget_dirty = true;
+                }
                 cx.stop_propagation();
                 cx.notify();
             }
             "delete" => {
                 buf.delete();
+                if field == FiField::DailyBudgetUsd {
+                    self.daily_budget_dirty = true;
+                }
                 cx.stop_propagation();
                 cx.notify();
+            }
+            "enter" if field == FiField::DailyBudgetUsd => {
+                self.save_daily_budget(cx);
+                cx.stop_propagation();
             }
             "left" => {
                 buf.move_left();
@@ -2233,9 +2608,11 @@ impl FactoryIncidentsPane {
             .flex_wrap()
             .items_center()
             .gap(px(6.0));
+        let saved_budget = self.saved_daily_budget_usd();
         for (ix, mode) in FactoryAutonomyMode::ALL.into_iter().enumerate() {
             let active = current_mode == Some(mode);
-            autonomy_chips = autonomy_chips.child(
+            let enabled = is_autonomy_mode_button_enabled(mode, saved_budget, self.busy);
+            let chip = if enabled {
                 render_pill_toggle_button(
                     ("fi-autonomy", ix),
                     autonomy_mode_label_ko(mode),
@@ -2244,10 +2621,113 @@ impl FactoryIncidentsPane {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.update_autonomy(mode, cx);
-                })),
-            );
+                }))
+            } else {
+                div()
+                    .id(("fi-autonomy", ix))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S3U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::PILL))
+                    .bg(rgb(palette.s2))
+                    .border_1()
+                    .border_color(if active {
+                        palette.active_border()
+                    } else {
+                        rgba(palette.line)
+                    })
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(palette.text_disabled))
+                    .cursor_default()
+                    .child(autonomy_mode_label_ko(mode))
+            };
+            autonomy_chips = autonomy_chips.child(chip);
         }
         self.probe_children("fi-autonomy-chips", autonomy_chips)
+    }
+
+    pub(crate) fn render_daily_budget_section(
+        &self,
+        window: &mut Window,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let current_mode = self.resolved_autonomy_mode();
+        let input_state = parse_daily_budget_input(self.daily_budget_input_text());
+        let can_save = can_submit_daily_budget(
+            input_state,
+            current_mode,
+            self.has_loaded_limits_context(),
+            self.busy,
+        );
+        let (save_bg, save_fg) = primary_action_style(palette, can_save);
+
+        let mut save_button = div()
+            .id("fi-daily-budget-save-btn")
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .px(px(space::S3_5U))
+            .py(px(space::S2U))
+            .rounded(px(radius::MD))
+            .bg(save_bg)
+            .text_color(save_fg)
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(DAILY_BUDGET_SAVE_BUTTON_KO);
+        if can_save {
+            save_button = save_button
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| this.save_daily_budget(cx)));
+        } else {
+            save_button = save_button.cursor_default();
+        }
+
+        let input_row =
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S2U))
+                .child(div().min_w(px(space::S9U + space::S9U)).flex_1().child(
+                    self.render_input_box(
+                        "fi-daily-budget-input",
+                        FiField::DailyBudgetUsd,
+                        "예: 25",
+                        window,
+                        palette,
+                        cx,
+                    ),
+                ))
+                .child(save_button);
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .child(DAILY_BUDGET_LABEL_KO),
+            )
+            .child(self.probe_children("fi-daily-budget-row", input_row))
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_UI))
+                    .text_color(rgb(palette.fg3))
+                    .child(DAILY_BUDGET_HELPER_KO),
+            )
     }
 
     pub(crate) fn render_kpi_strip(&self, palette: &'static ThemePalette) -> gpui::Div {
@@ -2582,7 +3062,9 @@ impl FactoryIncidentsPane {
             .autonomy_mode
             .as_deref()
             .and_then(FactoryAutonomyMode::parse);
+        let has_valid_saved_budget = self.saved_daily_budget_usd().is_some();
         let autonomy_chips = self.render_autonomy_chips(palette, cx);
+        let daily_budget_section = self.render_daily_budget_section(window, palette, cx);
 
         let mode_description = match current_mode {
             Some(mode) => format!(
@@ -2650,6 +3132,23 @@ impl FactoryIncidentsPane {
                                 .child("실행 방식"),
                         )
                         .child(autonomy_chips)
+                        .when(!has_valid_saved_budget, |d| {
+                            d.child(
+                                div()
+                                    .id("fi-budget-mode-gate-hint")
+                                    .w_full()
+                                    .px(px(space::S3U))
+                                    .py(px(space::S2U))
+                                    .rounded(px(radius::MD))
+                                    .bg(palette.tint_bg(palette.needs))
+                                    .border_1()
+                                    .border_color(palette.tint_border(palette.needs))
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_UI))
+                                    .text_color(rgb(palette.fg2))
+                                    .child(DAILY_BUDGET_GATE_HINT_KO),
+                            )
+                        })
                         .child(
                             div()
                                 .w_full()
@@ -2665,6 +3164,7 @@ impl FactoryIncidentsPane {
                                 .child(mode_description),
                         ),
                 )
+                .child(daily_budget_section)
                 .when(vision_is_empty, |d| {
                     d.child(
                         div()
@@ -3742,6 +4242,9 @@ impl EntityInputHandler for FactoryIncidentsPane {
         } else {
             self.composer_for_mut(field)
                 .replace_text_in_range(range_utf16, &normalized);
+            if field == FiField::DailyBudgetUsd {
+                self.daily_budget_dirty = true;
+            }
         }
         cx.notify();
     }
@@ -3770,6 +4273,9 @@ impl EntityInputHandler for FactoryIncidentsPane {
                 &normalized,
                 new_selected_range,
             );
+            if field == FiField::DailyBudgetUsd {
+                self.daily_budget_dirty = true;
+            }
         }
         cx.notify();
     }
@@ -4459,6 +4965,10 @@ mod tests {
             super::normalize_input_text(super::FiField::AdmitTitle, "가\r\n나\r다\n라"),
             "가 나 다 라"
         );
+        assert_eq!(
+            super::normalize_input_text(super::FiField::DailyBudgetUsd, "25\r\n"),
+            "25"
+        );
     }
 
     #[test]
@@ -4469,6 +4979,10 @@ mod tests {
         );
         assert_eq!(
             super::tab_for_field(super::FiField::AdmitTitle),
+            super::FactoryIncidentsTab::Factory
+        );
+        assert_eq!(
+            super::tab_for_field(super::FiField::DailyBudgetUsd),
             super::FactoryIncidentsTab::Factory
         );
         assert_eq!(
@@ -4844,5 +5358,334 @@ mod tests {
             assert_ne!(palette.needs, palette.idle);
             assert_ne!(palette.surface_card, palette.fg);
         }
+    }
+
+    #[test]
+    fn daily_budget_payload_builder_preserves_other_limits_fields_and_updates_or_clears_only_budget()
+     {
+        let existing = serde_json::json!({
+            "trustedAuthors": ["alice", "bob"],
+            "protectedPaths": ["secrets/**", "billing/**"],
+            "intakeBatchLimit": 7,
+            "maxConcurrentBuilds": 2,
+            "maxOpenPrs": 4,
+            "itemBudgetUsd": 3.5,
+            "consecutiveFailureLimit": 5,
+            "maxReviewableLines": 800,
+            "maxReviewableFiles": 30,
+            "ciGraceSeconds": 900,
+            "mainCiWatchSeconds": 3600,
+            "autoMerge": false
+        });
+
+        let saved_payload = super::build_autonomy_payload_with_budget(
+            super::FactoryAutonomyMode::Manual,
+            Some(&existing),
+            Some(25.0),
+        )
+        .expect("valid budget payload");
+        assert_eq!(saved_payload["mode"], "manual");
+        let saved_limits = &saved_payload["limits"];
+        assert_eq!(saved_limits["dailyBudgetUsd"], serde_json::json!(25.0));
+        assert_eq!(
+            saved_limits["trustedAuthors"],
+            serde_json::json!(["alice", "bob"])
+        );
+        assert_eq!(
+            saved_limits["protectedPaths"],
+            serde_json::json!(["secrets/**", "billing/**"])
+        );
+        assert_eq!(saved_limits["intakeBatchLimit"], serde_json::json!(7));
+        assert_eq!(saved_limits["maxConcurrentBuilds"], serde_json::json!(2));
+        assert_eq!(saved_limits["maxOpenPrs"], serde_json::json!(4));
+        assert_eq!(saved_limits["itemBudgetUsd"], serde_json::json!(3.5));
+        assert_eq!(
+            saved_limits["consecutiveFailureLimit"],
+            serde_json::json!(5)
+        );
+        assert_eq!(saved_limits["maxReviewableLines"], serde_json::json!(800));
+        assert_eq!(saved_limits["maxReviewableFiles"], serde_json::json!(30));
+        assert_eq!(saved_limits["ciGraceSeconds"], serde_json::json!(900));
+        assert_eq!(saved_limits["mainCiWatchSeconds"], serde_json::json!(3600));
+        assert_eq!(saved_limits["autoMerge"], serde_json::json!(false));
+
+        let cleared_payload = super::build_autonomy_payload_with_budget(
+            super::FactoryAutonomyMode::Assisted,
+            Some(saved_limits),
+            None,
+        )
+        .expect("clear budget payload");
+        assert_eq!(cleared_payload["mode"], "assisted");
+        let cleared_obj = cleared_payload["limits"]
+            .as_object()
+            .expect("limits object");
+        assert!(!cleared_obj.contains_key("dailyBudgetUsd"));
+        assert_eq!(
+            cleared_obj["trustedAuthors"],
+            serde_json::json!(["alice", "bob"])
+        );
+        assert_eq!(
+            cleared_obj["protectedPaths"],
+            serde_json::json!(["secrets/**", "billing/**"])
+        );
+        assert_eq!(cleared_obj["intakeBatchLimit"], serde_json::json!(7));
+
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                super::build_autonomy_payload_with_budget(
+                    super::FactoryAutonomyMode::Manual,
+                    Some(&existing),
+                    Some(bad),
+                ),
+                None
+            );
+        }
+
+        let factory_mode_payload = super::build_autonomy_mode_payload(
+            super::FactoryAutonomyMode::SoftwareFactory,
+            Some(saved_limits),
+        );
+        assert_eq!(factory_mode_payload["mode"], "software_factory");
+        assert_eq!(
+            factory_mode_payload["limits"]["dailyBudgetUsd"],
+            serde_json::json!(25.0)
+        );
+        assert_eq!(
+            factory_mode_payload["limits"]["trustedAuthors"],
+            serde_json::json!(["alice", "bob"])
+        );
+        assert_eq!(
+            factory_mode_payload["limits"]["protectedPaths"],
+            serde_json::json!(["secrets/**", "billing/**"])
+        );
+        assert_eq!(
+            factory_mode_payload["limits"]["intakeBatchLimit"],
+            serde_json::json!(7)
+        );
+    }
+
+    #[test]
+    fn daily_budget_validation_mirrors_core_rule_and_clear_gating() {
+        assert_eq!(
+            super::parse_daily_budget_input(""),
+            super::DailyBudgetInputState::Empty
+        );
+        assert_eq!(
+            super::parse_daily_budget_input("   "),
+            super::DailyBudgetInputState::Empty
+        );
+        for invalid in ["0", "-0", "-1", "NaN", "nan", "abc", "1e309", "inf", "-inf"] {
+            assert_eq!(
+                super::parse_daily_budget_input(invalid),
+                super::DailyBudgetInputState::Invalid,
+                "expected invalid for {invalid:?}"
+            );
+        }
+        assert_eq!(
+            super::parse_daily_budget_input("25"),
+            super::DailyBudgetInputState::Valid(25.0)
+        );
+        assert_eq!(
+            super::parse_daily_budget_input("0.5"),
+            super::DailyBudgetInputState::Valid(0.5)
+        );
+        assert_eq!(
+            super::parse_daily_budget_input(" 12.75 "),
+            super::DailyBudgetInputState::Valid(12.75)
+        );
+
+        assert_eq!(super::saved_daily_budget_usd(None), None);
+        assert_eq!(
+            super::saved_daily_budget_usd(Some(&serde_json::json!({}))),
+            None
+        );
+        assert_eq!(
+            super::saved_daily_budget_usd(Some(&serde_json::json!({ "dailyBudgetUsd": 0 }))),
+            None
+        );
+        assert_eq!(
+            super::saved_daily_budget_usd(Some(&serde_json::json!({ "dailyBudgetUsd": -1 }))),
+            None
+        );
+        assert_eq!(
+            super::saved_daily_budget_usd(Some(&serde_json::json!({ "dailyBudgetUsd": "25" }))),
+            None
+        );
+        assert_eq!(
+            super::saved_daily_budget_usd(Some(&serde_json::json!({ "dailyBudgetUsd": 25 }))),
+            Some(25.0)
+        );
+        assert_eq!(
+            super::saved_daily_budget_usd(Some(&serde_json::json!({ "dailyBudgetUsd": 0.5 }))),
+            Some(0.5)
+        );
+
+        for mode in super::FactoryAutonomyMode::ALL {
+            assert!(super::can_save_daily_budget(
+                super::DailyBudgetInputState::Valid(25.0),
+                mode,
+                false
+            ));
+            assert!(!super::can_save_daily_budget(
+                super::DailyBudgetInputState::Valid(25.0),
+                mode,
+                true
+            ));
+            assert!(!super::can_save_daily_budget(
+                super::DailyBudgetInputState::Invalid,
+                mode,
+                false
+            ));
+        }
+        assert!(super::can_save_daily_budget(
+            super::DailyBudgetInputState::Empty,
+            super::FactoryAutonomyMode::Manual,
+            false
+        ));
+        assert!(super::can_save_daily_budget(
+            super::DailyBudgetInputState::Empty,
+            super::FactoryAutonomyMode::Assisted,
+            false
+        ));
+        assert!(!super::can_save_daily_budget(
+            super::DailyBudgetInputState::Empty,
+            super::FactoryAutonomyMode::SoftwareFactory,
+            false
+        ));
+        assert!(!super::can_save_daily_budget(
+            super::DailyBudgetInputState::Empty,
+            super::FactoryAutonomyMode::DarkFactory,
+            false
+        ));
+        assert!(!super::can_submit_daily_budget(
+            super::DailyBudgetInputState::Valid(25.0),
+            None,
+            true,
+            false
+        ));
+        assert!(!super::can_submit_daily_budget(
+            super::DailyBudgetInputState::Valid(25.0),
+            Some(super::FactoryAutonomyMode::Manual),
+            false,
+            false
+        ));
+        assert!(super::can_submit_daily_budget(
+            super::DailyBudgetInputState::Valid(25.0),
+            Some(super::FactoryAutonomyMode::Manual),
+            true,
+            false
+        ));
+        assert_eq!(super::format_daily_budget_input(Some(25.0)), "25");
+        assert_eq!(super::format_daily_budget_input(Some(0.5)), "0.5");
+        assert_eq!(super::format_daily_budget_input(None), "");
+        assert_eq!(super::format_daily_budget_input(Some(0.0)), "");
+    }
+
+    #[test]
+    fn factory_mode_buttons_gate_on_valid_saved_budget() {
+        for invalid_budget in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            assert!(super::is_autonomy_mode_button_enabled(
+                super::FactoryAutonomyMode::Manual,
+                invalid_budget,
+                false
+            ));
+            assert!(super::is_autonomy_mode_button_enabled(
+                super::FactoryAutonomyMode::Assisted,
+                invalid_budget,
+                false
+            ));
+            assert!(!super::is_autonomy_mode_button_enabled(
+                super::FactoryAutonomyMode::SoftwareFactory,
+                invalid_budget,
+                false
+            ));
+            assert!(!super::is_autonomy_mode_button_enabled(
+                super::FactoryAutonomyMode::DarkFactory,
+                invalid_budget,
+                false
+            ));
+        }
+
+        for valid_budget in [Some(25.0), Some(0.5)] {
+            for mode in super::FactoryAutonomyMode::ALL {
+                assert!(super::is_autonomy_mode_button_enabled(
+                    mode,
+                    valid_budget,
+                    false
+                ));
+                assert!(!super::is_autonomy_mode_button_enabled(
+                    mode,
+                    valid_budget,
+                    true
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn format_factory_error_maps_409_daily_budget_required_and_keeps_other_errors() {
+        let json_409 = super::format_factory_error(
+            r#"http error 409: {"error":{"code":"daily_budget_required","message":"A positive dailyBudgetUsd limit is required before enabling software_factory or dark_factory mode"}}"#,
+        );
+        assert_eq!(json_409.kind, super::FactoryErrorKind::General);
+        assert_eq!(
+            json_409.message,
+            "일일 예산이 없어 공장 모드를 켤 수 없어요."
+        );
+
+        let flat_409 =
+            super::format_factory_error(r#"http error 409: {"code":"daily_budget_required"}"#);
+        assert_eq!(
+            flat_409.message,
+            "일일 예산이 없어 공장 모드를 켤 수 없어요."
+        );
+
+        let short_409 = super::format_factory_error("409 daily_budget_required");
+        assert_eq!(
+            short_409.message,
+            "일일 예산이 없어 공장 모드를 켤 수 없어요."
+        );
+
+        let other_409 = super::format_factory_error(
+            r#"http error 409: {"error":{"code":"factory_disabled","message":"Dark Factory is disabled"}}"#,
+        );
+        assert_ne!(
+            other_409.message,
+            "일일 예산이 없어 공장 모드를 켤 수 없어요."
+        );
+        assert!(other_409.message.contains("새로고침"));
+
+        let non_409 = super::format_factory_error(
+            r#"http error 500: {"error":{"code":"daily_budget_required"}}"#,
+        );
+        assert_ne!(
+            non_409.message,
+            "일일 예산이 없어 공장 모드를 켤 수 없어요."
+        );
+        assert!(non_409.message.contains("서버"));
+    }
+
+    #[test]
+    fn daily_budget_ui_copy_matches_spec_verbatim() {
+        assert_eq!(super::DAILY_BUDGET_LABEL_KO, "일일 예산 (USD)");
+        assert_eq!(
+            super::DAILY_BUDGET_HELPER_KO,
+            "하루 동안 공장이 새 작업을 시작할 수 있는 비용 한도예요. 넘으면 새 작업만 멈추고, 다음 자정에 풀려요."
+        );
+        assert_eq!(super::DAILY_BUDGET_SAVE_BUTTON_KO, "예산 저장");
+        assert_eq!(
+            super::DAILY_BUDGET_GATE_HINT_KO,
+            "공장 모드를 켜려면 일일 예산을 먼저 저장해 주세요."
+        );
+        assert_eq!(
+            super::DAILY_BUDGET_REQUIRED_ERROR_KO,
+            "일일 예산이 없어 공장 모드를 켤 수 없어요."
+        );
     }
 }

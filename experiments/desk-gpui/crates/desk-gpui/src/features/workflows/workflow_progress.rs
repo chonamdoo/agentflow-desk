@@ -143,12 +143,23 @@ pub(crate) struct WorkflowProgress<'a> {
 }
 
 impl WorkflowRecords {
+    pub(crate) fn has_project(&self, pid: &str) -> bool {
+        self.projects
+            .iter()
+            .any(|p| p.id == pid && p.archived_at.is_none())
+    }
     pub(crate) fn project_mode(&self, pid: &str) -> Option<&str> {
         self.projects
             .iter()
             .find(|p| p.id == pid && p.archived_at.is_none())
             .map(|p| p.autonomy_mode.as_str())
             .filter(|mode| !mode.is_empty())
+    }
+    pub(crate) fn project_factory_limits(&self, pid: &str) -> Option<&serde_json::Value> {
+        self.projects
+            .iter()
+            .find(|p| p.id == pid && p.archived_at.is_none())
+            .and_then(|p| p.factory_limits.as_ref())
     }
     pub(crate) fn for_conversation(
         &self,

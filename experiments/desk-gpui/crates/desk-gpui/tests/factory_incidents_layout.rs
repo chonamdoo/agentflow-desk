@@ -17,13 +17,17 @@ mod ui_components;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use desk_protocol::{
-    FactoryItemRecord, FactoryLoopRecord, FactoryProjectState, FactoryScorecard,
-    IncidentRecordEntry, IncidentsStoreResponse, KillSwitchResponse, ScorecardParticipantRow,
+    DeskClient, DeskConfig, FactoryAutonomyMode, FactoryItemRecord, FactoryLoopRecord,
+    FactoryProjectState, FactoryScorecard, IncidentRecordEntry, IncidentsStoreResponse,
+    KillSwitchResponse, ScorecardParticipantRow,
 };
 use gpui::{
     AnyElement, App, AppContext, Application, AvailableSpace, Bounds, Context, EntityInputHandler,
@@ -196,6 +200,178 @@ fn measure_direct_children(
     );
     let children = direct_slot.borrow().clone();
     (outer, children)
+}
+
+fn run_autonomy_http_wiring_checks(
+    rt: &Arc<Runtime>,
+    factory_stop: &gpui::Entity<FactoryStopControl>,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let (put_tx, put_rx) = mpsc::channel::<(String, serde_json::Value)>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((name, val)) = line.split_once(':')
+                    && name.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = val.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+            let mut body_bytes = vec![0u8; content_len];
+            if content_len > 0 {
+                let _ = reader.read_exact(&mut body_bytes);
+            }
+            if method == "PUT" && path.ends_with("/autonomy") {
+                let parsed = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                    .unwrap_or(serde_json::Value::Null);
+                let _ = put_tx.send((path.clone(), parsed));
+            }
+            let resp_body = if path.ends_with("/autonomy") {
+                r#"{"projectId":"p1","state":"idle","loop":{},"updatedAt":"2026-12-06T00:00:00Z"}"#
+            } else if path.ends_with("/incidents") {
+                r#"{"incidents":[],"drafts":{}}"#
+            } else {
+                r#"{}"#
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let mut stream = reader.into_inner();
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let client = DeskClient::new(
+        DeskConfig::new(format!("http://{addr}"), "test-token-fb1-wiring-0123456789")
+            .expect("desk config"),
+    )
+    .expect("desk client");
+
+    let unloaded_pane =
+        cx.new(|cx| FactoryIncidentsPane::new(cx, Arc::clone(rt), factory_stop.clone()));
+    unloaded_pane.update(cx, |p, cx| {
+        p.set_context(
+            Some(client.clone()),
+            Some("p1".to_string()),
+            Some("P1".to_string()),
+            None,
+            cx,
+        );
+        p.save_daily_budget(cx);
+    });
+    if let Ok((path, body)) = put_rx.recv_timeout(Duration::from_millis(200)) {
+        failures.push(format!(
+            "unloaded pane sent unexpected PUT autonomy ({path}): {body}"
+        ));
+    }
+
+    let gated_pane =
+        cx.new(|cx| FactoryIncidentsPane::new(cx, Arc::clone(rt), factory_stop.clone()));
+    gated_pane.update(cx, |p, cx| {
+        p.set_context(
+            Some(client.clone()),
+            Some("p1".to_string()),
+            Some("P1".to_string()),
+            Some("manual"),
+            cx,
+        );
+        p.sync_snapshot_autonomy(Some("manual"), None, cx);
+        p.update_autonomy(FactoryAutonomyMode::SoftwareFactory, cx);
+    });
+    if let Ok((path, body)) = put_rx.recv_timeout(Duration::from_millis(200)) {
+        failures.push(format!(
+            "gated factory mode sent unexpected PUT autonomy without saved budget ({path}): {body}"
+        ));
+    }
+
+    let full_limits = json!({
+        "dailyBudgetUsd": 25.0,
+        "trustedAuthors": ["alice"],
+        "protectedPaths": ["secrets/**"],
+        "intakeBatchLimit": 5
+    });
+
+    let save_pane =
+        cx.new(|cx| FactoryIncidentsPane::new(cx, Arc::clone(rt), factory_stop.clone()));
+    save_pane.update(cx, |p, cx| {
+        p.set_context(
+            Some(client.clone()),
+            Some("p1".to_string()),
+            Some("P1".to_string()),
+            Some("manual"),
+            cx,
+        );
+        p.sync_snapshot_autonomy(Some("manual"), Some(full_limits.clone()), cx);
+        p.save_daily_budget(cx);
+    });
+    match put_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok((path, body)) => {
+            if path != "/api/projects/p1/autonomy" {
+                failures.push(format!("save_daily_budget unexpected path: {path}"));
+            }
+            if body["mode"] != "manual"
+                || body["limits"]["dailyBudgetUsd"] != json!(25.0)
+                || body["limits"]["trustedAuthors"] != json!(["alice"])
+                || body["limits"]["protectedPaths"] != json!(["secrets/**"])
+                || body["limits"]["intakeBatchLimit"] != json!(5)
+            {
+                failures.push(format!(
+                    "save_daily_budget did not preserve full limits over HTTP: {body}"
+                ));
+            }
+        }
+        Err(_) => failures.push("save_daily_budget did not send PUT autonomy".to_string()),
+    }
+
+    let mode_pane =
+        cx.new(|cx| FactoryIncidentsPane::new(cx, Arc::clone(rt), factory_stop.clone()));
+    mode_pane.update(cx, |p, cx| {
+        p.set_context(
+            Some(client.clone()),
+            Some("p1".to_string()),
+            Some("P1".to_string()),
+            Some("manual"),
+            cx,
+        );
+        p.sync_snapshot_autonomy(Some("manual"), Some(full_limits), cx);
+        p.update_autonomy(FactoryAutonomyMode::SoftwareFactory, cx);
+    });
+    match put_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok((path, body)) => {
+            if path != "/api/projects/p1/autonomy" {
+                failures.push(format!("update_autonomy unexpected path: {path}"));
+            }
+            if body["mode"] != "software_factory"
+                || body["limits"]["dailyBudgetUsd"] != json!(25.0)
+                || body["limits"]["trustedAuthors"] != json!(["alice"])
+                || body["limits"]["protectedPaths"] != json!(["secrets/**"])
+                || body["limits"]["intakeBatchLimit"] != json!(5)
+            {
+                failures.push(format!(
+                    "update_autonomy did not send full limits with budget over HTTP: {body}"
+                ));
+            }
+        }
+        Err(_) => failures.push("update_autonomy did not send PUT autonomy".to_string()),
+    }
 }
 
 fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
@@ -1000,6 +1176,76 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
                 check_vertical_crush(&tag, *child, &mut failures);
             }
 
+            pane.update(cx, |p, cx| {
+                p.set_tab(FactoryIncidentsTab::Factory, cx);
+                p.sync_snapshot_autonomy(Some("manual"), None, cx);
+            });
+            if !pane.read(cx).daily_budget_input_text().is_empty()
+                || pane.read(cx).saved_daily_budget_usd().is_some()
+            {
+                failures.push(format!(
+                    "expected empty daily budget without limits ({theme:?}@{width:.0})"
+                ));
+            }
+            let budget_missing_tab =
+                pane.update(cx, |p, cx| p.render_factory_tab(window, palette, cx));
+            let (missing_tab_outer, _) =
+                measure_direct_children(budget_missing_tab, content_w, window, cx);
+
+            let budget_sec_missing = pane.update(cx, |p, cx| {
+                p.render_daily_budget_section(window, palette, cx)
+            });
+            let (bsec_outer, bsec_children) =
+                measure_direct_children(budget_sec_missing, 420.0, window, cx);
+            if bsec_children.len() != 3 {
+                failures.push(format!(
+                    "daily budget section expected 3 children, got {}",
+                    bsec_children.len()
+                ));
+            }
+            check_horizontal_bounds(
+                &format!("daily_budget_section/{theme:?}@{width:.0}"),
+                bsec_outer,
+                420.0,
+                &mut failures,
+            );
+            for (ix, child) in bsec_children.iter().enumerate() {
+                let tag = format!("daily_budget_child[{ix}]/{theme:?}@{width:.0}");
+                check_horizontal_bounds(&tag, *child, 420.0, &mut failures);
+                check_vertical_crush(&tag, *child, &mut failures);
+            }
+
+            pane.update(cx, |p, cx| {
+                p.sync_snapshot_autonomy(
+                    Some("manual"),
+                    Some(json!({
+                        "dailyBudgetUsd": 25.0,
+                        "trustedAuthors": ["alice"],
+                        "protectedPaths": ["secrets/**"],
+                        "intakeBatchLimit": 5
+                    })),
+                    cx,
+                );
+            });
+            if pane.read(cx).daily_budget_input_text() != "25"
+                || pane.read(cx).saved_daily_budget_usd() != Some(25.0)
+            {
+                failures.push(format!(
+                    "daily budget prefill mismatch: text={:?} saved={:?}",
+                    pane.read(cx).daily_budget_input_text(),
+                    pane.read(cx).saved_daily_budget_usd()
+                ));
+            }
+            let budget_set_tab = pane.update(cx, |p, cx| p.render_factory_tab(window, palette, cx));
+            let (set_tab_outer, _) = measure_direct_children(budget_set_tab, content_w, window, cx);
+            if px_f(missing_tab_outer.size.height) <= px_f(set_tab_outer.size.height) {
+                failures.push(format!(
+                    "missing-budget mode gate hint did not add height ({theme:?}@{width:.0}): missing={:.1} set={:.1}",
+                    px_f(missing_tab_outer.size.height),
+                    px_f(set_tab_outer.size.height),
+                ));
+            }
+
             println!(
                 "MEASURED factory_incidents/{theme:?}@{width:.0}x{height:.0} | top={:.1}x{:.1} err={:.1}x{:.1} factory_empty={:.1}x{:.1} factory_pop={:.1}x{:.1} vision_empty={:.1}x{:.1}(ed={:.1}) vision_tpl={:.1}x{:.1}(ed={:.1}) wrap_narrow={:.1}>wide={:.1} inc_empty={:.1}x{:.1} inc_pop={:.1}x{:.1}",
                 px_f(top_outer.size.width),
@@ -1025,6 +1271,8 @@ fn run_checks(window: &mut Window, cx: &mut App) -> Vec<String> {
             );
         }
     }
+
+    run_autonomy_http_wiring_checks(&rt, &factory_stop, cx, &mut failures);
 
     failures
 }

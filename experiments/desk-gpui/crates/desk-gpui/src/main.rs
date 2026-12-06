@@ -10801,8 +10801,25 @@ impl DeskApp {
                 .as_deref()
                 .and_then(|id| self.projects.iter().find(|p| p.id == id))
                 .map(|p| p.name.clone());
+            let snap_proj = pid.as_deref().and_then(|id| {
+                state
+                    .snapshot
+                    .as_ref()?
+                    .projects
+                    .iter()
+                    .find(|p| p.id == id && p.archived_at.is_none())
+            });
+            let mode = snap_proj
+                .map(|p| p.autonomy_mode.as_str())
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
+            let limits = snap_proj.and_then(|p| p.factory_limits.clone());
+            let has_snap_proj = snap_proj.is_some();
             self.factory_incidents_pane.update(cx, |pane, cx| {
                 pane.sync_project_context(pid, pname, cx);
+                if has_snap_proj {
+                    pane.sync_snapshot_autonomy(mode.as_deref(), limits, cx);
+                }
             });
         }
 
@@ -11389,11 +11406,21 @@ impl DeskApp {
                 let client = self.backend.current_desk_client();
                 let pid = self.active_project_id.clone();
                 let pname = self.active_project().map(|p| p.name.clone());
+                let has_snap_proj = pid
+                    .as_deref()
+                    .is_some_and(|p| self.workflow_records.has_project(p));
                 let mode = pid
                     .as_deref()
                     .and_then(|p| self.workflow_records.project_mode(p));
+                let limits = pid
+                    .as_deref()
+                    .and_then(|p| self.workflow_records.project_factory_limits(p))
+                    .cloned();
                 self.factory_incidents_pane.update(cx, |pane, cx| {
                     pane.set_context(client, pid, pname, mode, cx);
+                    if has_snap_proj {
+                        pane.sync_snapshot_autonomy(mode, limits, cx);
+                    }
                 });
                 self.factory_incidents_pane
                     .read(cx)
