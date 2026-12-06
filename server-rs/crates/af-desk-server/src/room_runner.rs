@@ -3484,14 +3484,9 @@ fn latest_owner_steer_message<'a>(
 
 fn proposal_spec_to_db_insert(spec: &ActionProposalSpec) -> Option<RoomActionProposalInsert> {
     let options_json = serde_json::to_string(&spec.options).ok()?;
-    let has_option_claims = spec
-        .options
-        .iter()
-        .any(|opt| !opt.impact.is_empty() || !opt.pros.is_empty() || !opt.cons.is_empty());
     let evidence_json = match &spec.evidence {
         Some(ev) => Some(serde_json::to_string(ev).ok()?),
-        None if !has_option_claims => Some("{}".to_string()),
-        None => None,
+        None => Some("{}".to_string()),
     };
     let expires_at = now_millis().saturating_add(spec.ttl_seconds.saturating_mul(1_000));
     Some(RoomActionProposalInsert {
@@ -4861,7 +4856,7 @@ mod tests {
         assert_eq!(with_option_claim_only.evidence, None);
         let insert_with_claims =
             proposal_spec_to_db_insert(&with_option_claim_only).expect("db insert");
-        assert_eq!(insert_with_claims.evidence_json, None);
+        assert_eq!(insert_with_claims.evidence_json.as_deref(), Some("{}"));
     }
 
     #[test]

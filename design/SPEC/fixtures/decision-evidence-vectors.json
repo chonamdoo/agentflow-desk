@@ -14,6 +14,22 @@
     { "url": "http://10.0.0.1/x", "valid": false },
     { "url": "http://169.254.169.254/latest", "valid": false },
     { "url": "http://[::1]/x", "valid": false },
+    { "url": "javascript:alert(1)", "valid": false },
+    { "url": "data:text/html,<h1>x</h1>", "valid": false },
+    { "url": "file:///etc/passwd", "valid": false },
+    { "url": "http://[fd00::1]/x", "valid": false },
+    { "url": "http://[fe80::1]/x", "valid": false },
+    { "url": "http://[::ffff:127.0.0.1]/x", "valid": false },
+    { "url": "http://100.64.0.1/", "valid": false },
+    { "url": "http://2130706433/", "valid": false },
+    { "url": "http://LOCALHOST./admin", "valid": false },
+    { "url": "https://example.com/a\nb", "valid": false },
+    { "url": "https://example.com/a\tb", "valid": false },
+    { "url": "https://example.com/a\u001bb", "valid": false },
+    { "url": "https://example.com/a\rb", "valid": false },
+    { "url": "https://example.com/a\u0000b", "valid": false },
+    { "url": "https://example.com/a\u202eb", "valid": false },
+    { "url": "https://example.com/a\uDB40\uDC01b", "valid": false },
     { "url": "", "valid": false }
   ],
   "pathCases": [
@@ -25,6 +41,12 @@
     { "path": "a/b/../c.rs", "valid": false },
     { "path": "https://example.com/a.rs", "valid": false },
     { "path": "a.rs\nb.rs", "valid": false },
+    { "path": "src/a\tb.rs", "valid": false },
+    { "path": "src/a\u001bb.rs", "valid": false },
+    { "path": "src/a\u0085b.rs", "valid": false },
+    { "path": "src/a\u202eb.rs", "valid": false },
+    { "path": "src/a\u2066b.rs", "valid": false },
+    { "path": "src/a\uDB40\uDC01b.rs", "valid": false },
     { "path": "C:\\Windows\\win.ini", "valid": false },
     { "path": "   ", "valid": false }
   ],
@@ -239,6 +261,400 @@
       ],
       "top": {},
       "expectOk": false
+    },
+    {
+      "name": "unused_kind_scalars_ignored_and_used_wrong_type_e_tier",
+      "options": [
+        {
+          "optionId": "opt-1",
+          "impact": [
+            {
+              "text": "Unused wrong types and nulls stripped",
+              "evidence": [
+                {
+                  "kind": "command_output",
+                  "command": "cargo test",
+                  "output": "ok",
+                  "path": 5,
+                  "line": "bad",
+                  "lineEnd": null,
+                  "title": null,
+                  "url": false
+                }
+              ]
+            },
+            {
+              "text": "Optional null on file_line kept",
+              "evidence": [
+                {
+                  "kind": "file_line",
+                  "path": "src/lib.rs",
+                  "line": 7,
+                  "lineEnd": null,
+                  "note": null
+                }
+              ]
+            }
+          ],
+          "pros": [
+            {
+              "text": "Used field wrong type drops item as E-tier",
+              "evidence": [
+                {
+                  "kind": "file_line",
+                  "path": "src/lib.rs",
+                  "line": "not-an-int"
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "top": {},
+      "expectOk": true,
+      "expectOptionClaims": [
+        {
+          "impact": [
+            {
+              "text": "Unused wrong types and nulls stripped",
+              "evidence": [
+                { "kind": "command_output", "command": "cargo test", "output": "ok" }
+              ]
+            },
+            {
+              "text": "Optional null on file_line kept",
+              "evidence": [
+                { "kind": "file_line", "path": "src/lib.rs", "line": 7 }
+              ]
+            }
+          ],
+          "pros": [],
+          "cons": []
+        }
+      ],
+      "expectEvidence": {
+        "unverified": [
+          {
+            "text": "Used field wrong type drops item as E-tier",
+            "optionId": "opt-1",
+            "field": "pros",
+            "origin": "host",
+            "code": "invalid_evidence"
+          }
+        ]
+      }
+    },
+    {
+      "name": "control_bidi_tag_chars_stripped_and_url_controls_rejected",
+      "options": [
+        {
+          "optionId": "opt-1",
+          "pros": [
+            {
+              "text": "Clean \u202eclaim\uDB40\uDC01\u001b text",
+              "evidence": [
+                { "kind": "link", "url": "https://EXAMPLE.COM/docs" }
+              ]
+            },
+            {
+              "text": "Link with control char rejected",
+              "evidence": [
+                { "kind": "link", "url": "https://example.com/a\nb" }
+              ]
+            }
+          ]
+        }
+      ],
+      "top": {},
+      "expectOk": true,
+      "expectOptionClaims": [
+        {
+          "impact": [],
+          "pros": [
+            {
+              "text": "Clean claim text",
+              "evidence": [
+                { "kind": "link", "url": "https://example.com/docs" }
+              ]
+            }
+          ],
+          "cons": []
+        }
+      ],
+      "expectEvidence": {
+        "unverified": [
+          {
+            "text": "Link with control char rejected",
+            "optionId": "opt-1",
+            "field": "pros",
+            "origin": "host",
+            "code": "invalid_evidence"
+          }
+        ]
+      }
+    }
+  ],
+  "genuiNormalizationCases": [
+    {
+      "name": "content_payload_normalizes_claims_and_moves_unbacked",
+      "input": {
+        "kind": "choice_list",
+        "content": {
+          "payload": {
+            "options": [
+              {
+                "id": "a",
+                "title": "Option A",
+                "impact": [
+                  {
+                    "text": "Backed impact",
+                    "evidence": [{ "kind": "file_line", "path": "src/lib.rs", "line": 4 }]
+                  }
+                ],
+                "pros": [{ "text": "Unbacked in content.payload" }]
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "kind": "choice_list",
+        "content": {
+          "payload": {
+            "options": [
+              {
+                "id": "a",
+                "title": "Option A",
+                "impact": [
+                  {
+                    "text": "Backed impact",
+                    "evidence": [{ "kind": "file_line", "path": "src/lib.rs", "line": 4 }]
+                  }
+                ]
+              }
+            ],
+            "unverified": [
+              {
+                "text": "Unbacked in content.payload",
+                "optionId": "a",
+                "field": "pros",
+                "origin": "host",
+                "code": "no_evidence"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "content_payload_blocks_host_only_triangulation",
+      "input": {
+        "kind": "choice_list",
+        "content": {
+          "payload": {
+            "options": [
+              {
+                "id": "a",
+                "title": "Option A",
+                "pros": [
+                  {
+                    "text": "Backed",
+                    "evidence": [{ "kind": "measured_value", "metric": "ms", "value": "1" }]
+                  }
+                ]
+              }
+            ],
+            "triangulation": { "outcome": "agree" }
+          }
+        }
+      },
+      "expect": {
+        "kind": "choice_list",
+        "content": {
+          "payload": {
+            "options": [
+              {
+                "id": "a",
+                "title": "Option A"
+              }
+            ],
+            "unverified": [
+              {
+                "text": "제시된 근거의 구조가 규칙과 맞지 않아 제외했습니다",
+                "origin": "host",
+                "code": "evidence_rejected"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "content_payload_blocks_host_only_origin_and_code",
+      "input": {
+        "kind": "choice_list",
+        "content": {
+          "payload": {
+            "options": [{ "id": "a", "title": "Option A" }],
+            "unverified": [
+              { "text": "Spoofed host", "origin": "host", "code": "no_evidence" }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "kind": "choice_list",
+        "content": {
+          "payload": {
+            "options": [{ "id": "a", "title": "Option A" }],
+            "unverified": [
+              {
+                "text": "제시된 근거의 구조가 규칙과 맞지 않아 제외했습니다",
+                "origin": "host",
+                "code": "evidence_rejected"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "content_payload_rejects_oversize_claim_list",
+      "input": {
+        "kind": "choice_list",
+        "content": {
+          "payload": {
+            "options": [
+              {
+                "id": "a",
+                "title": "Option A",
+                "pros": [
+                  { "text": "1" },
+                  { "text": "2" },
+                  { "text": "3" },
+                  { "text": "4" }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "kind": "choice_list",
+        "content": {
+          "payload": {
+            "options": [{ "id": "a", "title": "Option A" }],
+            "unverified": [
+              {
+                "text": "제시된 근거의 구조가 규칙과 맞지 않아 제외했습니다",
+                "origin": "host",
+                "code": "evidence_rejected"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "nested_content_strips_all_outer_root_evidence_keys",
+      "input": {
+        "kind": "choice_list",
+        "triangulation": { "outcome": "agree" },
+        "unverifiedOverflow": 9,
+        "recommendation": {
+          "optionId": "a",
+          "reason": "Smuggled root rec",
+          "evidence": []
+        },
+        "unverified": [{ "text": "Smuggled root unverified", "origin": "host" }],
+        "impact": [{ "text": "Smuggled root impact" }],
+        "pros": [{ "text": "Smuggled root pros" }],
+        "cons": [{ "text": "Smuggled root cons" }],
+        "options": [
+          { "id": "a", "title": "Outer", "pros": [{ "text": "Smuggled outer opt pro" }] }
+        ],
+        "content": {
+          "options": [
+            {
+              "id": "a",
+              "title": "Option A",
+              "pros": [{ "text": "Unbacked in content" }]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "kind": "choice_list",
+        "options": [{ "id": "a", "title": "Outer" }],
+        "content": {
+          "options": [{ "id": "a", "title": "Option A" }],
+          "unverified": [
+            {
+              "text": "Unbacked in content",
+              "optionId": "a",
+              "field": "pros",
+              "origin": "host",
+              "code": "no_evidence"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "content_payload_strips_all_outer_root_evidence_keys",
+      "input": {
+        "kind": "choice_list",
+        "triangulation": { "outcome": "agree" },
+        "recommendation": { "optionId": "a", "reason": "Outer rec", "evidence": [] },
+        "unverified": [{ "text": "Outer spoof", "origin": "host", "code": "no_evidence" }],
+        "content": {
+          "payload": {
+            "options": [
+              {
+                "id": "a",
+                "title": "Option A",
+                "cons": [{ "text": "Unbacked con" }]
+              }
+            ]
+          }
+        }
+      },
+      "expect": {
+        "kind": "choice_list",
+        "content": {
+          "payload": {
+            "options": [{ "id": "a", "title": "Option A" }],
+            "unverified": [
+              {
+                "text": "Unbacked con",
+                "optionId": "a",
+                "field": "cons",
+                "origin": "host",
+                "code": "no_evidence"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "root_only_container_blocks_host_only_keys",
+      "input": {
+        "kind": "choice_list",
+        "options": [{ "id": "a", "title": "Option A" }],
+        "triangulation": { "outcome": "agree" }
+      },
+      "expect": {
+        "kind": "choice_list",
+        "options": [{ "id": "a", "title": "Option A" }],
+        "unverified": [
+          {
+            "text": "제시된 근거의 구조가 규칙과 맞지 않아 제외했습니다",
+            "origin": "host",
+            "code": "evidence_rejected"
+          }
+        ]
+      }
     }
   ]
 }

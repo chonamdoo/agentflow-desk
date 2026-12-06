@@ -283,6 +283,157 @@ async fn s26_s27_s28_room_commit_and_genui_post_evidence_normalization_e2e() {
         "evidence_rejected"
     );
 
+    let (st, nested_secret_post) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/bots/{bot_id}/genui"),
+        Some(json!({
+            "blockId": "blk-nested-payload-secret",
+            "kind": "choice_list",
+            "title": "Nested payload redaction and outer root strip",
+            "triangulation": { "outcome": "agree" },
+            "recommendation": { "optionId": "a", "reason": "Outer smuggled rec", "evidence": [] },
+            "unverified": [{ "text": "Outer spoof", "origin": "host", "code": "no_evidence" }],
+            "impact": [{ "text": "Outer impact" }],
+            "content": {
+                "payload": {
+                    "options": [
+                        {
+                            "id": "a",
+                            "title": "Option A",
+                            "impact": [{
+                                "text": "Runs check in nested payload",
+                                "evidence": [{
+                                    "kind": "command_output",
+                                    "command": "env",
+                                    "output": format!("key={secret}")
+                                }]
+                            }],
+                            "pros": [{ "text": "Unbacked in nested payload" }]
+                        }
+                    ]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{nested_secret_post}");
+    assert!(nested_secret_post.get("triangulation").is_none());
+    assert!(nested_secret_post.get("recommendation").is_none());
+    assert!(nested_secret_post.get("unverified").is_none());
+    assert!(nested_secret_post.get("impact").is_none());
+    assert!(
+        nested_secret_post["content"]["payload"]["options"][0]
+            .get("pros")
+            .is_none()
+    );
+    assert_eq!(
+        nested_secret_post["content"]["payload"]["unverified"][0]["origin"],
+        "host"
+    );
+    assert_eq!(
+        nested_secret_post["content"]["payload"]["unverified"][0]["code"],
+        "no_evidence"
+    );
+    assert!(!nested_secret_post.to_string().contains("sk-ant-api03"));
+
+    let (st, nested_host_post) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/bots/{bot_id}/genui"),
+        Some(json!({
+            "blockId": "blk-nested-payload-host-keys",
+            "kind": "choice_list",
+            "title": "Nested payload host-only spoof",
+            "content": {
+                "payload": {
+                    "options": [
+                        {
+                            "id": "a",
+                            "title": "Option A",
+                            "pros": [{
+                                "text": "Backed",
+                                "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }]
+                            }]
+                        }
+                    ],
+                    "triangulation": { "outcome": "agree" },
+                    "unverified": [{ "text": "Spoof", "origin": "host", "code": "no_evidence" }]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{nested_host_post}");
+    assert!(
+        nested_host_post["content"]["payload"]
+            .get("triangulation")
+            .is_none()
+    );
+    assert!(
+        nested_host_post["content"]["payload"]["options"][0]
+            .get("pros")
+            .is_none()
+    );
+    assert_eq!(
+        nested_host_post["content"]["payload"]["unverified"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        nested_host_post["content"]["payload"]["unverified"][0]["code"],
+        "evidence_rejected"
+    );
+
+    let (st, nested_host_get) = http_req(
+        port,
+        token,
+        Method::GET,
+        &format!("/api/bots/{bot_id}/genui/blk-nested-payload-host-keys"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{nested_host_get}");
+    assert!(
+        nested_host_get["content"]["payload"]
+            .get("triangulation")
+            .is_none()
+    );
+    assert_eq!(
+        nested_host_get["content"]["payload"]["unverified"][0]["code"],
+        "evidence_rejected"
+    );
+
+    let (st, nested_cap_post) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/bots/{bot_id}/genui"),
+        Some(json!({
+            "blockId": "blk-nested-payload-caps",
+            "kind": "choice_list",
+            "title": "Nested payload cap violation",
+            "content": {
+                "payload": {
+                    "options": (0..20).map(|i| json!({
+                        "id": format!("o{i}"),
+                        "title": format!("O{i}"),
+                        "impact": [{ "text": "1" }, { "text": "2" }, { "text": "3" }]
+                    })).collect::<Vec<_>>()
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{nested_cap_post}");
+    assert_eq!(
+        nested_cap_post["content"]["payload"]["unverified"][0]["code"],
+        "evidence_rejected"
+    );
+
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

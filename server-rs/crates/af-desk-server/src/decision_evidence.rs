@@ -1,9 +1,10 @@
 use std::collections::HashSet;
 
+use af_redact::{is_bidi_or_invisible_control, strip_untrusted_control_and_bidi_chars};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::agy_routing::validate_readonly_web_url;
+use crate::agy_routing::{bounded_trimmed_text, reject_unknown_keys, validate_readonly_web_url};
 
 pub const MAX_CLAIMS_PER_LIST: usize = 3;
 pub const MAX_EVIDENCE_PER_CLAIM: usize = 2;
@@ -408,14 +409,6 @@ pub fn unverified_list_schema() -> Value {
     })
 }
 
-fn bounded_trimmed_text(raw: &str, max_chars: usize) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    trimmed.chars().take(max_chars).collect()
-}
-
 fn contains_forbidden_title_phrase(text: &str) -> bool {
     let lower = text.trim().to_lowercase();
     FORBIDDEN_TITLE_PHRASES
@@ -423,17 +416,20 @@ fn contains_forbidden_title_phrase(text: &str) -> bool {
         .any(|phrase| lower.contains(phrase))
 }
 
-fn reject_unknown_keys(
-    map: &Map<String, Value>,
-    allowed: &[&str],
-    context: &str,
-) -> Result<(), String> {
-    for key in map.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(format!("unknown key `{key}` in {context}"));
-        }
-    }
-    Ok(())
+fn has_disallowed_control_or_hidden_char(raw: &str) -> bool {
+    raw.chars()
+        .any(|ch| ch.is_control() || is_bidi_or_invisible_control(ch))
+}
+
+fn clean_evidence_text(
+    raw: &str,
+    max_chars: usize,
+    preserve_newlines: bool,
+    clean_text: &impl Fn(&str) -> String,
+) -> String {
+    let stripped = strip_untrusted_control_and_bidi_chars(raw, preserve_newlines);
+    let redacted = clean_text(&stripped);
+    bounded_trimmed_text(&redacted, max_chars)
 }
 
 fn required_string_field<'a>(
@@ -458,22 +454,29 @@ fn optional_string_field<'a>(
     }
 }
 
-fn optional_integer_field(
-    map: &Map<String, Value>,
+fn parse_optional_str_e_tier<'a>(
+    map: &'a Map<String, Value>,
     key: &str,
-    context: &str,
-) -> Result<Option<i64>, String> {
+) -> Result<Option<&'a str>, ()> {
     match map.get(key) {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(()),
+    }
+}
+
+fn parse_optional_i64_e_tier(map: &Map<String, Value>, key: &str) -> Result<Option<i64>, ()> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Number(n)) if n.is_i64() || n.is_u64() => {
             Ok(Some(n.as_i64().unwrap_or(i64::MAX)))
         }
-        Some(_) => Err(format!("`{key}` must be an integer in {context}")),
+        Some(_) => Err(()),
     }
 }
 
 pub fn validate_file_line_path(raw: &str) -> Option<String> {
-    if raw.contains('\n') || raw.contains('\r') || raw.contains('\0') {
+    if has_disallowed_control_or_hidden_char(raw) {
         return None;
     }
     let trimmed = raw.trim();
@@ -505,40 +508,39 @@ fn validate_evidence_item_raw(
     let map = raw
         .as_object()
         .ok_or_else(|| format!("{context} must be an object"))?;
-    reject_unknown_keys(map, &ALLOWED_EVIDENCE_KEYS, context)?;
+    reject_unknown_keys(map, &ALLOWED_EVIDENCE_KEYS, Some(context))?;
 
     let kind = required_string_field(map, "kind", context)?.trim();
-    let raw_path = optional_string_field(map, "path", context)?;
-    let raw_line = optional_integer_field(map, "line", context)?;
-    let raw_line_end = optional_integer_field(map, "lineEnd", context)?;
-    let raw_command = optional_string_field(map, "command", context)?;
-    let raw_output = optional_string_field(map, "output", context)?;
-    let raw_metric = optional_string_field(map, "metric", context)?;
-    let raw_value = optional_string_field(map, "value", context)?;
-    let raw_url = optional_string_field(map, "url", context)?;
-    let raw_title = optional_string_field(map, "title", context)?;
-    let raw_note = optional_string_field(map, "note", context)?;
 
+    let Ok(raw_note) = parse_optional_str_e_tier(map, "note") else {
+        return Ok(None);
+    };
     let note = raw_note
-        .map(|s| bounded_trimmed_text(&clean_text(s), MAX_EVIDENCE_NOTE_CHARS))
+        .map(|s| clean_evidence_text(s, MAX_EVIDENCE_NOTE_CHARS, false, clean_text))
         .filter(|s| !s.is_empty());
 
     match kind {
         "file_line" => {
-            let Some(path_str) = raw_path else {
+            let Ok(Some(path_str)) = parse_optional_str_e_tier(map, "path") else {
                 return Ok(None);
             };
+            if has_disallowed_control_or_hidden_char(path_str) {
+                return Ok(None);
+            }
             let cleaned_path = clean_text(path_str);
             let Some(valid_path) = validate_file_line_path(&cleaned_path) else {
                 return Ok(None);
             };
-            let Some(line_i64) = raw_line else {
+            let Ok(Some(line_i64)) = parse_optional_i64_e_tier(map, "line") else {
                 return Ok(None);
             };
             if line_i64 < 1 || line_i64 > i64::from(MAX_EVIDENCE_LINE) {
                 return Ok(None);
             }
             let line = line_i64 as u32;
+            let Ok(raw_line_end) = parse_optional_i64_e_tier(map, "lineEnd") else {
+                return Ok(None);
+            };
             let line_end = match raw_line_end {
                 None => None,
                 Some(end_i64) => {
@@ -558,14 +560,15 @@ fn validate_evidence_item_raw(
             }))
         }
         "command_output" => {
-            let Some(cmd_str) = raw_command else {
+            let Ok(Some(cmd_str)) = parse_optional_str_e_tier(map, "command") else {
                 return Ok(None);
             };
-            let Some(out_str) = raw_output else {
+            let Ok(Some(out_str)) = parse_optional_str_e_tier(map, "output") else {
                 return Ok(None);
             };
-            let command = bounded_trimmed_text(&clean_text(cmd_str), MAX_EVIDENCE_COMMAND_CHARS);
-            let output = bounded_trimmed_text(&clean_text(out_str), MAX_EVIDENCE_OUTPUT_CHARS);
+            let command =
+                clean_evidence_text(cmd_str, MAX_EVIDENCE_COMMAND_CHARS, false, clean_text);
+            let output = clean_evidence_text(out_str, MAX_EVIDENCE_OUTPUT_CHARS, true, clean_text);
             if command.is_empty() || output.is_empty() {
                 return Ok(None);
             }
@@ -578,14 +581,15 @@ fn validate_evidence_item_raw(
             }))
         }
         "measured_value" => {
-            let Some(metric_str) = raw_metric else {
+            let Ok(Some(metric_str)) = parse_optional_str_e_tier(map, "metric") else {
                 return Ok(None);
             };
-            let Some(val_str) = raw_value else {
+            let Ok(Some(val_str)) = parse_optional_str_e_tier(map, "value") else {
                 return Ok(None);
             };
-            let metric = bounded_trimmed_text(&clean_text(metric_str), MAX_EVIDENCE_METRIC_CHARS);
-            let value = bounded_trimmed_text(&clean_text(val_str), MAX_EVIDENCE_VALUE_CHARS);
+            let metric =
+                clean_evidence_text(metric_str, MAX_EVIDENCE_METRIC_CHARS, false, clean_text);
+            let value = clean_evidence_text(val_str, MAX_EVIDENCE_VALUE_CHARS, false, clean_text);
             if metric.is_empty() || value.is_empty() {
                 return Ok(None);
             }
@@ -598,19 +602,25 @@ fn validate_evidence_item_raw(
             }))
         }
         "link" => {
-            let Some(url_str) = raw_url else {
+            let Ok(Some(url_str)) = parse_optional_str_e_tier(map, "url") else {
                 return Ok(None);
             };
-            let cleaned_url = clean_text(url_str);
-            if validate_readonly_web_url(&cleaned_url).is_err() {
+            if has_disallowed_control_or_hidden_char(url_str) {
                 return Ok(None);
             }
+            let cleaned_url = clean_text(url_str);
+            let Ok(parsed_url) = validate_readonly_web_url(&cleaned_url) else {
+                return Ok(None);
+            };
+            let Ok(raw_title) = parse_optional_str_e_tier(map, "title") else {
+                return Ok(None);
+            };
             let title = raw_title
-                .map(|s| bounded_trimmed_text(&clean_text(s), MAX_EVIDENCE_TITLE_CHARS))
+                .map(|s| clean_evidence_text(s, MAX_EVIDENCE_TITLE_CHARS, false, clean_text))
                 .filter(|s| !s.is_empty());
             Ok(Some(EvidenceItem {
                 kind: "link".to_string(),
-                url: Some(cleaned_url.trim().to_string()),
+                url: Some(parsed_url.as_str().to_string()),
                 title,
                 note,
                 ..Default::default()
@@ -643,14 +653,26 @@ pub fn is_valid_stored_evidence_item(item: &EvidenceItem) -> bool {
             valid_path && valid_line && valid_end
         }
         "command_output" => {
-            item.command
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                && item.output.as_deref().is_some_and(|s| !s.trim().is_empty())
+            item.command.as_deref().is_some_and(|s| {
+                !strip_untrusted_control_and_bidi_chars(s, false)
+                    .trim()
+                    .is_empty()
+            }) && item.output.as_deref().is_some_and(|s| {
+                !strip_untrusted_control_and_bidi_chars(s, true)
+                    .trim()
+                    .is_empty()
+            })
         }
         "measured_value" => {
-            item.metric.as_deref().is_some_and(|s| !s.trim().is_empty())
-                && item.value.as_deref().is_some_and(|s| !s.trim().is_empty())
+            item.metric.as_deref().is_some_and(|s| {
+                !strip_untrusted_control_and_bidi_chars(s, false)
+                    .trim()
+                    .is_empty()
+            }) && item.value.as_deref().is_some_and(|s| {
+                !strip_untrusted_control_and_bidi_chars(s, false)
+                    .trim()
+                    .is_empty()
+            })
         }
         "link" => item
             .url
@@ -692,7 +714,7 @@ fn normalize_claim_list_raw(
         let map = item
             .as_object()
             .ok_or_else(|| format!("{item_ctx} must be an object"))?;
-        reject_unknown_keys(map, &ALLOWED_CLAIM_KEYS, &item_ctx)?;
+        reject_unknown_keys(map, &ALLOWED_CLAIM_KEYS, Some(&item_ctx))?;
         let raw_text = required_string_field(map, "text", &item_ctx)?;
         let raw_evidence = match map.get("evidence") {
             None => Vec::new(),
@@ -714,7 +736,7 @@ fn normalize_claim_list_raw(
                 None => acc.summary.dropped_evidence += 1,
             }
         }
-        let cleaned_text = bounded_trimmed_text(&clean_text(raw_text), MAX_CLAIM_TEXT_CHARS);
+        let cleaned_text = clean_evidence_text(raw_text, MAX_CLAIM_TEXT_CHARS, false, clean_text);
         if cleaned_text.is_empty() || contains_forbidden_title_phrase(&cleaned_text) {
             acc.summary.dropped_claims += 1;
             continue;
@@ -765,11 +787,11 @@ fn normalize_agent_unverified_raw(
         let map = item
             .as_object()
             .ok_or_else(|| format!("{ctx} must be an object"))?;
-        reject_unknown_keys(map, &ALLOWED_UNVERIFIED_KEYS, &ctx)?;
+        reject_unknown_keys(map, &ALLOWED_UNVERIFIED_KEYS, Some(&ctx))?;
         let raw_text = required_string_field(map, "text", &ctx)?;
         let raw_option_id = optional_string_field(map, "optionId", &ctx)?;
         let raw_field_name = optional_string_field(map, "field", &ctx)?;
-        let cleaned_text = bounded_trimmed_text(&clean_text(raw_text), MAX_CLAIM_TEXT_CHARS);
+        let cleaned_text = clean_evidence_text(raw_text, MAX_CLAIM_TEXT_CHARS, false, clean_text);
         if cleaned_text.is_empty() || contains_forbidden_title_phrase(&cleaned_text) {
             continue;
         }
@@ -804,7 +826,7 @@ fn normalize_recommendation_raw(
     let map = val
         .as_object()
         .ok_or_else(|| "`recommendation` must be an object".to_string())?;
-    reject_unknown_keys(map, &ALLOWED_RECOMMENDATION_KEYS, "recommendation")?;
+    reject_unknown_keys(map, &ALLOWED_RECOMMENDATION_KEYS, Some("recommendation"))?;
     let option_id = required_string_field(map, "optionId", "recommendation")?
         .trim()
         .to_string();
@@ -829,8 +851,12 @@ fn normalize_recommendation_raw(
             None => summary.dropped_evidence += 1,
         }
     }
-    let cleaned_reason =
-        bounded_trimmed_text(&clean_text(raw_reason), MAX_RECOMMENDATION_REASON_CHARS);
+    let cleaned_reason = clean_evidence_text(
+        raw_reason,
+        MAX_RECOMMENDATION_REASON_CHARS,
+        false,
+        clean_text,
+    );
     if cleaned_reason.is_empty() || contains_forbidden_title_phrase(&cleaned_reason) {
         summary.recommendation = RecommendationOutcome::None;
         return Ok(None);
@@ -1279,11 +1305,17 @@ pub fn normalize_genui_block_agent_input(block: &mut Value, clean_text: &impl Fn
         return;
     };
     let mut normalized_nested = false;
-    if let Some(Value::Object(content)) = root.get_mut("content")
-        && container_has_any_evidence_field(content)
-    {
-        normalize_genui_container_in_place(content, clean_text);
-        normalized_nested = true;
+    if let Some(Value::Object(content)) = root.get_mut("content") {
+        if let Some(Value::Object(nested_payload)) = content.get_mut("payload")
+            && container_has_any_evidence_field(nested_payload)
+        {
+            normalize_genui_container_in_place(nested_payload, clean_text);
+            normalized_nested = true;
+        }
+        if container_has_any_evidence_field(content) {
+            normalize_genui_container_in_place(content, clean_text);
+            normalized_nested = true;
+        }
     }
     if let Some(Value::Object(payload)) = root.get_mut("payload")
         && container_has_any_evidence_field(payload)
@@ -1292,9 +1324,7 @@ pub fn normalize_genui_block_agent_input(block: &mut Value, clean_text: &impl Fn
         normalized_nested = true;
     }
     if normalized_nested {
-        for key in HOST_ONLY_TOP_LEVEL_KEYS {
-            root.remove(key);
-        }
+        strip_genui_container_evidence(root, false);
     } else if container_has_any_evidence_field(root) {
         normalize_genui_container_in_place(root, clean_text);
     }
@@ -1325,7 +1355,9 @@ pub fn normalize_stored_decision(
     let recommendation = match raw_evidence.recommendation {
         None => None,
         Some(rec) => {
-            let reason = rec.reason.trim().to_string();
+            let reason = strip_untrusted_control_and_bidi_chars(&rec.reason, false)
+                .trim()
+                .to_string();
             let option_id = rec.option_id.trim().to_string();
             let valid_ev: Vec<EvidenceItem> = rec
                 .evidence
@@ -1364,7 +1396,9 @@ pub fn normalize_stored_decision(
 
     let mut unverified = Vec::new();
     for mut item in raw_evidence.unverified {
-        let trimmed = item.text.trim().to_string();
+        let trimmed = strip_untrusted_control_and_bidi_chars(&item.text, false)
+            .trim()
+            .to_string();
         if trimmed.is_empty() || contains_forbidden_title_phrase(&trimmed) {
             continue;
         }
@@ -1400,7 +1434,9 @@ fn filter_stored_claims(
 ) -> Vec<EvidenceClaim> {
     let mut kept = Vec::new();
     for claim in claims {
-        let text = claim.text.trim().to_string();
+        let text = strip_untrusted_control_and_bidi_chars(&claim.text, false)
+            .trim()
+            .to_string();
         if text.is_empty() || contains_forbidden_title_phrase(&text) {
             continue;
         }
@@ -1504,6 +1540,16 @@ mod tests {
                     "vector {name} evidence mismatch"
                 );
             }
+        }
+
+        for case in vectors["genuiNormalizationCases"]
+            .as_array()
+            .expect("genuiNormalizationCases")
+        {
+            let name = case["name"].as_str().expect("name");
+            let mut actual = case["input"].clone();
+            normalize_genui_block_agent_input(&mut actual, &|s| s.to_string());
+            assert_eq!(actual, case["expect"], "genui vector {name} mismatch");
         }
     }
 
@@ -2015,5 +2061,252 @@ mod tests {
             oversize_claims["content"]["unverified"][0]["code"],
             "evidence_rejected"
         );
+
+        let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEF";
+        let mut nested_payload_block = json!({
+            "kind": "choice_list",
+            "triangulation": { "outcome": "agree" },
+            "recommendation": { "optionId": "a", "reason": "outer rec", "evidence": [] },
+            "unverified": [{ "text": "outer spoof", "origin": "host", "code": "no_evidence" }],
+            "impact": [{ "text": "outer impact" }],
+            "content": {
+                "payload": {
+                    "options": [
+                        {
+                            "id": "a",
+                            "title": "Option A",
+                            "impact": [{
+                                "text": "Checks env",
+                                "evidence": [{
+                                    "kind": "command_output",
+                                    "command": "env",
+                                    "output": format!("line1\nkey={secret}")
+                                }]
+                            }],
+                            "pros": [{ "text": "Unbacked in content.payload" }]
+                        }
+                    ]
+                }
+            }
+        });
+        normalize_genui_block_agent_input(&mut nested_payload_block, &redact_clean_text);
+        assert!(nested_payload_block.get("triangulation").is_none());
+        assert!(nested_payload_block.get("recommendation").is_none());
+        assert!(nested_payload_block.get("unverified").is_none());
+        assert!(nested_payload_block.get("impact").is_none());
+        assert!(
+            nested_payload_block["content"]["payload"]["options"][0]
+                .get("pros")
+                .is_none()
+        );
+        assert_eq!(
+            nested_payload_block["content"]["payload"]["unverified"][0]["origin"],
+            "host"
+        );
+        assert_eq!(
+            nested_payload_block["content"]["payload"]["unverified"][0]["code"],
+            "no_evidence"
+        );
+        let serialized_nested = nested_payload_block.to_string();
+        assert!(!serialized_nested.contains("sk-ant-api03"));
+
+        let mut nested_payload_spoof = json!({
+            "kind": "choice_list",
+            "content": {
+                "payload": {
+                    "options": [{ "id": "a", "title": "Option A" }],
+                    "triangulation": { "outcome": "agree" }
+                }
+            }
+        });
+        normalize_genui_block_agent_input(&mut nested_payload_spoof, &redact_clean_text);
+        assert!(
+            nested_payload_spoof["content"]["payload"]
+                .get("triangulation")
+                .is_none()
+        );
+        assert_eq!(
+            nested_payload_spoof["content"]["payload"]["unverified"][0]["code"],
+            "evidence_rejected"
+        );
+
+        let mut nested_payload_oversize = json!({
+            "kind": "choice_list",
+            "content": {
+                "payload": {
+                    "options": (0..20).map(|i| json!({
+                        "id": format!("o{i}"),
+                        "title": format!("O{i}"),
+                        "impact": [{ "text": "1" }, { "text": "2" }, { "text": "3" }]
+                    })).collect::<Vec<_>>()
+                }
+            }
+        });
+        normalize_genui_block_agent_input(&mut nested_payload_oversize, &redact_clean_text);
+        assert_eq!(
+            nested_payload_oversize["content"]["payload"]["unverified"][0]["code"],
+            "evidence_rejected"
+        );
+    }
+
+    #[test]
+    fn unused_kind_scalars_ignored_and_used_wrong_types_are_e_tier() {
+        let proposal = validate_action_proposal(&json!({
+            "reason": "Scalar type handling",
+            "options": [{
+                "optionId": "opt-1",
+                "actionKind": "save_research_artifact",
+                "label": "Save",
+                "impact": [
+                    {
+                        "text": "Unused fields ignored on command_output",
+                        "evidence": [{
+                            "kind": "command_output",
+                            "command": "cargo test",
+                            "output": "ok",
+                            "path": 5,
+                            "line": "bad",
+                            "lineEnd": null,
+                            "title": null,
+                            "url": true
+                        }]
+                    },
+                    {
+                        "text": "Optional nulls on file_line and link kept",
+                        "evidence": [
+                            { "kind": "file_line", "path": "src/lib.rs", "line": 4, "lineEnd": null, "note": null },
+                            { "kind": "link", "url": "https://example.com/a", "title": null, "note": null }
+                        ]
+                    }
+                ],
+                "pros": [
+                    {
+                        "text": "Wrong type on used line field drops item as E-tier",
+                        "evidence": [{ "kind": "file_line", "path": "src/lib.rs", "line": "ten" }]
+                    },
+                    {
+                        "text": "Wrong type on used lineEnd drops item as E-tier",
+                        "evidence": [{ "kind": "file_line", "path": "src/lib.rs", "line": 1, "lineEnd": "two" }]
+                    },
+                    {
+                        "text": "Wrong type on used title drops item as E-tier",
+                        "evidence": [{ "kind": "link", "url": "https://example.com/b", "title": 123 }]
+                    }
+                ]
+            }]
+        }))
+        .expect("used/unused scalar mismatches must not escalate to S-tier");
+
+        assert_eq!(proposal.options[0].impact.len(), 2);
+        assert_eq!(proposal.options[0].impact[0].evidence[0].path, None);
+        assert_eq!(proposal.options[0].impact[0].evidence[0].line, None);
+        assert_eq!(proposal.options[0].impact[1].evidence.len(), 2);
+        assert!(proposal.options[0].pros.is_empty());
+        let ev = proposal.evidence.expect("E-tier moved claims");
+        assert_eq!(ev.unverified.len(), 3);
+        for item in &ev.unverified {
+            assert_eq!(item.code.as_deref(), Some("invalid_evidence"));
+        }
+    }
+
+    #[test]
+    fn url_control_chars_rejected_canonical_url_stored_and_hidden_chars_hardened() {
+        for bad_url in [
+            "https://example.com/a\nb",
+            "https://example.com/a\rb",
+            "https://example.com/a\tb",
+            "https://example.com/a\0b",
+            "https://example.com/a\x1bb",
+            "https://example.com/a\u{202E}b",
+            "https://example.com/a\u{E0001}b",
+        ] {
+            assert!(
+                validate_readonly_web_url(bad_url).is_err(),
+                "expected control/hidden url to be rejected: {bad_url:?}"
+            );
+        }
+
+        for bad_path in [
+            "src/a\tb.rs",
+            "src/a\x1bb.rs",
+            "src/a\u{0085}b.rs",
+            "src/a\u{202E}b.rs",
+            "src/a\u{2066}b.rs",
+            "src/a\u{200E}b.rs",
+            "src/a\u{061C}b.rs",
+            "src/a\u{E0001}b.rs",
+        ] {
+            assert!(
+                validate_file_line_path(bad_path).is_none(),
+                "expected control/hidden path to be rejected: {bad_path:?}"
+            );
+        }
+
+        let proposal = validate_action_proposal(&json!({
+            "reason": "Hidden char hardening",
+            "options": [{
+                "optionId": "opt-1",
+                "actionKind": "save_research_artifact",
+                "label": "Save",
+                "impact": [
+                    {
+                        "text": "Clean \u{202E}\u{2066}\u{E0001}\x1b\u{0085}claim",
+                        "evidence": [{
+                            "kind": "link",
+                            "url": "https://EXAMPLE.COM",
+                            "title": "Doc\u{202E}Title\x1b"
+                        }]
+                    },
+                    {
+                        "text": "Action\u{200B}Descriptor spoof",
+                        "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }]
+                    },
+                    {
+                        "text": "Multiline output keeps newlines",
+                        "evidence": [{
+                            "kind": "command_output",
+                            "command": "echo\u{202E} hi\x1b",
+                            "output": "line1\r\nline2\u{202E}\u{E0001}\x1b"
+                        }]
+                    }
+                ],
+                "pros": [
+                    {
+                        "text": "Control URL dropped",
+                        "evidence": [{ "kind": "link", "url": "https://example.com/a\nb" }]
+                    },
+                    {
+                        "text": "Bidi path dropped",
+                        "evidence": [{ "kind": "file_line", "path": "src/\u{202E}lib.rs", "line": 1 }]
+                    }
+                ]
+            }]
+        }))
+        .expect("hardened proposal");
+
+        assert_eq!(proposal.options[0].impact.len(), 2);
+        assert_eq!(proposal.options[0].impact[0].text, "Clean claim");
+        assert_eq!(
+            proposal.options[0].impact[0].evidence[0].url.as_deref(),
+            Some("https://example.com/")
+        );
+        assert_eq!(
+            proposal.options[0].impact[0].evidence[0].title.as_deref(),
+            Some("DocTitle")
+        );
+        assert_eq!(
+            proposal.options[0].impact[1].evidence[0].command.as_deref(),
+            Some("echo hi")
+        );
+        assert_eq!(
+            proposal.options[0].impact[1].evidence[0].output.as_deref(),
+            Some("line1\nline2")
+        );
+        assert!(proposal.options[0].pros.is_empty());
+        assert_eq!(proposal.evidence_summary.dropped_claims, 1);
+        let ev = proposal.evidence.expect("moved control url and bidi path");
+        assert_eq!(ev.unverified.len(), 2);
+        assert_eq!(ev.unverified[0].code.as_deref(), Some("invalid_evidence"));
+        assert_eq!(ev.unverified[1].code.as_deref(), Some("invalid_evidence"));
     }
 }

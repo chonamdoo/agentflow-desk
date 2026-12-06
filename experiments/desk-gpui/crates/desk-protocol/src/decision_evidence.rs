@@ -5,6 +5,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use url::{Host, Url};
 
+use crate::genui::FORBIDDEN_TITLE_PHRASES;
+
 pub const MAX_CLAIMS_PER_LIST: usize = 3;
 pub const MAX_EVIDENCE_PER_CLAIM: usize = 2;
 pub const MAX_CLAIM_TEXT_CHARS: usize = 200;
@@ -29,7 +31,6 @@ pub const EVIDENCE_OUTPUT_DISPLAY_LINES: usize = 6;
 
 pub const EVIDENCE_REJECTED_TEXT: &str = "제시된 근거의 구조가 규칙과 맞지 않아 제외했습니다";
 
-const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
 const ALLOWED_CLAIM_KEYS: [&str; 2] = ["text", "evidence"];
 const ALLOWED_EVIDENCE_KEYS: [&str; 11] = [
     "kind", "path", "line", "lineEnd", "command", "output", "metric", "value", "url", "title",
@@ -242,6 +243,16 @@ pub fn evidence_rejected_card() -> CardEvidence {
     }
 }
 
+fn parse_evidence_items_lossy(value: Option<&Value>) -> Vec<EvidenceItem> {
+    let Some(Value::Array(items)) = value else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|ev| serde_json::from_value::<EvidenceItem>(ev.clone()).ok())
+        .collect()
+}
+
 pub fn parse_claims_lossy(value: Option<&Value>) -> Vec<EvidenceClaim> {
     let Some(Value::Array(items)) = value else {
         return Vec::new();
@@ -251,14 +262,61 @@ pub fn parse_claims_lossy(value: Option<&Value>) -> Vec<EvidenceClaim> {
         .filter_map(|item| {
             let obj = item.as_object()?;
             let text = obj.get("text").and_then(Value::as_str)?.to_string();
-            let evidence = match obj.get("evidence") {
-                Some(Value::Array(evs)) => evs
-                    .iter()
-                    .filter_map(|ev| serde_json::from_value::<EvidenceItem>(ev.clone()).ok())
-                    .collect(),
-                _ => Vec::new(),
-            };
+            let evidence = parse_evidence_items_lossy(obj.get("evidence"));
             Some(EvidenceClaim { text, evidence })
+        })
+        .collect()
+}
+
+fn parse_recommendation_lossy(value: Option<&Value>) -> Option<Recommendation> {
+    let obj = value?.as_object()?;
+    let option_id = obj
+        .get("optionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let reason = obj.get("reason").and_then(Value::as_str)?.to_string();
+    let evidence = parse_evidence_items_lossy(obj.get("evidence"));
+    Some(Recommendation {
+        option_id,
+        reason,
+        evidence,
+    })
+}
+
+fn parse_unverified_lossy(value: Option<&Value>) -> Vec<UnverifiedItem> {
+    let Some(Value::Array(items)) = value else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let text = obj.get("text").and_then(Value::as_str)?.to_string();
+            let option_id = obj
+                .get("optionId")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let field = obj
+                .get("field")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            let origin = obj
+                .get("origin")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let code = obj
+                .get("code")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
+            Some(UnverifiedItem {
+                text,
+                option_id,
+                field,
+                origin,
+                code,
+            })
         })
         .collect()
 }
@@ -327,12 +385,57 @@ fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn is_bidi_or_invisible_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+fn strip_untrusted_control_and_bidi_chars(value: &str, preserve_newlines: bool) -> String {
+    value
+        .chars()
+        .filter(|&ch| {
+            if is_bidi_or_invisible_control(ch) {
+                return false;
+            }
+            if preserve_newlines {
+                ch == '\n' || ch == '\t' || !ch.is_control()
+            } else {
+                !ch.is_control()
+            }
+        })
+        .collect()
+}
+
+fn has_disallowed_control_or_hidden_char(raw: &str) -> bool {
+    raw.chars()
+        .any(|ch| ch.is_control() || is_bidi_or_invisible_control(ch))
+}
+
+fn clean_evidence_text(raw: &str, max_chars: usize, preserve_newlines: bool) -> String {
+    let stripped = strip_untrusted_control_and_bidi_chars(raw, preserve_newlines);
+    bounded_trimmed_text(&stripped, max_chars)
+}
+
 pub fn validate_readonly_web_url(raw: &str) -> Result<Url, String> {
+    if has_disallowed_control_or_hidden_char(raw) {
+        return Err("Control or hidden characters in URL are not allowed".to_string());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_EVIDENCE_URL_CHARS {
         return Err("`url` must be a non-empty URL up to 2048 characters".to_string());
     }
     let parsed = Url::parse(trimmed).map_err(|_| "Invalid URL".to_string())?;
+    if parsed.as_str().len() > MAX_EVIDENCE_URL_CHARS {
+        return Err("`url` must be a non-empty URL up to 2048 characters".to_string());
+    }
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only http and https URLs are allowed".to_string());
     }
@@ -419,22 +522,29 @@ fn optional_string_field<'a>(
     }
 }
 
-fn optional_integer_field(
-    map: &Map<String, Value>,
+fn parse_optional_str_e_tier<'a>(
+    map: &'a Map<String, Value>,
     key: &str,
-    context: &str,
-) -> Result<Option<i64>, String> {
+) -> Result<Option<&'a str>, ()> {
     match map.get(key) {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(()),
+    }
+}
+
+fn parse_optional_i64_e_tier(map: &Map<String, Value>, key: &str) -> Result<Option<i64>, ()> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Number(n)) if n.is_i64() || n.is_u64() => {
             Ok(Some(n.as_i64().unwrap_or(i64::MAX)))
         }
-        Some(_) => Err(format!("`{key}` must be an integer in {context}")),
+        Some(_) => Err(()),
     }
 }
 
 pub fn validate_file_line_path(raw: &str) -> Option<String> {
-    if raw.contains('\n') || raw.contains('\r') || raw.contains('\0') {
+    if has_disallowed_control_or_hidden_char(raw) {
         return None;
     }
     let trimmed = raw.trim();
@@ -465,36 +575,32 @@ fn validate_evidence_item_raw(raw: &Value, context: &str) -> Result<Option<Evide
     reject_unknown_keys(map, &ALLOWED_EVIDENCE_KEYS, context)?;
 
     let kind = required_string_field(map, "kind", context)?.trim();
-    let raw_path = optional_string_field(map, "path", context)?;
-    let raw_line = optional_integer_field(map, "line", context)?;
-    let raw_line_end = optional_integer_field(map, "lineEnd", context)?;
-    let raw_command = optional_string_field(map, "command", context)?;
-    let raw_output = optional_string_field(map, "output", context)?;
-    let raw_metric = optional_string_field(map, "metric", context)?;
-    let raw_value = optional_string_field(map, "value", context)?;
-    let raw_url = optional_string_field(map, "url", context)?;
-    let raw_title = optional_string_field(map, "title", context)?;
-    let raw_note = optional_string_field(map, "note", context)?;
 
+    let Ok(raw_note) = parse_optional_str_e_tier(map, "note") else {
+        return Ok(None);
+    };
     let note = raw_note
-        .map(|s| bounded_trimmed_text(s, MAX_EVIDENCE_NOTE_CHARS))
+        .map(|s| clean_evidence_text(s, MAX_EVIDENCE_NOTE_CHARS, false))
         .filter(|s| !s.is_empty());
 
     match kind {
         "file_line" => {
-            let Some(path_str) = raw_path else {
+            let Ok(Some(path_str)) = parse_optional_str_e_tier(map, "path") else {
                 return Ok(None);
             };
             let Some(valid_path) = validate_file_line_path(path_str) else {
                 return Ok(None);
             };
-            let Some(line_i64) = raw_line else {
+            let Ok(Some(line_i64)) = parse_optional_i64_e_tier(map, "line") else {
                 return Ok(None);
             };
             if line_i64 < 1 || line_i64 > i64::from(MAX_EVIDENCE_LINE) {
                 return Ok(None);
             }
             let line = line_i64 as u32;
+            let Ok(raw_line_end) = parse_optional_i64_e_tier(map, "lineEnd") else {
+                return Ok(None);
+            };
             let line_end = match raw_line_end {
                 None => None,
                 Some(end_i64) => {
@@ -514,14 +620,14 @@ fn validate_evidence_item_raw(raw: &Value, context: &str) -> Result<Option<Evide
             }))
         }
         "command_output" => {
-            let Some(cmd_str) = raw_command else {
+            let Ok(Some(cmd_str)) = parse_optional_str_e_tier(map, "command") else {
                 return Ok(None);
             };
-            let Some(out_str) = raw_output else {
+            let Ok(Some(out_str)) = parse_optional_str_e_tier(map, "output") else {
                 return Ok(None);
             };
-            let command = bounded_trimmed_text(cmd_str, MAX_EVIDENCE_COMMAND_CHARS);
-            let output = bounded_trimmed_text(out_str, MAX_EVIDENCE_OUTPUT_CHARS);
+            let command = clean_evidence_text(cmd_str, MAX_EVIDENCE_COMMAND_CHARS, false);
+            let output = clean_evidence_text(out_str, MAX_EVIDENCE_OUTPUT_CHARS, true);
             if command.is_empty() || output.is_empty() {
                 return Ok(None);
             }
@@ -534,14 +640,14 @@ fn validate_evidence_item_raw(raw: &Value, context: &str) -> Result<Option<Evide
             }))
         }
         "measured_value" => {
-            let Some(metric_str) = raw_metric else {
+            let Ok(Some(metric_str)) = parse_optional_str_e_tier(map, "metric") else {
                 return Ok(None);
             };
-            let Some(val_str) = raw_value else {
+            let Ok(Some(val_str)) = parse_optional_str_e_tier(map, "value") else {
                 return Ok(None);
             };
-            let metric = bounded_trimmed_text(metric_str, MAX_EVIDENCE_METRIC_CHARS);
-            let value = bounded_trimmed_text(val_str, MAX_EVIDENCE_VALUE_CHARS);
+            let metric = clean_evidence_text(metric_str, MAX_EVIDENCE_METRIC_CHARS, false);
+            let value = clean_evidence_text(val_str, MAX_EVIDENCE_VALUE_CHARS, false);
             if metric.is_empty() || value.is_empty() {
                 return Ok(None);
             }
@@ -554,18 +660,21 @@ fn validate_evidence_item_raw(raw: &Value, context: &str) -> Result<Option<Evide
             }))
         }
         "link" => {
-            let Some(url_str) = raw_url else {
+            let Ok(Some(url_str)) = parse_optional_str_e_tier(map, "url") else {
                 return Ok(None);
             };
-            if validate_readonly_web_url(url_str).is_err() {
+            let Ok(parsed_url) = validate_readonly_web_url(url_str) else {
                 return Ok(None);
-            }
+            };
+            let Ok(raw_title) = parse_optional_str_e_tier(map, "title") else {
+                return Ok(None);
+            };
             let title = raw_title
-                .map(|s| bounded_trimmed_text(s, MAX_EVIDENCE_TITLE_CHARS))
+                .map(|s| clean_evidence_text(s, MAX_EVIDENCE_TITLE_CHARS, false))
                 .filter(|s| !s.is_empty());
             Ok(Some(EvidenceItem {
                 kind: "link".to_string(),
-                url: Some(url_str.trim().to_string()),
+                url: Some(parsed_url.as_str().to_string()),
                 title,
                 note,
                 ..Default::default()
@@ -598,14 +707,26 @@ pub fn is_valid_stored_evidence_item(item: &EvidenceItem) -> bool {
             valid_path && valid_line && valid_end
         }
         "command_output" => {
-            item.command
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                && item.output.as_deref().is_some_and(|s| !s.trim().is_empty())
+            item.command.as_deref().is_some_and(|s| {
+                !strip_untrusted_control_and_bidi_chars(s, false)
+                    .trim()
+                    .is_empty()
+            }) && item.output.as_deref().is_some_and(|s| {
+                !strip_untrusted_control_and_bidi_chars(s, true)
+                    .trim()
+                    .is_empty()
+            })
         }
         "measured_value" => {
-            item.metric.as_deref().is_some_and(|s| !s.trim().is_empty())
-                && item.value.as_deref().is_some_and(|s| !s.trim().is_empty())
+            item.metric.as_deref().is_some_and(|s| {
+                !strip_untrusted_control_and_bidi_chars(s, false)
+                    .trim()
+                    .is_empty()
+            }) && item.value.as_deref().is_some_and(|s| {
+                !strip_untrusted_control_and_bidi_chars(s, false)
+                    .trim()
+                    .is_empty()
+            })
         }
         "link" => item
             .url
@@ -668,7 +789,7 @@ fn normalize_claim_list_raw(
                 None => acc.summary.dropped_evidence += 1,
             }
         }
-        let cleaned_text = bounded_trimmed_text(raw_text, MAX_CLAIM_TEXT_CHARS);
+        let cleaned_text = clean_evidence_text(raw_text, MAX_CLAIM_TEXT_CHARS, false);
         if cleaned_text.is_empty() || contains_forbidden_title_phrase(&cleaned_text) {
             acc.summary.dropped_claims += 1;
             continue;
@@ -722,7 +843,7 @@ fn normalize_agent_unverified_raw(
         let raw_text = required_string_field(map, "text", &ctx)?;
         let raw_option_id = optional_string_field(map, "optionId", &ctx)?;
         let raw_field_name = optional_string_field(map, "field", &ctx)?;
-        let cleaned_text = bounded_trimmed_text(raw_text, MAX_CLAIM_TEXT_CHARS);
+        let cleaned_text = clean_evidence_text(raw_text, MAX_CLAIM_TEXT_CHARS, false);
         if cleaned_text.is_empty() || contains_forbidden_title_phrase(&cleaned_text) {
             continue;
         }
@@ -781,7 +902,7 @@ fn normalize_recommendation_raw(
             None => summary.dropped_evidence += 1,
         }
     }
-    let cleaned_reason = bounded_trimmed_text(raw_reason, MAX_RECOMMENDATION_REASON_CHARS);
+    let cleaned_reason = clean_evidence_text(raw_reason, MAX_RECOMMENDATION_REASON_CHARS, false);
     if cleaned_reason.is_empty() || contains_forbidden_title_phrase(&cleaned_reason) {
         summary.recommendation = RecommendationOutcome::None;
         return Ok(None);
@@ -1192,11 +1313,17 @@ pub fn normalize_genui_block_agent_input(block: &mut Value) {
         return;
     };
     let mut normalized_nested = false;
-    if let Some(Value::Object(content)) = root.get_mut("content")
-        && container_has_any_evidence_field(content)
-    {
-        normalize_genui_container_in_place(content);
-        normalized_nested = true;
+    if let Some(Value::Object(content)) = root.get_mut("content") {
+        if let Some(Value::Object(nested_payload)) = content.get_mut("payload")
+            && container_has_any_evidence_field(nested_payload)
+        {
+            normalize_genui_container_in_place(nested_payload);
+            normalized_nested = true;
+        }
+        if container_has_any_evidence_field(content) {
+            normalize_genui_container_in_place(content);
+            normalized_nested = true;
+        }
     }
     if let Some(Value::Object(payload)) = root.get_mut("payload")
         && container_has_any_evidence_field(payload)
@@ -1205,22 +1332,15 @@ pub fn normalize_genui_block_agent_input(block: &mut Value) {
         normalized_nested = true;
     }
     if normalized_nested {
-        for key in HOST_ONLY_TOP_LEVEL_KEYS {
-            root.remove(key);
-        }
+        strip_genui_container_evidence(root, false);
     } else if container_has_any_evidence_field(root) {
         normalize_genui_container_in_place(root);
     }
 }
 
 pub fn parse_card_evidence_from_container(container: &Map<String, Value>) -> CardEvidence {
-    let recommendation = container
-        .get("recommendation")
-        .and_then(|v| serde_json::from_value::<Recommendation>(v.clone()).ok());
-    let unverified = container
-        .get("unverified")
-        .and_then(|v| serde_json::from_value::<Vec<UnverifiedItem>>(v.clone()).ok())
-        .unwrap_or_default();
+    let recommendation = parse_recommendation_lossy(container.get("recommendation"));
+    let unverified = parse_unverified_lossy(container.get("unverified"));
     let unverified_overflow = container
         .get("unverifiedOverflow")
         .and_then(Value::as_u64)
@@ -1270,7 +1390,9 @@ pub fn normalize_stored_decision(
     let recommendation = match raw_evidence.recommendation {
         None => None,
         Some(rec) => {
-            let reason = rec.reason.trim().to_string();
+            let reason = strip_untrusted_control_and_bidi_chars(&rec.reason, false)
+                .trim()
+                .to_string();
             let option_id = rec.option_id.trim().to_string();
             let valid_ev: Vec<EvidenceItem> = rec
                 .evidence
@@ -1309,7 +1431,9 @@ pub fn normalize_stored_decision(
 
     let mut unverified = Vec::new();
     for mut item in raw_evidence.unverified {
-        let trimmed = item.text.trim().to_string();
+        let trimmed = strip_untrusted_control_and_bidi_chars(&item.text, false)
+            .trim()
+            .to_string();
         if trimmed.is_empty() || contains_forbidden_title_phrase(&trimmed) {
             continue;
         }
@@ -1350,7 +1474,9 @@ fn filter_stored_claims(
 ) -> Vec<EvidenceClaim> {
     let mut kept = Vec::new();
     for claim in claims {
-        let text = claim.text.trim().to_string();
+        let text = strip_untrusted_control_and_bidi_chars(&claim.text, false)
+            .trim()
+            .to_string();
         if text.is_empty() || contains_forbidden_title_phrase(&text) {
             continue;
         }
@@ -1391,7 +1517,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::genui::{GenUiBlock, GenUiKind, GenUiOption};
+    use crate::genui::{
+        GENUI_FORBIDDEN_KINDS, GENUI_PRIVACY_REJECTED_KINDS, GenUiBlock, GenUiKind, GenUiOption,
+    };
     use crate::rooms::{RoomCardEvidenceState, RoomOwnerCard};
 
     const VECTORS_JSON: &str =
@@ -1456,6 +1584,16 @@ mod tests {
                 );
             }
         }
+
+        for case in vectors["genuiNormalizationCases"]
+            .as_array()
+            .expect("genuiNormalizationCases")
+        {
+            let name = case["name"].as_str().expect("name");
+            let mut actual = case["input"].clone();
+            normalize_genui_block_agent_input(&mut actual);
+            assert_eq!(actual, case["expect"], "genui vector {name} mismatch");
+        }
     }
 
     #[test]
@@ -1508,6 +1646,31 @@ mod tests {
         assert_eq!(
             q3_empty_ev_card.evidence_state(),
             RoomCardEvidenceState::MissingEvidence
+        );
+
+        let q3_option_only_card: RoomOwnerCard = serde_json::from_value(json!({
+            "cardId": "card-q3-option-only",
+            "kind": "action_proposal",
+            "roomId": "room-1",
+            "chainId": "chain-1",
+            "reason": "Option claims with empty evidence envelope",
+            "optionsJson": serde_json::to_string(&json!([
+                {
+                    "optionId": "opt-1",
+                    "actionKind": "save_research_artifact",
+                    "label": "Save",
+                    "pros": [{
+                        "text": "Backed claim",
+                        "evidence": [{ "kind": "file_line", "path": "src/lib.rs", "line": 1 }]
+                    }]
+                }
+            ])).expect("opts json"),
+            "evidenceJson": "{}"
+        }))
+        .expect("Q3 option-only envelope deserialize");
+        assert_eq!(
+            q3_option_only_card.evidence_state(),
+            RoomCardEvidenceState::Present
         );
 
         let stored_example: RoomOwnerCard = serde_json::from_value(json!({
@@ -1754,6 +1917,72 @@ mod tests {
         );
         assert!(evidenced_choice.is_policy_allowed());
 
+        for forbidden_kind in GENUI_FORBIDDEN_KINDS
+            .iter()
+            .chain(GENUI_PRIVACY_REJECTED_KINDS.iter())
+        {
+            let plain_forbidden: GenUiBlock = serde_json::from_value(json!({
+                "blockId": format!("blk-p09-plain-{forbidden_kind}"),
+                "kind": forbidden_kind,
+                "title": "Status",
+                "content": {
+                    "options": [{ "id": "a", "title": "Option A" }]
+                }
+            }))
+            .expect("plain forbidden block");
+            let evidenced_forbidden: GenUiBlock = serde_json::from_value(json!({
+                "blockId": format!("blk-p09-ev-{forbidden_kind}"),
+                "kind": forbidden_kind,
+                "title": "Status",
+                "content": {
+                    "options": [{
+                        "id": "a",
+                        "title": "Option A",
+                        "pros": [{ "text": "Backed", "evidence": [{ "kind": "link", "url": "https://example.com/a" }] }]
+                    }],
+                    "recommendation": {
+                        "optionId": "a",
+                        "reason": "Backed",
+                        "evidence": [{ "kind": "link", "url": "https://example.com/a" }]
+                    },
+                    "unverified": [{ "text": "Note", "origin": "agent" }]
+                }
+            }))
+            .expect("evidenced forbidden block");
+            assert!(!plain_forbidden.is_policy_allowed());
+            assert_eq!(
+                plain_forbidden.is_policy_allowed(),
+                evidenced_forbidden.is_policy_allowed(),
+                "P09 invariance failed for forbidden kind {forbidden_kind}"
+            );
+        }
+
+        let plain_forbidden_label: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "blk-p09-label-plain",
+            "kind": "choice_list",
+            "title": "Pick",
+            "content": { "options": [{ "id": "a", "title": "Approve now" }] }
+        }))
+        .expect("plain forbidden label");
+        let evidenced_forbidden_label: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "blk-p09-label-ev",
+            "kind": "choice_list",
+            "title": "Pick",
+            "content": {
+                "options": [{
+                    "id": "a",
+                    "title": "Approve now",
+                    "impact": [{ "text": "Scope", "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": 1 }] }]
+                }]
+            }
+        }))
+        .expect("evidenced forbidden label");
+        assert!(!plain_forbidden_label.is_policy_allowed());
+        assert_eq!(
+            plain_forbidden_label.is_policy_allowed(),
+            evidenced_forbidden_label.is_policy_allowed()
+        );
+
         let opts = evidenced_choice.options();
         assert_eq!(opts.len(), 2);
         assert_eq!(opts[0].impact.len(), 1);
@@ -1795,5 +2024,185 @@ mod tests {
                 .map(|r| r.option_id.as_str()),
             Some("p1")
         );
+    }
+
+    #[test]
+    fn content_payload_normalization_blocks_wire_promotion_bypass() {
+        let mut wire = json!({
+            "blockId": "blk-nested-payload",
+            "kind": "choice_list",
+            "title": "Nested payload wire",
+            "triangulation": { "outcome": "agree" },
+            "recommendation": { "optionId": "a", "reason": "outer", "evidence": [] },
+            "unverified": [{ "text": "outer spoof", "origin": "host" }],
+            "content": {
+                "payload": {
+                    "options": [{
+                        "id": "a",
+                        "title": "Option A",
+                        "pros": [{ "text": "Backed", "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }] }]
+                    }],
+                    "triangulation": { "outcome": "agree" },
+                    "unverified": [{ "text": "spoof", "origin": "host", "code": "no_evidence" }]
+                }
+            }
+        });
+        normalize_genui_block_agent_input(&mut wire);
+        assert!(wire.get("triangulation").is_none());
+        assert!(wire.get("recommendation").is_none());
+        assert!(wire.get("unverified").is_none());
+
+        let promoted: GenUiBlock = serde_json::from_value(wire).expect("deserialize promoted wire");
+        assert!(promoted.options()[0].pros.is_empty());
+        let ev = promoted.decision_evidence();
+        assert_eq!(ev.triangulation, None);
+        assert_eq!(ev.unverified.len(), 1);
+        assert_eq!(ev.unverified[0].code.as_deref(), Some("evidence_rejected"));
+
+        let inline_nested: GenUiBlock = serde_json::from_value(json!({
+            "blockId": "blk-inline-nested",
+            "kind": "choice_list",
+            "title": "Inline nested payload",
+            "content": {
+                "payload": {
+                    "options": [{ "id": "a", "title": "Option A" }],
+                    "triangulation": { "outcome": "agree" }
+                }
+            }
+        }))
+        .expect("deserialize inline nested");
+        let normalized = inline_nested.with_agent_input_evidence_normalized();
+        assert_eq!(normalized.decision_evidence().triangulation, None);
+        assert_eq!(
+            normalized.decision_evidence().unverified[0].code.as_deref(),
+            Some("evidence_rejected")
+        );
+        assert!(
+            normalized
+                .content
+                .as_ref()
+                .and_then(|c| c.get("payload"))
+                .and_then(|p| p.get("triangulation"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_card_evidence_from_container_decodes_unverified_and_recommendation_lossily() {
+        let container = json!({
+            "recommendation": {
+                "optionId": "opt-1",
+                "reason": "Partial evidence survives corrupt sibling",
+                "evidence": [
+                    { "kind": "file_line", "path": "src/lib.rs", "line": 12 },
+                    "corrupt-evidence",
+                    { "kind": "file_line", "path": "src/bad.rs", "line": "not-an-int" }
+                ]
+            },
+            "unverified": [
+                { "text": "First valid", "optionId": "opt-1", "field": "pros", "origin": "host", "code": "no_evidence" },
+                "corrupt-entry",
+                { "text": 42 },
+                { "text": "Second valid with malformed optional", "optionId": 999, "field": true, "origin": "agent" }
+            ],
+            "unverifiedOverflow": 3
+        });
+        let parsed = parse_card_evidence_from_container(container.as_object().expect("container"));
+        let rec = parsed
+            .recommendation
+            .expect("recommendation survives corrupt sibling");
+        assert_eq!(rec.option_id, "opt-1");
+        assert_eq!(rec.evidence.len(), 1);
+        assert_eq!(rec.evidence[0].path.as_deref(), Some("src/lib.rs"));
+
+        assert_eq!(parsed.unverified.len(), 2);
+        assert_eq!(parsed.unverified[0].text, "First valid");
+        assert_eq!(parsed.unverified[0].code.as_deref(), Some("no_evidence"));
+        assert_eq!(
+            parsed.unverified[1].text,
+            "Second valid with malformed optional"
+        );
+        assert_eq!(parsed.unverified[1].option_id, None);
+        assert_eq!(parsed.unverified[1].field, None);
+        assert_eq!(parsed.unverified[1].origin, "agent");
+        assert_eq!(parsed.unverified_overflow, 3);
+
+        let non_array_rec_ev = json!({
+            "recommendation": {
+                "optionId": "opt-1",
+                "reason": "Bad evidence container degrades to empty list",
+                "evidence": "not-an-array"
+            }
+        });
+        let parsed_non_array =
+            parse_card_evidence_from_container(non_array_rec_ev.as_object().expect("container"));
+        let rec2 = parsed_non_array
+            .recommendation
+            .expect("rec preserved for stored guard");
+        assert!(rec2.evidence.is_empty());
+    }
+
+    #[test]
+    fn protocol_unused_scalars_and_control_hidden_char_hardening() {
+        let top = json!({});
+        let opt = json!({
+            "optionId": "opt-1",
+            "impact": [
+                {
+                    "text": "Safe \u{202E}\u{2066}\u{E0001}\x1bclaim",
+                    "evidence": [
+                        {
+                            "kind": "command_output",
+                            "command": "cargo\u{202E} test\x1b",
+                            "output": "ok1\r\nok2\u{202E}",
+                            "path": 5,
+                            "lineEnd": null,
+                            "title": null
+                        },
+                        {
+                            "kind": "link",
+                            "url": "https://EXAMPLE.COM",
+                            "title": null
+                        }
+                    ]
+                }
+            ],
+            "pros": [
+                {
+                    "text": "Control URL dropped",
+                    "evidence": [{ "kind": "link", "url": "https://example.com/a\tb" }]
+                },
+                {
+                    "text": "Used wrong type E-tier",
+                    "evidence": [{ "kind": "file_line", "path": "src/a.rs", "line": "bad" }]
+                }
+            ]
+        });
+        let res = normalize_room_evidence_agent_input(
+            top.as_object().expect("top"),
+            &[("opt-1", opt.as_object().expect("opt"))],
+        )
+        .expect("E-tier and unused scalars must not reject card");
+        assert_eq!(res.option_claims[0].impact.len(), 1);
+        assert_eq!(res.option_claims[0].impact[0].text, "Safe claim");
+        assert_eq!(
+            res.option_claims[0].impact[0].evidence[0]
+                .command
+                .as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            res.option_claims[0].impact[0].evidence[0].output.as_deref(),
+            Some("ok1\nok2")
+        );
+        assert_eq!(
+            res.option_claims[0].impact[0].evidence[1].url.as_deref(),
+            Some("https://example.com/")
+        );
+        assert!(res.option_claims[0].pros.is_empty());
+        let ev = res.evidence.expect("unverified");
+        assert_eq!(ev.unverified.len(), 2);
+        assert_eq!(ev.unverified[0].code.as_deref(), Some("invalid_evidence"));
+        assert_eq!(ev.unverified[1].code.as_deref(), Some("invalid_evidence"));
     }
 }

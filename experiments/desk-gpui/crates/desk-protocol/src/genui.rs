@@ -42,7 +42,7 @@ pub const GENUI_FORBIDDEN_KINDS: [&str; 5] = [
 ];
 
 const FORBIDDEN_LABEL_WORDS: [&str; 6] = ["approve", "allow", "confirm", "승인", "허용", "확인"];
-const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
+pub(crate) const FORBIDDEN_TITLE_PHRASES: [&str; 2] = ["agentflow 검증 요약", "actiondescriptor"];
 const SECRET_FIELD_KEYWORDS: [&str; 22] = [
     "password",
     "passcode",
@@ -1202,6 +1202,9 @@ impl GenUiBlock {
     pub fn with_agent_input_evidence_normalized(&self) -> Self {
         let mut next = self.clone();
         if let Some(Value::Object(content)) = next.content.as_mut() {
+            if let Some(Value::Object(nested_payload)) = content.get_mut("payload") {
+                normalize_genui_container_in_place(nested_payload);
+            }
             normalize_genui_container_in_place(content);
         }
         if let Some(payload) = next.payload.as_object_mut() {

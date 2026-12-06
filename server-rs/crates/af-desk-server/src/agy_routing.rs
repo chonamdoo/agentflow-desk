@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use af_desk_db::read_bots::SUBAGENT_MAX_SLOTS;
 use af_redact::{
-    SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
-    redacted_marker,
+    SecretVerdict, inspect_chat_markdown_for_persistence, is_bidi_or_invisible_control,
+    redact_sensitive_text_untruncated, redacted_marker,
 };
 use bytes::Bytes;
 use http::header::{ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN};
@@ -487,9 +487,16 @@ pub fn routing_mcp_catalog_entry() -> Value {
     })
 }
 
-fn reject_unknown_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), String> {
+pub(crate) fn reject_unknown_keys(
+    args: &Map<String, Value>,
+    allowed: &[&str],
+    context: Option<&str>,
+) -> Result<(), String> {
     match args.keys().find(|key| !allowed.contains(&key.as_str())) {
-        Some(key) => Err(format!("unknown argument `{key}`")),
+        Some(key) => match context {
+            Some(ctx) => Err(format!("unknown key `{key}` in {ctx}")),
+            None => Err(format!("unknown argument `{key}`")),
+        },
         None => Ok(()),
     }
 }
@@ -510,7 +517,7 @@ fn validate_subagent_tasks(
     args: &Map<String, Value>,
     slot_count: usize,
 ) -> Result<RoutingCall, String> {
-    reject_unknown_keys(args, &["tasks"])?;
+    reject_unknown_keys(args, &["tasks"], None)?;
     let tasks = args
         .get("tasks")
         .and_then(Value::as_array)
@@ -525,7 +532,7 @@ fn validate_subagent_tasks(
             let entry = task
                 .as_object()
                 .ok_or_else(|| format!("tasks[{index}] must be an object"))?;
-            reject_unknown_keys(entry, &["slot", "task"])?;
+            reject_unknown_keys(entry, &["slot", "task"], None)?;
             let slot = entry
                 .get("slot")
                 .and_then(Value::as_u64)
@@ -565,7 +572,7 @@ impl RoomRouteSpec {
         if self.allow_summary {
             allowed.push("summary");
         }
-        reject_unknown_keys(args, &allowed)?;
+        reject_unknown_keys(args, &allowed, None)?;
         let allowed_actions = self.allowed_actions();
         let unknown_target = || {
             format!(
@@ -645,7 +652,7 @@ fn redact_json_value(value: &Value) -> Value {
     }
 }
 
-fn bounded_trimmed_text(raw: &str, max_chars: usize) -> String {
+pub(crate) fn bounded_trimmed_text(raw: &str, max_chars: usize) -> String {
     let trimmed = raw.trim();
     if trimmed.chars().count() <= max_chars {
         return trimmed.to_string();
@@ -677,6 +684,7 @@ pub(crate) fn validate_action_proposal_with_mode(
             "triangulation",
             "unverifiedOverflow",
         ],
+        None,
     )?;
     let raw_reason = optional_text(args, "reason")?
         .or(optional_text(args, "title")?)
@@ -730,6 +738,7 @@ pub(crate) fn validate_action_proposal_with_mode(
                 "pros",
                 "cons",
             ],
+            None,
         )?;
         let action_kind = optional_text(obj, "actionKind")?
             .filter(|k| ALLOWED_ACTION_KINDS.contains(&k.as_str()))
@@ -899,11 +908,20 @@ pub(crate) fn is_forbidden_lookup_ip(ip: IpAddr) -> bool {
 }
 
 pub(crate) fn validate_readonly_web_url(raw: &str) -> Result<Url, String> {
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || is_bidi_or_invisible_control(ch))
+    {
+        return Err("Control or hidden characters in URL are not allowed".to_string());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
         return Err("`url` must be a non-empty URL up to 2048 characters".to_string());
     }
     let parsed = Url::parse(trimmed).map_err(|_| "Invalid URL".to_string())?;
+    if parsed.as_str().len() > 2048 {
+        return Err("`url` must be a non-empty URL up to 2048 characters".to_string());
+    }
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("Only http and https URLs are allowed".to_string());
     }
@@ -957,7 +975,7 @@ pub(crate) fn validate_github_repo_activity_args(
     let args = arguments
         .as_object()
         .ok_or_else(|| "arguments must be a JSON object".to_string())?;
-    reject_unknown_keys(args, &["owner", "repo", "kind", "limit"])?;
+    reject_unknown_keys(args, &["owner", "repo", "kind", "limit"], None)?;
     let owner = optional_text(args, "owner")?
         .filter(|s| is_valid_github_ident(s))
         .ok_or_else(|| "`owner` must be a valid GitHub owner identifier".to_string())?;
@@ -1658,7 +1676,7 @@ impl RoutingShared {
                     Some(obj) => obj,
                     None => return Ok(tool_result("arguments must be a JSON object", true)),
                 };
-                if let Err(problem) = reject_unknown_keys(obj, &["url"]) {
+                if let Err(problem) = reject_unknown_keys(obj, &["url"], None) {
                     return Ok(tool_result(&problem, true));
                 }
                 let raw_url = match optional_text(obj, "url") {
