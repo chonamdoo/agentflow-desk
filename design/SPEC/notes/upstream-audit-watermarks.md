@@ -17,7 +17,7 @@
 
 | 저장소 | 기본 브랜치 | 40자 커밋 SHA (단축) | 커밋 시각 (UTC) | 커밋 제목 | 병기 이슈·PR 컷오프 (`gh api` 확인) |
 |---|---|---|---|---|---|
-| `leonvanzyl/codeden` | `main` | `e386e20003f96274d8d3e007948b50f7b24f1bc4` (`e386e20`) | `2026-12-04T09:00:51Z` | `chore(release): 0.7.13` | 감사 메모 병기 `#705` `[미확인]`: `gh api repos/leonvanzyl/codeden/{issues,pulls}/705` 모두 `HTTP 404 Not Found`. 2026-12-06 조회 기준 최신 공개 이슈는 `#704` (`open`, `2026-12-04T10:07:15Z`, `"Containers are not deleted after agent sessions complete"`). |
+| `leonvanzyl/codeden` | `main` | `e386e20003f96274d8d3e007948b50f7b24f1bc4` (`e386e20`) | `2026-12-04T09:00:51Z` | `chore(release): 0.7.13` | 감사 완료 #688–#704(17건), 다음 감사 시작 #705(아직 미생성, 404 정상). 2026-12-06 조회 기준 최신 공개 이슈는 `#704` (`open`, `2026-12-04T10:07:15Z`, `"Containers are not deleted after agent sessions complete"`). |
 | `pingdotgg/t3code` | `main` | `deb56a054c02aa9cffd3f5e0c5d6615fae2eb437` (`deb56a054c02`) | `2026-12-06T00:51:59Z` | `fix(client-runtime): a server update keeps its progress after its screen closes (#49662)` | PR `#49679` (`merged`, `2026-12-06T00:22:43Z`, merge commit `4be5c8b524c2df589c902dc870e5e66f1a6394fa`, `"fix(server): moving a thread outside git is refused instead of leaving its files behind"`). |
 | `getpaseo/paseo` | `main` | `705d0e13fb58fd807941574aa3906618ebe83ed1` (`705d0e13fb58`) | `2026-12-06T00:12:55Z` | `Keep workspace status when the root agent's parent is on another host (#12166)` | PR `#12171` (`merged`, `2026-12-05T21:32:07Z`, merge commit `51f22b3d42103e0df69908a5b38da7dafee48389`, `"Reuse one worktree for the first-terminal browser checks"`). |
 | `stablyai/orca` | `main` | `8bfea22ce0a9e5806c3f9de56bb38b16e9292912` (`8bfea22ce0a9`) | `2026-12-06T00:52:03Z` | `fix(gitlab): check the default-branch guard before closed-MR commit membership (#58079)` | — |
@@ -41,9 +41,7 @@
 
 ## 3. `[미확인]` 항목 및 확인 방법
 
-1. **`leonvanzyl/codeden` `#705` 번호 실존 여부**: 2026-12-06 감사 메모에 `#705 / e386e20`으로 기록되었으나, `gh api repos/leonvanzyl/codeden/issues/705` 및 `pulls/705`가 모두 `HTTP 404 Not Found`를 반환했다(최신 공개 이슈 `#704`).
-   - **확인 방법**: `gh api repos/leonvanzyl/codeden/issues?state=all&per_page=5&sort=created&direction=desc` 재조회 또는 감사 당시 원본 조회 로그 대조.
-2. **`app/apps/runner`의 외부 기동 경로 존속 여부**: `server-rs/`에는 참조가 없고 `deploy/vm/systemd/user/afdesk-runner.service:5,16`은 제거된 `app/apps/cli/dist/runner.js` 조건부이나, 저장소 밖 운영 스크립트·배포 환경이 러너를 실행하는지는 확인하지 못했다.
+1. **`app/apps/runner`의 외부 기동 경로 존속 여부**: `server-rs/`에는 참조가 없고 `deploy/vm/systemd/user/afdesk-runner.service:5,16`은 제거된 `app/apps/cli/dist/runner.js` 조건부이나, 저장소 밖 운영 스크립트·배포 환경이 러너를 실행하는지는 확인하지 못했다.
    - **확인 방법**: 실제 배포 호스트와 외부 실행 스크립트 점검.
-3. **`pingdotgg/t3code` PR `#45978`의 TS 결함 재현 및 Rust 경로 동치성**: `app/packages/providers/src/claude/session.ts:290-300` 코드 위치만 확인했고, late-read steer 위치 결함 실재 여부와 Rust Claude steer 처리 동치성은 확인하지 못했다.
+2. **`pingdotgg/t3code` PR `#45978`의 TS 결함 재현 및 Rust 경로 동치성**: `app/packages/providers/src/claude/session.ts:290-300` 코드 위치만 확인했고, late-read steer 위치 결함 실재 여부와 Rust Claude steer 처리 동치성은 확인하지 못했다.
    - **확인 방법**: `pingdotgg/t3code` PR `#45978` diff 확인 후 `server-rs/crates/af-desk-server/src/providers/claude.rs`와 `session_runner.rs`의 steer 처리 대조.
