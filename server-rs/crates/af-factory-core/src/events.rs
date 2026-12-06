@@ -757,6 +757,12 @@ fn handle_gates_evaluated(
         Some(HeldReason::ProtectedPath)
     } else if report.diff_integrity != DiffIntegrity::Complete {
         Some(HeldReason::DiffIncomplete)
+    } else if report.failure_reason == Some(HeldReason::TooLarge) {
+        Some(HeldReason::TooLarge)
+    } else if report.comment_policy_violations > 0
+        || report.failure_reason == Some(HeldReason::CommentPolicy)
+    {
+        Some(HeldReason::CommentPolicy)
     } else if !report.passed {
         Some(report.failure_reason.unwrap_or(HeldReason::TooLarge))
     } else {
@@ -864,6 +870,28 @@ fn handle_head_moved(state: &ItemState, sha: &str) -> Result<ItemState, Rejected
             }
             (run.clone(), done_sha.clone(), pr.clone())
         }
+        StageData::Held {
+            reason: HeldReason::TooLarge | HeldReason::DiffIncomplete | HeldReason::CommentPolicy,
+            previous,
+        } => match previous.as_ref() {
+            HeldPreviousStage::Verifying {
+                run,
+                done_sha,
+                pr: Some(pr),
+                ..
+            } => {
+                if pr.head_sha == new_sha {
+                    return Err(Rejected::UnchangedHead { sha: new_sha });
+                }
+                (run.clone(), done_sha.clone(), pr.clone())
+            }
+            _ => {
+                return Err(Rejected::InvalidTransition {
+                    stage: state.stage(),
+                    event: "head_moved",
+                });
+            }
+        },
         _ => {
             return Err(Rejected::InvalidTransition {
                 stage: state.stage(),

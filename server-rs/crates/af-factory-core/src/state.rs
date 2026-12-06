@@ -59,6 +59,7 @@ pub enum HeldReason {
     ProtectedPath,
     TooLarge,
     DiffIncomplete,
+    CommentPolicy,
     CiRed,
     ItemBudget,
     NeedsHuman,
@@ -91,6 +92,10 @@ pub struct GateReport {
     pub protected_paths: Vec<String>,
     pub diff_integrity: DiffIntegrity,
     pub failure_reason: Option<HeldReason>,
+    #[serde(default)]
+    pub comment_policy_violations: u32,
+    #[serde(default)]
+    pub comment_policy_summary: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

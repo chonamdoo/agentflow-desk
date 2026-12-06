@@ -563,6 +563,8 @@ pub struct ProjectDiffGateInput<'a> {
     pub diff_text: &'a str,
     pub expected_paths: Option<&'a [String]>,
     pub diff_truncated: bool,
+    pub comment_policy_violations: u32,
+    pub comment_policy_summary: &'a [String],
 }
 
 pub fn evaluate_project_diff_gates(
@@ -592,6 +594,8 @@ pub fn evaluate_project_diff_gates_with_manifest(
         vision_path: Some(&resolved.vision_path),
         limits: &resolved.effective_limits,
         gate_policy: &gate_policy,
+        comment_policy_violations: input.comment_policy_violations,
+        comment_policy_summary: input.comment_policy_summary,
     }))
 }
 
@@ -610,6 +614,8 @@ pub fn check_project_protected_paths(
         diff_text,
         expected_paths: None,
         diff_truncated: false,
+        comment_policy_violations: 0,
+        comment_policy_summary: &[],
     })?;
     Ok(report.protected_paths)
 }

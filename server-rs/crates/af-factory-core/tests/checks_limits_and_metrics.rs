@@ -74,6 +74,8 @@ fn gate_detects_protected_paths_size_limits_and_truncated_diff() {
         vision_path: Some("VISION.md"),
         limits: &limits,
         gate_policy: &policy,
+        comment_policy_violations: 0,
+        comment_policy_summary: &[],
     });
     assert!(!prot_report.passed);
     assert_eq!(prot_report.failure_reason, Some(HeldReason::ProtectedPath));
@@ -92,6 +94,8 @@ fn gate_detects_protected_paths_size_limits_and_truncated_diff() {
         vision_path: None,
         limits: &limits,
         gate_policy: &policy,
+        comment_policy_violations: 0,
+        comment_policy_summary: &[],
     });
     assert!(!large_report.passed);
     assert_eq!(large_report.failure_reason, Some(HeldReason::TooLarge));
@@ -107,6 +111,8 @@ fn gate_detects_protected_paths_size_limits_and_truncated_diff() {
         vision_path: None,
         limits: &limits,
         gate_policy: &policy,
+        comment_policy_violations: 0,
+        comment_policy_summary: &[],
     });
     assert!(!many_files_report.passed);
     assert_eq!(many_files_report.failure_reason, Some(HeldReason::TooLarge));
@@ -126,6 +132,8 @@ fn gate_detects_protected_paths_size_limits_and_truncated_diff() {
         vision_path: None,
         limits: &limits,
         gate_policy: &policy,
+        comment_policy_violations: 0,
+        comment_policy_summary: &[],
     });
     assert!(lockfile_report.passed);
     assert_eq!(lockfile_report.reviewable_files, 1);
@@ -141,6 +149,8 @@ fn gate_detects_protected_paths_size_limits_and_truncated_diff() {
         vision_path: None,
         limits: &limits,
         gate_policy: &policy,
+        comment_policy_violations: 0,
+        comment_policy_summary: &[],
     });
     assert!(!trunc_report.passed);
     assert_eq!(trunc_report.diff_integrity, DiffIntegrity::Truncated);
@@ -444,6 +454,8 @@ fn metrics_computes_revert_rate_first_try_rate_latency_and_costs() {
                     protected_paths: Vec::new(),
                     diff_integrity: DiffIntegrity::Complete,
                     failure_reason: None,
+                    comment_policy_violations: 0,
+                    comment_policy_summary: Vec::new(),
                 },
                 at: 1100,
             },
@@ -509,6 +521,8 @@ fn metrics_computes_revert_rate_first_try_rate_latency_and_costs() {
                     protected_paths: Vec::new(),
                     diff_integrity: DiffIntegrity::Complete,
                     failure_reason: None,
+                    comment_policy_violations: 0,
+                    comment_policy_summary: Vec::new(),
                 },
                 at: 2450,
             },
@@ -954,6 +968,8 @@ fn vision_protected_paths_merge_with_defaults_and_limits_in_gate_evaluation() {
             vision_path: vp,
             limits: &base_limits,
             gate_policy: &policy,
+            comment_policy_violations: 0,
+            comment_policy_summary: &[],
         };
         evaluate_gates_with_vision(&input, Some(vision_ko)).expect("eval")
     };
@@ -965,4 +981,101 @@ fn vision_protected_paths_merge_with_defaults_and_limits_in_gate_evaluation() {
 
     let allowed = eval("head-ok", &make_single_file_diff("src/ok.rs", 3));
     assert!(allowed.passed && allowed.protected_paths.is_empty());
+}
+
+#[test]
+fn comment_policy_gate_priority_and_legacy_gate_report_deserialization() {
+    let limits = FactoryLimits {
+        daily_budget_usd: Some(25.0),
+        max_reviewable_lines: 10,
+        ..FactoryLimits::default()
+    };
+    let policy = GatePolicy::default();
+    let ok_diff = make_single_file_diff("src/ok.rs", 2);
+    let summary = vec!["src/ok.rs:2 (explanatory_comment)".to_string()];
+
+    let comment_only = evaluate_gates(&GateEvalInput {
+        base_sha: "base",
+        head_sha: "head-cp",
+        diff_text: &ok_diff,
+        expected_paths: None,
+        diff_truncated: false,
+        vision_path: None,
+        limits: &limits,
+        gate_policy: &policy,
+        comment_policy_violations: 1,
+        comment_policy_summary: &summary,
+    });
+    assert!(!comment_only.passed);
+    assert_eq!(comment_only.failure_reason, Some(HeldReason::CommentPolicy));
+    assert_eq!(comment_only.comment_policy_violations, 1);
+    assert_eq!(comment_only.comment_policy_summary, summary);
+
+    let too_large_and_comment = evaluate_gates(&GateEvalInput {
+        base_sha: "base",
+        head_sha: "head-large-cp",
+        diff_text: &make_single_file_diff("src/big.rs", 11),
+        expected_paths: None,
+        diff_truncated: false,
+        vision_path: None,
+        limits: &limits,
+        gate_policy: &policy,
+        comment_policy_violations: 2,
+        comment_policy_summary: &summary,
+    });
+    assert_eq!(
+        too_large_and_comment.failure_reason,
+        Some(HeldReason::TooLarge)
+    );
+
+    let incomplete_and_comment = evaluate_gates(&GateEvalInput {
+        base_sha: "base",
+        head_sha: "head-inc-cp",
+        diff_text: &make_single_file_diff("src/big.rs", 11),
+        expected_paths: None,
+        diff_truncated: true,
+        vision_path: None,
+        limits: &limits,
+        gate_policy: &policy,
+        comment_policy_violations: 2,
+        comment_policy_summary: &summary,
+    });
+    assert_eq!(
+        incomplete_and_comment.failure_reason,
+        Some(HeldReason::DiffIncomplete)
+    );
+
+    let prot_and_comment = evaluate_gates(&GateEvalInput {
+        base_sha: "base",
+        head_sha: "head-prot-cp",
+        diff_text: &make_single_file_diff(".github/workflows/ci.yml", 11),
+        expected_paths: None,
+        diff_truncated: true,
+        vision_path: None,
+        limits: &limits,
+        gate_policy: &policy,
+        comment_policy_violations: 2,
+        comment_policy_summary: &summary,
+    });
+    assert_eq!(
+        prot_and_comment.failure_reason,
+        Some(HeldReason::ProtectedPath)
+    );
+
+    let legacy_json = r#"{
+        "passed": true,
+        "head_sha": "abc123",
+        "reviewable_lines": 5,
+        "reviewable_files": 1,
+        "protected_paths": [],
+        "diff_integrity": "complete",
+        "failure_reason": null
+    }"#;
+    let parsed: GateReport = serde_json::from_str(legacy_json).expect("legacy GateReport json");
+    assert_eq!(parsed.comment_policy_violations, 0);
+    assert!(parsed.comment_policy_summary.is_empty());
+    assert_eq!(
+        serde_json::to_string(&HeldReason::CommentPolicy).expect("serialize"),
+        "\"comment_policy\""
+    );
 }

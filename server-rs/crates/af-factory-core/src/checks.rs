@@ -165,6 +165,8 @@ pub fn check_protected_paths(
             vision_path,
             limits,
             gate_policy: &default_policy,
+            comment_policy_violations: 0,
+            comment_policy_summary: &[],
         },
         vision_markdown,
     )?;
@@ -180,6 +182,8 @@ pub struct GateEvalInput<'a> {
     pub vision_path: Option<&'a str>,
     pub limits: &'a FactoryLimits,
     pub gate_policy: &'a GatePolicy,
+    pub comment_policy_violations: u32,
+    pub comment_policy_summary: &'a [String],
 }
 
 pub fn evaluate_gates(input: &GateEvalInput<'_>) -> GateReport {
@@ -254,6 +258,8 @@ fn evaluate_gates_with_policy(
         Some(HeldReason::DiffIncomplete)
     } else if too_large {
         Some(HeldReason::TooLarge)
+    } else if input.comment_policy_violations > 0 {
+        Some(HeldReason::CommentPolicy)
     } else {
         None
     };
@@ -266,6 +272,8 @@ fn evaluate_gates_with_policy(
         protected_paths,
         diff_integrity: manifest.integrity,
         failure_reason,
+        comment_policy_violations: input.comment_policy_violations,
+        comment_policy_summary: input.comment_policy_summary.to_vec(),
     };
     (report, manifest)
 }

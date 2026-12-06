@@ -2734,6 +2734,8 @@ async fn ready_t10_head_drift_returns_to_verifying_gates_and_resolves_ready_inbo
                 protected_paths: vec![],
                 diff_integrity: DiffIntegrity::Complete,
                 failure_reason: None,
+                comment_policy_violations: 0,
+                comment_policy_summary: Vec::new(),
             }),
             ci_wait_since: Some(1_764_892_800),
         },
@@ -2881,6 +2883,8 @@ async fn ready_verifying_pr_merged_transitions_to_merged_without_leaking_open_pr
                 protected_paths: vec![],
                 diff_integrity: DiffIntegrity::Complete,
                 failure_reason: None,
+                comment_policy_violations: 0,
+                comment_policy_summary: Vec::new(),
             }),
             ci_wait_since: Some(1_764_892_800),
         },
@@ -3118,4 +3122,268 @@ esac
 
     env.finish().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn comment_policy_held_blocks_ready_raises_typed_conflict_and_recovers_on_head_moved() {
+    let env =
+        BuildEnv::new_with_db_inbox("comment-policy-t9b", json!({ "dailyBudgetUsd": 20.0 })).await;
+    let (st, patched) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::PATCH,
+        &format!("/api/projects/{}", env.pid),
+        Some(json!({ "noCommentPolicy": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patch noCommentPolicy -> {patched}");
+    assert_eq!(patched["noCommentPolicy"], true);
+
+    let bad_sha = "c".repeat(40);
+    let clean_sha = "d".repeat(40);
+    seed_gates_item(&env, 951, &bad_sha);
+    env.gh
+        .upsert_pr(&env.repo, open_pr_snapshot(951, &bad_sha, green_ci()));
+    env.af.set_diff(
+        &env.pid,
+        "main",
+        &bad_sha,
+        Ok(
+            "diff --git a/src/policy.rs b/src/policy.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/policy.rs\n@@ -0,0 +1,3 @@\n+pub fn run() -> i32 {\n+    // forbidden comment\n+    1\n+}\n"
+                .to_string(),
+        ),
+    );
+
+    let p1 = env.pass().await;
+    assert_eq!(p1.gates_evaluated, 1);
+    assert_eq!(p1.inbox_raised, 1);
+    assert!(matches!(
+        env.item(951).state.data,
+        StageData::Held {
+            reason: HeldReason::CommentPolicy,
+            ..
+        }
+    ));
+    assert!(
+        !env.af.calls().iter().any(|c| matches!(
+            c,
+            AfCallRecord::Abort { .. } | AfCallRecord::Start { .. } | AfCallRecord::Publish { .. }
+        )),
+        "comment_policy hold must not issue af write calls"
+    );
+
+    let reports = env
+        .db()
+        .list_factory_review_gate_reports(&env.pid, "item-951")
+        .expect("reports");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["report"]["gateReport"]["passed"], false);
+    assert_eq!(
+        reports[0]["report"]["gateReport"]["failure_reason"],
+        "comment_policy"
+    );
+    assert_eq!(
+        reports[0]["report"]["gateReport"]["comment_policy_violations"],
+        1
+    );
+    assert_eq!(
+        reports[0]["report"]["gateReport"]["comment_policy_summary"],
+        json!(["src/policy.rs:2 (explanatory_comment)"])
+    );
+
+    let (st_f, factory_state) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory", env.pid),
+        None,
+    )
+    .await;
+    assert_eq!(st_f, StatusCode::OK);
+    assert_eq!(factory_state["loop"]["loop"]["consecutiveFailures"], 0);
+
+    let open_1 = get_inbox(&env, "open").await;
+    assert_eq!(open_1.len(), 1);
+    assert_eq!(open_1[0]["kind"], "conflict");
+    assert_eq!(open_1[0]["priority"], "normal");
+    assert_eq!(
+        open_1[0]["resolution"]["factoryInboxKind"],
+        json!({ "kind": "held", "reason": "comment_policy" })
+    );
+    assert_eq!(
+        open_1[0]["pr"],
+        json!({
+            "number": 951,
+            "url": "https://github.com/acme/demo/pull/951",
+            "state": "open",
+            "title": "#951 Seeded #951",
+        })
+    );
+    let title_1 = open_1[0]["title"].as_str().expect("title");
+    let body_1 = open_1[0]["body"].as_str().expect("body");
+    assert!(title_1.contains("주석 금지 위반"), "title={title_1}");
+    assert!(
+        body_1.contains("src/policy.rs:2 (explanatory_comment)"),
+        "body={body_1}"
+    );
+
+    let p2 = env.pass().await;
+    assert_eq!(p2.gates_evaluated, 0);
+    assert_eq!(p2.inbox_raised, 0);
+
+    env.gh
+        .upsert_pr(&env.repo, open_pr_snapshot(951, &clean_sha, green_ci()));
+    env.af.set_diff(
+        &env.pid,
+        "main",
+        &clean_sha,
+        Ok(
+            "diff --git a/src/policy.rs b/src/policy.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/policy.rs\n@@ -0,0 +1,3 @@\n+pub fn run() -> i32 {\n+    1\n+}\n"
+                .to_string(),
+        ),
+    );
+
+    let p3 = env.pass().await;
+    assert_eq!(p3.head_moves, 1);
+    assert_eq!(p3.inbox_resolved, 1);
+    assert!(matches!(
+        &env.item(951).state.data,
+        StageData::Verifying {
+            substage: VerifySubstage::Gates,
+            pr: Some(pr),
+            ..
+        } if pr.head_sha == clean_sha
+    ));
+
+    let p4 = env.pass().await;
+    assert_eq!(p4.gates_evaluated, 1);
+    assert_gates_passed(&env.item(951));
+
+    let p5 = env.pass().await;
+    assert_eq!(p5.ready_items, 1);
+    assert_eq!(p5.inbox_raised, 1);
+    assert_eq!(env.item(951).state.stage(), ItemStage::Ready);
+
+    let open_2 = get_inbox(&env, "open").await;
+    assert_eq!(open_2.len(), 1);
+    assert_eq!(open_2[0]["kind"], "pr_review");
+    assert_eq!(
+        open_2[0]["resolution"]["factoryInboxKind"],
+        json!({ "kind": "ready_to_merge" })
+    );
+    assert_eq!(open_2[0]["pr"]["number"], 951);
+
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn comment_policy_off_and_allowed_comments_pass_and_priority_orders_higher_gates_first() {
+    let env_off =
+        BuildEnv::new_with_db_inbox("comment-policy-off", json!({ "dailyBudgetUsd": 20.0 })).await;
+    let off_sha = "1".repeat(40);
+    seed_gates_item(&env_off, 961, &off_sha);
+    env_off
+        .gh
+        .upsert_pr(&env_off.repo, open_pr_snapshot(961, &off_sha, green_ci()));
+    env_off.af.set_diff(
+        &env_off.pid,
+        "main",
+        &off_sha,
+        Ok(
+            "diff --git a/src/off.rs b/src/off.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/off.rs\n@@ -0,0 +1,3 @@\n+pub fn off() -> i32 {\n+    // allowed when policy disabled\n+    2\n+}\n"
+                .to_string(),
+        ),
+    );
+    let p_off_1 = env_off.pass().await;
+    assert_eq!(p_off_1.gates_evaluated, 1);
+    assert_gates_passed(&env_off.item(961));
+    let p_off_2 = env_off.pass().await;
+    assert_eq!(p_off_2.ready_items, 1);
+    assert_eq!(env_off.item(961).state.stage(), ItemStage::Ready);
+    env_off.finish().await;
+
+    let env_on = BuildEnv::new_with_db_inbox(
+        "comment-policy-prio",
+        json!({ "dailyBudgetUsd": 20.0, "maxReviewableLines": 5 }),
+    )
+    .await;
+    let (st, _) = http_req(
+        env_on.srv.port(),
+        &env_on.token,
+        Method::PATCH,
+        &format!("/api/projects/{}", env_on.pid),
+        Some(json!({ "noCommentPolicy": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let allowed_sha = "2".repeat(40);
+    seed_gates_item(&env_on, 962, &allowed_sha);
+    env_on.gh.upsert_pr(
+        &env_on.repo,
+        open_pr_snapshot(962, &allowed_sha, green_ci()),
+    );
+    env_on.af.set_diff(
+        &env_on.pid,
+        "main",
+        &allowed_sha,
+        Ok(
+            "diff --git a/src/doc_ok.rs b/src/doc_ok.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/doc_ok.rs\n@@ -0,0 +1,2 @@\n+/// Public API\n+pub fn ok() {}\n"
+                .to_string(),
+        ),
+    );
+
+    let large_and_comment_sha = "3".repeat(40);
+    seed_gates_item(&env_on, 963, &large_and_comment_sha);
+    env_on.gh.upsert_pr(
+        &env_on.repo,
+        open_pr_snapshot(963, &large_and_comment_sha, green_ci()),
+    );
+    env_on.af.set_diff(
+        &env_on.pid,
+        "main",
+        &large_and_comment_sha,
+        Ok(
+            "diff --git a/src/big.rs b/src/big.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/big.rs\n@@ -0,0 +1,6 @@\n+pub fn big() {\n+    // forbidden comment\n+    let _a = 1;\n+    let _b = 2;\n+    let _c = 3;\n+}\n"
+                .to_string(),
+        ),
+    );
+
+    let prot_and_comment_sha = "4".repeat(40);
+    seed_gates_item(&env_on, 964, &prot_and_comment_sha);
+    env_on.gh.upsert_pr(
+        &env_on.repo,
+        open_pr_snapshot(964, &prot_and_comment_sha, green_ci()),
+    );
+    env_on.af.set_diff(
+        &env_on.pid,
+        "main",
+        &prot_and_comment_sha,
+        Ok(
+            "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\nnew file mode 100644\n--- /dev/null\n+++ b/.github/workflows/ci.yml\n@@ -0,0 +1,2 @@\n+# comment\n+name: ci\n"
+                .to_string(),
+        ),
+    );
+
+    let p1 = env_on.pass().await;
+    assert_eq!(p1.gates_evaluated, 3);
+    assert_gates_passed(&env_on.item(962));
+    assert!(matches!(
+        env_on.item(963).state.data,
+        StageData::Held {
+            reason: HeldReason::TooLarge,
+            ..
+        }
+    ));
+    assert!(matches!(
+        env_on.item(964).state.data,
+        StageData::Held {
+            reason: HeldReason::ProtectedPath,
+            ..
+        }
+    ));
+    let p2 = env_on.pass().await;
+    assert_eq!(p2.ready_items, 1);
+    assert_eq!(env_on.item(962).state.stage(), ItemStage::Ready);
+    env_on.finish().await;
 }
