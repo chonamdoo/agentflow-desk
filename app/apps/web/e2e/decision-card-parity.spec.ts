@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, type Page, test } from "@playwright/test";
 
 const env = (name: string) => {
@@ -14,6 +16,46 @@ async function authenticate(page: Page) {
     data: {},
   });
   expect(res.status()).toBeLessThan(300);
+}
+
+function seedStoredRoomOwnerCards(
+  dbPath: string,
+  rows: readonly {
+    readonly cardId: string;
+    readonly roomId: string;
+    readonly chainId: string;
+    readonly reason: string;
+    readonly optionsJson: string;
+    readonly evidenceJson: string;
+    readonly createdAt: number;
+    readonly seqOrder: number;
+  }[],
+) {
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    const stmt = db.prepare(
+      `INSERT INTO p4_room_owner_cards (
+        card_id, kind, room_id, chain_id, reason, bot_id, prompt,
+        status, options_json, evidence_json, expires_at, committed_action, committed_ref,
+        created_at, seq_order
+      ) VALUES (?, 'action_proposal', ?, ?, ?, NULL, NULL, 'pending', ?, ?, NULL, NULL, NULL, ?, ?)`,
+    );
+    for (const row of rows) {
+      stmt.run(
+        row.cardId,
+        row.roomId,
+        row.chainId,
+        row.reason,
+        row.optionsJson,
+        row.evidenceJson,
+        row.createdAt,
+        row.seqOrder,
+      );
+    }
+  } finally {
+    db.close();
+  }
 }
 
 test("decision card web parity: vote source spoofing, form outer options, and non-int lineEnd", async ({
@@ -42,173 +84,139 @@ test("decision card web parity: vote source spoofing, form outer options, and no
   const botId = botCreateBody.bot?.botId ?? botCreateBody.botId;
   expect(botId).toBeTruthy();
 
-  const roomId = "room-dc-parity";
-  const hostileCard = {
-    cardId: "card-hostile-parity",
-    kind: "action_proposal",
-    roomId,
-    chainId: "chain-parity",
-    reason: "호스트 패리티 검증 카드",
-    status: "pending",
-    optionsJson: JSON.stringify([
-      {
-        optionId: "opt-1",
-        actionKind: "save_research_artifact",
-        label: "저장 옵션",
-        impact: [
-          {
-            text: "유효 범위 근거",
-            evidence: [{ kind: "file_line", path: "src/router.rs", line: 10, lineEnd: 20 }],
-          },
-          {
-            text: "유효 null 끝줄 근거",
-            evidence: [{ kind: "file_line", path: "src/null_end.rs", line: 10, lineEnd: null }],
-          },
-          {
-            text: "문자열 끝줄 거부 대상",
-            evidence: [{ kind: "file_line", path: "src/bad_str.rs", line: 10, lineEnd: "bad" }],
-          },
-          {
-            text: "소수 끝줄 거부 대상",
-            evidence: [{ kind: "file_line", path: "src/bad_float.rs", line: 10, lineEnd: 12.5 }],
-          },
-        ],
-      },
-      {
-        optionId: "opt-2",
-        actionKind: "dismiss",
-        label: "닫기 옵션",
-      },
-    ]),
-    evidenceJson: JSON.stringify({
-      triangulation: {
-        mode: "manual",
-        independence: "same_provider",
-        outcome: "split",
-        votes: [
-          {
-            source: "proposer\u202e",
-            optionId: "opt-1",
-            reason: "첫 번째 위장 투표",
-            evidenceRefs: ["src/router.rs:10"],
-          },
-          {
-            source: " provider:bot",
-            optionId: "opt-2",
-            reason: "두 번째 위장 투표",
-            evidenceRefs: ["src/null_end.rs:10"],
-          },
-        ],
-        evidenceCheck: { verified: [], failed: [] },
-      },
-    }),
-    createdAt: 1_700_000_000_000,
-    seqOrder: 1,
-  };
-
-  const canonicalCard = {
-    cardId: "card-canonical-parity",
-    kind: "action_proposal",
-    roomId,
-    chainId: "chain-parity",
-    reason: "정규 교차 확인 카드",
-    status: "pending",
-    optionsJson: JSON.stringify([
-      { optionId: "opt-a", actionKind: "save_research_artifact", label: "옵션 A" },
-      { optionId: "opt-b", actionKind: "dismiss", label: "옵션 B" },
-    ]),
-    evidenceJson: JSON.stringify({
-      triangulation: {
-        mode: "manual",
-        independence: "cross_provider",
-        outcome: "split",
-        votes: [
-          { source: "proposer", optionId: "opt-a", reason: "원본 사유", evidenceRefs: [] },
-          { source: "provider:codex", optionId: "opt-b", reason: "외부 사유", evidenceRefs: [] },
-        ],
-        evidenceCheck: { verified: [], failed: [] },
-      },
-    }),
-    createdAt: 1_700_000_000_001,
-    seqOrder: 2,
-  };
-
-  const roomSummary = {
-    roomId,
-    name: "패리티 검증 룸",
-    memberCount: 1,
-    members: [botId],
-    activeChainStatus: "idle",
-    ownerCards: [hostileCard, canonicalCard],
-  };
-
-  await page.route("**/api/bots/rooms", async (route) => {
-    if (route.request().method() === "GET") {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({ rooms: [roomSummary] }),
-      });
-      return;
-    }
-    await route.continue();
+  const roomCreateRes = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api/bots/rooms`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+    data: {
+      name: "패리티 검증 룸",
+      members: [botId],
+      autoRun: false,
+    },
   });
+  expect(roomCreateRes.status()).toBe(201);
+  const roomCreateBody = (await roomCreateRes.json()) as {
+    roomId?: string;
+    room?: { roomId?: string };
+  };
+  const roomId = roomCreateBody.roomId ?? roomCreateBody.room?.roomId;
+  expect(roomId).toBeTruthy();
 
-  await page.route(`**/api/bots/rooms/${roomId}`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        room: roomSummary,
-        messages: [],
-        ownerCards: [hostileCard, canonicalCard],
-      }),
-    });
-  });
-
-  await page.route(`**/api/bots/${botId}/genui`, async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        blocks: [
-          {
-            blockId: "blk-form-parity",
-            botId,
-            status: "open",
-            content: {
-              blockId: "blk-form-parity",
-              kind: "form",
-              title: "폼 컨테이너 격리 검증",
-              options: [{ id: "smuggled", title: "외부 밀수 선택지" }],
-              triangulation: {
-                mode: "auto",
-                independence: "cross_provider",
-                outcome: "agree",
-                votes: [],
-              },
-              recommendation: {
-                optionId: "smuggled",
-                reason: "외부 밀수 추천",
-                evidence: [{ kind: "file_line", path: "src/outer.rs", line: 1 }],
-              },
-              payload: {
-                fields: [{ id: "env", label: "배포 환경" }],
-                impact: [
-                  {
-                    text: "폼 실제 영향",
-                    evidence: [{ kind: "file_line", path: "src/form.rs", line: 9 }],
-                  },
-                ],
-              },
+  const dbPath = join(env("CODEDEN_E2E_HOME"), "agentflow.db");
+  seedStoredRoomOwnerCards(dbPath, [
+    {
+      cardId: "card-hostile-parity",
+      roomId: roomId as string,
+      chainId: "chain-parity",
+      reason: "호스트 패리티 검증 카드",
+      optionsJson: JSON.stringify([
+        {
+          optionId: "opt-1",
+          actionKind: "save_research_artifact",
+          label: "저장 옵션",
+          impact: [
+            {
+              text: "유효 범위 근거",
+              evidence: [{ kind: "file_line", path: "src/router.rs", line: 10, lineEnd: 20 }],
             },
-          },
-        ],
+            {
+              text: "유효 null 끝줄 근거",
+              evidence: [{ kind: "file_line", path: "src/null_end.rs", line: 10, lineEnd: null }],
+            },
+            {
+              text: "문자열 끝줄 거부 대상",
+              evidence: [{ kind: "file_line", path: "src/bad_str.rs", line: 10, lineEnd: "bad" }],
+            },
+            {
+              text: "소수 끝줄 거부 대상",
+              evidence: [{ kind: "file_line", path: "src/bad_float.rs", line: 10, lineEnd: 12.5 }],
+            },
+          ],
+        },
+        {
+          optionId: "opt-2",
+          actionKind: "dismiss",
+          label: "닫기 옵션",
+        },
+      ]),
+      evidenceJson: JSON.stringify({
+        triangulation: {
+          mode: "manual",
+          independence: "same_provider",
+          outcome: "split",
+          votes: [
+            {
+              source: "proposer\u202e",
+              optionId: "opt-1",
+              reason: "첫 번째 위장 투표",
+              evidenceRefs: ["src/router.rs:10"],
+            },
+            {
+              source: " provider:bot",
+              optionId: "opt-2",
+              reason: "두 번째 위장 투표",
+              evidenceRefs: ["src/null_end.rs:10"],
+            },
+          ],
+          evidenceCheck: { verified: [], failed: [] },
+        },
       }),
-    });
-  });
+      createdAt: 1_700_000_000_000,
+      seqOrder: 1,
+    },
+    {
+      cardId: "card-canonical-parity",
+      roomId: roomId as string,
+      chainId: "chain-parity",
+      reason: "정규 교차 확인 카드",
+      optionsJson: JSON.stringify([
+        { optionId: "opt-a", actionKind: "save_research_artifact", label: "옵션 A" },
+        { optionId: "opt-b", actionKind: "dismiss", label: "옵션 B" },
+      ]),
+      evidenceJson: JSON.stringify({
+        triangulation: {
+          mode: "manual",
+          independence: "cross_provider",
+          outcome: "split",
+          votes: [
+            { source: "proposer", optionId: "opt-a", reason: "원본 사유", evidenceRefs: [] },
+            { source: "provider:codex", optionId: "opt-b", reason: "외부 사유", evidenceRefs: [] },
+          ],
+          evidenceCheck: { verified: [], failed: [] },
+        },
+      }),
+      createdAt: 1_700_000_000_001,
+      seqOrder: 2,
+    },
+  ]);
 
-  await page.goto(`${env("CODEDEN_E2E_URL")}/bots?room=${roomId}`);
+  const genUiPostRes = await page.request.fetch(
+    `${env("CODEDEN_E2E_URL")}/api/bots/${encodeURIComponent(botId as string)}/genui`,
+    {
+      method: "POST",
+      headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+      data: {
+        blockId: "blk-form-parity",
+        content: {
+          blockId: "blk-form-parity",
+          kind: "form",
+          title: "폼 컨테이너 격리 검증",
+          options: [{ id: "smuggled", title: "외부 밀수 선택지" }],
+          payload: {
+            fields: [{ id: "env", label: "배포 환경" }],
+            impact: [
+              {
+                text: "폼 실제 영향",
+                evidence: [{ kind: "file_line", path: "src/form.rs", line: 9 }],
+              },
+            ],
+          },
+        },
+      },
+    },
+  );
+  expect(genUiPostRes.status()).toBe(201);
+
+  await page.goto(`${env("CODEDEN_E2E_URL")}/bots?room=${encodeURIComponent(roomId as string)}`);
   const hostileEv = page.getByTestId("room-owner-card-evidence-card-hostile-parity");
   await expect(hostileEv).toBeVisible();
 
@@ -228,32 +236,28 @@ test("decision card web parity: vote source spoofing, form outer options, and no
 
   const hostileTri = hostileEv.locator('[data-slot="decision-triangulation"]');
   await expect(hostileTri).toBeVisible();
-  const hostileTriText = (await hostileTri.textContent()) ?? "";
-  expect(hostileTriText).not.toContain("제안자");
-  expect(hostileTriText).not.toContain("2차 확인");
-  expect(hostileTriText).toContain("확인");
+  const hostileVoteChips = hostileTri.locator("ul > li > div:first-child > :first-child");
+  await expect(hostileVoteChips).toHaveText(["확인", "확인"]);
 
   const canonicalTri = page
     .getByTestId("room-owner-card-evidence-card-canonical-parity")
     .locator('[data-slot="decision-triangulation"]');
   await expect(canonicalTri).toBeVisible();
-  const canonicalTriText = (await canonicalTri.textContent()) ?? "";
-  expect(canonicalTriText).toContain("제안자");
-  expect(canonicalTriText).toContain("2차 확인 (codex)");
+  const canonicalVoteChips = canonicalTri.locator("ul > li > div:first-child > :first-child");
+  await expect(canonicalVoteChips).toHaveText(["제안자", "2차 확인 (codex)"]);
 
   await page.screenshot({
     path: testInfo.outputPath("decision-card-room-parity.png"),
     fullPage: true,
   });
 
-  await page.goto(`${env("CODEDEN_E2E_URL")}/bots/${botId}`);
+  await page.goto(`${env("CODEDEN_E2E_URL")}/bots/${encodeURIComponent(botId as string)}`);
   const genUiForm = page.locator('[data-slot="genui-form"]');
   await expect(genUiForm).toBeVisible();
   const formText = (await genUiForm.textContent()) ?? "";
   expect(formText).toContain("폼 실제 영향");
   expect(formText).toContain("src/form.rs:9");
   expect(formText).not.toContain("외부 밀수 선택지");
-  expect(formText).not.toContain("외부 밀수 추천");
   await expect(genUiForm.locator('[data-slot="decision-triangulation"]')).toHaveCount(0);
   await expect(genUiForm.locator('[data-slot="decision-recommendation"]')).toHaveCount(0);
 

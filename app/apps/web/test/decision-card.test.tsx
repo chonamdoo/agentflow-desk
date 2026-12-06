@@ -871,7 +871,10 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
     expect(directSpoofView.container.textContent).not.toContain("2차 확인");
     expect(directSpoofView.container.textContent).not.toContain("재표현 확인");
     expect(directSpoofView.container.textContent).not.toContain("\u202e");
-    expect(directSpoofView.container.textContent).toContain("확인");
+    const spoofVoteSourceChips = Array.from(
+      directSpoofView.container.querySelectorAll("ul > li > div:first-child > :first-child"),
+    ).map((el) => el.textContent);
+    expect(spoofVoteSourceChips).toEqual(["확인", "확인", "확인"]);
     directSpoofView.unmount();
 
     const canonical = parseRoomOwnerCardDecision({
@@ -901,7 +904,10 @@ describe("Decision Card Web Rendering (dc1 + dc2 + ncp)", () => {
         optionLabelsById={new Map([["opt-1", "저장"]])}
       />,
     );
-    expectAll(canonicalView.container.textContent, ["제안자", "재표현 확인", "2차 확인 (codex)"]);
+    const canonicalVoteSourceChips = Array.from(
+      canonicalView.container.querySelectorAll("ul > li > div:first-child > :first-child"),
+    ).map((el) => el.textContent);
+    expect(canonicalVoteSourceChips).toEqual(["제안자", "재표현 확인", "2차 확인 (codex)"]);
     canonicalView.unmount();
   });
 
